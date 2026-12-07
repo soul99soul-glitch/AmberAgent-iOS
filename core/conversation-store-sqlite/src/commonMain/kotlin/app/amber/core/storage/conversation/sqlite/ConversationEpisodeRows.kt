@@ -28,19 +28,81 @@ data class ConversationEpisodeRow(
 
 internal object ConversationEpisodeRows {
 
-    fun listEpisodes(connection: SQLiteConnection, conversationId: Uuid): List<ConversationEpisodeRow> {
+    private const val SQL_LIST_EPISODES = """
+        SELECT episode_id, ordinal, start_node_id, end_node_id, start_seq, end_seq,
+               start_message_id, end_message_id, turn_count, started_at, sealed_at,
+               seal_reason, title, summary, distillation_status
+        FROM episodes
+        WHERE conversation_id = ?
+        ORDER BY ordinal ASC, end_seq ASC
+    """
+
+    private const val SQL_LAST_EPISODE_END_SEQ =
+        "SELECT MAX(end_seq) FROM episodes WHERE conversation_id = ?"
+
+    private const val SQL_UPSERT_EPISODE = """
+        INSERT INTO episodes (
+          conversation_id, episode_id, ordinal, start_node_id, end_node_id,
+          start_seq, end_seq, start_message_id, end_message_id, turn_count,
+          started_at, sealed_at, seal_reason, title, summary, distillation_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id, episode_id) DO UPDATE SET
+          ordinal = excluded.ordinal,
+          start_node_id = excluded.start_node_id,
+          end_node_id = excluded.end_node_id,
+          start_seq = excluded.start_seq,
+          end_seq = excluded.end_seq,
+          start_message_id = excluded.start_message_id,
+          end_message_id = excluded.end_message_id,
+          turn_count = excluded.turn_count,
+          started_at = excluded.started_at,
+          sealed_at = excluded.sealed_at,
+          seal_reason = excluded.seal_reason,
+          title = excluded.title,
+          summary = excluded.summary,
+          distillation_status = excluded.distillation_status
+    """
+
+    private const val SQL_UPDATE_EPISODE_DIGEST = """
+        UPDATE episodes
+        SET title = ?, summary = ?, distillation_status = ?
+        WHERE conversation_id = ? AND episode_id = ?
+    """
+
+    private const val SQL_DELETE_EPISODES =
+        "DELETE FROM episodes WHERE conversation_id = ?"
+
+    private const val SQL_UPDATE_EPISODE_START_SEQ =
+        "UPDATE episodes SET start_seq = ? WHERE conversation_id = ? AND start_node_id = ?"
+
+    private const val SQL_UPDATE_EPISODE_END_SEQ =
+        "UPDATE episodes SET end_seq = ? WHERE conversation_id = ? AND end_node_id = ?"
+
+    private const val SQL_UPSERT_TIMESTAMP = """
+        INSERT INTO message_timestamps (conversation_id, message_id, ts)
+        VALUES (?, ?, ?)
+        ON CONFLICT(conversation_id, message_id) DO UPDATE SET ts = excluded.ts
+    """
+
+    private const val SQL_READ_ALL_TIMESTAMPS =
+        "SELECT message_id, ts FROM message_timestamps WHERE conversation_id = ?"
+
+    private const val SQL_READ_TIMESTAMPS_IN_SEQ_RANGE = """
+        SELECT mt.message_id, mt.ts
+        FROM messages m
+        CROSS JOIN message_ids mi ON mi.conversation_id = m.conversation_id AND mi.node_id = m.node_id
+        CROSS JOIN message_timestamps mt ON mt.conversation_id = mi.conversation_id AND mt.message_id = mi.message_id
+        WHERE m.conversation_id = ? AND m.seq >= ?
+    """
+
+    fun listEpisodes(
+        connection: SQLiteConnection,
+        conversationId: Uuid,
+        cache: StatementCache? = null,
+    ): List<ConversationEpisodeRow> {
         val idText = conversationId.toString().lowercase()
         val rows = mutableListOf<ConversationEpisodeRow>()
-        connection.prepare(
-            """
-            SELECT episode_id, ordinal, start_node_id, end_node_id, start_seq, end_seq,
-                   start_message_id, end_message_id, turn_count, started_at, sealed_at,
-                   seal_reason, title, summary, distillation_status
-            FROM episodes
-            WHERE conversation_id = ?
-            ORDER BY ordinal ASC, end_seq ASC
-            """.trimIndent(),
-        ).use { stmt ->
+        connection.withCachedStatement(cache, SQL_LIST_EPISODES) { stmt ->
             stmt.bindText(1, idText)
             while (stmt.step()) {
                 rows += ConversationEpisodeRow(
@@ -66,41 +128,24 @@ internal object ConversationEpisodeRows {
         return rows
     }
 
-    fun lastEpisodeEndSeq(connection: SQLiteConnection, conversationId: Uuid): Long? {
+    fun lastEpisodeEndSeq(
+        connection: SQLiteConnection,
+        conversationId: Uuid,
+        cache: StatementCache? = null,
+    ): Long? {
         val idText = conversationId.toString().lowercase()
-        return connection.prepare(
-            "SELECT MAX(end_seq) FROM episodes WHERE conversation_id = ?",
-        ).use { stmt ->
+        return connection.withCachedStatement(cache, SQL_LAST_EPISODE_END_SEQ) { stmt ->
             stmt.bindText(1, idText)
             if (stmt.step() && !stmt.isNull(0)) stmt.getLong(0) else null
         }
     }
 
-    fun upsertEpisode(connection: SQLiteConnection, row: ConversationEpisodeRow) {
-        connection.prepare(
-            """
-            INSERT INTO episodes (
-              conversation_id, episode_id, ordinal, start_node_id, end_node_id,
-              start_seq, end_seq, start_message_id, end_message_id, turn_count,
-              started_at, sealed_at, seal_reason, title, summary, distillation_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(conversation_id, episode_id) DO UPDATE SET
-              ordinal = excluded.ordinal,
-              start_node_id = excluded.start_node_id,
-              end_node_id = excluded.end_node_id,
-              start_seq = excluded.start_seq,
-              end_seq = excluded.end_seq,
-              start_message_id = excluded.start_message_id,
-              end_message_id = excluded.end_message_id,
-              turn_count = excluded.turn_count,
-              started_at = excluded.started_at,
-              sealed_at = excluded.sealed_at,
-              seal_reason = excluded.seal_reason,
-              title = excluded.title,
-              summary = excluded.summary,
-              distillation_status = excluded.distillation_status
-            """.trimIndent(),
-        ).use { stmt ->
+    fun upsertEpisode(
+        connection: SQLiteConnection,
+        row: ConversationEpisodeRow,
+        cache: StatementCache? = null,
+    ) {
+        connection.withCachedStatement(cache, SQL_UPSERT_EPISODE) { stmt ->
             stmt.bindText(1, row.conversationId.toString().lowercase())
             stmt.bindText(2, row.episodeId)
             stmt.bindInt(3, row.ordinal)
@@ -128,14 +173,9 @@ internal object ConversationEpisodeRows {
         title: String,
         summary: String,
         distillationStatus: String,
+        cache: StatementCache? = null,
     ) {
-        connection.prepare(
-            """
-            UPDATE episodes
-            SET title = ?, summary = ?, distillation_status = ?
-            WHERE conversation_id = ? AND episode_id = ?
-            """.trimIndent(),
-        ).use { stmt ->
+        connection.withCachedStatement(cache, SQL_UPDATE_EPISODE_DIGEST) { stmt ->
             stmt.bindText(1, title)
             stmt.bindText(2, summary)
             stmt.bindText(3, distillationStatus)
@@ -145,8 +185,12 @@ internal object ConversationEpisodeRows {
         }
     }
 
-    fun deleteEpisodes(connection: SQLiteConnection, conversationId: Uuid) {
-        connection.prepare("DELETE FROM episodes WHERE conversation_id = ?").use { stmt ->
+    fun deleteEpisodes(
+        connection: SQLiteConnection,
+        conversationId: Uuid,
+        cache: StatementCache? = null,
+    ) {
+        connection.withCachedStatement(cache, SQL_DELETE_EPISODES) { stmt ->
             stmt.bindText(1, conversationId.toString().lowercase())
             stmt.step()
         }
@@ -157,14 +201,11 @@ internal object ConversationEpisodeRows {
         connection: SQLiteConnection,
         conversationIdText: String,
         newSeqByNodeId: Map<String, Long>,
+        cache: StatementCache? = null,
     ) {
         if (newSeqByNodeId.isEmpty()) return
-        connection.prepare(
-            "UPDATE episodes SET start_seq = ? WHERE conversation_id = ? AND start_node_id = ?",
-        ).use { startStmt ->
-            connection.prepare(
-                "UPDATE episodes SET end_seq = ? WHERE conversation_id = ? AND end_node_id = ?",
-            ).use { endStmt ->
+        connection.withCachedStatement(cache, SQL_UPDATE_EPISODE_START_SEQ) { startStmt ->
+            connection.withCachedStatement(cache, SQL_UPDATE_EPISODE_END_SEQ) { endStmt ->
                 for ((nodeId, seq) in newSeqByNodeId) {
                     startStmt.reset()
                     startStmt.clearBindings()
@@ -189,14 +230,9 @@ internal object ConversationEpisodeRows {
         conversationId: Uuid,
         messageId: String,
         timestampMillis: Long,
+        cache: StatementCache? = null,
     ) {
-        connection.prepare(
-            """
-            INSERT INTO message_timestamps (conversation_id, message_id, ts)
-            VALUES (?, ?, ?)
-            ON CONFLICT(conversation_id, message_id) DO UPDATE SET ts = excluded.ts
-            """.trimIndent(),
-        ).use { stmt ->
+        connection.withCachedStatement(cache, SQL_UPSERT_TIMESTAMP) { stmt ->
             stmt.bindText(1, conversationId.toString().lowercase())
             stmt.bindText(2, messageId)
             stmt.bindLong(3, timestampMillis)
@@ -208,16 +244,11 @@ internal object ConversationEpisodeRows {
         connection: SQLiteConnection,
         conversationId: Uuid,
         entries: Map<String, Long>,
+        cache: StatementCache? = null,
     ) {
         if (entries.isEmpty()) return
         val idText = conversationId.toString().lowercase()
-        connection.prepare(
-            """
-            INSERT INTO message_timestamps (conversation_id, message_id, ts)
-            VALUES (?, ?, ?)
-            ON CONFLICT(conversation_id, message_id) DO UPDATE SET ts = excluded.ts
-            """.trimIndent(),
-        ).use { stmt ->
+        connection.withCachedStatement(cache, SQL_UPSERT_TIMESTAMP) { stmt ->
             for ((messageId, ts) in entries) {
                 stmt.reset()
                 stmt.clearBindings()
@@ -255,13 +286,30 @@ internal object ConversationEpisodeRows {
     fun readAllTimestamps(
         connection: SQLiteConnection,
         conversationId: Uuid,
+        cache: StatementCache? = null,
     ): Map<String, Long> {
         val idText = conversationId.toString().lowercase()
         val result = LinkedHashMap<String, Long>()
-        connection.prepare(
-            "SELECT message_id, ts FROM message_timestamps WHERE conversation_id = ?",
-        ).use { stmt ->
+        connection.withCachedStatement(cache, SQL_READ_ALL_TIMESTAMPS) { stmt ->
             stmt.bindText(1, idText)
+            while (stmt.step()) {
+                result[stmt.getText(0)] = stmt.getLong(1)
+            }
+        }
+        return result
+    }
+
+    fun readTimestampsInSeqRange(
+        connection: SQLiteConnection,
+        conversationId: Uuid,
+        fromSeq: Long,
+        cache: StatementCache? = null,
+    ): Map<String, Long> {
+        val idText = conversationId.toString().lowercase()
+        val result = LinkedHashMap<String, Long>()
+        connection.withCachedStatement(cache, SQL_READ_TIMESTAMPS_IN_SEQ_RANGE) { stmt ->
+            stmt.bindText(1, idText)
+            stmt.bindLong(2, fromSeq)
             while (stmt.step()) {
                 result[stmt.getText(0)] = stmt.getLong(1)
             }

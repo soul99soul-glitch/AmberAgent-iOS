@@ -130,23 +130,43 @@ fun extractNodeBlobNames(node: MessageNode, ownerConversationId: Uuid? = null): 
  * no meaningful memory.
  */
 @InternalConversationStorageApi
-class BlobRefMemo {
+class BlobRefMemo(private val maxEntries: Int = DEFAULT_MAX_ENTRIES) {
     class Entry(
         val ref: String,
         /** The file version whose bytes were verified against [ref]. */
         val validatedVersion: ConversationFileVersion?,
     )
 
-    private val buckets = HashMap<Long, MutableList<Pair<String, Entry>>>()
+    private class MemoKey(
+        val fingerprint: Long,
+        val url: String,
+    ) {
+        override fun hashCode(): Int = fingerprint.hashCode()
+        override fun equals(other: Any?): Boolean =
+            other is MemoKey && fingerprint == other.fingerprint && (url === other.url || url == other.url)
+    }
 
-    fun getEntry(url: String): Entry? =
-        buckets[fingerprint(url)]?.firstOrNull { it.first == url }?.second
+    private val entries = LinkedHashMap<MemoKey, Entry>()
+
+    val size: Int get() = entries.size
+
+    fun getEntry(url: String): Entry? {
+        val key = MemoKey(fingerprint(url), url)
+        val entry = entries.remove(key) ?: return null
+        entries[key] = entry
+        return entry
+    }
 
     fun put(url: String, ref: String, validatedVersion: ConversationFileVersion? = null) {
-        val bucket = buckets.getOrPut(fingerprint(url)) { ArrayList(1) }
-        val index = bucket.indexOfFirst { it.first == url }
-        val entry = url to Entry(ref, validatedVersion)
-        if (index < 0) bucket += entry else bucket[index] = entry
+        if (maxEntries <= 0) return
+        val key = MemoKey(fingerprint(url), url)
+        entries.remove(key)
+        entries[key] = Entry(ref, validatedVersion)
+        val iterator = entries.entries.iterator()
+        while (entries.size > maxEntries && iterator.hasNext()) {
+            iterator.next()
+            iterator.remove()
+        }
     }
 
     private fun fingerprint(value: String): Long {
@@ -159,6 +179,10 @@ class BlobRefMemo {
             index += step
         }
         return hash * 31 + value[value.length - 1].code
+    }
+
+    companion object {
+        const val DEFAULT_MAX_ENTRIES = 16
     }
 }
 
@@ -186,6 +210,13 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
         val forDisk: MessageNode,
         val referenced: Set<String>,
         val containsPlaceholder: Boolean,
+        /**
+         * False when the input `node` is already in exact lazy-hydrated form for `conversationId`
+         * (no inline->blob externalization, no placeholder/marker edits, and every `amber-blob://`
+         * ref is already qualified for this conversation), allowing callers to keep the original
+         * `node` reference without re-allocating via [hydrateLazyNode].
+         */
+        val needsLazyRehydration: Boolean = true,
     )
 
     class ResolvedNode(
@@ -254,6 +285,7 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
         val directory = blobDirectory(conversationId)
         val referenced = mutableSetOf<String>()
         var containsPlaceholder = false
+        var needsLazyRehydration = false
         val knownPlaceholders = placeholderRefs[conversationId]
 
         data class BlobValidation(
@@ -282,6 +314,7 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
             val missingRef = part.metadata?.get(MISSING_BLOB_METADATA_KEY)
                 ?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
             if (missingRef != null) {
+                needsLazyRehydration = true
                 val metadataWithoutMarker = part.metadata
                     ?.let { JsonObject(it - MISSING_BLOB_METADATA_KEY) }
                     ?.takeIf { it.isNotEmpty() }
@@ -296,12 +329,16 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
             if (url == MISSING_BLOB_PLACEHOLDER_URL) {
                 // Placeholder rebuilt without metadata: recover the reference by position.
                 containsPlaceholder = true
+                needsLazyRehydration = true
                 val ref = knownPlaceholders?.get(position) ?: return part
                 return keepReference(part, ref, part.metadata)
             }
             if (url.startsWith(BLOB_URL_SCHEME)) {
                 val parsed = parseBlobRef(url) ?: return part
                 val canonicalRef = BLOB_URL_SCHEME + parsed.blobName
+                if (parsed.conversationId != conversationId) {
+                    needsLazyRehydration = true
+                }
                 if (parsed.conversationId != null && parsed.conversationId != conversationId) {
                     // Forked or copied from another conversation: copy blob into this conversation's directory.
                     val sourceFile = blobDirectory(parsed.conversationId).child(parsed.blobName)
@@ -344,6 +381,7 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
                 if (validation.matches || writeBlob(file, url) != null) {
                     memo.put(url, knownRef, if (validation.matches) validation.version else file.fileVersion())
                     referenced += name
+                    needsLazyRehydration = true
                     return part.copy(url = knownRef)
                 }
                 return part
@@ -368,6 +406,7 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
             val ref = BLOB_URL_SCHEME + name
             memo.put(url, ref, file.fileVersion())
             referenced += name
+            needsLazyRehydration = true
             return part.copy(url = ref)
         }
 
@@ -383,7 +422,7 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
         }
 
         val forDisk = node.mapNodeParts(::externalizePart)
-        return PreparedNode(forDisk, referenced, containsPlaceholder)
+        return PreparedNode(forDisk, referenced, containsPlaceholder, needsLazyRehydration)
     }
 
     /** Re-writes a blob from a data URL whose reference was memoized but whose file vanished. */

@@ -151,6 +151,9 @@ data class Conversation(
         )
     }
 
+    fun withUpdatedAt(updateAt: Instant): Conversation =
+        if (this.updateAt == updateAt) this else copy(updateAt = updateAt)
+
     companion object {
         fun ofId(
             id: Uuid,

@@ -2,6 +2,7 @@ package app.amber.core.storage.conversation.sqlite
 
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import androidx.sqlite.execSQL
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.utils.JsonInstant
@@ -60,11 +61,79 @@ data class MessageSearchHit(
     val text: String,
 )
 
+/** Diagnostic snapshot of in-memory LRU and statement caches (for tests). */
+internal data class SqliteCacheStats(
+    val writeCacheConversations: Int,
+    val writeCacheNodeCount: Int,
+    val blobMemoConversations: Int,
+    val blobMemoEntryCount: Int,
+    val hotWindowEntries: Int,
+    val hasSummariesCache: Boolean,
+    val writerStatementCount: Int,
+    val readerStatementCount: Int,
+)
+
+/** Bounded insertion-order LRU map for KMP commonMain. */
+internal class LruMap<K, V>(private val maxSize: Int) {
+    private val map = LinkedHashMap<K, V>()
+
+    val size: Int get() = map.size
+
+    operator fun get(key: K): V? {
+        val value = map.remove(key) ?: return null
+        map[key] = value
+        return value
+    }
+
+    fun peek(key: K): V? = map[key]
+
+    operator fun set(key: K, value: V) {
+        if (maxSize <= 0) return
+        map.remove(key)
+        map[key] = value
+        trim()
+    }
+
+    fun getOrPut(key: K, defaultValue: () -> V): V {
+        get(key)?.let { return it }
+        val created = defaultValue()
+        set(key, created)
+        return created
+    }
+
+    fun remove(key: K): V? = map.remove(key)
+
+    fun removeWhere(predicate: (K) -> Boolean) {
+        val iterator = map.keys.iterator()
+        while (iterator.hasNext()) {
+            if (predicate(iterator.next())) {
+                iterator.remove()
+            }
+        }
+    }
+
+    fun clear() {
+        map.clear()
+    }
+
+    fun snapshot(): Map<K, V> = HashMap(map)
+
+    private fun trim() {
+        val iterator = map.entries.iterator()
+        while (map.size > maxSize && iterator.hasNext()) {
+            iterator.next()
+            iterator.remove()
+        }
+    }
+}
+
 /**
- * SQLite WAL implementation of [ConversationStorageInterface] (§2.1–§2.6).
+ * SQLite WAL implementation of [ConversationStorageInterface] (§2.1–§2.6, Schema v2).
  *
  * - File: `{baseDir}/amber-conversations.db` (+ `-wal` / `-shm`)
  * - One process-wide dual-connection pool per DB path (serialized writer + serialized reader)
+ * - Per-connection PreparedStatement caching, bounded 3-conv/500-node write cache & 2-entry hot-window LRU
+ * - External Content FTS5 + targeted v2 indexes + zero-JSON-decode query APIs
  * - Row-level diff writes via [saveWindow] (O(changed rows))
  * - Zero-loss, resumable legacy JSON migration on first access (never deletes/moves old JSONs)
  */
@@ -128,6 +197,8 @@ class SqliteConversationStorage(
                 val outcome = LegacyJsonMigration.run(
                     connection = pool.writer,
                     baseDir = baseDir,
+                    isFts5Available = pool.isFts5Available,
+                    statements = pool.writerStatements,
                     onProgress = migrationProgress,
                     beforeFileCommitForTesting = beforeLegacyFileCommitForTesting,
                     failVerificationForTesting = failLegacyVerificationForTesting,
@@ -150,6 +221,7 @@ class SqliteConversationStorage(
                     failedSummary
                 }
             }
+            pool.invalidateSummariesAndHotWindows()
             if (fallbackDetail != null) {
                 onMigrationFallback?.invoke(fallbackDetail)
             }
@@ -171,10 +243,15 @@ class SqliteConversationStorage(
     override suspend fun listSummaries(): List<ConversationSummary> {
         val pool = ensureReady()
         pool.fallbackLegacyStorage?.let { return it.listSummaries() }
+        pool.getCachedSummaries()?.let { return it }
         return pool.readerMutex.withLock {
-            withContext(Dispatchers.Default) {
-                readSummaries(pool.reader, kindFilter = ConversationSqlSchema.KIND_MAIN)
+            pool.getCachedSummaries()?.let { return@withLock it }
+            val epochBefore = pool.currentWriteEpoch()
+            val summaries = withContext(Dispatchers.Default) {
+                readSummaries(pool.reader, pool.readerStatements, kindFilter = ConversationSqlSchema.KIND_MAIN)
             }
+            pool.putCachedSummariesIfEpochMatches(epochBefore, summaries)
+            summaries
         }
     }
 
@@ -185,7 +262,11 @@ class SqliteConversationStorage(
         return pool.readerMutex.withLock {
             withContext(Dispatchers.Default) {
                 val disk = inReadTransaction(pool.reader) {
-                    SqliteRowCodec.readFullConversationDiskForm(pool.reader, id.toString().lowercase())
+                    SqliteRowCodec.readFullConversationDiskForm(
+                        pool.reader,
+                        id.toString().lowercase(),
+                        pool.readerStatements,
+                    )
                 } ?: return@withContext null
                 hydrateConversation(disk)
             }
@@ -202,7 +283,7 @@ class SqliteConversationStorage(
         val pool = ensureReady()
         requireWritable(pool)
         pool.writerMutex.withLock {
-            withContext(Dispatchers.Default) {
+            val importedIds: List<String> = withContext(Dispatchers.Default) {
                 val validated = serializedConversations.mapIndexed { index, text ->
                     runCatching {
                         JsonInstant.decodeFromString<Conversation>(text)
@@ -214,7 +295,7 @@ class SqliteConversationStorage(
                     }
                 }
                 val lastById = validated.associateBy { it.id }
-                if (lastById.isEmpty()) return@withContext
+                if (lastById.isEmpty()) return@withContext emptyList()
 
                 // Externalize all blobs durably before mutating the database.
                 // Imports never prune blobs so a rolled-back transaction leaves existing blobs intact.
@@ -226,7 +307,12 @@ class SqliteConversationStorage(
                     for ((id, prepared) in preparedById) {
                         val convIdText = id.toString().lowercase()
                         val diskConv = prepared.forDisk.copy(newConversation = false)
-                        SqliteRowCodec.deleteConversationRows(pool.writer, convIdText)
+                        SqliteRowCodec.deleteConversationRows(
+                            connection = pool.writer,
+                            conversationIdText = convIdText,
+                            isFts5Available = pool.isFts5Available,
+                            cache = pool.writerStatements,
+                        )
                         val headerJson = SqliteRowCodec.encodeHeader(diskConv)
                         val nextSeq = diskConv.messageNodes.size.toLong() * ConversationSqlSchema.SEQ_STRIDE
                         var hasImageGen = false
@@ -240,6 +326,7 @@ class SqliteConversationStorage(
                             kind = ConversationSqlSchema.KIND_MAIN,
                             parentConversationId = null,
                             nextSeq = nextSeq,
+                            cache = pool.writerStatements,
                         )
                         diskConv.messageNodes.forEachIndexed { nodeIndex, node ->
                             val seq = nodeIndex.toLong() * ConversationSqlSchema.SEQ_STRIDE
@@ -249,7 +336,7 @@ class SqliteConversationStorage(
                             val searchText = ConversationSearchText.extract(node)
                             val nodeHasImageGen = SqliteRowCodec.hasImageGenerationTool(node)
                             if (nodeHasImageGen) hasImageGen = true
-                            SqliteRowCodec.upsertMessageRow(
+                            SqliteRowCodec.upsertMessageRowWithFts(
                                 connection = pool.writer,
                                 conversationIdText = convIdText,
                                 node = node,
@@ -257,29 +344,33 @@ class SqliteConversationStorage(
                                 nodeJson = nodeJson,
                                 contentHash = contentHash,
                                 hasImageGen = nodeHasImageGen,
+                                searchText = searchText,
+                                isFts5Available = pool.isFts5Available,
+                                rowMayAlreadyExist = false,
+                                cache = pool.writerStatements,
                             )
                             SqliteRowCodec.replaceMessageAuxiliaryRows(
                                 connection = pool.writer,
                                 conversationIdText = convIdText,
                                 node = node,
                                 blobNames = blobNames,
-                                searchText = searchText,
+                                deleteExisting = false,
+                                cache = pool.writerStatements,
                             )
                         }
                         if (hasImageGen) {
-                            pool.writer.prepare(
-                                "UPDATE conversations SET has_image_generation_tool = 1 WHERE id = ?",
-                            ).use { stmt ->
+                            pool.writerStatements.use(SQL_SET_CONV_HAS_IMAGE_GEN) { stmt ->
                                 stmt.bindText(1, convIdText)
                                 stmt.step()
                             }
                         }
                     }
                 }
+                preparedById.keys.map { it.toString().lowercase() }
+            }
 
-                for (id in preparedById.keys) {
-                    pool.invalidateCache(id.toString().lowercase())
-                }
+            if (importedIds.isNotEmpty()) {
+                pool.invalidateConversationsFully(importedIds)
             }
         }
     }
@@ -289,35 +380,47 @@ class SqliteConversationStorage(
         val pool = ensureReady()
         requireWritable(pool)
         pool.writerMutex.withLock {
-            withContext(Dispatchers.Default) {
-                val idText = id.toString().lowercase()
-                val childLineIds = mutableListOf<Uuid>()
+            val idText = id.toString().lowercase()
+            val childLineIds = withContext(Dispatchers.Default) {
+                val children = mutableListOf<Uuid>()
                 inImmediateTransaction(pool.writer) {
                     // Cascade delete any execution lines owned by this conversation (§2.3 / §2.7).
-                    pool.writer.prepare(
-                        "SELECT id FROM conversations WHERE parent_conversation_id = ? AND kind = ?",
-                    ).use { stmt ->
+                    pool.writerStatements.use(SQL_SELECT_CHILD_EXECUTION_LINE_IDS) { stmt ->
                         stmt.bindText(1, idText)
                         stmt.bindText(2, ConversationSqlSchema.KIND_EXECUTION_LINE)
                         while (stmt.step()) {
-                            runCatching { Uuid.parse(stmt.getText(0)) }.getOrNull()?.let { childLineIds += it }
+                            runCatching { Uuid.parse(stmt.getText(0)) }.getOrNull()?.let { children += it }
                         }
                     }
-                    for (childId in childLineIds) {
-                        SqliteRowCodec.deleteConversationRows(pool.writer, childId.toString().lowercase())
+                    for (childId in children) {
+                        SqliteRowCodec.deleteConversationRows(
+                            connection = pool.writer,
+                            conversationIdText = childId.toString().lowercase(),
+                            isFts5Available = pool.isFts5Available,
+                            cache = pool.writerStatements,
+                        )
                     }
-                    SqliteRowCodec.deleteConversationRows(pool.writer, idText)
+                    SqliteRowCodec.deleteConversationRows(
+                        connection = pool.writer,
+                        conversationIdText = idText,
+                        isFts5Available = pool.isFts5Available,
+                        cache = pool.writerStatements,
+                    )
                 }
-                pool.invalidateCache(idText)
-                for (childId in childLineIds) {
-                    pool.invalidateCache(childId.toString().lowercase())
+                for (childId in children) {
                     runCatching { blobCodec.deleteAll(childId) }
                 }
                 // The frozen JSON still owns its attachments for read-only recovery.
                 if (!baseDir.child("$idText.json").exists()) {
                     runCatching { blobCodec.deleteAll(id) }
                 }
+                children
             }
+            val idsToInvalidate = buildList(childLineIds.size + 1) {
+                add(idText)
+                for (childId in childLineIds) add(childId.toString().lowercase())
+            }
+            pool.invalidateConversationsFully(idsToInvalidate)
         }
     }
 
@@ -326,17 +429,22 @@ class SqliteConversationStorage(
         val pool = ensureReady()
         requireWritable(pool)
         pool.writerMutex.withLock {
-            withContext(Dispatchers.Default) {
-                val idText = id.toString().lowercase()
+            val idText = id.toString().lowercase()
+            val updated = withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
-                    val header = SqliteRowCodec.readHeader(pool.writer, idText) ?: return@inImmediateTransaction
-                    val updated = header.copy(
+                    val header = SqliteRowCodec.readHeader(pool.writer, idText, pool.writerStatements)
+                        ?: return@inImmediateTransaction false
+                    val nextHeader = header.copy(
                         title = title ?: header.title,
                         isPinned = isPinned ?: header.isPinned,
                     )
-                    updateHeaderColumns(pool.writer, idText, updated)
+                    updateHeaderColumns(pool.writer, pool.writerStatements, idText, nextHeader)
+                    true
                 }
-                pool.invalidateCache(idText)
+            }
+            if (updated) {
+                // Preserve writeCache & blobMemos; only header/summary/hot-window changed.
+                pool.invalidateMetadataMutation(idText)
             }
         }
     }
@@ -350,17 +458,20 @@ class SqliteConversationStorage(
         val pool = ensureReady()
         requireWritable(pool)
         return pool.writerMutex.withLock {
-            withContext(Dispatchers.Default) {
-                val idText = id.toString().lowercase()
-                val updated = inImmediateTransaction(pool.writer) {
-                    val header = SqliteRowCodec.readHeader(pool.writer, idText) ?: return@inImmediateTransaction false
+            val idText = id.toString().lowercase()
+            val updated = withContext(Dispatchers.Default) {
+                inImmediateTransaction(pool.writer) {
+                    val header = SqliteRowCodec.readHeader(pool.writer, idText, pool.writerStatements)
+                        ?: return@inImmediateTransaction false
                     if (header.title != expectedTitle) return@inImmediateTransaction false
-                    updateHeaderColumns(pool.writer, idText, header.copy(title = title))
+                    updateHeaderColumns(pool.writer, pool.writerStatements, idText, header.copy(title = title))
                     true
                 }
-                if (updated) pool.invalidateCache(idText)
-                updated
             }
+            if (updated) {
+                pool.invalidateMetadataMutation(idText)
+            }
+            updated
         }
     }
 
@@ -369,10 +480,11 @@ class SqliteConversationStorage(
         val pool = ensureReady()
         requireWritable(pool)
         return pool.writerMutex.withLock {
-            withContext(Dispatchers.Default) {
-                val idText = id.toString().lowercase()
-                val changed = inImmediateTransaction(pool.writer) {
-                    val header = SqliteRowCodec.readHeader(pool.writer, idText) ?: return@inImmediateTransaction false
+            val idText = id.toString().lowercase()
+            val changed = withContext(Dispatchers.Default) {
+                inImmediateTransaction(pool.writer) {
+                    val header = SqliteRowCodec.readHeader(pool.writer, idText, pool.writerStatements)
+                        ?: return@inImmediateTransaction false
                     if (memoryMode == ConversationMemoryMode.POLLUTED
                         && header.memoryMode == ConversationMemoryMode.POLLUTED
                     ) {
@@ -384,12 +496,14 @@ class SqliteConversationStorage(
                             && header.memoryMode == ConversationMemoryMode.POLLUTED -> return@inImmediateTransaction false
                         else -> memoryMode
                     }
-                    updateHeaderColumns(pool.writer, idText, header.copy(memoryMode = effective))
+                    updateHeaderColumns(pool.writer, pool.writerStatements, idText, header.copy(memoryMode = effective))
                     true
                 }
-                if (changed) pool.invalidateCache(idText)
-                changed
             }
+            if (changed) {
+                pool.invalidateMetadataMutation(idText)
+            }
+            changed
         }
     }
 
@@ -411,32 +525,48 @@ class SqliteConversationStorage(
                 totalNodeCount = full.messageNodes.size,
             )
         }
+        val idText = id.toString().lowercase()
+        val effectiveMinTail = minTail.coerceAtLeast(1)
+        val effectiveHardCap = hardCap.coerceAtLeast(1)
+        val cacheKey = HotWindowCacheKey(idText, effectiveMinTail, effectiveHardCap, lazyBlobHydration)
+
+        pool.getCachedHotWindow(cacheKey)?.let { return it }
+
         return pool.readerMutex.withLock {
-            withContext(Dispatchers.Default) {
-                val idText = id.toString().lowercase()
+            pool.getCachedHotWindow(cacheKey)?.let { return@withLock it }
+            val epochBefore = pool.currentWriteEpoch()
+
+            data class HotWindowLoadResult(
+                val window: ConversationWindow,
+                val warmEntries: List<Pair<String, CachedNodeWrite>>,
+                val cacheableWindow: Boolean,
+            )
+
+            val loaded: HotWindowLoadResult = withContext(Dispatchers.Default) {
                 inReadTransaction(pool.reader) {
-                    val row = readConversationMetaRow(pool.reader, idText) ?: return@inReadTransaction null
+                    val row = readConversationMetaRow(pool.reader, pool.readerStatements, idText)
+                        ?: return@inReadTransaction null
                     val header = row.header
                     val isExecutionLine = row.kind == ConversationSqlSchema.KIND_EXECUTION_LINE
-                    val totalNodeCount = countMessages(pool.reader, idText)
+                    val totalNodeCount = countMessages(pool.reader, pool.readerStatements, idText)
                     if (totalNodeCount == 0) {
-                        return@inReadTransaction ConversationWindow(
+                        val emptyWindow = ConversationWindow(
                             conversation = header.copy(messageNodes = emptyList(), newConversation = false),
                             windowStartSeq = Long.MIN_VALUE,
                             hasOlder = false,
                             totalNodeCount = 0,
                             isExecutionLine = isExecutionLine,
                         )
+                        return@inReadTransaction HotWindowLoadResult(
+                            window = emptyWindow,
+                            warmEntries = emptyList(),
+                            cacheableWindow = true,
+                        )
                     }
-
-                    val effectiveMinTail = minTail.coerceAtLeast(1)
-                    val effectiveHardCap = hardCap.coerceAtLeast(1)
 
                     // Tail start seq (smallest seq among the last minTail nodes)
                     var tailStartSeq = Long.MIN_VALUE
-                    pool.reader.prepare(
-                        "SELECT seq FROM messages WHERE conversation_id = ? ORDER BY seq DESC LIMIT ?",
-                    ).use { stmt ->
+                    pool.readerStatements.use(SQL_SELECT_TAIL_SEQS) { stmt ->
                         stmt.bindText(1, idText)
                         stmt.bindInt(2, effectiveMinTail)
                         while (stmt.step()) {
@@ -445,11 +575,13 @@ class SqliteConversationStorage(
                     }
 
                     // Current Episode start seq = first message with seq > last episode's end_seq
-                    val lastEpisodeEndSeq = ConversationEpisodeRows.lastEpisodeEndSeq(pool.reader, id)
+                    val lastEpisodeEndSeq = ConversationEpisodeRows.lastEpisodeEndSeq(
+                        pool.reader,
+                        id,
+                        pool.readerStatements,
+                    )
                     val episodeStartSeq: Long? = if (lastEpisodeEndSeq != null) {
-                        pool.reader.prepare(
-                            "SELECT MIN(seq) FROM messages WHERE conversation_id = ? AND seq > ?",
-                        ).use { stmt ->
+                        pool.readerStatements.use(SQL_SELECT_MIN_SEQ_AFTER) { stmt ->
                             stmt.bindText(1, idText)
                             stmt.bindLong(2, lastEpisodeEndSeq)
                             if (stmt.step() && !stmt.isNull(0)) stmt.getLong(0) else null
@@ -462,50 +594,74 @@ class SqliteConversationStorage(
                         tailStartSeq
                     }
 
-                    // Load rows >= candidateStartSeq capped to the latest hardCap rows.
-                    val windowRows = ArrayList<Pair<Long, MessageNode>>()
-                    pool.reader.prepare(
-                        """
-                        SELECT seq, node_json FROM (
-                          SELECT seq, node_json
-                          FROM messages
-                          WHERE conversation_id = ? AND seq >= ?
-                          ORDER BY seq DESC
-                          LIMIT ?
-                        ) ORDER BY seq ASC
-                        """.trimIndent(),
-                    ).use { stmt ->
+                    // Load rows >= candidateStartSeq capped to the latest hardCap rows, including content_hash for writeCache warmup.
+                    val hydratedNodes = ArrayList<MessageNode>()
+                    val warmEntries = ArrayList<Pair<String, CachedNodeWrite>>()
+                    var actualStartSeq = Long.MIN_VALUE
+                    var anyResolvedDiskRefs = false
+                    var anyResolveFailures = false
+
+                    pool.readerStatements.use(SQL_LOAD_HOT_WINDOW_ROWS) { stmt ->
                         stmt.bindText(1, idText)
                         stmt.bindLong(2, candidateStartSeq)
                         stmt.bindInt(3, effectiveHardCap)
                         while (stmt.step()) {
-                            val seq = stmt.getLong(0)
-                            val node = JsonInstant.decodeFromString<MessageNode>(stmt.getText(1))
-                            windowRows += seq to node
+                            val nodeId = stmt.getText(0)
+                            val seq = stmt.getLong(1)
+                            val diskNode = JsonInstant.decodeFromString<MessageNode>(stmt.getText(2))
+                            val contentHash = stmt.getText(3)
+                            if (actualStartSeq == Long.MIN_VALUE) {
+                                actualStartSeq = seq
+                            }
+                            if (lazyBlobHydration) {
+                                val hydratedNode = blobCodec.hydrateLazyNode(id, diskNode)
+                                hydratedNodes += hydratedNode
+                                warmEntries += nodeId to CachedNodeWrite(hydratedNode, seq, contentHash)
+                            } else {
+                                val resolved = blobCodec.resolveNode(id, diskNode)
+                                hydratedNodes += resolved.node
+                                if (resolved.diskRefs.isNotEmpty()) anyResolvedDiskRefs = true
+                                if (resolved.hadFailures) {
+                                    anyResolveFailures = true
+                                } else {
+                                    warmEntries += nodeId to CachedNodeWrite(resolved.node, seq, contentHash)
+                                }
+                            }
                         }
                     }
 
-                    val actualStartSeq = windowRows.firstOrNull()?.first ?: Long.MIN_VALUE
-                    val hasOlder = if (windowRows.isEmpty()) {
+                    val hasOlder = if (hydratedNodes.isEmpty()) {
                         false
                     } else {
-                        hasMessagesBefore(pool.reader, idText, actualStartSeq)
+                        hasMessagesBefore(pool.reader, pool.readerStatements, idText, actualStartSeq)
                     }
 
-                    val diskConv = header.copy(
-                        messageNodes = windowRows.map { it.second },
-                        newConversation = false,
-                    )
-                    val hydrated = hydrateConversation(diskConv)
-                    ConversationWindow(
-                        conversation = hydrated,
+                    val window = ConversationWindow(
+                        conversation = header.copy(
+                            messageNodes = hydratedNodes,
+                            newConversation = false,
+                        ),
                         windowStartSeq = actualStartSeq,
                         hasOlder = hasOlder,
                         totalNodeCount = totalNodeCount,
                         isExecutionLine = isExecutionLine,
                     )
+                    HotWindowLoadResult(
+                        window = window,
+                        warmEntries = warmEntries,
+                        cacheableWindow = lazyBlobHydration || (!anyResolvedDiskRefs && !anyResolveFailures),
+                    )
                 }
-            }
+            } ?: return@withLock null
+
+            pool.recordHotWindowRead(
+                expectedEpoch = epochBefore,
+                conversationIdText = idText,
+                cacheKey = cacheKey,
+                window = if (loaded.cacheableWindow) loaded.window else null,
+                warmEntries = loaded.warmEntries,
+            )
+            loaded.window
         }
     }
 
@@ -520,37 +676,59 @@ class SqliteConversationStorage(
             return NodePage(emptyList(), firstSeq = Long.MIN_VALUE, hasOlder = false)
         }
         return pool.readerMutex.withLock {
-            withContext(Dispatchers.Default) {
-                val idText = id.toString().lowercase()
-                val rows = ArrayList<Pair<Long, MessageNode>>()
-                pool.reader.prepare(
-                    """
-                    SELECT seq, node_json FROM (
-                      SELECT seq, node_json
-                      FROM messages
-                      WHERE conversation_id = ? AND seq < ?
-                      ORDER BY seq DESC
-                      LIMIT ?
-                    ) ORDER BY seq ASC
-                    """.trimIndent(),
-                ).use { stmt ->
+            val epochBefore = pool.currentWriteEpoch()
+            val idText = id.toString().lowercase()
+
+            data class OlderLoadResult(
+                val page: NodePage,
+                val warmEntries: List<Pair<String, CachedNodeWrite>>,
+            )
+
+            val loaded = withContext(Dispatchers.Default) {
+                val nodes = ArrayList<MessageNode>()
+                val warmEntries = ArrayList<Pair<String, CachedNodeWrite>>()
+                var firstSeq = Long.MIN_VALUE
+
+                pool.readerStatements.use(SQL_LOAD_OLDER_NODES) { stmt ->
                     stmt.bindText(1, idText)
                     stmt.bindLong(2, beforeSeq)
                     stmt.bindInt(3, limit)
                     while (stmt.step()) {
-                        val seq = stmt.getLong(0)
-                        val node = JsonInstant.decodeFromString<MessageNode>(stmt.getText(1))
-                        rows += seq to hydrateNode(id, node)
+                        val nodeId = stmt.getText(0)
+                        val seq = stmt.getLong(1)
+                        val diskNode = JsonInstant.decodeFromString<MessageNode>(stmt.getText(2))
+                        val contentHash = stmt.getText(3)
+                        if (firstSeq == Long.MIN_VALUE) {
+                            firstSeq = seq
+                        }
+                        if (lazyBlobHydration) {
+                            val hydratedNode = blobCodec.hydrateLazyNode(id, diskNode)
+                            nodes += hydratedNode
+                            warmEntries += nodeId to CachedNodeWrite(hydratedNode, seq, contentHash)
+                        } else {
+                            val resolved = blobCodec.resolveNode(id, diskNode)
+                            nodes += resolved.node
+                            if (!resolved.hadFailures) {
+                                warmEntries += nodeId to CachedNodeWrite(resolved.node, seq, contentHash)
+                            }
+                        }
                     }
                 }
-                val firstSeq = rows.firstOrNull()?.first ?: Long.MIN_VALUE
-                val hasOlder = if (rows.isEmpty()) false else hasMessagesBefore(pool.reader, idText, firstSeq)
-                NodePage(
-                    nodes = rows.map { it.second },
-                    firstSeq = firstSeq,
-                    hasOlder = hasOlder,
+                val hasOlder = if (nodes.isEmpty()) {
+                    false
+                } else {
+                    hasMessagesBefore(pool.reader, pool.readerStatements, idText, firstSeq)
+                }
+                OlderLoadResult(
+                    page = NodePage(nodes = nodes, firstSeq = firstSeq, hasOlder = hasOlder),
+                    warmEntries = warmEntries,
                 )
             }
+
+            if (loaded.warmEntries.isNotEmpty()) {
+                pool.warmWriteCacheIfEpochMatches(epochBefore, idText, loaded.warmEntries)
+            }
+            loaded.page
         }
     }
 
@@ -562,265 +740,306 @@ class SqliteConversationStorage(
         val pool = ensureReady()
         requireWritable(pool)
         return pool.writerMutex.withLock {
-            withContext(Dispatchers.Default) {
-                saveWindowLocked(pool, conversation, windowStartSeq)
-            }
+            saveWindowLocked(pool, conversation, windowStartSeq)
         }
     }
 
-    private fun saveWindowLocked(
+    private suspend fun saveWindowLocked(
         pool: DbPool,
         incoming: Conversation,
         windowStartSeq: Long,
     ): ConversationWindow {
         val id = incoming.id
         val idText = id.toString().lowercase()
-        val blobCandidates = mutableSetOf<String>()
-        var anyPlaceholder = false
-        val previousMemo = pool.blobMemos[idText]
+        val (writeCacheSnapshot, previousMemo) = pool.readWriteCacheAndMemo(idText)
         val nextMemo = previousMemo ?: BlobRefMemo()
-        val writeCache = pool.writeCacheFor(idText)
 
-        var returnedNodes: List<MessageNode> = emptyList()
-        var mergedConversation: Conversation = incoming
-        var newWindowStartSeq = Long.MIN_VALUE
-        var hasOlder = false
-        var isExecutionLine = false
-        var totalNodeCount = 0
-        var deletedNodeIds: List<String> = emptyList()
-        val pendingCacheUpdates = HashMap<String, CachedNodeWrite>()
-        val cacheDrops = mutableSetOf<String>()
+        data class SaveOutcome(
+            val window: ConversationWindow,
+            val deletedNodeIds: List<String>,
+            val cacheDrops: Set<String>,
+            val pendingCacheUpdates: Map<String, CachedNodeWrite>,
+        )
 
-        inImmediateTransaction(pool.writer) {
-            val existingRow = readConversationMetaRow(pool.writer, idText)
-            mergedConversation = if (existingRow != null) {
-                mergeMessageWriteWithExistingMetadata(incoming, existingRow.header)
-            } else {
-                incoming
-            }
-            val kind = existingRow?.kind ?: ConversationSqlSchema.KIND_MAIN
-            isExecutionLine = kind == ConversationSqlSchema.KIND_EXECUTION_LINE
-            val parentId = existingRow?.parentConversationId
-            val currentNextSeq = existingRow?.nextSeq ?: 0L
+        val outcome = withContext(Dispatchers.Default) {
+            val blobCandidates = mutableSetOf<String>()
+            var anyPlaceholder = false
+            var returnedNodes: List<MessageNode> = emptyList()
+            var mergedConversation: Conversation = incoming
+            var newWindowStartSeq = Long.MIN_VALUE
+            var hasOlder = false
+            var isExecutionLine = false
+            var totalNodeCount = 0
+            var deletedNodeIds: List<String> = emptyList()
+            val pendingCacheUpdates = LinkedHashMap<String, CachedNodeWrite>()
+            val cacheDrops = mutableSetOf<String>()
 
-            // Step 1: Read existing rows in window (seq >= windowStartSeq)
-            val existingWindowRows = LinkedHashMap<String, ExistingNodeMeta>()
-            pool.writer.prepare(
-                "SELECT node_id, seq, content_hash FROM messages WHERE conversation_id = ? AND seq >= ? ORDER BY seq ASC",
-            ).use { stmt ->
-                stmt.bindText(1, idText)
-                stmt.bindLong(2, windowStartSeq)
-                while (stmt.step()) {
-                    val nodeId = stmt.getText(0)
-                    existingWindowRows[nodeId] = ExistingNodeMeta(
-                        nodeId = nodeId,
-                        seq = stmt.getLong(1),
-                        contentHash = stmt.getText(2),
+            inImmediateTransaction(pool.writer) {
+                val existingRow = readConversationMetaRow(pool.writer, pool.writerStatements, idText)
+                mergedConversation = if (existingRow != null) {
+                    mergeMessageWriteWithExistingMetadata(incoming, existingRow.header)
+                } else {
+                    incoming
+                }
+                val kind = existingRow?.kind ?: ConversationSqlSchema.KIND_MAIN
+                isExecutionLine = kind == ConversationSqlSchema.KIND_EXECUTION_LINE
+                val parentId = existingRow?.parentConversationId
+                val currentNextSeq = existingRow?.nextSeq ?: 0L
+
+                // Step 1: Read existing rows in window (seq >= windowStartSeq)
+                val existingWindowRows = LinkedHashMap<String, ExistingNodeMeta>()
+                pool.writerStatements.use(SQL_SELECT_EXISTING_WINDOW_ROWS) { stmt ->
+                    stmt.bindText(1, idText)
+                    stmt.bindLong(2, windowStartSeq)
+                    while (stmt.step()) {
+                        val nodeId = stmt.getText(0)
+                        existingWindowRows[nodeId] = ExistingNodeMeta(
+                            nodeId = nodeId,
+                            seq = stmt.getLong(1),
+                            contentHash = stmt.getText(2),
+                        )
+                    }
+                }
+
+                val incomingNodes = mergedConversation.messageNodes
+                val incomingNodeIds = incomingNodes.map { it.id.toString().lowercase() }
+                val incomingIdSet = incomingNodeIds.toHashSet()
+                if (incomingIdSet.size != incomingNodeIds.size) {
+                    throw ConversationStorageException("Duplicate MessageNode id in saveWindow for $id")
+                }
+
+                // Step 2: Stale window guard (§2.4 step 2)
+                if (windowStartSeq > Long.MIN_VALUE && incomingNodeIds.isNotEmpty()) {
+                    val unknownInWindow = incomingNodeIds.filter { it !in existingWindowRows }
+                    if (unknownInWindow.isNotEmpty()
+                        && anyNodeExistsBeforeSeq(pool.writer, idText, windowStartSeq, unknownInWindow)
+                    ) {
+                        throw ConversationStorageException("stale window")
+                    }
+                }
+
+                // Ensure parent row exists in `conversations` before inserting child rows (FK constraint).
+                if (existingRow == null) {
+                    SqliteRowCodec.upsertConversationRow(
+                        connection = pool.writer,
+                        conversation = mergedConversation,
+                        headerJson = SqliteRowCodec.encodeHeader(mergedConversation),
+                        messageCount = 0,
+                        hasImageGen = false,
+                        kind = kind,
+                        parentConversationId = parentId,
+                        nextSeq = 0L,
+                        cache = pool.writerStatements,
                     )
                 }
-            }
 
-            val incomingNodes = mergedConversation.messageNodes
-            val incomingNodeIds = incomingNodes.map { it.id.toString().lowercase() }
-            val incomingIdSet = incomingNodeIds.toHashSet()
-            if (incomingIdSet.size != incomingNodeIds.size) {
-                throw ConversationStorageException("Duplicate MessageNode id in saveWindow for $id")
-            }
-
-            // Step 2: Stale window guard (§2.4 step 2)
-            if (windowStartSeq > Long.MIN_VALUE && incomingNodeIds.isNotEmpty()) {
-                val unknownInWindow = incomingNodeIds.filter { it !in existingWindowRows }
-                if (unknownInWindow.isNotEmpty() && anyNodeExistsBeforeSeq(pool.writer, idText, windowStartSeq, unknownInWindow)) {
-                    throw ConversationStorageException("stale window")
+                // Step 3: Delete window rows absent from incoming
+                deletedNodeIds = existingWindowRows.keys.filter { it !in incomingIdSet }
+                for (delNodeId in deletedNodeIds) {
+                    collectBlobRefsForNode(pool.writer, pool.writerStatements, idText, delNodeId, blobCandidates)
+                    SqliteRowCodec.deleteMessageRow(
+                        connection = pool.writer,
+                        conversationIdText = idText,
+                        nodeIdText = delNodeId,
+                        isFts5Available = pool.isFts5Available,
+                        cache = pool.writerStatements,
+                    )
                 }
-            }
 
-            // Ensure parent row exists in `conversations` before inserting child rows (FK constraint).
-            if (existingRow == null) {
+                // Step 4: Plan sequences & update episode cached seqs on renumber
+                val seqPlan = ConversationNodeDiff.planSequences(
+                    incomingNodeIds = incomingNodeIds,
+                    existingByNodeId = existingWindowRows,
+                    windowStartSeq = windowStartSeq,
+                    currentNextSeq = currentNextSeq,
+                )
+
+                val renumberedSeqByNodeId = HashMap<String, Long>()
+                if (seqPlan.didRenumber) {
+                    for (i in incomingNodeIds.indices) {
+                        val nodeId = incomingNodeIds[i]
+                        val newSeq = seqPlan.assignedSeqs[i]
+                        val oldSeq = existingWindowRows[nodeId]?.seq
+                        if (oldSeq != null && oldSeq != newSeq) {
+                            renumberedSeqByNodeId[nodeId] = newSeq
+                        }
+                    }
+                }
+
+                // Step 5: Per-node diff & upsert
+                val resultNodes = ArrayList<MessageNode>(incomingNodes.size)
+                for (i in incomingNodes.indices) {
+                    val node = incomingNodes[i]
+                    val nodeId = incomingNodeIds[i]
+                    val targetSeq = seqPlan.assignedSeqs[i]
+                    val existing = existingWindowRows[nodeId]
+                    val cached = writeCacheSnapshot[nodeId]
+
+                    if (existing != null
+                        && cached != null
+                        && cached.nodeRef === node
+                        && existing.contentHash == cached.contentHash
+                    ) {
+                        if (existing.seq != targetSeq) {
+                            updateMessageSeq(pool.writer, pool.writerStatements, idText, nodeId, targetSeq)
+                        }
+                        resultNodes += node
+                        pendingCacheUpdates[nodeId] = CachedNodeWrite(node, targetSeq, existing.contentHash)
+                        continue
+                    }
+
+                    val preparedNode = blobCodec.externalizeNode(
+                        conversationId = id,
+                        node = node,
+                        previousMemo = previousMemo,
+                        memo = nextMemo,
+                    )
+                    if (preparedNode.containsPlaceholder) {
+                        anyPlaceholder = true
+                    }
+                    val diskNode = preparedNode.forDisk
+                    val nodeJson = JsonInstant.encodeToString(MessageNode.serializer(), diskNode)
+                    val contentHash = sha256Hex(nodeJson.encodeToByteArray())
+                    // Preserve original `node` reference when it already has valid qualified
+                    // `amber-blob://{convId}/{sha}` refs (no inline->blob externalization occurred),
+                    // preventing permanent cache-miss ping-pong on image nodes.
+                    val returnNode = if (lazyBlobHydration) {
+                        if (!preparedNode.needsLazyRehydration) {
+                            node
+                        } else {
+                            blobCodec.hydrateLazyNode(id, diskNode)
+                        }
+                    } else {
+                        node
+                    }
+
+                    if (existing != null && existing.contentHash == contentHash) {
+                        if (existing.seq != targetSeq) {
+                            updateMessageSeq(pool.writer, pool.writerStatements, idText, nodeId, targetSeq)
+                        }
+                    } else {
+                        if (existing != null) {
+                            collectBlobRefsForNode(pool.writer, pool.writerStatements, idText, nodeId, blobCandidates)
+                        }
+                        val nodeHasImageGen = SqliteRowCodec.hasImageGenerationTool(diskNode)
+                        val searchText = ConversationSearchText.extract(diskNode)
+                        SqliteRowCodec.upsertMessageRowWithFts(
+                            connection = pool.writer,
+                            conversationIdText = idText,
+                            node = diskNode,
+                            seq = targetSeq,
+                            nodeJson = nodeJson,
+                            contentHash = contentHash,
+                            hasImageGen = nodeHasImageGen,
+                            searchText = searchText,
+                            isFts5Available = pool.isFts5Available,
+                            rowMayAlreadyExist = existing != null,
+                            cache = pool.writerStatements,
+                        )
+                        onMessageRowUpsertedForTesting?.invoke(nodeId)
+                        SqliteRowCodec.replaceMessageAuxiliaryRows(
+                            connection = pool.writer,
+                            conversationIdText = idText,
+                            node = diskNode,
+                            blobNames = preparedNode.referenced,
+                            deleteExisting = existing != null,
+                            cache = pool.writerStatements,
+                        )
+                    }
+
+                    resultNodes += returnNode
+                    if (!preparedNode.containsPlaceholder) {
+                        pendingCacheUpdates[nodeId] = CachedNodeWrite(returnNode, targetSeq, contentHash)
+                    } else {
+                        cacheDrops += nodeId
+                    }
+                }
+
+                if (renumberedSeqByNodeId.isNotEmpty()) {
+                    ConversationEpisodeRows.syncEpisodeSeqsForRenumberedNodes(
+                        connection = pool.writer,
+                        conversationIdText = idText,
+                        newSeqByNodeId = renumberedSeqByNodeId,
+                        cache = pool.writerStatements,
+                    )
+                }
+
+                // Step 6: Update `conversations` header & aggregates
+                totalNodeCount = countMessages(pool.writer, pool.writerStatements, idText)
+                val hasImageGen = hasAnyImageGenerationTool(pool.writer, pool.writerStatements, idText)
+                val headerJson = SqliteRowCodec.encodeHeader(mergedConversation)
                 SqliteRowCodec.upsertConversationRow(
                     connection = pool.writer,
                     conversation = mergedConversation,
-                    headerJson = SqliteRowCodec.encodeHeader(mergedConversation),
-                    messageCount = 0,
-                    hasImageGen = false,
+                    headerJson = headerJson,
+                    messageCount = totalNodeCount,
+                    hasImageGen = hasImageGen,
                     kind = kind,
                     parentConversationId = parentId,
-                    nextSeq = 0L,
+                    nextSeq = seqPlan.nextSeq,
+                    cache = pool.writerStatements,
                 )
+
+                newWindowStartSeq = when {
+                    seqPlan.assignedSeqs.isNotEmpty() -> seqPlan.assignedSeqs[0]
+                    totalNodeCount == 0 -> Long.MIN_VALUE
+                    else -> windowStartSeq
+                }
+                hasOlder = if (totalNodeCount == 0 || newWindowStartSeq == Long.MIN_VALUE) {
+                    false
+                } else {
+                    hasMessagesBefore(pool.writer, pool.writerStatements, idText, newWindowStartSeq)
+                }
+                returnedNodes = resultNodes
             }
 
-            // Step 3: Delete window rows absent from incoming
-            deletedNodeIds = existingWindowRows.keys.filter { it !in incomingIdSet }
-            for (delNodeId in deletedNodeIds) {
-                collectBlobRefsForNode(pool.writer, idText, delNodeId, blobCandidates)
-                SqliteRowCodec.deleteMessageRow(pool.writer, idText, delNodeId)
+            // Step 7: Post-commit blob pruning (§2.4 step 7)
+            if (blobCandidates.isNotEmpty() && !anyPlaceholder) {
+                val unreferenced = blobCandidates.filter { blobName ->
+                    !isBlobReferenced(pool.writer, pool.writerStatements, idText, blobName)
+                }
+                if (unreferenced.isNotEmpty()) {
+                    runCatching {
+                        val legacyFile = baseDir.child("$idText.json")
+                        val legacyRefs = if (legacyFile.exists()) {
+                            JsonInstant.decodeFromString<Conversation>(legacyFile.readText() ?: return@runCatching)
+                                .messageNodes.flatMapTo(mutableSetOf()) { extractNodeBlobNames(it, id) }
+                        } else {
+                            emptySet()
+                        }
+                        val hasRemaining = hasAnyBlobRefs(pool.writer, pool.writerStatements, idText)
+                        blobCodec.deleteUnreferencedBlobs(id, unreferenced - legacyRefs, hasRemaining)
+                    }
+                }
             }
 
-            // Step 4: Plan sequences & update episode cached seqs on renumber
-            val seqPlan = ConversationNodeDiff.planSequences(
-                incomingNodeIds = incomingNodeIds,
-                existingByNodeId = existingWindowRows,
-                windowStartSeq = windowStartSeq,
-                currentNextSeq = currentNextSeq,
+            val returnedConversation = mergedConversation.copy(
+                messageNodes = returnedNodes,
+                newConversation = false,
             )
-
-            val renumberedSeqByNodeId = HashMap<String, Long>()
-            if (seqPlan.didRenumber) {
-                for (i in incomingNodeIds.indices) {
-                    val nodeId = incomingNodeIds[i]
-                    val newSeq = seqPlan.assignedSeqs[i]
-                    val oldSeq = existingWindowRows[nodeId]?.seq
-                    if (oldSeq != null && oldSeq != newSeq) {
-                        renumberedSeqByNodeId[nodeId] = newSeq
-                    }
-                }
-            }
-
-            // Step 5: Per-node diff & upsert
-            val resultNodes = ArrayList<MessageNode>(incomingNodes.size)
-            for (i in incomingNodes.indices) {
-                val node = incomingNodes[i]
-                val nodeId = incomingNodeIds[i]
-                val targetSeq = seqPlan.assignedSeqs[i]
-                val existing = existingWindowRows[nodeId]
-                val cached = writeCache[nodeId]
-
-                if (existing != null && cached != null && cached.nodeRef === node && existing.contentHash == cached.contentHash) {
-                    if (existing.seq != targetSeq) {
-                        updateMessageSeq(pool.writer, idText, nodeId, targetSeq)
-                    }
-                    resultNodes += node
-                    pendingCacheUpdates[nodeId] = CachedNodeWrite(node, targetSeq, existing.contentHash)
-                    continue
-                }
-
-                val preparedNode = blobCodec.externalizeNode(
-                    conversationId = id,
-                    node = node,
-                    previousMemo = previousMemo,
-                    memo = nextMemo,
-                )
-                if (preparedNode.containsPlaceholder) {
-                    anyPlaceholder = true
-                }
-                val diskNode = preparedNode.forDisk
-                val nodeJson = JsonInstant.encodeToString(MessageNode.serializer(), diskNode)
-                val contentHash = sha256Hex(nodeJson.encodeToByteArray())
-                val returnNode = if (lazyBlobHydration) {
-                    blobCodec.hydrateLazyNode(id, diskNode)
-                } else {
-                    node
-                }
-
-                if (existing != null && existing.contentHash == contentHash) {
-                    if (existing.seq != targetSeq) {
-                        updateMessageSeq(pool.writer, idText, nodeId, targetSeq)
-                    }
-                } else {
-                    if (existing != null) {
-                        collectBlobRefsForNode(pool.writer, idText, nodeId, blobCandidates)
-                    }
-                    val nodeHasImageGen = SqliteRowCodec.hasImageGenerationTool(diskNode)
-                    SqliteRowCodec.upsertMessageRow(
-                        connection = pool.writer,
-                        conversationIdText = idText,
-                        node = diskNode,
-                        seq = targetSeq,
-                        nodeJson = nodeJson,
-                        contentHash = contentHash,
-                        hasImageGen = nodeHasImageGen,
-                    )
-                    onMessageRowUpsertedForTesting?.invoke(nodeId)
-                    SqliteRowCodec.replaceMessageAuxiliaryRows(
-                        connection = pool.writer,
-                        conversationIdText = idText,
-                        node = diskNode,
-                        blobNames = preparedNode.referenced,
-                        searchText = ConversationSearchText.extract(diskNode),
-                    )
-                }
-
-                resultNodes += returnNode
-                if (!preparedNode.containsPlaceholder) {
-                    pendingCacheUpdates[nodeId] = CachedNodeWrite(returnNode, targetSeq, contentHash)
-                } else {
-                    cacheDrops += nodeId
-                }
-            }
-
-            if (renumberedSeqByNodeId.isNotEmpty()) {
-                ConversationEpisodeRows.syncEpisodeSeqsForRenumberedNodes(
-                    connection = pool.writer,
-                    conversationIdText = idText,
-                    newSeqByNodeId = renumberedSeqByNodeId,
-                )
-            }
-
-            // Step 6: Update `conversations` header & aggregates
-            totalNodeCount = countMessages(pool.writer, idText)
-            val hasImageGen = hasAnyImageGenerationTool(pool.writer, idText)
-            val headerJson = SqliteRowCodec.encodeHeader(mergedConversation)
-            SqliteRowCodec.upsertConversationRow(
-                connection = pool.writer,
-                conversation = mergedConversation,
-                headerJson = headerJson,
-                messageCount = totalNodeCount,
-                hasImageGen = hasImageGen,
-                kind = kind,
-                parentConversationId = parentId,
-                nextSeq = seqPlan.nextSeq,
+            SaveOutcome(
+                window = ConversationWindow(
+                    conversation = returnedConversation,
+                    windowStartSeq = newWindowStartSeq,
+                    hasOlder = hasOlder,
+                    totalNodeCount = totalNodeCount,
+                    isExecutionLine = isExecutionLine,
+                ),
+                deletedNodeIds = deletedNodeIds,
+                cacheDrops = cacheDrops,
+                pendingCacheUpdates = pendingCacheUpdates,
             )
-
-            newWindowStartSeq = when {
-                seqPlan.assignedSeqs.isNotEmpty() -> seqPlan.assignedSeqs[0]
-                totalNodeCount == 0 -> Long.MIN_VALUE
-                else -> windowStartSeq
-            }
-            hasOlder = if (totalNodeCount == 0 || newWindowStartSeq == Long.MIN_VALUE) {
-                false
-            } else {
-                hasMessagesBefore(pool.writer, idText, newWindowStartSeq)
-            }
-            returnedNodes = resultNodes
         }
 
-        // Update write cache only after COMMIT succeeds.
-        for (delId in deletedNodeIds) writeCache.remove(delId)
-        for (dropId in cacheDrops) writeCache.remove(dropId)
-        writeCache.putAll(pendingCacheUpdates)
-        pool.blobMemos[idText] = nextMemo
-
-        // Step 7: Post-commit blob pruning (§2.4 step 7)
-        if (blobCandidates.isNotEmpty() && !anyPlaceholder) {
-            val unreferenced = blobCandidates.filter { blobName ->
-                !isBlobReferenced(pool.writer, idText, blobName)
-            }
-            if (unreferenced.isNotEmpty()) {
-                runCatching {
-                    val legacyFile = baseDir.child("$idText.json")
-                    val legacyRefs = if (legacyFile.exists()) {
-                        JsonInstant.decodeFromString<Conversation>(legacyFile.readText() ?: return@runCatching)
-                            .messageNodes.flatMapTo(mutableSetOf()) { extractNodeBlobNames(it, id) }
-                    } else {
-                        emptySet()
-                    }
-                    val hasRemaining = hasAnyBlobRefs(pool.writer, idText)
-                    blobCodec.deleteUnreferencedBlobs(id, unreferenced - legacyRefs, hasRemaining)
-                }
-            }
-        }
-
-        val returnedConversation = mergedConversation.copy(
-            messageNodes = returnedNodes,
-            newConversation = false,
+        // Update write cache, blob memo, and invalidate summary/hot-window caches only after COMMIT succeeds.
+        pool.commitSaveWindowCaches(
+            conversationIdText = idText,
+            deletedNodeIds = outcome.deletedNodeIds,
+            cacheDrops = outcome.cacheDrops,
+            pendingCacheUpdates = outcome.pendingCacheUpdates,
+            memo = nextMemo,
         )
-        return ConversationWindow(
-            conversation = returnedConversation,
-            windowStartSeq = newWindowStartSeq,
-            hasOlder = hasOlder,
-            totalNodeCount = totalNodeCount,
-            isExecutionLine = isExecutionLine,
-        )
+        return outcome.window
     }
 
     // ---- Search, direct lookup & branch identity (§2.3) ----
@@ -841,79 +1060,65 @@ class SqliteConversationStorage(
                 val hits = ArrayList<MessageSearchHit>()
                 if (conversationId != null) {
                     val convIdText = conversationId.toString().lowercase()
-                    val sql = if (useFts5) {
-                        """
-                        SELECT f.conversation_id, f.node_id, m.seq, f.text
-                        FROM message_fts f
-                        JOIN messages m ON m.conversation_id = f.conversation_id AND m.node_id = f.node_id
-                        WHERE f.conversation_id = ? AND f.text MATCH ?
-                        ORDER BY m.seq DESC
-                        LIMIT ?
-                        """.trimIndent()
+                    if (useFts5) {
+                        pool.readerStatements.use(SQL_SEARCH_CONV_FTS5) { stmt ->
+                            stmt.bindText(1, ConversationSearchText.toFts5PhraseQuery(trimmed))
+                            stmt.bindText(2, convIdText)
+                            stmt.bindInt(3, limit)
+                            while (stmt.step()) {
+                                hits += MessageSearchHit(
+                                    conversationId = Uuid.parse(stmt.getText(0)),
+                                    nodeId = Uuid.parse(stmt.getText(1)),
+                                    seq = stmt.getLong(2),
+                                    text = stmt.getText(3),
+                                )
+                            }
+                        }
                     } else {
-                        """
-                        SELECT f.conversation_id, f.node_id, m.seq, f.text
-                        FROM message_fts f
-                        JOIN messages m ON m.conversation_id = f.conversation_id AND m.node_id = f.node_id
-                        WHERE f.conversation_id = ? AND f.text LIKE ? ESCAPE '\'
-                        ORDER BY m.seq DESC
-                        LIMIT ?
-                        """.trimIndent()
-                    }
-                    pool.reader.prepare(sql).use { stmt ->
-                        stmt.bindText(1, convIdText)
-                        stmt.bindText(
-                            2,
-                            if (useFts5) ConversationSearchText.toFts5PhraseQuery(trimmed)
-                            else ConversationSearchText.toLikePattern(trimmed),
-                        )
-                        stmt.bindInt(3, limit)
-                        while (stmt.step()) {
-                            hits += MessageSearchHit(
-                                conversationId = Uuid.parse(stmt.getText(0)),
-                                nodeId = Uuid.parse(stmt.getText(1)),
-                                seq = stmt.getLong(2),
-                                text = stmt.getText(3),
-                            )
+                        // Single-conversation <3-char LIKE directly scans messages(conversation_id, seq DESC)
+                        // instead of full-scanning 220 conversations in message_fts.
+                        pool.readerStatements.use(SQL_SEARCH_CONV_LIKE) { stmt ->
+                            stmt.bindText(1, convIdText)
+                            stmt.bindText(2, ConversationSearchText.toLikePattern(trimmed))
+                            stmt.bindInt(3, limit)
+                            while (stmt.step()) {
+                                hits += MessageSearchHit(
+                                    conversationId = Uuid.parse(stmt.getText(0)),
+                                    nodeId = Uuid.parse(stmt.getText(1)),
+                                    seq = stmt.getLong(2),
+                                    text = stmt.getText(3),
+                                )
+                            }
                         }
                     }
                 } else {
-                    val sql = if (useFts5) {
-                        """
-                        SELECT f.conversation_id, f.node_id, m.seq, f.text
-                        FROM message_fts f
-                        JOIN messages m ON m.conversation_id = f.conversation_id AND m.node_id = f.node_id
-                        JOIN conversations c ON c.id = f.conversation_id
-                        WHERE c.kind = ? AND f.text MATCH ?
-                        ORDER BY c.is_pinned DESC, c.update_at DESC, m.seq DESC
-                        LIMIT ?
-                        """.trimIndent()
+                    if (useFts5) {
+                        pool.readerStatements.use(SQL_SEARCH_GLOBAL_FTS5) { stmt ->
+                            stmt.bindText(1, ConversationSearchText.toFts5PhraseQuery(trimmed))
+                            stmt.bindText(2, ConversationSqlSchema.KIND_MAIN)
+                            stmt.bindInt(3, limit)
+                            while (stmt.step()) {
+                                hits += MessageSearchHit(
+                                    conversationId = Uuid.parse(stmt.getText(0)),
+                                    nodeId = Uuid.parse(stmt.getText(1)),
+                                    seq = stmt.getLong(2),
+                                    text = stmt.getText(3),
+                                )
+                            }
+                        }
                     } else {
-                        """
-                        SELECT f.conversation_id, f.node_id, m.seq, f.text
-                        FROM message_fts f
-                        JOIN messages m ON m.conversation_id = f.conversation_id AND m.node_id = f.node_id
-                        JOIN conversations c ON c.id = f.conversation_id
-                        WHERE c.kind = ? AND f.text LIKE ? ESCAPE '\'
-                        ORDER BY c.is_pinned DESC, c.update_at DESC, m.seq DESC
-                        LIMIT ?
-                        """.trimIndent()
-                    }
-                    pool.reader.prepare(sql).use { stmt ->
-                        stmt.bindText(1, ConversationSqlSchema.KIND_MAIN)
-                        stmt.bindText(
-                            2,
-                            if (useFts5) ConversationSearchText.toFts5PhraseQuery(trimmed)
-                            else ConversationSearchText.toLikePattern(trimmed),
-                        )
-                        stmt.bindInt(3, limit)
-                        while (stmt.step()) {
-                            hits += MessageSearchHit(
-                                conversationId = Uuid.parse(stmt.getText(0)),
-                                nodeId = Uuid.parse(stmt.getText(1)),
-                                seq = stmt.getLong(2),
-                                text = stmt.getText(3),
-                            )
+                        pool.readerStatements.use(SQL_SEARCH_GLOBAL_LIKE) { stmt ->
+                            stmt.bindText(1, ConversationSqlSchema.KIND_MAIN)
+                            stmt.bindText(2, ConversationSearchText.toLikePattern(trimmed))
+                            stmt.bindInt(3, limit)
+                            while (stmt.step()) {
+                                hits += MessageSearchHit(
+                                    conversationId = Uuid.parse(stmt.getText(0)),
+                                    nodeId = Uuid.parse(stmt.getText(1)),
+                                    seq = stmt.getLong(2),
+                                    text = stmt.getText(3),
+                                )
+                            }
                         }
                     }
                 }
@@ -971,6 +1176,129 @@ class SqliteConversationStorage(
         }
     }
 
+    /** Batch-fetches nodes by canonical lowercase `node_id`, eliminating N+1 lookups. */
+    @Throws(Throwable::class)
+    suspend fun fetchNodesByNodeIds(
+        id: Uuid,
+        nodeIds: List<String>,
+    ): Map<String, MessageNode> {
+        if (nodeIds.isEmpty()) return emptyMap()
+        val pool = ensureReady()
+        pool.fallbackLegacyStorage?.let { legacy ->
+            val conv = legacy.loadConversation(id) ?: return emptyMap()
+            val targetSet = nodeIds.map { it.lowercase() }.toHashSet()
+            val result = LinkedHashMap<String, MessageNode>()
+            for (node in conv.messageNodes) {
+                val key = node.id.toString().lowercase()
+                if (key in targetSet) result[key] = node
+            }
+            return result
+        }
+        return pool.readerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                val idText = id.toString().lowercase()
+                val normalizedIds = nodeIds.map { it.lowercase() }.distinct()
+                val result = LinkedHashMap<String, MessageNode>(normalizedIds.size)
+                for (chunk in normalizedIds.chunked(400)) {
+                    val placeholders = chunk.joinToString(",") { "?" }
+                    pool.reader.prepare(
+                        "SELECT node_id, node_json FROM messages WHERE conversation_id = ? AND node_id IN ($placeholders)",
+                    ).use { stmt ->
+                        stmt.bindText(1, idText)
+                        chunk.forEachIndexed { idx, nodeId -> stmt.bindText(idx + 2, nodeId) }
+                        while (stmt.step()) {
+                            val nodeId = stmt.getText(0)
+                            val node = JsonInstant.decodeFromString<MessageNode>(stmt.getText(1))
+                            result[nodeId] = hydrateNode(id, node)
+                        }
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    /** Lightweight existence check without decoding header_json or loading any message nodes. */
+    @Throws(Throwable::class)
+    suspend fun conversationExists(id: Uuid): Boolean {
+        val pool = ensureReady()
+        val idText = id.toString().lowercase()
+        pool.fallbackLegacyStorage?.let {
+            return baseDir.child("$idText.json").exists()
+        }
+        return pool.readerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                pool.readerStatements.use(SQL_CONVERSATION_EXISTS) { stmt ->
+                    stmt.bindText(1, idText)
+                    stmt.step()
+                }
+            }
+        }
+    }
+
+    /**
+     * Pure index lookup mapping `message_id -> seq` for up to [limit] nodes starting at [fromSeq].
+     * Zero JSON decoding.
+     */
+    @Throws(Throwable::class)
+    suspend fun messageSeqsInRange(
+        id: Uuid,
+        fromSeq: Long,
+        limit: Int,
+    ): Map<String, Long> {
+        if (limit <= 0) return emptyMap()
+        val pool = ensureReady()
+        if (pool.fallbackLegacyStorage != null) return emptyMap()
+        return pool.readerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                val idText = id.toString().lowercase()
+                val result = LinkedHashMap<String, Long>(minOf(limit, 512))
+                pool.readerStatements.use(SQL_MESSAGE_SEQS_IN_RANGE) { stmt ->
+                    stmt.bindText(1, idText)
+                    stmt.bindLong(2, fromSeq)
+                    stmt.bindInt(3, limit)
+                    stmt.bindText(4, idText)
+                    while (stmt.step()) {
+                        result[stmt.getText(0)] = stmt.getLong(1)
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    /**
+     * Covering-index count and minimum seq for messages in `[fromSeq, toSeq]`.
+     * Zero JSON decoding.
+     */
+    @Throws(Throwable::class)
+    suspend fun countAndFirstSeqInRange(
+        id: Uuid,
+        fromSeq: Long,
+        toSeq: Long,
+    ): Pair<Long, Long?> {
+        if (fromSeq > toSeq) return 0L to null
+        val pool = ensureReady()
+        if (pool.fallbackLegacyStorage != null) return 0L to null
+        return pool.readerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                val idText = id.toString().lowercase()
+                pool.readerStatements.use(SQL_COUNT_AND_FIRST_SEQ_IN_RANGE) { stmt ->
+                    stmt.bindText(1, idText)
+                    stmt.bindLong(2, fromSeq)
+                    stmt.bindLong(3, toSeq)
+                    if (stmt.step()) {
+                        val count = stmt.getLong(0)
+                        val firstSeq = if (stmt.isNull(1)) null else stmt.getLong(1)
+                        count to firstSeq
+                    } else {
+                        0L to null
+                    }
+                }
+            }
+        }
+    }
+
     @Throws(Throwable::class)
     suspend fun nodesInSeqRange(
         id: Uuid,
@@ -985,15 +1313,7 @@ class SqliteConversationStorage(
             withContext(Dispatchers.Default) {
                 val idText = id.toString().lowercase()
                 val result = ArrayList<Pair<Long, MessageNode>>()
-                pool.reader.prepare(
-                    """
-                    SELECT seq, node_json
-                    FROM messages
-                    WHERE conversation_id = ? AND seq >= ? AND seq <= ?
-                    ORDER BY seq ASC
-                    LIMIT ?
-                    """.trimIndent(),
-                ).use { stmt ->
+                pool.readerStatements.use(SQL_NODES_IN_SEQ_RANGE) { stmt ->
                     stmt.bindText(1, idText)
                     stmt.bindLong(2, fromSeq)
                     stmt.bindLong(3, toSeq)
@@ -1031,30 +1351,14 @@ class SqliteConversationStorage(
         return pool.readerMutex.withLock {
             withContext(Dispatchers.Default) {
                 val idText = id.toString().lowercase()
-                val anchorSeq = pool.reader.prepare(
-                    """
-                    SELECT m.seq
-                    FROM message_ids mi
-                    JOIN messages m ON m.conversation_id = mi.conversation_id AND m.node_id = mi.node_id
-                    WHERE mi.conversation_id = ? AND mi.message_id = ?
-                    LIMIT 1
-                    """.trimIndent(),
-                ).use { stmt ->
+                val anchorSeq = pool.readerStatements.use(SQL_SELECT_ANCHOR_SEQ_BY_MESSAGE_ID) { stmt ->
                     stmt.bindText(1, idText)
                     stmt.bindText(2, messageId.lowercase())
                     if (stmt.step()) stmt.getLong(0) else null
                 } ?: return@withContext emptyList()
 
                 val result = ArrayList<Pair<Long, MessageNode>>()
-                pool.reader.prepare(
-                    """
-                    SELECT seq, node_json
-                    FROM messages
-                    WHERE conversation_id = ? AND seq > ?
-                    ORDER BY seq ASC
-                    LIMIT ?
-                    """.trimIndent(),
-                ).use { stmt ->
+                pool.readerStatements.use(SQL_NODES_AFTER_SEQ) { stmt ->
                     stmt.bindText(1, idText)
                     stmt.bindLong(2, anchorSeq)
                     stmt.bindInt(3, limit)
@@ -1084,14 +1388,7 @@ class SqliteConversationStorage(
             withContext(Dispatchers.Default) {
                 val idText = id.toString().lowercase()
                 val selections = ArrayList<String>()
-                pool.reader.prepare(
-                    """
-                    SELECT node_id, selected_message_id
-                    FROM messages
-                    WHERE conversation_id = ? AND variant_count > 1 AND selected_message_id != ''
-                    ORDER BY seq ASC
-                    """.trimIndent(),
-                ).use { stmt ->
+                pool.readerStatements.use(SQL_BRANCH_IDENTIFIER) { stmt ->
                     stmt.bindText(1, idText)
                     while (stmt.step()) {
                         selections += "${stmt.getText(0)}:${stmt.getText(1)}"
@@ -1150,14 +1447,7 @@ class SqliteConversationStorage(
                     }
                 }
                 val selections = ArrayList<String>()
-                pool.reader.prepare(
-                    """
-                    SELECT node_id, selected_message_id
-                    FROM messages
-                    WHERE conversation_id = ? AND variant_count > 1
-                    ORDER BY seq ASC
-                    """.trimIndent(),
-                ).use { stmt ->
+                pool.readerStatements.use(SQL_BRANCH_IDENTIFIER_ALL) { stmt ->
                     stmt.bindText(1, idText)
                     while (stmt.step()) {
                         val nodeId = stmt.getText(0)
@@ -1172,7 +1462,10 @@ class SqliteConversationStorage(
         }
     }
 
-    /** Returns full canonical disk-form JSON (`amber-blob://` refs intact) for backup/export (§2.3). */
+    /**
+     * Returns full canonical disk-form JSON (`amber-blob://` refs intact) for backup/export (§2.3).
+     * Concatenates persisted `node_json` rows directly into `header_json` without decoding or re-encoding nodes.
+     */
     @Throws(Throwable::class)
     suspend fun exportConversationDocument(id: Uuid): String? {
         val pool = ensureReady()
@@ -1182,9 +1475,33 @@ class SqliteConversationStorage(
         return pool.readerMutex.withLock {
             withContext(Dispatchers.Default) {
                 inReadTransaction(pool.reader) {
-                    val disk = SqliteRowCodec.readFullConversationDiskForm(pool.reader, id.toString().lowercase())
+                    val idText = id.toString().lowercase()
+                    val headerJson = SqliteRowCodec.readHeaderJson(pool.reader, idText, pool.readerStatements)
                         ?: return@inReadTransaction null
-                    JsonInstant.encodeToString(disk)
+                    val bracketRange = SqliteRowCodec.findTopLevelEmptyMessageNodesRange(headerJson)
+                    if (bracketRange != null) {
+                        val (openBracketIdx, closeBracketIdx) = bracketRange
+                        val sb = StringBuilder(headerJson.length + 1024)
+                        sb.append(headerJson, 0, openBracketIdx + 1)
+                        var first = true
+                        pool.readerStatements.use(SqliteRowCodec.SQL_SELECT_ALL_NODE_JSON) { stmt ->
+                            stmt.bindText(1, idText)
+                            while (stmt.step()) {
+                                if (!first) sb.append(',')
+                                first = false
+                                sb.append(stmt.getText(0))
+                            }
+                        }
+                        sb.append(headerJson, closeBracketIdx, headerJson.length)
+                        sb.toString()
+                    } else {
+                        val disk = SqliteRowCodec.readFullConversationDiskForm(
+                            pool.reader,
+                            idText,
+                            pool.readerStatements,
+                        ) ?: return@inReadTransaction null
+                        JsonInstant.encodeToString(disk)
+                    }
                 }
             }
         }
@@ -1200,9 +1517,7 @@ class SqliteConversationStorage(
         return pool.readerMutex.withLock {
             withContext(Dispatchers.Default) {
                 val ids = ArrayList<Uuid>()
-                pool.reader.prepare(
-                    "SELECT id FROM conversations ORDER BY is_pinned DESC, update_at DESC",
-                ).use { stmt ->
+                pool.readerStatements.use(SQL_EXPORTED_CONVERSATION_IDS) { stmt ->
                     while (stmt.step()) {
                         runCatching { Uuid.parse(stmt.getText(0)) }.getOrNull()?.let { ids += it }
                     }
@@ -1223,8 +1538,8 @@ class SqliteConversationStorage(
         val pool = ensureReady()
         requireWritable(pool)
         return pool.writerMutex.withLock {
-            withContext(Dispatchers.Default) {
-                val idText = id.toString().lowercase()
+            val idText = id.toString().lowercase()
+            val result = withContext(Dispatchers.Default) {
                 val parentIdText = parentId.toString().lowercase()
                 val now = Clock.System.now()
                 val conversation = Conversation(
@@ -1237,7 +1552,11 @@ class SqliteConversationStorage(
                     newConversation = false,
                 )
                 inImmediateTransaction(pool.writer) {
-                    val existing = SqliteRowCodec.readFullConversationDiskForm(pool.writer, idText)
+                    val existing = SqliteRowCodec.readFullConversationDiskForm(
+                        pool.writer,
+                        idText,
+                        pool.writerStatements,
+                    )
                     if (existing != null) {
                         return@inImmediateTransaction existing
                     }
@@ -1250,10 +1569,13 @@ class SqliteConversationStorage(
                         kind = ConversationSqlSchema.KIND_EXECUTION_LINE,
                         parentConversationId = parentIdText,
                         nextSeq = 0L,
+                        cache = pool.writerStatements,
                     )
                     conversation
                 }
             }
+            pool.invalidateMetadataMutation(idText)
+            result
         }
     }
 
@@ -1264,9 +1586,7 @@ class SqliteConversationStorage(
         return pool.readerMutex.withLock {
             withContext(Dispatchers.Default) {
                 val result = ArrayList<Uuid>()
-                pool.reader.prepare(
-                    "SELECT id FROM conversations WHERE parent_conversation_id = ? AND kind = ? ORDER BY create_at ASC",
-                ).use { stmt ->
+                pool.readerStatements.use(SQL_SELECT_EXECUTION_LINE_IDS_ORDERED) { stmt ->
                     stmt.bindText(1, parentId.toString().lowercase())
                     stmt.bindText(2, ConversationSqlSchema.KIND_EXECUTION_LINE)
                     while (stmt.step()) {
@@ -1286,7 +1606,7 @@ class SqliteConversationStorage(
         if (pool.fallbackLegacyStorage != null) return emptyList()
         return pool.readerMutex.withLock {
             withContext(Dispatchers.Default) {
-                ConversationEpisodeRows.listEpisodes(pool.reader, id)
+                ConversationEpisodeRows.listEpisodes(pool.reader, id, pool.readerStatements)
             }
         }
     }
@@ -1298,9 +1618,11 @@ class SqliteConversationStorage(
         pool.writerMutex.withLock {
             withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
-                    ConversationEpisodeRows.upsertEpisode(pool.writer, row)
+                    ConversationEpisodeRows.upsertEpisode(pool.writer, row, pool.writerStatements)
                 }
             }
+            // Hot-window boundary depends on lastEpisodeEndSeq.
+            pool.invalidateEpisodeMutation(row.conversationId.toString().lowercase())
         }
     }
 
@@ -1316,11 +1638,17 @@ class SqliteConversationStorage(
             withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
                     for (episode in episodes) {
-                        ConversationEpisodeRows.upsertEpisode(pool.writer, episode)
+                        ConversationEpisodeRows.upsertEpisode(pool.writer, episode, pool.writerStatements)
                     }
-                    ConversationEpisodeRows.recordMessageTimestamps(pool.writer, conversationId, timestamps)
+                    ConversationEpisodeRows.recordMessageTimestamps(
+                        pool.writer,
+                        conversationId,
+                        timestamps,
+                        pool.writerStatements,
+                    )
                 }
             }
+            pool.invalidateEpisodeMutation(conversationId.toString().lowercase())
         }
     }
 
@@ -1344,6 +1672,7 @@ class SqliteConversationStorage(
                         title,
                         summary,
                         distillationStatus,
+                        pool.writerStatements,
                     )
                 }
             }
@@ -1357,9 +1686,10 @@ class SqliteConversationStorage(
         pool.writerMutex.withLock {
             withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
-                    ConversationEpisodeRows.deleteEpisodes(pool.writer, id)
+                    ConversationEpisodeRows.deleteEpisodes(pool.writer, id, pool.writerStatements)
                 }
             }
+            pool.invalidateEpisodeMutation(id.toString().lowercase())
         }
     }
 
@@ -1374,7 +1704,13 @@ class SqliteConversationStorage(
         pool.writerMutex.withLock {
             withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
-                    ConversationEpisodeRows.recordMessageTimestamp(pool.writer, conversationId, messageId, timestampMillis)
+                    ConversationEpisodeRows.recordMessageTimestamp(
+                        pool.writer,
+                        conversationId,
+                        messageId,
+                        timestampMillis,
+                        pool.writerStatements,
+                    )
                 }
             }
         }
@@ -1391,7 +1727,12 @@ class SqliteConversationStorage(
         pool.writerMutex.withLock {
             withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
-                    ConversationEpisodeRows.recordMessageTimestamps(pool.writer, conversationId, entries)
+                    ConversationEpisodeRows.recordMessageTimestamps(
+                        pool.writer,
+                        conversationId,
+                        entries,
+                        pool.writerStatements,
+                    )
                 }
             }
         }
@@ -1414,7 +1755,19 @@ class SqliteConversationStorage(
         if (pool.fallbackLegacyStorage != null) return emptyMap()
         return pool.readerMutex.withLock {
             withContext(Dispatchers.Default) {
-                ConversationEpisodeRows.readAllTimestamps(pool.reader, id)
+                ConversationEpisodeRows.readAllTimestamps(pool.reader, id, pool.readerStatements)
+            }
+        }
+    }
+
+    /** Reads message timestamps only for nodes with `seq >= fromSeq` (hot-window scoped). */
+    @Throws(Throwable::class)
+    suspend fun timestampsInSeqRange(id: Uuid, fromSeq: Long): Map<String, Long> {
+        val pool = ensureReady()
+        if (pool.fallbackLegacyStorage != null) return emptyMap()
+        return pool.readerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                ConversationEpisodeRows.readTimestampsInSeqRange(pool.reader, id, fromSeq, pool.readerStatements)
             }
         }
     }
@@ -1458,7 +1811,7 @@ class SqliteConversationStorage(
             if (blobDirs.isEmpty()) return@withLock emptyList<Candidate>()
 
             val dbIds = HashSet<String>()
-            pool.reader.prepare("SELECT id FROM conversations").use { stmt ->
+            pool.readerStatements.use(SQL_SELECT_ALL_CONVERSATION_IDS) { stmt ->
                 while (stmt.step()) dbIds += stmt.getText(0).lowercase()
             }
 
@@ -1482,7 +1835,7 @@ class SqliteConversationStorage(
                 val idLower = candidate.id.toString().lowercase()
                 if (candidate.id in freshProtected) continue
                 if (baseDir.child("$idLower.json").exists()) continue
-                val existsInDb = pool.writer.prepare("SELECT 1 FROM conversations WHERE id = ? LIMIT 1").use { stmt ->
+                val existsInDb = pool.writerStatements.use(SQL_CONVERSATION_EXISTS) { stmt ->
                     stmt.bindText(1, idLower)
                     stmt.step()
                 }
@@ -1526,6 +1879,46 @@ class SqliteConversationStorage(
                 pool.isFts5Available to ConversationSqlSchema.readCompileOptions(pool.reader)
             }
         }
+    }
+
+    internal suspend fun inspectSchemaVersion(): String? {
+        val pool = ensureReady()
+        return pool.readerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                ConversationSqlSchema.getMeta(pool.reader, ConversationSqlSchema.META_SCHEMA_VERSION)
+            }
+        }
+    }
+
+    internal suspend fun inspectIndexNames(): Set<String> {
+        val pool = ensureReady()
+        return pool.readerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                val names = HashSet<String>()
+                pool.reader.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").use { stmt ->
+                    while (stmt.step()) {
+                        names += stmt.getText(0)
+                    }
+                }
+                names
+            }
+        }
+    }
+
+    internal suspend fun verifyFts5Integrity() {
+        val pool = ensureReady()
+        pool.writerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                if (pool.isFts5Available) {
+                    pool.writer.execSQL("INSERT INTO message_fts(message_fts) VALUES('integrity-check')")
+                }
+            }
+        }
+    }
+
+    internal suspend fun inspectCacheStats(conversationId: Uuid? = null): SqliteCacheStats {
+        val pool = ensureReady()
+        return pool.inspectCacheStats(conversationId?.toString()?.lowercase())
     }
 
     internal suspend fun readMigrationReport(): LegacyMigrationReport? {
@@ -1574,17 +1967,13 @@ class SqliteConversationStorage(
             blobCodec.resolveNode(conversationId, diskNode).node
         }
 
-    private fun readSummaries(connection: SQLiteConnection, kindFilter: String): List<ConversationSummary> {
+    private fun readSummaries(
+        connection: SQLiteConnection,
+        statements: StatementCache,
+        kindFilter: String,
+    ): List<ConversationSummary> {
         val result = ArrayList<ConversationSummary>()
-        connection.prepare(
-            """
-            SELECT id, title, assistant_id, create_at, update_at, is_pinned,
-                   message_count, memory_mode, has_image_generation_tool
-            FROM conversations
-            WHERE kind = ?
-            ORDER BY is_pinned DESC, update_at DESC
-            """.trimIndent(),
-        ).use { stmt ->
+        connection.withCachedStatement(statements, SQL_LIST_SUMMARIES) { stmt ->
             stmt.bindText(1, kindFilter)
             while (stmt.step()) {
                 val id = Uuid.parse(stmt.getText(0))
@@ -1621,10 +2010,12 @@ class SqliteConversationStorage(
         val nextSeq: Long,
     )
 
-    private fun readConversationMetaRow(connection: SQLiteConnection, idText: String): ConversationMetaRow? =
-        connection.prepare(
-            "SELECT header_json, kind, parent_conversation_id, next_seq FROM conversations WHERE id = ?",
-        ).use { stmt ->
+    private fun readConversationMetaRow(
+        connection: SQLiteConnection,
+        statements: StatementCache,
+        idText: String,
+    ): ConversationMetaRow? =
+        connection.withCachedStatement(statements, SQL_READ_CONVERSATION_META_ROW) { stmt ->
             stmt.bindText(1, idText)
             if (stmt.step()) {
                 val header = JsonInstant.decodeFromString<Conversation>(stmt.getText(0))
@@ -1659,15 +2050,14 @@ class SqliteConversationStorage(
         )
     }
 
-    private fun updateHeaderColumns(connection: SQLiteConnection, idText: String, header: Conversation) {
+    private fun updateHeaderColumns(
+        connection: SQLiteConnection,
+        statements: StatementCache,
+        idText: String,
+        header: Conversation,
+    ) {
         val headerJson = SqliteRowCodec.encodeHeader(header)
-        connection.prepare(
-            """
-            UPDATE conversations
-            SET header_json = ?, title = ?, is_pinned = ?, memory_mode = ?
-            WHERE id = ?
-            """.trimIndent(),
-        ).use { stmt ->
+        connection.withCachedStatement(statements, SQL_UPDATE_HEADER_COLUMNS) { stmt ->
             stmt.bindText(1, headerJson)
             stmt.bindText(2, header.title)
             stmt.bindInt(3, if (header.isPinned) 1 else 0)
@@ -1677,25 +2067,34 @@ class SqliteConversationStorage(
         }
     }
 
-    private fun countMessages(connection: SQLiteConnection, idText: String): Int =
-        connection.prepare("SELECT COUNT(*) FROM messages WHERE conversation_id = ?").use { stmt ->
+    private fun countMessages(
+        connection: SQLiteConnection,
+        statements: StatementCache,
+        idText: String,
+    ): Int =
+        connection.withCachedStatement(statements, SQL_COUNT_MESSAGES) { stmt ->
             stmt.bindText(1, idText)
             if (stmt.step()) stmt.getInt(0) else 0
         }
 
-    private fun hasMessagesBefore(connection: SQLiteConnection, idText: String, seq: Long): Boolean =
-        connection.prepare(
-            "SELECT 1 FROM messages WHERE conversation_id = ? AND seq < ? LIMIT 1",
-        ).use { stmt ->
+    private fun hasMessagesBefore(
+        connection: SQLiteConnection,
+        statements: StatementCache,
+        idText: String,
+        seq: Long,
+    ): Boolean =
+        connection.withCachedStatement(statements, SQL_HAS_MESSAGES_BEFORE) { stmt ->
             stmt.bindText(1, idText)
             stmt.bindLong(2, seq)
             stmt.step()
         }
 
-    private fun hasAnyImageGenerationTool(connection: SQLiteConnection, idText: String): Boolean =
-        connection.prepare(
-            "SELECT 1 FROM messages WHERE conversation_id = ? AND has_image_gen = 1 LIMIT 1",
-        ).use { stmt ->
+    private fun hasAnyImageGenerationTool(
+        connection: SQLiteConnection,
+        statements: StatementCache,
+        idText: String,
+    ): Boolean =
+        connection.withCachedStatement(statements, SQL_HAS_ANY_IMAGE_GEN) { stmt ->
             stmt.bindText(1, idText)
             stmt.step()
         }
@@ -1723,13 +2122,12 @@ class SqliteConversationStorage(
 
     private fun updateMessageSeq(
         connection: SQLiteConnection,
+        statements: StatementCache,
         conversationIdText: String,
         nodeId: String,
         newSeq: Long,
     ) {
-        connection.prepare(
-            "UPDATE messages SET seq = ? WHERE conversation_id = ? AND node_id = ?",
-        ).use { stmt ->
+        connection.withCachedStatement(statements, SQL_UPDATE_MESSAGE_SEQ) { stmt ->
             stmt.bindLong(1, newSeq)
             stmt.bindText(2, conversationIdText)
             stmt.bindText(3, nodeId)
@@ -1739,13 +2137,12 @@ class SqliteConversationStorage(
 
     private fun collectBlobRefsForNode(
         connection: SQLiteConnection,
+        statements: StatementCache,
         conversationIdText: String,
         nodeId: String,
         out: MutableSet<String>,
     ) {
-        connection.prepare(
-            "SELECT blob_name FROM blob_refs WHERE conversation_id = ? AND node_id = ?",
-        ).use { stmt ->
+        connection.withCachedStatement(statements, SQL_COLLECT_BLOB_REFS_FOR_NODE) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.bindText(2, nodeId)
             while (stmt.step()) {
@@ -1756,20 +2153,21 @@ class SqliteConversationStorage(
 
     private fun isBlobReferenced(
         connection: SQLiteConnection,
+        statements: StatementCache,
         conversationIdText: String,
         blobName: String,
-    ): Boolean = connection.prepare(
-        "SELECT 1 FROM blob_refs WHERE conversation_id = ? AND blob_name = ? LIMIT 1",
-    ).use { stmt ->
+    ): Boolean = connection.withCachedStatement(statements, SQL_IS_BLOB_REFERENCED) { stmt ->
         stmt.bindText(1, conversationIdText)
         stmt.bindText(2, blobName)
         stmt.step()
     }
 
-    private fun hasAnyBlobRefs(connection: SQLiteConnection, conversationIdText: String): Boolean =
-        connection.prepare(
-            "SELECT 1 FROM blob_refs WHERE conversation_id = ? LIMIT 1",
-        ).use { stmt ->
+    private fun hasAnyBlobRefs(
+        connection: SQLiteConnection,
+        statements: StatementCache,
+        conversationIdText: String,
+    ): Boolean =
+        connection.withCachedStatement(statements, SQL_HAS_ANY_BLOB_REFS) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.step()
         }
@@ -1785,6 +2183,13 @@ class SqliteConversationStorage(
 
     // ---- Process-wide dual-connection pool registry (§2.1) ----
 
+    private data class HotWindowCacheKey(
+        val conversationIdText: String,
+        val minTail: Int,
+        val hardCap: Int,
+        val lazyBlobHydration: Boolean,
+    )
+
     private class DbPool(
         val path: String,
         val writer: SQLiteConnection,
@@ -1793,32 +2198,189 @@ class SqliteConversationStorage(
     ) {
         val writerMutex = Mutex()
         val readerMutex = Mutex()
+        val writerStatements = StatementCache(writer)
+        val readerStatements = StatementCache(reader)
+
         @Volatile
         var migrationReady: Boolean = false
         @Volatile
         var fallbackLegacyStorage: JsonConversationStorage? = null
 
-        private val writeCaches = HashMap<String, MutableMap<String, CachedNodeWrite>>()
-        val blobMemos = HashMap<String, BlobRefMemo>()
+        private val cacheMutex = Mutex()
+        private var writeEpoch: Long = 0L
+        private var summariesCache: List<ConversationSummary>? = null
+        private val hotWindowCache = LruMap<HotWindowCacheKey, ConversationWindow>(MAX_HOT_WINDOW_ENTRIES)
+        private val writeCaches = LruMap<String, LruMap<String, CachedNodeWrite>>(MAX_CACHED_CONVERSATIONS)
+        private val blobMemos = LruMap<String, BlobRefMemo>(MAX_CACHED_CONVERSATIONS)
 
-        fun writeCacheFor(conversationIdText: String): MutableMap<String, CachedNodeWrite> =
-            writeCaches.getOrPut(conversationIdText) { HashMap() }
+        suspend fun currentWriteEpoch(): Long = cacheMutex.withLock { writeEpoch }
 
-        fun invalidateCache(conversationIdText: String) {
-            writeCaches.remove(conversationIdText)
-            blobMemos.remove(conversationIdText)
+        suspend fun getCachedSummaries(): List<ConversationSummary>? = cacheMutex.withLock { summariesCache }
+
+        suspend fun putCachedSummariesIfEpochMatches(
+            expectedEpoch: Long,
+            summaries: List<ConversationSummary>,
+        ) {
+            cacheMutex.withLock {
+                if (writeEpoch == expectedEpoch) {
+                    summariesCache = summaries
+                }
+            }
         }
 
-        fun clearAllCaches() {
-            writeCaches.clear()
-            blobMemos.clear()
+        suspend fun getCachedHotWindow(key: HotWindowCacheKey): ConversationWindow? =
+            cacheMutex.withLock { hotWindowCache[key] }
+
+        suspend fun recordHotWindowRead(
+            expectedEpoch: Long,
+            conversationIdText: String,
+            cacheKey: HotWindowCacheKey,
+            window: ConversationWindow?,
+            warmEntries: List<Pair<String, CachedNodeWrite>>,
+        ) {
+            cacheMutex.withLock {
+                if (writeEpoch != expectedEpoch) return
+                if (warmEntries.isNotEmpty()) {
+                    val convCache = writeCaches.getOrPut(conversationIdText) {
+                        LruMap(MAX_WRITE_CACHE_NODES_PER_CONV)
+                    }
+                    for ((nodeId, entry) in warmEntries) {
+                        convCache[nodeId] = entry
+                    }
+                }
+                if (window != null) {
+                    hotWindowCache[cacheKey] = window
+                }
+            }
+        }
+
+        suspend fun warmWriteCacheIfEpochMatches(
+            expectedEpoch: Long,
+            conversationIdText: String,
+            warmEntries: List<Pair<String, CachedNodeWrite>>,
+        ) {
+            cacheMutex.withLock {
+                if (writeEpoch != expectedEpoch) return
+                val convCache = writeCaches.getOrPut(conversationIdText) {
+                    LruMap(MAX_WRITE_CACHE_NODES_PER_CONV)
+                }
+                for ((nodeId, entry) in warmEntries) {
+                    convCache[nodeId] = entry
+                }
+            }
+        }
+
+        suspend fun readWriteCacheAndMemo(
+            conversationIdText: String,
+        ): Pair<Map<String, CachedNodeWrite>, BlobRefMemo?> = cacheMutex.withLock {
+            val cacheSnapshot = writeCaches[conversationIdText]?.snapshot() ?: emptyMap()
+            val memo = blobMemos[conversationIdText]
+            cacheSnapshot to memo
+        }
+
+        suspend fun commitSaveWindowCaches(
+            conversationIdText: String,
+            deletedNodeIds: List<String>,
+            cacheDrops: Set<String>,
+            pendingCacheUpdates: Map<String, CachedNodeWrite>,
+            memo: BlobRefMemo,
+        ) {
+            cacheMutex.withLock {
+                writeEpoch += 1
+                summariesCache = null
+                hotWindowCache.removeWhere { it.conversationIdText == conversationIdText }
+                val convCache = writeCaches.getOrPut(conversationIdText) {
+                    LruMap(MAX_WRITE_CACHE_NODES_PER_CONV)
+                }
+                for (delId in deletedNodeIds) convCache.remove(delId)
+                for (dropId in cacheDrops) convCache.remove(dropId)
+                for ((nodeId, entry) in pendingCacheUpdates) {
+                    convCache[nodeId] = entry
+                }
+                blobMemos[conversationIdText] = memo
+            }
+        }
+
+        suspend fun invalidateMetadataMutation(conversationIdText: String) {
+            cacheMutex.withLock {
+                writeEpoch += 1
+                summariesCache = null
+                hotWindowCache.removeWhere { it.conversationIdText == conversationIdText }
+            }
+        }
+
+        suspend fun invalidateEpisodeMutation(conversationIdText: String) {
+            cacheMutex.withLock {
+                writeEpoch += 1
+                hotWindowCache.removeWhere { it.conversationIdText == conversationIdText }
+            }
+        }
+
+        suspend fun invalidateSummariesAndHotWindows() {
+            cacheMutex.withLock {
+                writeEpoch += 1
+                summariesCache = null
+                hotWindowCache.clear()
+            }
+        }
+
+        suspend fun invalidateConversationsFully(conversationIdTexts: Collection<String>) {
+            cacheMutex.withLock {
+                writeEpoch += 1
+                summariesCache = null
+                val idSet = conversationIdTexts.toHashSet()
+                hotWindowCache.removeWhere { it.conversationIdText in idSet }
+                for (idText in conversationIdTexts) {
+                    writeCaches.remove(idText)
+                    blobMemos.remove(idText)
+                }
+            }
+        }
+
+        suspend fun clearAllCaches() {
+            cacheMutex.withLock {
+                writeEpoch += 1
+                summariesCache = null
+                hotWindowCache.clear()
+                writeCaches.clear()
+                blobMemos.clear()
+            }
+        }
+
+        suspend fun inspectCacheStats(conversationIdText: String?): SqliteCacheStats {
+            val writerStmts = writerMutex.withLock { writerStatements.size }
+            val readerStmts = readerMutex.withLock { readerStatements.size }
+            return cacheMutex.withLock {
+                val nodeCount = if (conversationIdText != null) {
+                    writeCaches.peek(conversationIdText)?.size ?: 0
+                } else {
+                    0
+                }
+                val memoEntries = if (conversationIdText != null) {
+                    blobMemos.peek(conversationIdText)?.size ?: 0
+                } else {
+                    0
+                }
+                SqliteCacheStats(
+                    writeCacheConversations = writeCaches.size,
+                    writeCacheNodeCount = nodeCount,
+                    blobMemoConversations = blobMemos.size,
+                    blobMemoEntryCount = memoEntries,
+                    hotWindowEntries = hotWindowCache.size,
+                    hasSummariesCache = summariesCache != null,
+                    writerStatementCount = writerStmts,
+                    readerStatementCount = readerStmts,
+                )
+            }
         }
 
         suspend fun closeConnections() {
             writerMutex.withLock {
                 readerMutex.withLock {
+                    clearAllCaches()
                     withContext(Dispatchers.Default) {
-                        clearAllCaches()
+                        readerStatements.closeAll()
+                        writerStatements.closeAll()
                         runCatching { reader.close() }
                         runCatching { writer.close() }
                     }
@@ -1829,6 +2391,184 @@ class SqliteConversationStorage(
 
     companion object {
         const val ORPHAN_BLOB_DIRECTORY_MIN_AGE_SECONDS = 30L * 60L
+
+        internal const val MAX_CACHED_CONVERSATIONS = 3
+        internal const val MAX_WRITE_CACHE_NODES_PER_CONV = 500
+        internal const val MAX_HOT_WINDOW_ENTRIES = 2
+
+        private const val SQL_LIST_SUMMARIES = """
+            SELECT id, title, assistant_id, create_at, update_at, is_pinned,
+                   message_count, memory_mode, has_image_generation_tool
+            FROM conversations
+            WHERE kind = ?
+            ORDER BY is_pinned DESC, update_at DESC
+        """
+
+        private const val SQL_READ_CONVERSATION_META_ROW =
+            "SELECT header_json, kind, parent_conversation_id, next_seq FROM conversations WHERE id = ?"
+
+        private const val SQL_UPDATE_HEADER_COLUMNS = """
+            UPDATE conversations
+            SET header_json = ?, title = ?, is_pinned = ?, memory_mode = ?
+            WHERE id = ?
+        """
+
+        private const val SQL_SET_CONV_HAS_IMAGE_GEN =
+            "UPDATE conversations SET has_image_generation_tool = 1 WHERE id = ?"
+
+        private const val SQL_SELECT_CHILD_EXECUTION_LINE_IDS =
+            "SELECT id FROM conversations WHERE parent_conversation_id = ? AND kind = ?"
+
+        private const val SQL_SELECT_EXECUTION_LINE_IDS_ORDERED =
+            "SELECT id FROM conversations WHERE parent_conversation_id = ? AND kind = ? ORDER BY create_at ASC"
+
+        private const val SQL_SELECT_ALL_CONVERSATION_IDS =
+            "SELECT id FROM conversations"
+
+        private const val SQL_CONVERSATION_EXISTS =
+            "SELECT 1 FROM conversations WHERE id = ? LIMIT 1"
+
+        private const val SQL_EXPORTED_CONVERSATION_IDS =
+            "SELECT id FROM conversations ORDER BY is_pinned DESC, update_at DESC"
+
+        private const val SQL_COUNT_MESSAGES =
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?"
+
+        private const val SQL_HAS_MESSAGES_BEFORE =
+            "SELECT 1 FROM messages WHERE conversation_id = ? AND seq < ? LIMIT 1"
+
+        private const val SQL_HAS_ANY_IMAGE_GEN =
+            "SELECT 1 FROM messages WHERE conversation_id = ? AND has_image_gen = 1 LIMIT 1"
+
+        private const val SQL_SELECT_TAIL_SEQS =
+            "SELECT seq FROM messages WHERE conversation_id = ? ORDER BY seq DESC LIMIT ?"
+
+        private const val SQL_SELECT_MIN_SEQ_AFTER =
+            "SELECT MIN(seq) FROM messages WHERE conversation_id = ? AND seq > ?"
+
+        private const val SQL_LOAD_HOT_WINDOW_ROWS = """
+            SELECT node_id, seq, node_json, content_hash FROM (
+              SELECT node_id, seq, node_json, content_hash
+              FROM messages
+              WHERE conversation_id = ? AND seq >= ?
+              ORDER BY seq DESC
+              LIMIT ?
+            ) ORDER BY seq ASC
+        """
+
+        private const val SQL_LOAD_OLDER_NODES = """
+            SELECT node_id, seq, node_json, content_hash FROM (
+              SELECT node_id, seq, node_json, content_hash
+              FROM messages
+              WHERE conversation_id = ? AND seq < ?
+              ORDER BY seq DESC
+              LIMIT ?
+            ) ORDER BY seq ASC
+        """
+
+        private const val SQL_SELECT_EXISTING_WINDOW_ROWS =
+            "SELECT node_id, seq, content_hash FROM messages WHERE conversation_id = ? AND seq >= ? ORDER BY seq ASC"
+
+        private const val SQL_UPDATE_MESSAGE_SEQ =
+            "UPDATE messages SET seq = ? WHERE conversation_id = ? AND node_id = ?"
+
+        private const val SQL_COLLECT_BLOB_REFS_FOR_NODE =
+            "SELECT blob_name FROM blob_refs WHERE conversation_id = ? AND node_id = ?"
+
+        private const val SQL_IS_BLOB_REFERENCED =
+            "SELECT 1 FROM blob_refs WHERE conversation_id = ? AND blob_name = ? LIMIT 1"
+
+        private const val SQL_HAS_ANY_BLOB_REFS =
+            "SELECT 1 FROM blob_refs WHERE conversation_id = ? LIMIT 1"
+
+        private const val SQL_SEARCH_CONV_FTS5 = """
+            SELECT m.conversation_id, m.node_id, m.seq, m.search_text
+            FROM message_fts f
+            CROSS JOIN messages m ON m.rowid = f.rowid
+            WHERE f.search_text MATCH ? AND m.conversation_id = ?
+            ORDER BY m.seq DESC
+            LIMIT ?
+        """
+
+        private const val SQL_SEARCH_CONV_LIKE = """
+            SELECT conversation_id, node_id, seq, search_text
+            FROM messages
+            WHERE conversation_id = ? AND search_text LIKE ? ESCAPE '\'
+            ORDER BY seq DESC
+            LIMIT ?
+        """
+
+        private const val SQL_SEARCH_GLOBAL_FTS5 = """
+            SELECT m.conversation_id, m.node_id, m.seq, m.search_text
+            FROM message_fts f
+            CROSS JOIN messages m ON m.rowid = f.rowid
+            CROSS JOIN conversations c ON c.id = m.conversation_id
+            WHERE f.search_text MATCH ? AND c.kind = ?
+            ORDER BY c.is_pinned DESC, c.update_at DESC, m.seq DESC
+            LIMIT ?
+        """
+
+        private const val SQL_SEARCH_GLOBAL_LIKE = """
+            SELECT m.conversation_id, m.node_id, m.seq, m.search_text
+            FROM messages m
+            JOIN conversations c ON c.id = m.conversation_id
+            WHERE c.kind = ? AND m.search_text LIKE ? ESCAPE '\'
+            ORDER BY c.is_pinned DESC, c.update_at DESC, m.seq DESC
+            LIMIT ?
+        """
+
+        private const val SQL_MESSAGE_SEQS_IN_RANGE = """
+            SELECT mi.message_id, m.seq
+            FROM (
+              SELECT node_id, seq
+              FROM messages
+              WHERE conversation_id = ? AND seq >= ?
+              ORDER BY seq ASC
+              LIMIT ?
+            ) m
+            CROSS JOIN message_ids mi ON mi.conversation_id = ? AND mi.node_id = m.node_id
+        """
+
+        private const val SQL_COUNT_AND_FIRST_SEQ_IN_RANGE =
+            "SELECT COUNT(*), MIN(seq) FROM messages WHERE conversation_id = ? AND seq >= ? AND seq <= ?"
+
+        private const val SQL_NODES_IN_SEQ_RANGE = """
+            SELECT seq, node_json
+            FROM messages
+            WHERE conversation_id = ? AND seq >= ? AND seq <= ?
+            ORDER BY seq ASC
+            LIMIT ?
+        """
+
+        private const val SQL_SELECT_ANCHOR_SEQ_BY_MESSAGE_ID = """
+            SELECT m.seq
+            FROM message_ids mi
+            JOIN messages m ON m.conversation_id = mi.conversation_id AND m.node_id = mi.node_id
+            WHERE mi.conversation_id = ? AND mi.message_id = ?
+            LIMIT 1
+        """
+
+        private const val SQL_NODES_AFTER_SEQ = """
+            SELECT seq, node_json
+            FROM messages
+            WHERE conversation_id = ? AND seq > ?
+            ORDER BY seq ASC
+            LIMIT ?
+        """
+
+        private const val SQL_BRANCH_IDENTIFIER = """
+            SELECT node_id, selected_message_id
+            FROM messages
+            WHERE conversation_id = ? AND variant_count > 1 AND selected_message_id != ''
+            ORDER BY seq ASC
+        """
+
+        private const val SQL_BRANCH_IDENTIFIER_ALL = """
+            SELECT node_id, selected_message_id
+            FROM messages
+            WHERE conversation_id = ? AND variant_count > 1
+            ORDER BY seq ASC
+        """
 
         private val poolRegistryMutex = Mutex()
         private val poolsByPath = HashMap<String, DbPool>()
@@ -1869,6 +2609,123 @@ class SqliteConversationStorage(
 internal object SqliteRowCodec {
     private const val IMAGE_GENERATION_TOOL_NAME = "generate_image"
 
+    const val SQL_SELECT_HEADER_JSON =
+        "SELECT header_json FROM conversations WHERE id = ?"
+
+    const val SQL_SELECT_ALL_NODE_JSON =
+        "SELECT node_json FROM messages WHERE conversation_id = ? ORDER BY seq ASC"
+
+    private const val SQL_UPSERT_CONVERSATION = """
+        INSERT INTO conversations (
+          id, header_json, title, assistant_id, create_at, update_at,
+          is_pinned, memory_mode, message_count, has_image_generation_tool,
+          kind, parent_conversation_id, next_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          header_json = excluded.header_json,
+          title = excluded.title,
+          assistant_id = excluded.assistant_id,
+          create_at = excluded.create_at,
+          update_at = excluded.update_at,
+          is_pinned = excluded.is_pinned,
+          memory_mode = excluded.memory_mode,
+          message_count = excluded.message_count,
+          has_image_generation_tool = excluded.has_image_generation_tool,
+          kind = excluded.kind,
+          parent_conversation_id = excluded.parent_conversation_id,
+          next_seq = excluded.next_seq
+    """
+
+    private const val SQL_SELECT_MESSAGE_ROWID_AND_TEXT =
+        "SELECT rowid, search_text FROM messages WHERE conversation_id = ? AND node_id = ?"
+
+    private const val SQL_SELECT_CONV_ROWIDS_AND_TEXT =
+        "SELECT rowid, search_text FROM messages WHERE conversation_id = ?"
+
+    private const val SQL_UPSERT_MESSAGE_RETURNING_ROWID = """
+        INSERT INTO messages (
+          conversation_id, node_id, seq, node_json, content_hash,
+          role, selected_message_id, variant_count, created_at, has_image_gen, search_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id, node_id) DO UPDATE SET
+          seq = excluded.seq,
+          node_json = excluded.node_json,
+          content_hash = excluded.content_hash,
+          role = excluded.role,
+          selected_message_id = excluded.selected_message_id,
+          variant_count = excluded.variant_count,
+          created_at = excluded.created_at,
+          has_image_gen = excluded.has_image_gen,
+          search_text = excluded.search_text
+        RETURNING rowid
+    """
+
+    private const val SQL_UPSERT_MESSAGE = """
+        INSERT INTO messages (
+          conversation_id, node_id, seq, node_json, content_hash,
+          role, selected_message_id, variant_count, created_at, has_image_gen, search_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id, node_id) DO UPDATE SET
+          seq = excluded.seq,
+          node_json = excluded.node_json,
+          content_hash = excluded.content_hash,
+          role = excluded.role,
+          selected_message_id = excluded.selected_message_id,
+          variant_count = excluded.variant_count,
+          created_at = excluded.created_at,
+          has_image_gen = excluded.has_image_gen,
+          search_text = excluded.search_text
+    """
+
+    private const val SQL_INSERT_MIGRATED_MESSAGE = """
+        INSERT INTO messages (
+          conversation_id, node_id, seq, node_json, content_hash,
+          role, selected_message_id, variant_count, created_at, has_image_gen, search_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+
+    private const val SQL_FTS5_INSERT =
+        "INSERT INTO message_fts(rowid, search_text) VALUES (?, ?)"
+
+    private const val SQL_FTS5_DELETE =
+        "INSERT INTO message_fts(message_fts, rowid, search_text) VALUES('delete', ?, ?)"
+
+    private const val SQL_DELETE_MESSAGE_IDS_FOR_NODE =
+        "DELETE FROM message_ids WHERE conversation_id = ? AND node_id = ?"
+
+    private const val SQL_UPSERT_MESSAGE_ID = """
+        INSERT INTO message_ids (conversation_id, message_id, node_id)
+        VALUES (?, ?, ?)
+        ON CONFLICT(conversation_id, message_id) DO UPDATE SET node_id = excluded.node_id
+    """
+
+    private const val SQL_DELETE_BLOB_REFS_FOR_NODE =
+        "DELETE FROM blob_refs WHERE conversation_id = ? AND node_id = ?"
+
+    private const val SQL_INSERT_BLOB_REF =
+        "INSERT OR IGNORE INTO blob_refs (conversation_id, node_id, blob_name) VALUES (?, ?, ?)"
+
+    private const val SQL_DELETE_MESSAGE_ROW =
+        "DELETE FROM messages WHERE conversation_id = ? AND node_id = ?"
+
+    private const val SQL_DELETE_CONV_MESSAGE_IDS =
+        "DELETE FROM message_ids WHERE conversation_id = ?"
+
+    private const val SQL_DELETE_CONV_BLOB_REFS =
+        "DELETE FROM blob_refs WHERE conversation_id = ?"
+
+    private const val SQL_DELETE_CONV_TIMESTAMPS =
+        "DELETE FROM message_timestamps WHERE conversation_id = ?"
+
+    private const val SQL_DELETE_CONV_EPISODES =
+        "DELETE FROM episodes WHERE conversation_id = ?"
+
+    private const val SQL_DELETE_CONV_MESSAGES =
+        "DELETE FROM messages WHERE conversation_id = ?"
+
+    private const val SQL_DELETE_CONVERSATION =
+        "DELETE FROM conversations WHERE id = ?"
+
     fun encodeHeader(conversation: Conversation): String =
         JsonInstant.encodeToString(
             conversation.copy(
@@ -1877,24 +2734,100 @@ internal object SqliteRowCodec {
             ),
         )
 
-    fun readHeader(connection: SQLiteConnection, idText: String): Conversation? =
-        connection.prepare("SELECT header_json FROM conversations WHERE id = ?").use { stmt ->
+    fun readHeaderJson(
+        connection: SQLiteConnection,
+        idText: String,
+        cache: StatementCache? = null,
+    ): String? =
+        connection.withCachedStatement(cache, SQL_SELECT_HEADER_JSON) { stmt ->
             stmt.bindText(1, idText)
-            if (stmt.step()) JsonInstant.decodeFromString<Conversation>(stmt.getText(0)) else null
+            if (stmt.step()) stmt.getText(0) else null
         }
 
-    fun readFullConversationDiskForm(connection: SQLiteConnection, idText: String): Conversation? {
-        val header = readHeader(connection, idText) ?: return null
+    fun readHeader(
+        connection: SQLiteConnection,
+        idText: String,
+        cache: StatementCache? = null,
+    ): Conversation? =
+        readHeaderJson(connection, idText, cache)?.let { JsonInstant.decodeFromString<Conversation>(it) }
+
+    fun readFullConversationDiskForm(
+        connection: SQLiteConnection,
+        idText: String,
+        cache: StatementCache? = null,
+    ): Conversation? {
+        val header = readHeader(connection, idText, cache) ?: return null
         val nodes = ArrayList<MessageNode>()
-        connection.prepare(
-            "SELECT node_json FROM messages WHERE conversation_id = ? ORDER BY seq ASC",
-        ).use { stmt ->
+        connection.withCachedStatement(cache, SQL_SELECT_ALL_NODE_JSON) { stmt ->
             stmt.bindText(1, idText)
             while (stmt.step()) {
                 nodes += JsonInstant.decodeFromString<MessageNode>(stmt.getText(0))
             }
         }
         return header.copy(messageNodes = nodes, newConversation = false)
+    }
+
+    /**
+     * Finds the `[` and `]` indices of the top-level `"messageNodes":[]` property in [headerJson].
+     * String- and nesting-aware so a title/suggestion containing `"messageNodes":[]` can never match.
+     */
+    fun findTopLevelEmptyMessageNodesRange(headerJson: String): Pair<Int, Int>? {
+        val n = headerJson.length
+        var i = 0
+        var depth = 0
+        while (i < n) {
+            when (headerJson[i]) {
+                '{' -> {
+                    depth += 1
+                    i += 1
+                }
+                '}' -> {
+                    depth -= 1
+                    i += 1
+                }
+                '[' -> {
+                    depth += 1
+                    i += 1
+                }
+                ']' -> {
+                    depth -= 1
+                    i += 1
+                }
+                '"' -> {
+                    val strStart = i
+                    i += 1
+                    while (i < n) {
+                        val c = headerJson[i]
+                        if (c == '\\') {
+                            i += 2
+                        } else if (c == '"') {
+                            break
+                        } else {
+                            i += 1
+                        }
+                    }
+                    if (i >= n) return null
+                    val strEnd = i
+                    i += 1
+                    if (depth == 1
+                        && strEnd - strStart - 1 == 12
+                        && headerJson.regionMatches(strStart + 1, "messageNodes", 0, 12)
+                    ) {
+                        var j = i
+                        while (j < n && headerJson[j].isWhitespace()) j += 1
+                        if (j < n && headerJson[j] == ':') {
+                            j += 1
+                            while (j < n && headerJson[j].isWhitespace()) j += 1
+                            if (j + 1 < n && headerJson[j] == '[' && headerJson[j + 1] == ']') {
+                                return j to (j + 1)
+                            }
+                        }
+                    }
+                }
+                else -> i += 1
+            }
+        }
+        return null
     }
 
     fun hasImageGenerationTool(node: MessageNode): Boolean {
@@ -1913,30 +2846,10 @@ internal object SqliteRowCodec {
         kind: String,
         parentConversationId: String?,
         nextSeq: Long,
+        cache: StatementCache? = null,
     ) {
         // NEVER use INSERT OR REPLACE on `conversations`: it fires ON DELETE CASCADE on messages/episodes!
-        connection.prepare(
-            """
-            INSERT INTO conversations (
-              id, header_json, title, assistant_id, create_at, update_at,
-              is_pinned, memory_mode, message_count, has_image_generation_tool,
-              kind, parent_conversation_id, next_seq
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-              header_json = excluded.header_json,
-              title = excluded.title,
-              assistant_id = excluded.assistant_id,
-              create_at = excluded.create_at,
-              update_at = excluded.update_at,
-              is_pinned = excluded.is_pinned,
-              memory_mode = excluded.memory_mode,
-              message_count = excluded.message_count,
-              has_image_generation_tool = excluded.has_image_generation_tool,
-              kind = excluded.kind,
-              parent_conversation_id = excluded.parent_conversation_id,
-              next_seq = excluded.next_seq
-            """.trimIndent(),
-        ).use { stmt ->
+        connection.withCachedStatement(cache, SQL_UPSERT_CONVERSATION) { stmt ->
             stmt.bindText(1, conversation.id.toString().lowercase())
             stmt.bindText(2, headerJson)
             stmt.bindText(3, conversation.title)
@@ -1954,7 +2867,11 @@ internal object SqliteRowCodec {
         }
     }
 
-    fun upsertMessageRow(
+    /**
+     * Upserts a message row and keeps External Content FTS5 (`message_fts`) in sync in O(log N)
+     * by `messages.rowid`.
+     */
+    fun upsertMessageRowWithFts(
         connection: SQLiteConnection,
         conversationIdText: String,
         node: MessageNode,
@@ -1962,29 +2879,102 @@ internal object SqliteRowCodec {
         nodeJson: String,
         contentHash: String,
         hasImageGen: Boolean,
+        searchText: String,
+        isFts5Available: Boolean,
+        rowMayAlreadyExist: Boolean,
+        cache: StatementCache? = null,
+    ) {
+        val nodeIdText = node.id.toString().lowercase()
+        val selected = node.messages.getOrNull(node.selectIndex)
+        val role = (selected?.role ?: node.role).name
+        val selectedMessageId = selected?.id?.toString()?.lowercase() ?: ""
+        val createdAtMs = selected?.createdAt?.toInstant(TimeZone.UTC)?.toEpochMilliseconds() ?: 0L
+
+        if (!isFts5Available) {
+            connection.withCachedStatement(cache, SQL_UPSERT_MESSAGE) { stmt ->
+                stmt.bindText(1, conversationIdText)
+                stmt.bindText(2, nodeIdText)
+                stmt.bindLong(3, seq)
+                stmt.bindText(4, nodeJson)
+                stmt.bindText(5, contentHash)
+                stmt.bindText(6, role)
+                stmt.bindText(7, selectedMessageId)
+                stmt.bindInt(8, node.messages.size)
+                stmt.bindLong(9, createdAtMs)
+                stmt.bindInt(10, if (hasImageGen) 1 else 0)
+                stmt.bindText(11, searchText)
+                stmt.step()
+            }
+            return
+        }
+
+        var oldRowid: Long? = null
+        var oldSearchText: String? = null
+        if (rowMayAlreadyExist) {
+            connection.withCachedStatement(cache, SQL_SELECT_MESSAGE_ROWID_AND_TEXT) { stmt ->
+                stmt.bindText(1, conversationIdText)
+                stmt.bindText(2, nodeIdText)
+                if (stmt.step()) {
+                    oldRowid = stmt.getLong(0)
+                    oldSearchText = stmt.getText(1)
+                }
+            }
+            val existingRowid = oldRowid
+            val existingSearchText = oldSearchText
+            if (existingRowid != null && existingSearchText != searchText) {
+                connection.withCachedStatement(cache, SQL_FTS5_DELETE) { stmt ->
+                    stmt.bindLong(1, existingRowid)
+                    stmt.bindText(2, existingSearchText ?: "")
+                    stmt.step()
+                }
+            }
+        }
+
+        val newRowid = connection.withCachedStatement(cache, SQL_UPSERT_MESSAGE_RETURNING_ROWID) { stmt ->
+            stmt.bindText(1, conversationIdText)
+            stmt.bindText(2, nodeIdText)
+            stmt.bindLong(3, seq)
+            stmt.bindText(4, nodeJson)
+            stmt.bindText(5, contentHash)
+            stmt.bindText(6, role)
+            stmt.bindText(7, selectedMessageId)
+            stmt.bindInt(8, node.messages.size)
+            stmt.bindLong(9, createdAtMs)
+            stmt.bindInt(10, if (hasImageGen) 1 else 0)
+            stmt.bindText(11, searchText)
+            if (stmt.step()) stmt.getLong(0) else -1L
+        }
+
+        if (newRowid >= 0L && (oldRowid == null || oldRowid != newRowid || oldSearchText != searchText)) {
+            connection.withCachedStatement(cache, SQL_FTS5_INSERT) { stmt ->
+                stmt.bindLong(1, newRowid)
+                stmt.bindText(2, searchText)
+                stmt.step()
+            }
+        }
+    }
+
+    /**
+     * Direct bulk-insert helper for [LegacyJsonMigration] (skips FTS5 per-row writes; caller runs a
+     * single `INSERT INTO message_fts(message_fts) VALUES('rebuild')` at migration completion).
+     */
+    fun insertMigratedMessageRow(
+        connection: SQLiteConnection,
+        conversationIdText: String,
+        node: MessageNode,
+        seq: Long,
+        nodeJson: String,
+        contentHash: String,
+        hasImageGen: Boolean,
+        searchText: String,
+        cache: StatementCache? = null,
     ) {
         val selected = node.messages.getOrNull(node.selectIndex)
         val role = (selected?.role ?: node.role).name
         val selectedMessageId = selected?.id?.toString()?.lowercase() ?: ""
         val createdAtMs = selected?.createdAt?.toInstant(TimeZone.UTC)?.toEpochMilliseconds() ?: 0L
 
-        connection.prepare(
-            """
-            INSERT INTO messages (
-              conversation_id, node_id, seq, node_json, content_hash,
-              role, selected_message_id, variant_count, created_at, has_image_gen
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(conversation_id, node_id) DO UPDATE SET
-              seq = excluded.seq,
-              node_json = excluded.node_json,
-              content_hash = excluded.content_hash,
-              role = excluded.role,
-              selected_message_id = excluded.selected_message_id,
-              variant_count = excluded.variant_count,
-              created_at = excluded.created_at,
-              has_image_gen = excluded.has_image_gen
-            """.trimIndent(),
-        ).use { stmt ->
+        connection.withCachedStatement(cache, SQL_INSERT_MIGRATED_MESSAGE) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.bindText(2, node.id.toString().lowercase())
             stmt.bindLong(3, seq)
@@ -1995,6 +2985,7 @@ internal object SqliteRowCodec {
             stmt.bindInt(8, node.messages.size)
             stmt.bindLong(9, createdAtMs)
             stmt.bindInt(10, if (hasImageGen) 1 else 0)
+            stmt.bindText(11, searchText)
             stmt.step()
         }
     }
@@ -2004,25 +2995,20 @@ internal object SqliteRowCodec {
         conversationIdText: String,
         node: MessageNode,
         blobNames: Set<String>,
-        searchText: String,
+        deleteExisting: Boolean = true,
+        cache: StatementCache? = null,
     ) {
         val nodeIdText = node.id.toString().lowercase()
 
-        connection.prepare(
-            "DELETE FROM message_ids WHERE conversation_id = ? AND node_id = ?",
-        ).use { stmt ->
-            stmt.bindText(1, conversationIdText)
-            stmt.bindText(2, nodeIdText)
-            stmt.step()
+        if (deleteExisting) {
+            connection.withCachedStatement(cache, SQL_DELETE_MESSAGE_IDS_FOR_NODE) { stmt ->
+                stmt.bindText(1, conversationIdText)
+                stmt.bindText(2, nodeIdText)
+                stmt.step()
+            }
         }
         if (node.messages.isNotEmpty()) {
-            connection.prepare(
-                """
-                INSERT INTO message_ids (conversation_id, message_id, node_id)
-                VALUES (?, ?, ?)
-                ON CONFLICT(conversation_id, message_id) DO UPDATE SET node_id = excluded.node_id
-                """.trimIndent(),
-            ).use { stmt ->
+            connection.withCachedStatement(cache, SQL_UPSERT_MESSAGE_ID) { stmt ->
                 for (msg in node.messages) {
                     stmt.reset()
                     stmt.clearBindings()
@@ -2034,17 +3020,15 @@ internal object SqliteRowCodec {
             }
         }
 
-        connection.prepare(
-            "DELETE FROM blob_refs WHERE conversation_id = ? AND node_id = ?",
-        ).use { stmt ->
-            stmt.bindText(1, conversationIdText)
-            stmt.bindText(2, nodeIdText)
-            stmt.step()
+        if (deleteExisting) {
+            connection.withCachedStatement(cache, SQL_DELETE_BLOB_REFS_FOR_NODE) { stmt ->
+                stmt.bindText(1, conversationIdText)
+                stmt.bindText(2, nodeIdText)
+                stmt.step()
+            }
         }
         if (blobNames.isNotEmpty()) {
-            connection.prepare(
-                "INSERT OR IGNORE INTO blob_refs (conversation_id, node_id, blob_name) VALUES (?, ?, ?)",
-            ).use { stmt ->
+            connection.withCachedStatement(cache, SQL_INSERT_BLOB_REF) { stmt ->
                 for (blobName in blobNames) {
                     stmt.reset()
                     stmt.clearBindings()
@@ -2055,75 +3039,99 @@ internal object SqliteRowCodec {
                 }
             }
         }
+    }
 
-        connection.prepare(
-            "DELETE FROM message_fts WHERE conversation_id = ? AND node_id = ?",
-        ).use { stmt ->
-            stmt.bindText(1, conversationIdText)
-            stmt.bindText(2, nodeIdText)
-            stmt.step()
-        }
-        if (searchText.isNotEmpty()) {
-            connection.prepare(
-                "INSERT INTO message_fts (text, conversation_id, node_id) VALUES (?, ?, ?)",
-            ).use { stmt ->
-                stmt.bindText(1, searchText)
-                stmt.bindText(2, conversationIdText)
-                stmt.bindText(3, nodeIdText)
-                stmt.step()
+    fun deleteMessageRow(
+        connection: SQLiteConnection,
+        conversationIdText: String,
+        nodeIdText: String,
+        isFts5Available: Boolean,
+        cache: StatementCache? = null,
+    ) {
+        if (isFts5Available) {
+            var oldRowid: Long? = null
+            var oldSearchText: String? = null
+            connection.withCachedStatement(cache, SQL_SELECT_MESSAGE_ROWID_AND_TEXT) { stmt ->
+                stmt.bindText(1, conversationIdText)
+                stmt.bindText(2, nodeIdText)
+                if (stmt.step()) {
+                    oldRowid = stmt.getLong(0)
+                    oldSearchText = stmt.getText(1)
+                }
+            }
+            val existingRowid = oldRowid
+            if (existingRowid != null) {
+                connection.withCachedStatement(cache, SQL_FTS5_DELETE) { stmt ->
+                    stmt.bindLong(1, existingRowid)
+                    stmt.bindText(2, oldSearchText ?: "")
+                    stmt.step()
+                }
             }
         }
-    }
-
-    fun deleteMessageRow(connection: SQLiteConnection, conversationIdText: String, nodeIdText: String) {
-        connection.prepare("DELETE FROM message_fts WHERE conversation_id = ? AND node_id = ?").use { stmt ->
+        connection.withCachedStatement(cache, SQL_DELETE_MESSAGE_IDS_FOR_NODE) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.bindText(2, nodeIdText)
             stmt.step()
         }
-        connection.prepare("DELETE FROM message_ids WHERE conversation_id = ? AND node_id = ?").use { stmt ->
+        connection.withCachedStatement(cache, SQL_DELETE_BLOB_REFS_FOR_NODE) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.bindText(2, nodeIdText)
             stmt.step()
         }
-        connection.prepare("DELETE FROM blob_refs WHERE conversation_id = ? AND node_id = ?").use { stmt ->
-            stmt.bindText(1, conversationIdText)
-            stmt.bindText(2, nodeIdText)
-            stmt.step()
-        }
-        connection.prepare("DELETE FROM messages WHERE conversation_id = ? AND node_id = ?").use { stmt ->
+        connection.withCachedStatement(cache, SQL_DELETE_MESSAGE_ROW) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.bindText(2, nodeIdText)
             stmt.step()
         }
     }
 
-    fun deleteConversationRows(connection: SQLiteConnection, conversationIdText: String) {
-        connection.prepare("DELETE FROM message_fts WHERE conversation_id = ?").use { stmt ->
+    fun deleteConversationRows(
+        connection: SQLiteConnection,
+        conversationIdText: String,
+        isFts5Available: Boolean,
+        cache: StatementCache? = null,
+    ) {
+        if (isFts5Available) {
+            val ftsRows = ArrayList<Pair<Long, String>>()
+            connection.withCachedStatement(cache, SQL_SELECT_CONV_ROWIDS_AND_TEXT) { stmt ->
+                stmt.bindText(1, conversationIdText)
+                while (stmt.step()) {
+                    ftsRows += stmt.getLong(0) to stmt.getText(1)
+                }
+            }
+            if (ftsRows.isNotEmpty()) {
+                connection.withCachedStatement(cache, SQL_FTS5_DELETE) { stmt ->
+                    for ((rowid, searchText) in ftsRows) {
+                        stmt.reset()
+                        stmt.clearBindings()
+                        stmt.bindLong(1, rowid)
+                        stmt.bindText(2, searchText)
+                        stmt.step()
+                    }
+                }
+            }
+        }
+        connection.withCachedStatement(cache, SQL_DELETE_CONV_MESSAGE_IDS) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.step()
         }
-        connection.prepare("DELETE FROM message_ids WHERE conversation_id = ?").use { stmt ->
+        connection.withCachedStatement(cache, SQL_DELETE_CONV_BLOB_REFS) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.step()
         }
-        connection.prepare("DELETE FROM blob_refs WHERE conversation_id = ?").use { stmt ->
+        connection.withCachedStatement(cache, SQL_DELETE_CONV_TIMESTAMPS) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.step()
         }
-        connection.prepare("DELETE FROM message_timestamps WHERE conversation_id = ?").use { stmt ->
+        connection.withCachedStatement(cache, SQL_DELETE_CONV_EPISODES) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.step()
         }
-        connection.prepare("DELETE FROM episodes WHERE conversation_id = ?").use { stmt ->
+        connection.withCachedStatement(cache, SQL_DELETE_CONV_MESSAGES) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.step()
         }
-        connection.prepare("DELETE FROM messages WHERE conversation_id = ?").use { stmt ->
-            stmt.bindText(1, conversationIdText)
-            stmt.step()
-        }
-        connection.prepare("DELETE FROM conversations WHERE id = ?").use { stmt ->
+        connection.withCachedStatement(cache, SQL_DELETE_CONVERSATION) { stmt ->
             stmt.bindText(1, conversationIdText)
             stmt.step()
         }
