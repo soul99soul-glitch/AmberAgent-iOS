@@ -13,7 +13,7 @@ enum MarkdownStyle {
     case compact
 }
 
-private struct AmberMarkdownParseResult {
+struct AmberMarkdownParseResult: @unchecked Sendable {
     let source: String
     let children: [PackedAstNode]
     let failed: Bool
@@ -31,6 +31,10 @@ final class AmberMarkdownAstCache: @unchecked Sendable {
     static let shared = AmberMarkdownAstCache()
 
     private let cache = NSCache<NSString, AmberMarkdownParseResultBox>()
+    #if DEBUG
+    private let metricsLock = NSLock()
+    private var ffiParseCount = 0
+    #endif
 
     private init() {
         cache.countLimit = 200
@@ -40,7 +44,11 @@ final class AmberMarkdownAstCache: @unchecked Sendable {
         cache.removeAllObjects()
     }
 
-    fileprivate func result(for markdown: String) -> AmberMarkdownParseResult {
+    func cachedResult(for markdown: String) -> AmberMarkdownParseResult? {
+        cache.object(forKey: markdown as NSString)?.value
+    }
+
+    func result(for markdown: String) -> AmberMarkdownParseResult {
         let key = markdown as NSString
         if let cached = cache.object(forKey: key) {
             return cached.value
@@ -48,6 +56,11 @@ final class AmberMarkdownAstCache: @unchecked Sendable {
 
         var source = markdown
         source.makeContiguousUTF8()
+        #if DEBUG
+        metricsLock.lock()
+        ffiParseCount += 1
+        metricsLock.unlock()
+        #endif
         let result: AmberMarkdownParseResult
         if let data = MarkdownBridge.parse(source),
            let reader = PackedAstReader(data: data),
@@ -59,6 +72,41 @@ final class AmberMarkdownAstCache: @unchecked Sendable {
         cache.setObject(AmberMarkdownParseResultBox(result), forKey: key)
         return result
     }
+
+    @discardableResult
+    func prewarm(_ markdowns: [String]) -> Task<Void, Never> {
+        let uncached = markdowns.filter { !$0.isEmpty && cachedResult(for: $0) == nil }
+        guard !uncached.isEmpty else {
+            return Task {}
+        }
+        return Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            for markdown in uncached {
+                if Task.isCancelled { return }
+                _ = self.result(for: markdown)
+            }
+        }
+    }
+
+    @discardableResult
+    func prewarm(_ markdown: String) -> Task<Void, Never> {
+        prewarm([markdown])
+    }
+
+    #if DEBUG
+    var ffiParseCountForTesting: Int {
+        metricsLock.lock()
+        defer { metricsLock.unlock() }
+        return ffiParseCount
+    }
+
+    func resetForTesting() {
+        clearMemoryCache()
+        metricsLock.lock()
+        ffiParseCount = 0
+        metricsLock.unlock()
+    }
+    #endif
 }
 
 enum AmberMarkdownMath {
@@ -763,12 +811,22 @@ struct AmberMarkdownView: View {
     }
 
     static func repairRejectedStrong(in raw: String) -> AttributedString {
+        // Fast UTF-8 byte gate: rejected strong markers require `**` (0x2A 0x2A)
+        // or `__` (0x5F 0x5F). Skip both Swift Regex engines completely when absent.
+        let (hasDoubleStar, hasDoubleUnderscore) = scanRejectedStrongTriggers(in: raw)
+        guard hasDoubleStar || hasDoubleUnderscore else {
+            return AttributedString(raw)
+        }
         guard let star = rejectedStarStrong, let underscore = rejectedUnderscoreStrong else {
             return AttributedString(raw)
         }
         var ranges: [Range<String.Index>] = []
-        ranges.append(contentsOf: raw.matches(of: star).map(\.range))
-        ranges.append(contentsOf: raw.matches(of: underscore).map(\.range))
+        if hasDoubleStar {
+            ranges.append(contentsOf: raw.matches(of: star).map(\.range))
+        }
+        if hasDoubleUnderscore {
+            ranges.append(contentsOf: raw.matches(of: underscore).map(\.range))
+        }
         guard !ranges.isEmpty else { return AttributedString(raw) }
         ranges.sort { $0.lowerBound < $1.lowerBound }
 
@@ -794,6 +852,46 @@ struct AmberMarkdownView: View {
             result.append(AttributedString(String(raw[cursor...])))
         }
         return result
+    }
+
+    private static func scanRejectedStrongTriggers(in raw: String) -> (hasDoubleStar: Bool, hasDoubleUnderscore: Bool) {
+        if let fast = raw.utf8.withContiguousStorageIfAvailable({ buffer -> (Bool, Bool) in
+            let count = buffer.count
+            guard count >= 5 else { return (false, false) }
+            var starPairs = 0
+            var underscorePairs = 0
+            var prev: UInt8 = 0
+            for i in 0..<count {
+                let b = buffer[i]
+                if b == 0x2A && prev == 0x2A {
+                    starPairs += 1
+                    prev = 0
+                } else if b == 0x5F && prev == 0x5F {
+                    underscorePairs += 1
+                    prev = 0
+                } else {
+                    prev = b
+                }
+            }
+            return (starPairs >= 2, underscorePairs >= 2)
+        }) {
+            return fast
+        }
+        var starPairs = 0
+        var underscorePairs = 0
+        var prev: UInt8 = 0
+        for b in raw.utf8 {
+            if b == 0x2A && prev == 0x2A {
+                starPairs += 1
+                prev = 0
+            } else if b == 0x5F && prev == 0x5F {
+                underscorePairs += 1
+                prev = 0
+            } else {
+                prev = b
+            }
+        }
+        return (starPairs >= 2, underscorePairs >= 2)
     }
 
     /// Whether a character belongs to a CJK script (or CJK/fullwidth punctuation), used

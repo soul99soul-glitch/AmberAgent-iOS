@@ -18,6 +18,10 @@ private struct ChatStreamingGraphMessageIDKey: EnvironmentKey {
     static let defaultValue: String? = nil
 }
 
+private struct ChatStreamingLiveTextRelayKey: EnvironmentKey {
+    static let defaultValue: ChatStreamingLiveTextRelay? = nil
+}
+
 extension EnvironmentValues {
     var chatPacesStreamingTextBlocks: Bool {
         get { self[ChatPacesStreamingTextBlocksKey.self] }
@@ -37,6 +41,75 @@ extension EnvironmentValues {
     var chatStreamingGraphMessageID: String? {
         get { self[ChatStreamingGraphMessageIDKey.self] }
         set { self[ChatStreamingGraphMessageIDKey.self] = newValue }
+    }
+
+    var chatStreamingLiveTextRelay: ChatStreamingLiveTextRelay? {
+        get { self[ChatStreamingLiveTextRelayKey.self] }
+        set { self[ChatStreamingLiveTextRelayKey.self] = newValue }
+    }
+}
+
+/// Relays append-only plain-text deltas from `ChatStreamingGraphHost` straight to
+/// the active outer `ChatStreamingRevealPacer` so `host.rootView` is not replaced
+/// every 48ms while `ParagraphUIView` direct-append is serving the stream.
+@MainActor
+final class ChatStreamingLiveTextRelay: Equatable {
+    nonisolated static func == (lhs: ChatStreamingLiveTextRelay, rhs: ChatStreamingLiveTextRelay) -> Bool {
+        lhs === rhs
+    }
+
+    private weak var pacerBox: ChatStreamingRevealPacerBox?
+    private var wakeDrain: (() -> Void)?
+
+    nonisolated init() {}
+
+    func attach(pacerBox: ChatStreamingRevealPacerBox, wakeDrain: @escaping () -> Void) {
+        self.pacerBox = pacerBox
+        self.wakeDrain = wakeDrain
+    }
+
+    func detach(pacerBox: ChatStreamingRevealPacerBox) {
+        guard self.pacerBox === pacerBox else { return }
+        self.pacerBox = nil
+        self.wakeDrain = nil
+    }
+
+    func clearRelayedText() {
+        pacerBox?.liveRelayedText = nil
+        pacerBox?.relayDrainTask?.cancel()
+        pacerBox?.relayDrainTask = nil
+    }
+
+    func tryRelayPlainAppend(from previousText: String, to newText: String) -> Bool {
+        guard let pacerBox,
+              let wakeDrain,
+              !pacerBox.isTableBypassed,
+              pacerBox.tailCoordinator.canDirectAppend() else {
+            return false
+        }
+        let oldUTF16 = previousText.utf16.count
+        let newUTF16 = newText.utf16.count
+        guard oldUTF16 > 0,
+              newUTF16 > oldUTF16,
+              ChatStreamingTailCoordinator.hasUTF16PrefixFast(newText, matching: previousText, length: oldUTF16),
+              ChatStreamingTailCoordinator.canDirectAppendSlice(in: newText, from: oldUTF16, to: newUTF16),
+              !Self.containsRelayForbiddenSyntax(in: newText, fromUTF16: oldUTF16, toUTF16: newUTF16) else {
+            return false
+        }
+        pacerBox.liveRelayedText = newText
+        wakeDrain()
+        return true
+    }
+
+    private static func containsRelayForbiddenSyntax(in text: String, fromUTF16 start: Int, toUTF16 end: Int) -> Bool {
+        let ns = text as NSString
+        for idx in start..<end {
+            let unit = ns.character(at: idx)
+            if unit == 0x7B || unit == 0x22 || unit == 0x27 { // '{', '"', '\''
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -88,6 +161,16 @@ final class ChatStreamingTailCoordinator: Equatable {
         lastVerifiedSourceUTF16Count = text.utf16.count
     }
 
+    func canDirectAppend() -> Bool {
+        guard !syncedEndsWithTrimmedWhitespace,
+              let syncedBaseText,
+              !syncedBaseText.isEmpty,
+              let sink else {
+            return false
+        }
+        return sink.canDirectAppend()
+    }
+
     func setGatesHeightByLineCount(_ enabled: Bool) {
         sink?.setGatesHeightByLineCount(enabled)
     }
@@ -111,11 +194,11 @@ final class ChatStreamingTailCoordinator: Equatable {
 
         if totalUTF16 != lastVerifiedSourceUTF16Count {
             if let previousSource = lastVerifiedSourceText,
-               Self.hasUTF16Prefix(fullText, matching: previousSource, length: currentUTF16) {
+               Self.hasUTF16PrefixFast(fullText, matching: previousSource, length: currentUTF16) {
                 lastVerifiedSourceText = fullText
                 lastVerifiedSourceUTF16Count = totalUTF16
             } else if currentUTF16 == syncedBaseText.utf16.count,
-                      Self.hasUTF16Prefix(fullText, matching: syncedBaseText, length: currentUTF16) {
+                      Self.hasUTF16PrefixFast(fullText, matching: syncedBaseText, length: currentUTF16) {
                 lastVerifiedSourceText = fullText
                 lastVerifiedSourceUTF16Count = totalUTF16
             } else {
@@ -148,8 +231,22 @@ final class ChatStreamingTailCoordinator: Equatable {
         return result
     }
 
-    private static func hasUTF16Prefix(_ fullText: String, matching previous: String, length: Int) -> Bool {
+    static func hasUTF16PrefixFast(_ fullText: String, matching previous: String, length: Int) -> Bool {
         guard length > 0 else { return true }
+        // Fast zero-allocation UTF-8 path when `previous` is entirely contained within `length`.
+        if let utf8Result = fullText.utf8.withContiguousStorageIfAvailable({ fullBuf -> Bool? in
+            previous.utf8.withContiguousStorageIfAvailable { prevBuf -> Bool? in
+                guard prevBuf.count <= fullBuf.count else { return nil }
+                // When previous.utf16.count == length, full prefix match in UTF-8 is exact.
+                if previous.utf16.count == length {
+                    guard prevBuf.count > 0 else { return true }
+                    return memcmp(fullBuf.baseAddress!, prevBuf.baseAddress!, prevBuf.count) == 0
+                }
+                return nil
+            } ?? nil
+        }) ?? nil {
+            return utf8Result
+        }
         let nsFull = fullText as NSString
         let nsPrev = previous as NSString
         guard nsFull.length >= length, nsPrev.length >= length else { return false }
@@ -160,12 +257,22 @@ final class ChatStreamingTailCoordinator: Equatable {
                 range: NSRange(location: 0, length: length)
             ) == .orderedSame
         }
-        let prefixSlice = nsPrev.substring(with: NSRange(location: 0, length: length))
-        return nsFull.compare(
-            prefixSlice,
-            options: .literal,
-            range: NSRange(location: 0, length: length)
-        ) == .orderedSame
+        // Chunked stack-buffer comparison without allocating an intermediate substring copy.
+        let chunkSize = 256
+        var offset = 0
+        var fullUnits = [UInt16](repeating: 0, count: chunkSize)
+        var prevUnits = [UInt16](repeating: 0, count: chunkSize)
+        while offset < length {
+            let step = min(chunkSize, length - offset)
+            let range = NSRange(location: offset, length: step)
+            nsFull.getCharacters(&fullUnits, range: range)
+            nsPrev.getCharacters(&prevUnits, range: range)
+            if memcmp(&fullUnits, &prevUnits, step * MemoryLayout<UInt16>.size) != 0 {
+                return false
+            }
+            offset += step
+        }
+        return true
     }
 
     static func canDirectAppendSlice(in fullText: String, from currentUTF16: Int, to nextUTF16: Int) -> Bool {
@@ -377,6 +484,7 @@ struct ChatStreamingRevealPacer<Content: View>: View {
     @ViewBuilder let content: (String, Bool) -> Content
 
     @Environment(\.chatTimelineGrowth) private var timelineGrowth
+    @Environment(\.chatStreamingLiveTextRelay) private var liveTextRelay
     @State private var revealedUTF16Count = 0
     /// 是否处于需要逐字推进或收尾排空的会话期。
     /// 历史非流式行在 `init` 时直接为 `false`，首帧即直接渲染完整 `text`，
@@ -455,14 +563,29 @@ struct ChatStreamingRevealPacer<Content: View>: View {
         isStreaming && (!reduceMotion || IOSChatRenderPreferences.shared.isSegmentedReplyDelivery)
     }
 
+    /// Returns the live relayed plain-text delta when `ChatStreamingGraphHost`
+    /// bypassed a `rootView` replacement, otherwise the authoritative `text`.
+    private var activeTargetText: String {
+        if initiallyRevealedUTF16Count == nil,
+           isStreaming,
+           liveRenderingEnabled,
+           !IOSChatRenderPreferences.shared.isSegmentedReplyDelivery,
+           let relayed = pacerBox.liveRelayedText,
+           relayed.utf16.count > text.utf16.count {
+            return relayed
+        }
+        return text
+    }
+
     var body: some View {
         let isSegmentedMode = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
+        let targetText = activeTargetText
         let activeSegmented = isSegmentedMode && (isStreaming || isActivelyPacing)
         let activePacing = !isSegmentedMode && !reduceMotion && (isStreaming || isActivelyPacing)
         // Markdown 表格在 `ChatStreamingBlockMarkdownView` 内部已有稳定前缀 + 尾部节流分块策略；
         // 若外层再按 60fps 逐字切片并对整张 `TableView` 施加 `.frame(height: displayedHeight)` 动画，
         // 会导致数百个单元格每 16ms 触发多遍 `TableLayout` 与滚动几何反馈环（单帧卡死 200-330ms）。
-        let bypassPacingForTable = activePacing && pacerBox.containsTable(in: text)
+        let bypassPacingForTable = activePacing && pacerBox.containsTable(in: targetText)
         let effectiveRevealedUTF16 = liveRenderingEnabled
             ? revealedUTF16Count
             : max(revealedUTF16Count, pacerBox.currentUTF16Count)
@@ -471,23 +594,23 @@ struct ChatStreamingRevealPacer<Content: View>: View {
         let localPendingReveal: Bool
         if activeSegmented {
             let committedUTF16 = liveRenderingEnabled
-                ? pacerBox.committedSegmentedUTF16Count(for: text, isStreaming: isStreaming)
-                : min(pacerBox.currentUTF16Count, text.utf16.count)
-            displayedText = ChatStreamingRevealTiming.slicedPrefix(of: text, utf16Count: committedUTF16)
+                ? pacerBox.committedSegmentedUTF16Count(for: targetText, isStreaming: isStreaming)
+                : min(pacerBox.currentUTF16Count, targetText.utf16.count)
+            displayedText = ChatStreamingRevealTiming.slicedPrefix(of: targetText, utf16Count: committedUTF16)
             heightTransitionActive = false
-            localPendingReveal = committedUTF16 < text.utf16.count || isActivelyPacing
+            localPendingReveal = committedUTF16 < targetText.utf16.count || isActivelyPacing
         } else if activePacing && !bypassPacingForTable {
-            let totalUTF16 = text.utf16.count
+            let totalUTF16 = targetText.utf16.count
             let clampedUTF16 = min(max(0, effectiveRevealedUTF16), totalUTF16)
             if clampedUTF16 < totalUTF16 {
-                displayedText = ChatStreamingRevealTiming.slicedPrefix(of: text, utf16Count: clampedUTF16)
+                displayedText = ChatStreamingRevealTiming.slicedPrefix(of: targetText, utf16Count: clampedUTF16)
             } else {
-                displayedText = text
+                displayedText = targetText
             }
             heightTransitionActive = liveRenderingEnabled && (clampedUTF16 < totalUTF16 || isStreaming || isActivelyPacing)
-            localPendingReveal = effectiveRevealedUTF16 < text.utf16.count || isActivelyPacing
+            localPendingReveal = effectiveRevealedUTF16 < totalUTF16 || isActivelyPacing
         } else {
-            displayedText = text
+            displayedText = targetText
             heightTransitionActive = false
             localPendingReveal = false
         }
@@ -570,6 +693,9 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                 )
             }
             .onAppear {
+                if initiallyRevealedUTF16Count == nil {
+                    attachLiveTextRelay()
+                }
                 if latchedCompletionRunID == nil {
                     latchedCompletionRunID = completionFeedback?.runID(forMessageID: messageID) ?? completionRunID ?? completionFeedback?.untrackedCurrentRunID()
                 }
@@ -585,6 +711,7 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                     return
                 }
                 if pacerBox.containsTable(in: text) {
+                    pacerBox.isTableBypassed = true
                     let fullCount = text.utf16.count
                     pacerBox.currentUTF16Count = fullCount
                     revealedUTF16Count = fullCount
@@ -601,6 +728,11 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                 isActivelyPacing = true
             }
             .onDisappear {
+                pacerBox.relayDrainTask?.cancel()
+                pacerBox.relayDrainTask = nil
+                if initiallyRevealedUTF16Count == nil {
+                    liveTextRelay?.detach(pacerBox: pacerBox)
+                }
                 setSegmentedPacingActive(false)
             }
             .onChange(of: completionRunID) { _, newValue in
@@ -665,9 +797,22 @@ struct ChatStreamingRevealPacer<Content: View>: View {
         }
     }
 
+    private func attachLiveTextRelay() {
+        liveTextRelay?.attach(pacerBox: pacerBox) { [pacerBox] in
+            guard !pacerBox.isDrainLoopActive else { return }
+            pacerBox.relayDrainTask?.cancel()
+            pacerBox.relayDrainTask = Task { @MainActor in
+                await self.drain()
+            }
+        }
+    }
+
     /// 小步推进直到追平全文。全程同一节奏：流式结束后不提速、不一次性刷出。
     private func drain() async {
         guard !Task.isCancelled else { return }
+        if initiallyRevealedUTF16Count == nil {
+            attachLiveTextRelay()
+        }
         if IOSChatRenderPreferences.shared.isSegmentedReplyDelivery {
             pacerBox.lastTickUptime = nil
             pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
@@ -711,27 +856,30 @@ struct ChatStreamingRevealPacer<Content: View>: View {
         guard liveRenderingEnabled else {
             pacerBox.lastTickUptime = nil
             pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
-            let synced = min(pacerBox.currentUTF16Count, text.utf16.count)
+            let synced = min(pacerBox.currentUTF16Count, activeTargetText.utf16.count)
             if revealedUTF16Count != synced {
                 revealedUTF16Count = synced
             }
             return
         }
-        if pacerBox.containsTable(in: text) {
+        if pacerBox.containsTable(in: activeTargetText) {
+            pacerBox.isTableBypassed = true
             pacerBox.lastTickUptime = nil
             pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
             pacerBox.tailCoordinator.invalidateSync()
-            let fullCount = text.utf16.count
+            let fullCount = activeTargetText.utf16.count
             pacerBox.currentUTF16Count = fullCount
             revealedUTF16Count = fullCount
             // 分块子树持有各正文尾块的排空状态。完成事件后仍保留委托，
             // 包括只随最终快照新增的正文，不能拆掉其 pacer 后一次性露出全文。
             return
         }
+        pacerBox.isTableBypassed = false
         if isStreaming && !isActivelyPacing {
             isActivelyPacing = true
         }
-        let totalUTF16 = text.utf16.count
+        var currentTargetText = activeTargetText
+        var totalUTF16 = currentTargetText.utf16.count
         if pacerBox.currentUTF16Count > totalUTF16 {
             pacerBox.currentUTF16Count = min(revealedUTF16Count, totalUTF16)
             pacerBox.tailCoordinator.invalidateSync()
@@ -742,17 +890,25 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             pacerBox.lastTickUptime = nil
             if !isStreaming {
                 pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
-            }
-            if revealedUTF16Count != totalUTF16 {
-                revealedUTF16Count = totalUTF16
+                if revealedUTF16Count != totalUTF16 {
+                    revealedUTF16Count = totalUTF16
+                }
             }
             await settleTailGrowthIfNeeded(totalUTF16: totalUTF16)
             return
         }
+        pacerBox.isDrainLoopActive = true
+        defer { pacerBox.isDrainLoopActive = false }
         let tickSeconds = Double(ChatStreamingRevealTiming.tickNanos) / 1_000_000_000
         let maxCatchUpTicks = ChatStreamingRevealTiming.maxCatchUpTicksPerWake
         let maxCreditWindow = Double(maxCatchUpTicks) * tickSeconds
-        while !Task.isCancelled, pacerBox.currentUTF16Count < totalUTF16 {
+        while !Task.isCancelled {
+            currentTargetText = activeTargetText
+            totalUTF16 = currentTargetText.utf16.count
+            guard pacerBox.currentUTF16Count < totalUTF16 else {
+                pacerBox.lastTickUptime = nil
+                break
+            }
             let now = ProcessInfo.processInfo.systemUptime
             let stepsToAdvance: Int
             if let lastTick = pacerBox.lastTickUptime {
@@ -761,6 +917,12 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                     let remainingNanos = UInt64(max(1, (tickSeconds - elapsed) * 1_000_000_000))
                     try? await Task.sleep(nanoseconds: remainingNanos)
                     guard !Task.isCancelled else { return }
+                    currentTargetText = activeTargetText
+                    totalUTF16 = currentTargetText.utf16.count
+                    guard pacerBox.currentUTF16Count < totalUTF16 else {
+                        pacerBox.lastTickUptime = nil
+                        break
+                    }
                 }
                 let wakeUptime = ProcessInfo.processInfo.systemUptime
                 let totalElapsed = max(0, wakeUptime - lastTick)
@@ -778,7 +940,7 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             for _ in 0..<stepsToAdvance {
                 guard nextUTF16 < totalUTF16 else { break }
                 let candidate = ChatStreamingRevealTiming.nextStepUTF16Offset(
-                    in: text,
+                    in: currentTargetText,
                     fromUTF16Offset: nextUTF16
                 )
                 if candidate <= nextUTF16 {
@@ -790,7 +952,7 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             let caughtUpToCurrentTarget = nextUTF16 >= totalUTF16
             let reachedTerminalEnd = !isStreaming && caughtUpToCurrentTarget
             let appendResult = pacerBox.tailCoordinator.tryDirectAppend(
-                in: text,
+                in: currentTargetText,
                 from: currentUTF16,
                 to: nextUTF16
             )
@@ -798,19 +960,19 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             if reachedTerminalEnd {
                 pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
             }
-            if caughtUpToCurrentTarget || appendResult != .appendedSameLine {
+            if reachedTerminalEnd || appendResult != .appendedSameLine {
                 if revealedUTF16Count != nextUTF16 {
                     revealedUTF16Count = nextUTF16
                 }
             }
             ChatRenderProbe.record("pacer-tick")
-            if pacerBox.currentUTF16Count >= totalUTF16 {
+            if pacerBox.currentUTF16Count >= activeTargetText.utf16.count {
                 pacerBox.lastTickUptime = nil
                 break
             }
             try? await Task.sleep(nanoseconds: ChatStreamingRevealTiming.tickNanos)
         }
-        await settleTailGrowthIfNeeded(totalUTF16: totalUTF16)
+        await settleTailGrowthIfNeeded(totalUTF16: activeTargetText.utf16.count)
     }
 
     private func setSegmentedPacingActive(_ active: Bool) {
@@ -849,13 +1011,19 @@ struct ChatStreamingRevealPacer<Content: View>: View {
     }
 }
 
-private final class ChatStreamingRevealPacerBox {
+@MainActor
+final class ChatStreamingRevealPacerBox {
     var naturalHeight: CGFloat = 0
     var currentUTF16Count: Int
     var lastTickUptime: TimeInterval?
     var lastGrowthUptime: TimeInterval?
+    var liveRelayedText: String?
+    var relayDrainTask: Task<Void, Never>?
+    var isDrainLoopActive = false
+    var isTableBypassed = false
     let tailCoordinator = ChatStreamingTailCoordinator()
     private var tableDetector = ChatStreamingTableDetectionState()
+    private var segmentedScanner = ChatSegmentedMarkdownCommitScanner()
     private var lastSegmentedText: String?
     private var lastSegmentedIsStreaming: Bool?
     private var lastSegmentedBaseUTF16Count: Int = 0
@@ -871,17 +1039,13 @@ private final class ChatStreamingRevealPacerBox {
     }
 
     func committedSegmentedUTF16Count(for text: String, isStreaming: Bool) -> Int {
-        let totalUTF16 = text.utf16.count
-        if currentUTF16Count > totalUTF16 {
-            currentUTF16Count = 0
-        }
         if lastSegmentedText == text,
            lastSegmentedIsStreaming == isStreaming,
            lastSegmentedBaseUTF16Count == currentUTF16Count {
             return lastCommittedSegmentedUTF16Count
         }
         let baseUTF16Count = currentUTF16Count
-        let next = ChatSegmentedMarkdownCommitPolicy.committedUTF16Count(
+        let next = segmentedScanner.committedUTF16Count(
             in: text,
             isStreaming: isStreaming,
             previouslyCommittedUTF16Count: baseUTF16Count
@@ -892,6 +1056,524 @@ private final class ChatStreamingRevealPacerBox {
         lastCommittedSegmentedUTF16Count = next
         currentUTF16Count = next
         return next
+    }
+}
+
+/// Reusable O(Δ) incremental UTF-8 scanner for segmented Markdown block commits.
+/// Tracks `processedUTF8Offset` (end of the last newline-terminated line),
+/// `scannedUTF8Offset` (total bytes scanned including any open trailing line),
+/// code-fence state, display-math state, running UTF-16 offsets, and head/mid/tail
+/// checkpoints so each 48ms streaming delta scans only newly appended bytes.
+struct ChatSegmentedMarkdownCommitScanner: Sendable {
+    private static let headCheckpointLength = 16
+    private static let midCheckpointLength = 16
+    private static let tailCheckpointLength = 32
+
+    private(set) var processedUTF8Offset: Int = 0
+    private(set) var processedUTF16Offset: Int = 0
+    private(set) var scannedUTF8Offset: Int = 0
+    private(set) var scannedUTF16Count: Int = 0
+    private(set) var committedUTF16Count: Int = 0
+    private(set) var totalScannedUTF8Count: Int = 0
+    private(set) var didReset: Bool = false
+
+    private var fenceMarkerByte: UInt8 = 0
+    private var fenceRunLength: Int = 0
+    private var insideMathBlock: Bool = false
+    private var lastNonBlankContentEndUTF16: Int = 0
+    private var hasUncommittedBlockContent: Bool = false
+
+    private var headCheckpointLen: Int = 0
+    private var headCheckpointHash: UInt64 = 0
+    private var midCheckpointOffset: Int = 0
+    private var midCheckpointLen: Int = 0
+    private var midCheckpointHash: UInt64 = 0
+    private var tailCheckpointLen: Int = 0
+    private var tailCheckpointHash: UInt64 = 0
+    private var lastSource: String?
+
+    var isInsideCodeFence: Bool { fenceMarkerByte != 0 }
+
+    mutating func reset() {
+        processedUTF8Offset = 0
+        processedUTF16Offset = 0
+        scannedUTF8Offset = 0
+        scannedUTF16Count = 0
+        committedUTF16Count = 0
+        fenceMarkerByte = 0
+        fenceRunLength = 0
+        insideMathBlock = false
+        lastNonBlankContentEndUTF16 = 0
+        hasUncommittedBlockContent = false
+        headCheckpointLen = 0
+        headCheckpointHash = 0
+        midCheckpointOffset = 0
+        midCheckpointLen = 0
+        midCheckpointHash = 0
+        tailCheckpointLen = 0
+        tailCheckpointHash = 0
+        lastSource = nil
+    }
+
+    mutating func committedUTF16Count(
+        in text: String,
+        isStreaming: Bool,
+        previouslyCommittedUTF16Count: Int = 0
+    ) -> Int {
+        guard isStreaming else {
+            return text.utf16.count
+        }
+        guard !text.isEmpty else {
+            reset()
+            didReset = false
+            return 0
+        }
+        if let lastSource,
+           lastSource.utf8.count == text.utf8.count,
+           lastSource == text {
+            didReset = false
+            let safePrevious = min(max(0, previouslyCommittedUTF16Count), scannedUTF16Count)
+            return max(safePrevious, committedUTF16Count)
+        }
+        if let result = text.utf8.withContiguousStorageIfAvailable({ buffer in
+            self.scan(buffer: buffer, source: text, previouslyCommittedUTF16Count: previouslyCommittedUTF16Count)
+        }) {
+            return result
+        }
+        var copy = text
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { buffer in
+            self.scan(buffer: buffer, source: copy, previouslyCommittedUTF16Count: previouslyCommittedUTF16Count)
+        } ?? 0
+    }
+
+    fileprivate func canReuse(for buffer: UnsafeBufferPointer<UInt8>, source: String) -> Bool {
+        if let lastSource,
+           lastSource.utf8.count == buffer.count,
+           lastSource == source {
+            return true
+        }
+        return scannedUTF8Offset > 0
+            && buffer.count >= scannedUTF8Offset
+            && checkpointsMatch(in: buffer)
+    }
+
+    private mutating func scan(
+        buffer: UnsafeBufferPointer<UInt8>,
+        source: String,
+        previouslyCommittedUTF16Count: Int
+    ) -> Int {
+        let byteCount = buffer.count
+        let isAppend = byteCount >= scannedUTF8Offset && checkpointsMatch(in: buffer)
+        didReset = !isAppend
+        if !isAppend {
+            reset()
+        }
+
+        let scanStart = scannedUTF8Offset
+        if byteCount > scanStart {
+            // Scan only newly appended bytes to update UTF-16 count and detect any newline.
+            var hasNewlineInDelta = false
+            var deltaUTF16 = 0
+            var idx = scanStart
+            while idx < byteCount {
+                let b = buffer[idx]
+                if (b & 0xC0) != 0x80 {
+                    deltaUTF16 += (b >= 0xF0 ? 2 : 1)
+                }
+                if !hasNewlineInDelta {
+                    if b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C {
+                        hasNewlineInDelta = true
+                    } else if b == 0xC2, idx + 1 < byteCount, buffer[idx + 1] == 0x85 {
+                        hasNewlineInDelta = true
+                    } else if b == 0xE2, idx + 2 < byteCount, buffer[idx + 1] == 0x80,
+                              (buffer[idx + 2] == 0xA8 || buffer[idx + 2] == 0xA9) {
+                        hasNewlineInDelta = true
+                    }
+                }
+                idx += 1
+            }
+            totalScannedUTF8Count += (byteCount - scanStart)
+            scannedUTF16Count += deltaUTF16
+
+            if hasNewlineInDelta {
+                processCompletedLines(in: buffer, source: source)
+            }
+
+            // If the very last byte is a bare CR (0x0D), hold scannedUTF8Offset one byte
+            // earlier so a CRLF split across two deltas is treated as a single newline.
+            if buffer[byteCount - 1] == 0x0D {
+                scannedUTF8Offset = byteCount - 1
+                scannedUTF16Count -= 1
+                lastSource = nil
+            } else {
+                scannedUTF8Offset = byteCount
+                lastSource = source
+            }
+            updateCheckpoints(in: buffer, length: scannedUTF8Offset)
+        } else {
+            lastSource = source
+        }
+
+        let safePrevious = min(max(0, previouslyCommittedUTF16Count), scannedUTF16Count)
+        return max(safePrevious, committedUTF16Count)
+    }
+
+    private mutating func processCompletedLines(
+        in buffer: UnsafeBufferPointer<UInt8>,
+        source: String
+    ) {
+        let byteCount = buffer.count
+        var lineStart = processedUTF8Offset
+        var lineStartUTF16 = processedUTF16Offset
+        var i = lineStart
+        var runningUTF16 = lineStartUTF16
+
+        while i < byteCount {
+            let b = buffer[i]
+            var isNewline = false
+            var newlineBytes = 0
+            var newlineUTF16 = 0
+
+            if b == 0x0A { // \n
+                isNewline = true
+                newlineBytes = 1
+                newlineUTF16 = 1
+            } else if b == 0x0D { // \r or \r\n
+                if i + 1 == byteCount {
+                    // Trailing CR might be followed by LF in the next delta; wait.
+                    break
+                }
+                isNewline = true
+                if buffer[i + 1] == 0x0A {
+                    newlineBytes = 2
+                    newlineUTF16 = 2
+                } else {
+                    newlineBytes = 1
+                    newlineUTF16 = 1
+                }
+            } else if b == 0x0B || b == 0x0C {
+                isNewline = true
+                newlineBytes = 1
+                newlineUTF16 = 1
+            } else if b == 0xC2, i + 1 < byteCount, buffer[i + 1] == 0x85 {
+                isNewline = true
+                newlineBytes = 2
+                newlineUTF16 = 1
+            } else if b == 0xE2, i + 2 < byteCount, buffer[i + 1] == 0x80,
+                      (buffer[i + 2] == 0xA8 || buffer[i + 2] == 0xA9) {
+                isNewline = true
+                newlineBytes = 3
+                newlineUTF16 = 1
+            }
+
+            if isNewline {
+                let lineContentEnd = i
+                let lineContentEndUTF16 = runningUTF16
+                let nextLineStart = i + newlineBytes
+                let nextLineStartUTF16 = runningUTF16 + newlineUTF16
+                consumeCompletedLine(
+                    in: buffer,
+                    source: source,
+                    start: lineStart,
+                    end: lineContentEnd,
+                    endUTF16: lineContentEndUTF16
+                )
+                processedUTF8Offset = nextLineStart
+                processedUTF16Offset = nextLineStartUTF16
+                lineStart = nextLineStart
+                lineStartUTF16 = nextLineStartUTF16
+                i = nextLineStart
+                runningUTF16 = nextLineStartUTF16
+                continue
+            }
+
+            if (b & 0xC0) != 0x80 {
+                runningUTF16 += (b >= 0xF0 ? 2 : 1)
+            }
+            i += 1
+        }
+    }
+
+    private mutating func consumeCompletedLine(
+        in buffer: UnsafeBufferPointer<UInt8>,
+        source: String,
+        start: Int,
+        end: Int,
+        endUTF16: Int
+    ) {
+        let (trimmedStart, trimmedEnd) = trimWhitespaceBounds(in: buffer, source: source, start: start, end: end)
+        let trimmedLen = trimmedEnd - trimmedStart
+
+        // 1. Fenced code blocks (` ``` ` / `~~~`).
+        if fenceMarkerByte != 0 {
+            var run = 0
+            while trimmedStart + run < trimmedEnd, buffer[trimmedStart + run] == fenceMarkerByte {
+                run += 1
+            }
+            if run >= fenceRunLength && run == trimmedLen {
+                fenceMarkerByte = 0
+                fenceRunLength = 0
+            }
+            lastNonBlankContentEndUTF16 = endUTF16
+            hasUncommittedBlockContent = true
+            if fenceMarkerByte == 0 && !insideMathBlock {
+                committedUTF16Count = endUTF16
+                hasUncommittedBlockContent = false
+            }
+            return
+        }
+
+        if trimmedLen >= 3 {
+            let first = buffer[trimmedStart]
+            if first == 0x60 || first == 0x7E { // '`' or '~'
+                var run = 1
+                while trimmedStart + run < trimmedEnd, buffer[trimmedStart + run] == first {
+                    run += 1
+                }
+                if run >= 3 {
+                    fenceMarkerByte = first
+                    fenceRunLength = run
+                    lastNonBlankContentEndUTF16 = endUTF16
+                    hasUncommittedBlockContent = true
+                    return
+                }
+            }
+        }
+
+        // 2. Display math blocks (`$$`).
+        if trimmedLen >= 2 && buffer[trimmedStart] == 0x24 && buffer[trimmedStart + 1] == 0x24 {
+            let isSingleLine = trimmedLen >= 4
+                && buffer[trimmedEnd - 2] == 0x24
+                && buffer[trimmedEnd - 1] == 0x24
+            if !isSingleLine {
+                insideMathBlock.toggle()
+            }
+            lastNonBlankContentEndUTF16 = endUTF16
+            hasUncommittedBlockContent = true
+            if !insideMathBlock {
+                committedUTF16Count = endUTF16
+                hasUncommittedBlockContent = false
+            }
+            return
+        }
+
+        if insideMathBlock {
+            lastNonBlankContentEndUTF16 = endUTF16
+            hasUncommittedBlockContent = true
+            return
+        }
+
+        // 3. Standalone `<amber-split/>` marker line (fast `<` byte gate).
+        if trimmedLen >= 13 && buffer[trimmedStart] == 0x3C {
+            let isSplit: Bool
+            if let fast = isStandaloneAssistantBubbleSplitUTF8(buffer, start: trimmedStart, end: trimmedEnd) {
+                isSplit = fast
+            } else {
+                let utf8 = source.utf8
+                let lower = utf8.index(utf8.startIndex, offsetBy: trimmedStart)
+                let upper = utf8.index(utf8.startIndex, offsetBy: trimmedEnd)
+                isSplit = isStandaloneAssistantBubbleSplitLine(String(source[lower..<upper]))
+            }
+            if isSplit {
+                if hasUncommittedBlockContent {
+                    committedUTF16Count = lastNonBlankContentEndUTF16
+                    hasUncommittedBlockContent = false
+                }
+                return
+            }
+        }
+
+        // 4. Top-level blank line commits the preceding block.
+        if trimmedLen == 0 {
+            if hasUncommittedBlockContent {
+                committedUTF16Count = lastNonBlankContentEndUTF16
+                hasUncommittedBlockContent = false
+            }
+        } else {
+            lastNonBlankContentEndUTF16 = endUTF16
+            hasUncommittedBlockContent = true
+        }
+    }
+
+    private func trimWhitespaceBounds(
+        in buffer: UnsafeBufferPointer<UInt8>,
+        source: String,
+        start: Int,
+        end: Int
+    ) -> (Int, Int) {
+        var s = start
+        var e = end
+        while s < e {
+            let b = buffer[s]
+            if b == 0x20 || b == 0x09 {
+                s += 1
+            } else if b >= 0x80 {
+                // Rare non-ASCII leading character: check Unicode whitespace cleanly.
+                let utf8 = source.utf8
+                var idx = utf8.index(utf8.startIndex, offsetBy: s)
+                let endIdx = utf8.index(utf8.startIndex, offsetBy: e)
+                while idx < endIdx, source[idx].isWhitespace {
+                    idx = source.index(after: idx)
+                }
+                s = utf8.distance(from: utf8.startIndex, to: idx)
+                break
+            } else {
+                break
+            }
+        }
+        while e > s {
+            let b = buffer[e - 1]
+            if b == 0x20 || b == 0x09 {
+                e -= 1
+            } else if b >= 0x80 {
+                let utf8 = source.utf8
+                let startIdx = utf8.index(utf8.startIndex, offsetBy: s)
+                var idx = utf8.index(utf8.startIndex, offsetBy: e)
+                while idx > startIdx {
+                    let prev = source.index(before: idx)
+                    guard source[prev].isWhitespace else { break }
+                    idx = prev
+                }
+                e = utf8.distance(from: utf8.startIndex, to: idx)
+                break
+            } else {
+                break
+            }
+        }
+        return (s, e)
+    }
+
+    private func checkpointsMatch(in buffer: UnsafeBufferPointer<UInt8>) -> Bool {
+        guard scannedUTF8Offset > 0 else { return true }
+        guard buffer.count >= scannedUTF8Offset else { return false }
+        if headCheckpointLen > 0 {
+            guard headCheckpointLen <= scannedUTF8Offset,
+                  Self.fnv1aHash(buffer, start: 0, count: headCheckpointLen) == headCheckpointHash else {
+                return false
+            }
+        }
+        if midCheckpointLen > 0 {
+            guard midCheckpointOffset + midCheckpointLen <= scannedUTF8Offset,
+                  Self.fnv1aHash(buffer, start: midCheckpointOffset, count: midCheckpointLen) == midCheckpointHash else {
+                return false
+            }
+        }
+        if tailCheckpointLen > 0 {
+            let start = scannedUTF8Offset - tailCheckpointLen
+            guard start >= 0,
+                  Self.fnv1aHash(buffer, start: start, count: tailCheckpointLen) == tailCheckpointHash else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private mutating func updateCheckpoints(in buffer: UnsafeBufferPointer<UInt8>, length: Int) {
+        guard length > 0 else {
+            headCheckpointLen = 0
+            headCheckpointHash = 0
+            midCheckpointOffset = 0
+            midCheckpointLen = 0
+            midCheckpointHash = 0
+            tailCheckpointLen = 0
+            tailCheckpointHash = 0
+            return
+        }
+        let headLen = min(length, Self.headCheckpointLength)
+        if headCheckpointLen != headLen {
+            headCheckpointLen = headLen
+            headCheckpointHash = Self.fnv1aHash(buffer, start: 0, count: headLen)
+        }
+        if length > Self.headCheckpointLength + Self.tailCheckpointLength {
+            let midLen = min(Self.midCheckpointLength, length - Self.headCheckpointLength - Self.tailCheckpointLength)
+            let clampedOffset = min(length / 2, length - midLen)
+            midCheckpointOffset = clampedOffset
+            midCheckpointLen = midLen
+            midCheckpointHash = Self.fnv1aHash(buffer, start: clampedOffset, count: midLen)
+        } else {
+            midCheckpointOffset = 0
+            midCheckpointLen = 0
+            midCheckpointHash = 0
+        }
+        let tailLen = min(length, Self.tailCheckpointLength)
+        tailCheckpointLen = tailLen
+        tailCheckpointHash = Self.fnv1aHash(buffer, start: length - tailLen, count: tailLen)
+    }
+
+    @inline(__always)
+    private static func fnv1aHash(
+        _ buffer: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        count: Int
+    ) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let end = start + count
+        var i = start
+        while i < end {
+            hash ^= UInt64(buffer[i])
+            hash &*= 0x100000001b3
+            i += 1
+        }
+        return hash
+    }
+}
+
+private final class ChatSegmentedCommitScannerPool: @unchecked Sendable {
+    static let shared = ChatSegmentedCommitScannerPool()
+    private static let capacity = 4
+    private let lock = NSLock()
+    private var scanners: [ChatSegmentedMarkdownCommitScanner] = []
+
+    func committedUTF16Count(
+        in text: String,
+        isStreaming: Bool,
+        previouslyCommittedUTF16Count: Int
+    ) -> Int {
+        guard isStreaming else { return text.utf16.count }
+        guard !text.isEmpty else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+
+        var contiguous = text
+        contiguous.makeContiguousUTF8()
+        let matchedIndex: Int? = contiguous.utf8.withContiguousStorageIfAvailable { buffer in
+            for idx in stride(from: scanners.count - 1, through: 0, by: -1) {
+                if scanners[idx].canReuse(for: buffer, source: contiguous) {
+                    return idx
+                }
+            }
+            return nil
+        } ?? nil
+
+        if let idx = matchedIndex {
+            var scanner = scanners.remove(at: idx)
+            let result = scanner.committedUTF16Count(
+                in: contiguous,
+                isStreaming: true,
+                previouslyCommittedUTF16Count: previouslyCommittedUTF16Count
+            )
+            scanners.append(scanner)
+            return result
+        }
+
+        var scanner = ChatSegmentedMarkdownCommitScanner()
+        let result = scanner.committedUTF16Count(
+            in: contiguous,
+            isStreaming: true,
+            previouslyCommittedUTF16Count: previouslyCommittedUTF16Count
+        )
+        if scanners.count >= Self.capacity {
+            scanners.removeFirst()
+        }
+        scanners.append(scanner)
+        return result
+    }
+
+    func resetForTesting() {
+        lock.lock()
+        scanners.removeAll()
+        lock.unlock()
     }
 }
 
@@ -910,10 +1592,39 @@ enum ChatSegmentedMarkdownCommitPolicy {
         previouslyCommittedUTF16Count: Int = 0,
         softTargetCharacters: Int = defaultSoftTargetCharacters
     ) -> Int {
+        _ = softTargetCharacters
+        return ChatSegmentedCommitScannerPool.shared.committedUTF16Count(
+            in: text,
+            isStreaming: isStreaming,
+            previouslyCommittedUTF16Count: previouslyCommittedUTF16Count
+        )
+    }
+
+    static func committedPrefix(
+        in text: String,
+        isStreaming: Bool,
+        previouslyCommittedUTF16Count: Int = 0,
+        softTargetCharacters: Int = defaultSoftTargetCharacters
+    ) -> String {
+        let count = committedUTF16Count(
+            in: text,
+            isStreaming: isStreaming,
+            previouslyCommittedUTF16Count: previouslyCommittedUTF16Count,
+            softTargetCharacters: softTargetCharacters
+        )
+        return ChatStreamingRevealTiming.slicedPrefix(of: text, utf16Count: count)
+    }
+
+    #if DEBUG
+    /// Full-scan reference implementation kept for regression and benchmark comparisons.
+    static func legacyFullScanCommittedUTF16CountForTesting(
+        in text: String,
+        isStreaming: Bool,
+        previouslyCommittedUTF16Count: Int = 0
+    ) -> Int {
         let totalUTF16 = text.utf16.count
         guard isStreaming else { return totalUTF16 }
         guard totalUTF16 > 0 else { return 0 }
-        _ = softTargetCharacters
 
         let safePrevious = min(max(0, previouslyCommittedUTF16Count), totalUTF16)
         var fenceState = ChatStreamingMarkdownFenceState()
@@ -933,7 +1644,6 @@ enum ChatSegmentedMarkdownCommitPolicy {
             let lineEnd = hasNewline ? text.index(after: lineContentEnd) : lineContentEnd
             let lineSlice = text[lineStart..<lineContentEnd]
 
-            // 未以换行结束的尾部行仍在生成中，不能闭合当前结构块。
             guard hasNewline else { break }
 
             let trimmed = trimmingWhitespaces(lineSlice)
@@ -997,20 +1707,10 @@ enum ChatSegmentedMarkdownCommitPolicy {
         return max(safePrevious, computedUTF16)
     }
 
-    static func committedPrefix(
-        in text: String,
-        isStreaming: Bool,
-        previouslyCommittedUTF16Count: Int = 0,
-        softTargetCharacters: Int = defaultSoftTargetCharacters
-    ) -> String {
-        let count = committedUTF16Count(
-            in: text,
-            isStreaming: isStreaming,
-            previouslyCommittedUTF16Count: previouslyCommittedUTF16Count,
-            softTargetCharacters: softTargetCharacters
-        )
-        return ChatStreamingRevealTiming.slicedPrefix(of: text, utf16Count: count)
+    static func resetScannerPoolForTesting() {
+        ChatSegmentedCommitScannerPool.shared.resetForTesting()
     }
+    #endif
 
     private static func trimmingWhitespaces(_ slice: Substring) -> Substring {
         var start = slice.startIndex
@@ -1141,6 +1841,19 @@ struct ChatStreamingGraphContentSignature: Equatable {
     let generativeSignature: Int
     let textToken: TextToken
     let frozenMarkdownSnapshot: String?
+
+    func matchesIgnoringTextToken(_ other: Self) -> Bool {
+        partIndex == other.partIndex
+            && isSegmented == other.isSegmented
+            && isLiveStreaming == other.isLiveStreaming
+            && reduceMotion == other.reduceMotion
+            && liveMarkdownRenderingEnabled == other.liveMarkdownRenderingEnabled
+            && hasEverStreamed == other.hasEverStreamed
+            && isSourceMessageComplete == other.isSourceMessageComplete
+            && displaySignature == other.displaySignature
+            && generativeSignature == other.generativeSignature
+            && frozenMarkdownSnapshot == other.frozenMarkdownSnapshot
+    }
 }
 
 /// Keeps the streaming subtree's graph updates local; the surrounding timeline
@@ -1252,6 +1965,7 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
     final class Controller: UIViewController {
         var host: UIHostingController<Root>!
         var messageID: String
+        let liveTextRelay = ChatStreamingLiveTextRelay()
         private var lastIsStreaming: Bool
         private var lastContentSignature: ChatStreamingGraphContentSignature?
         private var lastEnvKey: HostEnvironmentKey
@@ -1328,6 +2042,7 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
             var hostedEnvironment = environment
             hostedEnvironment.markdownLayoutInvalidationID = ChatTimelineRowLayoutInvalidation.graphHostContainedID
             hostedEnvironment.chatStreamingGraphMessageID = messageID
+            hostedEnvironment.chatStreamingLiveTextRelay = liveTextRelay
             return Root(content: content, environment: hostedEnvironment, heightChanged: { [weak self] height in
                 guard let self, height.isFinite, height >= 0,
                       abs(sizedView.height - height) > 0.5 else { return }
@@ -1335,6 +2050,30 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
                 notifyOuterHeightInvalidation()
                 scheduleHeightSyncVerificationIfNeeded()
             })
+        }
+        func tryRelayPlainAppendIfEligible(
+            isStreaming: Bool,
+            contentSignature: ChatStreamingGraphContentSignature?,
+            envKey: HostEnvironmentKey
+        ) -> Bool {
+            guard isStreaming,
+                  lastIsStreaming,
+                  envKey == lastEnvKey,
+                  let next = contentSignature,
+                  let prev = lastContentSignature,
+                  !next.isSegmented,
+                  next.isLiveStreaming,
+                  next.liveMarkdownRenderingEnabled,
+                  next.matchesIgnoringTextToken(prev),
+                  case .full(let prevText) = prev.textToken,
+                  case .full(let nextText) = next.textToken else {
+                return false
+            }
+            guard liveTextRelay.tryRelayPlainAppend(from: prevText, to: nextText) else {
+                return false
+            }
+            self.lastContentSignature = next
+            return true
         }
         func shouldUpdate(
             isStreaming: Bool,
@@ -1359,6 +2098,7 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
             contentSignature: ChatStreamingGraphContentSignature?,
             envKey: HostEnvironmentKey
         ) {
+            liveTextRelay.clearRelayedText()
             self.messageID = messageID
             self.lastIsStreaming = isStreaming
             self.lastContentSignature = contentSignature
@@ -1396,6 +2136,14 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
             contentSignature: contentSignature,
             envKey: envKey
         ) else {
+            return
+        }
+        if controller.tryRelayPlainAppendIfEligible(
+            isStreaming: isStreaming,
+            contentSignature: contentSignature,
+            envKey: envKey
+        ) {
+            ChatRenderProbe.record("graph-host-relay-skip")
             return
         }
         ChatRenderProbe.record("graph-host-update")

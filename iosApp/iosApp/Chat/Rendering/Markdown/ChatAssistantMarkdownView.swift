@@ -130,7 +130,10 @@ struct ChatAssistantMarkdownView: View {
                 )
             )
         } else {
-            let detection = ChatStreamingDetectionBox(markdown: markdown)
+            let detection = ChatStreamingDetectionBox(markdown: "")
+            if Self.mayContainWidgetTriggerByte(markdown) {
+                detection.widget.update(with: markdown)
+            }
             _detection = State(initialValue: detection)
             _mayContainWidgetPayload = State(initialValue: detection.widget.mayContainPayload)
             _hasUsedBlockMarkdownRenderer = State(initialValue:
@@ -141,6 +144,29 @@ struct ChatAssistantMarkdownView: View {
                 )
             )
         }
+    }
+
+    /// Fast byte-level gate for historical `.stable` messages: all widget needles
+    /// (`payloadMarkerNeedles`, `payloadHtmlNeedles`, `payloadJSONNeedles`) contain
+    /// at least one of `` ` `` (0x60), `<` (0x3C), `"` (0x22), or `'` (0x27).
+    private static func mayContainWidgetTriggerByte(_ text: String) -> Bool {
+        if let fast = text.utf8.withContiguousStorageIfAvailable({ buffer -> Bool in
+            for i in 0..<buffer.count {
+                let b = buffer[i]
+                if b == 0x60 || b == 0x3C || b == 0x22 || b == 0x27 {
+                    return true
+                }
+            }
+            return false
+        }) {
+            return fast
+        }
+        for b in text.utf8 {
+            if b == 0x60 || b == 0x3C || b == 0x22 || b == 0x27 {
+                return true
+            }
+        }
+        return false
     }
 
     var body: some View {
@@ -517,43 +543,56 @@ struct ChatAssistantMarkdownView: View {
         liveStreaming: Bool,
         cacheIdentitySuffix: String = "document"
     ) -> some View {
-        let segmented = isSegmentedReplyDelivery
-        let config = detection.markdownConfig(
-            for: ChatStreamingDetectionBox.MarkdownConfigKey(
-                liveStreaming: liveStreaming && !segmented,
-                reduceMotion: reduceMotion,
-                fontScale: boundedFontScale,
-                bodyPointSize: scaledBodyPointSize,
-                chatFont: chatFont,
-                themeRevision: AmberThemeRuntime.shared.resolvedTokensRevision,
-                coalescedTextBlocks: !segmented
-            ),
-            build: { streamingMarkdownConfig(liveStreaming: liveStreaming) }
+        let selection = ChatMarkdownRendererPolicy.selection(
+            blockRendererEnabled: shouldUseBlockStreamingRenderer(liveStreaming: liveStreaming)
         )
+        let blockConfig: SwiftStreamingMarkdown.MarkdownRenderConfig? = selection == .block
+            ? {
+                let segmented = isSegmentedReplyDelivery
+                return detection.markdownConfig(
+                    for: ChatStreamingDetectionBox.MarkdownConfigKey(
+                        liveStreaming: liveStreaming && !segmented,
+                        reduceMotion: reduceMotion,
+                        fontScale: boundedFontScale,
+                        bodyPointSize: scaledBodyPointSize,
+                        chatFont: chatFont,
+                        themeRevision: AmberThemeRuntime.shared.resolvedTokensRevision,
+                        coalescedTextBlocks: !segmented
+                    ),
+                    build: { streamingMarkdownConfig(liveStreaming: liveStreaming) }
+                )
+            }()
+            : nil
         ChatMarkdownMediaContent(text: content, isStreaming: liveStreaming) { fragment, identity in
-            markdownFragment(fragment, liveStreaming: liveStreaming, config: config,
-                             cacheIdentitySuffix: "\(cacheIdentitySuffix):\(identity)")
+            markdownFragment(
+                fragment,
+                selection: selection,
+                liveStreaming: liveStreaming,
+                config: blockConfig,
+                cacheIdentitySuffix: "\(cacheIdentitySuffix):\(identity)"
+            )
         }
     }
 
     @ViewBuilder
     private func markdownFragment(
         _ content: String,
+        selection: ChatMarkdownRendererSelection,
         liveStreaming: Bool,
-        config: SwiftStreamingMarkdown.MarkdownRenderConfig,
+        config: SwiftStreamingMarkdown.MarkdownRenderConfig?,
         cacheIdentitySuffix: String
     ) -> some View {
-        switch ChatMarkdownRendererPolicy.selection(
-            blockRendererEnabled: shouldUseBlockStreamingRenderer(liveStreaming: liveStreaming)
-        ) {
+        switch selection {
         case .block:
-            ChatStreamingBlockMarkdownView(
-                text: content,
-                config: config,
-                liveStreaming: liveStreaming,
-                renderCacheNamespace: renderCacheNamespace.map { "\($0):\(cacheIdentitySuffix)" }
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if let config {
+                ChatStreamingBlockMarkdownView(
+                    text: content,
+                    config: config,
+                    liveStreaming: liveStreaming,
+                    renderCacheNamespace: renderCacheNamespace.map { "\($0):\(cacheIdentitySuffix)" }
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         case .stable:
             AmberMarkdownView(markdown: content, displaySetting: displaySetting)
         }

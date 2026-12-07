@@ -892,6 +892,183 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         XCTAssertTrue(self.paragraphText(in: host.view).contains("已完成"))
     }
 
+    func testAmberMarkdownAstCacheSharesParseWithMediaParserAndSupportsBackgroundPrewarm() async {
+        AmberMarkdownAstCache.shared.resetForTesting()
+        defer { AmberMarkdownAstCache.shared.resetForTesting() }
+
+        let imageMarkdown = "前导说明。\n\n![封面图](https://example.com/cover.png)\n\n正文收尾。"
+        let mediaPlan = ChatMarkdownMediaParser.parse(imageMarkdown, completedUTF8Count: imageMarkdown.utf8.count)
+        XCTAssertEqual(mediaPlan.segments.count, 2)
+        XCTAssertEqual(AmberMarkdownAstCache.shared.ffiParseCountForTesting, 1, "首次媒体解析应走共享 AST 缓存")
+
+        // Static AmberMarkdownView rendering the same markdown hits the exact cached AST with 0 extra FFI parses.
+        let cached = AmberMarkdownAstCache.shared.result(for: imageMarkdown)
+        XCTAssertFalse(cached.failed)
+        XCTAssertFalse(cached.children.isEmpty)
+        XCTAssertEqual(AmberMarkdownAstCache.shared.ffiParseCountForTesting, 1, "静态 Markdown 视图复用缓存不得二次触发 Rust FFI")
+
+        // Ordinary link without `![` or video extension must short-circuit before FFI.
+        let ordinaryLink = "查看[官方文档](https://example.com/docs/guide)与数组 `items[0]`。"
+        XCTAssertFalse(ChatMarkdownMediaParser.mayContainMediaSyntax(ordinaryLink))
+        XCTAssertTrue(ChatMarkdownMediaParser.parse(ordinaryLink, completedUTF8Count: ordinaryLink.utf8.count).segments.isEmpty)
+        XCTAssertEqual(AmberMarkdownAstCache.shared.ffiParseCountForTesting, 1, "普通链接与方括号文本不应触发媒体 AST 解析")
+
+        // Background prewarm populates cache off main thread so subsequent main-thread lookup is a 0-FFI hit.
+        let prewarmDoc = "## 背景预热标题\n\n这里是一段带**粗体**的历史消息。"
+        await AmberMarkdownAstCache.shared.prewarm(prewarmDoc).value
+        XCTAssertNotNil(AmberMarkdownAstCache.shared.cachedResult(for: prewarmDoc))
+        let countAfterPrewarm = AmberMarkdownAstCache.shared.ffiParseCountForTesting
+        _ = AmberMarkdownAstCache.shared.result(for: prewarmDoc)
+        XCTAssertEqual(AmberMarkdownAstCache.shared.ffiParseCountForTesting, countAfterPrewarm)
+
+        // Rejected-strong fast byte gate skips Regex on plain prose while preserving CJK strong repair.
+        let plain = AmberMarkdownView.repairRejectedStrong(in: "纯文本段落没有星号或双下划线。")
+        XCTAssertEqual(String(plain.characters), "纯文本段落没有星号或双下划线。")
+        let repairedStar = AmberMarkdownView.repairRejectedStrong(in: "这是**（重点内容）**说明")
+        XCTAssertEqual(String(repairedStar.characters), "这是（重点内容）说明")
+        XCTAssertTrue(repairedStar.runs.contains { $0.inlinePresentationIntent == .stronglyEmphasized })
+        let repairedUnderscore = AmberMarkdownView.repairRejectedStrong(in: "中文__核心结论__末尾")
+        XCTAssertEqual(String(repairedUnderscore.characters), "中文核心结论末尾")
+        XCTAssertTrue(repairedUnderscore.runs.contains { $0.inlinePresentationIntent == .stronglyEmphasized })
+    }
+
+    func testSegmentedCommitScannerMatchesLegacyFullScanInLinearDeltaBytes() {
+        ChatSegmentedMarkdownCommitPolicy.resetScannerPoolForTesting()
+
+        // Mixed Markdown with paragraphs, code fences (containing blank lines),
+        // display math blocks (containing blank lines), single-line math, <amber-split/>,
+        // CRLF newlines, and emoji surrogate pairs.
+        var fullText = ""
+        for idx in 1...25 {
+            fullText += "## 第 \(idx) 节 👨‍👩‍👧‍👦\n\n"
+            fullText += "这是第 \(idx) 节的正文说明，涵盖流式解析与增量状态机边界校验。\n\n"
+            if idx % 5 == 0 {
+                fullText += "```swift\nfunc step\(idx)() {\n\n    print(\(idx))\n}\n```\n\n"
+            }
+            if idx % 7 == 0 {
+                fullText += "$$\na_\(idx) + b_\(idx)\n\n= c_\(idx)\n$$\n\n"
+            }
+            if idx % 8 == 0 {
+                fullText += "$$E = mc^2$$\n\n"
+                fullText += "<AMBER-SPLIT />\r\n\r\n"
+            }
+        }
+        fullText += "末尾未闭合的最后一行仍在流式吐字中"
+
+        // Verify standalone split line fast gate + case-insensitivity.
+        XCTAssertFalse(isStandaloneAssistantBubbleSplitLine("普通正文不以尖括号开头"))
+        XCTAssertFalse(isStandaloneAssistantBubbleSplitLine("<div>not split</div>"))
+        XCTAssertTrue(isStandaloneAssistantBubbleSplitLine("<amber-split/>"))
+        XCTAssertTrue(isStandaloneAssistantBubbleSplitLine("<AMBER-SPLIT />"))
+        XCTAssertTrue(isStandaloneAssistantBubbleSplitLine("<amber-split>"))
+
+        // Stream incrementally in ~40-byte chunks and compare every single delta with legacy full scan.
+        var scanner = ChatSegmentedMarkdownCommitScanner()
+        var index = fullText.startIndex
+        var deltaCount = 0
+        var prevCommitted = 0
+        while index < fullText.endIndex {
+            let next = fullText.index(index, offsetBy: 18, limitedBy: fullText.endIndex) ?? fullText.endIndex
+            let prefix = String(fullText[..<next])
+            let incremental = scanner.committedUTF16Count(
+                in: prefix,
+                isStreaming: true,
+                previouslyCommittedUTF16Count: prevCommitted
+            )
+            let legacy = ChatSegmentedMarkdownCommitPolicy.legacyFullScanCommittedUTF16CountForTesting(
+                in: prefix,
+                isStreaming: true,
+                previouslyCommittedUTF16Count: prevCommitted
+            )
+            XCTAssertEqual(incremental, legacy, "增量扫描在第 \(deltaCount) 个 delta 与全量基线不一致")
+            let pooled = ChatSegmentedMarkdownCommitPolicy.committedUTF16Count(
+                in: prefix,
+                isStreaming: true,
+                previouslyCommittedUTF16Count: prevCommitted
+            )
+            XCTAssertEqual(pooled, legacy, "静态池化入口在第 \(deltaCount) 个 delta 与全量基线不一致")
+            prevCommitted = incremental
+            index = next
+            deltaCount += 1
+        }
+        XCTAssertGreaterThan(deltaCount, 80)
+        XCTAssertLessThanOrEqual(
+            scanner.totalScannedUTF8Count,
+            fullText.utf8.count + 16,
+            "O(Δ) 增量扫描累计字节数应与全文长度线性等价（实际 \(scanner.totalScannedUTF8Count) vs 全文 \(fullText.utf8.count)）"
+        )
+
+        // Non-append replacement resets cleanly and matches legacy.
+        let replaced = "全新替换的第一段。\n\n第二段半截"
+        let replacedResult = scanner.committedUTF16Count(in: replaced, isStreaming: true)
+        XCTAssertTrue(scanner.didReset)
+        XCTAssertEqual(
+            replacedResult,
+            ChatSegmentedMarkdownCommitPolicy.legacyFullScanCommittedUTF16CountForTesting(in: replaced, isStreaming: true)
+        )
+    }
+
+    func testStableStreamingMarkdownPrefixSplitterRespectsCommonMarkAndFreezesIncrementally() async {
+        // 1. Never split inside open code fence, display math, loose list, indented continuation, or ref links.
+        let openCode = "```swift\n" + String(repeating: "let x = 1\n\n", count: 80) + "let tail = 2"
+        XCTAssertTrue(
+            ChatStableStreamingMarkdownPrefixSplitter.nextFreezeSplits(
+                in: openCode,
+                tailStartUTF8Offset: 0,
+                minimumChunkBytes: 256,
+                minimumSplitEndUTF8Offset: 0
+            ).isEmpty,
+            "围栏代码块内部空行绝不能切分"
+        )
+
+        let looseList = (1...40).map { "- 列表项 \($0)：" + String(repeating: "详细描述", count: 8) }.joined(separator: "\n\n")
+        XCTAssertTrue(
+            ChatStableStreamingMarkdownPrefixSplitter.nextFreezeSplits(
+                in: looseList,
+                tailStartUTF8Offset: 0,
+                minimumChunkBytes: 256,
+                minimumSplitEndUTF8Offset: 0
+            ).isEmpty,
+            "宽松列表各项之间绝不能拆散"
+        )
+
+        let refDoc = String(repeating: "参考[链接][r1]的说明段落。\n\n", count: 30) + "[r1]: https://example.com\n"
+        XCTAssertTrue(
+            ChatStableStreamingMarkdownPrefixSplitter.nextFreezeSplits(
+                in: refDoc,
+                tailStartUTF8Offset: 0,
+                minimumChunkBytes: 256,
+                minimumSplitEndUTF8Offset: 0
+            ).isEmpty,
+            "含引用链接定义的文档不应跨块拆分"
+        )
+
+        // 2. Drive a 40-paragraph (~8KB) stream incrementally and assert prefix freezing keeps tail bounded.
+        var steps: [String] = []
+        var cumulative = ""
+        for idx in 1...40 {
+            if !cumulative.isEmpty { cumulative += "\n\n" }
+            cumulative += "## 第 \(idx) 段\n\n这里是一段连续生成的中文 Markdown 正文，用于验证前缀块冻结后仅解析尾部活跃段落。"
+            steps.append(cumulative)
+        }
+        let naiveFullBytes = steps.reduce(0) { $0 + $1.utf8.count }
+
+        for coalesced in [true, false] {
+            let metrics = await ChatStableStreamingMarkdownControllerTestSupport.measureIncrementalStreamParsing(
+                steps: steps,
+                coalesced: coalesced
+            )
+            XCTAssertTrue(metrics.finalTextMatched)
+            XCTAssertGreaterThanOrEqual(metrics.frozenChunkCount, 4, "8KB 流式文档应冻结多个前缀块")
+            XCTAssertLessThan(metrics.lastTailUTF8Bytes, 2_500, "活跃尾块应稳定控制在 1-2 段落内")
+            XCTAssertLessThan(
+                metrics.totalParsedUTF8Bytes * 3,
+                naiveFullBytes,
+                "前缀冻结应显著降低累计解析字节数（coalesced=\(coalesced), parsed=\(metrics.totalParsedUTF8Bytes), naive=\(naiveFullBytes)）"
+            )
+        }
+    }
+
     private func paragraphText(in view: UIView) -> String {
         if let textView = view as? UITextView {
             return textView.text ?? ""

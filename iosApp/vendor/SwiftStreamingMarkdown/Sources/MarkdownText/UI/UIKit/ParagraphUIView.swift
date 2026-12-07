@@ -54,7 +54,7 @@ class ParagraphUIView: UITextView {
   }
   private(set) var gatesStreamingHeightByLineCount = false
   private var lineGatedFittingSize: CachedParagraphUIViewSize?
-  private var lineGatedLineCount: Int?
+  private var lineGatedTrailingLineOriginY: CGFloat?
   private(set) var lineSpacing: CGFloat?
   // `private(set)` (rather than fully private) so the vendored regression tests
   // can assert that stale word fades never survive a full content replacement.
@@ -231,7 +231,7 @@ class ParagraphUIView: UITextView {
     if lastLaidOutWidth != bounds.width {
       invalidateCachedSize()
       lineGatedFittingSize = nil
-      lineGatedLineCount = nil
+      lineGatedTrailingLineOriginY = nil
       lastLaidOutWidth = bounds.width
       needsIntrinsicSizeInvalidation = true
     }
@@ -256,7 +256,7 @@ class ParagraphUIView: UITextView {
           actualCharacterRange: nil
         )
         lineGatedFittingSize = nil
-        lineGatedLineCount = nil
+        lineGatedTrailingLineOriginY = nil
         setNeedsDisplay()
         needsIntrinsicSizeInvalidation = true
       } else if textContainer.size.height != ParagraphUIView.unboundedMeasuringHeight {
@@ -344,8 +344,8 @@ class ParagraphUIView: UITextView {
       )
       _ = layoutManager.glyphRange(for: textContainer)
       let used = Self.laidOutBounds(layoutManager: layoutManager, textContainer: textContainer)
-      let relayoutLineCount = gatesStreamingHeightByLineCount
-        ? Self.laidOutLineCount(layoutManager: layoutManager, textContainer: textContainer)
+      let relayoutTrailingOriginY = gatesStreamingHeightByLineCount
+        ? Self.trailingLineOriginY(layoutManager: layoutManager, textContainer: textContainer)
         : nil
       // Restore the width so no transient measurement width survives the call
       // (single-writer contract: `layoutSubviews` owns the container width).
@@ -361,9 +361,9 @@ class ParagraphUIView: UITextView {
         height: (used.height + textContainerInset.top + textContainerInset.bottom).rounded(.up)
       )
       let cached = CachedParagraphUIViewSize(size: fittedSize, targetWidth: size.width)
-      if let relayoutLineCount {
+      if let relayoutTrailingOriginY {
         lineGatedFittingSize = cached
-        lineGatedLineCount = relayoutLineCount
+        lineGatedTrailingLineOriginY = relayoutTrailingOriginY
       }
       lastReportedFittingSize = cached
       return fittedSize
@@ -375,12 +375,12 @@ class ParagraphUIView: UITextView {
     // on the streaming path.
     _ = layoutManager.glyphRange(for: textContainer)
     if gatesStreamingHeightByLineCount {
-      let lineCount = Self.laidOutLineCount(layoutManager: layoutManager, textContainer: textContainer)
+      let trailingOriginY = Self.trailingLineOriginY(layoutManager: layoutManager, textContainer: textContainer)
       if let gated = lineGatedFittingSize,
          abs(gated.targetWidth - size.width) < 0.5,
-         let prevLines = lineGatedLineCount,
-         prevLines > 0,
-         lineCount == prevLines {
+         let prevOriginY = lineGatedTrailingLineOriginY,
+         let trailingOriginY,
+         abs(trailingOriginY - prevOriginY) < 0.5 {
         return gated.size
       }
       let used = layoutManager.usedRect(for: textContainer)
@@ -391,7 +391,7 @@ class ParagraphUIView: UITextView {
       )
       let cached = CachedParagraphUIViewSize(size: fittedSize, targetWidth: size.width)
       lineGatedFittingSize = cached
-      lineGatedLineCount = lineCount
+      lineGatedTrailingLineOriginY = trailingOriginY
       lastReportedFittingSize = cached
       return fittedSize
     }
@@ -405,30 +405,32 @@ class ParagraphUIView: UITextView {
     return fittedSize
   }
 
-  private static func laidOutLineCount(
+  /// O(1) trailing-line wrap detector. Queries only the final glyph's
+  /// `lineFragmentRect` (plus `extraLineFragmentRect` for trailing newlines)
+  /// instead of walking every line fragment from glyph `0..<glyphCount`.
+  /// When appended text stays on the same visual line — even if CJK/emoji font
+  /// fallback slightly adjusts that line's height — the trailing line's
+  /// `origin.y` remains invariant; wrapping onto a new line advances `origin.y`
+  /// by a full line height immediately.
+  private static func trailingLineOriginY(
     layoutManager: NSLayoutManager,
     textContainer: NSTextContainer
-  ) -> Int {
+  ) -> CGFloat? {
     let glyphCount = layoutManager.numberOfGlyphs
-    guard glyphCount > 0 else { return 0 }
-    var count = 0
-    var glyphIndex = 0
-    while glyphIndex < glyphCount {
-      var range = NSRange(location: 0, length: 0)
-      _ = layoutManager.lineFragmentRect(
-        forGlyphAt: glyphIndex,
-        effectiveRange: &range,
-        withoutAdditionalLayout: true
-      )
-      guard range.length > 0 else { break }
-      count += 1
-      glyphIndex = range.location + range.length
+    guard glyphCount > 0 else { return nil }
+    if layoutManager.extraLineFragmentTextContainer === textContainer {
+      let extraRect = layoutManager.extraLineFragmentRect
+      if extraRect.height > 0 {
+        return extraRect.origin.y
+      }
     }
-    if layoutManager.extraLineFragmentTextContainer === textContainer,
-       layoutManager.extraLineFragmentRect.height > 0 {
-      count += 1
-    }
-    return count
+    let lastRect = layoutManager.lineFragmentRect(
+      forGlyphAt: glyphCount - 1,
+      effectiveRange: nil,
+      withoutAdditionalLayout: true
+    )
+    guard lastRect.height > 0 else { return nil }
+    return lastRect.origin.y
   }
 
   /// Union of the actually used line-fragment bounds. `usedRect(for:)` can lag a
@@ -486,7 +488,7 @@ class ParagraphUIView: UITextView {
     guard !enabled else { return }
     let gated = lineGatedFittingSize
     lineGatedFittingSize = nil
-    lineGatedLineCount = nil
+    lineGatedTrailingLineOriginY = nil
     guard usesTextKit1,
           let gated,
           gated.targetWidth > 0,
@@ -579,18 +581,16 @@ class ParagraphUIView: UITextView {
        let gated = lineGatedFittingSize,
        gated.targetWidth > 0,
        gated.targetWidth.isFinite,
-       let prevLines = lineGatedLineCount,
-       prevLines > 0 {
+       let prevOriginY = lineGatedTrailingLineOriginY {
       let expectedContainerWidth = gated.targetWidth
         - textContainerInset.left - textContainerInset.right
       if abs(textContainer.size.width - expectedContainerWidth) < 0.5,
          textContainer.size.height == Self.unboundedMeasuringHeight {
         _ = layoutManager.glyphRange(for: textContainer)
-        let updatedLines = Self.laidOutLineCount(
+        if let updatedOriginY = Self.trailingLineOriginY(
           layoutManager: layoutManager,
           textContainer: textContainer
-        )
-        if updatedLines == prevLines {
+        ), abs(updatedOriginY - prevOriginY) < 0.5 {
           setNeedsDisplay()
           return .appendedSameLine
         }
@@ -764,7 +764,7 @@ class ParagraphUIView: UITextView {
     glyphFadeLayoutManager?.setOpacityRanges([])
     lastReportedFittingSize = nil
     lineGatedFittingSize = nil
-    lineGatedLineCount = nil
+    lineGatedTrailingLineOriginY = nil
     invalidateCachedSize()
     intrinsicContentSizeSuppressionDepth += 1
     attributedText = finalString
@@ -1099,7 +1099,7 @@ class ParagraphUIView: UITextView {
     directAppendLayoutRevision = 0
     gatesStreamingHeightByLineCount = false
     lineGatedFittingSize = nil
-    lineGatedLineCount = nil
+    lineGatedTrailingLineOriginY = nil
     lineSpacing = nil
     attributedText = NSAttributedString()
     lastReportedFittingSize = nil

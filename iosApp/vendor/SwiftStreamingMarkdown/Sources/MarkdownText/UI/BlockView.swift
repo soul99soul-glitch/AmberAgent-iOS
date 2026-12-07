@@ -157,16 +157,9 @@ struct SingleBlockView: View {
 
   private func shouldUseTextKit1(for contents: NSAttributedString) -> Bool {
     guard usesTextKit1ForAttachmentFreeText else { return false }
-    var containsAttachment = false
-    contents.enumerateAttribute(
-      .attachment,
-      in: NSRange(location: 0, length: contents.length)
-    ) { value, _, stop in
-      guard value != nil else { return }
-      containsAttachment = true
-      stop.pointee = true
-    }
-    return !containsAttachment
+    let length = contents.length
+    guard length > 0 else { return true }
+    return !contents.containsAttachments(in: NSRange(location: 0, length: length))
   }
 }
 

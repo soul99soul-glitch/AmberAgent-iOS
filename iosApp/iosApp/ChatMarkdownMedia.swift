@@ -19,17 +19,91 @@ struct ChatMarkdownMediaPlan: Equatable, Sendable {
 /// The Markdown AST owns syntax recognition. Byte ranges are always sliced as UTF8,
 /// including linked images whose complete outer link must leave the text together.
 enum ChatMarkdownMediaParser {
+    /// Byte-level fast gate before touching the Rust Markdown AST parser.
+    /// Images in CommonMark always begin with `![` (0x21 0x5B); promoted videos
+    /// always require `[` (0x5B), an `http://` or `https://` scheme (`://`), and
+    /// one of the supported video extensions (`.mp4`/`.mov`/`.m4v`/`.m3u8`).
+    static func mayContainMediaSyntax(_ source: String) -> Bool {
+        if let fast = source.utf8.withContiguousStorageIfAvailable({ buffer in
+            scanMediaSyntaxBytes(buffer)
+        }) {
+            return fast
+        }
+        var copy = source
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { buffer in
+            scanMediaSyntaxBytes(buffer)
+        } ?? true
+    }
+
+    private static func scanMediaSyntaxBytes(_ buffer: UnsafeBufferPointer<UInt8>) -> Bool {
+        let count = buffer.count
+        guard count >= 4 else { return false }
+        var hasBracket = false
+        var hasSchemeSep = false
+        var hasVideoExt = false
+        var prev: UInt8 = 0
+        var i = 0
+        while i < count {
+            let b = buffer[i]
+            if b == 0x5B { // '['
+                if prev == 0x21 { // '!'
+                    return true
+                }
+                hasBracket = true
+            } else if b == 0x3A && !hasSchemeSep { // ':'
+                if i + 2 < count && buffer[i + 1] == 0x2F && buffer[i + 2] == 0x2F {
+                    hasSchemeSep = true
+                }
+            } else if b == 0x2E && !hasVideoExt { // '.'
+                if i + 3 < count {
+                    let c1 = buffer[i + 1] | 0x20
+                    if c1 == 0x6D { // 'm'
+                        let c2 = buffer[i + 2] | 0x20
+                        let c3 = buffer[i + 3]
+                        if (c2 == 0x70 && c3 == 0x34) // mp4
+                            || (c2 == 0x6F && (c3 | 0x20) == 0x76) // mov
+                            || (c2 == 0x34 && (c3 | 0x20) == 0x76) { // m4v
+                            hasVideoExt = true
+                        } else if c2 == 0x33 && (c3 | 0x20) == 0x75 && i + 4 < count && buffer[i + 4] == 0x38 { // m3u8
+                            hasVideoExt = true
+                        }
+                    }
+                }
+            }
+            if hasBracket && hasSchemeSep && hasVideoExt {
+                return true
+            }
+            prev = b
+            i += 1
+        }
+        return false
+    }
+
     static func parse(_ source: String, completedUTF8Count: Int, isStreaming: Bool = false) -> ChatMarkdownMediaPlan {
-        guard let data = MarkdownBridge.parse(source), let root = PackedAstReader(data: data)?.root() else { return .init() }
-        let bytes = Array(source.utf8)
-        func slice(_ range: Range<Int>) -> String { String(decoding: bytes[range], as: UTF8.self) }
+        guard mayContainMediaSyntax(source) else { return .init() }
+        let resolved = AmberMarkdownAstCache.shared.result(for: source)
+        guard !resolved.failed else { return .init() }
+        let utf8 = resolved.source.utf8
+        let utf8Count = utf8.count
+        let utf8Start = utf8.startIndex
+        func slice(_ range: Range<Int>) -> String {
+            guard range.lowerBound < range.upperBound, range.upperBound <= utf8Count else { return "" }
+            let lower = utf8.index(utf8Start, offsetBy: range.lowerBound)
+            let upper = utf8.index(utf8Start, offsetBy: range.upperBound)
+            return String(resolved.source[lower..<upper])
+        }
+        func byte(at offset: Int) -> UInt8 {
+            guard offset >= 0, offset < utf8Count else { return 0 }
+            return utf8[utf8.index(utf8Start, offsetBy: offset)]
+        }
         var gaps: [String] = []
         var previousEnd = 0
-        for block in root.children {
+        for block in resolved.children {
             if previousEnd < block.startOffset { gaps.append(slice(previousEnd..<block.startOffset)) }
             previousEnd = block.endOffset
         }
-        if previousEnd < bytes.count { gaps.append(slice(previousEnd..<bytes.count)) }
+        if previousEnd < utf8Count { gaps.append(slice(previousEnd..<utf8Count)) }
         // Reference definitions have no rendered AST node. Carry their unrendered
         // source gaps into every fragment so ordinary [label][ref] links still work.
         let referenceContext = gaps.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n")
@@ -96,7 +170,7 @@ enum ChatMarkdownMediaParser {
         }
         func videoItem(_ node: PackedAstNode) -> ChatVideoDescriptor? {
             guard node.type == .link, let href = node.linkHref(), isVideoURL(href),
-                  bytes[node.startOffset] == UInt8(ascii: "[") else { return nil }
+                  byte(at: node.startOffset) == UInt8(ascii: "[") else { return nil }
             let id = "markdown:video:\(node.startOffset)"
             let label = title(node)
             return .init(id: id, url: href, title: label.isEmpty ? "视频" : label)
@@ -145,7 +219,7 @@ enum ChatMarkdownMediaParser {
             }
             return node.children.contains(where: requiresIntactParagraph)
         }
-        for (blockIndex, block) in root.children.enumerated() where block.endOffset <= completedUTF8Count {
+        for (blockIndex, block) in resolved.children.enumerated() where block.endOffset <= completedUTF8Count {
             // Keep containers and inline formatting across media intact. Native
             // media follows that complete block; ordinary paragraphs split inline.
             let intactParagraph = block.type == .paragraph && requiresIntactParagraph(block)
@@ -157,7 +231,7 @@ enum ChatMarkdownMediaParser {
             } else if intactParagraph || [.listOrdered, .listUnordered, .blockquote, .table, .heading].contains(block.type) {
                 // A trailing list/quote may continue across blank lines. Wait for
                 // the following root block or completion before promoting its media.
-                if !intactParagraph && isStreaming && blockIndex == root.children.count - 1 { continue }
+                if !intactParagraph && isStreaming && blockIndex == resolved.children.count - 1 { continue }
                 let media = containerMedia(block)
                 if !media.isEmpty {
                     appendText(until: block.endOffset, replacingImagesIn: block)
@@ -191,6 +265,10 @@ struct ChatMarkdownMediaScan {
     private var checkpointUTF16: [UInt16] = []
     private var previousWasNewline = false
     private var lineContainsOnlyWhitespace = true
+    private var previousWasBang = false
+    private var hasImageCandidate = false
+    private var hasBracket = false
+    private var hasColon = false
     private(set) var hasCandidate = false
     private(set) var completedUTF8Count = 0
     private(set) var totalScannedUTF8Count = 0
@@ -205,6 +283,8 @@ struct ChatMarkdownMediaScan {
             processedUTF16Count = 0; processedUTF8Count = 0
             checkpointUTF16.removeAll(keepingCapacity: true)
             previousWasNewline = false; lineContainsOnlyWhitespace = true
+            previousWasBang = false; hasImageCandidate = false
+            hasBracket = false; hasColon = false
             hasCandidate = false; completedUTF8Count = 0
         }
         let oldCompleted = completedUTF8Count
@@ -213,7 +293,13 @@ struct ChatMarkdownMediaScan {
             for byte in delta.utf8 {
                 processedUTF8Count += 1
                 totalScannedUTF8Count += 1
-                if byte == UInt8(ascii: "[") { hasCandidate = true }
+                if byte == UInt8(ascii: "[") {
+                    hasBracket = true
+                    if previousWasBang { hasImageCandidate = true }
+                } else if byte == UInt8(ascii: ":") {
+                    hasColon = true
+                }
+                previousWasBang = (byte == UInt8(ascii: "!"))
                 if byte == 10 {
                     if previousWasNewline && lineContainsOnlyWhitespace { completedUTF8Count = processedUTF8Count }
                     previousWasNewline = true
@@ -223,6 +309,7 @@ struct ChatMarkdownMediaScan {
                     lineContainsOnlyWhitespace = false
                 }
             }
+            hasCandidate = hasImageCandidate || (hasBracket && hasColon)
             processedUTF16Count = utf16Count
             let length = min(utf16Count, Self.checkpointLength)
             checkpointUTF16 = Self.codeUnits(

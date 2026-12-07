@@ -601,21 +601,31 @@ extension ChatViewModel {
                 index = state.messages.lastIndex(where: { $0.id == message.id })
             }
             if let index {
-                // Compare the tail only. Providers can replace text without changing its length.
+                let now = ProcessInfo.processInfo.systemUptime
                 let isSegmented = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
-                let previousText: [Substring]
-                if let cached = slot.lastProvisionalProseSnapshot,
-                   cached.messageId == previous.id,
-                   cached.isSegmented == isSegmented {
-                    previousText = cached.text
-                } else {
-                    previousText = Self.provisionalVisibleProse(for: previous, isSegmented: isSegmented)
-                }
-                let latestText = Self.provisionalVisibleProse(for: message, isSegmented: isSegmented)
-                slot.lastProvisionalProseSnapshot = (message.id, isSegmented, latestText)
-                if !latestText.isEmpty, latestText != previousText {
-                    slot.personaStatus.clear()
-                    slot.recordMeaningfulUserVisibleProgress()
+                let canSkipProseCheck = slot.personaStatus.phrase == nil
+                    && slot.personaFollowupID == nil
+                    && !slot.hasEmittedKeepaliveInCurrentSilenceWindow
+                    && (now - slot.lastUserVisibleProgressUptime) < 1.0
+                    && slot.lastProvisionalProseSnapshot?.messageId == message.id
+                    && slot.lastProvisionalProseSnapshot?.isSegmented == isSegmented
+                    && slot.lastProvisionalProseSnapshot?.text.isEmpty == false
+                if !canSkipProseCheck {
+                    // Compare the tail only. Providers can replace text without changing its length.
+                    let previousText: [Substring]
+                    if let cached = slot.lastProvisionalProseSnapshot,
+                       cached.messageId == previous.id,
+                       cached.isSegmented == isSegmented {
+                        previousText = cached.text
+                    } else {
+                        previousText = Self.provisionalVisibleProse(for: previous, isSegmented: isSegmented)
+                    }
+                    let latestText = Self.provisionalVisibleProse(for: message, isSegmented: isSegmented)
+                    slot.lastProvisionalProseSnapshot = (message.id, isSegmented, latestText)
+                    if !latestText.isEmpty, latestText != previousText {
+                        slot.personaStatus.clear()
+                        slot.recordMeaningfulUserVisibleProgress(at: now)
+                    }
                 }
                 // The aggregate is rebuilt only when an authoritative transcript next arrives.
                 slot.lastSyncedVisibleProseSignature = nil

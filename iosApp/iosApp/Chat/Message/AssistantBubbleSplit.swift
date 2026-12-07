@@ -20,6 +20,7 @@ private enum AssistantBubbleSplitMatcher {
     static let splitTagAltLower = "<amber-split>"
 
     static func containsSplitTag(_ text: String) -> Bool {
+        guard text.utf8.contains(0x3C) else { return false }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return splitTagRegex.firstMatch(in: text, range: range) != nil
     }
@@ -131,7 +132,62 @@ func stripAssistantBubbleSplitMarkers(
 
 /// Returns true if `trimmedLine` is a standalone `<amber-split/>` marker line.
 func isStandaloneAssistantBubbleSplitLine(_ trimmedLine: String) -> Bool {
-    AssistantBubbleSplitMatcher.matchesFull(AssistantBubbleSplitMatcher.splitTagRegex, in: trimmedLine)
+    guard trimmedLine.utf8.first == 0x3C else { return false }
+    if let fast = trimmedLine.utf8.withContiguousStorageIfAvailable({ buffer -> Bool? in
+        isStandaloneAssistantBubbleSplitUTF8(buffer, start: 0, end: buffer.count)
+    }), let result = fast {
+        return result
+    }
+    guard trimmedLine.utf8.last == 0x3E, trimmedLine.utf8.count >= 13 else { return false }
+    return AssistantBubbleSplitMatcher.matchesFull(AssistantBubbleSplitMatcher.splitTagRegex, in: trimmedLine)
+}
+
+/// Zero-allocation UTF-8 matcher for `(?i)^<amber-split\s*/?>$`.
+/// Returns `nil` only if non-ASCII bytes appear in the trailing whitespace gap
+/// so the caller can fall back to `NSRegularExpression`.
+func isStandaloneAssistantBubbleSplitUTF8(
+    _ buffer: UnsafeBufferPointer<UInt8>,
+    start: Int,
+    end: Int
+) -> Bool? {
+    let length = end - start
+    guard length >= 13, buffer[start] == 0x3C, buffer[end - 1] == 0x3E else {
+        return false
+    }
+    // Match `<amber-split` case-insensitively (12 ASCII bytes).
+    @inline(__always)
+    func eqLower(_ byte: UInt8, _ expectedLower: UInt8) -> Bool {
+        (byte | 0x20) == expectedLower
+    }
+    guard eqLower(buffer[start + 1], 0x61), // a
+          eqLower(buffer[start + 2], 0x6D), // m
+          eqLower(buffer[start + 3], 0x62), // b
+          eqLower(buffer[start + 4], 0x65), // e
+          eqLower(buffer[start + 5], 0x72), // r
+          buffer[start + 6] == 0x2D,        // -
+          eqLower(buffer[start + 7], 0x73), // s
+          eqLower(buffer[start + 8], 0x70), // p
+          eqLower(buffer[start + 9], 0x6C), // l
+          eqLower(buffer[start + 10], 0x69), // i
+          eqLower(buffer[start + 11], 0x74)  // t
+    else {
+        return false
+    }
+    var idx = start + 12
+    let lastIdx = end - 1
+    while idx < lastIdx {
+        let b = buffer[idx]
+        if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C {
+            idx += 1
+        } else if b == 0x2F { // '/'
+            return idx + 1 == lastIdx
+        } else if b >= 0x80 {
+            return nil
+        } else {
+            return false
+        }
+    }
+    return idx == lastIdx
 }
 
 private func scanExplicitSegments(

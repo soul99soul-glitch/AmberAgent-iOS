@@ -121,6 +121,12 @@ final class ChatStreamingMarkdownBlockController: ObservableObject {
 
     private var settledAtInitBlockIDs: Set<String>
     private var tableDetector: ChatStreamingTableDetectionState
+    private var frozenPrefixBlocks: [ChatStreamingMarkdownBlock] = []
+    private var frozenTailBlockID: String?
+    private var frozenTailStartUTF8Offset: Int = 0
+    private var frozenPrefixHeadCheckpoint: [UInt8] = []
+    private var frozenPrefixTailCheckpoint: [UInt8] = []
+    private var tailTableDetector = ChatStreamingTableDetectionState()
     private var pendingParse: (text: String, includeTrailingPartialTableRow: Bool)?
     private var parseTask: Task<Void, Never>?
     private var lastPublishAt = Date.distantPast
@@ -146,6 +152,7 @@ final class ChatStreamingMarkdownBlockController: ObservableObject {
         } else {
             settledAtInitBlockIDs = []
         }
+        captureFrozenPrefixBoundary(blocks: initialBlocks, source: text)
     }
 
     func initiallyRevealedTextLength(for block: ChatStreamingMarkdownBlock) -> Int {
@@ -222,6 +229,15 @@ final class ChatStreamingMarkdownBlockController: ObservableObject {
                     continue
                 }
 
+                // O(Δ) fast path when all preceding tables are frozen and only the
+                // trailing prose block after the last table is growing.
+                if let incremental = tryIncrementalTrailingTextUpdate(for: target.text) {
+                    lastPublishAt = Date()
+                    publishPreservingSettledBlocks(incremental, text: target.text,
+                        isFinal: target.includeTrailingPartialTableRow)
+                    continue
+                }
+
                 let parsed = await Task.detached(priority: .userInitiated) {
                     ChatPerfTrace.measure("MarkdownBlockSplit", count: { target.text.utf16.count }) {
                         ChatStreamingMarkdownBlockParser.blocks(
@@ -237,8 +253,88 @@ final class ChatStreamingMarkdownBlockController: ObservableObject {
                 lastPublishAt = Date()
                 publishPreservingSettledBlocks(parsed, text: target.text,
                     isFinal: target.includeTrailingPartialTableRow)
+                captureFrozenPrefixBoundary(blocks: blocks, source: target.text)
             }
         }
+    }
+
+    private func captureFrozenPrefixBoundary(blocks: [ChatStreamingMarkdownBlock], source: String) {
+        guard blocks.count >= 2,
+              let last = blocks.last,
+              case .text(let tailContent) = last.kind,
+              !source.utf8.contains(0x0D) else {
+            resetFrozenPrefixBoundary()
+            return
+        }
+        let sourceUTF8Count = source.utf8.count
+        let tailUTF8Count = tailContent.utf8.count
+        let startOffset = sourceUTF8Count - tailUTF8Count
+        guard startOffset > 0 else {
+            resetFrozenPrefixBoundary()
+            return
+        }
+        let utf8 = source.utf8
+        let boundaryIndex = utf8.index(utf8.startIndex, offsetBy: startOffset)
+        let prevByte = utf8[utf8.index(before: boundaryIndex)]
+        guard prevByte == 0x0A, String(source[boundaryIndex...]) == tailContent else {
+            resetFrozenPrefixBoundary()
+            return
+        }
+        frozenPrefixBlocks = Array(blocks.dropLast())
+        frozenTailBlockID = last.id
+        frozenTailStartUTF8Offset = startOffset
+        let headLen = min(startOffset, 16)
+        let tailLen = min(startOffset, 32)
+        frozenPrefixHeadCheckpoint = Array(utf8.prefix(headLen))
+        let tailCheckpointStart = utf8.index(boundaryIndex, offsetBy: -tailLen)
+        frozenPrefixTailCheckpoint = Array(utf8[tailCheckpointStart..<boundaryIndex])
+        tailTableDetector = ChatStreamingTableDetectionState(text: tailContent)
+    }
+
+    private func resetFrozenPrefixBoundary() {
+        frozenPrefixBlocks.removeAll(keepingCapacity: true)
+        frozenTailBlockID = nil
+        frozenTailStartUTF8Offset = 0
+        frozenPrefixHeadCheckpoint.removeAll(keepingCapacity: true)
+        frozenPrefixTailCheckpoint.removeAll(keepingCapacity: true)
+        tailTableDetector = ChatStreamingTableDetectionState()
+    }
+
+    private func tryIncrementalTrailingTextUpdate(for text: String) -> [ChatStreamingMarkdownBlock]? {
+        guard let tailBlockID = frozenTailBlockID,
+              !frozenPrefixBlocks.isEmpty,
+              frozenTailStartUTF8Offset > 0 else {
+            return nil
+        }
+        let utf8 = text.utf8
+        guard utf8.count >= frozenTailStartUTF8Offset else {
+            resetFrozenPrefixBoundary()
+            return nil
+        }
+        let headLen = frozenPrefixHeadCheckpoint.count
+        if headLen > 0, !utf8.prefix(headLen).elementsEqual(frozenPrefixHeadCheckpoint) {
+            resetFrozenPrefixBoundary()
+            return nil
+        }
+        let boundaryIndex = utf8.index(utf8.startIndex, offsetBy: frozenTailStartUTF8Offset)
+        let tailLen = frozenPrefixTailCheckpoint.count
+        if tailLen > 0 {
+            let checkStart = utf8.index(boundaryIndex, offsetBy: -tailLen)
+            if !utf8[checkStart..<boundaryIndex].elementsEqual(frozenPrefixTailCheckpoint) {
+                resetFrozenPrefixBoundary()
+                return nil
+            }
+        }
+        let tailSlice = text[boundaryIndex...]
+        guard !tailSlice.utf8.contains(0x0D) else { return nil }
+        let tailText = String(tailSlice)
+        tailTableDetector.update(with: tailText)
+        guard !tailTableDetector.containsTable else { return nil }
+        var updated = frozenPrefixBlocks
+        if tailTableDetector.hasNonWhitespace {
+            updated.append(ChatStreamingMarkdownBlock(id: tailBlockID, kind: .text(tailText)))
+        }
+        return updated
     }
 
     /// 前缀块冻结的核心:新解析结果与上一次逐块比较,内容未变的块**复用旧实例**
