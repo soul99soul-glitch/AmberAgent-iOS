@@ -148,6 +148,20 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                         if let activity, statusReplacesEntry {
                             ChatTimelineActivityRowView(activity: activity, showAgentName: !entry.isAssistantContinuation, onAction: { callbacks.action($0) })
                                 .id(entry.id)
+                        } else if entry.kind == .message,
+                                  let message = entry.message,
+                                  let executionCard = ChatExecutionCardMetadata.decode(from: message) {
+                            ChatExecutionCardView(
+                                card: executionCard,
+                                conclusionText: message.plainDisplayText()
+                            )
+                            .id(entry.id)
+                        } else if entry.kind == .message,
+                                  entry.role == MessageRole.user,
+                                  let message = entry.message,
+                                  let relayCard = ChatBotRelayCardModel.decode(from: message) {
+                            ChatBotRelayCardView(card: relayCard)
+                                .id(entry.id)
                         } else {
                             entryView(entry)
                         }

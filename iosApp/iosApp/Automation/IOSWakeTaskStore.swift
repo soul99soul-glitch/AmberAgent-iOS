@@ -25,6 +25,7 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
     let id: String
     let requestID: String
     let conversationID: String
+    var executionConversationID: String? = nil
     let sourceRunID: String
     let origin: IOSWakeOrigin
     let title: String
@@ -59,6 +60,7 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
         id: String,
         requestID: String,
         conversationID: String,
+        executionConversationID: String? = nil,
         sourceRunID: String,
         origin: IOSWakeOrigin,
         title: String,
@@ -87,6 +89,7 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
         self.id = id
         self.requestID = requestID
         self.conversationID = conversationID
+        self.executionConversationID = executionConversationID
         self.sourceRunID = sourceRunID
         self.origin = origin
         self.title = title
@@ -118,6 +121,7 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
         id = try container.decode(String.self, forKey: .id)
         requestID = try container.decode(String.self, forKey: .requestID)
         conversationID = try container.decode(String.self, forKey: .conversationID)
+        executionConversationID = try container.decodeIfPresent(String.self, forKey: .executionConversationID)
         sourceRunID = try container.decode(String.self, forKey: .sourceRunID)
         origin = try container.decode(IOSWakeOrigin.self, forKey: .origin)
         title = try container.decode(String.self, forKey: .title)
@@ -334,6 +338,14 @@ final class IOSWakeTaskStore {
     }
 
     func task(id: String) -> IOSWakeTask? { tasks.first { $0.id == id } }
+
+    @discardableResult
+    func bindExecutionConversationID(_ executionConversationID: String, for id: String) throws -> IOSWakeTask {
+        try update(id: id) { task in
+            task.executionConversationID = executionConversationID
+        }
+        return task(id: id)!
+    }
 
     func receive(event: String, content: String?) throws {
         let name = event.trimmingCharacters(in: .whitespacesAndNewlines)

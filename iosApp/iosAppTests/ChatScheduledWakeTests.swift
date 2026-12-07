@@ -53,7 +53,7 @@ final class ChatScheduledWakeTests: XCTestCase {
             providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams
         ) async throws -> MessageChunk {
             if messages.last(where: { $0.role == .user })?.toText()
-                .hasPrefix("[Amber scheduled continuation]") == true {
+                .contains("[Amber scheduled continuation]") == true {
                 lock.withLock { wakeRequests.append(messages) }
                 return IOSChatForegroundFixtures.chunk(
                     with: IOSChatForegroundFixtures.assistantText("原任务的研究结果已整理完成")
@@ -164,14 +164,22 @@ final class ChatScheduledWakeTests: XCTestCase {
         provider.release()
         let terminal = try await waitForTerminal(viewModel, runID: runID)
         XCTAssertEqual(terminal?.status, .completed)
-        XCTAssertEqual(terminal?.conversationId, originalID.toHexDashString())
+        let executionIDs = try await store.storage.executionLineIds(parentId: originalID)
+        XCTAssertEqual(executionIDs.count, 1)
+        let executionID = try XCTUnwrap(executionIDs.first)
+        XCTAssertNotEqual(executionID, originalID)
+        XCTAssertEqual(terminal?.conversationId, executionID.toHexDashString())
         XCTAssertNotNil(terminal?.finishedAt)
-        let loadedOriginalMessages = await store.messages(for: originalID)
-        let originalMessages = try XCTUnwrap(loadedOriginalMessages)
-        XCTAssertTrue(originalMessages.contains { $0.toText().contains("scheduled work finished") })
-        XCTAssertTrue(provider.request.0.contains { $0.id == originalRequest.id })
+        let loadedExecutionMessages = await store.messages(for: executionID)
+        let executionMessages = try XCTUnwrap(loadedExecutionMessages)
+        XCTAssertTrue(executionMessages.contains { $0.toText().contains("scheduled work finished") })
+        XCTAssertTrue(provider.request.0.contains { $0.toText().contains(originalRequest.toText()) })
         XCTAssertEqual(provider.request.1?.customHeaders.first { $0.name == "x-opencode-session" }?.value,
-                       originalID.toHexDashString())
+                       executionID.toHexDashString())
+        await store.refreshSummaries()
+        XCTAssertFalse(store.summaries.contains { $0.id == executionID })
+        let loadedOriginalMessages = await store.messages(for: originalID)
+        XCTAssertEqual(loadedOriginalMessages?.map(\.id), [originalRequest.id])
         XCTAssertTrue(viewModel.messages.isEmpty)
         XCTAssertFalse(viewModel.cancelWakeRun(runID: "a-different-run"))
     }
@@ -212,7 +220,10 @@ final class ChatScheduledWakeTests: XCTestCase {
         XCTAssertEqual(retry, .started)
         let terminal = try await waitForTerminal(viewModel, runID: retryRunID)
         XCTAssertEqual(terminal?.status, .completed)
-        let loadedMessages = await store.messages(for: conversationID)
+        let executionIDs = try await store.storage.executionLineIds(parentId: conversationID)
+        XCTAssertEqual(executionIDs.count, 1)
+        let executionID = try XCTUnwrap(executionIDs.first)
+        let loadedMessages = await store.messages(for: executionID)
         let messages = try XCTUnwrap(loadedMessages)
         let wakeMessage = try ChatViewModel.scheduledWakeMessage(task)
         XCTAssertEqual(messages.filter { $0.id == wakeMessage.id }.count, 1)
@@ -441,7 +452,9 @@ final class ChatScheduledWakeTests: XCTestCase {
         XCTAssertEqual(disabledResult, .started, "A foreground UI task must not require enabling phone control")
         XCTAssertFalse(controller.enabled)
         XCTAssertNil(controller.ownerRunID)
-        let names = viewModel.runRegistry.run(for: conversationID)?.state.toolExposureBridge?
+        let executionIDs = try await store.storage.executionLineIds(parentId: conversationID)
+        let disabledExecutionID = try XCTUnwrap(executionIDs.last)
+        let names = viewModel.runRegistry.run(for: disabledExecutionID)?.state.toolExposureBridge?
             .fullToolDeclarations().map(\.name) ?? []
         XCTAssertTrue(IOSPhoneControlToolCatalog.toolNames.isDisjoint(with: names))
         XCTAssertTrue(viewModel.cancelWakeRun(runID: disabledRunID))
@@ -531,19 +544,300 @@ final class ChatScheduledWakeTests: XCTestCase {
         XCTAssertEqual(completed.executionRunID, resumedRunID)
         XCTAssertNotNil(completed.finishedAt)
         XCTAssertEqual(completed.resultText, "原任务的研究结果已整理完成")
+        let executionIDString = try XCTUnwrap(completed.executionConversationID)
+        XCTAssertNotEqual(executionIDString.lowercased(), originalID.toHexDashString().lowercased())
+        let executionUUID = try XCTUnwrap(IOSOrchestrationLaunchPolicy.parseKotlinUuid(executionIDString))
+        XCTAssertFalse(conversationStore.summaries.contains { $0.id == executionUUID })
         let durableTerminal = try await viewModel.runStore.snapshot(runId: resumedRunID)
         XCTAssertEqual(durableTerminal?.status, .completed)
-        XCTAssertEqual(durableTerminal?.conversationId, originalID.toHexDashString())
+        XCTAssertEqual(durableTerminal?.conversationId, executionIDString)
         XCTAssertNotNil(durableTerminal?.finishedAt)
         let restoredStore = IOSWakeTaskStore(fileURL: taskURL)
         XCTAssertEqual(restoredStore.task(id: planned.id)?.status, .completed)
+        XCTAssertEqual(restoredStore.task(id: planned.id)?.executionConversationID, executionIDString)
         XCTAssertEqual(conversationStore.currentConversation?.id, visibleID)
         XCTAssertEqual(viewModel.inputText, "当前会话尚未发送的草稿")
         XCTAssertTrue(viewModel.messages.isEmpty)
-        let originalMessages = await conversationStore.messages(for: originalID)
-        XCTAssertTrue(originalMessages?.contains { $0.toText().contains("原任务的研究结果已整理完成") } == true)
+        let loadedOriginalMessages = await conversationStore.messages(for: originalID)
+        let originalMessages = try XCTUnwrap(loadedOriginalMessages)
+        let conclusionCards = originalMessages.compactMap { msg -> (UIMessage, ChatExecutionCardPayload)? in
+            guard let payload = ChatExecutionCardMetadata.decode(from: msg) else { return nil }
+            return (msg, payload)
+        }
+        XCTAssertEqual(conclusionCards.count, 1)
+        XCTAssertEqual(conclusionCards.first?.0.id, IOSWakeTaskOutput.conclusionCardMessageID(taskID: planned.id, runID: resumedRunID))
+        XCTAssertEqual(conclusionCards.first?.1.taskId, planned.id)
+        XCTAssertEqual(conclusionCards.first?.1.executionConversationId, executionIDString)
+        XCTAssertEqual(conclusionCards.first?.1.runId, resumedRunID)
+        XCTAssertEqual(conclusionCards.first?.1.status, ChatExecutionCardStatus.completed.rawValue)
+        XCTAssertTrue(conclusionCards.first?.0.toText().contains("原任务的研究结果已整理完成") == true)
         XCTAssertEqual(provider.resumedRequests.count, 1)
-        XCTAssertTrue(provider.resumedRequests.first?.contains { $0.id == originalUser.id } == true)
+        XCTAssertTrue(provider.resumedRequests.first?.contains { $0.toText().contains(originalUser.toText()) } == true)
         XCTAssertTrue(provider.resumedRequests.first?.contains { $0.toText().contains("外部助手资料：已完成研究。") } == true)
+    }
+
+    // MARK: - Phase 3: Execution Line Noise Reduction & Conclusion Cards
+
+    private final class ScriptedProvider: IOSAgentTextProvider, @unchecked Sendable {
+        private let lock = NSLock()
+        private var responses: [String]
+
+        init(responses: [String]) {
+            self.responses = responses
+        }
+
+        func generateText(
+            providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams
+        ) async throws -> MessageChunk {
+            let reply = lock.withLock {
+                responses.isEmpty ? "[WATCH_SILENT] 默认静默" : responses.removeFirst()
+            }
+            return IOSChatForegroundFixtures.chunk(
+                with: IOSChatForegroundFixtures.assistantText(reply)
+            )
+        }
+    }
+
+    func testRecurringWatchSilentRunWritesZeroMessagesToOriginalAndHidesExecutionLineFromSummaries() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory.appendingPathComponent("conversations"))
+        await store.bootstrap()
+        let parentID = try XCTUnwrap(store.currentConversation?.id)
+        let originMsg = UIMessage.companion.user(prompt: "每天帮我盯一下 AI 免费额度羊毛")
+        let saved = await store.save(messages: [originMsg], to: parentID)
+        XCTAssertTrue(saved)
+        let loadedBefore = await store.messages(for: parentID)
+        let beforeMessages = try XCTUnwrap(loadedBefore)
+        let beforeCount = beforeMessages.count
+
+        let taskStore = IOSWakeTaskStore(fileURL: directory.appendingPathComponent("wake/tasks.json"))
+        let scheduler = IOSWakeScheduler(store: taskStore, isForeground: { true })
+        let provider = ScriptedProvider(responses: ["[WATCH_SILENT] 今日各大平台暂无新免费额度活动"])
+        let viewModel = makeViewModel(store: store, provider: provider, wakeScheduler: scheduler)
+        scheduler.attach(chatViewModel: viewModel)
+
+        let scheduled = try await scheduler.schedule(
+            conversationID: parentID.toHexDashString(),
+            sourceRunID: "src-silent",
+            origin: IOSWakeOrigin(userMessageID: originMsg.id.toHexDashString(), userText: originMsg.toText()),
+            title: "每日盯 AI 羊毛",
+            prompt: "检查主流 AI 平台最新免费额度活动",
+            fireAt: Date().addingTimeInterval(-60),
+            event: nil,
+            requiresForeground: false,
+            requestID: "req-silent-1",
+            intervalMinutes: 60,
+            watchCondition: "出现新的免费额度活动",
+            stopWhenTriggered: false
+        )
+
+        let report = await scheduler.runDueTasks()
+        XCTAssertEqual(report.startedCount, 1, report.summary)
+        let deadline = Date().addingTimeInterval(8)
+        while taskStore.task(id: scheduled.id)?.status == .running, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let updated = try XCTUnwrap(taskStore.task(id: scheduled.id))
+        XCTAssertEqual(updated.status, .scheduled)
+        XCTAssertEqual(updated.checkCount, 1)
+        XCTAssertEqual(updated.lastCheckSummary, "今日各大平台暂无新免费额度活动")
+        let executionIDString = try XCTUnwrap(updated.executionConversationID)
+        let executionUUID = try XCTUnwrap(IOSOrchestrationLaunchPolicy.parseKotlinUuid(executionIDString))
+
+        // Original conversation has ZERO writes on [WATCH_SILENT].
+        let loadedAfter = await store.messages(for: parentID)
+        let afterMessages = try XCTUnwrap(loadedAfter)
+        XCTAssertEqual(afterMessages.count, beforeCount)
+        XCTAssertEqual(afterMessages.map(\.id), beforeMessages.map(\.id))
+
+        // Execution line holds the full transcript and stays hidden from home summaries.
+        let loadedExec = await store.messages(for: executionUUID)
+        let executionMessages = try XCTUnwrap(loadedExec)
+        XCTAssertTrue(executionMessages.contains { $0.toText().contains("今日各大平台暂无新免费额度活动") })
+        XCTAssertFalse(store.summaries.contains { $0.id == executionUUID })
+        await store.refreshSummaries()
+        XCTAssertFalse(store.summaries.contains { $0.id == executionUUID })
+    }
+
+    func testRecurringWatchTriggeredInsertsSingleIdempotentConclusionCardAndTruncatesOver600Chars() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory.appendingPathComponent("conversations"))
+        await store.bootstrap()
+        let parentID = try XCTUnwrap(store.currentConversation?.id)
+        let originMsg = UIMessage.companion.user(prompt: "盯一下 API 优惠，有大额优惠立刻通知我")
+        let saved = await store.save(messages: [originMsg], to: parentID)
+        XCTAssertTrue(saved)
+
+        let longBody = String(repeating: "检测到重磅新额度活动，立即前往控制台领取！", count: 40)
+        XCTAssertGreaterThan(longBody.count, 600)
+
+        let taskStore = IOSWakeTaskStore(fileURL: directory.appendingPathComponent("wake/tasks.json"))
+        let scheduler = IOSWakeScheduler(store: taskStore, isForeground: { true })
+        let provider = ScriptedProvider(responses: ["[WATCH_TRIGGERED] " + longBody])
+        let viewModel = makeViewModel(store: store, provider: provider, wakeScheduler: scheduler)
+        scheduler.attach(chatViewModel: viewModel)
+
+        let scheduled = try await scheduler.schedule(
+            conversationID: parentID.toHexDashString(),
+            sourceRunID: "src-triggered",
+            origin: IOSWakeOrigin(userMessageID: originMsg.id.toHexDashString(), userText: originMsg.toText()),
+            title: "API 优惠盯梢",
+            prompt: "检查 API 优惠页面",
+            fireAt: Date().addingTimeInterval(-60),
+            event: nil,
+            requiresForeground: false,
+            requestID: "req-triggered-1",
+            intervalMinutes: 60,
+            watchCondition: "出现大额免费额度",
+            stopWhenTriggered: true
+        )
+
+        let report = await scheduler.runDueTasks()
+        XCTAssertEqual(report.startedCount, 1, report.summary)
+        let runID = try XCTUnwrap(report.runIDs.first)
+        let deadline = Date().addingTimeInterval(8)
+        while taskStore.task(id: scheduled.id)?.status == .running, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let completed = try XCTUnwrap(taskStore.task(id: scheduled.id))
+        XCTAssertEqual(completed.status, .completed)
+        let executionIDString = try XCTUnwrap(completed.executionConversationID)
+
+        let loadedParentFirst = await store.messages(for: parentID)
+        let parentAfterFirst = try XCTUnwrap(loadedParentFirst)
+        XCTAssertEqual(parentAfterFirst.count, 2)
+        let cardMessage = try XCTUnwrap(parentAfterFirst.last)
+        XCTAssertEqual(cardMessage.role, .assistant)
+        XCTAssertEqual(cardMessage.id, IOSWakeTaskOutput.conclusionCardMessageID(taskID: scheduled.id, runID: runID))
+        XCTAssertLessThanOrEqual(cardMessage.toText().count, IOSWakeTaskOutput.conclusionCharacterLimit)
+        XCTAssertFalse(cardMessage.toText().contains("[WATCH_TRIGGERED]"))
+        let payload = try XCTUnwrap(ChatExecutionCardMetadata.decode(from: cardMessage))
+        XCTAssertEqual(payload.taskId, scheduled.id)
+        XCTAssertEqual(payload.executionConversationId, executionIDString)
+        XCTAssertEqual(payload.runId, runID)
+        XCTAssertEqual(payload.status, ChatExecutionCardStatus.triggered.rawValue)
+
+        // Replaying terminal callback AND direct conclusion-card helper for the same run is strictly idempotent.
+        await scheduler.recordRunTerminal(runID: runID, status: "completed", result: "[WATCH_TRIGGERED] " + longBody)
+        let insertedAgain = await viewModel.appendWakeConclusionCardIfNeeded(
+            for: completed,
+            runID: runID,
+            terminalStatus: .completed,
+            rawResult: "[WATCH_TRIGGERED] " + longBody,
+            attemptNumber: 0
+        )
+        XCTAssertFalse(insertedAgain)
+        let loadedParentReplay = await store.messages(for: parentID)
+        let parentAfterReplay = try XCTUnwrap(loadedParentReplay)
+        XCTAssertEqual(parentAfterReplay.count, 2)
+    }
+
+    func testExecutionLineFailedAndInterruptedInsertConclusionCardWhileCancelledDoesNot() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory.appendingPathComponent("conversations"))
+        await store.bootstrap()
+        let parentID = try XCTUnwrap(store.currentConversation?.id)
+        let originMsg = UIMessage.companion.user(prompt: "定时核查服务状态")
+        _ = await store.save(messages: [originMsg], to: parentID)
+        let createdExecUUID = await store.createExecutionLine(parent: parentID, title: "服务核查")
+        let executionUUID = try XCTUnwrap(createdExecUUID)
+
+        let taskStore = IOSWakeTaskStore(fileURL: directory.appendingPathComponent("wake/tasks.json"))
+        let scheduler = IOSWakeScheduler(store: taskStore, isForeground: { true })
+        let viewModel = makeViewModel(store: store, provider: Provider(), wakeScheduler: scheduler)
+        scheduler.attach(chatViewModel: viewModel)
+
+        // 1. Failed run inserts one failed conclusion card.
+        let failedTask = try await scheduler.schedule(
+            conversationID: parentID.toHexDashString(),
+            sourceRunID: "src-fail",
+            origin: IOSWakeOrigin(userMessageID: originMsg.id.toHexDashString(), userText: originMsg.toText()),
+            title: "失败测试任务",
+            prompt: "检查状态",
+            fireAt: Date().addingTimeInterval(-10),
+            event: nil,
+            requiresForeground: false,
+            requestID: "req-fail"
+        )
+        _ = try taskStore.bindExecutionConversationID(executionUUID.toHexDashString(), for: failedTask.id)
+        _ = try taskStore.claim(id: failedTask.id, runID: "run-fail")
+        await scheduler.recordRunTerminal(runID: "run-fail", status: "failed", result: "接口超时无法获取状态")
+
+        // 2. Cancelled run inserts zero conclusion cards.
+        let cancelledTask = try await scheduler.schedule(
+            conversationID: parentID.toHexDashString(),
+            sourceRunID: "src-cancel",
+            origin: IOSWakeOrigin(userMessageID: originMsg.id.toHexDashString(), userText: originMsg.toText()),
+            title: "取消测试任务",
+            prompt: "检查状态",
+            fireAt: Date().addingTimeInterval(-10),
+            event: nil,
+            requiresForeground: false,
+            requestID: "req-cancel"
+        )
+        _ = try taskStore.bindExecutionConversationID(executionUUID.toHexDashString(), for: cancelledTask.id)
+        _ = try taskStore.claim(id: cancelledTask.id, runID: "run-cancel")
+        await scheduler.recordRunTerminal(runID: "run-cancel", status: "cancelled", result: nil)
+
+        let loadedParentMessages = await store.messages(for: parentID)
+        let parentMessages = try XCTUnwrap(loadedParentMessages)
+        let cards = parentMessages.compactMap { ChatExecutionCardMetadata.decode(from: $0) }
+        XCTAssertEqual(cards.count, 1)
+        XCTAssertEqual(cards.first?.taskId, failedTask.id)
+        XCTAssertEqual(cards.first?.status, ChatExecutionCardStatus.failed.rawValue)
+    }
+
+    func testLegacyWakeTaskWithoutExecutionConversationIDDecodesAndColdReadsFromOriginalConversation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory.appendingPathComponent("conversations"))
+        await store.bootstrap()
+        let parentID = try XCTUnwrap(store.currentConversation?.id)
+        let originMsg = UIMessage.companion.user(prompt: "旧任务检查结果")
+
+        // Decode a pre-Phase-3 JSON payload that has no `executionConversationID` key.
+        let legacyJSON = """
+        {
+          "id": "legacy-task-1",
+          "requestID": "legacy-req-1",
+          "conversationID": "\(parentID.toHexDashString())",
+          "sourceRunID": "legacy-src-run",
+          "origin": { "userMessageID": "\(originMsg.id.toHexDashString())", "userText": "旧任务检查结果" },
+          "title": "旧版续跑任务",
+          "prompt": "继续检查",
+          "createdAt": 1000
+        }
+        """
+        let legacyTask = try JSONDecoder().decode(IOSWakeTask.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacyTask.executionConversationID)
+
+        let legacyMarker = try ChatViewModel.scheduledWakeMessage(legacyTask)
+        let legacyReply = IOSChatForegroundFixtures.assistantText("老任务写在原会话的结果")
+        let nextUser = UIMessage.companion.user(prompt: "后续其他问题")
+        let unrelatedReply = IOSChatForegroundFixtures.assistantText("不应被冷读混入")
+        let saved = await store.save(messages: [originMsg, legacyMarker, legacyReply, nextUser, unrelatedReply], to: parentID)
+        XCTAssertTrue(saved)
+
+        // Legacy cold read falls back to parent conversation via SQLite `nodesAfterMessage`.
+        let legacyColdRead = await IOSWakeTaskOutput.text(for: legacyTask, in: store)
+        XCTAssertEqual(legacyColdRead, "老任务写在原会话的结果")
+
+        // Execution-line task cold read reads from its execution line via SQLite `nodesAfterMessage`.
+        let createdExecLineID = await store.createExecutionLine(parent: parentID, title: "新执行线任务")
+        let execLineID = try XCTUnwrap(createdExecLineID)
+        var modernTask = legacyTask
+        modernTask.executionConversationID = execLineID.toHexDashString()
+        let execMarker = try ChatViewModel.scheduledWakeMessage(modernTask)
+        let execReply = IOSChatForegroundFixtures.assistantText("执行线内的最新巡检结果")
+        let execSaved = await store.save(messages: [execMarker, execReply], to: execLineID)
+        XCTAssertTrue(execSaved)
+
+        let modernColdRead = await IOSWakeTaskOutput.text(for: modernTask, in: store)
+        XCTAssertEqual(modernColdRead, "执行线内的最新巡检结果")
     }
 }

@@ -824,4 +824,147 @@ struct SpecialistBotAndReactionsTests {
         #expect(ChatTopBarView.shouldTriggerHorizontalBotSwipe(dx: -48, dy: 12) == 1)
         #expect(ChatTopBarView.shouldTriggerHorizontalBotSwipe(dx: 48, dy: -10) == -1)
     }
+
+    // MARK: - 6. Phase 3 Execution Line Bot Permissions & Relay Compact Card
+
+    @Test @MainActor func executionLinePreservesMainPersonaBotCreateAndFourHopRelayLimit() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("amber-exec-line-bot-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let defaults = makeIsolatedDefaults()
+        let sharedSettings = IOSSharedSettingsStore(userDefaults: defaults)
+        let soulStore = AgentSoulStore(userDefaults: defaults, settingsStore: sharedSettings)
+        let botStore = SpecialistBotStore(storageURL: nil, userDefaults: defaults)
+
+        let convStore = IOSConversationStore(baseDirectory: directory)
+        await convStore.bootstrap()
+        let parentID = try #require(convStore.currentConversation?.id)
+        let executionID = try #require(await convStore.createExecutionLine(parent: parentID, title: "周期巡检执行线"))
+        let executionIDHex = executionID.toHexDashString().lowercased()
+
+        // Execution line stays hidden from main summaries.
+        await convStore.refreshSummaries()
+        #expect(!convStore.summaries.contains { $0.id == executionID })
+
+        // Execution line runs as main persona (not orchestrated child) and exposes bot_create + relay tools.
+        let viewModel = ChatViewModel(
+            settingsStore: SettingsStore(userDefaults: defaults),
+            sharedSettings: sharedSettings,
+            autoGenerateResponses: false
+        )
+        let execState = viewModel.runRegistry.current(for: executionID).state
+        #expect(execState.isOrchestratedChild == false)
+        let execParams = viewModel.makeTextGenerationParams(state: execState, specialistBotStore: botStore)
+        #expect(execParams.tools.contains { $0.name == BotCollaborationToolCatalog.createToolName })
+        #expect(execParams.tools.contains { $0.name == BotCollaborationToolCatalog.listToolName })
+        #expect(execParams.tools.contains { $0.name == BotCollaborationToolCatalog.sendMessageToolName })
+
+        // Create two bots from inside the execution line and verify 4 hops succeed while hop 5 is rejected.
+        var observedHops: [String] = []
+        var coordinator: BotCollaborationCoordinator!
+        let queue = BotPerTargetDispatchQueue { targetConvId, text, metadata in
+            let hopStr = metadata[BotCollaborationToolCatalog.relayHopMetadataKey] ?? "0"
+            observedHops.append(hopStr)
+            let hop = Int(hopStr) ?? 0
+            let incoming = ChatBotCollaborationRunner.makeRelayUserMessage(text: text, metadata: metadata)
+            let botA = botStore.findByIdOrName("巡检专员A")!
+            let botB = botStore.findByIdOrName("核查专员B")!
+
+            if targetConvId == botA.conversationId.lowercased(), hop == 1 {
+                let raw = await coordinator.execute(
+                    toolName: BotCollaborationToolCatalog.sendMessageToolName,
+                    arguments: #"{"target":"核查专员B","message":"核查优惠细节","reply_to_sender":true}"#,
+                    conversationId: botA.conversationId,
+                    messages: [incoming]
+                )
+                #expect(ChatToolCallParsing.jsonObject(raw)?["ok"] as? Bool == true)
+                #expect(ChatToolCallParsing.jsonObject(raw)?["hop"] as? Int == 2)
+                return BotMessageTurnOutcome(succeeded: true, replyText: "已转交核查专员B")
+            }
+            if targetConvId == botB.conversationId.lowercased(), hop == 2 {
+                return BotMessageTurnOutcome(succeeded: true, replyText: "优惠真实有效")
+            }
+            if targetConvId == botA.conversationId.lowercased(), hop == 3 {
+                let raw = await coordinator.execute(
+                    toolName: BotCollaborationToolCatalog.sendMessageToolName,
+                    arguments: #"{"target":"main","message":"已核实优惠真实有效"}"#,
+                    conversationId: botA.conversationId,
+                    messages: [incoming]
+                )
+                #expect(ChatToolCallParsing.jsonObject(raw)?["ok"] as? Bool == true)
+                #expect(ChatToolCallParsing.jsonObject(raw)?["hop"] as? Int == 4)
+                return BotMessageTurnOutcome(succeeded: true, replyText: "已回报主化身")
+            }
+            if targetConvId == parentID.toHexDashString().lowercased(), hop == 4 {
+                let hop5Raw = await coordinator.execute(
+                    toolName: BotCollaborationToolCatalog.sendMessageToolName,
+                    arguments: #"{"target":"巡检专员A","message":"不应允许第5跳"}"#,
+                    conversationId: parentID.toHexDashString(),
+                    messages: [incoming]
+                )
+                #expect(ChatToolCallParsing.jsonObject(hop5Raw)?["error"] as? String == "max_hops_exceeded")
+                return BotMessageTurnOutcome(succeeded: true, replyText: "主化身已收到")
+            }
+            return BotMessageTurnOutcome(succeeded: true, replyText: "done")
+        }
+
+        coordinator = BotCollaborationCoordinator(
+            specialistBotStore: botStore,
+            agentSoulStore: soulStore,
+            mainConversationIdProvider: { parentID.toHexDashString().lowercased() },
+            dispatcher: queue
+        )
+
+        let createARaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.createToolName,
+            arguments: #"{"name":"巡检专员A","instructions":"处理巡检协作","avatar_emoji":"🔎"}"#,
+            conversationId: executionIDHex
+        )
+        #expect(ChatToolCallParsing.jsonObject(createARaw)?["ok"] as? Bool == true)
+
+        let createBRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.createToolName,
+            arguments: #"{"name":"核查专员B","instructions":"核查数据真伪","avatar_emoji":"✅"}"#,
+            conversationId: executionIDHex
+        )
+        #expect(ChatToolCallParsing.jsonObject(createBRaw)?["ok"] as? Bool == true)
+
+        let kickRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.sendMessageToolName,
+            arguments: #"{"target":"巡检专员A","message":"帮我核查今日羊毛"}"#,
+            conversationId: executionIDHex
+        )
+        #expect(ChatToolCallParsing.jsonObject(kickRaw)?["ok"] as? Bool == true)
+        #expect(ChatToolCallParsing.jsonObject(kickRaw)?["hop"] as? Int == 1)
+
+        for _ in 0..<50 where observedHops.count < 4 {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(observedHops == ["1", "2", "3", "4"])
+    }
+
+    @Test func botRelayCardModelDecodesMetadataAndCollapsesLongPayloadWithoutMutatingMessage() throws {
+        let plainUser = UIMessage.companion.user(prompt: "普通用户消息")
+        #expect(ChatBotRelayCardModel.decode(from: plainUser) == nil)
+
+        let longDetail = String(repeating: "详细核查结果如下，请重点关注本月账单变化。", count: 8)
+        let rawRelayText = "来自「财务官」的协作消息：\n\(longDetail)\n\n（完成后请直接给出清晰简洁的结论，系统会自动转告「财务官」。）"
+        let relayMsg = ChatBotCollaborationRunner.makeRelayUserMessage(
+            text: rawRelayText,
+            metadata: [
+                BotCollaborationToolCatalog.relayFromIdMetadataKey: "bot-finance",
+                BotCollaborationToolCatalog.relayFromNameMetadataKey: "财务官",
+                BotCollaborationToolCatalog.relayHopMetadataKey: "2",
+            ]
+        )
+
+        let card = try #require(ChatBotRelayCardModel.decode(from: relayMsg))
+        #expect(card.senderId == "bot-finance")
+        #expect(card.senderName == "财务官")
+        #expect(card.hop == 2)
+        #expect(card.isCollapsible == true)
+        #expect(card.body == longDetail)
+        // Raw message text for LLM context remains completely untouched.
+        #expect(relayMsg.toText() == rawRelayText)
+    }
 }

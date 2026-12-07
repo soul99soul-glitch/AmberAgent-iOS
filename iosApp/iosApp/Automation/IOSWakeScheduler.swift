@@ -255,6 +255,33 @@ final class IOSWakeScheduler {
         default: state = .failed
         }
         do {
+            let runningTask = store.tasks.first(where: {
+                $0.executionRunID == runID && $0.status == .running
+            })
+            let wasExecutionLineRun = chatViewModel?.consumeExecutionLineRun(runID: runID) ?? false
+            if let runningTask, runningTask.executionConversationID != nil {
+                let preEvaluation = IOSWakeWatchMarkers.evaluate(
+                    result: result,
+                    message: nil,
+                    explicitTriggered: conditionTriggered
+                )
+                let preSilentRenewal = runningTask.isRecurringWatch
+                    && state == .completed
+                    && !preEvaluation.conditionTriggered
+                if !preSilentRenewal,
+                   [.completed, .failed, .interrupted].contains(state) {
+                    await chatViewModel?.appendWakeConclusionCardIfNeeded(
+                        for: runningTask,
+                        runID: runID,
+                        terminalStatus: state,
+                        rawResult: result,
+                        attemptNumber: runningTask.attemptNumber ?? 0
+                    )
+                }
+                await chatViewModel?.conversationStore?.refreshSummaries()
+            } else if wasExecutionLineRun {
+                await chatViewModel?.conversationStore?.refreshSummaries()
+            }
             if let task = try store.finish(
                 runID: runID, status: state,
                 message: state == .completed ? nil : "请查看原对话中的执行结果。",

@@ -120,11 +120,15 @@ struct IOSWakeTasksSection: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(IOSConversationStore.self) private var conversationStore: IOSConversationStore?
+    @Environment(ChatViewModel.self) private var chatViewModel: ChatViewModel?
+    @Environment(IOSWorkspaceStore.self) private var workspaceStore: IOSWorkspaceStore?
 
     @State private var operationID: String?
     @State private var isCheckingDue = false
     @State private var result: String?
     @State private var pendingCancellation: IOSWakeTask?
+    @State private var presentedExecutionLine: ExecutionLinePresentationTarget?
     @State private var showsAllHistory = false
 
     private let historyPreviewLimit = 3
@@ -179,6 +183,15 @@ struct IOSWakeTasksSection: View {
             Button("继续保留", role: .cancel) {}
         } message: { task in
             Text("取消“\(task.title)”后将停止后续执行，已有结果仍保留在原对话中。")
+        }
+        .sheet(item: $presentedExecutionLine) { target in
+            ExecutionLineTranscriptSheet(
+                executionConversationID: target.executionConversationID,
+                title: target.title,
+                conversationStore: conversationStore,
+                sharedSettings: chatViewModel?.sharedSettings ?? IOSSharedSettingsStore(),
+                workspaceStore: workspaceStore ?? IOSWorkspaceStore.shared
+            )
         }
     }
 
@@ -463,11 +476,16 @@ struct IOSWakeTasksSection: View {
     private func activeActionBar(for task: IOSWakeTask) -> some View {
         let canExecute = [.scheduled, .failed, .interrupted].contains(task.status)
         let canCancel = task.status != .completed && task.status != .cancelled
+        let executionID = task.executionConversationID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasExecutionLine = executionID?.isEmpty == false
 
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
                 if canExecute {
                     executeActionChip(for: task)
+                }
+                if let executionID, hasExecutionLine {
+                    executionLineActionChip(for: task, executionConversationID: executionID)
                 }
                 conversationActionChip(for: task)
                 if canCancel {
@@ -481,10 +499,15 @@ struct IOSWakeTasksSection: View {
                     if canExecute {
                         executeActionChip(for: task)
                     }
-                    conversationActionChip(for: task)
+                    if let executionID, hasExecutionLine {
+                        executionLineActionChip(for: task, executionConversationID: executionID)
+                    }
                 }
-                if canCancel {
-                    cancelActionChip(for: task)
+                HStack(spacing: 8) {
+                    conversationActionChip(for: task)
+                    if canCancel {
+                        cancelActionChip(for: task)
+                    }
                 }
             }
         }
@@ -521,6 +544,34 @@ struct IOSWakeTasksSection: View {
         }
         .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.96, haptic: .lightImpact))
         .disabled(operationID != nil || isCheckingDue)
+    }
+
+    private func executionLineActionChip(for task: IOSWakeTask, executionConversationID: String) -> some View {
+        Button {
+            presentedExecutionLine = ExecutionLinePresentationTarget(
+                executionConversationID: executionConversationID,
+                title: task.title
+            )
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "list.bullet.rectangle")
+                    .font(.caption2.weight(.medium))
+                Text("执行过程")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(AmberTheme.foreground2)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 30)
+            .background(AmberTheme.surface2, in: Capsule(style: .continuous))
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.96, haptic: .selection))
+        .accessibilityLabel("查看执行过程")
     }
 
     private func conversationActionChip(for task: IOSWakeTask) -> some View {
@@ -635,54 +686,63 @@ struct IOSWakeTasksSection: View {
         let titleLayout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
+        let executionID = task.executionConversationID?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return Button {
-            openConversation(for: task)
-        } label: {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 5) {
-                    titleLayout {
-                        Text(verbatim: task.title)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(AmberTheme.foreground)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                openConversation(for: task)
+            } label: {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        titleLayout {
+                            Text(verbatim: task.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(AmberTheme.foreground)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
-                        statusBadge(for: task.status)
-                    }
-
-                    if let summary {
-                        Text(verbatim: summary)
-                            .font(.caption)
-                            .foregroundStyle(AmberTheme.muted)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    if !parts.isEmpty {
-                        HStack(spacing: 5) {
-                            Image(systemName: "clock")
-                                .font(.caption2)
-                            Text(verbatim: parts.joined(separator: " · "))
-                                .font(.caption.monospacedDigit())
-                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                            statusBadge(for: task.status)
                         }
-                        .foregroundStyle(AmberTheme.muted)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(AmberTheme.muted2)
+                        if let summary {
+                            Text(verbatim: summary)
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.muted)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if !parts.isEmpty {
+                            HStack(spacing: 5) {
+                                Image(systemName: "clock")
+                                    .font(.caption2)
+                                Text(verbatim: parts.joined(separator: " · "))
+                                    .font(.caption.monospacedDigit())
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                            }
+                            .foregroundStyle(AmberTheme.muted)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AmberTheme.muted2)
+                }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
+            .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.985, haptic: .selection))
+            .accessibilityHint("打开原对话查看结果")
+
+            if let executionID, !executionID.isEmpty {
+                HStack(spacing: 8) {
+                    executionLineActionChip(for: task, executionConversationID: executionID)
+                }
+            }
         }
-        .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.985, haptic: .selection))
-        .accessibilityHint("打开原对话查看结果")
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     // MARK: - Status Badge & Helpers

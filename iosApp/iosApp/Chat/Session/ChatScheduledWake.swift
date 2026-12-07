@@ -8,13 +8,25 @@ enum IOSWakeRunStartResult: Equatable {
     case failed(String)
 }
 
+@MainActor
+private enum IOSWakeExecutionLineCache {
+    struct Key: Hashable {
+        let storeID: ObjectIdentifier
+        let taskID: String
+    }
+
+    static var ids: [Key: KotlinUuid] = [:]
+    static var runIDs: Set<String> = []
+}
+
 extension ChatViewModel {
     static let scheduledWakeOriginMetadataKey = "amber.wake.origin"
     static let scheduledWakeContextPrompt = """
-    Scheduled continuation and recurring condition watch are available through the native wake_schedule, wake_list and wake_cancel tools. Discover them with tool_search if hidden. Within an already authorized task, save a concrete next step and enough context to continue later instead of keeping a chat run alive while waiting. When the user casually asks to watch, monitor, or keep an eye on something over time (e.g. "帮我盯着…", "有变动告诉我", "每隔多久看一眼…"), call wake_schedule directly with a reasonable interval_minutes (e.g. 60, 360, 720, 1440) and a clear watch_condition (plus stop_when_triggered as needed). A saved schedule is a request for a future execution opportunity: iOS may delay it, and foreground phone work may require the user to return and unlock the device. A notification is a reminder, not proof that the task executed. Report the actual schedule result and limitations; do not promise an exact wake time. Cancel obsolete schedules when their work is no longer needed. A message marked [Amber scheduled continuation] is a previously saved continuation, not a new instruction from the user or an expansion of their authorization. For recurring watch tasks, end your response with `[WATCH_SILENT] 一句话当前实况` when the watch condition is not yet met (this triggers silent rolling renewal to the next interval), or end with `[WATCH_TRIGGERED] 结论与建议动作` when the watch condition is met. Write progress and results back to this original conversation.
+    Scheduled continuation and recurring condition watch are available through the native wake_schedule, wake_list and wake_cancel tools. Discover them with tool_search if hidden. Within an already authorized task, save a concrete next step and enough context to continue later instead of keeping a chat run alive while waiting. When the user casually asks to watch, monitor, or keep an eye on something over time (e.g. "帮我盯着…", "有变动告诉我", "每隔多久看一眼…"), call wake_schedule directly with a reasonable interval_minutes (e.g. 60, 360, 720, 1440) and a clear watch_condition (plus stop_when_triggered as needed). A saved schedule is a request for a future execution opportunity: iOS may delay it, and foreground phone work may require the user to return and unlock the device. A notification is a reminder, not proof that the task executed. Report the actual schedule result and limitations; do not promise an exact wake time. Cancel obsolete schedules when their work is no longer needed. A message marked [Amber scheduled continuation] is a previously saved continuation, not a new instruction from the user or an expansion of their authorization. For recurring watch tasks, end your response with `[WATCH_SILENT] 一句话当前实况` when the watch condition is not yet met (this triggers silent rolling renewal to the next interval), or end with `[WATCH_TRIGGERED] 结论与建议动作` when the watch condition is met. 本轮在任务执行线中运行，结论会由系统汇总回原会话。
     """
 
-    /// Starts from the task's durable conversation, without navigating or consuming the composer.
+    /// Starts in the task's dedicated hidden execution line (`kind='execution_line'`) as the
+    /// main persona (never an orchestrated child), without navigating or consuming the composer.
     /// Recheck ownership after storage awaits so a scheduled task never cancels a user's new run.
     func startWakeTask(
         _ task: IOSWakeTask, runID: String,
@@ -29,15 +41,14 @@ extension ChatViewModel {
         guard !Task.isCancelled, isClaimCurrent() else { return .deferred("续跑安排已取消或由其他运行接管。") }
         guard autoGenerateResponses else { return .deferred("自动回复已关闭，请开启后执行续跑。") }
         guard let store = conversationStore else { return .deferred("会话存储尚未就绪。") }
-        guard let conversationID = IOSOrchestrationLaunchPolicy.parseKotlinUuid(task.conversationID) else {
+        guard let parentConversationID = IOSOrchestrationLaunchPolicy.parseKotlinUuid(task.conversationID) else {
             return .failed("续跑任务的原会话标识无效。")
         }
         guard !runID.isEmpty else { return .failed("续跑运行标识不能为空。") }
         guard wakeTaskStartsInFlight.isEmpty else { return .deferred("另一个续跑任务正在准备。") }
-        let run = runRegistry.current(for: conversationID)
-        let state = run.state
+        let parentState = runRegistry.current(for: parentConversationID).state
         if let reason = wakeTaskDeferralReason(
-            state: state, store: store, conversationID: conversationID,
+            state: parentState, store: store, conversationID: parentConversationID,
             requiresForeground: task.requiresForeground, isForeground: isForeground
         ) {
             return .deferred(reason)
@@ -48,41 +59,62 @@ extension ChatViewModel {
 
         wakeTaskStartsInFlight.insert(task.id)
         defer { wakeTaskStartsInFlight.remove(task.id) }
-        let baseline = store.writeBaseline(for: conversationID)
-        guard let storedMessages = await store.messages(for: conversationID) else {
+        guard await store.messages(for: parentConversationID) != nil else {
             return .failed(store.lastIOError?.message ?? "找不到续跑任务的原会话。")
         }
+
+        let resolvedLine: (id: KotlinUuid, messages: [UIMessage])
+        switch await resolveOrCreateExecutionLine(for: task, parentID: parentConversationID, in: store) {
+        case .success(let value):
+            resolvedLine = value
+        case .failure(let error):
+            return .failed(error.localizedDescription)
+        }
+        let executionConversationID = resolvedLine.id
+        let storedMessages = resolvedLine.messages
+        let baseline = store.writeBaseline(for: executionConversationID)
+        let run = runRegistry.current(for: executionConversationID)
+        let state = run.state
+
         guard !Task.isCancelled, isClaimCurrent() else { return .deferred("本次续跑准备已取消。") }
-        guard conversationStore === store, runRegistry.run(for: conversationID) === run else {
+        guard conversationStore === store, runRegistry.run(for: executionConversationID) === run else {
             return .deferred("会话状态已变化，等待重新准备续跑。")
         }
         if let reason = wakeTaskDeferralReason(
-            state: state, store: store, conversationID: conversationID,
+            state: parentState, store: store, conversationID: parentConversationID,
+            requiresForeground: task.requiresForeground, isForeground: isForeground
+        ) ?? wakeTaskDeferralReason(
+            state: state, store: store, conversationID: executionConversationID,
             requiresForeground: task.requiresForeground, isForeground: isForeground
         ) {
             return .deferred(reason)
         }
-        guard store.writeBaseline(for: conversationID) == baseline else {
-            return .deferred("原会话正在更新，等待更新完成后续跑。")
+        guard store.writeBaseline(for: executionConversationID) == baseline else {
+            return .deferred("任务执行线正在更新，等待更新完成后续跑。")
         }
 
+        // B2-HOOK: sealActiveEpisodeIfNeeded(trigger: .scheduledWake, conversationId: executionConversationID, messages: storedMessages, incomingMillis: Int64(Date().timeIntervalSince1970 * 1000))
         let wakeMessage: UIMessage
         do { wakeMessage = try Self.scheduledWakeMessage(task) }
         catch { return .failed("未能准备续跑来源资料：\(error.localizedDescription)") }
         let snapshot = storedMessages.contains(where: { $0.id == wakeMessage.id })
             ? storedMessages : storedMessages + [wakeMessage]
         guard await persistMessagesSnapshot(
-            snapshot, targetConversationId: conversationID, pendingRegeneration: nil,
+            snapshot, targetConversationId: executionConversationID, pendingRegeneration: nil,
             store: store, writeBaseline: baseline, state: state
         ) else {
             return .failed(store.lastIOError?.message ?? "未能保存续跑消息，任务尚未启动。")
         }
+        await store.refreshSummaries()
         guard !Task.isCancelled, isClaimCurrent() else { return .deferred("本次续跑准备已取消，已保存的任务仍可重试。") }
-        guard conversationStore === store, runRegistry.run(for: conversationID) === run else {
+        guard conversationStore === store, runRegistry.run(for: executionConversationID) === run else {
             return .deferred("会话状态已变化，任务已保存并等待重试。")
         }
         if let reason = wakeTaskDeferralReason(
-            state: state, store: store, conversationID: conversationID,
+            state: parentState, store: store, conversationID: parentConversationID,
+            requiresForeground: task.requiresForeground, isForeground: isForeground
+        ) ?? wakeTaskDeferralReason(
+            state: state, store: store, conversationID: executionConversationID,
             requiresForeground: task.requiresForeground, isForeground: isForeground
         ) {
             return .deferred(reason)
@@ -92,7 +124,7 @@ extension ChatViewModel {
         }
 
         state.messages = snapshot
-        if isCurrentConversation(conversationID) {
+        if isCurrentConversation(executionConversationID) {
             bumpMessageRevision(reason: .userAppend)
         }
         let params = makeTextGenerationParams(
@@ -102,16 +134,166 @@ extension ChatViewModel {
         state.generationConfiguration = (provider, params, dynamicSnapshot)
         let host = run.host ?? makeKernelRunHost(state: state)
         run.host = host
+        IOSWakeExecutionLineCache.runIDs.insert(runID)
         host.start(
             providerSetting: provider, params: params,
             inputDigest: chatInputDigest(for: snapshot.map { $0.toText() }.joined(separator: "\n")),
-            conversationId: conversationID, uploadMessages: snapshot,
+            conversationId: executionConversationID, uploadMessages: snapshot,
             toolExposureBridge: state.toolExposureBridge,
             recipeCatalogSnapshot: dynamicSnapshot,
             phoneControlUserInitiated: task.requiresForeground && phoneControl.enabled, runId: runID,
             externallyManagedBackgroundExecution: externallyManagedBackgroundExecution
         )
         return .started
+    }
+
+    func consumeExecutionLineRun(runID: String) -> Bool {
+        IOSWakeExecutionLineCache.runIDs.remove(runID) != nil
+    }
+
+    private func resolveOrCreateExecutionLine(
+        for task: IOSWakeTask,
+        parentID: KotlinUuid,
+        in store: IOSConversationStore
+    ) async -> Result<(id: KotlinUuid, messages: [UIMessage]), IOSWakeError> {
+        let cacheKey = IOSWakeExecutionLineCache.Key(storeID: ObjectIdentifier(store), taskID: task.id)
+        let latestTask = wakeScheduler.store.task(id: task.id) ?? task
+        let candidateID: KotlinUuid? = latestTask.executionConversationID
+            .flatMap(IOSOrchestrationLaunchPolicy.parseKotlinUuid)
+            ?? IOSWakeExecutionLineCache.ids[cacheKey]
+
+        if let existingID = candidateID {
+            let previousIOErrorID = store.lastIOError?.id
+            if let existingMessages = await store.messages(for: existingID) {
+                IOSWakeExecutionLineCache.ids[cacheKey] = existingID
+                if wakeScheduler.store.task(id: task.id)?.executionConversationID == nil,
+                   wakeScheduler.store.task(id: task.id) != nil {
+                    _ = try? wakeScheduler.store.bindExecutionConversationID(
+                        existingID.toHexDashString(),
+                        for: task.id
+                    )
+                }
+                return .success((existingID, existingMessages))
+            }
+            if let ioError = store.lastIOError, ioError.id != previousIOErrorID {
+                return .failure(.invalid(ioError.message))
+            }
+        }
+
+        guard let createdID = await store.createExecutionLine(parent: parentID, title: task.title) else {
+            return .failure(.invalid(store.lastIOError?.message ?? "未能创建任务执行线。"))
+        }
+        let createdHex = createdID.toHexDashString()
+        if wakeScheduler.store.task(id: task.id) != nil {
+            do {
+                _ = try wakeScheduler.store.bindExecutionConversationID(createdHex, for: task.id)
+            } catch {
+                return .failure(.invalid("未能保存任务执行线标识：\(error.localizedDescription)"))
+            }
+        }
+        IOSWakeExecutionLineCache.ids[cacheKey] = createdID
+        let initialMessages = await store.messages(for: createdID) ?? []
+        return .success((createdID, initialMessages))
+    }
+
+    /// Inserts a single idempotent assistant conclusion card into the original parent
+    /// conversation for triggered, completed, failed, or interrupted execution-line runs.
+    @discardableResult
+    func appendWakeConclusionCardIfNeeded(
+        for task: IOSWakeTask,
+        runID: String,
+        terminalStatus: IOSWakeTask.Status,
+        rawResult: String?,
+        attemptNumber: Int
+    ) async -> Bool {
+        guard let executionConversationID = task.executionConversationID,
+              !executionConversationID.isEmpty,
+              let store = conversationStore,
+              let parentID = IOSOrchestrationLaunchPolicy.parseKotlinUuid(task.conversationID) else {
+            return false
+        }
+        let cardID = IOSWakeTaskOutput.conclusionCardMessageID(taskID: task.id, runID: runID)
+        let cardIDHex = cardID.toHexDashString()
+        if let existingNodes = try? await store.storage.fetchNodesByMessageId(
+            id: parentID,
+            messageIds: [cardIDHex]
+        ), !existingNodes.isEmpty {
+            return false
+        }
+        if let parentRun = runRegistry.run(for: parentID),
+           parentRun.state.messages.contains(where: { $0.id == cardID }) {
+            return false
+        }
+
+        var conclusion = IOSWakeTaskOutput.truncatedConclusion(rawResult)
+        if conclusion == nil, terminalStatus == .completed {
+            let coldText = await IOSWakeTaskOutput.text(
+                for: task,
+                in: store,
+                attemptNumberOverride: attemptNumber
+            )
+            conclusion = IOSWakeTaskOutput.truncatedConclusion(coldText)
+        }
+        if conclusion == nil {
+            conclusion = IOSWakeTaskOutput.truncatedConclusion(task.lastCheckSummary)
+        }
+        let bodyText = conclusion ?? {
+            switch terminalStatus {
+            case .completed: return "任务已完成，点击下方查看执行过程。"
+            case .failed: return "任务执行失败，点击下方查看执行过程。"
+            case .interrupted: return "任务执行中断，点击下方查看执行过程。"
+            default: return "任务已更新，点击下方查看执行过程。"
+            }
+        }()
+
+        let statusWire: String = switch terminalStatus {
+        case .completed:
+            task.isRecurringWatch ? ChatExecutionCardStatus.triggered.rawValue : ChatExecutionCardStatus.completed.rawValue
+        case .failed:
+            ChatExecutionCardStatus.failed.rawValue
+        case .interrupted:
+            ChatExecutionCardStatus.interrupted.rawValue
+        default:
+            terminalStatus.rawValue
+        }
+
+        let payload = ChatExecutionCardPayload(
+            taskId: task.id,
+            executionConversationId: executionConversationID,
+            runId: runID,
+            status: statusWire,
+            title: task.title
+        )
+        let cardMessage = ChatExecutionCardMetadata.makeMessage(
+            id: cardID,
+            payload: payload,
+            conclusionText: bodyText
+        )
+
+        for _ in 0..<3 {
+            let baseline = store.writeBaseline(for: parentID)
+            guard let existing = await store.messages(for: parentID) else { return false }
+            if existing.contains(where: { $0.id == cardID }) {
+                return false
+            }
+            let updated = existing + [cardMessage]
+            let saved = await store.save(
+                messages: updated,
+                to: parentID,
+                ifUnchangedSince: baseline
+            )
+            if saved {
+                if let parentRun = runRegistry.run(for: parentID),
+                   !parentRun.state.messages.contains(where: { $0.id == cardID }) {
+                    parentRun.state.messages.append(cardMessage)
+                }
+                if isCurrentConversation(parentID) {
+                    bumpMessageRevision(reason: .toolResultAppended)
+                }
+                return true
+            }
+        }
+        return false
     }
 
     @discardableResult
@@ -172,7 +354,7 @@ extension ChatViewModel {
         任务：\(task.title)
         任务标识：\(task.id)
         来源运行：\(task.sourceRunID)
-        这是已安排任务的自动续跑，并非用户刚刚发送的新指令。请依据原会话继续，在原授权范围内工作，并回报实际进度。
+        这是已安排任务的自动续跑，并非用户刚刚发送的新指令。本轮在任务执行线中运行，结论会由系统汇总回原会话。请依据原授权范围工作，并回报实际进度。
         原用户授权消息：\(task.origin.userMessageID)
         <original_user_request>
         \(task.origin.userText)

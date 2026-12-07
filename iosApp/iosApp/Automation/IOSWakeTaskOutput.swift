@@ -3,14 +3,30 @@ import CryptoKit
 @preconcurrency import Shared
 
 enum IOSWakeTaskOutput {
+    static let conclusionCharacterLimit = 600
+
     static func messageID(taskID: String, attemptNumber: Int = 0) -> KotlinUuid {
         let seed = attemptNumber == 0 ? "amber-wake-message:\(taskID)"
             : "amber-wake-message:\(taskID):attempt:\(attemptNumber)"
-        let hex = SHA256.hash(data: Data(seed.utf8))
-            .map { String(format: "%02x", $0) }.joined()
-        let raw = Array(hex.prefix(32))
-        let uuid = "\(String(raw[0..<8]))-\(String(raw[8..<12]))-\(String(raw[12..<16]))-\(String(raw[16..<20]))-\(String(raw[20..<32]))"
-        return KotlinUuid.companion.parse(uuidString: uuid)
+        return deterministicUUID(seed: seed)
+    }
+
+    static func conclusionCardMessageID(taskID: String, runID: String) -> KotlinUuid {
+        deterministicUUID(seed: "amber-wake-card:\(taskID):\(runID)")
+    }
+
+    static func truncatedConclusion(_ raw: String?, limit: Int = conclusionCharacterLimit) -> String? {
+        guard let raw else { return nil }
+        let stripped = IOSWakeWatchMarkers.evaluate(
+            result: raw,
+            message: nil,
+            explicitTriggered: nil
+        ).summary ?? raw
+        let cleaned = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        guard cleaned.count > limit else { return cleaned }
+        let prefixLength = max(1, limit - 1)
+        return String(cleaned.prefix(prefixLength)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 
     /// Only newly produced assistant text belongs to this execution.
@@ -27,6 +43,47 @@ enum IOSWakeTaskOutput {
         }
         let taskMessages = conversationMessages.dropFirst(marker + 1).prefix { $0.role != .user }
         return assistantText(in: Array(taskMessages))
+    }
+
+    /// Cold read via SQLite `nodesAfterMessage(markerId)`: reads from the task's
+    /// execution line when `executionConversationID` is present, falling back to
+    /// the original conversation for legacy tasks without an execution line.
+    @MainActor
+    static func text(
+        for task: IOSWakeTask,
+        in store: IOSConversationStore,
+        attemptNumberOverride: Int? = nil,
+        limit: Int32 = 128
+    ) async -> String? {
+        let targetIDString = task.executionConversationID ?? task.conversationID
+        guard let targetID = IOSOrchestrationLaunchPolicy.parseKotlinUuid(targetIDString) else {
+            return nil
+        }
+        let markerID = messageID(taskID: task.id, attemptNumber: attemptNumberOverride ?? task.attemptNumber ?? 0)
+        do {
+            let pairs = try await store.storage.nodesAfterMessage(
+                id: targetID,
+                messageId: markerID.toHexDashString(),
+                limit: limit
+            )
+            let afterMessages: [UIMessage] = pairs.compactMap { pair in
+                guard let node = pair.second, !node.messages.isEmpty else { return nil }
+                return node.currentMessage
+            }
+            let taskMessages = afterMessages.prefix { $0.role != .user }
+            return assistantText(in: Array(taskMessages))
+        } catch {
+            guard let fallbackMessages = await store.messages(for: targetID) else { return nil }
+            return text(for: task, in: fallbackMessages)
+        }
+    }
+
+    private static func deterministicUUID(seed: String) -> KotlinUuid {
+        let hex = SHA256.hash(data: Data(seed.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let raw = Array(hex.prefix(32))
+        let uuid = "\(String(raw[0..<8]))-\(String(raw[8..<12]))-\(String(raw[12..<16]))-\(String(raw[16..<20]))-\(String(raw[20..<32]))"
+        return KotlinUuid.companion.parse(uuidString: uuid)
     }
 
     private static func assistantText(in messages: [UIMessage]) -> String? {
