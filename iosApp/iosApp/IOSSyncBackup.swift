@@ -2,7 +2,7 @@ import CommonCrypto
 import CryptoKit
 import Foundation
 import Security
-import Shared
+@preconcurrency import Shared
 import UIKit
 
 struct IOSSyncBackup {
@@ -107,6 +107,54 @@ struct IOSSyncBackup {
 
     static func `import`(data: Data, passphrase: String?) throws -> IOSSyncImportResult {
         try decodeArchive(data: data, passphrase: passphrase, fileName: nil)
+    }
+
+    /// Exports conversations directly from [SqliteConversationStorage] without reading
+    /// frozen legacy `*.json` files on disk (§2.7). Each conversation document is exported
+    /// one at a time and has `amber-blob://` references inlined via `inlineConversationBlobsForExport`.
+    @MainActor
+    static func conversationsZip(
+        fromStorage storage: SqliteConversationStorage,
+        baseDirectory: URL,
+        threadEdges: [IOSConversationThreadEdge]? = nil
+    ) async throws -> Data? {
+        let ids = try await storage.exportedConversationIds()
+        guard !ids.isEmpty else { return nil }
+
+        var archive = IOSStoredZipArchive.Writer()
+        var exportedConversationIDs = Set<String>()
+        var storedConversationIDs = Set<String>()
+        storedConversationIDs.reserveCapacity(ids.count)
+
+        for id in ids {
+            let idString = id.toHexDashString().lowercased()
+            storedConversationIDs.insert(idString)
+            guard let document = try await storage.exportConversationDocument(id: id) else { continue }
+            try autoreleasepool {
+                let data = Data(document.utf8)
+                guard !containsHealthToolCall(data) else { return }
+                exportedConversationIDs.insert(idString)
+                let virtualFileURL = baseDirectory.appendingPathComponent("\(idString).json")
+                archive.append(
+                    name: "\(idString).json",
+                    data: try selfContainedConversationData(data, fileURL: virtualFileURL)
+                )
+            }
+        }
+        guard archive.entryCount > 0 else { return nil }
+
+        if let threadEdges {
+            let eligibleEdges = threadEdges.filter { edge in
+                guard let child = canonicalConversationID(edge.childThreadId),
+                      let parent = canonicalConversationID(edge.parentThreadId) else {
+                    return false
+                }
+                return exportedConversationIDs.contains(child)
+                    && (exportedConversationIDs.contains(parent) || !storedConversationIDs.contains(parent))
+            }
+            archive.append(name: threadEdgesEntry, data: try JSONEncoder().encode(eligibleEdges))
+        }
+        return archive.finish()
     }
 
     /// Bundles every `{id}.json` conversation file in the given directory into a

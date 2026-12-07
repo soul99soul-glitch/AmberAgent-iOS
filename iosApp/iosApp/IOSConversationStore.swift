@@ -56,6 +56,36 @@ private struct IOSConversationImportInProgressError: LocalizedError {
     }
 }
 
+private final class IOSConversationMigrationRelay: @unchecked Sendable {
+    var onProgress: (@MainActor @Sendable (Int, Int) -> Void)?
+    var onFallback: (@MainActor @Sendable (String) -> Void)?
+}
+
+/// Top-level `nonisolated` factory so Swift 6 does not infer `@MainActor` isolation
+/// onto the KMP ObjC blocks invoked from Kotlin `Dispatchers.Default`.
+private func makeSqliteConversationStorage(
+    baseDirPath: String,
+    lazyBlobHydration: Bool,
+    relay: IOSConversationMigrationRelay
+) -> SqliteConversationStorage {
+    SqliteConversationStorage(
+        baseDir: ConversationFile(path: baseDirPath),
+        lazyBlobHydration: lazyBlobHydration,
+        migrationProgress: { completed, total in
+            let done = completed.intValue
+            let count = total.intValue
+            Task { @MainActor in
+                relay.onProgress?(done, count)
+            }
+        },
+        onMigrationFallback: { detail in
+            Task { @MainActor in
+                relay.onFallback?(detail)
+            }
+        }
+    )
+}
+
 // MARK: - IOSConversationStore
 
 struct IOSConversationWriteBaseline: Equatable {
@@ -65,18 +95,24 @@ struct IOSConversationWriteBaseline: Equatable {
     /// A run that captured its baseline before that replacement must not write
     /// its old transcript back after the import finishes.
     fileprivate let importEpoch: UInt64
+    /// Hot window start seq at the time this baseline was captured (§2.7).
+    fileprivate let windowStartSeq: Int64
 }
 
-/// iOS 端会话生命周期管理器。把 [JsonConversationStorage]（KMP 文件 JSON 存储）包成
-/// SwiftUI 可观察的状态：持有当前会话 + 会话摘要列表。
+/// iOS 端会话生命周期管理器。把 [SqliteConversationStorage]（KMP SQLite WAL 存储）包成
+/// SwiftUI 可观察的状态：持有当前会话热窗口 + 会话摘要列表。
 ///
-/// 本类的可观察状态由 MainActor 持有；存储内部用 operationMutex 串行化文件与
-/// index 的读改写。完整会话读取与解码在 KMP 后台 dispatcher 完成，再回主线程提交状态。
-///
-/// 设计参照 PLAN_CONVERSATION_PERSISTENCE.md Phase 2。
+/// 本类的可观察状态由 MainActor 持有；存储内部用 writer/reader Mutex 串行化 WAL 读写。
+/// 完整会话读取与解码在 KMP 后台 dispatcher 完成，再回主线程提交状态。
 @MainActor
 @Observable
 final class IOSConversationStore {
+
+    private static let defaultHotWindowMinTail: Int32 = 80
+    private static let defaultHotWindowHardCap: Int32 = 400
+    private static let olderPageSize: Int32 = 60
+
+    private static let appMigrationRelay = IOSConversationMigrationRelay()
 
     let artifactStore: IOSConversationArtifactStore
     let recapStore: IOSConversationRecapStore
@@ -99,13 +135,21 @@ final class IOSConversationStore {
     private(set) var currentConversation: Conversation?
 
     @ObservationIgnored private var cachedRecapBranchIDEntry: (revision: Int, value: String?)?
+    @ObservationIgnored private var cachedBranchIdentifierByConversation: [String: String] = [:]
 
     var currentRecapBranchID: String? {
         let rev = currentRevision
         if let cached = cachedRecapBranchIDEntry, cached.revision == rev {
             return cached.value
         }
-        let resolved = currentConversation.map { ConversationRecap.branchIdentifier(for: $0) }
+        let resolved: String?
+        if let currentConversation {
+            let key = sequenceKey(for: currentConversation.id)
+            resolved = cachedBranchIdentifierByConversation[key]
+                ?? ConversationRecap.branchIdentifier(for: currentConversation)
+        } else {
+            resolved = nil
+        }
         cachedRecapBranchIDEntry = (rev, resolved)
         return resolved
     }
@@ -117,6 +161,24 @@ final class IOSConversationStore {
     /// 根聊天页用它区分「历史还没读上来」和「这个会话真的没有消息」，
     /// 前者展示与最终页同构的中性骨架，后者才展示欢迎空态。
     private(set) var isBootstrapped = false
+
+    /// 首次启动从旧 JSON 迁移到 SQLite 期间的进度文案，例如「正在升级本地对话存储…(12/226)」。
+    private(set) var migrationStatusText: String?
+
+    /// 热窗口是否还有更早的历史节点可上滑翻页（可观察，供时间线使用，§2.7）。
+    private(set) var hasOlderByConversation: [String: Bool] = [:]
+
+    /// 每个会话当前热窗口的起点 seq（§2.7）。
+    @ObservationIgnored private var windowStartSeqByConversation: [String: Int64] = [:]
+    @ObservationIgnored private var totalNodeCountByConversation: [String: Int32] = [:]
+
+    func hasOlder(for id: KotlinUuid) -> Bool {
+        hasOlderByConversation[sequenceKey(for: id)] ?? false
+    }
+
+    func windowStartSeq(for id: KotlinUuid) -> Int64 {
+        windowStartSeqByConversation[sequenceKey(for: id)] ?? Int64.min
+    }
 
     /// 全部已持久化会话摘要。子代理会话不进入 [summaries]，但仍保留在这里供
     /// 编排详情、存储统计和清理操作按明确目标访问。
@@ -204,12 +266,13 @@ final class IOSConversationStore {
         try? directory.setResourceValues(values)
         return directory
     }()
-    private static let appStorage = JsonConversationStorage(
-        baseDir: ConversationFile(path: appDirectory.path),
-        reconcileOnFirstList: false,
-        lazyBlobHydration: true
+    private static let appStorage: SqliteConversationStorage = makeSqliteConversationStorage(
+        baseDirPath: appDirectory.path,
+        lazyBlobHydration: true,
+        relay: appMigrationRelay
     )
-    let storage: JsonConversationStorage
+    let storage: SqliteConversationStorage
+    let storageDirectoryURL: URL
     @ObservationIgnored private var indexMaintenanceTask: Task<Void, Never>?
     private let listPreviewsFileURL: URL
     private let listIconsFileURL: URL
@@ -249,20 +312,25 @@ final class IOSConversationStore {
         // Documents/conversations/ —— iOS Documents 目录会被 iTunes 文件共享暴露，
         // 第一版可接受（便于调试）；后续如要隐藏可换 Application Support。
         let directory = baseDirectory ?? Self.appDirectory
+        self.storageDirectoryURL = directory
         let previewsURL = directory.appendingPathComponent("list-previews.json")
         let iconsURL = directory.appendingPathComponent("list-icons.json")
         let latestImageGenURL = directory.appendingPathComponent("latest-image-gen-v1.json")
         let effectiveLazyBlobs = lazyBlobHydration ?? (baseDirectory == nil)
+        let migrationRelay: IOSConversationMigrationRelay
         if let baseDirectory {
-            self.storage = JsonConversationStorage(
-                baseDir: ConversationFile(path: baseDirectory.path),
-                reconcileOnFirstList: false,
-                lazyBlobHydration: effectiveLazyBlobs
+            let isolatedRelay = IOSConversationMigrationRelay()
+            migrationRelay = isolatedRelay
+            self.storage = makeSqliteConversationStorage(
+                baseDirPath: baseDirectory.path,
+                lazyBlobHydration: effectiveLazyBlobs,
+                relay: isolatedRelay
             )
             if effectiveLazyBlobs {
                 IOSConversationBlobResolver.registerBaseDirectory(baseDirectory)
             }
         } else {
+            migrationRelay = Self.appMigrationRelay
             self.storage = Self.appStorage
         }
         self.artifactStore = IOSConversationArtifactStore(
@@ -296,6 +364,12 @@ final class IOSConversationStore {
         self.listPreviewsByConversationId = Self.loadListPreviews(from: previewsURL)
         self.listIconsByConversationId = Self.loadListPreviews(from: iconsURL)
         self.latestImageGenerationStore = Self.loadLatestImageGenerationStore(from: latestImageGenURL)
+        migrationRelay.onProgress = { [weak self] completed, total in
+            self?.handleMigrationProgress(completed: completed, total: total)
+        }
+        migrationRelay.onFallback = { [weak self] detail in
+            self?.publishIOError(operation: "升级对话存储", detail: detail)
+        }
         if let error = artifactStore.storageError {
             publishIOError(operation: "读取产物架", detail: error.localizedDescription)
         }
@@ -307,17 +381,37 @@ final class IOSConversationStore {
         }
     }
 
-    /// Resolve the selected-variant fingerprint for a live or background-owned
-    /// conversation without consulting the currently selected conversation.
-    func branchIdentifier(for conversationID: KotlinUuid, messages: [UIMessage]? = nil) async -> String? {
-        if let currentConversation, currentConversation.id == conversationID {
-            return ConversationRecap.branchIdentifier(for: currentConversation, messages: messages)
+    private func handleMigrationProgress(completed: Int, total: Int) {
+        if total > 0 && completed < total {
+            migrationStatusText = "正在升级本地对话存储…(\(completed)/\(total))"
+        } else {
+            migrationStatusText = nil
         }
-        guard let conversation = await conversationForMessageMutation(
-            id: conversationID,
-            operation: "读取回顾分支"
-        ) else { return nil }
-        return ConversationRecap.branchIdentifier(for: conversation, messages: messages)
+    }
+
+    /// Resolve the selected-variant fingerprint across the ENTIRE conversation in SQLite
+    /// so recap keys remain window-independent and match `ConversationRecap.branchIdentifier` (§2.7).
+    func branchIdentifier(for conversationID: KotlinUuid, messages: [UIMessage]? = nil) async -> String? {
+        guard !isDeletedConversation(conversationID) else { return nil }
+        do {
+            let resolved: String
+            if let messages {
+                resolved = try await storage.branchIdentifierForMessages(
+                    id: conversationID,
+                    overrideMessageIds: messages.map { $0.id.toHexDashString() }
+                )
+            } else {
+                resolved = try await storage.branchIdentifier(id: conversationID)
+                cachedBranchIdentifierByConversation[sequenceKey(for: conversationID)] = resolved
+                if currentConversation?.id == conversationID {
+                    cachedRecapBranchIDEntry = (currentRevision, resolved)
+                }
+            }
+            return resolved
+        } catch {
+            publishIOError(operation: "读取回顾分支", detail: "\(conversationID): \(error)")
+            return nil
+        }
     }
 
     /// Update the visible projection after the edge is durable and before the
@@ -342,7 +436,10 @@ final class IOSConversationStore {
     func bootstrap(allowNewConversationDuringImport: Bool = false) async {
         didLoadSummaries = false
         isBootstrapped = false
-        defer { isBootstrapped = true }
+        defer {
+            migrationStatusText = nil
+            isBootstrapped = true
+        }
         let selectionRevision = conversationSwitchedRevision
         let selectionUnchanged = { self.conversationSwitchedRevision == selectionRevision }
         _ = await loadSummaryProjectionIfNeeded()
@@ -507,6 +604,10 @@ final class IOSConversationStore {
         }
         deletedConversationIds.removeAll()
         writeSequences.removeAll()
+        windowStartSeqByConversation.removeAll()
+        hasOlderByConversation.removeAll()
+        totalNodeCountByConversation.removeAll()
+        cachedBranchIdentifierByConversation.removeAll()
         importEpoch &+= 1
         for id in restoredIds {
             listPreviewsByConversationId.removeValue(forKey: id)
@@ -554,7 +655,8 @@ final class IOSConversationStore {
         let persisted = await persist(
             conversation,
             expectedImportEpoch: operationImportEpoch,
-            allowDuringImport: allowDuringImport
+            allowDuringImport: allowDuringImport,
+            isFullReplace: true
         )
         guard let persisted else {
             // Preserve the established in-memory fallback for a genuine disk
@@ -590,11 +692,17 @@ final class IOSConversationStore {
         if let mostRecent = sourceSummaries.first,
            currentConversation?.id != mostRecent.id,
            !isDeletedConversation(mostRecent.id),
-           let conversation = try? await storage.loadConversation(id: mostRecent.id),
+           let window = try? await storage.loadHotWindow(
+               id: mostRecent.id,
+               minTail: Self.defaultHotWindowMinTail,
+               hardCap: Self.defaultHotWindowHardCap
+           ),
            acceptsImportEpoch(operationImportEpoch),
-           Self.isReusableEmptyConversation(conversation) {
+           !window.hasOlder,
+           Self.isReusableEmptyConversation(window.conversation) {
             guard commitIf() else { return false }
-            setCurrentAsSwitch(conversation)
+            recordWindow(window)
+            setCurrentAsSwitch(window.conversation)
             return true
         }
 
@@ -629,26 +737,37 @@ final class IOSConversationStore {
             return false
         }
         guard !isDeletedConversation(id) else { return false }
-        let loaded: Conversation?
+        let loadedWindow: ConversationWindow?
         do {
-            loaded = try await storage.loadConversation(id: id)
+            loadedWindow = try await storage.loadHotWindow(
+                id: id,
+                minTail: Self.defaultHotWindowMinTail,
+                hardCap: Self.defaultHotWindowHardCap
+            )
         } catch {
             publishIOError(operation: "加载会话", detail: "\(id): \(error)")
-            loaded = nil
+            loadedWindow = nil
         }
         guard !isDeletedConversation(id),
               acceptsImportEpoch(operationImportEpoch, allowDuringImport: allowDuringImport) else {
             return false
         }
-        if let loaded, commitIf() {
-            setCurrentAsSwitch(loaded)
+        if let loadedWindow, commitIf() {
+            recordWindow(loadedWindow)
+            if let fullBranchID = try? await storage.branchIdentifier(id: id),
+               !isDeletedConversation(id),
+               acceptsImportEpoch(operationImportEpoch, allowDuringImport: allowDuringImport) {
+                cachedBranchIdentifierByConversation[sequenceKey(for: id)] = fullBranchID
+            }
+            guard commitIf() else { return false }
+            setCurrentAsSwitch(loadedWindow.conversation)
             return true
         }
         // load 失败时不切换 current，保留上一个；UI 层可提示。
         return false
     }
 
-    /// Loads an existing conversation with the given UUID or creates & persists a fresh one
+    /// Loads an existing conversation hot window with the given UUID or creates & persists a fresh one
     /// with that exact UUID (used for on-device Specialist Bots so each bot owns a stable conversation).
     func ensureConversation(id: KotlinUuid, title: String = "") async -> Conversation? {
         let operationImportEpoch = importEpoch
@@ -660,11 +779,18 @@ final class IOSConversationStore {
         }
         let baseline = writeBaseline(for: id)
         do {
-            let existing = try await storage.loadConversation(id: id)
+            let existingWindow = try await storage.loadHotWindow(
+                id: id,
+                minTail: Self.defaultHotWindowMinTail,
+                hardCap: Self.defaultHotWindowHardCap
+            )
             guard acceptsImportEpoch(operationImportEpoch), !isDeletedConversation(id) else {
                 return nil
             }
-            if let existing { return existing }
+            if let existingWindow {
+                recordWindow(existingWindow)
+                return existingWindow.conversation
+            }
         } catch {
             publishIOError(operation: "加载会话", detail: "\(id): \(error)")
             return nil
@@ -682,7 +808,8 @@ final class IOSConversationStore {
         guard let persisted = await persist(
             created,
             ifUnchangedSince: baseline,
-            expectedImportEpoch: operationImportEpoch
+            expectedImportEpoch: operationImportEpoch,
+            isFullReplace: true
         ) else {
             // A concurrent creator may have won after this call read a missing document.
             if acceptsImportEpoch(operationImportEpoch), !isDeletedConversation(id),
@@ -700,9 +827,166 @@ final class IOSConversationStore {
     }
 
     private func loadEnsuredConversation(id: KotlinUuid, importEpoch: UInt64) async -> Conversation? {
-        let loaded = try? await storage.loadConversation(id: id)
+        guard let window = try? await storage.loadHotWindow(
+            id: id,
+            minTail: Self.defaultHotWindowMinTail,
+            hardCap: Self.defaultHotWindowHardCap
+        ) else { return nil }
         guard acceptsImportEpoch(importEpoch), !isDeletedConversation(id) else { return nil }
-        return loaded
+        recordWindow(window)
+        return window.conversation
+    }
+
+    /// Loads one older page (60 nodes) from SQLite and prepends it to `currentConversation`
+    /// without bumping `conversationSwitchedRevision` (§2.7). Returns prepended node count.
+    @discardableResult
+    func loadOlderPage(for id: KotlinUuid) async -> Int {
+        let operationImportEpoch = importEpoch
+        let key = sequenceKey(for: id)
+        guard acceptsImportEpoch(operationImportEpoch),
+              !isDeletedConversation(id),
+              currentConversation?.id == id,
+              hasOlderByConversation[key] == true else {
+            return 0
+        }
+        let currentStartSeq = windowStartSeqByConversation[key] ?? Int64.min
+        guard currentStartSeq != Int64.min else {
+            hasOlderByConversation[key] = false
+            return 0
+        }
+        let page: NodePage
+        do {
+            page = try await storage.loadOlderNodes(
+                id: id,
+                beforeSeq: currentStartSeq,
+                limit: Self.olderPageSize
+            )
+        } catch {
+            publishIOError(operation: "加载更早历史", detail: "\(id): \(error)")
+            return 0
+        }
+        guard acceptsImportEpoch(operationImportEpoch),
+              !isDeletedConversation(id),
+              let current = currentConversation,
+              current.id == id else {
+            return 0
+        }
+        // Only apply if another call did not already advance the window start earlier.
+        guard (windowStartSeqByConversation[key] ?? Int64.min) == currentStartSeq else {
+            return 0
+        }
+        guard !page.nodes.isEmpty else {
+            hasOlderByConversation[key] = false
+            return 0
+        }
+        let existingNodeIDs = Set(current.messageNodes.map { $0.id.toHexDashString().lowercased() })
+        let freshNodes = page.nodes.filter { !existingNodeIDs.contains($0.id.toHexDashString().lowercased()) }
+        windowStartSeqByConversation[key] = page.firstSeq
+        hasOlderByConversation[key] = page.hasOlder
+        guard !freshNodes.isEmpty else { return 0 }
+        let updated = conversationWithNodes(current, nodes: freshNodes + current.messageNodes, preserveUpdateTime: true)
+        setCurrent(updated)
+        return freshNodes.count
+    }
+
+    /// Phase 3 reserved API (§2.7): creates a hidden `kind='execution_line'` conversation
+    /// attached to `parent` so scheduled wake continuations stay out of the main timeline.
+    func createExecutionLine(parent parentID: KotlinUuid, title: String) async -> KotlinUuid? {
+        let operationImportEpoch = importEpoch
+        guard !isDeletedConversation(parentID),
+              beginConversationWrite(expectedImportEpoch: operationImportEpoch, allowDuringImport: false) else {
+            return nil
+        }
+        defer { finishConversationWrite() }
+        let lineID = KotlinUuid.companion.random()
+        do {
+            _ = try await storage.createExecutionLine(id: lineID, parentId: parentID, title: title)
+            let key = sequenceKey(for: lineID)
+            windowStartSeqByConversation[key] = Int64.min
+            hasOlderByConversation[key] = false
+            totalNodeCountByConversation[key] = 0
+            return lineID
+        } catch {
+            publishIOError(operation: "创建执行线", detail: "\(parentID): \(error)")
+            return nil
+        }
+    }
+
+    func loadHotWindowConversation(id: KotlinUuid, operation: String) async -> Conversation? {
+        guard !isDeletedConversation(id) else { return nil }
+        do {
+            guard let window = try await storage.loadHotWindow(
+                id: id,
+                minTail: Self.defaultHotWindowMinTail,
+                hardCap: Self.defaultHotWindowHardCap
+            ) else { return nil }
+            recordWindow(window)
+            return window.conversation
+        } catch {
+            publishIOError(operation: operation, detail: "\(id): \(error)")
+            return nil
+        }
+    }
+
+    private func loadWindowAligned(
+        for id: KotlinUuid,
+        toWindowStartSeq targetStartSeq: Int64?,
+        anchorMessageID: String? = nil,
+        operation: String
+    ) async -> Conversation? {
+        if currentConversation?.id == id {
+            return currentConversation
+        }
+        guard !isDeletedConversation(id) else { return nil }
+        do {
+            guard let window = try await storage.loadHotWindow(
+                id: id,
+                minTail: Self.defaultHotWindowMinTail,
+                hardCap: Self.defaultHotWindowHardCap
+            ) else { return nil }
+            var desiredStartSeq: Int64? = targetStartSeq.flatMap { $0 > Int64.min ? $0 : nil }
+            if let anchorMessageID,
+               !window.conversation.currentMessages.contains(where: { String(describing: $0.id) == anchorMessageID }) {
+                let fetched = try await storage.fetchNodesByMessageId(id: id, messageIds: [anchorMessageID])
+                if let anchorSeq = fetched.first?.first?.int64Value {
+                    desiredStartSeq = desiredStartSeq.map { min($0, anchorSeq) } ?? anchorSeq
+                }
+            }
+            if let desiredStartSeq,
+               window.windowStartSeq > desiredStartSeq {
+                let prefixPairs = try await storage.nodesInSeqRange(
+                    id: id,
+                    fromSeq: desiredStartSeq,
+                    toSeq: window.windowStartSeq - 1,
+                    limit: 1_000
+                )
+                let prefixNodes = prefixPairs.compactMap { $0.second }
+                if !prefixNodes.isEmpty, let firstSeq = prefixPairs.first?.first?.int64Value {
+                    let merged = conversationWithNodes(
+                        window.conversation,
+                        nodes: prefixNodes + window.conversation.messageNodes,
+                        preserveUpdateTime: true
+                    )
+                    let key = sequenceKey(for: id)
+                    windowStartSeqByConversation[key] = firstSeq
+                    hasOlderByConversation[key] = firstSeq > 0
+                    totalNodeCountByConversation[key] = window.totalNodeCount
+                    return merged
+                }
+            }
+            recordWindow(window)
+            return window.conversation
+        } catch {
+            publishIOError(operation: operation, detail: "目标 \(id): \(error)")
+            return nil
+        }
+    }
+
+    private func recordWindow(_ window: ConversationWindow) {
+        let key = sequenceKey(for: window.conversation.id)
+        windowStartSeqByConversation[key] = window.windowStartSeq
+        hasOlderByConversation[key] = window.hasOlder
+        totalNodeCountByConversation[key] = window.totalNodeCount
     }
 
     @discardableResult
@@ -735,7 +1019,8 @@ final class IOSConversationStore {
         return IOSConversationWriteBaseline(
             key: key,
             sequence: writeSequences[key, default: 0],
-            importEpoch: importEpoch
+            importEpoch: importEpoch,
+            windowStartSeq: windowStartSeqByConversation[key] ?? Int64.min
         )
     }
 
@@ -766,12 +1051,12 @@ final class IOSConversationStore {
         if currentConversation?.id == id {
             conversation = currentConversation
         } else {
-            do {
-                conversation = try await storage.loadConversation(id: id)
-            } catch {
-                publishIOError(operation: "保存会话", detail: "目标 \(id): \(error)")
-                conversation = nil
-            }
+            conversation = await loadWindowAligned(
+                for: id,
+                toWindowStartSeq: baseline?.windowStartSeq,
+                anchorMessageID: messages.first.map { String(describing: $0.id) },
+                operation: "保存会话"
+            )
         }
         guard let conversation, !isDeletedConversation(id) else { return false }
         guard acceptsWrite(
@@ -823,17 +1108,12 @@ final class IOSConversationStore {
             guard !isDeletedConversation(id),
                   acceptsImportEpoch(operationImportEpoch) else { return false }
             let baseline = writeBaseline(for: id)
-            let conversation: Conversation?
-            if currentConversation?.id == id {
-                conversation = currentConversation
-            } else {
-                do {
-                    conversation = try await storage.loadConversation(id: id)
-                } catch {
-                    publishIOError(operation: "保存后台回复", detail: "目标 \(id): \(error)")
-                    conversation = nil
-                }
-            }
+            let conversation = await loadWindowAligned(
+                for: id,
+                toWindowStartSeq: baseline.windowStartSeq,
+                anchorMessageID: baseMessages.first.map { String(describing: $0.id) },
+                operation: "保存后台回复"
+            )
             guard let conversation,
                   !isDeletedConversation(id),
                   acceptsImportEpoch(operationImportEpoch) else { return false }
@@ -917,17 +1197,12 @@ final class IOSConversationStore {
             guard !isDeletedConversation(id),
                   acceptsImportEpoch(operationImportEpoch) else { return false }
             let baseline = writeBaseline(for: id)
-            let conversation: Conversation?
-            if currentConversation?.id == id {
-                conversation = currentConversation
-            } else {
-                do {
-                    conversation = try await storage.loadConversation(id: id)
-                } catch {
-                    publishIOError(operation: "更新后台回复", detail: "目标 \(id): \(error)")
-                    conversation = nil
-                }
-            }
+            let conversation = await loadWindowAligned(
+                for: id,
+                toWindowStartSeq: baseline.windowStartSeq,
+                anchorMessageID: replacementId,
+                operation: "更新后台回复"
+            )
             guard let conversation,
                   !isDeletedConversation(id),
                   acceptsImportEpoch(operationImportEpoch) else { return false }
@@ -966,17 +1241,12 @@ final class IOSConversationStore {
             guard !isDeletedConversation(id),
                   acceptsImportEpoch(operationImportEpoch) else { return false }
             let baseline = writeBaseline(for: id)
-            let conversation: Conversation?
-            if currentConversation?.id == id {
-                conversation = currentConversation
-            } else {
-                do {
-                    conversation = try await storage.loadConversation(id: id)
-                } catch {
-                    publishIOError(operation: "保存后台工具结果", detail: "目标 \(id): \(error)")
-                    conversation = nil
-                }
-            }
+            let conversation = await loadWindowAligned(
+                for: id,
+                toWindowStartSeq: baseline.windowStartSeq,
+                anchorMessageID: baseMessages.first.map { String(describing: $0.id) },
+                operation: "保存后台工具结果"
+            )
             guard let conversation,
                   !isDeletedConversation(id),
                   acceptsImportEpoch(operationImportEpoch) else { return false }
@@ -1027,7 +1297,8 @@ final class IOSConversationStore {
         guard !isDeletedConversation(conversation.id) else { return false }
         guard let persisted = await persist(
             conversation,
-            expectedImportEpoch: operationImportEpoch
+            expectedImportEpoch: operationImportEpoch,
+            isFullReplace: true
         ) else { return false }
         if currentConversation?.id == conversation.id {
             setCurrent(persisted)
@@ -1109,10 +1380,10 @@ final class IOSConversationStore {
         guard currentConversation?.id == id else { return }
         let baseline = writeBaseline(for: id)
         do {
-            guard let stored = try await storage.loadConversation(id: id),
+            guard let storedWindow = try await storage.loadHotWindow(id: id, minTail: 1, hardCap: 1),
                   acceptsWrite(to: id, baseline: baseline, expectedImportEpoch: expectedImportEpoch),
                   let current = currentConversation, current.id == id,
-                  current.memoryMode != stored.memoryMode else { return }
+                  current.memoryMode != storedWindow.conversation.memoryMode else { return }
             // Only this metadata field belongs to the completed write. Preserve
             // messages and other fields that may have changed while reading it.
             setCurrent(Conversation(
@@ -1123,7 +1394,7 @@ final class IOSConversationStore {
                 chatSuggestions: current.chatSuggestions,
                 isPinned: current.isPinned,
                 autoApproveToolCalls: current.autoApproveToolCalls,
-                memoryMode: stored.memoryMode,
+                memoryMode: storedWindow.conversation.memoryMode,
                 createAt: current.createAt,
                 updateAt: current.updateAt,
                 newConversation: current.newConversation
@@ -1190,11 +1461,21 @@ final class IOSConversationStore {
             publishIOError(operation: "读取关联子任务，删除未执行", detail: "\(error)")
             return false
         }
+        let executionLines: [KotlinUuid]
+        do {
+            executionLines = try await storage.executionLineIds(parentId: id)
+        } catch {
+            publishIOError(operation: "读取关联执行线，删除未执行", detail: "\(error)")
+            return false
+        }
         guard beginConversationWrite(expectedImportEpoch: operationImportEpoch, allowDuringImport: false) else {
             return false
         }
         defer { finishConversationWrite() }
         markDeletedConversation(id)
+        for lineID in executionLines {
+            markDeletedConversation(lineID)
+        }
         do {
 #if DEBUG
             if let beforeDeleteForTesting {
@@ -1205,20 +1486,30 @@ final class IOSConversationStore {
         } catch {
             let conversationStillExists: Bool
             do {
-                conversationStillExists = try await storage.loadConversation(id: id) != nil
+                conversationStillExists = try await storage.loadHotWindow(id: id, minTail: 1, hardCap: 1) != nil
             } catch {
                 conversationStillExists = true
             }
             guard !conversationStillExists else {
                 unmarkDeletedConversation(id)
+                for lineID in executionLines { unmarkDeletedConversation(lineID) }
                 publishIOError(operation: "删除会话", detail: "\(id): \(error)")
                 return false
             }
             publishIOError(operation: "删除会话", detail: "\(id): \(error)")
         }
 
-        onDeletionCommitted([id] + descendants)
-        let deletedConversationKeys = ([id] + descendants).map { $0.toHexDashString() }
+        let allDeletedIDs = [id] + descendants + executionLines
+        for deletedID in allDeletedIDs {
+            let key = sequenceKey(for: deletedID)
+            windowStartSeqByConversation.removeValue(forKey: key)
+            hasOlderByConversation.removeValue(forKey: key)
+            totalNodeCountByConversation.removeValue(forKey: key)
+            cachedBranchIdentifierByConversation.removeValue(forKey: key)
+        }
+
+        onDeletionCommitted(allDeletedIDs)
+        let deletedConversationKeys = allDeletedIDs.map { $0.toHexDashString() }
         recapGenerator.invalidate(conversationIDs: deletedConversationKeys)
         interactionStore.removeConversations(Set(deletedConversationKeys))
         for deletedKey in deletedConversationKeys {
@@ -1227,7 +1518,7 @@ final class IOSConversationStore {
         }
         await clearIntelligentUIDrafts(for: Set(deletedConversationKeys))
         do {
-            for deletedID in [id] + descendants {
+            for deletedID in allDeletedIDs {
                 try await artifactStore.removeConversation(deletedID.toHexDashString())
             }
         } catch {
@@ -1242,7 +1533,7 @@ final class IOSConversationStore {
         }
         do {
             try IOSContextCompactionCoordinator.shared.removeCompacts(
-                conversationIds: ([id] + descendants).map { String(describing: $0) }
+                conversationIds: allDeletedIDs.map { String(describing: $0) }
             )
         } catch {
             publishIOError(operation: "清理上下文摘要", detail: error.localizedDescription)
@@ -1335,8 +1626,20 @@ final class IOSConversationStore {
                 hasImageGenerationTool: existing.hasImageGenerationTool
             )
         }
-        if currentConversation?.id == id, let refreshed = try? await storage.loadConversation(id: id) {
-            setCurrent(refreshed)
+        if let current = currentConversation, current.id == id {
+            setCurrent(Conversation(
+                id: current.id,
+                assistantId: current.assistantId,
+                title: title,
+                messageNodes: current.messageNodes,
+                chatSuggestions: current.chatSuggestions,
+                isPinned: current.isPinned,
+                autoApproveToolCalls: current.autoApproveToolCalls,
+                memoryMode: current.memoryMode,
+                createAt: current.createAt,
+                updateAt: current.updateAt,
+                newConversation: current.newConversation
+            ))
         }
         return true
     }
@@ -1376,18 +1679,32 @@ final class IOSConversationStore {
         } else {
             await refreshSummaries()
         }
-        if currentConversation?.id == id, let refreshed = try? await storage.loadConversation(id: id) {
-            setCurrent(refreshed)
+        if didUpdateMetadata, let current = currentConversation, current.id == id {
+            setCurrent(Conversation(
+                id: current.id,
+                assistantId: current.assistantId,
+                title: current.title,
+                messageNodes: current.messageNodes,
+                chatSuggestions: current.chatSuggestions,
+                isPinned: newPinnedBool,
+                autoApproveToolCalls: current.autoApproveToolCalls,
+                memoryMode: current.memoryMode,
+                createAt: current.createAt,
+                updateAt: current.updateAt,
+                newConversation: current.newConversation
+            ))
         }
     }
 
     // MARK: - Loading messages into ChatViewModel
 
-    /// 当前会话的 messages，供 ChatViewModel 在切换会话时灌入。
+    /// 当前会话的热窗口 messages，供 ChatViewModel 在切换会话时灌入。
     var currentMessages: [UIMessage] {
         currentConversation?.currentMessages as? [UIMessage] ?? []
     }
 
+    /// 返回指定会话的**热窗口**消息（尾部 ≥80 条并覆盖当前 Episode，硬上限 400；§2.7）。
+    /// 需要全量历史的功能不得读此数组，应直接查 SQLite 存储 API。
     func messages(for id: KotlinUuid) async -> [UIMessage]? {
         if currentConversation?.id == id {
             return currentMessages
@@ -1397,7 +1714,13 @@ final class IOSConversationStore {
 #if DEBUG
             beforeMessageLoadForTesting?(id)
 #endif
-            return try await storage.loadConversation(id: id)?.currentMessages as? [UIMessage]
+            guard let window = try await storage.loadHotWindow(
+                id: id,
+                minTail: Self.defaultHotWindowMinTail,
+                hardCap: Self.defaultHotWindowHardCap
+            ) else { return nil }
+            recordWindow(window)
+            return window.conversation.currentMessages as? [UIMessage]
         } catch {
             publishIOError(operation: "加载会话", detail: "\(id): \(error)")
             return nil
@@ -1535,7 +1858,8 @@ final class IOSConversationStore {
         ifUnchangedSince baseline: IOSConversationWriteBaseline? = nil,
         expectedImportEpoch: UInt64,
         allowDuringImport: Bool = false,
-        ownsBranchMutation: Bool = false
+        ownsBranchMutation: Bool = false,
+        isFullReplace: Bool = false
     ) async -> Conversation? {
         guard beginConversationWrite(
             expectedImportEpoch: expectedImportEpoch,
@@ -1566,16 +1890,46 @@ final class IOSConversationStore {
                 allowDuringImport: allowDuringImport
             ) else { return nil }
             advanceWriteSequence(for: conversation.id)
-            let reservedSequence = writeSequences[sequenceKey(for: conversation.id), default: 0]
+            let key = sequenceKey(for: conversation.id)
+            let reservedSequence = writeSequences[key, default: 0]
 #if DEBUG
             await afterPersistReservationForTesting?(conversation)
 #endif
-            let persisted = try await storage.saveConversation(conversation: conversation)
-            let changedDuringSave = writeSequences[sequenceKey(for: conversation.id), default: 0] != reservedSequence
+            let persisted: Conversation
+            if isFullReplace {
+                let saved = try await storage.saveConversation(conversation: conversation)
+                windowStartSeqByConversation[key] = saved.messageNodes.isEmpty ? Int64.min : 0
+                hasOlderByConversation[key] = false
+                totalNodeCountByConversation[key] = Int32(saved.messageNodes.count)
+                persisted = saved
+            } else {
+                let startSeq = windowStartSeqByConversation[key] ?? Int64.min
+                let savedWindow = try await storage.saveWindow(
+                    conversation: conversation,
+                    windowStartSeq: startSeq
+                )
+                recordWindow(savedWindow)
+                persisted = savedWindow.conversation
+            }
+            if ownsBranchMutation || cachedBranchIdentifierByConversation[key] != nil {
+                if let branchID = try? await storage.branchIdentifier(id: conversation.id) {
+                    cachedBranchIdentifierByConversation[key] = branchID
+                }
+            }
+            let changedDuringSave = writeSequences[key, default: 0] != reservedSequence
             // A concurrent metadata writer may finish before this continuation.
             // Preserve the existing read-back only when another local write ran.
             if changedDuringSave {
-                return try await storage.loadConversation(id: conversation.id) ?? persisted
+                let keepCount = Int32(max(Int(Self.defaultHotWindowMinTail), persisted.messageNodes.count))
+                let keepCap = Int32(max(Int(Self.defaultHotWindowHardCap), persisted.messageNodes.count))
+                if let reloaded = try await storage.loadHotWindow(
+                    id: conversation.id,
+                    minTail: keepCount,
+                    hardCap: keepCap
+                ) {
+                    recordWindow(reloaded)
+                    return reloaded.conversation
+                }
             }
             return persisted
         } catch {
@@ -1709,7 +2063,22 @@ final class IOSConversationStore {
             return
         }
         guard !isDeletedConversation(conversation.id) else { return }
-        applyIncrementalSummaryUpsert(conversation.toSummary())
+        let windowSummary = conversation.toSummary()
+        let key = sequenceKey(for: conversation.id)
+        let fullCount = totalNodeCountByConversation[key] ?? windowSummary.messageCount
+        let existingHasImageGen = allSummaries.first(where: { $0.id == conversation.id })?.hasImageGenerationTool ?? false
+        let summary = ConversationSummary(
+            id: windowSummary.id,
+            title: windowSummary.title,
+            assistantId: windowSummary.assistantId,
+            createAt: windowSummary.createAt,
+            updateAt: windowSummary.updateAt,
+            isPinned: windowSummary.isPinned,
+            messageCount: fullCount,
+            memoryMode: windowSummary.memoryMode,
+            hasImageGenerationTool: windowSummary.hasImageGenerationTool || existingHasImageGen
+        )
+        applyIncrementalSummaryUpsert(summary)
     }
 
     private func patchSummaryOrRefresh(

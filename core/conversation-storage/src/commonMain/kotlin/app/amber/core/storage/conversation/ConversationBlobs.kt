@@ -3,6 +3,7 @@ package app.amber.core.storage.conversation
 import app.amber.ai.ui.UIMessagePart
 import app.amber.core.agent.utils.JsonInstant
 import app.amber.core.model.Conversation
+import app.amber.core.model.MessageNode
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -32,8 +33,10 @@ import kotlin.uuid.Uuid
  * the part without metadata, matched by message id + part position), and a blob that failed to
  * resolve in this process is never deleted, so a transient read failure cannot become data loss.
  */
-internal const val BLOB_URL_SCHEME = "amber-blob://"
-internal const val BLOB_DIRECTORY_SUFFIX = ".blobs"
+@InternalConversationStorageApi
+const val BLOB_URL_SCHEME = "amber-blob://"
+@InternalConversationStorageApi
+const val BLOB_DIRECTORY_SUFFIX = ".blobs"
 internal const val INLINE_DATA_URL_THRESHOLD_CHARS = 16 * 1024
 
 /**
@@ -59,9 +62,11 @@ private val MIME_BY_EXTENSION = EXTENSION_BY_MIME.entries.associate { (mime, ext
 private val BLOB_NAME_PATTERN = Regex("^[0-9a-f]{64}\\.(png|jpeg|gif|webp|heic)$")
 private const val BASE64_MARKER = ";base64,"
 
-internal fun isValidBlobName(name: String): Boolean = BLOB_NAME_PATTERN.matches(name)
+@InternalConversationStorageApi
+fun isValidBlobName(name: String): Boolean = BLOB_NAME_PATTERN.matches(name)
 
-internal data class ParsedBlobRef(
+@InternalConversationStorageApi
+data class ParsedBlobRef(
     val conversationId: Uuid?,
     val blobName: String,
 )
@@ -70,7 +75,8 @@ internal data class ParsedBlobRef(
  * Parses both canonical on-disk refs (`amber-blob://{sha256}.{ext}`) and
  * lazy in-memory refs (`amber-blob://{conversationId}/{sha256}.{ext}`).
  */
-internal fun parseBlobRef(url: String): ParsedBlobRef? {
+@InternalConversationStorageApi
+fun parseBlobRef(url: String): ParsedBlobRef? {
     if (!url.startsWith(BLOB_URL_SCHEME)) return null
     val body = url.removePrefix(BLOB_URL_SCHEME)
     val slashIndex = body.indexOf('/')
@@ -85,8 +91,36 @@ internal fun parseBlobRef(url: String): ParsedBlobRef? {
     return ParsedBlobRef(convId, namePart)
 }
 
-internal fun qualifiedBlobRef(conversationId: Uuid, blobName: String): String =
+@InternalConversationStorageApi
+fun qualifiedBlobRef(conversationId: Uuid, blobName: String): String =
     "$BLOB_URL_SCHEME$conversationId/$blobName"
+
+/**
+ * Extracts all canonical blob file names (`{sha256}.{ext}`) referenced by image parts
+ * (including nested tool outputs) inside [node].
+ */
+@InternalConversationStorageApi
+fun extractNodeBlobNames(node: MessageNode, ownerConversationId: Uuid? = null): Set<String> {
+    val result = mutableSetOf<String>()
+    fun collect(part: UIMessagePart) {
+        when (part) {
+            is UIMessagePart.Image -> {
+                val parsed = parseBlobRef(part.url) ?: return
+                if (ownerConversationId == null || parsed.conversationId == null || parsed.conversationId == ownerConversationId) {
+                    result += parsed.blobName
+                }
+            }
+            is UIMessagePart.Tool -> part.output.forEach(::collect)
+            else -> Unit
+        }
+    }
+    for (message in node.messages) {
+        for (part in message.parts) {
+            collect(part)
+        }
+    }
+    return result
+}
 
 /**
  * data URL -> blob reference for one conversation, so consecutive saves do not re-decode and
@@ -95,8 +129,9 @@ internal fun qualifiedBlobRef(conversationId: Uuid, blobName: String): String =
  * to the wrong blob. Holds the same String instances as the cached conversation, so it adds
  * no meaningful memory.
  */
-internal class BlobRefMemo {
-    internal data class Entry(
+@InternalConversationStorageApi
+class BlobRefMemo {
+    class Entry(
         val ref: String,
         /** The file version whose bytes were verified against [ref]. */
         val validatedVersion: ConversationFileVersion?,
@@ -134,7 +169,8 @@ internal class BlobRefMemo {
 fun UIMessagePart.Image.isMissingBlobPlaceholder(): Boolean =
     url == MISSING_BLOB_PLACEHOLDER_URL || metadata?.containsKey(MISSING_BLOB_METADATA_KEY) == true
 
-internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
+@InternalConversationStorageApi
+class ConversationBlobCodec(private val baseDir: ConversationFile) {
 
     class Prepared(
         /** What gets encoded to JSON: large data URLs replaced with blob references. */
@@ -144,6 +180,19 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
         val memo: BlobRefMemo,
         /** Some part is still a missing-blob placeholder: do not cache or prune. */
         val containsPlaceholder: Boolean,
+    )
+
+    class PreparedNode(
+        val forDisk: MessageNode,
+        val referenced: Set<String>,
+        val containsPlaceholder: Boolean,
+    )
+
+    class ResolvedNode(
+        val node: MessageNode,
+        val memo: BlobRefMemo,
+        val diskRefs: Set<String>,
+        val hadFailures: Boolean,
     )
 
     class Resolved(
@@ -182,11 +231,30 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
      * data URL inline instead of failing the save.
      */
     fun externalize(conversation: Conversation, previousMemo: BlobRefMemo?): Prepared {
-        val directory = blobDirectory(conversation.id)
-        val referenced = mutableSetOf<String>()
         val memo = BlobRefMemo()
+        val referenced = mutableSetOf<String>()
         var containsPlaceholder = false
-        val knownPlaceholders = placeholderRefs[conversation.id]
+        val nodes = conversation.messageNodes.mapPreservingIdentity { node ->
+            val prepared = externalizeNode(conversation.id, node, previousMemo = previousMemo, memo = memo)
+            referenced.addAll(prepared.referenced)
+            if (prepared.containsPlaceholder) containsPlaceholder = true
+            prepared.forDisk
+        }
+        val forDisk = if (nodes === conversation.messageNodes) conversation else conversation.copy(messageNodes = nodes)
+        return Prepared(forDisk, referenced, memo, containsPlaceholder)
+    }
+
+    /** Per-node externalize for SQLite row-level diffing; shares the exact same rules as [externalize]. */
+    fun externalizeNode(
+        conversationId: Uuid,
+        node: MessageNode,
+        previousMemo: BlobRefMemo?,
+        memo: BlobRefMemo = BlobRefMemo(),
+    ): PreparedNode {
+        val directory = blobDirectory(conversationId)
+        val referenced = mutableSetOf<String>()
+        var containsPlaceholder = false
+        val knownPlaceholders = placeholderRefs[conversationId]
 
         data class BlobValidation(
             val matches: Boolean,
@@ -234,7 +302,7 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
             if (url.startsWith(BLOB_URL_SCHEME)) {
                 val parsed = parseBlobRef(url) ?: return part
                 val canonicalRef = BLOB_URL_SCHEME + parsed.blobName
-                if (parsed.conversationId != null && parsed.conversationId != conversation.id) {
+                if (parsed.conversationId != null && parsed.conversationId != conversationId) {
                     // Forked or copied from another conversation: copy blob into this conversation's directory.
                     val sourceFile = blobDirectory(parsed.conversationId).child(parsed.blobName)
                     val targetFile = directory.child(parsed.blobName)
@@ -314,8 +382,8 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
             else -> part
         }
 
-        val forDisk = conversation.mapParts(::externalizePart)
-        return Prepared(forDisk, referenced, memo, containsPlaceholder)
+        val forDisk = node.mapNodeParts(::externalizePart)
+        return PreparedNode(forDisk, referenced, containsPlaceholder)
     }
 
     /** Re-writes a blob from a data URL whose reference was memoized but whose file vanished. */
@@ -338,13 +406,27 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
      */
     fun hydrateLazy(conversation: Conversation): LazyResolved {
         val diskRefs = mutableSetOf<String>()
+        val nodes = conversation.messageNodes.mapPreservingIdentity { node ->
+            hydrateLazyNodeInternal(conversation.id, node, diskRefs)
+        }
+        val qualified = if (nodes === conversation.messageNodes) conversation else conversation.copy(messageNodes = nodes)
+        return LazyResolved(conversation = qualified, diskRefs = diskRefs)
+    }
 
+    fun hydrateLazyNode(conversationId: Uuid, node: MessageNode): MessageNode =
+        hydrateLazyNodeInternal(conversationId, node, null)
+
+    private fun hydrateLazyNodeInternal(
+        conversationId: Uuid,
+        node: MessageNode,
+        diskRefs: MutableSet<String>?,
+    ): MessageNode {
         fun qualifyImage(part: UIMessagePart.Image): UIMessagePart.Image {
             val url = part.url
             if (!url.startsWith(BLOB_URL_SCHEME)) return part
             val parsed = parseBlobRef(url) ?: return part
-            val ownerId = parsed.conversationId ?: conversation.id
-            if (ownerId == conversation.id) {
+            val ownerId = parsed.conversationId ?: conversationId
+            if (diskRefs != null && ownerId == conversationId) {
                 diskRefs += parsed.blobName
             }
             val qualified = qualifiedBlobRef(ownerId, parsed.blobName)
@@ -362,8 +444,7 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
             else -> part
         }
 
-        val qualified = conversation.mapParts(::qualifyPart)
-        return LazyResolved(conversation = qualified, diskRefs = diskRefs)
+        return node.mapNodeParts(::qualifyPart)
     }
 
     /**
@@ -373,7 +454,25 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
      */
     fun resolve(conversation: Conversation, failOnUnreadable: Boolean = false): Resolved {
         val memo = BlobRefMemo()
-        val directory = blobDirectory(conversation.id)
+        val diskRefs = mutableSetOf<String>()
+        var hadFailures = false
+        val nodes = conversation.messageNodes.mapPreservingIdentity { node ->
+            val resolvedNode = resolveNode(conversation.id, node, failOnUnreadable = failOnUnreadable, memo = memo)
+            diskRefs.addAll(resolvedNode.diskRefs)
+            if (resolvedNode.hadFailures) hadFailures = true
+            resolvedNode.node
+        }
+        val resolved = if (nodes === conversation.messageNodes) conversation else conversation.copy(messageNodes = nodes)
+        return Resolved(resolved, memo, diskRefs, hadFailures = hadFailures)
+    }
+
+    fun resolveNode(
+        conversationId: Uuid,
+        node: MessageNode,
+        failOnUnreadable: Boolean = false,
+        memo: BlobRefMemo = BlobRefMemo(),
+    ): ResolvedNode {
+        val directory = blobDirectory(conversationId)
         val diskRefs = mutableSetOf<String>()
         val failures = HashMap<String, String>()
 
@@ -385,7 +484,7 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
             val valid = parsed != null
             val targetDir = parsed?.conversationId?.let(::blobDirectory) ?: directory
             val canonicalRef = if (valid) BLOB_URL_SCHEME + name else url
-            if (valid && (parsed.conversationId == null || parsed.conversationId == conversation.id)) {
+            if (valid && (parsed.conversationId == null || parsed.conversationId == conversationId)) {
                 diskRefs += name
             }
             val mime = if (valid) MIME_BY_EXTENSION[name.substringAfterLast('.')] else null
@@ -423,13 +522,13 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
             else -> part
         }
 
-        val resolved = conversation.mapParts(::resolvePart)
+        val resolved = node.mapNodeParts(::resolvePart)
         if (failures.isNotEmpty()) {
-            placeholderRefs.getOrPut(conversation.id) { HashMap() }.putAll(failures)
+            placeholderRefs.getOrPut(conversationId) { HashMap() }.putAll(failures)
             val names = failures.values.map { it.removePrefix(BLOB_URL_SCHEME) }.filter(::isValidBlobName)
-            unresolvedBlobs.getOrPut(conversation.id) { HashSet() }.addAll(names)
+            unresolvedBlobs.getOrPut(conversationId) { HashSet() }.addAll(names)
         }
-        return Resolved(resolved, memo, diskRefs, hadFailures = failures.isNotEmpty())
+        return ResolvedNode(resolved, memo, diskRefs, hadFailures = failures.isNotEmpty())
     }
 
     /**
@@ -446,6 +545,19 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
         val directory = blobDirectory(id)
         removable.forEach { name -> runCatching { directory.child(name).delete() } }
         if (referenced.isEmpty() && directory.listChildNames().isEmpty()) {
+            runCatching { directory.delete() }
+        }
+    }
+
+    /** Deletes already-verified unreferenced blob files for [id], respecting [unresolvedBlobs]. */
+    fun deleteUnreferencedBlobs(id: Uuid, candidates: Collection<String>, hasRemainingRefs: Boolean) {
+        if (candidates.isEmpty()) return
+        val protected = unresolvedBlobs[id].orEmpty()
+        val removable = candidates.filter { it !in protected }
+        if (removable.isEmpty()) return
+        val directory = blobDirectory(id)
+        removable.forEach { name -> runCatching { directory.child(name).delete() } }
+        if (!hasRemainingRefs && directory.listChildNames().isEmpty()) {
             runCatching { directory.delete() }
         }
     }
@@ -504,15 +616,19 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
     }
 }
 
+private fun MessageNode.mapNodeParts(transform: (UIMessagePart, String) -> UIMessagePart): MessageNode {
+    val mappedMessages = messages.mapPreservingIdentity { message ->
+        val parts = message.parts.mapIndexedPreservingIdentity { index, part ->
+            transform(part, "${message.id}/p$index")
+        }
+        if (parts === message.parts) message else message.copy(parts = parts)
+    }
+    return if (mappedMessages === messages) this else copy(messages = mappedMessages)
+}
+
 private fun Conversation.mapParts(transform: (UIMessagePart, String) -> UIMessagePart): Conversation {
     val nodes = messageNodes.mapPreservingIdentity { node ->
-        val messages = node.messages.mapPreservingIdentity { message ->
-            val parts = message.parts.mapIndexedPreservingIdentity { index, part ->
-                transform(part, "${message.id}/p$index")
-            }
-            if (parts === message.parts) message else message.copy(parts = parts)
-        }
-        if (messages === node.messages) node else node.copy(messages = messages)
+        node.mapNodeParts(transform)
     }
     return if (nodes === messageNodes) this else copy(messageNodes = nodes)
 }

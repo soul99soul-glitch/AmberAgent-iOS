@@ -11,6 +11,7 @@ kotlin {
 
     compilerOptions {
         optIn.add("kotlin.uuid.ExperimentalUuidApi")
+        optIn.add("app.amber.core.storage.conversation.InternalConversationStorageApi")
         freeCompilerArgs.add("-Xexpect-actual-classes")
     }
 

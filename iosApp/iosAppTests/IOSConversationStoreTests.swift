@@ -159,12 +159,13 @@ final class IOSConversationStoreTests: IOSConversationStoreTestCase {
         await source.bootstrap()
         await source.saveCurrent(messages: [UIMessage.companion.user(prompt: "restored message")])
         let sourceId = try XCTUnwrap(source.currentConversation?.id)
-        let documentURL = sourceDirectory.appendingPathComponent("\(sourceId).json")
-        let document = try String(contentsOf: documentURL, encoding: .utf8)
+        let exportedDocument = try await source.storage.exportConversationDocument(id: sourceId)
+        let document = try XCTUnwrap(exportedDocument)
 
         await source.newConversation()
         let childId = try XCTUnwrap(source.currentConversation?.id)
-        let childDocument = try String(contentsOf: sourceDirectory.appendingPathComponent("\(childId).json"), encoding: .utf8)
+        let exportedChildDocument = try await source.storage.exportConversationDocument(id: childId)
+        let childDocument = try XCTUnwrap(exportedChildDocument)
         let edge = IOSConversationThreadEdge(
             childThreadId: childId.toHexDashString(), parentThreadId: sourceId.toHexDashString(),
             agentPath: "/root/research", nickname: nil, roleAssistantId: nil,
@@ -214,8 +215,8 @@ final class IOSConversationStoreTests: IOSConversationStoreTestCase {
         await source.bootstrap()
         let conversationId = try XCTUnwrap(source.currentConversation?.id)
         await source.saveCurrent(messages: [UIMessage.companion.user(prompt: "first restored state")])
-        let documentURL = sourceDirectory.appendingPathComponent("\(conversationId).json")
-        let firstDocument = try String(contentsOf: documentURL, encoding: .utf8)
+        let exportedFirstDocument = try await source.storage.exportConversationDocument(id: conversationId)
+        let firstDocument = try XCTUnwrap(exportedFirstDocument)
 
         let destination = IOSConversationStore(baseDirectory: destinationDirectory)
         await destination.bootstrap()
@@ -229,7 +230,8 @@ final class IOSConversationStoreTests: IOSConversationStoreTestCase {
         XCTAssertTrue(destination.canApplyAuxiliaryResult(since: staleBaseline))
 
         await source.saveCurrent(messages: [UIMessage.companion.user(prompt: "new restored state")])
-        let replacementDocument = try String(contentsOf: documentURL, encoding: .utf8)
+        let exportedReplacementDocument = try await source.storage.exportConversationDocument(id: conversationId)
+        let replacementDocument = try XCTUnwrap(exportedReplacementDocument)
         _ = try await destination.importConversationDocuments([replacementDocument])
         XCTAssertFalse(destination.canApplyAuxiliaryResult(since: staleBaseline))
         XCTAssertEqual(destination.listPreview(for: conversationId), "")
@@ -259,8 +261,8 @@ final class IOSConversationStoreTests: IOSConversationStoreTestCase {
         await source.bootstrap()
         let conversationId = try XCTUnwrap(source.currentConversation?.id)
         await source.saveCurrent(messages: [UIMessage.companion.user(prompt: "first restored state")])
-        let documentURL = sourceDirectory.appendingPathComponent("\(conversationId).json")
-        let firstDocument = try String(contentsOf: documentURL, encoding: .utf8)
+        let exportedFirstDocument = try await source.storage.exportConversationDocument(id: conversationId)
+        let firstDocument = try XCTUnwrap(exportedFirstDocument)
 
         let destination = IOSConversationStore(baseDirectory: destinationDirectory)
         await destination.bootstrap()
@@ -268,7 +270,8 @@ final class IOSConversationStoreTests: IOSConversationStoreTestCase {
         await destination.selectConversation(id: conversationId)
 
         await source.saveCurrent(messages: [UIMessage.companion.user(prompt: "restored after in-flight write")])
-        let replacementDocument = try String(contentsOf: documentURL, encoding: .utf8)
+        let exportedReplacementDocument = try await source.storage.exportConversationDocument(id: conversationId)
+        let replacementDocument = try XCTUnwrap(exportedReplacementDocument)
 
         let reachedPersist = expectation(description: "old snapshot reached store persist")
         var allowPersist: CheckedContinuation<Void, Never>?

@@ -35,7 +35,7 @@ struct IOSSessionSearchHit {
 }
 
 extension IOSConversationStore {
-    /// Global search over persisted conversation titles and message text.
+    /// Global search over persisted conversation titles and SQLite FTS message text.
     ///
     /// Read-only by design: it does not switch current conversation, bump revision,
     /// or mutate metadata. SearchView decides whether to open a result.
@@ -44,10 +44,16 @@ extension IOSConversationStore {
         guard !query.isEmpty, limit > 0 else { return [] }
 
         let sourceSummaries = await visibleSummariesForListing()
+        guard !Task.isCancelled else { return [] }
 
         var results: [IOSConversationSearchResult] = []
+        var summaryById: [String: ConversationSummary] = [:]
+        summaryById.reserveCapacity(sourceSummaries.count)
+
         for summary in sourceSummaries {
             guard !Task.isCancelled else { return [] }
+            let key = summary.id.toHexDashString().lowercased()
+            summaryById[key] = summary
             let title = summary.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "新对话" : summary.title
             let updateAt = summary.updateAt.toEpochMilliseconds()
 
@@ -63,25 +69,63 @@ extension IOSConversationStore {
                 ))
                 if results.count >= limit { break }
             }
+        }
+        if results.count >= limit {
+            return Task.isCancelled ? [] : results
+        }
 
-            guard let conversation = try? await storage.loadConversation(id: summary.id) else { continue }
-            guard !Task.isCancelled else { return [] }
-            let messages = Self.searchableMessages(in: conversation)
-            for (messageIndex, message) in messages.enumerated() {
+        if storage.isReadOnlyLegacyFallback {
+            for summary in sourceSummaries {
                 guard !Task.isCancelled else { return [] }
-                let text = message.plainDisplayText().trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty, text.localizedCaseInsensitiveContains(query) else { continue }
-                results.append(IOSConversationSearchResult(
-                    id: "\(summary.id)-message-\(messageIndex)",
-                    conversationId: summary.id,
-                    kind: .message,
-                    title: title,
-                    preview: Self.searchPreview(from: text, around: query),
-                    highlight: query,
-                    updateAt: updateAt
-                ))
+                let title = summary.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "新对话" : summary.title
+                let updateAt = summary.updateAt.toEpochMilliseconds()
+                guard let conversation = try? await storage.loadConversation(id: summary.id) else { continue }
+                guard !Task.isCancelled else { return [] }
+                let messages = Self.searchableMessages(in: conversation)
+                for (messageIndex, message) in messages.enumerated() {
+                    guard !Task.isCancelled else { return [] }
+                    let text = message.plainDisplayText().trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty, text.localizedCaseInsensitiveContains(query) else { continue }
+                    results.append(IOSConversationSearchResult(
+                        id: "\(summary.id)-message-\(messageIndex)",
+                        conversationId: summary.id,
+                        kind: .message,
+                        title: title,
+                        preview: Self.searchPreview(from: text, around: query),
+                        highlight: query,
+                        updateAt: updateAt
+                    ))
+                    if results.count >= limit { break }
+                }
                 if results.count >= limit { break }
             }
+            return Task.isCancelled ? [] : results
+        }
+
+        let remaining = limit - results.count
+        let fetchLimit = Int32(min(max(remaining * 3, 60), 500))
+        let ftsHits = (try? await storage.searchMessages(
+            query: query,
+            conversationId: nil,
+            limit: fetchLimit
+        )) ?? []
+        guard !Task.isCancelled else { return [] }
+
+        for hit in ftsHits {
+            guard !Task.isCancelled else { return [] }
+            let key = hit.conversationId.toHexDashString().lowercased()
+            guard let summary = summaryById[key] else { continue }
+            let title = summary.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "新对话" : summary.title
+            let updateAt = summary.updateAt.toEpochMilliseconds()
+            results.append(IOSConversationSearchResult(
+                id: "\(summary.id)-node-\(hit.nodeId.toHexDashString())",
+                conversationId: summary.id,
+                kind: .message,
+                title: title,
+                preview: Self.searchPreview(from: hit.text, around: query),
+                highlight: query,
+                updateAt: updateAt
+            ))
             if results.count >= limit { break }
         }
         return Task.isCancelled ? [] : results

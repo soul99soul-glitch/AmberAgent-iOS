@@ -49,7 +49,8 @@ actual class ConversationFile actual constructor(actual val path: String) {
         file.listFiles { f -> f.extension == ext }.orEmpty().map { ConversationFile(it.absolutePath) }
 }
 
-internal actual fun ConversationFile.fileVersion(): ConversationFileVersion? {
+@InternalConversationStorageApi
+actual fun ConversationFile.fileVersion(): ConversationFileVersion? {
     return try {
         // unix:ctime catches an external replacement that restores both size and mtime.
         val attributes = Files.readAttributes(
@@ -87,7 +88,8 @@ internal actual fun ConversationFile.moveTo(destination: ConversationFile) {
 
 actual fun separatorChar(): Char = File.separatorChar
 
-internal actual fun ConversationFile.writeBytesDurably(bytes: ByteArray) {
+@InternalConversationStorageApi
+actual fun ConversationFile.writeBytesDurably(bytes: ByteArray) {
     val target = File(path)
     val parent = target.parentFile
     if (parent != null && !parent.isDirectory) parent.mkdirs()
@@ -108,12 +110,14 @@ internal actual fun ConversationFile.writeBytesDurably(bytes: ByteArray) {
     }
 }
 
-internal actual fun ConversationFile.readBytesOrNull(): ByteArray? {
+@InternalConversationStorageApi
+actual fun ConversationFile.readBytesOrNull(): ByteArray? {
     val file = File(path)
     return if (file.isFile) runCatching { file.readBytes() }.getOrNull() else null
 }
 
-internal actual fun ConversationFile.deleteRecursively(): Boolean {
+@InternalConversationStorageApi
+actual fun ConversationFile.deleteRecursively(): Boolean {
     val file = File(path)
     if (!file.exists()) return false
     if (!file.deleteRecursively()) {
@@ -122,11 +126,14 @@ internal actual fun ConversationFile.deleteRecursively(): Boolean {
     return true
 }
 
-internal actual fun ConversationFile.listChildNames(): List<String> =
+@InternalConversationStorageApi
+actual fun ConversationFile.listChildNames(): List<String> =
     File(path).list()?.toList().orEmpty()
 
-internal actual fun sha256Hex(bytes: ByteArray): String =
+@InternalConversationStorageApi
+actual fun sha256Hex(bytes: ByteArray): String =
     java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
 
-internal actual val conversationMaintenanceDispatcher: CoroutineDispatcher = Dispatchers.IO
+@InternalConversationStorageApi
+actual val conversationMaintenanceDispatcher: CoroutineDispatcher = Dispatchers.IO

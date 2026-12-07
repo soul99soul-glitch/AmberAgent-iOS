@@ -36,7 +36,8 @@ final class IOSConversationStorePersistenceTests: IOSConversationStoreTestCase {
         let id = try XCTUnwrap(store.currentConversation?.id)
 
         // On disk: small JSON with a reference, decoded bytes in the blob directory.
-        let raw = try String(contentsOf: source.appendingPathComponent("\(id).json"), encoding: .utf8)
+        let exportedRaw = try await store.storage.exportConversationDocument(id: id)
+        let raw = try XCTUnwrap(exportedRaw)
         XCTAssertTrue(raw.contains("amber-blob://"))
         XCTAssertFalse(raw.contains(String(payload.prefix(512))))
         let blobDirectory = source.appendingPathComponent("\(id).blobs")
@@ -51,7 +52,8 @@ final class IOSConversationStorePersistenceTests: IOSConversationStoreTestCase {
         XCTAssertEqual(imageURLs(restarted), [dataURL])
 
         // Backups inline the blob so they restore anywhere (including older versions).
-        let zip = try XCTUnwrap(IOSSyncBackup.conversationsZip(fromDirectory: source))
+        let exportedZip = try await IOSSyncBackup.conversationsZip(fromStorage: store.storage, baseDirectory: source)
+        let zip = try XCTUnwrap(exportedZip)
         let documents = try IOSSyncBackup.conversationDocuments(zipData: zip)
         XCTAssertEqual(documents.count, 1)
         XCTAssertTrue(documents[0].contains(dataURL))
@@ -72,7 +74,10 @@ final class IOSConversationStorePersistenceTests: IOSConversationStoreTestCase {
         changedBytes[changedBytes.startIndex] ^= 1
         for corruptBytes in [changedBytes, Data()] {
             try corruptBytes.write(to: blobURL)
-            XCTAssertThrowsError(try IOSSyncBackup.conversationsZip(fromDirectory: source))
+            do {
+                _ = try await IOSSyncBackup.conversationsZip(fromStorage: store.storage, baseDirectory: source)
+                XCTFail("Corrupt blob must fail backup export")
+            } catch {}
             let corrupted = IOSConversationStore(baseDirectory: source)
             await corrupted.bootstrap()
             await corrupted.selectConversation(id: id)
@@ -84,7 +89,10 @@ final class IOSConversationStorePersistenceTests: IOSConversationStoreTestCase {
         }
         try FileManager.default.removeItem(at: blobURL)
         try FileManager.default.createDirectory(at: blobURL, withIntermediateDirectories: false)
-        XCTAssertThrowsError(try IOSSyncBackup.conversationsZip(fromDirectory: source))
+        do {
+            _ = try await IOSSyncBackup.conversationsZip(fromStorage: store.storage, baseDirectory: source)
+            XCTFail("Unreadable blob directory must fail backup export")
+        } catch {}
         let unreadable = IOSConversationStore(baseDirectory: source)
         await unreadable.bootstrap()
         await unreadable.selectConversation(id: id)
@@ -481,8 +489,8 @@ final class IOSConversationStorePersistenceTests: IOSConversationStoreTestCase {
         let convIdString = String(describing: convId).lowercased()
         defer { try? IOSContextCompactionCoordinator.shared.removeCompacts(conversationIds: [convIdString]) }
 
-        let transcriptPath = source.appendingPathComponent("\(convIdString).json")
-        let transcriptBeforeCompaction = try String(contentsOf: transcriptPath, encoding: .utf8)
+        let exportedBeforeCompaction = try await store.storage.exportConversationDocument(id: convId)
+        let transcriptBeforeCompaction = try XCTUnwrap(exportedBeforeCompaction)
 
         let compactsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("conversation-compacts", isDirectory: true)
@@ -518,12 +526,14 @@ final class IOSConversationStorePersistenceTests: IOSConversationStoreTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: compactFile.path))
 
         // C4: Original transcript on disk and in store must remain 100% immutable after compaction
-        let transcriptAfterCompaction = try String(contentsOf: transcriptPath, encoding: .utf8)
-        XCTAssertEqual(transcriptAfterCompaction, transcriptBeforeCompaction, "压缩只写独立 sidecar，严禁改动原始会话 JSON")
+        let exportedAfterCompaction = try await store.storage.exportConversationDocument(id: convId)
+        let transcriptAfterCompaction = try XCTUnwrap(exportedAfterCompaction)
+        XCTAssertEqual(transcriptAfterCompaction, transcriptBeforeCompaction, "压缩只写独立 sidecar，严禁改动原始会话数据")
         XCTAssertEqual(store.currentMessages.count, messages.count, "压缩不得裁剪 store.currentMessages 原文")
 
         // Backup exports full uncompacted conversation; restoring into a store clears stale local compaction sidecar
-        let zip = try XCTUnwrap(IOSSyncBackup.conversationsZip(fromDirectory: source))
+        let exportedZip = try await IOSSyncBackup.conversationsZip(fromStorage: store.storage, baseDirectory: source)
+        let zip = try XCTUnwrap(exportedZip)
         let documents = try IOSSyncBackup.conversationDocuments(zipData: zip)
         XCTAssertEqual(documents.count, 1)
 

@@ -203,7 +203,8 @@ final class IOSP1BackupTests: XCTestCase {
         try source.artifactStore.pin(snippet, for: id)
         XCTAssertTrue(FileManager.default.fileExists(atPath: sourceDir.appendingPathComponent("artifact-shelf.json").path))
 
-        let zip = try XCTUnwrap(IOSSyncBackup.conversationsZip(fromDirectory: sourceDir))
+        let exportedZip = try await IOSSyncBackup.conversationsZip(fromStorage: source.storage, baseDirectory: sourceDir)
+        let zip = try XCTUnwrap(exportedZip)
         let documents = try IOSSyncBackup.conversationDocuments(zipData: zip)
         XCTAssertEqual(documents.count, 1)
         XCTAssertFalse(documents.contains { $0.contains("adoptedVersions") })

@@ -170,10 +170,10 @@ struct ChatView: View {
             // 不先闪欢迎空态再被真实消息替换。顶栏与输入区照常渲染，
             // 因此骨架消失时不会发生布局跳动。
             if awaitsConversationBootstrap {
-                ChatStartupSkeleton()
+                ChatStartupSkeleton(statusText: conversationStore.migrationStatusText)
                     .padding(.top, topBarContentClearance)
                     .zIndex(10)
-                    .accessibilityHidden(true)
+                    .accessibilityHidden(conversationStore.migrationStatusText == nil)
             }
 
             if voiceCallSession.keepsCallSurfaceVisible && voiceCallSession.presentationMode == .inlineTalkBar {

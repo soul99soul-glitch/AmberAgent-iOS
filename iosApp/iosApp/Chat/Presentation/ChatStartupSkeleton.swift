@@ -9,6 +9,8 @@ import SwiftUI
 /// - 尺寸走 4pt 栅格，左右内缩与真实气泡列对齐，让位时不发生横向跳动。
 /// - 内容靠底部对齐，和聊天「贴底」的真实布局一致。
 struct ChatStartupSkeleton: View {
+    var statusText: String? = nil
+
     private struct Slot {
         let isFromUser: Bool
         let widths: [CGFloat]
@@ -25,6 +27,13 @@ struct ChatStartupSkeleton: View {
         AmberThemePageBackground(surface: .app)
             .overlay(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 16) {
+                    if let statusText, !statusText.isEmpty {
+                        Text(statusText)
+                            .font(.footnote)
+                            .foregroundStyle(AmberTheme.muted2)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.bottom, 4)
+                    }
                     ForEach(Array(slots.enumerated()), id: \.offset) { _, slot in
                         messageRow(slot)
                     }

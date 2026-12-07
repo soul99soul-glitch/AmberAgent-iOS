@@ -628,15 +628,13 @@ struct SyncBackupView: View {
 
     @MainActor
     private func exportSettingsBackupAsync() async throws {
-        // Include conversations when present (Android SyncArchiveManager
-        // parity). The conversations dir is Documents/conversations (the
-        // same path IOSConversationStore uses by default).
-        let conversationsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("conversations")
+        // Export directly from SQLite storage (never from frozen legacy *.json files).
         let threadEdges = try await conversationStore.orchestrationEdgesForBackup()
-        let conversationsZip = try conversationsDir.flatMap {
-            try IOSSyncBackup.conversationsZip(fromDirectory: $0, threadEdges: threadEdges)
-        }
+        let conversationsZip = try await IOSSyncBackup.conversationsZip(
+            fromStorage: conversationStore.storage,
+            baseDirectory: conversationStore.storageDirectoryURL,
+            threadEdges: threadEdges
+        )
         let data = try IOSSyncBackup.export(
             settings: sharedSettings.snapshot,
             passphrase: passphrase,
@@ -689,12 +687,12 @@ struct SyncBackupView: View {
                 return
             }
 
-            let conversationsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
-                .appendingPathComponent("conversations")
             let threadEdges = try await conversationStore.orchestrationEdgesForBackup()
-            let conversationsZip = try conversationsDir.flatMap {
-                try IOSSyncBackup.conversationsZip(fromDirectory: $0, threadEdges: threadEdges)
-            }
+            let conversationsZip = try await IOSSyncBackup.conversationsZip(
+                fromStorage: conversationStore.storage,
+                baseDirectory: conversationStore.storageDirectoryURL,
+                threadEdges: threadEdges
+            )
             let data = try IOSSyncBackup.export(
                 settings: sharedSettings.snapshot,
                 passphrase: passphrase,

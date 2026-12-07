@@ -112,8 +112,9 @@ actual class ConversationFile actual constructor(actual val path: String) {
     }
 }
 
+@InternalConversationStorageApi
 @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
-internal actual fun ConversationFile.fileVersion(): ConversationFileVersion? = memScoped {
+actual fun ConversationFile.fileVersion(): ConversationFileVersion? = memScoped {
     val fileStat = alloc<stat>()
     if (stat(path, fileStat.ptr) != 0) return@memScoped null
     // Drop volatile st_dev (changes across APFS remounts/OS updates) and st_ctimespec
@@ -141,8 +142,9 @@ internal actual fun ConversationFile.moveTo(destination: ConversationFile) {
 private fun NSError?.message(): String =
     this?.localizedDescription ?: "unknown Foundation error"
 
+@InternalConversationStorageApi
 @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
-internal actual fun ConversationFile.writeBytesDurably(bytes: ByteArray) {
+actual fun ConversationFile.writeBytesDurably(bytes: ByteArray) {
     val parentPath = NSString.create(string = path).stringByDeletingLastPathComponent()
     if (parentPath.isNotEmpty()) ConversationFile(parentPath).mkdirs()
     val tmpPath = "$path.${kotlin.uuid.Uuid.random()}.tmp"
@@ -182,8 +184,9 @@ internal actual fun ConversationFile.writeBytesDurably(bytes: ByteArray) {
     }
 }
 
+@InternalConversationStorageApi
 @OptIn(ExperimentalForeignApi::class)
-internal actual fun ConversationFile.readBytesOrNull(): ByteArray? {
+actual fun ConversationFile.readBytesOrNull(): ByteArray? {
     val data = NSData.dataWithContentsOfFile(path) ?: return null
     val length = data.length.toInt()
     if (length == 0) return ByteArray(0)
@@ -193,14 +196,16 @@ internal actual fun ConversationFile.readBytesOrNull(): ByteArray? {
     return result
 }
 
+@InternalConversationStorageApi
 @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
-internal actual fun ConversationFile.deleteRecursively(): Boolean {
+actual fun ConversationFile.deleteRecursively(): Boolean {
     // NSFileManager.removeItemAtPath removes directory trees as well as files.
     return delete()
 }
 
+@InternalConversationStorageApi
 @OptIn(ExperimentalForeignApi::class)
-internal actual fun ConversationFile.listChildNames(): List<String> {
+actual fun ConversationFile.listChildNames(): List<String> {
     if (!exists()) return emptyList()
     return runCatching {
         @Suppress("UNCHECKED_CAST")
@@ -208,8 +213,9 @@ internal actual fun ConversationFile.listChildNames(): List<String> {
     }.getOrDefault(emptyList())
 }
 
+@InternalConversationStorageApi
 @OptIn(ExperimentalForeignApi::class)
-internal actual fun sha256Hex(bytes: ByteArray): String = memScoped {
+actual fun sha256Hex(bytes: ByteArray): String = memScoped {
     val digest = allocArray<UByteVar>(CC_SHA256_DIGEST_LENGTH)
     if (bytes.isEmpty()) {
         CC_SHA256(null, 0u, digest)
@@ -223,7 +229,8 @@ internal actual fun sha256Hex(bytes: ByteArray): String = memScoped {
     }
 }
 
-internal actual val conversationMaintenanceDispatcher: CoroutineDispatcher = object : CoroutineDispatcher() {
+@InternalConversationStorageApi
+actual val conversationMaintenanceDispatcher: CoroutineDispatcher = object : CoroutineDispatcher() {
     override fun dispatch(context: CoroutineContext, block: Runnable) {
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND.toLong(), 0u)) { block.run() }
     }

@@ -38,13 +38,25 @@ expect class ConversationFile(path: String) {
 }
 
 /**
+ * Internal conversation storage building blocks exposed strictly for `:core:conversation-store-sqlite`
+ * (D1 fallback when bundled SQLite is not available on `macosArm64`).
+ */
+@RequiresOptIn(
+    message = "Internal conversation storage building blocks exposed strictly for :core:conversation-store-sqlite.",
+    level = RequiresOptIn.Level.ERROR,
+)
+@Retention(AnnotationRetention.BINARY)
+annotation class InternalConversationStorageApi
+
+/**
  * 文件内容的廉价版本指纹。读不到完整元数据时返回 null，调用方必须放弃缓存。
  *
  * iOS 仅采集稳定字段（inode + size + mtime），省略易受重启/备份/xattr 抖动影响的
  * `st_dev` 与 `st_ctimespec`；默认值保持为 0 以兼容历史缓存文件与 JVM 实现。
  */
+@InternalConversationStorageApi
 @kotlinx.serialization.Serializable
-internal data class ConversationFileVersion(
+data class ConversationFileVersion(
     val device: Long = 0L,
     val inode: Long,
     val size: Long,
@@ -55,7 +67,8 @@ internal data class ConversationFileVersion(
 )
 
 /** 返回文件版本；平台无法取得完整指纹时返回 null，不缓存该文件。 */
-internal expect fun ConversationFile.fileVersion(): ConversationFileVersion?
+@InternalConversationStorageApi
+expect fun ConversationFile.fileVersion(): ConversationFileVersion?
 
 /** Atomically move a prepared file over [destination] on the same filesystem. */
 internal expect fun ConversationFile.moveTo(destination: ConversationFile)
@@ -72,19 +85,25 @@ expect fun separatorChar(): Char
  * Readers observe either the previous file or the complete new one; after return the
  * data has been handed to stable storage before the name became visible. Throws on failure.
  */
-internal expect fun ConversationFile.writeBytesDurably(bytes: ByteArray)
+@InternalConversationStorageApi
+expect fun ConversationFile.writeBytesDurably(bytes: ByteArray)
 
 /** Read the whole file; missing or unreadable returns null. */
-internal expect fun ConversationFile.readBytesOrNull(): ByteArray?
+@InternalConversationStorageApi
+expect fun ConversationFile.readBytesOrNull(): ByteArray?
 
 /** Delete a file or a directory tree. Missing returns false; failure throws. */
-internal expect fun ConversationFile.deleteRecursively(): Boolean
+@InternalConversationStorageApi
+expect fun ConversationFile.deleteRecursively(): Boolean
 
 /** Names (not paths) of direct children; non-directory or missing returns empty. */
-internal expect fun ConversationFile.listChildNames(): List<String>
+@InternalConversationStorageApi
+expect fun ConversationFile.listChildNames(): List<String>
 
 /** Lowercase hex SHA-256 of [bytes]. */
-internal expect fun sha256Hex(bytes: ByteArray): String
+@InternalConversationStorageApi
+expect fun sha256Hex(bytes: ByteArray): String
 
 /** Canonical directory scans run at background priority on Apple platforms. */
-internal expect val conversationMaintenanceDispatcher: CoroutineDispatcher
+@InternalConversationStorageApi
+expect val conversationMaintenanceDispatcher: CoroutineDispatcher

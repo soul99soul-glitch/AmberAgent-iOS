@@ -15,6 +15,7 @@ kotlin {
         ":ai-provider-claude",
         ":core:types",
         ":core:conversation-storage",
+        ":core:conversation-store-sqlite",
         ":core:ai:api",
         ":core:ai:generation:api",
         ":core:agent-runtime",

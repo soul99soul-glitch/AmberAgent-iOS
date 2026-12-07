@@ -99,12 +99,7 @@ extension IOSConversationStore {
         if currentConversation?.id == id {
             return currentConversation
         }
-        do {
-            return try await storage.loadConversation(id: id)
-        } catch {
-            publishIOError(operation: operation, detail: "\(id): \(error)")
-            return nil
-        }
+        return await loadHotWindowConversation(id: id, operation: operation)
     }
 
     /// Switch the selected variant of a node (cheap, no generation). Mirrors
