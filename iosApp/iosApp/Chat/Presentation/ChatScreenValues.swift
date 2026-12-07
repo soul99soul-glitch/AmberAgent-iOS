@@ -678,22 +678,32 @@ struct ChatContextControl: View {
     let viewModel: ChatViewModel
     @Binding var isPresented: Bool
     let jevSummaryRunId: String?
+    var isVisible: Bool = true
     let onOpen: () -> Void
 
     var body: some View {
-        let snapshot = viewModel.contextSnapshot
-        ContextRingButton(
-            snapshot: snapshot,
-            compactState: viewModel.contextCompactState,
-            action: onOpen
-        )
-        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            ComposerContextPanel(
+        if isVisible || isPresented {
+            let snapshot = viewModel.contextSnapshot
+            ContextRingButton(
                 snapshot: snapshot,
-                jevRunSummary: jevSummaryRunId.map { IOSJevMetricsStore.runSummary(runId: $0) }
+                compactState: viewModel.contextCompactState,
+                action: onOpen
             )
-            .presentationCompactAdaptation(.popover)
-            .presentationCornerRadius(16)
+            .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+                ComposerContextPanel(
+                    snapshot: snapshot,
+                    jevRunSummary: jevSummaryRunId.map { IOSJevMetricsStore.runSummary(runId: $0) }
+                )
+                .presentationCompactAdaptation(.popover)
+                .presentationCornerRadius(16)
+            }
+        } else {
+            // Preserve the exact 44x44 dock footprint while hidden without eagerly computing
+            // full-conversation token occupancy on the main thread during initial mount.
+            Color.clear
+                .frame(width: 44, height: 44)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 }

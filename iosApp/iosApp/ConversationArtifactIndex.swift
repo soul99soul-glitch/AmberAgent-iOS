@@ -176,7 +176,7 @@ struct ConversationArtifactIndex: Equatable {
                 return
             }
             let displayURL = canonical.displayURL
-            let stableID = id ?? "media:" + SHA256.hash(data: Data(displayURL.utf8)).map { String(format: "%02x", $0) }.joined()
+            let stableID = id ?? ConversationArtifactIndex.stableMediaID(displayURL: displayURL, dedupKey: canonical.dedupKey)
             imageIndicesByKey[canonical.dedupKey] = images.count
             images.append(Image(id: stableID, url: displayURL, prompt: resolvedPrompt, source: source))
         }
@@ -339,30 +339,14 @@ struct ConversationArtifactIndex: Equatable {
         widgetSettings: IOSGenerativeWidgetSettings = IOSGenerativeWidgetSettings(),
         contentCache: ConversationArtifactContentCache? = nil
     ) -> ConversationArtifactIndex {
-        if let contentCache,
-           let cached = contentCache.incrementalBuild(messages: messages, widgetSettings: widgetSettings) {
-            return cached
+        if let contentCache {
+            return contentCache.buildIndex(messages: messages, widgetSettings: widgetSettings)
         }
-        contentCache?.beginFullBuild()
         var state = BuilderState()
-        var stateBeforeTail: BuilderState?
-        let lastIndex = messages.count - 1
-        for (index, message) in messages.enumerated() {
-            if index == lastIndex {
-                stateBeforeTail = state
-            }
-            state.process(message, widgetSettings: widgetSettings, contentCache: contentCache)
+        for message in messages {
+            state.process(message, widgetSettings: widgetSettings, contentCache: nil)
         }
-        let result = state.build()
-        contentCache?.recordFullBuild(
-            messages: messages,
-            widgetSettings: widgetSettings,
-            stateBeforeTail: stateBeforeTail,
-            fullState: state,
-            result: result
-        )
-        contentCache?.prune()
-        return result
+        return state.build()
     }
 
     private static func markdownImages(in text: String) -> [ChatMediaItem] {
@@ -477,15 +461,44 @@ struct ConversationArtifactIndex: Equatable {
 
     private static func canonicalImageIdentity(_ rawURL: String) -> (displayURL: String, dedupKey: String) {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+        let prefixLower = trimmed.prefix(16).lowercased()
+        if prefixLower.hasPrefix("http://") || prefixLower.hasPrefix("https://") {
             return canonicalWebIdentity(trimmed)
         }
-        if trimmed.lowercased().hasPrefix("file://"),
+        if prefixLower.hasPrefix("file://"),
            let fileURL = URL(string: trimmed) {
             let normalized = fileURL.standardizedFileURL.absoluteString
             return (normalized, normalized)
         }
+        if prefixLower.hasPrefix("amber-blob://") {
+            return (trimmed, trimmed)
+        }
+        if prefixLower.hasPrefix("data:") || trimmed.utf8.count > 512 {
+            return (trimmed, sampledImageKey(for: trimmed))
+        }
         return (trimmed, trimmed)
+    }
+
+    private static func sampledImageKey(for raw: String) -> String {
+        let utf8Count = raw.utf8.count
+        guard utf8Count > 512 else { return raw }
+        let head = raw.prefix(64)
+        let tail = raw.suffix(64)
+        let midStart = raw.index(raw.startIndex, offsetBy: min(raw.count / 2, max(0, raw.count - 32)))
+        let midEnd = raw.index(midStart, offsetBy: min(32, raw.distance(from: midStart, to: raw.endIndex)))
+        let mid = raw[midStart..<midEnd]
+        return "sample:\(utf8Count):\(head):\(mid):\(tail)"
+    }
+
+    fileprivate static func stableMediaID(displayURL: String, dedupKey: String) -> String {
+        let prefixLower = displayURL.prefix(16).lowercased()
+        if prefixLower.hasPrefix("amber-blob://") {
+            return "media:\(displayURL)"
+        }
+        let hashInput = (prefixLower.hasPrefix("data:") || displayURL.utf8.count > 512)
+            ? dedupKey
+            : displayURL
+        return "media:" + SHA256.hash(data: Data(hashInput.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func appendWebPage(
@@ -618,13 +631,45 @@ struct ConversationArtifactIndex: Equatable {
     }
 }
 
-/// 全会话索引刷新时复用未改变正文的 Markdown 图片与生成式 UI 解析结果。只在主线程使用。
-final class ConversationArtifactContentCache {
+/// 全会话索引刷新时复用未改变正文的 Markdown 图片与生成式 UI 解析结果；加锁支持后台并发构建。
+final class ConversationArtifactContentCache: @unchecked Sendable {
+    private let lock = NSLock()
     private struct ImageEntry {
         let text: String
         let images: [ChatMediaItem]
     }
     private var imageEntries: [String: ImageEntry] = [:]
+
+    fileprivate func buildIndex(
+        messages: [UIMessage],
+        widgetSettings: IOSGenerativeWidgetSettings
+    ) -> ConversationArtifactIndex {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = incrementalBuild(messages: messages, widgetSettings: widgetSettings) {
+            return cached
+        }
+        beginFullBuild()
+        var state = ConversationArtifactIndex.BuilderState()
+        var stateBeforeTail: ConversationArtifactIndex.BuilderState?
+        let lastIndex = messages.count - 1
+        for (index, message) in messages.enumerated() {
+            if index == lastIndex {
+                stateBeforeTail = state
+            }
+            state.process(message, widgetSettings: widgetSettings, contentCache: self)
+        }
+        let result = state.build()
+        recordFullBuild(
+            messages: messages,
+            widgetSettings: widgetSettings,
+            stateBeforeTail: stateBeforeTail,
+            fullState: state,
+            result: result
+        )
+        pruneUnlocked()
+        return result
+    }
 
     func images(key: String, text: String, compute: () -> [ChatMediaItem]) -> [ChatMediaItem] {
         touched.insert(key)
@@ -741,6 +786,12 @@ final class ConversationArtifactContentCache {
 
     /// 丢弃本轮未访问的条目（已删除的消息、切换后的分支或会话）。
     func prune() {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneUnlocked()
+    }
+
+    private func pruneUnlocked() {
         entries = entries.filter { touched.contains($0.key) }
         imageEntries = imageEntries.filter { touched.contains($0.key) }
         touched.removeAll(keepingCapacity: true)

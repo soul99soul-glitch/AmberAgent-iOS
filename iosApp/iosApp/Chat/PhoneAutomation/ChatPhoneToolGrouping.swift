@@ -279,7 +279,11 @@ enum ChatAutomationScreenshotGrouping {
         return []
     }
 
-    static func membership(of message: UIMessage, messageID: String? = nil) -> Membership {
+    static func membership(
+        of message: UIMessage,
+        messageID: String? = nil,
+        allowDiskLookup: Bool = true
+    ) -> Membership {
         guard message.role == MessageRole.assistant, message.annotations.isEmpty else { return .breaking }
         guard !ChatMessageProjector.isSubAgentResult(message) else { return .breaking }
         let resolvedID = messageID ?? ChatMessageProjector.messageId(for: message)
@@ -291,7 +295,7 @@ enum ChatAutomationScreenshotGrouping {
             case is UIMessagePart.Reasoning:
                 continue
             case let tool as UIMessagePart.Tool:
-                let shots = screenshotItems(for: tool, messageID: resolvedID)
+                let shots = screenshotItems(for: tool, messageID: resolvedID, allowDiskLookup: allowDiskLookup)
                 if !shots.isEmpty {
                     collected.append(contentsOf: shots)
                 } else if ChatTaskStreamGrouping.isMediaBearing(tool), !isAutomationScreenshotTool(tool, allowDiskLookup: false) {
@@ -373,12 +377,16 @@ enum ChatPhoneToolGrouping {
     /// it previously belonged to one. Plain text streaming skips the regrouping pass.
     static func tailMayAffectGroups(
         tail: UIMessage,
+        tailFacts: NativeTimelineMessageFacts? = nil,
         previousRole: ChatPhoneToolGroupRole?,
         previousTurnRole: ChatAssistantTurnRole? = nil,
         previousScreenshotRole: ChatAutomationScreenshotGroupRole? = nil
     ) -> Bool {
-        previousRole != nil || previousScreenshotRole != nil || membership(of: tail) != .breaking ||
-            !ChatAutomationScreenshotGrouping.membership(of: tail).isBreaking ||
+        let phoneMem = tailFacts?.phoneMembership ?? membership(of: tail)
+        let shotMem = tailFacts?.automationScreenshotMembership
+            ?? ChatAutomationScreenshotGrouping.membership(of: tail, allowDiskLookup: false)
+        return previousRole != nil || previousScreenshotRole != nil || phoneMem != .breaking ||
+            !shotMem.isBreaking ||
             ChatAssistantTurnToolGrouping.tailMayAffectTurns(tail: tail, previousRole: previousTurnRole)
     }
 
@@ -620,8 +628,11 @@ enum ChatPhoneToolGrouping {
                 close()
                 continue
             }
-            let messageID = entry.messageId ?? factsByObjectID?[ObjectIdentifier(message)]?.messageId ?? ChatMessageProjector.messageId(for: message)
-            switch ChatAutomationScreenshotGrouping.membership(of: message, messageID: messageID) {
+            let facts = factsByObjectID?[ObjectIdentifier(message)]
+            let messageID = entry.messageId ?? facts?.messageId ?? ChatMessageProjector.messageId(for: message)
+            let shotMembership = facts?.automationScreenshotMembership
+                ?? ChatAutomationScreenshotGrouping.membership(of: message, messageID: messageID, allowDiskLookup: false)
+            switch shotMembership {
             case .screenshots(let shots):
                 if current == nil {
                     current = ShotRun(firstMessageID: messageID, headEntryIndex: index, memberIndices: [index], items: shots)
@@ -699,11 +710,14 @@ enum ChatPhoneToolGrouping {
         while cursor >= 0 {
             let message = messages[cursor]
             cursor -= 1
-            let isVisible = factsByObjectID?[ObjectIdentifier(message)]?.isVisibleInTimeline
+            let facts = factsByObjectID?[ObjectIdentifier(message)]
+            let isVisible = facts?.isVisibleInTimeline
                 ?? ChatMessageProjector.isVisibleInTimeline(message)
             guard isVisible else { continue }
-            let msgID = factsByObjectID?[ObjectIdentifier(message)]?.messageId ?? ChatMessageProjector.messageId(for: message)
-            switch ChatAutomationScreenshotGrouping.membership(of: message, messageID: msgID) {
+            let msgID = facts?.messageId ?? ChatMessageProjector.messageId(for: message)
+            let shotMembership = facts?.automationScreenshotMembership
+                ?? ChatAutomationScreenshotGrouping.membership(of: message, messageID: msgID, allowDiskLookup: false)
+            switch shotMembership {
             case .breaking:
                 cursor = -1
             case .neutral:

@@ -23,6 +23,7 @@ struct NativeTimelineMessageFacts {
     let displayTexts: [Int: String]
     let hasPreparedDisplayTexts: Bool
     let messageId: String
+    let createdAtDate: Date?
     var parts: [UIMessagePart] { identity.cachedParts }
     let rawRole: MessageRole
     let isVisibleInTimeline: Bool
@@ -37,6 +38,7 @@ struct NativeTimelineMessageFacts {
     let partTokensBody: String
     let phoneMembership: ChatPhoneToolGrouping.Membership
     let phoneTools: [UIMessagePart.Tool]
+    let automationScreenshotMembership: ChatAutomationScreenshotGrouping.Membership
     let turnToolParts: [UIMessagePart.Tool]
     let hasPendingTurnTool: Bool
     let hasRenderableReasoning: Bool
@@ -55,6 +57,7 @@ struct NativeTimelineMessageFacts {
         self.hasPreparedDisplayTexts = displayTexts != nil
         self.displayTexts = displayTexts ?? IOSSubAgentOutputProjection.unpreparedDisplayTexts(in: message)
         self.messageId = ChatMessageProjector.messageId(for: message)
+        self.createdAtDate = ChatContextSnapshot.date(from: message.createdAt)
         let parts = identity.cachedParts
         let rawRole = message.role
         self.rawRole = rawRole
@@ -84,6 +87,8 @@ struct NativeTimelineMessageFacts {
         var phoneEligible = rawRole == MessageRole.assistant && annotationsEmpty
         var hasPhoneTool = false
         var phoneTools: [UIMessagePart.Tool] = []
+        var screenshotEligible = rawRole == MessageRole.assistant && annotationsEmpty && !subAgentResult
+        var collectedScreenshots: [ChatMediaItem] = []
         var turnTools: [UIMessagePart.Tool] = []
         var hasPendingTool = false
         var trailingSignal: ChatAssistantTurnTrailingSignal = .none
@@ -91,9 +96,13 @@ struct NativeTimelineMessageFacts {
         for part in parts {
             switch part {
             case let text as UIMessagePart.Text:
+                let hasRawNonWhitespace = text.text.contains(where: { !$0.isWhitespace })
+                if hasRawNonWhitespace {
+                    screenshotEligible = false
+                }
                 let suppressWaiting = rawRole == MessageRole.assistant &&
                     ChatTaskCommentaryCoalescer.isOrdinaryWaitingText(text.text)
-                let hasNonWhitespace = !suppressWaiting && text.text.contains(where: { !$0.isWhitespace })
+                let hasNonWhitespace = !suppressWaiting && hasRawNonWhitespace
                 if hasNonWhitespace {
                     visibleText = true
                     phoneEligible = false
@@ -121,6 +130,19 @@ struct NativeTimelineMessageFacts {
                     allStatusOnlyParts = false
                     allCollapsibleParts = false
                 }
+                if screenshotEligible {
+                    let shots = ChatAutomationScreenshotGrouping.screenshotItems(
+                        for: tool,
+                        messageID: self.messageId,
+                        allowDiskLookup: false
+                    )
+                    if !shots.isEmpty {
+                        collectedScreenshots.append(contentsOf: shots)
+                    } else if mediaBearing,
+                              !ChatAutomationScreenshotGrouping.isAutomationScreenshotTool(tool, allowDiskLookup: false) {
+                        screenshotEligible = false
+                    }
+                }
                 if ChatPhoneToolGrouping.isPhoneTool(tool.toolName) {
                     hasPhoneTool = true
                     if phoneEligible {
@@ -135,10 +157,12 @@ struct NativeTimelineMessageFacts {
                 allStatusOnlyParts = false
                 allCollapsibleParts = false
                 phoneEligible = false
+                screenshotEligible = false
             default:
                 allStatusOnlyParts = false
                 allCollapsibleParts = false
                 phoneEligible = false
+                screenshotEligible = false
             }
         }
 
@@ -155,6 +179,13 @@ struct NativeTimelineMessageFacts {
         } else {
             self.phoneMembership = .breaking
             self.phoneTools = []
+        }
+        if screenshotEligible {
+            self.automationScreenshotMembership = collectedScreenshots.isEmpty
+                ? .neutral
+                : .screenshots(collectedScreenshots)
+        } else {
+            self.automationScreenshotMembership = .breaking
         }
         self.turnToolParts = turnTools
         self.hasPendingTurnTool = hasPendingTool
@@ -207,6 +238,7 @@ struct NativeTimelineEntry: Identifiable, Equatable {
     var displayTexts: [Int: String] = [:]
     var voiceCallCard: VoiceCallSummaryCardModel?
     var crossDeviceCard: CrossDeviceCard? = nil
+    var createdAtDate: Date? = nil
 
     var isGenerating: Bool {
         isStreaming || isTaskLive
@@ -661,10 +693,12 @@ enum NativeTimelineProjector {
             contentHasVisibleBodyText: tailFacts.contentHasVisibleBodyText,
             displayTexts: tailFacts.displayTexts,
             voiceCallCard: tailFacts.voiceCallCard,
-            crossDeviceCard: tailFacts.crossDeviceCard
+            crossDeviceCard: tailFacts.crossDeviceCard,
+            createdAtDate: tailFacts.createdAtDate
         )
         if ChatPhoneToolGrouping.tailMayAffectGroups(
             tail: message,
+            tailFacts: tailFacts,
             previousRole: previousEntry.phoneToolGroup,
             previousTurnRole: previousEntry.assistantTurn,
             previousScreenshotRole: previousEntry.automationScreenshotGroup
@@ -1255,7 +1289,8 @@ enum NativeTimelineProjector {
             contentHasVisibleBodyText: facts.contentHasVisibleBodyText,
             displayTexts: facts.displayTexts,
             voiceCallCard: facts.voiceCallCard,
-            crossDeviceCard: facts.crossDeviceCard
+            crossDeviceCard: facts.crossDeviceCard,
+            createdAtDate: facts.createdAtDate
         )
     }
 

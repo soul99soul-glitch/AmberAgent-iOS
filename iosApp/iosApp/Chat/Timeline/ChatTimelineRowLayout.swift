@@ -66,6 +66,10 @@ enum ChatTimelineRowLayoutInvalidation {
             unscopedGeneration &+= 1
             return
         }
+        if rowGenerations.count > 4_096, rowGenerations[messageID] == nil {
+            rowGenerations.removeAll(keepingCapacity: true)
+            unscopedGeneration &+= 1
+        }
         rowGenerations[messageID, default: 0] &+= 1
     }
 

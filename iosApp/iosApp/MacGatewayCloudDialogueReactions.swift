@@ -381,16 +381,80 @@ struct IOSMessageInteractionMetadata: Codable, Equatable, Sendable {
 @MainActor
 @Observable
 final class IOSMessageInteractionStore {
-    private let fileURL: URL
-    private(set) var byConversation: [String: [String: IOSMessageInteractionMetadata]] = [:]
-    private(set) var revision: UInt64 = 0
+    @MainActor
+    @Observable
+    final class MessageSlot {
+        var metadata: IOSMessageInteractionMetadata
+
+        init(_ metadata: IOSMessageInteractionMetadata) {
+            self.metadata = metadata
+        }
+    }
+
+    private static let persistQueue = DispatchQueue(
+        label: "app.amber.message-interactions.persist",
+        qos: .utility
+    )
+    private static var pendingFlushers: [URL: () -> Void] = [:]
+
+    @ObservationIgnored private let fileURL: URL
+    @ObservationIgnored private(set) var byConversation: [String: [String: IOSMessageInteractionMetadata]] = [:]
+    @ObservationIgnored private(set) var revision: UInt64 = 0
+    @ObservationIgnored private var slotsByKey: [String: MessageSlot] = [:]
+    @ObservationIgnored private var pendingPersistTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var lifecycleObservers: [NSObjectProtocol] = []
 
     init(fileURL: URL) {
         self.fileURL = fileURL
+        let standardized = fileURL.standardizedFileURL
+        // Ensure any in-flight debounced write to the same file path lands before reloading.
+        Self.pendingFlushers[standardized]?()
+        Self.persistQueue.sync {}
         if let data = try? Data(contentsOf: fileURL),
            let decoded = try? JSONDecoder().decode([String: [String: IOSMessageInteractionMetadata]].self, from: data) {
             self.byConversation = decoded
         }
+        let center = NotificationCenter.default
+        let resignObserver = center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushPersistenceNow() }
+        }
+        let bgObserver = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushPersistenceNow() }
+        }
+        lifecycleObservers = [resignObserver, bgObserver]
+    }
+
+    deinit {
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private static func slotKey(convKey: String, msgKey: String) -> String {
+        "\(convKey)|\(msgKey)"
+    }
+
+    /// Targeted per-message observable lookup: mutating one message's reaction or reply
+    /// only invalidates that message's `LocalMessageInteractions` view instead of all rows.
+    func observedMetadata(for messageId: String, in conversationId: String) -> IOSMessageInteractionMetadata {
+        let convKey = conversationId.lowercased()
+        let msgKey = messageId.lowercased()
+        let key = Self.slotKey(convKey: convKey, msgKey: msgKey)
+        if let slot = slotsByKey[key] {
+            return slot.metadata
+        }
+        let current = byConversation[convKey]?[msgKey] ?? IOSMessageInteractionMetadata()
+        let slot = MessageSlot(current)
+        slotsByKey[key] = slot
+        return slot.metadata
     }
 
     func metadata(for messageId: String, in conversationId: String) -> IOSMessageInteractionMetadata {
@@ -400,6 +464,8 @@ final class IOSMessageInteractionStore {
     func setMetadata(_ meta: IOSMessageInteractionMetadata, for messageId: String, in conversationId: String) {
         let convKey = conversationId.lowercased()
         let msgKey = messageId.lowercased()
+        let previous = byConversation[convKey]?[msgKey] ?? IOSMessageInteractionMetadata()
+        guard previous != meta else { return }
         var convMap = byConversation[convKey] ?? [:]
         if meta.isEmpty {
             convMap.removeValue(forKey: msgKey)
@@ -412,7 +478,14 @@ final class IOSMessageInteractionStore {
             byConversation[convKey] = convMap
         }
         revision &+= 1
-        persist()
+        let key = Self.slotKey(convKey: convKey, msgKey: msgKey)
+        if let slot = slotsByKey[key], slot.metadata != meta {
+            slot.metadata = meta
+        }
+        if previous.replyTo != meta.replyTo || previous.reactions.isEmpty != meta.reactions.isEmpty {
+            ChatTimelineRowLayoutInvalidation.markRowDirty(messageId)
+        }
+        schedulePersist()
     }
 
     func recordOriginAndReply(
@@ -511,6 +584,7 @@ final class IOSMessageInteractionStore {
         let deleted = Set(messageIds.map { $0.lowercased() })
         let previous = records
         for id in deleted { records.removeValue(forKey: id) }
+        var updatedReplyIDs: [String] = []
         for (id, record) in records {
             guard var reply = record.replyTo, !reply.unavailable,
                   reply.conversationId.lowercased() == key, reply.originLedgerId.lowercased() == "local:\(key)",
@@ -518,25 +592,86 @@ final class IOSMessageInteractionStore {
             reply.preview = ""
             reply.unavailable = true
             records[id]?.replyTo = reply
+            updatedReplyIDs.append(id)
         }
         guard previous != records else { return }
         byConversation[key] = records.isEmpty ? nil : records
         revision &+= 1
-        persist()
+        for id in deleted {
+            let sKey = Self.slotKey(convKey: key, msgKey: id)
+            if let slot = slotsByKey.removeValue(forKey: sKey) {
+                slot.metadata = IOSMessageInteractionMetadata()
+            }
+        }
+        for id in updatedReplyIDs {
+            let sKey = Self.slotKey(convKey: key, msgKey: id)
+            if let slot = slotsByKey[sKey], let updated = records[id] {
+                slot.metadata = updated
+            }
+        }
+        schedulePersist()
     }
 
     func removeConversations(_ ids: Set<String>) {
-        let remaining = byConversation.filter { !ids.contains($0.key) }
+        let loweredIDs = Set(ids.map { $0.lowercased() })
+        let remaining = byConversation.filter { !loweredIDs.contains($0.key) }
         guard remaining.count != byConversation.count else { return }
         byConversation = remaining
         revision &+= 1
-        persist()
+        if !slotsByKey.isEmpty {
+            for convKey in loweredIDs {
+                let prefix = "\(convKey)|"
+                for key in slotsByKey.keys where key.hasPrefix(prefix) {
+                    slotsByKey.removeValue(forKey: key)?.metadata = IOSMessageInteractionMetadata()
+                }
+            }
+        }
+        schedulePersist()
     }
 
-    private func persist() {
+    func flushPersistenceNow() {
+        guard pendingPersistTask != nil else { return }
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
+        let targetURL = fileURL
+        let standardized = targetURL.standardizedFileURL
+        Self.pendingFlushers.removeValue(forKey: standardized)
+        let snapshot = byConversation
+        Self.persistQueue.sync {
+            Self.writeSnapshot(snapshot, to: targetURL)
+        }
+    }
+
+    private func schedulePersist() {
+        let targetURL = fileURL
+        let standardized = targetURL.standardizedFileURL
+        Self.pendingFlushers[standardized] = { [weak self] in
+            self?.flushPersistenceNow()
+        }
+        pendingPersistTask?.cancel()
+        pendingPersistTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(200))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.pendingPersistTask = nil
+            Self.pendingFlushers.removeValue(forKey: standardized)
+            let snapshot = self.byConversation
+            Self.persistQueue.async {
+                Self.writeSnapshot(snapshot, to: targetURL)
+            }
+        }
+    }
+
+    private nonisolated static func writeSnapshot(
+        _ snapshot: [String: [String: IOSMessageInteractionMetadata]],
+        to fileURL: URL
+    ) {
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(byConversation) else { return }
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
         try? data.write(to: fileURL, options: .atomic)
     }
 }

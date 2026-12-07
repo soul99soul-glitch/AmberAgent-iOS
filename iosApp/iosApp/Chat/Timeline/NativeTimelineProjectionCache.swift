@@ -38,8 +38,11 @@ final class NativeTimelineProjectionCache {
 
     /// Cold start / conversation switch / branch reset: only prepare the initial viewport
     /// window + active tail instead of synchronously traversing the entire history.
-    func prepareDisplayTextsForWindowReset(messages: [UIMessage]) {
-        let initialWindowStart = max(0, messages.count - NativeChatTimelineView.historyPageSize)
+    func prepareDisplayTextsForWindowReset(
+        messages: [UIMessage],
+        windowSize: Int = NativeChatTimelineView.historyPageSize
+    ) {
+        let initialWindowStart = max(0, messages.count - max(1, windowSize))
         rebuildPreparedDisplayTexts(messages: messages, from: initialWindowStart)
     }
 
@@ -53,11 +56,14 @@ final class NativeTimelineProjectionCache {
                cached.hasPreparedDisplayTexts,
                cached.identity.matches(message) {
                 prepared[key] = cached
+                ChatPreparedMessageIdentityCache.shared.store(cached.identity)
             } else {
                 ChatRenderProbe.record("display-facts:visit")
+                let identity = ChatMessageContentIdentity(message, index: index)
+                ChatPreparedMessageIdentityCache.shared.store(identity)
                 prepared[key] = NativeTimelineMessageFacts(
                     message: message,
-                    identity: ChatMessageContentIdentity(message, index: index),
+                    identity: identity,
                     displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
                 )
             }
@@ -82,14 +88,43 @@ final class NativeTimelineProjectionCache {
                 continue
             }
             ChatRenderProbe.record("display-facts:visit")
+            let identity = ChatMessageContentIdentity(message, index: index)
+            ChatPreparedMessageIdentityCache.shared.store(identity)
             factsByObjectID[key] = NativeTimelineMessageFacts(
                 message: message,
-                identity: ChatMessageContentIdentity(message, index: index),
+                identity: identity,
                 displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
             )
         }
         preparedWindowStart = min(preparedWindowStart, clampedLower)
         preparedMessagesSnapshot = messages
+    }
+
+    /// Installs facts precomputed on a background task (e.g. progressive 12 -> 60 backfill)
+    /// without blocking the main thread on KMP bridging or sub-agent envelope decoding.
+    func installPrewarmedFacts(
+        _ prewarmed: [(ObjectIdentifier, NativeTimelineMessageFacts)],
+        messages: [UIMessage],
+        windowStart: Int
+    ) {
+        for (key, facts) in prewarmed {
+            if let existing = factsByObjectID[key], existing.hasPreparedDisplayTexts {
+                continue
+            }
+            factsByObjectID[key] = facts
+            ChatPreparedMessageIdentityCache.shared.store(facts.identity)
+        }
+        preparedWindowStart = min(preparedWindowStart, max(0, windowStart))
+        if preparedMessagesSnapshot.count == messages.count {
+            preparedMessagesSnapshot = messages
+        }
+    }
+
+    func createdAtDate(for message: UIMessage) -> Date? {
+        if let cached = factsByObjectID[ObjectIdentifier(message)] {
+            return cached.createdAtDate
+        }
+        return ChatContextSnapshot.date(from: message.createdAt)
     }
 
     /// Lightweight ID-only lookup for history positioning and quote navigation.
@@ -242,11 +277,18 @@ final class NativeTimelineProjectionCache {
         return cached.identity
     }
 
-    func prepareTailDisplayTexts(_ message: UIMessage, replacing previous: UIMessage) {
+    func prepareTailDisplayTexts(
+        _ message: UIMessage,
+        replacing previous: UIMessage,
+        identity: ChatMessageContentIdentity? = nil
+    ) {
         ChatRenderProbe.record("display-facts:visit")
         factsByObjectID.removeValue(forKey: ObjectIdentifier(previous))
+        let resolvedIdentity = identity ?? ChatMessageContentIdentity(message)
+        ChatPreparedMessageIdentityCache.shared.store(resolvedIdentity)
         factsByObjectID[ObjectIdentifier(message)] = NativeTimelineMessageFacts(
-            message: message, identity: ChatMessageContentIdentity(message),
+            message: message,
+            identity: resolvedIdentity,
             displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
         )
         if !preparedMessagesSnapshot.isEmpty, preparedMessagesSnapshot.last === previous {

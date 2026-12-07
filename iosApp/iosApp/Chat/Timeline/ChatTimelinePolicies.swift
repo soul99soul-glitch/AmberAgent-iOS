@@ -298,9 +298,18 @@ struct ChatSwiftUIStreamingTailVisibilityModifier: ViewModifier {
     let active: Bool
     var assumeVisible: Bool = false
     let onVisibilityChanged: (Bool) -> Void
+    @State private var needsGeometryHost: Bool
+
+    init(active: Bool, assumeVisible: Bool = false, onVisibilityChanged: @escaping (Bool) -> Void) {
+        self.active = active
+        self.assumeVisible = assumeVisible
+        self.onVisibilityChanged = onVisibilityChanged
+        _needsGeometryHost = State(initialValue: active)
+    }
 
     func body(content: Content) -> some View {
-        content
+        if needsGeometryHost || active {
+            content
                 .onGeometryChange(for: Bool?.self) { proxy in
                     guard active else { return nil }
                     if assumeVisible { return true }
@@ -310,9 +319,15 @@ struct ChatSwiftUIStreamingTailVisibilityModifier: ViewModifier {
                     guard let isVisible else { return }
                     onVisibilityChanged(isVisible)
                 }
+                .onChange(of: active) { _, nowActive in
+                    if nowActive && !needsGeometryHost { needsGeometryHost = true }
+                }
                 .onDisappear {
                     if active { onVisibilityChanged(false) }
                 }
+        } else {
+            content
+        }
     }
 }
 

@@ -613,7 +613,7 @@ final class UnifiedDelegatedTimeline {
 }
 
 /// One delegated turn or standalone scoped event, rendered at its chronological position.
-struct UnifiedDelegatedTimelineRowView: View {
+struct UnifiedDelegatedTimelineRowView: View, @MainActor Equatable {
     let row: UnifiedDelegatedTimelineRow
     let conversationId: String?
     let scopedHistory: ScopedCloudDialogueHistory
@@ -623,10 +623,45 @@ struct UnifiedDelegatedTimelineRowView: View {
     @State private var actionError: String?
     private let store = MacGatewayStore.shared
 
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row &&
+            lhs.conversationId == rhs.conversationId &&
+            lhs.scopedHistory === rhs.scopedHistory
+    }
+
+    private var rowLayoutSignature: Int {
+        var hasher = Hasher()
+        hasher.combine(row.id)
+        hasher.combine(actionError)
+        switch row {
+        case let .turn(run, attached, _):
+            hasher.combine(run.badge)
+            hasher.combine(run.statusLine)
+            hasher.combine(run.resultText?.utf16.count ?? -1)
+            hasher.combine(run.canStop)
+            hasher.combine(run.canFollowup)
+            hasher.combine(run.isReceiptUnconfirmed)
+            hasher.combine(run.isOutcomeUnknown)
+            hasher.combine(run.pendingApproval?.id)
+            hasher.combine(run.sourceAnnotations.count)
+            hasher.combine(attached.count)
+            for event in attached {
+                hasher.combine(event.id)
+                hasher.combine(event.text.utf16.count)
+            }
+        case let .event(event, _):
+            hasher.combine(event.id)
+            hasher.combine(event.text.utf16.count)
+            hasher.combine(event.outcome)
+        }
+        return hasher.finalize()
+    }
+
     private func scopedRow(_ event: MacGatewayCloudDialogueEvent, store: MacGatewayStore) -> some View {
         ScopedCloudDialogueRow(event: event, store: store, history: scopedHistory, onReply: {
             guard let draft = scopedHistory.replyDraft(for: event, in: MacGatewayDialogueReadScope(store: store, conversationId: conversationId)) else {
                 actionError = macGatewayL("原消息不可用")
+                ChatTimelineRowLayoutInvalidation.markRowDirty(row.id)
                 return
             }
             onQuote(draft)
@@ -640,68 +675,81 @@ struct UnifiedDelegatedTimelineRowView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            switch row {
-            case let .turn(run, attached, animate):
-                let targetSlot = store.slot(for: run.endpointRole)
-                UnifiedDelegatedTimelineTurnView(
-                    run: run,
-                    shouldAnimateResultEntrance: animate,
-                    onRecheckPending: {
-                        performAction { try await targetSlot.recheckPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId).get() }
-                    },
-                    onCancelPending: {
-                        performAction {
-                            guard await targetSlot.cancelPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId) else {
-                                throw MacGatewayError.server(macGatewayL("未能确认取消，请重新核对 \(run.endpointRole.displayName) 状态"))
+        ChatTimelineRowLayout(
+            messageID: row.id,
+            tracksRowInvalidation: true,
+            layoutSignature: rowLayoutSignature
+        ) {
+            VStack(alignment: .leading, spacing: 0) {
+                switch row {
+                case let .turn(run, attached, animate):
+                    let targetSlot = store.slot(for: run.endpointRole)
+                    UnifiedDelegatedTimelineTurnView(
+                        run: run,
+                        shouldAnimateResultEntrance: animate,
+                        onRecheckPending: {
+                            performAction { try await targetSlot.recheckPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId).get() }
+                        },
+                        onCancelPending: {
+                            performAction {
+                                guard await targetSlot.cancelPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId) else {
+                                    throw MacGatewayError.server(macGatewayL("未能确认取消，请重新核对 \(run.endpointRole.displayName) 状态"))
+                                }
                             }
+                        },
+                        onRecheckUnknown: {
+                            if let id = run.workItemId { performAction { _ = try await targetSlot.recheckOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
+                        },
+                        onRetryUnknown: {
+                            if let id = run.workItemId { performAction { _ = try await targetSlot.retryOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
+                        },
+                        onAbandonUnknown: {
+                            if let id = run.workItemId { _ = targetSlot.abandonOutcomeUnknownCloudWorkItem(workItemId: id) }
+                        },
+                        onFollowup: {
+                            if let id = run.workItemId { onFollowup(id, run.endpointRole) }
+                        },
+                        onStop: {
+                            if let id = run.workItemId { performAction { _ = try await targetSlot.stopCloudWorkItem(workItemId: id).get() } }
+                        },
+                        onOpenApproval: {
+                            if let approval = run.pendingApproval { onOpenApproval(approval) }
                         }
-                    },
-                    onRecheckUnknown: {
-                        if let id = run.workItemId { performAction { _ = try await targetSlot.recheckOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
-                    },
-                    onRetryUnknown: {
-                        if let id = run.workItemId { performAction { _ = try await targetSlot.retryOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
-                    },
-                    onAbandonUnknown: {
-                        if let id = run.workItemId { _ = targetSlot.abandonOutcomeUnknownCloudWorkItem(workItemId: id) }
-                    },
-                    onFollowup: {
-                        if let id = run.workItemId { onFollowup(id, run.endpointRole) }
-                    },
-                    onStop: {
-                        if let id = run.workItemId { performAction { _ = try await targetSlot.stopCloudWorkItem(workItemId: id).get() } }
-                    },
-                    onOpenApproval: {
-                        if let approval = run.pendingApproval { onOpenApproval(approval) }
+                    )
+                    // The delegated turn already presents this request's own prompt.
+                    ForEach(attached, id: \.timelineOrigin) { event in
+                        scopedRow(event, store: targetSlot)
+                            .padding(.vertical, 6)
                     }
-                )
-                // The delegated turn already presents this request's own prompt.
-                ForEach(attached, id: \.timelineOrigin) { event in
-                    scopedRow(event, store: targetSlot)
+                case let .event(event, _):
+                    scopedRow(event, store: store.slot(for: .cloud))
                         .padding(.vertical, 6)
                 }
-            case let .event(event, _):
-                scopedRow(event, store: store.slot(for: .cloud))
-                    .padding(.vertical, 6)
+                if let actionError {
+                    Text(verbatim: actionError)
+                        .font(.caption)
+                        .foregroundStyle(MacDelegationSemanticInk.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 8)
+                }
             }
-            if let actionError {
-                Text(verbatim: actionError)
-                    .font(.caption)
-                    .foregroundStyle(MacDelegationSemanticInk.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 8)
-            }
+            .environment(\.markdownLayoutInvalidationID, row.id)
+            .accessibilityIdentifier("chat.unifiedTimeline.macDelegations")
         }
-        .accessibilityIdentifier("chat.unifiedTimeline.macDelegations")
     }
 
     private func performAction(_ action: @escaping @MainActor () async throws -> Void) {
-        actionError = nil
+        if actionError != nil {
+            actionError = nil
+            ChatTimelineRowLayoutInvalidation.markRowDirty(row.id)
+        }
         Task { @MainActor in
             do { try await action() }
-            catch { actionError = error.localizedDescription }
+            catch {
+                actionError = error.localizedDescription
+                ChatTimelineRowLayoutInvalidation.markRowDirty(row.id)
+            }
         }
     }
 }

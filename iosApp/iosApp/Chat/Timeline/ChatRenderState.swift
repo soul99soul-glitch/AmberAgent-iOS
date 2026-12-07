@@ -4,17 +4,92 @@ import Shared
 import ChatLayout
 import Combine
 
+/// Bounded MainActor cache bridging already-built `ChatMessageContentIdentity` (and its
+/// bridged `cachedParts`) from `ChatTimelineUpdates` / `NativeTimelineProjectionCache` /
+/// `ChatLiveTailModel` directly to `MessageBubbleView`, eliminating redundant KMP
+/// `message.parts` bridging per stream delta without modifying `ChatTimelineRows`.
+@MainActor
+final class ChatPreparedMessageIdentityCache {
+    static let shared = ChatPreparedMessageIdentityCache()
+
+    private struct Entry {
+        weak var message: UIMessage?
+        let identity: ChatMessageContentIdentity
+        let metadataEpoch: UInt64
+    }
+
+    private var entries: [ObjectIdentifier: Entry] = [:]
+    private var order: [ObjectIdentifier] = []
+    private static let capacity = 320
+
+    func store(_ identity: ChatMessageContentIdentity) {
+        let key = ObjectIdentifier(identity.message)
+        let epoch = ChatTimelineUpdates.partMetadataMutationEpoch
+        if entries[key] == nil {
+            order.append(key)
+            if order.count > Self.capacity {
+                let evicted = order.removeFirst()
+                entries.removeValue(forKey: evicted)
+            }
+        }
+        entries[key] = Entry(message: identity.message, identity: identity, metadataEpoch: epoch)
+    }
+
+    func existingIdentity(for message: UIMessage) -> ChatMessageContentIdentity? {
+        let key = ObjectIdentifier(message)
+        guard let entry = entries[key],
+              entry.message === message else {
+            return nil
+        }
+        if entry.metadataEpoch == ChatTimelineUpdates.partMetadataMutationEpoch {
+            return entry.identity
+        }
+        if entry.identity.matches(message) {
+            entries[key] = Entry(
+                message: message,
+                identity: entry.identity,
+                metadataEpoch: ChatTimelineUpdates.partMetadataMutationEpoch
+            )
+            return entry.identity
+        }
+        entries.removeValue(forKey: key)
+        return nil
+    }
+
+    func identity(for message: UIMessage, index: Int? = nil) -> ChatMessageContentIdentity {
+        if let existing = existingIdentity(for: message) {
+            return existing
+        }
+        let built = ChatMessageContentIdentity(message, index: index)
+        store(built)
+        return built
+    }
+
+    func removeAll() {
+        entries.removeAll(keepingCapacity: true)
+        order.removeAll(keepingCapacity: true)
+    }
+}
+
 final class ChatLiveTailModel: ObservableObject {
     let objectWillChange = ObservableObjectPublisher()
     private(set) var message: UIMessage
+    private(set) var contentIdentity: ChatMessageContentIdentity?
     private(set) var displayTexts: [Int: String]
     private(set) var isGenerationActive: Bool
     private(set) var renderState: ChatRenderState
     private(set) var revision: Int = 0
     private var lastSourceRevision: Int?
 
-    init(message: UIMessage, isGenerationActive: Bool, renderState: ChatRenderState, displayTexts: [Int: String]? = nil) {
+    init(
+        message: UIMessage,
+        isGenerationActive: Bool,
+        renderState: ChatRenderState,
+        displayTexts: [Int: String]? = nil,
+        contentIdentity: ChatMessageContentIdentity? = nil
+    ) {
         self.message = message
+        self.contentIdentity = contentIdentity
         self.displayTexts = displayTexts ?? IOSSubAgentOutputProjection.unpreparedDisplayTexts(in: message)
         self.isGenerationActive = isGenerationActive
         self.renderState = renderState
@@ -25,7 +100,8 @@ final class ChatLiveTailModel: ObservableObject {
         isGenerationActive: Bool,
         renderState: ChatRenderState,
         sourceRevision: Int? = nil,
-        displayTexts: [Int: String]? = nil
+        displayTexts: [Int: String]? = nil,
+        contentIdentity: ChatMessageContentIdentity? = nil
     ) {
         if let sourceRevision,
            sourceRevision == lastSourceRevision,
@@ -43,6 +119,9 @@ final class ChatLiveTailModel: ObservableObject {
         objectWillChange.send()
         self.displayTexts = displayTexts ?? IOSSubAgentOutputProjection.unpreparedDisplayTexts(in: message)
         self.message = message
+        if let contentIdentity {
+            self.contentIdentity = contentIdentity
+        }
         self.isGenerationActive = isGenerationActive
         self.renderState = renderState
         lastSourceRevision = sourceRevision

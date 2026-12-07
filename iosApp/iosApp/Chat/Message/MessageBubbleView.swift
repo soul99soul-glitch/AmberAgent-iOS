@@ -37,8 +37,7 @@ private struct LocalMessageInteractions: View {
     @Environment(\.chatAgentReactionBotEmoji) private var specialistBotEmoji
 
     var body: some View {
-        let _ = store?.revision
-        if let conversationID, let metadata = store?.metadata(for: messageID, in: conversationID) {
+        if let conversationID, let metadata = store?.observedMetadata(for: messageID, in: conversationID) {
             if showsQuote {
                 if let reply = metadata.replyTo {
                     CloudReplyToReferenceCard(replyTo: reply) { navigation?.openLoadedReply(reply) ?? false }
@@ -179,12 +178,13 @@ struct MessageBubbleView: View {
             actionBox.completionFeedback = completionFeedback
         }()
         let prefs = renderPreferences
+        let resolvedIdentity = ChatPreparedMessageIdentityCache.shared.identity(for: message, index: messageIndex)
         MessageBubbleEquatableContent(
             message: message,
             displayTexts: displayTexts,
             voiceCallCard: voiceCallCard,
             crossDeviceCard: crossDeviceCard,
-            contentIdentity: ChatMessageContentIdentity(message, index: messageIndex),
+            contentIdentity: resolvedIdentity,
             messageIndex: messageIndex,
             isAssistantContinuation: isAssistantContinuation,
             variantInfo: variantInfo,
@@ -555,8 +555,11 @@ private struct MessageBubbleStatefulContent: View {
     @State private var toolDetailTarget: ToolDetailTarget?
     @State private var taskStepCache = ChatTaskToolStepCache()
     @State private var outerLayoutTracker = MessageBubbleOuterLayoutTracker()
+    @State private var resultCardLayoutRevision: UInt64 = 0
     @Environment(\.chatTimelineGrowth) private var timelineGrowth
     @AccessibilityFocusState private var focusedGeneratedImageToolCallID: String?
+
+    private var cachedParts: [UIMessagePart] { contentIdentity.cachedParts }
 
     private var onRegenerate: () -> Void { actions.onRegenerate }
     private var onRequestEdit: (String) -> Void { actions.onRequestEdit }
@@ -610,7 +613,7 @@ private struct MessageBubbleStatefulContent: View {
     }
 
     private var hasNonTextVisibleAssistantParts: Bool {
-        message.parts.contains { part in
+        cachedParts.contains { part in
             if part is UIMessagePart.Text || part is UIMessagePart.Reasoning { return false }
             if let tool = part as? UIMessagePart.Tool {
                 return ChatTaskStreamGrouping.isMediaBearing(tool)
@@ -648,7 +651,7 @@ private struct MessageBubbleStatefulContent: View {
             messageID: messageHexID,
             canUseGraphHost: timelineGrowth != nil && !isUser && !isSubAgentResult,
             hasOuterMediaOrNonTextParts: hasOuterMediaOrNonTextParts,
-            parts: message.parts,
+            parts: cachedParts,
             isLiveStreaming: isLiveStream,
             miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices,
             displayTextProvider: { part, index in displayText(for: part, at: index) },
@@ -675,7 +678,7 @@ private struct MessageBubbleStatefulContent: View {
     ) -> Set<Int> {
         guard !isUser, !isSubAgentResult, isLiveStream else { return [] }
         var matched: Set<Int> = []
-        for (index, part) in message.parts.enumerated() {
+        for (index, part) in cachedParts.enumerated() {
             if let textPart = part as? UIMessagePart.Text,
                !textPart.text.isEmpty,
                IOSMiniAppChatMessageFactory.mightContainMiniApp(textPart.text) {
@@ -686,7 +689,7 @@ private struct MessageBubbleStatefulContent: View {
     }
 
     var body: some View {
-        let messageHexID = message.id.toHexDashString()
+        let messageHexID = ChatMessageProjector.messageId(for: message)
         let isSubAgentResult = ChatMessageProjector.isSubAgentResult(message)
         let isLiveStream = isGenerating && isLastMessage
         let miniAppStreamingTextPartIndices = computeMiniAppStreamingTextPartIndices(
@@ -711,7 +714,7 @@ private struct MessageBubbleStatefulContent: View {
                 ChatSubAgentResultCard(
                     sender: IosMailboxMessageBridge.shared.sender(message: message) ?? "subagent",
                     displayText: stripAssistantBubbleSplitMarkers(
-                        text: message.parts.enumerated().compactMap { index, part in
+                        text: cachedParts.enumerated().compactMap { index, part in
                             guard let text = part as? UIMessagePart.Text else { return nil }
                             return displayText(for: text, at: index)
                         }.joined(separator: "\n\n")
@@ -720,9 +723,21 @@ private struct MessageBubbleStatefulContent: View {
                 )
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else if let crossDeviceCard {
-                IOSCrossDeviceCardView(card: crossDeviceCard)
+                let cardView = IOSCrossDeviceCardView(card: crossDeviceCard)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contextMenu { messageActions }
+                if crossDeviceCard.kind == .result {
+                    cardView
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { oldHeight, newHeight in
+                            if oldHeight > 0, abs(newHeight - oldHeight) > 0.5 {
+                                ChatTimelineRowLayoutInvalidation.markRowDirty(messageHexID)
+                                resultCardLayoutRevision &+= 1
+                            }
+                        }
+                        .accessibilityValue(resultCardLayoutRevision == .max ? " " : "")
+                } else {
+                    cardView
+                }
             } else if let voiceCallCard {
                 VoiceCallSummaryCardView(
                     card: voiceCallCard,
@@ -796,9 +811,12 @@ private struct MessageBubbleStatefulContent: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: awaitingSegmentedFirstBlock ? 0 : nil, alignment: .top)
                 .opacity(awaitingSegmentedFirstBlock ? 0 : 1)
-                // Only clip to bounds while collapsed at height 0 awaiting the first segmented block;
-                // never clip the 8pt upward entrance slide once visible (and keep view identity stable).
-                .clipShape(Rectangle().inset(by: awaitingSegmentedFirstBlock ? 0 : -24))
+                // Only attach clipShape on active/last rows that can await the first segmented block;
+                // finalized historical bubbles avoid persistent offscreen clip masks altogether.
+                .modifier(ChatSegmentedCollapseClipModifier(
+                    awaitingSegmentedFirstBlock: awaitingSegmentedFirstBlock,
+                    isLiveOrLast: isLiveStream || isLastMessage
+                ))
                 .allowsHitTesting(!awaitingSegmentedFirstBlock)
                 .accessibilityHidden(awaitingSegmentedFirstBlock)
                 .contextMenu { messageActions }
@@ -806,7 +824,7 @@ private struct MessageBubbleStatefulContent: View {
         }
         .onChange(of: imageAccessibilityFocusToolCallID) { _, toolCallID in
             guard let toolCallID,
-                  message.parts.contains(where: { part in
+                  cachedParts.contains(where: { part in
                     guard let tool = part as? UIMessagePart.Tool else { return false }
                     return tool.toolName == "generate_image" && tool.toolCallId == toolCallID
                   }) else { return }
@@ -979,7 +997,7 @@ private struct MessageBubbleStatefulContent: View {
                 } label: {
                     Label("重新生成", systemImage: "arrow.clockwise")
                 }
-                if assistantArtifactText != nil {
+                if hasVisibleAssistantText {
                     Button {
                         saveAssistantMessageToWorkspace()
                     } label: {
@@ -1007,20 +1025,8 @@ private struct MessageBubbleStatefulContent: View {
         } label: {
             Label("复制", systemImage: "doc.on.doc")
         }
-        if !VoiceCallRuntimeRegistry.shared.hasActiveCall && !(isGenerating && isLastMessage && !isUser) {
-            let currentMessageId = ChatMessageProjector.messageId(for: message)
-            let isSpeakingThis = IOSTTSPlayer.shared.isSpeaking && IOSTTSPlayer.shared.speakingMessageId == currentMessageId
-            Button {
-                IOSTTSPlayer.shared.toggleSpeakMessage(
-                    messageId: currentMessageId,
-                    text: MessageBubbleView.copyText(for: message)
-                )
-            } label: {
-                Label(
-                    isSpeakingThis ? "停止朗读" : "朗读",
-                    systemImage: isSpeakingThis ? "stop.circle" : "speaker.wave.2"
-                )
-            }
+        if !(isGenerating && isLastMessage && !isUser) {
+            MessageBubbleSpeakContextMenuButton(message: message)
         }
         // contextMenu 的内容在每次 body 求值时构建；文本只在点击时取，避免流式期间逐帧拼全文。
         // 正在流式生成的消息不提供分享：内容未完成，也避免每个 chunk 多构建菜单项。
@@ -1185,15 +1191,15 @@ private struct MessageBubbleStatefulContent: View {
                                 sourceMessageID: messageHexID,
                                 sourceTextPartIndex: partIndex
                             )
-                            .onGeometryChange(for: Bool.self) { proxy in
-                                waitsForContent && proxy.size.height > 0.5
-                            } action: { hasContent in
-                                guard hasContent else { return }
-                                readiness.markCardReady(entranceKey)
-                                if isSegmented {
-                                    readiness.markReady(messageID: messageHexID)
+                            .modifier(ChatBubbleContentReadinessModifier(
+                                waitsForContent: waitsForContent,
+                                onReady: {
+                                    readiness.markCardReady(entranceKey)
+                                    if isSegmented {
+                                        readiness.markReady(messageID: messageHexID)
+                                    }
                                 }
-                            }
+                            ))
                         }
                         .chatLiveEntrance(
                             key: entranceKey,
@@ -1219,7 +1225,7 @@ private struct MessageBubbleStatefulContent: View {
         miniAppStreamingTextPartIndices: Set<Int>
     ) -> some View {
         let messageID = ChatMessageProjector.messageId(for: message)
-        let currentTools = message.parts.compactMap { $0 as? UIMessagePart.Tool } +
+        let currentTools = cachedParts.compactMap { $0 as? UIMessagePart.Tool } +
             (assistantTurn?.progress?.tools ?? [])
         let _ = taskStepCache.prepare(
             tools: currentTools,
@@ -1244,13 +1250,12 @@ private struct MessageBubbleStatefulContent: View {
                 } else {
                     // 逐字平滑吐字：上游 delta 成块到达，直接整块上屏会一次撑高多行，
                     // 观感是「黑框先跳、文字后亮」。按帧小步推进让折行自然逐行上推。
-                    let messageHexID = message.id.toHexDashString()
                     let isSourceComplete = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: IOSIntelligentUITerminal.completedKey) == "completed"
                     let sanitizedText = displayText(for: textPart, at: partIndex)
                     assistantTextBubblesView(
                         sanitizedText: sanitizedText,
                         partIndex: partIndex,
-                        messageHexID: messageHexID,
+                        messageHexID: messageID,
                         isSourceComplete: isSourceComplete
                     )
                 }
@@ -1301,7 +1306,7 @@ private struct MessageBubbleStatefulContent: View {
         .animation(
             reduceMotion ? nil : .easeInOut(duration: 0.28),
             value: Self.partsAnimationKey(
-                for: message.parts,
+                for: cachedParts,
                 isLiveStream: isLiveStream,
                 miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
             )
@@ -1411,7 +1416,9 @@ private struct MessageBubbleStatefulContent: View {
         isLiveStream: Bool,
         miniAppStreamingTextPartIndices: Set<Int>
     ) -> some View {
-        ForEach(Array(message.parts.enumerated()), id: \.offset) { partIndex, part in
+        let parts = cachedParts
+        let messageHexID = ChatMessageProjector.messageId(for: message)
+        ForEach(Array(parts.enumerated()), id: \.offset) { partIndex, part in
             if let textPart = part as? UIMessagePart.Text, !textPart.text.isEmpty {
                 if isUser {
                     // 气泡现在是内容尺寸(已移除其内部的 300pt 框),contextMenu 的高亮平台贴合气泡。
@@ -1437,7 +1444,6 @@ private struct MessageBubbleStatefulContent: View {
                 } else {
                     // 逐字平滑吐字：上游 delta 成块到达，直接整块上屏会一次撑高多行，
                     // 观感是「黑框先跳、文字后亮」。按帧小步推进让折行自然逐行上推。
-                    let messageHexID = message.id.toHexDashString()
                     let isSourceComplete = IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: IOSIntelligentUITerminal.completedKey) == "completed"
                     let sanitizedText = displayText(for: textPart, at: partIndex)
                     assistantTextBubblesView(
@@ -1450,8 +1456,8 @@ private struct MessageBubbleStatefulContent: View {
             } else if part is UIMessagePart.Reasoning {
                 EmptyView()
             } else if part is UIMessagePart.Image {
-                if partIndex == 0 || !(message.parts[partIndex - 1] is UIMessagePart.Image) {
-                    let images = message.parts[partIndex...].prefix { $0 is UIMessagePart.Image }
+                if partIndex == 0 || !(parts[partIndex - 1] is UIMessagePart.Image) {
+                    let images = parts[partIndex...].prefix { $0 is UIMessagePart.Image }
                     ChatMediaGallery(items: images.enumerated().compactMap { offset, part in
                         guard let image = part as? UIMessagePart.Image else { return nil }
                         return .image(image, id: "\(message.id):image:\(partIndex + offset)")
@@ -1554,7 +1560,7 @@ private struct MessageBubbleStatefulContent: View {
         .animation(
             reduceMotion ? nil : .easeInOut(duration: 0.28),
             value: Self.partsAnimationKey(
-                for: message.parts,
+                for: parts,
                 isLiveStream: isLiveStream,
                 miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
             )
@@ -1596,12 +1602,25 @@ private struct MessageBubbleStatefulContent: View {
     private var thinkingEntranceKey: String { "\(message.id):thinking" }
 
     private func reasoningEntranceKey(partIndex: Int) -> String {
-        let firstReasoningIndex = Self.firstVisibleReasoningIndex(in: message.parts)
+        let firstReasoningIndex = Self.firstVisibleReasoningIndex(in: cachedParts)
         return partIndex == firstReasoningIndex ? thinkingEntranceKey : "\(message.id):reasoning:\(partIndex)"
     }
 
     private var hasVisibleAssistantContent: Bool {
-        Self.hasVisibleAssistantContent(in: message.parts)
+        Self.hasVisibleAssistantContent(in: cachedParts)
+    }
+
+    /// O(1) non-allocating visibility check used by `.contextMenu` instead of building
+    /// `assistantArtifactText` on every bubble body evaluation.
+    private var hasVisibleAssistantText: Bool {
+        guard !isUser else { return false }
+        return cachedParts.contains { part in
+            guard let textPart = part as? UIMessagePart.Text else { return false }
+            let raw = textPart.text
+            guard raw.contains(where: { !$0.isWhitespace }) else { return false }
+            if !raw.utf8.contains(0x3C) { return true }
+            return stripAssistantBubbleSplitMarkers(text: raw).contains(where: { !$0.isWhitespace })
+        }
     }
 
     static func shouldRenderReasoningCard(_ reasoning: UIMessagePart.Reasoning) -> Bool {
@@ -1629,14 +1648,14 @@ private struct MessageBubbleStatefulContent: View {
     }
 
     private var nonEmptyTextPartCount: Int {
-        message.parts.reduce(0) { count, part in
+        cachedParts.reduce(0) { count, part in
             guard let text = part as? UIMessagePart.Text, !text.text.isEmpty else { return count }
             return count + 1
         }
     }
 
     private func toolPart(toolCallId: String) -> UIMessagePart.Tool? {
-        message.parts.lazy
+        cachedParts.lazy
             .compactMap { $0 as? UIMessagePart.Tool }
             .first { $0.toolCallId == toolCallId }
     }
@@ -1680,7 +1699,7 @@ private struct MessageBubbleStatefulContent: View {
 
     private var assistantArtifactText: String? {
         guard !isUser else { return nil }
-        let text = message.parts.compactMap { part -> String? in
+        let text = cachedParts.compactMap { part -> String? in
             guard let textPart = part as? UIMessagePart.Text else { return nil }
             let cleaned = stripAssistantBubbleSplitMarkers(text: textPart.text)
             let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1764,6 +1783,87 @@ private struct ChatSegmentedHeaderEntranceModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content.chatLiveEntrance(key: key, isLive: enabled)
+    }
+}
+
+/// Keeps finalized historical bubbles free of persistent `.clipShape` masks while preserving
+/// exact view identity for active/last bubbles that transition out of `awaitingSegmentedFirstBlock`.
+private struct ChatSegmentedCollapseClipModifier: ViewModifier {
+    let awaitingSegmentedFirstBlock: Bool
+    let isLiveOrLast: Bool
+    @State private var needsClipHost: Bool
+
+    init(awaitingSegmentedFirstBlock: Bool, isLiveOrLast: Bool) {
+        self.awaitingSegmentedFirstBlock = awaitingSegmentedFirstBlock
+        self.isLiveOrLast = isLiveOrLast
+        _needsClipHost = State(initialValue: awaitingSegmentedFirstBlock || isLiveOrLast)
+    }
+
+    func body(content: Content) -> some View {
+        if needsClipHost || awaitingSegmentedFirstBlock {
+            content
+                .clipShape(Rectangle().inset(by: awaitingSegmentedFirstBlock ? 0 : -24))
+                .onChange(of: awaitingSegmentedFirstBlock) { _, awaiting in
+                    if awaiting && !needsClipHost { needsClipHost = true }
+                }
+        } else {
+            content
+        }
+    }
+}
+
+/// Keeps finalized historical bubbles free of `.onGeometryChange` while latching live/segmented
+/// bubbles onto a stable observer branch for `616bac5e` fade-in readiness.
+private struct ChatBubbleContentReadinessModifier: ViewModifier {
+    let waitsForContent: Bool
+    let onReady: () -> Void
+    @State private var needsObserverHost: Bool
+
+    init(waitsForContent: Bool, onReady: @escaping () -> Void) {
+        self.waitsForContent = waitsForContent
+        self.onReady = onReady
+        _needsObserverHost = State(initialValue: waitsForContent)
+    }
+
+    func body(content: Content) -> some View {
+        if needsObserverHost || waitsForContent {
+            content
+                .onGeometryChange(for: Bool.self) { proxy in
+                    waitsForContent && proxy.size.height > 0.5
+                } action: { hasContent in
+                    guard hasContent else { return }
+                    onReady()
+                }
+                .onChange(of: waitsForContent) { _, waiting in
+                    if waiting && !needsObserverHost { needsObserverHost = true }
+                }
+        } else {
+            content
+        }
+    }
+}
+
+/// Isolated context-menu leaf so historical message bubbles never subscribe to
+/// `IOSTTSPlayer.shared` or `VoiceCallRuntimeRegistry.shared`.
+private struct MessageBubbleSpeakContextMenuButton: View {
+    let message: UIMessage
+
+    var body: some View {
+        if !VoiceCallRuntimeRegistry.shared.hasActiveCall {
+            let currentMessageId = ChatMessageProjector.messageId(for: message)
+            let isSpeakingThis = IOSTTSPlayer.shared.isSpeaking && IOSTTSPlayer.shared.speakingMessageId == currentMessageId
+            Button {
+                IOSTTSPlayer.shared.toggleSpeakMessage(
+                    messageId: currentMessageId,
+                    text: MessageBubbleView.copyText(for: message)
+                )
+            } label: {
+                Label(
+                    isSpeakingThis ? "停止朗读" : "朗读",
+                    systemImage: isSpeakingThis ? "stop.circle" : "speaker.wave.2"
+                )
+            }
+        }
     }
 }
 

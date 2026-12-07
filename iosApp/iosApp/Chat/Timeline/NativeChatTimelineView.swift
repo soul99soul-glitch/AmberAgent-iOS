@@ -12,6 +12,9 @@ struct NativeChatTimelineView: View {
     static var onTurnStageAnchorFrameForTesting: ((CGRect) -> Void)?
     #endif
 
+    /// Stage 1 first-screen progressive mount window (~2 screens high) for <40ms initial layout.
+    static let initialViewportPageSize = 12
+    /// Stage 2 full history page size backfilled seamlessly after first frame commit.
     static let historyPageSize = 60
     var signal: ChatMessageUpdateSignal
     var timelineUpdates: ChatTimelineUpdates? = nil
@@ -20,6 +23,7 @@ struct NativeChatTimelineView: View {
     var liveTaskTailIDs: Set<String> = []
     var usesIndependentTasks = false
     var activity: ChatTimelineActivity? = nil
+    var activitySource: ChatTimelineActivityBox? = nil
     var isLoading: Bool
     var isRecognizingImages: Bool
     var contextCompactState: ChatContextCompactState
@@ -106,6 +110,7 @@ struct NativeChatTimelineView: View {
     @State private var historyRevealAnchor: HistoryRevealAnchor?
     @State private var historyBoundaryIDs: Set<String> = []
     @State private var laidOutHistoryFirstMessageID: String?
+    @State private var progressiveBackfill = NativeTimelineProgressiveBackfillController()
     @State private var expandedPhoneToolGroupIDs = ChatPhoneToolGroupExpansionStore.shared.expandedIDs
     @State private var phoneToolGroupToggleHandler = ChatPhoneToolGroupToggleHandler()
     private var fontScale: Double { IOSChatRenderPreferences.shared.fontScale }
@@ -174,7 +179,7 @@ struct NativeChatTimelineView: View {
                                                           locale: locale.identifier)
         let delegatedRows = delegatedTimeline.rows(in: delegatedScope)
         let hiddenThrough = !delegatedRows.isEmpty && startIndex > 0
-            ? ChatContextSnapshot.date(from: messages[startIndex - 1].createdAt) : nil
+            ? projectionCache.createdAtDate(for: messages[startIndex - 1]) : nil
         let placement = NativeTimelineDelegatedPlacement(entries: projection.entries, sortedRows: delegatedRows, after: hiddenThrough)
         let inlineApprovalIDs: Set<String> = !presentsInlineApprovals || isUnderlyingSheetPresented ? [] : Set(projection.entries.compactMap { entry in
             guard let card = entry.crossDeviceCard, card.kind == .approval, card.status == .pending else { return nil }
@@ -183,8 +188,9 @@ struct NativeChatTimelineView: View {
         let firstLocalEntryID = placement.leading.isEmpty ? projection.entries.first?.id : nil
         let firstHistoryMessageEntry = projection.entries.first(where: { $0.kind == .message })
         let historyLoadTriggerID = startIndex > 0 ? firstHistoryMessageEntry?.id : nil
-        let hasActivityAnchor = activity.map { status in
-            projection.entries.contains { $0.messageId == status.anchorMessageID }
+        let activityAnchorID = activity?.anchorMessageID ?? activitySource?.anchorMessageID
+        let hasActivityAnchor = activityAnchorID.map { anchorID in
+            projection.entries.contains { $0.messageId == anchorID }
         } ?? true
         let entryContext = EntryRenderContext(
             turnStageAnchorID: effectiveStage?.anchorMessageID,
@@ -230,7 +236,10 @@ struct NativeChatTimelineView: View {
         }()
         let historyChunks = chunkSplitIndex > 0 ? Array(allChunks[..<chunkSplitIndex]) : []
         let activeChunks = chunkSplitIndex < allChunks.count ? Array(allChunks[chunkSplitIndex...]) : []
-        let historyActivity: ChatTimelineActivity? = activity.flatMap { value in
+        let historyContainsActivityAnchor = activityAnchorID.map { anchorID in
+            historyChunks.contains(where: { $0.messageIDs.contains(anchorID) })
+        } ?? false
+        let staticHistoryActivity: ChatTimelineActivity? = activity.flatMap { value in
             historyChunks.contains(where: { $0.messageIDs.contains(value.anchorMessageID) }) ? value : nil
         }
         let historySectionMeta = historyChunks.isEmpty
@@ -242,7 +251,7 @@ struct NativeChatTimelineView: View {
                 display: displaySettingSignature,
                 generative: generativeUiSettingSignature,
                 turnStageAnchorID: entryContext.turnStageAnchorID,
-                historyActivity: historyActivity,
+                historyActivity: staticHistoryActivity,
                 placement: placement
             )
         ScrollViewReader { historyScrollProxy in
@@ -262,50 +271,90 @@ struct NativeChatTimelineView: View {
                         // keeps the existing live-tail and bottom-follow geometry stable.
                         ForEach(placement.leading, content: delegatedRowView)
                         if let historySectionMeta {
-                            ChatTimelineHistorySectionView(
-                                chunks: historyChunks,
-                                orderedMessageIDs: historySectionMeta.orderedMessageIDs,
-                                sectionSignature: historySectionMeta.signature,
-                                tracksSectionInvalidation: historySectionMeta.tracksSectionInvalidation,
+                            if historyContainsActivityAnchor && activity == nil && activitySource != nil {
+                                ChatTimelineHistorySectionActivityHost(
+                                    chunks: historyChunks,
+                                    orderedMessageIDs: historySectionMeta.orderedMessageIDs,
+                                    baseSectionSignature: historySectionMeta.signature,
+                                    tracksSectionInvalidation: historySectionMeta.tracksSectionInvalidation,
+                                    staticActivity: nil,
+                                    activitySource: activitySource,
+                                    firstEntryID: firstLocalEntryID,
+                                    historyLoadTriggerID: historyLoadTriggerID,
+                                    historyBoundaryIDs: historyBoundaryIDs,
+                                    hasActivityAnchor: hasActivityAnchor,
+                                    contextCompactState: contextCompactState,
+                                    callbacks: chunkCallbacks,
+                                    delegatedAfterEntry: historySectionMeta.delegatedAfterEntry,
+                                    presentationSignatureForChunk: { chunk, resolvedActivity in
+                                        chunkPresentationSignature(
+                                            chunk,
+                                            firstEntryID: firstLocalEntryID,
+                                            historyLoadTriggerID: historyLoadTriggerID,
+                                            display: displaySettingSignature,
+                                            generative: generativeUiSettingSignature,
+                                            turnStageAnchorID: entryContext.turnStageAnchorID,
+                                            activity: resolvedActivity
+                                        )
+                                    },
+                                    delegatedRowView: delegatedRowView,
+                                    entryView: { entryView($0, context: entryContext) }
+                                )
+                            } else {
+                                ChatTimelineHistorySectionView(
+                                    chunks: historyChunks,
+                                    orderedMessageIDs: historySectionMeta.orderedMessageIDs,
+                                    sectionSignature: historySectionMeta.signature,
+                                    tracksSectionInvalidation: historySectionMeta.tracksSectionInvalidation,
+                                    firstEntryID: firstLocalEntryID,
+                                    historyLoadTriggerID: historyLoadTriggerID,
+                                    historyBoundaryIDs: historyBoundaryIDs,
+                                    activity: staticHistoryActivity,
+                                    hasActivityAnchor: hasActivityAnchor,
+                                    contextCompactState: contextCompactState,
+                                    callbacks: chunkCallbacks,
+                                    delegatedAfterEntry: historySectionMeta.delegatedAfterEntry,
+                                    presentationSignatureForChunk: { chunk in
+                                        chunkPresentationSignature(
+                                            chunk,
+                                            firstEntryID: firstLocalEntryID,
+                                            historyLoadTriggerID: historyLoadTriggerID,
+                                            display: displaySettingSignature,
+                                            generative: generativeUiSettingSignature,
+                                            turnStageAnchorID: entryContext.turnStageAnchorID,
+                                            activity: staticHistoryActivity
+                                        )
+                                    },
+                                    delegatedRowView: delegatedRowView,
+                                    entryView: { entryView($0, context: entryContext) }
+                                ).equatable()
+                            }
+                        }
+                        ForEach(activeChunks) { chunk in
+                            let basePresentationSig = chunkPresentationSignature(
+                                chunk,
+                                firstEntryID: firstLocalEntryID,
+                                historyLoadTriggerID: historyLoadTriggerID,
+                                display: displaySettingSignature,
+                                generative: generativeUiSettingSignature,
+                                turnStageAnchorID: entryContext.turnStageAnchorID,
+                                activity: nil
+                            )
+                            ChatTimelineActiveChunkHost(
+                                chunk: chunk,
+                                staticActivity: activity,
+                                activitySource: activitySource,
+                                hasActivityAnchor: hasActivityAnchor,
+                                basePresentationSignature: basePresentationSig,
                                 firstEntryID: firstLocalEntryID,
                                 historyLoadTriggerID: historyLoadTriggerID,
                                 historyBoundaryIDs: historyBoundaryIDs,
-                                activity: historyActivity,
-                                hasActivityAnchor: hasActivityAnchor,
                                 contextCompactState: contextCompactState,
                                 callbacks: chunkCallbacks,
-                                delegatedAfterEntry: historySectionMeta.delegatedAfterEntry,
-                                presentationSignatureForChunk: { chunk in
-                                    chunkPresentationSignature(
-                                        chunk,
-                                        firstEntryID: firstLocalEntryID,
-                                        historyLoadTriggerID: historyLoadTriggerID,
-                                        display: displaySettingSignature,
-                                        generative: generativeUiSettingSignature,
-                                        turnStageAnchorID: entryContext.turnStageAnchorID
-                                    )
-                                },
+                                delegatedAfterEntry: placement.rows(in: chunk),
                                 delegatedRowView: delegatedRowView,
                                 entryView: { entryView($0, context: entryContext) }
-                            ).equatable()
-                        }
-                        ForEach(activeChunks) { chunk in
-                            let chunkActivity = activity.flatMap { value in
-                                chunk.messageIDs.contains(value.anchorMessageID) ||
-                                    (!hasActivityAnchor && chunk.entries.contains { $0.kind == .bottomAnchor }) ? value : nil
-                            }
-                            ChatTimelineChunkView(
-                                chunk: chunk,
-                                presentationSignature: chunkPresentationSignature(chunk, firstEntryID: firstLocalEntryID,
-                                    historyLoadTriggerID: historyLoadTriggerID, display: displaySettingSignature,
-                                    generative: generativeUiSettingSignature, turnStageAnchorID: entryContext.turnStageAnchorID),
-                                firstEntryID: firstLocalEntryID, historyLoadTriggerID: historyLoadTriggerID,
-                                historyBoundaryIDs: historyBoundaryIDs, activity: chunkActivity,
-                                hasActivityAnchor: hasActivityAnchor, contextCompactState: contextCompactState,
-                                callbacks: chunkCallbacks,
-                                delegatedAfterEntry: placement.rows(in: chunk), delegatedRowView: delegatedRowView,
-                                entryView: { entryView($0, context: entryContext) }
-                            ).equatable()
+                            )
                         }
                     }
                     .coordinateSpace(.named(ChatTurnStage.coordinateSpace))
@@ -492,24 +541,26 @@ struct NativeChatTimelineView: View {
                     }
                 }
             }
-            .onScrollGeometryChange(for: ChatSwiftUIScrollGeometry.self) { geo in
-                ChatSwiftUIScrollGeometry(
+            .onScrollGeometryChange(for: QuantizedScrollGeometry.self) { geo in
+                QuantizedScrollGeometry(
                     distanceToBottom: max(0, geo.contentSize.height - geo.visibleRect.maxY),
                     visibleHeight: max(1, geo.visibleRect.height),
                     contentHeight: geo.contentSize.height,
                     topInset: geo.contentInsets.top,
                     bottomInset: geo.contentInsets.bottom
                 )
-            } action: { previousGeometry, geometry in
+            } action: { previousQuantized, quantized in
                 ChatRenderProbe.record("scroll-geometry")
                 if nativeUserScrollActive {
                     ChatRenderProbe.touchScene("scroll", ttlSeconds: 5.0)
                 }
                 ChatRenderProbe.measureUs("us:scroll-geometry") {
+                    let previousGeometry = previousQuantized.representativeGeometry
+                    let geometry = quantized.representativeGeometry
                     let wasAtBottom = viewportState.isAtBottom && !viewportState.followPaused
-                    let viewportDimensionsChanged = previousGeometry.visibleHeight != geometry.visibleHeight ||
-                        previousGeometry.topInset != geometry.topInset ||
-                        previousGeometry.bottomInset != geometry.bottomInset
+                    let viewportDimensionsChanged = previousQuantized.visibleHeightBucket != quantized.visibleHeightBucket ||
+                        previousQuantized.topInsetBucket != quantized.topInsetBucket ||
+                        previousQuantized.bottomInsetBucket != quantized.bottomInsetBucket
                     if isNativeScrollDriverActive && viewportDimensionsChanged {
                         scrollDriver.handleLayoutMetricsChanged()
                     }
@@ -564,6 +615,7 @@ struct NativeChatTimelineView: View {
                 updateRendererMemory(event: signal.event, messages: messages)
                 consumeExternalScrollToBottomTriggerIfNeeded()
                 scrollToMessageAnchorIfAvailable()
+                scheduleProgressiveHistoryBackfillIfNeeded(messages: messages, revision: signal.revision)
             }
             .onChange(of: inlineApprovalIDs) { _, ids in
                 timelineUpdates?.setInlineApprovalRequestIDs(ids, owner: timelineStreamOwner)
@@ -583,6 +635,7 @@ struct NativeChatTimelineView: View {
                 highlightedMessageAnchor = nil
             }
             .onDisappear {
+                progressiveBackfill.cancel()
                 highlightedMessageAnchor = nil
                 isNativeScrollSurfaceVisible = false
                 scrollMotionBox.reset()
@@ -612,7 +665,9 @@ struct NativeChatTimelineView: View {
                     turnStage = pendingStage
                     updateGrowthFollowState()
                 }
+                let latestMessages = messagesProvider()
                 if ChatTurnStagePolicy.resets(on: newSignal.event) {
+                    progressiveBackfill.cancel()
                     turnStage = nil
                     historyRevealAnchor = nil
                     historyBoundaryIDs.removeAll()
@@ -620,8 +675,9 @@ struct NativeChatTimelineView: View {
                     activeTailStartBlockIndex = activeStartBlock
                     historyResetRevision = newSignal.revision
                     updateGrowthFollowState()
+                    scheduleProgressiveHistoryBackfillIfNeeded(messages: latestMessages, revision: newSignal.revision)
                 }
-                updateRendererMemory(event: newSignal.event, messages: messagesProvider())
+                updateRendererMemory(event: newSignal.event, messages: latestMessages)
                 submitNativeScrollIntent(for: newSignal.event, lagAllowance: newSignal.lagAllowance,
                                          startsTurnStage: pendingStage != nil)
                 scrollToMessageAnchorIfAvailable()
@@ -686,15 +742,93 @@ struct NativeChatTimelineView: View {
     }
 
     private func resolvedHistoryStartIndex(messages: [UIMessage]) -> Int {
-        let tailStart = max(0, messages.count - Self.historyPageSize)
+        let initialTailStart = max(0, messages.count - Self.initialViewportPageSize)
         // body evaluates the new messages before onChange commits the reset. Never
         // render the previous window (often 0 from the empty page) for that first frame.
         if historyResetRevision != signal.revision,
            signal.event == .conversationLoaded || signal.event == .conversationSwitched ||
             signal.event == .branchChanged {
-            return tailStart
+            return initialTailStart
         }
-        return min(historyStartIndex ?? tailStart, tailStart)
+        return min(historyStartIndex ?? initialTailStart, initialTailStart)
+    }
+
+    private func scheduleProgressiveHistoryBackfillIfNeeded(messages: [UIMessage], revision: Int) {
+        let currentStart = resolvedHistoryStartIndex(messages: messages)
+        let targetStart = max(0, messages.count - Self.historyPageSize)
+        guard currentStart > targetStart else {
+            progressiveBackfill.cancel()
+            return
+        }
+        let snapshotSlice = UncheckedTimelineSendableBox(Array(messages[targetStart..<currentStart]))
+        let baseIndex = targetStart
+        progressiveBackfill.schedule(revision: revision) { [projectionCache] in
+            // Let Stage 1 (12 messages) commit its first frame cleanly before backfilling.
+            await Task.yield()
+            do {
+                try await Task.sleep(for: .milliseconds(35))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let prewarmedBox = await Task.detached(priority: .utility) { () -> UncheckedTimelineSendableBox<[(ObjectIdentifier, NativeTimelineMessageFacts)]> in
+                let slice = snapshotSlice.value
+                var results: [(ObjectIdentifier, NativeTimelineMessageFacts)] = []
+                results.reserveCapacity(slice.count)
+                for (offset, msg) in slice.enumerated() {
+                    if Task.isCancelled { return UncheckedTimelineSendableBox([]) }
+                    let identity = ChatMessageContentIdentity(msg, index: baseIndex + offset)
+                    let displayTexts = IOSSubAgentOutputProjection.displayTexts(in: msg)
+                    let facts = NativeTimelineMessageFacts(
+                        message: msg,
+                        identity: identity,
+                        displayTexts: displayTexts
+                    )
+                    results.append((ObjectIdentifier(msg), facts))
+                }
+                return UncheckedTimelineSendableBox(results)
+            }.value
+            let prewarmed = prewarmedBox.value
+            guard !Task.isCancelled else { return }
+            // Never interrupt an active user drag or deceleration; wait briefly until idle.
+            var waitAttempts = 0
+            while (nativeUserScrollActive || scrollMotionBox.isScrolling) && waitAttempts < 12 {
+                waitAttempts += 1
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
+            guard !Task.isCancelled,
+                  isNativeScrollSurfaceVisible,
+                  historyResetRevision == revision,
+                  historyRevealAnchor == nil,
+                  scheduledMessageAnchor == nil,
+                  !awaitingMessageAnchorLayout else { return }
+            let liveMessages = messagesProvider()
+            let liveStart = resolvedHistoryStartIndex(messages: liveMessages)
+            let liveTargetStart = max(0, liveMessages.count - Self.historyPageSize)
+            guard liveStart > liveTargetStart else { return }
+            if !prewarmed.isEmpty {
+                projectionCache.installPrewarmedFacts(prewarmed, messages: liveMessages, windowStart: liveTargetStart)
+            }
+            projectionCache.prepareDisplayTexts(messages: liveMessages, from: liveTargetStart, through: liveStart)
+            let keepBottomAnchored = viewportState.isAtBottom && !viewportState.followPaused && !nativeUserScrollActive
+            if !keepBottomAnchored,
+               let firstVisible = liveMessages.dropFirst(liveStart).first(where: ChatMessageProjector.isVisibleInTimeline) {
+                let anchorID = "message-\(ChatMessageProjector.messageId(for: firstVisible))"
+                historyBoundaryIDs.insert(anchorID)
+                historyRevealAnchor = HistoryRevealAnchor(
+                    id: "history-boundary-" + anchorID,
+                    position: .top
+                )
+            }
+            historyStartIndex = liveTargetStart
+            if keepBottomAnchored, isNativeScrollDriverActive, effectiveStageIsNil {
+                scrollDriver.submit(.explicitBottom(source: .button, animated: false, keyboardToken: nil))
+            }
+        }
+    }
+
+    private var effectiveStageIsNil: Bool {
+        turnStage == nil
     }
 
     private func resolvedActiveTailStartBlockIndex(chunks: [NativeTimelineChunk]) -> Int {
@@ -770,10 +904,17 @@ struct NativeChatTimelineView: View {
                 for entry in chunk.entries {
                     if let rows = placement.afterEntry[entry.id] {
                         delegatedAfterEntry[entry.id] = rows
+                        hash.combine(entry.id)
+                        hash.combine(rows.count)
+                        for row in rows {
+                            orderedIDs.append(row.id)
+                            ChatTimelineChunkView<EmptyView, EmptyView>.hashDelegatedRow(row, into: &hash)
+                        }
                     }
                 }
             }
         }
+        _ = hasResultCard
         hash.combine(isGenerationActive && observesGen)
         hash.combine(usesIndependentTasks && observesIndep)
         hash.combine(firstEntryID)
@@ -812,7 +953,7 @@ struct NativeChatTimelineView: View {
         return HistorySectionMeta(
             orderedMessageIDs: orderedIDs,
             signature: hash.finalize(),
-            tracksSectionInvalidation: !hasResultCard && delegatedAfterEntry.isEmpty,
+            tracksSectionInvalidation: true,
             delegatedAfterEntry: delegatedAfterEntry
         )
     }
@@ -829,6 +970,7 @@ struct NativeChatTimelineView: View {
     }
 
     private func loadEarlierMessages(position: UnitPoint = .top) {
+        progressiveBackfill.cancel()
         let messages = messagesProvider()
         let startIndex = resolvedHistoryStartIndex(messages: messages)
         guard startIndex > 0, historyRevealAnchor == nil else { return }
@@ -995,6 +1137,7 @@ struct NativeChatTimelineView: View {
             return true
         }
 
+        progressiveBackfill.cancel()
         historyRevealAnchor = nil
         let currentStart = resolvedHistoryStartIndex(messages: messages)
         let nextStart = min(currentStart, resolved.index)
@@ -1181,7 +1324,8 @@ struct NativeChatTimelineView: View {
 
     private func chunkPresentationSignature(_ chunk: NativeTimelineChunk, firstEntryID: String?,
                                             historyLoadTriggerID: String?, display: Int, generative: Int,
-                                            turnStageAnchorID: String?) -> Int {
+                                            turnStageAnchorID: String?,
+                                            activity: ChatTimelineActivity? = nil) -> Int {
         var hash = Hasher()
         hash.combine(display); hash.combine(generative)
         hash.combine(isGenerationActive && chunk.entries.contains(where: \.observesGenerationState))
@@ -1326,14 +1470,14 @@ struct NativeChatTimelineView: View {
                     }
                 }
                 #endif
-                .onGeometryChange(for: CGFloat?.self) { proxy in
-                    guard messageId == context.turnStageAnchorID else { return nil }
-                    return proxy.frame(in: .named(ChatTurnStage.coordinateSpace)).minY
-                } action: { top in
-                    guard let top, let stage = turnStage, stage.anchorMessageID == messageId,
-                          abs(stage.anchorTopY - top) > 0.5 else { return }
-                    turnStage?.anchorTopY = top
-                }
+                .modifier(ChatTurnStageAnchorObserverModifier(
+                    isAnchor: messageId == context.turnStageAnchorID,
+                    onTopChanged: { top in
+                        guard let stage = turnStage, stage.anchorMessageID == messageId,
+                              abs(stage.anchorTopY - top) > 0.5 else { return }
+                        turnStage?.anchorTopY = top
+                    }
+                ))
                 .transition(entry.phoneToolGroup?.isExpandedMember == true
                     ? .opacity : userMessageInsertionTransition(for: entry))
                 .zIndex(entry.canAnimateInsertion ? 1 : 0)
@@ -1384,6 +1528,7 @@ struct NativeChatTimelineView: View {
             onQuote: { onAction(.quoteScopedCloudMessage($0)) },
             onFollowup: { onUnifiedDelegationFollowup?($0, $1) },
             onOpenApproval: { onUnifiedDelegationOpenApproval?($0) })
+            .equatable()
     }
 
     private func nativeMessageRenderModel(
@@ -1394,12 +1539,13 @@ struct NativeChatTimelineView: View {
         context: EntryRenderContext
     ) -> ChatListMessageRenderModel {
         ChatRenderProbe.measureUsIfSlow("us:row-config", thresholdUs: 500) {
+            let cachedParts = ChatPreparedMessageIdentityCache.shared.identity(for: message, index: index).cachedParts
             let row = ChatMessageRowModel(
                 rowId: messageId,
                 messageId: messageId,
                 message: message,
                 role: entry.role ?? message.role,
-                parts: message.parts,
+                parts: cachedParts,
                 index: index,
                 isLast: entry.isLastMessage,
                 isStreaming: entry.isStreaming,
@@ -1620,7 +1766,8 @@ struct NativeChatTimelineView: View {
         scrollMotionBox.clearDeferredTail()
         model.update(message: message, isGenerationActive: isGenerationActive,
                      renderState: model.renderState, sourceRevision: signal.revision,
-                     displayTexts: projectionCache.displayTexts(for: message))
+                     displayTexts: projectionCache.displayTexts(for: message),
+                     contentIdentity: ChatPreparedMessageIdentityCache.shared.existingIdentity(for: message))
         submitNativeScrollIntent(for: signal.event, lagAllowance: signal.lagAllowance)
         return true
     }
@@ -1943,6 +2090,124 @@ private struct ChatConfigurationNoticeCard: View {
 }
 
 private struct HistoryRevealAnchor { let id: String; let position: UnitPoint }
+
+private struct UncheckedTimelineSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+/// Quantizes continuous 120Hz `onScrollGeometryChange` samples into discrete viewport bands
+/// so scrolling through history only triggers SwiftUI's geometry action on threshold crossings
+/// (at-bottom, near-bottom, LOD far-from-bottom, scrollability, or viewport resize).
+private struct QuantizedScrollGeometry: Equatable {
+    enum DistanceBand: Equatable {
+        case atBottom
+        case nearBottom
+        case midHistory
+        case farFromBottom
+    }
+
+    let distanceBand: DistanceBand
+    let isScrollable: Bool
+    let visibleHeightBucket: Int
+    let topInsetBucket: Int
+    let bottomInsetBucket: Int
+
+    init(
+        distanceToBottom: CGFloat,
+        visibleHeight: CGFloat,
+        contentHeight: CGFloat,
+        topInset: CGFloat,
+        bottomInset: CGFloat
+    ) {
+        let clampedVisible = max(1, visibleHeight)
+        let nearThreshold = max(ChatLayout.bottomStickThreshold, NativeTimelineScrollCore.resumeEpsilon)
+        let lodThreshold = max(
+            ChatLayout.liveRenderingLODMinDistance,
+            clampedVisible * ChatLayout.liveRenderingLODScreenFactor
+        )
+        if distanceToBottom <= ChatLayout.bottomStickThreshold {
+            self.distanceBand = .atBottom
+        } else if distanceToBottom <= nearThreshold {
+            self.distanceBand = .nearBottom
+        } else if distanceToBottom <= lodThreshold {
+            self.distanceBand = .midHistory
+        } else {
+            self.distanceBand = .farFromBottom
+        }
+        self.isScrollable = contentHeight > clampedVisible + ChatLayout.bottomStickThreshold
+        self.visibleHeightBucket = Int((clampedVisible * 2).rounded())
+        self.topInsetBucket = Int((topInset * 2).rounded())
+        self.bottomInsetBucket = Int((bottomInset * 2).rounded())
+    }
+
+    var representativeGeometry: ChatSwiftUIScrollGeometry {
+        let visible = max(1, CGFloat(visibleHeightBucket) / 2)
+        let nearThreshold = max(ChatLayout.bottomStickThreshold, NativeTimelineScrollCore.resumeEpsilon)
+        let lodThreshold = max(
+            ChatLayout.liveRenderingLODMinDistance,
+            visible * ChatLayout.liveRenderingLODScreenFactor
+        )
+        let representativeDistance: CGFloat = switch distanceBand {
+        case .atBottom: 0
+        case .nearBottom: min(nearThreshold, ChatLayout.bottomStickThreshold + 1)
+        case .midHistory: max(nearThreshold + 10, min(lodThreshold, nearThreshold + 50))
+        case .farFromBottom: lodThreshold + 100
+        }
+        let representativeContent = isScrollable
+            ? visible + ChatLayout.bottomStickThreshold + 100
+            : visible
+        return ChatSwiftUIScrollGeometry(
+            distanceToBottom: representativeDistance,
+            visibleHeight: visible,
+            contentHeight: representativeContent,
+            topInset: CGFloat(topInsetBucket) / 2,
+            bottomInset: CGFloat(bottomInsetBucket) / 2
+        )
+    }
+}
+
+@MainActor
+private final class NativeTimelineProgressiveBackfillController {
+    private var task: Task<Void, Never>?
+    private var activeRevision: Int?
+
+    func schedule(revision: Int, operation: @escaping @MainActor () async -> Void) {
+        if activeRevision == revision, task != nil { return }
+        cancel()
+        activeRevision = revision
+        task = Task { @MainActor [weak self] in
+            await operation()
+            if self?.activeRevision == revision {
+                self?.task = nil
+                self?.activeRevision = nil
+            }
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        activeRevision = nil
+    }
+}
+
+private struct ChatTurnStageAnchorObserverModifier: ViewModifier {
+    let isAnchor: Bool
+    let onTopChanged: (CGFloat) -> Void
+
+    func body(content: Content) -> some View {
+        if isAnchor {
+            content.onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.frame(in: .named(ChatTurnStage.coordinateSpace)).minY
+            } action: { top in
+                onTopChanged(top)
+            }
+        } else {
+            content
+        }
+    }
+}
 
 @MainActor
 private final class NativeTimelineScrollPositionController {

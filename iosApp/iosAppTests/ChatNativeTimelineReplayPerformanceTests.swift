@@ -349,5 +349,236 @@ final class ChatNativeTimelineReplayPerformanceTests: ChatNativeTimelineReplayTe
         )
     }
 
+    func testStreamingO1TailFastPathWith240HistoricalMessagesAnd100Deltas() {
+        let updates = ChatTimelineUpdates()
+        let owner = UUID()
+        var consumedCount = 0
+        updates.attach(owner: owner) { _, _ in
+            consumedCount += 1
+            return true
+        }
+        defer { updates.detach(owner: owner) }
+
+        var messages = longConversation(turns: 120) // 240 historical messages
+        let tailID = KotlinUuid.companion.random()
+        var text = "流式正文起始。"
+        messages.append(makeAssistantMessage(id: tailID, text: text, finished: false))
+        updates.publish(.init(revision: 1, reason: .initialLoad), messages: messages)
+        // Simulate a fully expanded 240-message loaded window in projectionCache so worst-case history is tracked.
+        _ = updates.projectionCache.projection(
+            messages: messages,
+            event: .conversationLoaded,
+            sourceRevision: 1,
+            startIndex: 0,
+            configurationIssue: nil,
+            isGenerationActive: true,
+            isLoading: false,
+            isRecognizingImages: false,
+            contextCompactState: .idle,
+            contextCompactBoundaries: [],
+            viewportState: ChatViewportState(),
+            displaySettingSignature: 0,
+            generativeUiSettingSignature: 0,
+            renderStateRevision: 0,
+            reasoningLevelLabel: nil,
+            streamedMessageIDs: [],
+            renderStateStore: ChatRenderStateStore(),
+            variantInfoProvider: { _ in nil }
+        ) { _, _ in 0 }
+        // First delta seeds fast-path tracking.
+        text += "第一段"
+        messages[messages.count - 1] = makeAssistantMessage(id: tailID, text: text, finished: false)
+        _ = updates.publish(.init(revision: 2, reason: .streamDelta), messages: messages)
+
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        let startNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        var structuralPublishes = 0
+        for step in 1...100 {
+            text += "增量片段\(step)。"
+            messages[messages.count - 1] = makeAssistantMessage(id: tailID, text: text, finished: false)
+            if updates.publish(.init(revision: 2 + step, reason: .streamDelta), messages: messages) {
+                structuralPublishes += 1
+            }
+        }
+        let elapsedMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startNs) / 1_000_000.0
+        let fastPathHits = ChatRenderProbe.counts["tail-fastpath:hit"]?.values.reduce(0, +) ?? 0
+        ChatRenderProbe.enabled = false
+        ChatRenderProbe.reset()
+
+        print(String(
+            format: "[PERF-W5-T4-O1-TAIL] history=240 deltas=100 totalCpu=%.3fms perDelta=%.3fms hits=%d structural=%d",
+            elapsedMs, elapsedMs / 100.0, fastPathHits, structuralPublishes
+        ))
+
+        XCTAssertEqual(structuralPublishes, 0, "100 次流式 delta 必须全部命中 O(1) 尾行快路径")
+        XCTAssertEqual(fastPathHits, 100)
+        XCTAssertGreaterThanOrEqual(consumedCount, 100)
+        XCTAssertNotNil(
+            ChatPreparedMessageIdentityCache.shared.existingIdentity(for: messages[messages.count - 1]),
+            "尾行快路径必须透传已构建的 ChatMessageContentIdentity（含 cachedParts）"
+        )
+        XCTAssertLessThan(elapsedMs, 80.0, "240 历史 + 100 次 O(1) delta 总 CPU 应远低于 80ms")
+    }
+
+    func testHistorySectionCachesHeightWithCrossDeviceResultCardDuringStreaming() {
+        let resultCard = ChatCrossDeviceCardMetadata.makeMessage(for: .init(
+            kind: .result,
+            cardId: "perf-result-\(UUID().uuidString)",
+            sourceDeviceId: "mac",
+            sourceDeviceName: "Mac mini",
+            title: "远端构建结果",
+            status: .done,
+            createdAt: 1,
+            payload: .init(summary: "构建成功，共耗时 12 秒。", detailText: "详细输出内容第一行\n详细输出内容第二行\n详细输出内容第三行\n详细输出内容第四行")
+        ))
+        let resultID = resultCard.id.toHexDashString()
+        let historyPrefix = longConversation(turns: 8)
+        let firstHistoryID = historyPrefix[0].id.toHexDashString()
+        let assistantID = KotlinUuid.companion.random()
+        var text = "正在继续整理当前回复。"
+
+        let fixture = makeFixture(exclusiveWindow: true) { model in
+            model.currentConversationID = UUID().uuidString
+            model.messages = historyPrefix + [resultCard] + longConversation(turns: 6) + [
+                makeUserMessage("继续下一轮"),
+                makeAssistantMessage(id: assistantID, text: text, finished: false)
+            ]
+            model.isGenerationActive = true
+            model.send(.initialLoad)
+        }
+        defer {
+            ChatRenderProbe.enabled = false
+            ChatRenderProbe.reset()
+            fixture.tearDown()
+        }
+
+        XCTAssertTrue(pumpUntil(timeout: 5) { fixture.model.latestViewport.isAtBottom })
+        // Wait for progressive backfill and initial layout to settle completely.
+        pump(seconds: 0.4)
+        // First delta establishes live tail model.
+        text += "首段增量。"
+        fixture.model.messages[fixture.model.messages.count - 1] = makeAssistantMessage(
+            id: assistantID, text: text, finished: false
+        )
+        fixture.model.send(.streamDelta)
+        pump(seconds: 0.25)
+
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        for step in 1...15 {
+            text += "流式追加第 \(step) 句，验证历史跨端卡不击穿整段布局缓存。"
+            fixture.model.messages[fixture.model.messages.count - 1] = makeAssistantMessage(
+                id: assistantID, text: text, finished: false
+            )
+            fixture.model.send(.streamDelta)
+            pump(seconds: 0.03)
+        }
+        pump(seconds: 0.1)
+        let measures = ChatRenderProbe.counts["layout-measure"] ?? [:]
+        let resultCardMeasures = measures[resultID] ?? 0
+        let earlyHistoryMeasures = measures[firstHistoryID] ?? 0
+        ChatRenderProbe.enabled = false
+        ChatRenderProbe.reset()
+
+        print("[PERF-W5-T4-HISTORY-CACHE] resultCardMeasures=\(resultCardMeasures) earlyHistoryMeasures=\(earlyHistoryMeasures)")
+        XCTAssertEqual(resultCardMeasures, 0, "含跨端结果卡的 history-section 在流式期间不得被反复整段重测")
+        XCTAssertEqual(earlyHistoryMeasures, 0, "历史区常规行在流式期间应完全命中 Chunk/Section 高度缓存")
+    }
+
+    func testTwoStageProgressiveInitialWindowMounts12ThenBackfillsTo60() {
+        let totalHistory = longConversation(turns: 60) // 120 messages
+        let expectedStage1Start = totalHistory.count - NativeChatTimelineView.initialViewportPageSize
+        let expectedStage2Start = totalHistory.count - NativeChatTimelineView.historyPageSize
+
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        let fixture = makeFixture(exclusiveWindow: true) { model in
+            model.messages = totalHistory
+            model.send(.initialLoad)
+        }
+        defer {
+            ChatRenderProbe.enabled = false
+            ChatRenderProbe.reset()
+            fixture.tearDown()
+        }
+
+        let cache = fixture.model.timelineUpdates.projectionCache
+        let stage1Start = cache.cachedLoadedStartIndex
+        let stage1MountedRows = (ChatRenderProbe.counts["row"] ?? [:]).count
+        ChatRenderProbe.enabled = false
+        ChatRenderProbe.reset()
+
+        XCTAssertEqual(
+            stage1Start,
+            expectedStage1Start,
+            "首帧应先挂载 initialViewportPageSize=\(NativeChatTimelineView.initialViewportPageSize) 条消息"
+        )
+        XCTAssertLessThanOrEqual(
+            stage1MountedRows,
+            NativeChatTimelineView.initialViewportPageSize,
+            "首帧同步挂载行数不得超过 initialViewportPageSize"
+        )
+
+        let backfilled = pumpUntil(timeout: 4.0) {
+            cache.cachedLoadedStartIndex == expectedStage2Start
+        }
+        print("[PERF-W5-T4-STAGE-WINDOW] total=\(totalHistory.count) stage1Start=\(stage1Start ?? -1) stage1Mounted=\(stage1MountedRows) stage2Start=\(cache.cachedLoadedStartIndex ?? -1) atBottom=\(fixture.model.latestViewport.isAtBottom)")
+        XCTAssertTrue(backfilled, "首帧提交后应无缝向前补齐至 historyPageSize=\(NativeChatTimelineView.historyPageSize)")
+        XCTAssertTrue(
+            pumpUntil(timeout: 3.0) { fixture.model.latestViewport.isAtBottom },
+            "两阶段渐进窗口补齐后必须保持贴底不跳动"
+        )
+    }
+
+    func testTargetedInteractionStoreAndFastLargeDataURLArtifactDedup() {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("w5-t4-reactions-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("interactions.json")
+        let store = IOSMessageInteractionStore(fileURL: fileURL)
+
+        nonisolated(unsafe) var msgAChanged = false
+        nonisolated(unsafe) var msgBChanged = false
+        _ = withObservationTracking {
+            store.observedMetadata(for: "msg-a", in: "conv-1")
+        } onChange: {
+            msgAChanged = true
+        }
+        _ = withObservationTracking {
+            store.observedMetadata(for: "msg-b", in: "conv-1")
+        } onChange: {
+            msgBChanged = true
+        }
+
+        store.toggleLocalUserReaction(emoji: "👍", for: "msg-a", in: "conv-1")
+        XCTAssertTrue(msgAChanged, "修改 msg-a 反应时 msg-a 必须收到失效通知")
+        XCTAssertFalse(msgBChanged, "修改 msg-a 反应时不得向无关历史气泡 msg-b 广播失效")
+
+        // Verify immediate reload still observes persisted state via flusher handoff.
+        let reloaded = IOSMessageInteractionStore(fileURL: fileURL)
+        XCTAssertEqual(reloaded.metadata(for: "msg-a", in: "conv-1").reactions["user"]?.emoji, "👍")
+
+        // Verify huge data: URLs avoid full-byte SHA256 on main thread.
+        let hugePayload = "data:image/png;base64," + String(repeating: "A", count: 1_500_000)
+        let imageMsg = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Image(url: hugePayload, metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let startNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let index = ConversationArtifactIndex.make(from: [imageMsg])
+        let elapsedMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startNs) / 1_000_000.0
+        print(String(format: "[PERF-W5-T4-DATA-URL] bytes=%d elapsed=%.3fms images=%d", hugePayload.utf8.count, elapsedMs, index.images.count))
+        XCTAssertEqual(index.images.count, 1)
+        XCTAssertLessThan(elapsedMs, 25.0, "1.5MB data URL 去重键不得做全字节 SHA256")
+    }
+
 
 }

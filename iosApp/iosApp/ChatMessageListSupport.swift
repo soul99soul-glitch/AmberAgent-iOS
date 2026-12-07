@@ -235,10 +235,46 @@ enum ChatLiveEntranceStateMachine {
     }
 }
 
+/// Thin outer gate that avoids attaching `@Environment(\.scenePhase)`, `@Environment(\.accessibilityReduceMotion)`,
+/// or render-effect layers on finalized historical rows (`isLive == false`), while latching live/armed rows
+/// onto `ChatActiveLiveEntranceModifier` so their structural view identity stays stable when `isLive` flips false.
+private struct ChatLiveEntranceModifier: ViewModifier {
+    let key: String
+    let isLive: Bool
+    let ready: Bool
+    let onStart: (() -> Void)?
+    @State private var needsActiveHost: Bool
+
+    init(key: String, isLive: Bool, ready: Bool, onStart: (() -> Void)?) {
+        self.key = key
+        self.isLive = isLive
+        self.ready = ready
+        self.onStart = onStart
+        _needsActiveHost = State(initialValue: isLive && !ChatLiveEntranceRegistry.hasRevealed(key))
+    }
+
+    func body(content: Content) -> some View {
+        if needsActiveHost || isLive {
+            content
+                .modifier(ChatActiveLiveEntranceModifier(
+                    key: key,
+                    isLive: isLive,
+                    ready: ready,
+                    onStart: onStart
+                ))
+                .onChange(of: isLive) { _, nowLive in
+                    if nowLive && !needsActiveHost { needsActiveHost = true }
+                }
+        } else {
+            content
+        }
+    }
+}
+
 /// 流式过程中新出现的元素（助手气泡、分段标题、工具胶囊、云端主对话入场）统一克制高级入场：
 /// 柔和淡入 + 轻微上浮 + 极轻阻尼缩放（只用 opacity/offset/scaleEffect，不改变布局高度）。
 /// 等待显示帧后起播，起播后不因 `isLive` 翻 `false` 硬截断；历史与已播 key 直接终态呈现。
-private struct ChatLiveEntranceModifier: ViewModifier {
+private struct ChatActiveLiveEntranceModifier: ViewModifier {
     private static let pendingReadinessTimeoutNanoseconds: UInt64 = 450_000_000
 
     let key: String
@@ -508,14 +544,16 @@ enum ChatUserSendEntranceGate {
 /// iMessage-style trailing user bubble entrance (`opacity: 0 → 1`, `scale: 0.94 → 1.0` anchored at
 /// `.bottomTrailing`, `offsetY: 12 → 0`). Uses render-only effects so row measurement, bottom
 /// pinning, and composer spacing remain untouched, and degrades to a short opacity fade on Reduce Motion.
+/// Finalized historical user bubbles bypass `@Environment(\.scenePhase)` and animation modifiers completely.
 struct ChatUserSendEntranceModifier: ViewModifier {
     let key: String?
+    @State private var needsActiveHost: Bool
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var trackedKey: String?
-    @State private var animatedProgress: CGFloat?
-    @State private var frameToken: MarkdownEntranceFrameScheduler.Token?
+    init(key: String?) {
+        self.key = key
+        let armed = key.map { ChatUserSendEntranceGate.wasArmedRecently($0) } ?? false
+        _needsActiveHost = State(initialValue: armed)
+    }
 
     static func metrics(
         progress: CGFloat,
@@ -532,13 +570,32 @@ struct ChatUserSendEntranceModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
+        let armedNow = key.map { ChatUserSendEntranceGate.wasArmedRecently($0) } ?? false
+        if needsActiveHost || armedNow {
+            content.modifier(ChatActiveUserSendEntranceModifier(key: key))
+        } else {
+            content
+        }
+    }
+}
+
+private struct ChatActiveUserSendEntranceModifier: ViewModifier {
+    let key: String?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var trackedKey: String?
+    @State private var animatedProgress: CGFloat?
+    @State private var frameToken: MarkdownEntranceFrameScheduler.Token?
+
+    func body(content: Content) -> some View {
         let effectiveProgress: CGFloat = {
             if trackedKey == key, let animatedProgress {
                 return animatedProgress
             }
             return ChatUserSendEntranceGate.initialProgress(for: key)
         }()
-        let current = Self.metrics(progress: effectiveProgress, reduceMotion: reduceMotion)
+        let current = ChatUserSendEntranceModifier.metrics(progress: effectiveProgress, reduceMotion: reduceMotion)
         content
             .opacity(current.opacity)
             .scaleEffect(current.scale, anchor: .bottomTrailing)

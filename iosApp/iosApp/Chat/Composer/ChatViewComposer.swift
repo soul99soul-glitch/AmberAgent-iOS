@@ -594,6 +594,7 @@ extension ChatView {
                                         viewModel: viewModel,
                                         isPresented: popoverBinding(for: .context),
                                         jevSummaryRunId: jevSummaryRunId,
+                                        isVisible: showsComposerMeta,
                                         onOpen: { toggleComposerPanel(.context) }
                                     )
                                 }

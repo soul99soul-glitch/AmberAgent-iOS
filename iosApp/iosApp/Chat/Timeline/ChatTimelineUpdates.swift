@@ -7,6 +7,15 @@ import Shared
 /// SwiftUI. This owner itself is not observable; only structuralSignal is observed.
 @MainActor
 final class ChatTimelineUpdates {
+    /// Monotonic epoch bumped whenever any part metadata is mutated in place on an existing
+    /// `UIMessage`. While unchanged during plain-text streaming deltas, `canUpdateOnlyTail`
+    /// skips O(N_loaded × parts) KMP metadata bridging across historical messages in O(1).
+    private(set) static var partMetadataMutationEpoch: UInt64 = 0
+
+    static func notePartMetadataMutated() {
+        partMetadataMutationEpoch &+= 1
+    }
+
     let signals = PassthroughSubject<ChatMessageUpdateSignal, Never>()
     let inlineApprovalRequestIDs = CurrentValueSubject<Set<String>, Never>([])
     let projectionCache = NativeTimelineProjectionCache()
@@ -14,6 +23,7 @@ final class ChatTimelineUpdates {
     private(set) var latestSignal = ChatMessageUpdateSignal()
     private var trackedMessages: [UIMessage] = []
     private var loadedIdentitiesByObjectID: [ObjectIdentifier: ChatMessageContentIdentity] = [:]
+    private var verifiedMetadataEpoch: UInt64 = ChatTimelineUpdates.partMetadataMutationEpoch
     private var lastTailIdentity: ChatMessageContentIdentity?
     private var canBypassNextStreamDelta = false
     private var tailHasBodyText = false
@@ -65,20 +75,26 @@ final class ChatTimelineUpdates {
                 ChatRenderProbe.record("tail-fastpath:fail-no-prev-identity")
                 structuralMessages = messages
                 updateTrackedIdentities(for: messages)
-                tailHasBodyText = Self.hasBodyText(tail)
+                tailHasBodyText = Self.hasBodyText(parts: tail.parts)
                 canBypassNextStreamDelta = Self.canPrepareStreamBypass(for: tail)
                 lastTailIdentity = canBypassNextStreamDelta ? loadedIdentitiesByObjectID[ObjectIdentifier(tail)] : nil
                 return true
             }
-            if canUpdateOnlyTail(messages, previousTailIdentity: previousTailIdentity) {
+            if let tailParts = canUpdateOnlyTail(messages, previousTailIdentity: previousTailIdentity) {
+                let nextTailIdentity = ChatMessageContentIdentity(
+                    tail,
+                    index: messages.count - 1,
+                    bridgedParts: tailParts
+                )
+                ChatPreparedMessageIdentityCache.shared.store(nextTailIdentity)
                 // The identity check above also validates history and mutable metadata.
                 // Only this replaced tail needs new display facts before the live consumer runs.
-                projectionCache.prepareTailDisplayTexts(tail, replacing: previousTailIdentity.message)
+                projectionCache.prepareTailDisplayTexts(
+                    tail,
+                    replacing: previousTailIdentity.message,
+                    identity: nextTailIdentity
+                )
                 if consume?(tail, signal) == true {
-                    let nextTailIdentity = ChatMessageContentIdentity(
-                        reusingMetadataFrom: previousTailIdentity,
-                        message: tail
-                    )
                     trackedMessages[trackedMessages.count - 1] = tail
                     loadedIdentitiesByObjectID.removeValue(forKey: ObjectIdentifier(previousTailIdentity.message))
                     loadedIdentitiesByObjectID[ObjectIdentifier(tail)] = nextTailIdentity
@@ -90,8 +106,9 @@ final class ChatTimelineUpdates {
             }
             structuralMessages = messages
             updateTrackedIdentities(for: messages)
-            tailHasBodyText = Self.hasBodyText(tail)
-            canBypassNextStreamDelta = Self.canPrepareStreamBypass(for: tail)
+            let latestTailParts = loadedIdentitiesByObjectID[ObjectIdentifier(tail)]?.cachedParts ?? tail.parts
+            tailHasBodyText = Self.hasBodyText(parts: latestTailParts)
+            canBypassNextStreamDelta = Self.canPrepareStreamBypass(for: tail, parts: latestTailParts)
             lastTailIdentity = canBypassNextStreamDelta ? loadedIdentitiesByObjectID[ObjectIdentifier(tail)] : nil
             return true
         }
@@ -99,108 +116,126 @@ final class ChatTimelineUpdates {
         switch signal.event {
         case .conversationLoaded, .conversationSwitched, .branchChanged:
             resetsWindow = true
-            projectionCache.prepareDisplayTextsForWindowReset(messages: messages)
+            projectionCache.prepareDisplayTextsForWindowReset(
+                messages: messages,
+                windowSize: NativeChatTimelineView.initialViewportPageSize
+            )
         default:
             resetsWindow = false
             projectionCache.prepareDisplayTexts(messages: messages)
         }
         structuralMessages = messages
-        if let tail = messages.last, Self.canPrepareStreamBypass(for: tail) {
+        if let tail = messages.last,
+           let tailParts = (projectionCache.preparedIdentity(for: tail)?.cachedParts ?? tail.parts) as [UIMessagePart]?,
+           Self.canPrepareStreamBypass(for: tail, parts: tailParts) {
             updateTrackedIdentities(for: messages, resetsWindow: resetsWindow)
-            tailHasBodyText = Self.hasBodyText(tail)
+            tailHasBodyText = Self.hasBodyText(parts: tailParts)
             canBypassNextStreamDelta = true
             lastTailIdentity = loadedIdentitiesByObjectID[ObjectIdentifier(tail)]
         } else {
             trackedMessages = messages
             loadedIdentitiesByObjectID.removeAll(keepingCapacity: true)
+            verifiedMetadataEpoch = Self.partMetadataMutationEpoch
             lastTailIdentity = nil
-            tailHasBodyText = messages.last.map(Self.hasBodyText) ?? false
+            tailHasBodyText = messages.last.map { Self.hasBodyText(parts: $0.parts) } ?? false
             canBypassNextStreamDelta = false
         }
         return true
     }
 
-    private static func canPrepareStreamBypass(for tail: UIMessage) -> Bool {
+    private static func canPrepareStreamBypass(for tail: UIMessage, parts: [UIMessagePart]? = nil) -> Bool {
         guard tail.role == MessageRole.assistant, tail.finishedAt == nil else { return false }
-        return tail.parts.contains { $0 is UIMessagePart.Text || $0 is UIMessagePart.Reasoning }
+        let resolvedParts = parts ?? tail.parts
+        return resolvedParts.contains { $0 is UIMessagePart.Text || $0 is UIMessagePart.Reasoning }
     }
 
     private func metadataCheckStartIndex(for count: Int) -> Int {
         let upper = max(0, count - 1)
         guard let cachedStart = projectionCache.cachedLoadedStartIndex else {
-            return max(0, count - NativeChatTimelineView.historyPageSize)
+            return max(0, count - NativeChatTimelineView.initialViewportPageSize)
         }
         return min(max(0, cachedStart), upper)
     }
 
     private func updateTrackedIdentities(for messages: [UIMessage], resetsWindow: Bool = false) {
+        let currentEpoch = Self.partMetadataMutationEpoch
         let metadataCheckStart = resetsWindow
-            ? max(0, messages.count - NativeChatTimelineView.historyPageSize)
+            ? max(0, messages.count - NativeChatTimelineView.initialViewportPageSize)
             : metadataCheckStartIndex(for: messages.count)
+        let epochUnchanged = verifiedMetadataEpoch == currentEpoch
         var nextLoaded: [ObjectIdentifier: ChatMessageContentIdentity] = [:]
         nextLoaded.reserveCapacity(max(0, messages.count - metadataCheckStart))
         for index in metadataCheckStart ..< messages.count {
             let message = messages[index]
             let key = ObjectIdentifier(message)
-            if let existing = loadedIdentitiesByObjectID[key], existing.matches(message) {
+            if let existing = loadedIdentitiesByObjectID[key],
+               epochUnchanged || existing.matches(message) {
                 nextLoaded[key] = existing
+                ChatPreparedMessageIdentityCache.shared.store(existing)
             } else if let prepared = projectionCache.preparedIdentity(for: message) {
                 nextLoaded[key] = prepared
+                ChatPreparedMessageIdentityCache.shared.store(prepared)
             } else {
-                nextLoaded[key] = ChatMessageContentIdentity(message)
+                let built = ChatMessageContentIdentity(message, index: index)
+                nextLoaded[key] = built
+                ChatPreparedMessageIdentityCache.shared.store(built)
             }
         }
         trackedMessages = messages
         loadedIdentitiesByObjectID = nextLoaded
+        verifiedMetadataEpoch = currentEpoch
     }
 
+    /// Returns the single bridged `[UIMessagePart]` array of the updated tail message when the
+    /// O(1) live-tail fast path applies, or `nil` when a structural publication is required.
     private func canUpdateOnlyTail(
         _ messages: [UIMessage],
         previousTailIdentity: ChatMessageContentIdentity
-    ) -> Bool {
+    ) -> [UIMessagePart]? {
         let previous = previousTailIdentity.message
         guard trackedMessages.count == messages.count else {
             ChatRenderProbe.record("tail-fastpath:fail-count")
-            return false
+            return nil
         }
         guard let current = messages.last else {
             ChatRenderProbe.record("tail-fastpath:fail-no-current")
-            return false
+            return nil
         }
         guard previous.id == current.id else {
             ChatRenderProbe.record("tail-fastpath:fail-id")
-            return false
+            return nil
         }
         guard current.role == .assistant else {
             ChatRenderProbe.record("tail-fastpath:fail-role")
-            return false
+            return nil
         }
         guard (previous.finishedAt == nil) == (current.finishedAt == nil) else {
             ChatRenderProbe.record("tail-fastpath:fail-finishedAt")
-            return false
+            return nil
         }
-        guard previous.parts.count == current.parts.count else {
+        let previousParts = previousTailIdentity.cachedParts
+        let currentParts = current.parts
+        guard previousParts.count == currentParts.count else {
             ChatRenderProbe.record("tail-fastpath:fail-parts-count")
-            return false
+            return nil
         }
         guard previous.annotations == current.annotations else {
             ChatRenderProbe.record("tail-fastpath:fail-annotations")
-            return false
+            return nil
         }
         guard previous.modelId == current.modelId, previous.translation == current.translation else {
             ChatRenderProbe.record("tail-fastpath:fail-model-or-translation")
-            return false
+            return nil
         }
-        guard tailHasBodyText == Self.hasBodyText(current) else {
+        guard tailHasBodyText == Self.hasBodyText(parts: currentParts) else {
             ChatRenderProbe.record("tail-fastpath:fail-tailHasBodyText")
-            return false
+            return nil
         }
-        guard previousTailIdentity.hasSameMetadata(as: current.parts) else {
+        guard previousTailIdentity.hasSameMetadata(as: currentParts) else {
             ChatRenderProbe.record("tail-fastpath:fail-metadata")
-            return false
+            return nil
         }
         let historyCount = max(0, messages.count - 1)
-        let metadataCheckStart = metadataCheckStartIndex(for: messages.count)
         let prefixMatched = trackedMessages.withUnsafeBufferPointer { srcBuf in
             messages.withUnsafeBufferPointer { msgBuf in
                 for index in 0..<historyCount {
@@ -213,17 +248,21 @@ final class ChatTimelineUpdates {
         }
         guard prefixMatched else {
             ChatRenderProbe.record("tail-fastpath:fail-history-match")
-            return false
+            return nil
         }
-        for index in metadataCheckStart..<historyCount {
-            let message = messages[index]
-            guard let identity = loadedIdentitiesByObjectID[ObjectIdentifier(message)],
-                  identity.matches(message) else {
-                ChatRenderProbe.record("tail-fastpath:fail-history-match")
-                return false
+        if verifiedMetadataEpoch != Self.partMetadataMutationEpoch {
+            let metadataCheckStart = metadataCheckStartIndex(for: messages.count)
+            for index in metadataCheckStart..<historyCount {
+                let message = messages[index]
+                guard let identity = loadedIdentitiesByObjectID[ObjectIdentifier(message)],
+                      identity.matches(message) else {
+                    ChatRenderProbe.record("tail-fastpath:fail-history-match")
+                    return nil
+                }
             }
+            verifiedMetadataEpoch = Self.partMetadataMutationEpoch
         }
-        let partsMatch = zip(previous.parts, current.parts).allSatisfy { old, new in
+        let partsMatch = zip(previousParts, currentParts).allSatisfy { old, new in
             if old is UIMessagePart.Text, new is UIMessagePart.Text { return true }
             if let old = old as? UIMessagePart.Reasoning, let new = new as? UIMessagePart.Reasoning {
                 return (old.finishedAt == nil) == (new.finishedAt == nil)
@@ -232,13 +271,13 @@ final class ChatTimelineUpdates {
         }
         guard partsMatch else {
             ChatRenderProbe.record("tail-fastpath:fail-parts-identity")
-            return false
+            return nil
         }
         ChatRenderProbe.record("tail-fastpath:hit")
-        return true
+        return currentParts
     }
 
-    private static func hasBodyText(_ message: UIMessage) -> Bool {
-        message.parts.contains { ($0 as? UIMessagePart.Text)?.text.contains { !$0.isWhitespace } == true }
+    private static func hasBodyText(parts: [UIMessagePart]) -> Bool {
+        parts.contains { ($0 as? UIMessagePart.Text)?.text.contains { !$0.isWhitespace } == true }
     }
 }

@@ -39,11 +39,13 @@ struct ChatView: View {
     @State var composerInputController = ComposerInputController()
     @State var chatListSummary = ChatListSummarySnapshot()
     @State var liveSummaryState = ChatLiveSummaryState()
+    @State var timelineActivityBox = ChatTimelineActivityBox()
     @State var summaryHistoryCache = ChatListSummaryHistoryCache()
     @State var taskCountCache = ChatTaskCountCache()
     @State var artifactShelf = ChatArtifactShelfBox()
     /// 产物架索引的正文图片与生成式 UI 解析缓存；引用类型，命中与淘汰不触发视图刷新。
     @State var artifactContentCache = ConversationArtifactContentCache()
+    @State var artifactIndexController = ChatArtifactIndexTaskController()
     @State var artifactShelfDismissRevision = 0
     @State var failureNoticeToken = 0
     @State var showsTaskFailure = false
@@ -670,6 +672,7 @@ struct ChatView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onDisappear {
+            artifactIndexController.cancel()
             personalContextPicker.cancelActiveRequest()
             SpecialistBotStore.shared.clearActiveViewedConversation(currentConversationIdString)
         }
@@ -756,13 +759,16 @@ struct ChatView: View {
             ChatViewSignalObservers(
                 viewModel: viewModel,
                 onArtifactSignal: { signal in
-                    refreshArtifactShelf(reason: signal.reason)
+                    refreshArtifactShelf(reason: signal.reason, messageRevision: signal.revision)
                 },
                 onRunActivityChange: {
                     refreshChatListSummary()
                     syncIslandPresentation()
                 }
             )
+            ChatTimelineActivityObserver(activityBox: timelineActivityBox) {
+                currentTimelineActivity
+            }
         }
         .onChange(of: sharedSettings.revision) { _, _ in
             handleSharedSettingsRevisionChange()
@@ -899,6 +905,7 @@ struct ChatView: View {
         composerState.localPendingReplyTo = nil
         composerState.scopedCloudReply = nil
         _ = composerState.takeUnifiedMacTarget()
+        artifactIndexController.cancel()
         activeMacApprovalCard = nil
         requestedMessageAnchor = nil
         islandHoldToken &+= 1
@@ -1442,7 +1449,6 @@ struct ChatView: View {
     private var messageList: some View {
         let _ = artifactPinHandler.action = pinArtifactSnippet
         return ChatTimelineSignalHost(viewModel: viewModel, onSignalChange: handleMessageUpdateSignal) { signal in
-            let timelineActivity = currentTimelineActivity
             NativeChatTimelineView(
                 signal: signal,
                 timelineUpdates: viewModel.timelineUpdates,
@@ -1450,7 +1456,8 @@ struct ChatView: View {
                 isGenerationActive: viewModel.isGenerationActive,
                 liveTaskTailIDs: viewModel.currentRun.state.liveTaskTailMessageIds,
                 usesIndependentTasks: !viewModel.activeTaskRunIdsForCurrentConversation.isEmpty,
-                activity: timelineActivity,
+                activity: nil,
+                activitySource: timelineActivityBox,
                 isLoading: viewModel.isLoading,
                 isRecognizingImages: viewModel.isRecognizingImages,
                 contextCompactState: viewModel.contextCompactState,

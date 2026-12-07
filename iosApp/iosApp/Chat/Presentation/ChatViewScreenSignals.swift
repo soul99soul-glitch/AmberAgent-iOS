@@ -4,24 +4,83 @@ import UIKit
 import UniformTypeIdentifiers
 import PhotosUI
 
+private struct UncheckedArtifactSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+@MainActor
+final class ChatArtifactIndexTaskController {
+    private var activeTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+
+    func schedule(
+        conversationID: String?,
+        messageRevision: Int,
+        messages: [UIMessage],
+        widgetSettings: IOSGenerativeWidgetSettings,
+        contentCache: ConversationArtifactContentCache,
+        isForegroundRunning: Bool,
+        allowArrival: Bool,
+        onResult: @escaping @MainActor (ConversationArtifactIndex, String?, Int, Bool, Bool) -> Void
+    ) {
+        activeTask?.cancel()
+        generation &+= 1
+        let token = generation
+        let snapshotMessages = UncheckedArtifactSendableBox(messages)
+        activeTask = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
+            let items = UncheckedArtifactSendableBox(ChatRenderProbe.measureUsIfSlow("us:artifact-index", thresholdUs: 1_000) {
+                ConversationArtifactIndex.make(
+                    from: snapshotMessages.value,
+                    widgetSettings: widgetSettings,
+                    contentCache: contentCache
+                )
+            })
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.generation == token else { return }
+                self.activeTask = nil
+                onResult(items.value, conversationID, messageRevision, isForegroundRunning, allowArrival)
+            }
+        }
+    }
+
+    func cancel() {
+        generation &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+    }
+}
+
 extension ChatView {
 
-    func refreshArtifactShelf(reason: ChatMessageUpdateReason) {
+    func refreshArtifactShelf(reason: ChatMessageUpdateReason, messageRevision: Int? = nil) {
         let isReload = reason == .initialLoad || reason == .conversationSwitch || reason == .branchChange
             || reason == .settingsRefresh
-        let items = ChatRenderProbe.measureUsIfSlow("us:artifact-index", thresholdUs: 1_000) {
-            ConversationArtifactIndex.make(
-                from: viewModel.messages,
-                widgetSettings: IOSGenerativeWidgetSettings(sharedSettings.agentRuntime.generativeUi),
-                contentCache: artifactContentCache
+        let conversationID = currentConversationIdString
+        let revision = messageRevision ?? viewModel.artifactUpdateSignal.revision
+        let isForegroundRunning = scenePhase == .active && viewModel.artifactUpdateWasRunning
+        let widgetSettings = IOSGenerativeWidgetSettings(sharedSettings.agentRuntime.generativeUi)
+        let messages = viewModel.messages
+        artifactIndexController.schedule(
+            conversationID: conversationID,
+            messageRevision: revision,
+            messages: messages,
+            widgetSettings: widgetSettings,
+            contentCache: artifactContentCache,
+            isForegroundRunning: isForegroundRunning,
+            allowArrival: !isReload
+        ) { items, targetConversationID, targetRevision, wasForegroundRunning, allowArrival in
+            guard currentConversationIdString == targetConversationID,
+                  targetRevision >= viewModel.artifactUpdateSignal.revision else { return }
+            artifactShelf.update(
+                items,
+                conversationID: targetConversationID,
+                isForegroundRunning: wasForegroundRunning,
+                allowArrival: allowArrival
             )
         }
-        artifactShelf.update(
-            items,
-            conversationID: currentConversationIdString,
-            isForegroundRunning: scenePhase == .active && viewModel.artifactUpdateWasRunning,
-            allowArrival: !isReload
-        )
     }
 
     static func resolvedIsAtEmptyEpisodeBoundary(

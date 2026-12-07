@@ -42,15 +42,62 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
         hash.combine(presentationSignature)
         hash.combine(hasActivityAnchor)
         hash.combine(delegatedAfterEntry.count)
+        if !delegatedAfterEntry.isEmpty {
+            for entry in chunk.entries {
+                guard let rows = delegatedAfterEntry[entry.id] else { continue }
+                hash.combine(entry.id)
+                hash.combine(rows.count)
+                for row in rows {
+                    Self.hashDelegatedRow(row, into: &hash)
+                }
+            }
+        }
         return hash.finalize()
+    }
+
+    private var trackedRowIDs: [String] {
+        guard !delegatedAfterEntry.isEmpty else { return chunk.orderedMessageIDs }
+        var ids = chunk.orderedMessageIDs
+        for entry in chunk.entries {
+            if let rows = delegatedAfterEntry[entry.id] {
+                for row in rows { ids.append(row.id) }
+            }
+        }
+        return ids
+    }
+
+    static func hashDelegatedRow(_ row: UnifiedDelegatedTimelineRow, into hasher: inout Hasher) {
+        hasher.combine(row.id)
+        switch row {
+        case let .turn(run, attached, _):
+            hasher.combine(run.badge)
+            hasher.combine(run.statusLine)
+            hasher.combine(run.resultText?.utf16.count ?? -1)
+            hasher.combine(run.canStop)
+            hasher.combine(run.canFollowup)
+            hasher.combine(run.isReceiptUnconfirmed)
+            hasher.combine(run.isOutcomeUnknown)
+            hasher.combine(run.pendingApproval?.id)
+            hasher.combine(run.sourceAnnotations.count)
+            hasher.combine(attached.count)
+            for event in attached {
+                hasher.combine(event.id)
+                hasher.combine(event.text.utf16.count)
+                hasher.combine(event.outcome)
+            }
+        case let .event(event, _):
+            hasher.combine(event.id)
+            hasher.combine(event.text.utf16.count)
+            hasher.combine(event.outcome)
+        }
     }
 
     var body: some View {
         let _ = ChatRenderProbe.record("chunk", id: chunk.id)
         ChatTimelineChunkLayout(
             chunkID: chunk.id,
-            orderedMessageIDs: chunk.orderedMessageIDs,
-            tracksChunkInvalidation: !chunk.hasResultCrossDeviceCard && delegatedAfterEntry.isEmpty && activity == nil,
+            orderedMessageIDs: trackedRowIDs,
+            tracksChunkInvalidation: activity == nil,
             layoutSignature: chunkLayoutSignature
         ) {
             VStack(alignment: .leading, spacing: 0) {
@@ -122,6 +169,106 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
             }
             .scrollTargetLayout()
         }
+    }
+}
+
+/// Narrow observer leaf for an active chunk (or history section when anchored there)
+/// so reading `activitySource.activity` never invalidates `NativeChatTimelineView.body`.
+struct ChatTimelineActiveChunkHost<EntryContent: View, DelegatedContent: View>: View {
+    let chunk: NativeTimelineChunk
+    let staticActivity: ChatTimelineActivity?
+    let activitySource: ChatTimelineActivityBox?
+    let hasActivityAnchor: Bool
+    let basePresentationSignature: Int
+    let firstEntryID: String?
+    let historyLoadTriggerID: String?
+    let historyBoundaryIDs: Set<String>
+    let contextCompactState: ChatContextCompactState
+    let callbacks: ChatTimelineChunkCallbacks
+    let delegatedAfterEntry: [String: [UnifiedDelegatedTimelineRow]]
+    let delegatedRowView: (UnifiedDelegatedTimelineRow) -> DelegatedContent
+    let entryView: (NativeTimelineEntry) -> EntryContent
+
+    var body: some View {
+        let resolvedActivity = staticActivity ?? activitySource?.activity
+        let chunkActivity = resolvedActivity.flatMap { value in
+            chunk.messageIDs.contains(value.anchorMessageID) ||
+                (!hasActivityAnchor && chunk.entries.contains { $0.kind == .bottomAnchor }) ? value : nil
+        }
+        let effectivePresentationSignature: Int = {
+            guard let chunkActivity else { return basePresentationSignature }
+            var hasher = Hasher()
+            hasher.combine(basePresentationSignature)
+            hasher.combine(chunkActivity.taskSlot?.currentRoundAssistantMessageId)
+            return hasher.finalize()
+        }()
+        ChatTimelineChunkView(
+            chunk: chunk,
+            presentationSignature: effectivePresentationSignature,
+            firstEntryID: firstEntryID,
+            historyLoadTriggerID: historyLoadTriggerID,
+            historyBoundaryIDs: historyBoundaryIDs,
+            activity: chunkActivity,
+            hasActivityAnchor: hasActivityAnchor,
+            contextCompactState: contextCompactState,
+            callbacks: callbacks,
+            delegatedAfterEntry: delegatedAfterEntry,
+            delegatedRowView: delegatedRowView,
+            entryView: entryView
+        ).equatable()
+    }
+}
+
+/// Narrow observer wrapper used only when the active status anchor targets a historical chunk.
+struct ChatTimelineHistorySectionActivityHost<EntryContent: View, DelegatedContent: View>: View {
+    let chunks: [NativeTimelineChunk]
+    let orderedMessageIDs: [String]
+    let baseSectionSignature: Int
+    let tracksSectionInvalidation: Bool
+    let staticActivity: ChatTimelineActivity?
+    let activitySource: ChatTimelineActivityBox?
+    let firstEntryID: String?
+    let historyLoadTriggerID: String?
+    let historyBoundaryIDs: Set<String>
+    let hasActivityAnchor: Bool
+    let contextCompactState: ChatContextCompactState
+    let callbacks: ChatTimelineChunkCallbacks
+    let delegatedAfterEntry: [String: [UnifiedDelegatedTimelineRow]]
+    let presentationSignatureForChunk: (NativeTimelineChunk, ChatTimelineActivity?) -> Int
+    let delegatedRowView: (UnifiedDelegatedTimelineRow) -> DelegatedContent
+    let entryView: (NativeTimelineEntry) -> EntryContent
+
+    var body: some View {
+        let resolvedActivity = staticActivity ?? activitySource?.activity
+        let historyActivity = resolvedActivity.flatMap { value in
+            chunks.contains(where: { $0.messageIDs.contains(value.anchorMessageID) }) ? value : nil
+        }
+        let sectionSignature: Int = {
+            guard let historyActivity else { return baseSectionSignature }
+            var hasher = Hasher()
+            hasher.combine(baseSectionSignature)
+            hasher.combine(historyActivity.taskSlot?.currentRoundAssistantMessageId)
+            return hasher.finalize()
+        }()
+        ChatTimelineHistorySectionView(
+            chunks: chunks,
+            orderedMessageIDs: orderedMessageIDs,
+            sectionSignature: sectionSignature,
+            tracksSectionInvalidation: tracksSectionInvalidation,
+            firstEntryID: firstEntryID,
+            historyLoadTriggerID: historyLoadTriggerID,
+            historyBoundaryIDs: historyBoundaryIDs,
+            activity: historyActivity,
+            hasActivityAnchor: hasActivityAnchor,
+            contextCompactState: contextCompactState,
+            callbacks: callbacks,
+            delegatedAfterEntry: delegatedAfterEntry,
+            presentationSignatureForChunk: { chunk in
+                presentationSignatureForChunk(chunk, historyActivity)
+            },
+            delegatedRowView: delegatedRowView,
+            entryView: entryView
+        ).equatable()
     }
 }
 

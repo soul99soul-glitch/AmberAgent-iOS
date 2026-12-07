@@ -149,7 +149,7 @@ struct NativeTimelineDelegatedPlacement {
         }
         for entry in entries {
             if let message = entry.message {
-                if let boundary = ChatContextSnapshot.date(from: message.createdAt) {
+                if let boundary = entry.createdAtDate ?? ChatContextSnapshot.date(from: message.createdAt) {
                     let older = remaining.prefix { ($0.date ?? .distantPast) <= boundary }
                     place(older)
                     remaining = remaining.dropFirst(older.count)

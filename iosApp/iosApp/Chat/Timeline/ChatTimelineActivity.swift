@@ -1,6 +1,44 @@
 import SwiftUI
 import Shared
 
+/// Isolated observable carrier for the single timeline activity row so high-frequency
+/// `runActivityRevision` / `liveSummaryState` updates never invalidate `ChatTimelineSignalHost`
+/// or `NativeChatTimelineView.body`.
+@MainActor
+@Observable
+final class ChatTimelineActivityBox {
+    /// Changes only when the anchor message ID changes (at most once per turn),
+    /// keeping `NativeChatTimelineView.body` quiet across status/tool ticks.
+    private(set) var anchorMessageID: String?
+    /// Observed only by the narrow active-chunk / anchor-chunk host view.
+    private(set) var activity: ChatTimelineActivity?
+
+    func update(_ next: ChatTimelineActivity?) {
+        if anchorMessageID != next?.anchorMessageID {
+            anchorMessageID = next?.anchorMessageID
+        }
+        if activity != next {
+            activity = next
+        }
+    }
+}
+
+struct ChatTimelineActivityObserver: View {
+    let activityBox: ChatTimelineActivityBox
+    let resolveActivity: () -> ChatTimelineActivity?
+
+    var body: some View {
+        let next = resolveActivity()
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: next, initial: true) { _, updated in
+                activityBox.update(updated)
+            }
+    }
+}
+
 struct ChatTimelineActivity: Equatable {
     let anchorMessageID: String
     let hasAssistant: Bool
