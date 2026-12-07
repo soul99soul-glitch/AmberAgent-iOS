@@ -567,7 +567,7 @@ final class IOSOrchestrationControlCommands {
             do {
                 // Deleted parents cannot consume mail. The child transcript is
                 // retained and remains accessible from conversation storage.
-                guard try await store.loadConversationForOrchestration(parentID) != nil else { return }
+                guard try await store.conversationExistsOrThrow(id: parentID) else { return }
             } catch {
                 // A read error does not prove deletion; keep the result durable
                 // in the mailbox and surface the storage error.

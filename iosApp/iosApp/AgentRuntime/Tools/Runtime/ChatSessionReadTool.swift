@@ -390,23 +390,29 @@ final class ChatSessionReadTool {
                 limit: candidateLimit
             )) ?? []
 
+            // Batch-fetch all out-of-window candidate nodes in a single SQLite query (eliminates N+1).
+            var missingNodeIDs: [String] = []
+            var seenMissing = Set<String>()
+            for hit in hits {
+                let nodeKey = hit.nodeId.toHexDashString().lowercased()
+                if hotNodesByID[nodeKey] == nil, seenMissing.insert(nodeKey).inserted {
+                    missingNodeIDs.append(nodeKey)
+                }
+            }
+            let fetchedNodesByID: [String: MessageNode]
+            if missingNodeIDs.isEmpty {
+                fetchedNodesByID = [:]
+            } else {
+                fetchedNodesByID = (try? await store.storage.fetchNodesByNodeIds(
+                    id: conversation.id,
+                    nodeIds: missingNodeIDs
+                )) ?? [:]
+            }
+
             var budgetOrLimitReached = false
             for hit in hits {
                 let nodeKey = hit.nodeId.toHexDashString().lowercased()
-                let resolvedNode: MessageNode?
-                if let hotNode = hotNodesByID[nodeKey] {
-                    resolvedNode = hotNode
-                } else {
-                    let pairs = (try? await store.storage.nodesInSeqRange(
-                        id: conversation.id,
-                        fromSeq: hit.seq,
-                        toSeq: hit.seq,
-                        limit: 16
-                    )) ?? []
-                    let nodes = pairs.compactMap { $0.second }
-                    resolvedNode = nodes.first(where: { $0.id == hit.nodeId }) ?? nodes.first
-                }
-                guard let node = resolvedNode else { continue }
+                guard let node = hotNodesByID[nodeKey] ?? fetchedNodesByID[nodeKey] else { continue }
                 for message in node.messages.reversed() {
                     if consider(message) {
                         budgetOrLimitReached = true

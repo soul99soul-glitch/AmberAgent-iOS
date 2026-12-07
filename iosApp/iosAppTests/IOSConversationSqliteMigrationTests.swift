@@ -251,4 +251,87 @@ final class IOSConversationSqliteMigrationTests: IOSConversationStoreTestCase {
         let execAfterDelete = try await reopened.storage.loadConversation(id: execLineID)
         XCTAssertNil(execAfterDelete)
     }
+
+    func testConversationExistsWithoutFullLoadTitleProjectionAndBlobWriteback() async throws {
+        let dir = try makeTempDir("IOSConversationExistsAndWriteback")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = IOSConversationStore(baseDirectory: dir, lazyBlobHydration: true)
+        await store.bootstrap()
+        let convID = try XCTUnwrap(store.currentConversation?.id)
+
+        // 1) Inline PNG saved through ChatConversationPersistence.commit writes back the lazy
+        //    `amber-blob://` UIMessage reference into live `state.messages` (ending cache-miss ping-pong).
+        let dataURL = makePngDataURL(seed: 19)
+        let inlineImageMsg = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: .user,
+            parts: [UIMessagePart.Image(url: dataURL, metadata: nil)],
+            annotations: [],
+            createdAt: Kotlinx_datetimeLocalDateTime(
+                year: 2026, month: 12, day: 8, hour: 2, minute: 0, second: 0, nanosecond: 0
+            ),
+            finishedAt: nil, modelId: nil, usage: nil, translation: nil
+        )
+        let runState = ChatConversationRunState(conversationId: convID)
+        runState.messages = [inlineImageMsg]
+        let saved = await ChatConversationPersistence.commit(
+            runState.messages,
+            targetConversationId: convID,
+            pendingRegeneration: nil,
+            store: store,
+            writeBaseline: store.writeBaseline(for: convID),
+            state: runState,
+            isCurrentConversation: { $0 == convID },
+            onBranchApplied: {}
+        )
+        XCTAssertTrue(saved)
+        let syncedMsg = try XCTUnwrap(runState.messages.first)
+        XCTAssertTrue(syncedMsg !== inlineImageMsg, "Externalized image message reference must be synced back to state.messages")
+        let syncedURL = (syncedMsg.parts.first as? UIMessagePart.Image)?.url ?? ""
+        XCTAssertTrue(syncedURL.hasPrefix("amber-blob://"), "Expected lazy amber-blob:// ref, got \(syncedURL)")
+
+        // Follow-up save with an appended text message keeps the synced image UIMessage identity intact.
+        let reply = UIMessage.companion.assistant(prompt: "收到图片")
+        runState.messages.append(reply)
+        let savedSecond = await ChatConversationPersistence.commit(
+            runState.messages,
+            targetConversationId: convID,
+            pendingRegeneration: nil,
+            store: store,
+            writeBaseline: store.writeBaseline(for: convID),
+            state: runState,
+            isCurrentConversation: { $0 == convID },
+            onBranchApplied: {}
+        )
+        XCTAssertTrue(savedSecond)
+        XCTAssertTrue(runState.messages.first === syncedMsg, "Already-externalized image UIMessage must preserve reference identity across saves")
+
+        // 2) currentTitle updates only when title actually changes.
+        await store.renameConversation(id: convID, title: "固定标题")
+        XCTAssertEqual(store.currentTitle, "固定标题")
+        XCTAssertEqual(store.currentConversationID, convID)
+
+        // 3) conversationExists(id:) hits memory summaries first, falls back to zero-decode SQLite SELECT 1,
+        //    and never invokes full/hot-window message loads.
+        var messageLoads = 0
+        store.beforeMessageLoadForTesting = { _ in messageLoads += 1 }
+        let existsInCache = await store.conversationExists(id: convID)
+        XCTAssertTrue(existsInCache)
+
+        let createdChildID = await store.createExecutionLine(parent: convID, title: "子执行线")
+        let childID = try XCTUnwrap(createdChildID)
+        XCTAssertFalse(store.summaries.contains { $0.id == childID })
+        let existsInSqlite = await store.conversationExists(id: childID)
+        XCTAssertTrue(existsInSqlite, "Non-summary SQLite conversation must be found via storage.conversationExists")
+
+        let missingExists = await store.conversationExists(id: KotlinUuid.companion.random())
+        XCTAssertFalse(missingExists)
+        XCTAssertEqual(messageLoads, 0)
+
+        let deleted = await store.deleteConversation(id: convID)
+        XCTAssertTrue(deleted)
+        let existsAfterDelete = await store.conversationExists(id: convID)
+        XCTAssertFalse(existsAfterDelete)
+    }
 }

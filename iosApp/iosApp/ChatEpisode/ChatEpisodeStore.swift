@@ -7,23 +7,51 @@ import Foundation
 @MainActor
 final class ChatEpisodeStore {
     static let shared = ChatEpisodeStore()
+    static let maxCachedNonActiveConversations = 12
+
+    private struct EffectiveTurnCacheEntry {
+        let count: Int
+        let firstMessageId: String?
+        let lastMessageId: String?
+        let lastMessageRef: ObjectIdentifier?
+        let awaitingAssistant: Bool
+        let completedTurns: Int
+    }
 
     private let legacySidecarDirectoryURL: URL
     private let defaultStorage: SqliteConversationStorage?
+    private let maxCachedNonActiveConversations: Int
     private var storageByConversation: [String: SqliteConversationStorage] = [:]
     private var cache: [String: ChatEpisodeLedger] = [:]
     /// Cached `messageId -> sqlite seq` per conversation for seq-based boundary resolution (§3.1).
     private var messageSeqByConversation: [String: [String: Int64]] = [:]
+    /// Lowest `fromSeq` already covered in `messageSeqByConversation[key]`.
+    private var seqCoverageStartByConversation: [String: Int64] = [:]
     private var loadedFromSQLite: Set<String> = []
     private var inFlightLoads: [String: Task<Void, Never>] = [:]
     private var pendingWriteTask: Task<Void, Never>?
+    /// LRU order for cached conversations (oldest at index 0, most recently accessed at end).
+    private var lruOrder: [String] = []
+    private var activeConversationKey: String?
+    /// Cached hot-zone `countEffectiveTurns` state keyed by conversation key so send frames avoid rescanning 400 nodes.
+    private var effectiveTurnCountCache: [String: EffectiveTurnCacheEntry] = [:]
     /// Monotonically incremented whenever any Episode is sealed, hydrated, updated, or deleted so cached prompt indices invalidate cheaply.
     private(set) var mutationRevision: UInt64 = 0
 
+    internal var cachedConversationCount: Int { cache.count }
+    internal var cachedConversationKeys: Set<String> { Set(cache.keys) }
+
+#if DEBUG
+    private(set) var seqRangeQueriesForTesting: Int = 0
+    private(set) var effectiveTurnFullScansForTesting: Int = 0
+#endif
+
     init(
         storage: SqliteConversationStorage? = nil,
-        baseDirectoryURL: URL? = nil
+        baseDirectoryURL: URL? = nil,
+        maxCachedNonActiveConversations: Int = ChatEpisodeStore.maxCachedNonActiveConversations
     ) {
+        self.maxCachedNonActiveConversations = max(0, maxCachedNonActiveConversations)
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         if let baseDirectoryURL {
@@ -41,6 +69,33 @@ final class ChatEpisodeStore {
         }
     }
 
+    /// Marks the currently focused conversation so LRU & memory-pressure eviction always retain it.
+    func setActiveConversation(_ conversationId: String?) {
+        let key = normalizedKey(conversationId)
+        activeConversationKey = key
+        if let key, cache[key] != nil {
+            touchLRU(key)
+        }
+        evictOverflowIfNeeded()
+    }
+
+    /// Evicts cached ledgers, timestamp maps, seq maps, and turn-count caches for non-active conversations
+    /// under memory pressure. Evicted entries rehydrate transparently from SQLite on next access.
+    func handleMemoryWarning(preservingConversationId: String? = nil) {
+        let preserved = normalizedKey(preservingConversationId) ?? activeConversationKey
+        let evictable = Array(cache.keys).filter { key in
+            key != preserved && inFlightLoads[key] == nil && resolvedStorage(for: key) != nil
+        }
+        for key in evictable {
+            evictInMemoryEntry(for: key)
+        }
+        if let preserved {
+            effectiveTurnCountCache = effectiveTurnCountCache.filter { $0.key == preserved }
+        } else {
+            effectiveTurnCountCache.removeAll()
+        }
+    }
+
     /// Associates a specific `SqliteConversationStorage` instance with `conversationId`
     /// (ensures isolated test stores write to their own SQLite DB rather than the default app DB).
     func bindStorage(_ storage: SqliteConversationStorage, for conversationId: String?) {
@@ -48,6 +103,7 @@ final class ChatEpisodeStore {
         if storageByConversation[key] !== storage {
             storageByConversation[key] = storage
             loadedFromSQLite.remove(key)
+            seqCoverageStartByConversation.removeValue(forKey: key)
         }
     }
 
@@ -69,13 +125,20 @@ final class ChatEpisodeStore {
         guard let targetStorage = resolvedStorage(for: key) else { return }
 
         if loadedFromSQLite.contains(key) {
-            if let windowStartSeq {
-                await refreshMessageSeqs(
-                    for: key,
-                    uuid: uuid,
-                    storage: targetStorage,
-                    fromSeq: max(0, windowStartSeq)
-                )
+            touchLRU(key)
+            if let windowStartSeq,
+               windowStartSeq != Int64.min,
+               !(cache[key]?.episodes.isEmpty ?? true) {
+                let effectiveStart = max(0, windowStartSeq)
+                let alreadyCovered = seqCoverageStartByConversation[key].map { $0 <= effectiveStart } ?? false
+                if !alreadyCovered {
+                    await refreshMessageSeqs(
+                        for: key,
+                        uuid: uuid,
+                        storage: targetStorage,
+                        fromSeq: effectiveStart
+                    )
+                }
             }
             return
         }
@@ -238,7 +301,7 @@ final class ChatEpisodeStore {
             }
         }
 
-        if Self.countEffectiveTurns(in: activeSlice) >= ChatEpisodeConstants.turnThreshold {
+        if cachedEffectiveTurns(for: key, in: activeSlice) >= ChatEpisodeConstants.turnThreshold {
             return .turnThreshold
         }
 
@@ -393,18 +456,26 @@ final class ChatEpisodeStore {
         let minUnsealedSeq: Int64 = (lastEndSeq != nil && lastEndSeq != Int64.min) ? (lastEndSeq! + 1) : 0
         guard minUnsealedSeq < windowStartSeq else { return nil }
 
-        // Confirm total unsealed nodes (before-window + in-window) strictly exceeds `legacyBackfillNodeThreshold` (400).
+        // Confirm total unsealed nodes (before-window + in-window) strictly exceeds `legacyBackfillNodeThreshold` (400)
+        // via Opt-1 covering-index count+min(seq), decoding only the single earliest node instead of 321 nodes.
         let neededBeforeWindow = max(1, ChatEpisodeConstants.legacyBackfillNodeThreshold + 1 - activeInMemory.count)
-        let beforeThresholdPairs = (try? await targetStorage.nodesInSeqRange(
+        guard let countAndFirst = try? await targetStorage.countAndFirstSeqInRange(
             id: uuid,
             fromSeq: minUnsealedSeq,
-            toSeq: windowStartSeq - 1,
-            limit: Int32(neededBeforeWindow)
+            toSeq: windowStartSeq - 1
+        ),
+              let beforeCount = countAndFirst.first?.int64Value,
+              beforeCount >= Int64(neededBeforeWindow),
+              let firstSeq = countAndFirst.second?.int64Value else {
+            return nil
+        }
+        let firstPairs = (try? await targetStorage.nodesInSeqRange(
+            id: uuid,
+            fromSeq: firstSeq,
+            toSeq: firstSeq,
+            limit: 1
         )) ?? []
-        guard beforeThresholdPairs.count >= neededBeforeWindow,
-              let firstPair = beforeThresholdPairs.first,
-              let firstNode = firstPair.second,
-              let firstSeq = firstPair.first?.int64Value,
+        guard let firstNode = firstPairs.first?.second,
               let firstMsg = Self.selectedMessage(from: firstNode) else {
             return nil
         }
@@ -509,6 +580,9 @@ final class ChatEpisodeStore {
         latestLedger.nextOrdinal = ordinal + 1
         latestLedger.episodes.append(record)
         cache[key] = latestLedger
+        effectiveTurnCountCache.removeValue(forKey: key)
+        touchLRU(key)
+        evictOverflowIfNeeded()
         var seqMap = messageSeqByConversation[key] ?? [:]
         seqMap[startMessageId] = firstSeq
         seqMap[endMessageId] = endSeq
@@ -679,7 +753,13 @@ final class ChatEpisodeStore {
             let targetStorage = resolvedStorage(for: key)
             cache[key] = nil
             messageSeqByConversation[key] = nil
+            seqCoverageStartByConversation[key] = nil
+            effectiveTurnCountCache[key] = nil
             loadedFromSQLite.remove(key)
+            lruOrder.removeAll { $0 == key }
+            if activeConversationKey == key {
+                activeConversationKey = nil
+            }
             inFlightLoads[key]?.cancel()
             inFlightLoads[key] = nil
             storageByConversation[key] = nil
@@ -724,8 +804,74 @@ final class ChatEpisodeStore {
 
     /// Counts substantive user -> assistant exchanges within an Episode slice.
     static func countEffectiveTurns(in messages: [UIMessage]) -> Int {
-        var awaitingAssistantForTurn = false
-        var completedTurns = 0
+        computeEffectiveTurnState(in: messages[...]).completedTurns
+    }
+
+    /// Cached hot-zone turn counter keyed by `(conversationKey, count, firstId, lastId, lastRef)`,
+    /// with an O(delta) append fast path so send frames do not rescan 400 messages.
+    private func cachedEffectiveTurns(for key: String, in messages: [UIMessage]) -> Int {
+        guard !messages.isEmpty else {
+            effectiveTurnCountCache.removeValue(forKey: key)
+            return 0
+        }
+        let firstId = ChatMessageProjector.messageId(for: messages[0])
+        let lastMsg = messages[messages.count - 1]
+        let lastId = ChatMessageProjector.messageId(for: lastMsg)
+        let lastRef = ObjectIdentifier(lastMsg)
+
+        if let cached = effectiveTurnCountCache[key] {
+            if cached.count == messages.count,
+               cached.firstMessageId == firstId,
+               cached.lastMessageId == lastId,
+               cached.lastMessageRef == lastRef {
+                return cached.completedTurns
+            }
+            if messages.count > cached.count,
+               cached.count > 0,
+               cached.firstMessageId == firstId {
+                let prevTail = messages[cached.count - 1]
+                if ChatMessageProjector.messageId(for: prevTail) == cached.lastMessageId,
+                   ObjectIdentifier(prevTail) == cached.lastMessageRef {
+                    let delta = Self.computeEffectiveTurnState(
+                        in: messages[cached.count...],
+                        initialAwaiting: cached.awaitingAssistant,
+                        initialTurns: cached.completedTurns
+                    )
+                    effectiveTurnCountCache[key] = EffectiveTurnCacheEntry(
+                        count: messages.count,
+                        firstMessageId: firstId,
+                        lastMessageId: lastId,
+                        lastMessageRef: lastRef,
+                        awaitingAssistant: delta.awaitingAssistant,
+                        completedTurns: delta.completedTurns
+                    )
+                    return delta.completedTurns
+                }
+            }
+        }
+
+#if DEBUG
+        effectiveTurnFullScansForTesting &+= 1
+#endif
+        let state = Self.computeEffectiveTurnState(in: messages[...])
+        effectiveTurnCountCache[key] = EffectiveTurnCacheEntry(
+            count: messages.count,
+            firstMessageId: firstId,
+            lastMessageId: lastId,
+            lastMessageRef: lastRef,
+            awaitingAssistant: state.awaitingAssistant,
+            completedTurns: state.completedTurns
+        )
+        return state.completedTurns
+    }
+
+    private static func computeEffectiveTurnState(
+        in messages: ArraySlice<UIMessage>,
+        initialAwaiting: Bool = false,
+        initialTurns: Int = 0
+    ) -> (awaitingAssistant: Bool, completedTurns: Int) {
+        var awaitingAssistantForTurn = initialAwaiting
+        var completedTurns = initialTurns
 
         for message in messages {
             if message.role == MessageRole.system
@@ -750,7 +896,7 @@ final class ChatEpisodeStore {
                 }
             }
         }
-        return completedTurns
+        return (awaitingAssistantForTurn, completedTurns)
     }
 
     /// Finds the index separating the archived legacy prefix from the trailing `keepRecentTurns` effective turns.
@@ -886,6 +1032,9 @@ final class ChatEpisodeStore {
         current.nextOrdinal = ordinal + 1
         current.episodes.append(record)
         cache[key] = current
+        effectiveTurnCountCache.removeValue(forKey: key)
+        touchLRU(key)
+        evictOverflowIfNeeded()
         mutationRevision &+= 1
 
         if let targetStorage = resolvedStorage(for: key),
@@ -965,7 +1114,6 @@ final class ChatEpisodeStore {
         windowStartSeq: Int64?
     ) async {
         var dbRows = (try? await storage.episodes(id: uuid)) ?? []
-        var dbTimestamps = (try? await storage.allTimestamps(id: uuid)) ?? [:]
 
         // One-time idempotent legacy sidecar import (§3.1):
         // Only runs when SQLite has no episodes for this conversation and the legacy JSON exists.
@@ -980,7 +1128,6 @@ final class ChatEpisodeStore {
                 )
                 if importedAny {
                     dbRows = (try? await storage.episodes(id: uuid)) ?? []
-                    dbTimestamps = (try? await storage.allTimestamps(id: uuid)) ?? [:]
                 }
             }
         }
@@ -1010,6 +1157,18 @@ final class ChatEpisodeStore {
         merged.episodes = sortedEpisodes
         merged.nextOrdinal = max(merged.nextOrdinal, (sortedEpisodes.map(\.ordinal).max() ?? 0) + 1)
 
+        // Scope both timestamp and seq hydration to the hot window (no full 3,000-row scan).
+        let hotStartSeq: Int64
+        if let windowStartSeq, windowStartSeq != Int64.min {
+            hotStartSeq = max(0, windowStartSeq)
+        } else if let lastEp = sortedEpisodes.last, lastEp.endSeq != Int64.min {
+            let tailMargin = Int64(40) * ChatEpisodeConstants.seqStride
+            hotStartSeq = max(0, lastEp.endSeq - tailMargin)
+        } else {
+            hotStartSeq = 0
+        }
+
+        let dbTimestamps = (try? await storage.timestampsInSeqRange(id: uuid, fromSeq: hotStartSeq)) ?? [:]
         for (msgId, boxedTs) in dbTimestamps {
             let ts = boxedTs.int64Value
             if merged.messageTimestampsMillis[msgId] == nil, ts > 0 {
@@ -1019,19 +1178,13 @@ final class ChatEpisodeStore {
 
         cache[key] = merged
         loadedFromSQLite.insert(key)
+        touchLRU(key)
+        evictOverflowIfNeeded()
 
-        // Hydrate window message seqs so seq-based boundary checks work even when boundary messages were deleted.
-        let seqFetchStart: Int64
-        if let windowStartSeq, windowStartSeq != Int64.min {
-            seqFetchStart = max(0, windowStartSeq)
-        } else if let lastEp = sortedEpisodes.last, lastEp.endSeq != Int64.min {
-            let tailMargin = Int64(40) * ChatEpisodeConstants.seqStride
-            seqFetchStart = max(0, lastEp.endSeq - tailMargin)
-        } else {
-            seqFetchStart = 0
-        }
+        // Hydrate window message seqs via zero-decode index lookup so seq-based boundary checks work
+        // even when boundary messages were deleted.
         if !sortedEpisodes.isEmpty {
-            await refreshMessageSeqs(for: key, uuid: uuid, storage: storage, fromSeq: seqFetchStart)
+            await refreshMessageSeqs(for: key, uuid: uuid, storage: storage, fromSeq: hotStartSeq)
         }
 
         if merged.episodes != previousEpisodes || merged.messageTimestampsMillis != previousTimestamps {
@@ -1119,22 +1272,29 @@ final class ChatEpisodeStore {
         storage: SqliteConversationStorage,
         fromSeq: Int64
     ) async {
-        guard let pairs = try? await storage.nodesInSeqRange(
+        let effectiveStart = max(0, fromSeq)
+#if DEBUG
+        seqRangeQueriesForTesting &+= 1
+#endif
+        guard let fetched = try? await storage.messageSeqsInRange(
             id: uuid,
-            fromSeq: max(0, fromSeq),
-            toSeq: Int64.max,
+            fromSeq: effectiveStart,
             limit: 600
-        ), !pairs.isEmpty else {
+        ) else {
             return
         }
-        var seqMap = messageSeqByConversation[key] ?? [:]
-        for pair in pairs {
-            guard let seq = pair.first?.int64Value, let node = pair.second else { continue }
-            for msg in node.messages {
-                seqMap[ChatMessageProjector.messageId(for: msg)] = seq
+        if !fetched.isEmpty {
+            var seqMap = messageSeqByConversation[key] ?? [:]
+            for (msgId, boxedSeq) in fetched {
+                seqMap[msgId] = boxedSeq.int64Value
             }
+            messageSeqByConversation[key] = seqMap
         }
-        messageSeqByConversation[key] = seqMap
+        if let existing = seqCoverageStartByConversation[key] {
+            seqCoverageStartByConversation[key] = min(existing, effectiveStart)
+        } else {
+            seqCoverageStartByConversation[key] = effectiveStart
+        }
     }
 
     private func activeBoundaryIndex(for key: String, in nonSystemMessages: [UIMessage]) -> Int? {
@@ -1266,11 +1426,53 @@ final class ChatEpisodeStore {
 
     private func ledger(for key: String) -> ChatEpisodeLedger {
         if let cached = cache[key] {
+            touchLRU(key)
             return cached
         }
         let fresh = ChatEpisodeLedger(conversationId: key)
         cache[key] = fresh
+        touchLRU(key)
+        evictOverflowIfNeeded()
         return fresh
+    }
+
+    private func touchLRU(_ key: String) {
+        if let existingIndex = lruOrder.firstIndex(of: key) {
+            if existingIndex != lruOrder.count - 1 {
+                lruOrder.remove(at: existingIndex)
+                lruOrder.append(key)
+            }
+        } else {
+            lruOrder.append(key)
+        }
+    }
+
+    private func evictOverflowIfNeeded() {
+        let nonActiveCount = cache.keys.reduce(into: 0) { count, key in
+            if key != activeConversationKey {
+                count += 1
+            }
+        }
+        let excess = nonActiveCount - maxCachedNonActiveConversations
+        guard excess > 0 else { return }
+        let evictable = lruOrder.filter { key in
+            key != activeConversationKey
+                && cache[key] != nil
+                && inFlightLoads[key] == nil
+                && resolvedStorage(for: key) != nil
+        }
+        for key in evictable.prefix(excess) {
+            evictInMemoryEntry(for: key)
+        }
+    }
+
+    private func evictInMemoryEntry(for key: String) {
+        cache.removeValue(forKey: key)
+        messageSeqByConversation.removeValue(forKey: key)
+        seqCoverageStartByConversation.removeValue(forKey: key)
+        effectiveTurnCountCache.removeValue(forKey: key)
+        loadedFromSQLite.remove(key)
+        lruOrder.removeAll { $0 == key }
     }
 
     private static func nodeLookupByMessageId(

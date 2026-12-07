@@ -56,12 +56,56 @@ enum ChatConversationPersistence {
             return saved
         }
         if let targetConversationId {
-            return await store.save(
+            guard let persistedMessages = await store.saveReturningPersistedMessages(
                 messages: snapshot,
                 to: targetConversationId,
                 ifUnchangedSince: writeBaseline
+            ) else {
+                return false
+            }
+            syncExternalizedReferences(
+                snapshot: snapshot,
+                persistedMessages: persistedMessages,
+                into: state
             )
+            return true
         }
         return true
+    }
+
+    /// Writes back `UIMessage` instances replaced by storage during inline→blob externalization
+    /// (`amber-blob://` lazy refs) into live `state.messages`, only when the live entry still holds
+    /// the exact `UIMessage` reference sent in `snapshot` so concurrent streaming deltas are never clobbered.
+    private static func syncExternalizedReferences(
+        snapshot: [UIMessage],
+        persistedMessages: [UIMessage],
+        into state: ChatConversationRunState
+    ) {
+        guard !snapshot.isEmpty, !persistedMessages.isEmpty else { return }
+        var snapshotByID: [KotlinUuid: UIMessage] = [:]
+        snapshotByID.reserveCapacity(snapshot.count)
+        for msg in snapshot {
+            snapshotByID[msg.id] = msg
+        }
+        var replacements: [KotlinUuid: (expectedOld: UIMessage, persisted: UIMessage)] = [:]
+        for persisted in persistedMessages {
+            if let sent = snapshotByID[persisted.id], sent !== persisted {
+                replacements[persisted.id] = (sent, persisted)
+            }
+        }
+        guard !replacements.isEmpty else { return }
+
+        var updated = state.messages
+        var didReplace = false
+        for index in updated.indices {
+            let live = updated[index]
+            if let pair = replacements[live.id], live === pair.expectedOld {
+                updated[index] = pair.persisted
+                didReplace = true
+            }
+        }
+        if didReplace {
+            state.messages = updated
+        }
     }
 }

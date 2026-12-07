@@ -355,6 +355,53 @@ final class IOSHistoryToolTests: XCTestCase {
         XCTAssertEqual(latestRows.last?["message_id"] as? String, allMessages.last?.id.toHexDashString())
     }
 
+    func testHistorySearchBatchFetchesMultipleOutOfWindowNodesInNewestFirstOrder() async throws {
+        let conversationId = try XCTUnwrap(store.currentConversation?.id)
+        let needle = "batchfetch-\(UUID().uuidString.prefix(8))"
+        let targetIndices: Set<Int> = [2, 15, 30, 45, 60, 140]
+        var expectedByIndex: [Int: UIMessage] = [:]
+        var allMessages: [UIMessage] = []
+
+        for idx in 0..<160 {
+            let msg: UIMessage
+            if targetIndices.contains(idx) {
+                msg = UIMessage.companion.user(prompt: "命中记录 #\(idx) 关键词 \(needle)")
+                expectedByIndex[idx] = msg
+            } else {
+                msg = idx % 2 == 0
+                    ? UIMessage.companion.user(prompt: "常规消息 \(idx)")
+                    : UIMessage.companion.assistant(prompt: "常规回复 \(idx)")
+            }
+            allMessages.append(msg)
+        }
+        let fullConversation = Conversation.companion.ofId(
+            id: conversationId,
+            assistantId: AssistantKt.DEFAULT_ASSISTANT_ID,
+            messages: allMessages.map { MessageNode.companion.of(message: $0) },
+            newConversation: false
+        )
+        _ = try await store.storage.saveConversation(conversation: fullConversation)
+
+        let coldStore = IOSConversationStore(baseDirectory: directory)
+        await coldStore.bootstrap()
+        XCTAssertEqual(coldStore.currentMessages.count, 80)
+
+        let tool = ChatSessionReadTool(conversationStoreProvider: { coldStore })
+        let output = await tool.dispatch(makeTool("history_search", #"{"query":"\#(needle)","limit":6}"#))
+        let payload = try XCTUnwrap(json(output))
+        XCTAssertEqual(payload["ok"] as? Bool, true)
+        XCTAssertEqual(payload["stale_count"] as? Int, 5)
+        let results = try XCTUnwrap(payload["results"] as? [[String: Any]])
+        XCTAssertEqual(results.count, 6)
+
+        let expectedOrdered = [140, 60, 45, 30, 15, 2].compactMap { expectedByIndex[$0]?.id.toHexDashString() }
+        XCTAssertEqual(results.compactMap { $0["message_id"] as? String }, expectedOrdered)
+        XCTAssertEqual(results[0]["stale"] as? Bool, false, "In-window hit at index 140 must not be marked stale")
+        for idx in 1..<results.count {
+            XCTAssertEqual(results[idx]["stale"] as? Bool, true, "Out-of-window hit #\(idx) must be marked stale")
+        }
+    }
+
     private func makeTool(_ name: String, _ input: String) -> UIMessagePart.Tool {
         UIMessagePart.Tool(
             toolCallId: "call-\(UUID().uuidString)",

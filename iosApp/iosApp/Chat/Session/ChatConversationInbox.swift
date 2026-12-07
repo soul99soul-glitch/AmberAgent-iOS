@@ -488,7 +488,7 @@ extension ChatViewModel {
               !isGenerationActive(conversationId: id) else { return true }
         guard !reports.isEmpty else { return false }
         guard let store = conversationStore,
-              try await store.loadConversationForOrchestration(id) != nil else {
+              try await store.conversationExistsOrThrow(id: id) else {
             state.clearChildResultWait()
             return true
         }

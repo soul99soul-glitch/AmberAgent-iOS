@@ -35,6 +35,7 @@ struct IOSSyncBackup {
         threadEdgesEntry,
     ]
     private static let healthToolName = "health_summary_read"
+    private static let healthToolNameUTF8 = Data(healthToolName.utf8)
 
     /// Exports an encrypted backup archive. Includes settings (always) plus an
     /// optional conversations bundle (Android SyncArchiveManager parity — iOS
@@ -109,52 +110,60 @@ struct IOSSyncBackup {
         try decodeArchive(data: data, passphrase: passphrase, fileName: nil)
     }
 
+    private struct SendableStorageBox: @unchecked Sendable {
+        let storage: SqliteConversationStorage
+    }
+
     /// Exports conversations directly from [SqliteConversationStorage] without reading
-    /// frozen legacy `*.json` files on disk (§2.7). Each conversation document is exported
-    /// one at a time and has `amber-blob://` references inlined via `inlineConversationBlobsForExport`.
-    @MainActor
-    static func conversationsZip(
+    /// frozen legacy `*.json` files on disk (§2.7). Immediately hops off the caller's
+    /// actor onto a background task and consumes Opt-1's raw `node_json`
+    /// `exportConversationDocument` stream, avoiding main-thread JSON re-parsing and zip stalls.
+    nonisolated(nonsending) static func conversationsZip(
         fromStorage storage: SqliteConversationStorage,
         baseDirectory: URL,
         threadEdges: [IOSConversationThreadEdge]? = nil
     ) async throws -> Data? {
-        let ids = try await storage.exportedConversationIds()
-        guard !ids.isEmpty else { return nil }
+        let storageBox = SendableStorageBox(storage: storage)
+        return try await Task.detached(priority: .userInitiated) {
+            let storage = storageBox.storage
+            let ids = try await storage.exportedConversationIds()
+            guard !ids.isEmpty else { return nil }
 
-        var archive = IOSStoredZipArchive.Writer()
-        var exportedConversationIDs = Set<String>()
-        var storedConversationIDs = Set<String>()
-        storedConversationIDs.reserveCapacity(ids.count)
+            var archive = IOSStoredZipArchive.Writer()
+            var exportedConversationIDs = Set<String>()
+            var storedConversationIDs = Set<String>()
+            storedConversationIDs.reserveCapacity(ids.count)
 
-        for id in ids {
-            let idString = id.toHexDashString().lowercased()
-            storedConversationIDs.insert(idString)
-            guard let document = try await storage.exportConversationDocument(id: id) else { continue }
-            try autoreleasepool {
-                let data = Data(document.utf8)
-                guard !containsHealthToolCall(data) else { return }
-                exportedConversationIDs.insert(idString)
-                let virtualFileURL = baseDirectory.appendingPathComponent("\(idString).json")
-                archive.append(
-                    name: "\(idString).json",
-                    data: try selfContainedConversationData(data, fileURL: virtualFileURL)
-                )
-            }
-        }
-        guard archive.entryCount > 0 else { return nil }
-
-        if let threadEdges {
-            let eligibleEdges = threadEdges.filter { edge in
-                guard let child = canonicalConversationID(edge.childThreadId),
-                      let parent = canonicalConversationID(edge.parentThreadId) else {
-                    return false
+            for id in ids {
+                let idString = id.toHexDashString().lowercased()
+                storedConversationIDs.insert(idString)
+                guard let document = try await storage.exportConversationDocument(id: id) else { continue }
+                try autoreleasepool {
+                    let data = Data(document.utf8)
+                    guard !containsHealthToolCall(data) else { return }
+                    exportedConversationIDs.insert(idString)
+                    let virtualFileURL = baseDirectory.appendingPathComponent("\(idString).json")
+                    archive.append(
+                        name: "\(idString).json",
+                        data: try selfContainedConversationData(data, fileURL: virtualFileURL)
+                    )
                 }
-                return exportedConversationIDs.contains(child)
-                    && (exportedConversationIDs.contains(parent) || !storedConversationIDs.contains(parent))
             }
-            archive.append(name: threadEdgesEntry, data: try JSONEncoder().encode(eligibleEdges))
-        }
-        return archive.finish()
+            guard archive.entryCount > 0 else { return nil }
+
+            if let threadEdges {
+                let eligibleEdges = threadEdges.filter { edge in
+                    guard let child = canonicalConversationID(edge.childThreadId),
+                          let parent = canonicalConversationID(edge.parentThreadId) else {
+                        return false
+                    }
+                    return exportedConversationIDs.contains(child)
+                        && (exportedConversationIDs.contains(parent) || !storedConversationIDs.contains(parent))
+                }
+                archive.append(name: threadEdgesEntry, data: try JSONEncoder().encode(eligibleEdges))
+            }
+            return archive.finish()
+        }.value
     }
 
     /// Bundles every `{id}.json` conversation file in the given directory into a
@@ -294,6 +303,8 @@ struct IOSSyncBackup {
     }
 
     private static func containsHealthToolCall(_ data: Data) -> Bool {
+        // Fast O(N) byte prefilter: skip full JSONSerialization parse when the tool name never appears.
+        guard data.range(of: healthToolNameUTF8) != nil else { return false }
         guard let root = try? JSONSerialization.jsonObject(with: data) else { return false }
         return containsHealthToolCall(root)
     }

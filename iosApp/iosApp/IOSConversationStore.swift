@@ -135,6 +135,14 @@ final class IOSConversationStore {
     /// 当前选中的会话。App 启动时由 [bootstrap] 选最近一条或新建。
     private(set) var currentConversation: Conversation?
 
+    /// 当前会话的轻量标题投影：仅在标题真正变化时写入，供 `ChatView.body` 订阅，
+    /// 避免同会话落盘替换 `currentConversation` / bump `currentRevision` 触发整棵视图树重算。
+    private(set) var currentTitle: String?
+
+    /// 当前会话的轻量 ID 投影：仅在切换/清空会话时写入，供 `ChatView` 的 timeline `.id(...)` 订阅，
+    /// 避免同会话落盘触发 `ChatView.body` 重算。
+    private(set) var currentConversationID: KotlinUuid?
+
     @ObservationIgnored private var cachedRecapBranchIDEntry: (revision: Int, value: String?)?
     @ObservationIgnored private var cachedBranchIdentifierByConversation: [String: String] = [:]
 
@@ -284,6 +292,11 @@ final class IOSConversationStore {
     private let listIconsFileURL: URL
     private let latestImageGenerationFileURL: URL
     @ObservationIgnored private var latestImageGenerationStore = IOSLatestImageGenerationStoreState()
+    @ObservationIgnored private var metadataHydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var metadataHydrationGeneration: UInt64 = 0
+    @ObservationIgnored private var dirtyListPreviewKeys: Set<String> = []
+    @ObservationIgnored private var dirtyListIconKeys: Set<String> = []
+    @ObservationIgnored private var didMutateLatestImageGenerationStore = false
     private let subagentConversationIDsProvider: () async throws -> Set<String>
     private let threadEdgeDaoProvider: (() -> ThreadEdgeDao)?
     private var deletedConversationIds: Set<String> = []
@@ -367,9 +380,7 @@ final class IOSConversationStore {
             // Isolated test stores must not read the app's production Room database.
             self.subagentConversationIDsProvider = { [] }
         }
-        self.listPreviewsByConversationId = Self.loadListPreviews(from: previewsURL)
-        self.listIconsByConversationId = Self.loadListPreviews(from: iconsURL)
-        self.latestImageGenerationStore = Self.loadLatestImageGenerationStore(from: latestImageGenURL)
+        startAuxiliaryMetadataHydration()
         migrationRelay.onProgress = { [weak self] completed, total in
             self?.handleMigrationProgress(completed: completed, total: total)
         }
@@ -449,6 +460,9 @@ final class IOSConversationStore {
         let selectionRevision = conversationSwitchedRevision
         let selectionUnchanged = { self.conversationSwitchedRevision == selectionRevision }
         _ = await loadSummaryProjectionIfNeeded()
+        if let hydration = metadataHydrationTask {
+            await hydration.value
+        }
         if storage.isReadOnlyLegacyFallback {
             publishIOError(operation: "升级对话存储", detail: "历史对话暂以只读方式打开，下次启动会重新尝试升级。")
         }
@@ -504,6 +518,9 @@ final class IOSConversationStore {
     func setListPreview(id: KotlinUuid, preview: String) {
         let key = sequenceKey(for: id)
         guard !deletedConversationIds.contains(key) else { return }
+        if metadataHydrationTask != nil {
+            dirtyListPreviewKeys.insert(key)
+        }
         let cleaned = preview.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty {
             guard listPreviewsByConversationId.removeValue(forKey: key) != nil else { return }
@@ -523,6 +540,9 @@ final class IOSConversationStore {
     func setListIconKey(id: KotlinUuid, key: String?) {
         let storageKey = sequenceKey(for: id)
         guard !deletedConversationIds.contains(storageKey) else { return }
+        if metadataHydrationTask != nil {
+            dirtyListIconKeys.insert(storageKey)
+        }
         let cleaned = key?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if cleaned.isEmpty {
             guard listIconsByConversationId.removeValue(forKey: storageKey) != nil else { return }
@@ -619,6 +639,11 @@ final class IOSConversationStore {
         totalNodeCountByConversation.removeAll()
         cachedBranchIdentifierByConversation.removeAll()
         importEpoch &+= 1
+        metadataHydrationGeneration &+= 1
+        metadataHydrationTask?.cancel()
+        metadataHydrationTask = nil
+        dirtyListPreviewKeys.removeAll()
+        dirtyListIconKeys.removeAll()
         for id in restoredIds {
             listPreviewsByConversationId.removeValue(forKey: id)
             listIconsByConversationId.removeValue(forKey: id)
@@ -1056,16 +1081,32 @@ final class IOSConversationStore {
         ifUnchangedSince baseline: IOSConversationWriteBaseline? = nil,
         expectedImportEpoch: UInt64? = nil
     ) async -> Bool {
+        await saveReturningPersistedMessages(
+            messages: messages,
+            to: id,
+            ifUnchangedSince: baseline,
+            expectedImportEpoch: expectedImportEpoch
+        ) != nil
+    }
+
+    /// 同 [save]，成功落盘后返回存储层最终持有的 `currentMessages`（含刚完成 inline→blob
+    /// 外部化的 `UIMessage` 引用），供运行态同步替换，终结含图节点 cache-miss 乒乓。
+    func saveReturningPersistedMessages(
+        messages: [UIMessage],
+        to id: KotlinUuid,
+        ifUnchangedSince baseline: IOSConversationWriteBaseline? = nil,
+        expectedImportEpoch: UInt64? = nil
+    ) async -> [UIMessage]? {
         let operationImportEpoch = expectedImportEpoch ?? importEpoch
-        guard beginMessageSnapshotWrite(to: id) else { return false }
+        guard beginMessageSnapshotWrite(to: id) else { return nil }
         var snapshotWriteReleased = false
         defer { if !snapshotWriteReleased { finishMessageSnapshotWrite(to: id) } }
-        guard !isDeletedConversation(id) else { return false }
+        guard !isDeletedConversation(id) else { return nil }
         guard acceptsWrite(
             to: id,
             baseline: baseline,
             expectedImportEpoch: operationImportEpoch
-        ) else { return false }
+        ) else { return nil }
         let conversation: Conversation?
         if currentConversation?.id == id {
             conversation = currentConversation
@@ -1077,12 +1118,12 @@ final class IOSConversationStore {
                 operation: "保存会话"
             )
         }
-        guard let conversation, !isDeletedConversation(id) else { return false }
+        guard let conversation, !isDeletedConversation(id) else { return nil }
         guard acceptsWrite(
             to: id,
             baseline: baseline,
             expectedImportEpoch: operationImportEpoch
-        ) else { return false }
+        ) else { return nil }
 
         var snapshot = messages
         // A queued snapshot can predate a history prepend without any durable write.
@@ -1098,10 +1139,11 @@ final class IOSConversationStore {
             }
         }
 
-        // updateCurrentMessages 已做 identity 短路：消息没变时返回同一引用，节省落盘。
+        // updateCurrentMessages 已做 identity 短路：消息没变时返回同一引用，节省落盘；
+        // 使用 Opt-1 `withUpdatedAt` 原地刷新时间戳，消除 `messageNodes` 2N 次双程桥接。
         var updated = conversation.updateCurrentMessages(messages: snapshot)
         if updated !== conversation {
-            updated = conversationWithNodes(updated, nodes: updated.messageNodes)
+            updated = updated.withUpdatedAt(updateAt: nowInstant())
         }
 
         // 标题派生（PLAN 阶段4的简化版，放在这里因为这是最低成本的标题来源，且与 save 同一调用点）：
@@ -1119,15 +1161,17 @@ final class IOSConversationStore {
             updated,
             ifUnchangedSince: baseline,
             expectedImportEpoch: operationImportEpoch
-        ) else { return false }
+        ) else { return nil }
         if currentConversation?.id == id {
             setCurrent(persisted)
         }
         finishMessageSnapshotWrite(to: id)
         snapshotWriteReleased = true
-        recordPersistedImageGenerationProjection(for: persisted)
-        await upsertSummaryOrRefresh(for: persisted)
-        return acceptsImportEpoch(operationImportEpoch)
+        let windowSummary = persisted.toSummary()
+        recordPersistedImageGenerationProjection(for: persisted, precomputedSummary: windowSummary)
+        await upsertSummaryOrRefresh(for: persisted, precomputedSummary: windowSummary)
+        guard acceptsImportEpoch(operationImportEpoch) else { return nil }
+        return persisted.currentMessages
     }
 
     @discardableResult
@@ -1336,9 +1380,28 @@ final class IOSConversationStore {
         if currentConversation?.id == conversation.id {
             setCurrent(persisted)
         }
-        recordPersistedImageGenerationProjection(for: persisted)
-        await upsertSummaryOrRefresh(for: persisted)
+        let windowSummary = persisted.toSummary()
+        recordPersistedImageGenerationProjection(for: persisted, precomputedSummary: windowSummary)
+        await upsertSummaryOrRefresh(for: persisted, precomputedSummary: windowSummary)
         return acceptsImportEpoch(operationImportEpoch)
+    }
+
+    /// 轻量会话存在性查询（零 JSON 解码）：优先查 `summaries` 内存缓存，未命中则调 SQLite `SELECT 1`。
+    func conversationExists(id: KotlinUuid) async -> Bool {
+        (try? await conversationExistsOrThrow(id: id)) ?? false
+    }
+
+    /// 供编排与跨端恢复使用的可抛错存在性查询，区分存储 I/O 错误与会话已删除。
+    func conversationExistsOrThrow(id: KotlinUuid) async throws -> Bool {
+        let operationImportEpoch = importEpoch
+        guard acceptsImportEpoch(operationImportEpoch) else { return false }
+        guard !isDeletedConversation(id) else { return false }
+        if didLoadSummaries, summaries.contains(where: { $0.id == id }) {
+            return true
+        }
+        let exists = try await storage.conversationExists(id: id).boolValue
+        guard acceptsImportEpoch(operationImportEpoch) else { return false }
+        return exists
     }
 
     /// 按 id 读取完整 Conversation（P1-c fork 源读取；当前会话优先走内存）。
@@ -1519,7 +1582,7 @@ final class IOSConversationStore {
         } catch {
             let conversationStillExists: Bool
             do {
-                conversationStillExists = try await storage.loadHotWindow(id: id, minTail: 1, hardCap: 1) != nil
+                conversationStillExists = try await storage.conversationExists(id: id).boolValue
             } catch {
                 conversationStillExists = true
             }
@@ -1881,6 +1944,15 @@ final class IOSConversationStore {
     /// 应改用 setCurrentAsSwitch。
     func setCurrent(_ conversation: Conversation?) {
         currentConversation = conversation
+        let nextTitle = conversation?.title
+        if currentTitle != nextTitle {
+            currentTitle = nextTitle
+        }
+        let nextID = conversation?.id
+        if currentConversationID != nextID {
+            currentConversationID = nextID
+        }
+        ChatEpisodeStore.shared.setActiveConversation(nextID?.toHexDashString())
         currentRevision &+= 1
     }
 
@@ -1888,6 +1960,15 @@ final class IOSConversationStore {
     /// 让 viewport 能区分「真切换」与「同会话落盘/编辑」。
     private func setCurrentAsSwitch(_ conversation: Conversation?) {
         currentConversation = conversation
+        let nextTitle = conversation?.title
+        if currentTitle != nextTitle {
+            currentTitle = nextTitle
+        }
+        let nextID = conversation?.id
+        if currentConversationID != nextID {
+            currentConversationID = nextID
+        }
+        ChatEpisodeStore.shared.setActiveConversation(nextID?.toHexDashString())
         currentRevision &+= 1
         conversationSwitchedRevision &+= 1
     }
@@ -1951,9 +2032,12 @@ final class IOSConversationStore {
                 recordWindow(savedWindow)
                 persisted = savedWindow.conversation
             }
-            if ownsBranchMutation || cachedBranchIdentifierByConversation[key] != nil {
+            if ownsBranchMutation {
                 if let branchID = try? await storage.branchIdentifier(id: conversation.id) {
                     cachedBranchIdentifierByConversation[key] = branchID
+                    if currentConversation?.id == conversation.id {
+                        cachedRecapBranchIDEntry = (currentRevision, branchID)
+                    }
                 }
             }
             let changedDuringSave = writeSequences[key, default: 0] != reservedSequence
@@ -2053,7 +2137,75 @@ final class IOSConversationStore {
         String(describing: id)
     }
 
-    private static func loadListPreviews(from url: URL) -> [String: String] {
+    private func startAuxiliaryMetadataHydration() {
+        let previewsURL = listPreviewsFileURL
+        let iconsURL = listIconsFileURL
+        let latestImageGenURL = latestImageGenerationFileURL
+        let generation = metadataHydrationGeneration
+        metadataHydrationTask = Task.detached(priority: .utility) { [weak self] in
+            let previews = Self.loadListPreviews(from: previewsURL)
+            let icons = Self.loadListPreviews(from: iconsURL)
+            let latestImageGen = Self.loadLatestImageGenerationStore(from: latestImageGenURL)
+            await MainActor.run {
+                guard let self, self.metadataHydrationGeneration == generation else { return }
+                self.applyHydratedAuxiliaryMetadata(
+                    previews: previews,
+                    icons: icons,
+                    latestImageGen: latestImageGen
+                )
+            }
+        }
+    }
+
+    private func applyHydratedAuxiliaryMetadata(
+        previews: [String: String],
+        icons: [String: String],
+        latestImageGen: IOSLatestImageGenerationStoreState
+    ) {
+        if !previews.isEmpty {
+            var mergedPreviews = listPreviewsByConversationId
+            var changed = false
+            for (key, value) in previews where !deletedConversationIds.contains(key) && !dirtyListPreviewKeys.contains(key) {
+                if mergedPreviews[key] == nil {
+                    mergedPreviews[key] = value
+                    changed = true
+                }
+            }
+            if changed {
+                listPreviewsByConversationId = mergedPreviews
+            }
+        }
+        if !icons.isEmpty {
+            var mergedIcons = listIconsByConversationId
+            var changed = false
+            for (key, value) in icons where !deletedConversationIds.contains(key) && !dirtyListIconKeys.contains(key) {
+                if mergedIcons[key] == nil {
+                    mergedIcons[key] = value
+                    changed = true
+                }
+            }
+            if changed {
+                listIconsByConversationId = mergedIcons
+            }
+        }
+        if !didMutateLatestImageGenerationStore {
+            var sanitized = latestImageGen
+            if !deletedConversationIds.isEmpty {
+                for deletedKey in deletedConversationIds {
+                    sanitized.scannedVersions.removeValue(forKey: deletedKey)
+                    if sanitized.latest?.conversationID == deletedKey {
+                        sanitized.latest = nil
+                    }
+                }
+            }
+            latestImageGenerationStore = sanitized
+        }
+        dirtyListPreviewKeys.removeAll()
+        dirtyListIconKeys.removeAll()
+        metadataHydrationTask = nil
+    }
+
+    nonisolated private static func loadListPreviews(from url: URL) -> [String: String] {
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
             return [:]
@@ -2085,11 +2237,20 @@ final class IOSConversationStore {
 
     func refreshSummaries() async {
         do {
+            let loadedSummaries: [ConversationSummary]
             if !didLoadSummaries {
-                try await refreshSubagentConversationVisibility()
+                let discoveredTask = Task { @MainActor in
+                    try await self.subagentConversationIDsProvider()
+                }
+                defer { discoveredTask.cancel() }
+                let summariesList = try await storage.listSummaries()
+                let discovered = try await discoveredTask.value
+                subagentConversationIDs.formUnion(discovered.map { $0.lowercased() })
+                loadedSummaries = summariesList
+            } else {
+                loadedSummaries = try await storage.listSummaries()
             }
-            allSummaries = try await storage.listSummaries()
-                .filter { !isDeletedConversation($0.id) }
+            allSummaries = loadedSummaries.filter { !isDeletedConversation($0.id) }
             didLoadSummaries = true
             applySummaryVisibility()
         } catch {
@@ -2097,14 +2258,17 @@ final class IOSConversationStore {
         }
     }
 
-    private func upsertSummaryOrRefresh(for conversation: Conversation) async {
+    private func upsertSummaryOrRefresh(
+        for conversation: Conversation,
+        precomputedSummary: ConversationSummary? = nil
+    ) async {
         guard !isExecutionLine(conversation.id) else { return }
         guard didLoadSummaries else {
             await refreshSummaries()
             return
         }
         guard !isDeletedConversation(conversation.id) else { return }
-        let windowSummary = conversation.toSummary()
+        let windowSummary = precomputedSummary ?? conversation.toSummary()
         let key = sequenceKey(for: conversation.id)
         let fullCount = totalNodeCountByConversation[key] ?? windowSummary.messageCount
         let existingHasImageGen = allSummaries.first(where: { $0.id == conversation.id })?.hasImageGenerationTool ?? false
@@ -2193,6 +2357,7 @@ final class IOSConversationStore {
         latest: ChatImageGenerationResumeContext?,
         scannedVersions: [String: Int64]
     ) {
+        didMutateLatestImageGenerationStore = true
         let next = IOSLatestImageGenerationStoreState(
             latest: latest.map(IOSLatestImageGenerationStoreState.Entry.init),
             scannedVersions: scannedVersions
@@ -2202,13 +2367,17 @@ final class IOSConversationStore {
         persistLatestImageGenerationStore()
     }
 
-    private func recordPersistedImageGenerationProjection(for conversation: Conversation) {
+    private func recordPersistedImageGenerationProjection(
+        for conversation: Conversation,
+        precomputedSummary: ConversationSummary? = nil
+    ) {
         let convKey = conversation.id.toHexDashString()
-        let summary = conversation.toSummary()
+        let summary = precomputedSummary ?? conversation.toSummary()
         let updatedAtMs = conversation.updateAt.toEpochMilliseconds()
         let ownsLatest = latestImageGenerationStore.latest?.conversationID == convKey
         guard summary.hasImageGenerationTool || ownsLatest else { return }
 
+        didMutateLatestImageGenerationStore = true
         var next = latestImageGenerationStore
         if summary.hasImageGenerationTool {
             next.scannedVersions[convKey] = updatedAtMs
@@ -2253,16 +2422,18 @@ final class IOSConversationStore {
             next.scannedVersions.removeAll()
         }
         guard next != latestImageGenerationStore else { return }
+        didMutateLatestImageGenerationStore = true
         latestImageGenerationStore = next
         persistLatestImageGenerationStore()
     }
 
     private func resetLatestImageGenerationStore() {
+        didMutateLatestImageGenerationStore = true
         latestImageGenerationStore = IOSLatestImageGenerationStoreState()
         try? FileManager.default.removeItem(at: latestImageGenerationFileURL)
     }
 
-    private static func loadLatestImageGenerationStore(from url: URL) -> IOSLatestImageGenerationStoreState {
+    nonisolated private static func loadLatestImageGenerationStore(from url: URL) -> IOSLatestImageGenerationStoreState {
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(IOSLatestImageGenerationStoreState.self, from: data) else {
             return IOSLatestImageGenerationStoreState()

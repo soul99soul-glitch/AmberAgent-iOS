@@ -312,7 +312,7 @@ struct AppShell: View {
             guard let uuid = KotlinUuid.companion.parseOrNull(uuidString: id) else { return false }
             if chatViewModel.currentConversationId == uuid { return true }
             do {
-                return try await conversationStore.loadConversationForOrchestration(uuid) != nil
+                return try await conversationStore.conversationExistsOrThrow(id: uuid)
             } catch {
                 return nil
             }

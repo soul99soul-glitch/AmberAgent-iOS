@@ -1050,6 +1050,112 @@ final class ChatEpisodeTests: XCTestCase {
         }
     }
 
+    func testEpisodeStoreShortCircuitsCoveredSeqsEnforcesLruCapAndCachesEffectiveTurns() async throws {
+        try await withFixture { f in
+            let legacyDir = f.root.appendingPathComponent("ep-lru-perf", isDirectory: true)
+            let episodeStore = ChatEpisodeStore(
+                storage: f.conversationStore.storage,
+                baseDirectoryURL: legacyDir
+            )
+
+            // 1) Zero-decode `messageSeqsInRange` + short-circuit when `loadedFromSQLite` covers `windowStartSeq`.
+            let convId = try XCTUnwrap(f.conversationStore.currentConversation?.id)
+            let convKey = convId.toHexDashString()
+            let u1 = UIMessage.companion.user(prompt: "第一轮提问")
+            let a1 = UIMessage.companion.assistant(prompt: "第一轮回答")
+            let u2 = UIMessage.companion.user(prompt: "第二轮提问")
+            let a2 = UIMessage.companion.assistant(prompt: "第二轮回答")
+            _ = await f.conversationStore.saveCurrent(messages: [u1, a1, u2, a2])
+
+            let sealed = episodeStore.sealCurrentEpisodeIfNeeded(
+                conversationId: convKey,
+                messages: [u1, a1],
+                reason: .manualNewTopic,
+                nowMillis: 1_733_560_000_000
+            )
+            XCTAssertNotNil(sealed)
+            await episodeStore.flushPendingWritesForTesting()
+
+            let freshStore = ChatEpisodeStore(
+                storage: f.conversationStore.storage,
+                baseDirectoryURL: legacyDir
+            )
+            await freshStore.loadIfNeeded(conversationId: convKey, windowStartSeq: 1_024)
+            XCTAssertEqual(freshStore.seqRangeQueriesForTesting, 1)
+
+            // Switching back with same or greater `windowStartSeq` MUST short-circuit (0 extra queries).
+            await freshStore.loadIfNeeded(conversationId: convKey, windowStartSeq: 1_024)
+            await freshStore.loadIfNeeded(conversationId: convKey, windowStartSeq: 2_048)
+            XCTAssertEqual(freshStore.seqRangeQueriesForTesting, 1)
+
+            // Expanding window earlier (fromSeq < covered) triggers one zero-decode range lookup.
+            await freshStore.loadIfNeeded(conversationId: convKey, windowStartSeq: 0)
+            XCTAssertEqual(freshStore.seqRangeQueriesForTesting, 2)
+
+            // 2) Hot-zone `countEffectiveTurns` cache avoids full rescan on repeated calls & incremental appends.
+            let turnMessages = [u2, a2]
+            _ = freshStore.evaluateAutoSealReason(
+                conversationId: convKey,
+                existingMessages: [u1, a1] + turnMessages,
+                incomingMillis: 1_733_560_060_000,
+                exemptFromTimeSplits: true,
+                tokenThreshold: nil
+            )
+            XCTAssertEqual(freshStore.effectiveTurnFullScansForTesting, 1)
+
+            // Exact repeat -> cache hit (0 extra full scans).
+            _ = freshStore.evaluateAutoSealReason(
+                conversationId: convKey,
+                existingMessages: [u1, a1] + turnMessages,
+                incomingMillis: 1_733_560_070_000,
+                exemptFromTimeSplits: true,
+                tokenThreshold: nil
+            )
+            XCTAssertEqual(freshStore.effectiveTurnFullScansForTesting, 1)
+
+            // Incremental append of one new turn -> O(delta) fast path (still 1 full scan total).
+            let u3 = UIMessage.companion.user(prompt: "第三轮提问")
+            let a3 = UIMessage.companion.assistant(prompt: "第三轮回答")
+            _ = freshStore.evaluateAutoSealReason(
+                conversationId: convKey,
+                existingMessages: [u1, a1, u2, a2, u3, a3],
+                incomingMillis: 1_733_560_080_000,
+                exemptFromTimeSplits: true,
+                tokenThreshold: nil
+            )
+            XCTAssertEqual(freshStore.effectiveTurnFullScansForTesting, 1)
+
+            // 3) 12 non-active conversation LRU cap & memory-pressure eviction preserving active conversation.
+            freshStore.setActiveConversation(convKey)
+            var extraKeys: [String] = []
+            for idx in 1...15 {
+                let extraId = KotlinUuid.companion.random()
+                let extraKey = extraId.toHexDashString()
+                extraKeys.append(extraKey)
+                let conv = Conversation.companion.ofId(
+                    id: extraId,
+                    assistantId: AssistantKt.DEFAULT_ASSISTANT_ID,
+                    messages: [MessageNode.companion.of(message: UIMessage.companion.user(prompt: "LRU-\(idx)"))],
+                    newConversation: false
+                )
+                _ = try await f.conversationStore.storage.saveConversation(conversation: conv)
+                await freshStore.loadIfNeeded(conversationId: extraKey)
+            }
+            XCTAssertLessThanOrEqual(
+                freshStore.cachedConversationCount,
+                ChatEpisodeStore.maxCachedNonActiveConversations + 1,
+                "Episode cache must enforce 12 non-active + 1 active LRU bound"
+            )
+            XCTAssertTrue(freshStore.cachedConversationKeys.contains(convKey), "Active conversation must not be evicted by LRU")
+            XCTAssertFalse(freshStore.cachedConversationKeys.contains(extraKeys[0]), "Oldest non-active conversation must be evicted")
+            XCTAssertTrue(freshStore.cachedConversationKeys.contains(extraKeys[14]), "Most recently accessed conversation must remain cached")
+
+            // Memory warning evicts all non-active conversations while keeping active conversation intact.
+            freshStore.handleMemoryWarning(preservingConversationId: convKey)
+            XCTAssertEqual(freshStore.cachedConversationKeys, [convKey])
+        }
+    }
+
     // MARK: - Test Fixture
 
     private struct Fixture {

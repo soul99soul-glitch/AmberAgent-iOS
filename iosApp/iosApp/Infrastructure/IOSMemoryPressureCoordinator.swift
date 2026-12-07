@@ -20,6 +20,9 @@ final class IOSMemoryPressureCoordinator {
                     AmberMarkdownAstCache.shared.clearMemoryCache()
                     AmberPersonaStore.loadedShared?.clearReferenceImageCache()
                     IOSWidgetPreviewPool.shared.handleMemoryWarning()
+                    ChatEpisodeStore.shared.handleMemoryWarning(
+                        preservingConversationId: conversationStore.currentConversation?.id.toHexDashString()
+                    )
                     sessionStore.reclaimIdleWebViews()
                     await ChatDataImageLoader.shared.clearMemoryCache()
                     await ChatMediaImageLoader.shared.clearMemoryCache()

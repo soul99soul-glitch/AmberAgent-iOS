@@ -1163,7 +1163,7 @@ struct ChatView: View {
         let isChildConversation = !conversationStore.summaries.contains(where: {
             $0.id == summary.id
         })
-        guard (try? await conversationStore.loadConversationForOrchestration(conversationId)) != nil,
+        guard await conversationStore.conversationExists(id: conversationId),
               !Task.isCancelled,
               conversationStore.conversationSwitchedRevision == selectionRevision else {
             return false
@@ -1336,7 +1336,7 @@ struct ChatView: View {
                 ChatArtifactPinning.visibleSnippets(conversationStore.artifactStore.snippets(for: $0), messageIDs: chatListSummary.messageIDs)
             } ?? [],
             adoptedVersions: currentConversationIdString.map { conversationStore.artifactStore.adoptedVersions(for: $0) } ?? [:],
-            conversationTitle: conversationStore.currentConversation?.title ?? "对话成果",
+            conversationTitle: conversationStore.currentTitle ?? "对话成果",
             onExportConversation: exportConversation,
             onLocateSnippet: { snippet in
                 guard let id = currentConversationIdString,
@@ -1500,7 +1500,7 @@ struct ChatView: View {
                 owner: viewModel.completionFeedback,
                 isVisible: scenePhase == .active && composerState.activeDuetTab == .chat && !isCloudHostActive
             ))
-            .id(NativeChatTimelineSessionIdentity.viewID(conversationId: conversationStore.currentConversation?.id))
+            .id(NativeChatTimelineSessionIdentity.viewID(conversationId: conversationStore.currentConversationID))
         }
     }
 }
