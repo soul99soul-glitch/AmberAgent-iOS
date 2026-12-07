@@ -218,9 +218,13 @@ private struct AmberDuetNotesUnreadDotView: View, Equatable {
             gateway: gateway
         ).unreadCount
         if unread > 0 {
-            Circle()
-                .fill(AmberTheme.accent)
-                .frame(width: 6, height: 6)
+            Text(unread > 9 ? "9+" : "\(unread)")
+                .font(.system(size: 10, weight: .bold))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(AmberTheme.accent, in: Capsule(style: .continuous))
                 .accessibilityIdentifier("chat.duet.notes.unreadDot")
         }
     }

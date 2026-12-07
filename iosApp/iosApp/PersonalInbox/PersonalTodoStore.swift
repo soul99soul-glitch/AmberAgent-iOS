@@ -44,6 +44,8 @@ struct PersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
     var createdAtMs: Int64 = 0
     var updatedAtMs: Int64 = 0
     var completedAtMs: Int64? = nil
+    var dueAtMs: Int64? = nil
+    var remindAtMs: Int64? = nil
     var conversationId: String? = nil
     var sourceLabel: String? = nil
 
@@ -62,6 +64,8 @@ struct PersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
         createdAtMs: Int64 = 0,
         updatedAtMs: Int64 = 0,
         completedAtMs: Int64? = nil,
+        dueAtMs: Int64? = nil,
+        remindAtMs: Int64? = nil,
         conversationId: String? = nil,
         sourceLabel: String? = nil
     ) {
@@ -75,13 +79,15 @@ struct PersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
         self.createdAtMs = createdAtMs
         self.updatedAtMs = updatedAtMs
         self.completedAtMs = completedAtMs
+        self.dueAtMs = dueAtMs
+        self.remindAtMs = remindAtMs
         self.conversationId = conversationId
         self.sourceLabel = sourceLabel
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, note, kind, completed, pinned, resultSummary
-        case createdAtMs, updatedAtMs, completedAtMs, conversationId, sourceLabel
+        case createdAtMs, updatedAtMs, completedAtMs, dueAtMs, remindAtMs, conversationId, sourceLabel
     }
 
     init(from decoder: Decoder) throws {
@@ -96,6 +102,8 @@ struct PersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
         createdAtMs = try container.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
         updatedAtMs = try container.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
         completedAtMs = try container.decodeIfPresent(Int64.self, forKey: .completedAtMs)
+        dueAtMs = try container.decodeIfPresent(Int64.self, forKey: .dueAtMs)
+        remindAtMs = try container.decodeIfPresent(Int64.self, forKey: .remindAtMs)
         conversationId = try container.decodeIfPresent(String.self, forKey: .conversationId)
         sourceLabel = try container.decodeIfPresent(String.self, forKey: .sourceLabel)
     }
@@ -214,6 +222,8 @@ final class PersonalTodoStore {
         kind: PersonalTodoKind = .todo,
         resultSummary: String = "",
         pinned: Bool = false,
+        dueAtMs: Int64? = nil,
+        remindAtMs: Int64? = nil,
         conversationId: String? = nil,
         sourceLabel: String? = nil
     ) throws -> PersonalTodoItem {
@@ -241,12 +251,15 @@ final class PersonalTodoStore {
             createdAtMs: now,
             updatedAtMs: now,
             completedAtMs: isDone ? now : nil,
+            dueAtMs: dueAtMs,
+            remindAtMs: remindAtMs,
             conversationId: cleanConvId,
             sourceLabel: cleanSource
         )
         var next = state
         next.items = Array(([item] + next.items).prefix(Self.maxStoredItems))
         try commit(next)
+        notifyTimedTodoSavedIfNeeded(item)
         return item
     }
 
@@ -292,6 +305,8 @@ final class PersonalTodoStore {
         conversationId: String? = nil,
         sourceLabel: String? = nil,
         note: String = "",
+        dueAtMs: Int64? = nil,
+        remindAtMs: Int64? = nil,
         nowMs: Int64? = nil
     ) -> PersonalTodoItem? {
         guard bucket != .drop else { return nil }
@@ -311,9 +326,16 @@ final class PersonalTodoStore {
                 var next = state
                 var updated = next.items[existingIndex]
                 updated.updatedAtMs = modificationTime(after: updated, now: now)
+                if let dueAtMs, updated.dueAtMs == nil {
+                    updated.dueAtMs = dueAtMs
+                }
+                if let remindAtMs, updated.remindAtMs == nil {
+                    updated.remindAtMs = remindAtMs
+                }
                 next.items[existingIndex] = updated
                 do {
                     try commit(next, nowMs: now)
+                    notifyTimedTodoSavedIfNeeded(updated)
                 } catch {
                     personalTodoLogger.error("Failed to merge captured todo: \(error.localizedDescription, privacy: .public)")
                 }
@@ -335,6 +357,8 @@ final class PersonalTodoStore {
                 createdAtMs: now,
                 updatedAtMs: now,
                 completedAtMs: nil,
+                dueAtMs: dueAtMs,
+                remindAtMs: remindAtMs,
                 conversationId: cleanConvId,
                 sourceLabel: cleanSource
             )
@@ -342,6 +366,7 @@ final class PersonalTodoStore {
             next.items = Array(([item] + next.items).prefix(Self.maxStoredItems))
             do {
                 try commit(next, nowMs: now)
+                notifyTimedTodoSavedIfNeeded(item)
                 return item
             } catch {
                 personalTodoLogger.error("Failed to persist captured todo: \(error.localizedDescription, privacy: .public)")
@@ -366,6 +391,8 @@ final class PersonalTodoStore {
                 createdAtMs: now,
                 updatedAtMs: now,
                 completedAtMs: nil,
+                dueAtMs: dueAtMs,
+                remindAtMs: remindAtMs,
                 conversationId: cleanConvId,
                 sourceLabel: cleanSource
             )
@@ -373,6 +400,7 @@ final class PersonalTodoStore {
             next.items = Array(([item] + next.items).prefix(Self.maxStoredItems))
             do {
                 try commit(next, nowMs: now)
+                notifyTimedTodoSavedIfNeeded(item)
                 return item
             } catch {
                 personalTodoLogger.error("Failed to persist captured suggestion: \(error.localizedDescription, privacy: .public)")
@@ -411,6 +439,8 @@ final class PersonalTodoStore {
             createdAtMs: existing.createdAtMs,
             updatedAtMs: now,
             completedAtMs: completed ? now : nil,
+            dueAtMs: existing.dueAtMs,
+            remindAtMs: existing.remindAtMs,
             conversationId: existing.conversationId,
             sourceLabel: existing.sourceLabel
         )
@@ -545,6 +575,18 @@ final class PersonalTodoStore {
         return max(now, previous == Int64.max ? previous : previous + 1)
     }
 
+    private func notifyTimedTodoSavedIfNeeded(_ item: PersonalTodoItem) {
+        guard !item.isDoneBucket, item.dueAtMs != nil || item.remindAtMs != nil else { return }
+        if self === Self.shared {
+            ProactiveInsightSignalBridge.shared.startObserving()
+        }
+        NotificationCenter.default.post(
+            name: .amberPersonalTodoTimedItemSaved,
+            object: self,
+            userInfo: [ProactiveInsightSignalBridge.todoItemUserInfoKey: item]
+        )
+    }
+
     /// Exports active items and tombstones for Wave 2 `/v2/todos/batch` LWW sync.
     func exportSyncItems(deviceId: String) -> [IOSSyncTodoItem] {
         var result: [IOSSyncTodoItem] = state.items.map { item in
@@ -553,7 +595,8 @@ final class PersonalTodoStore {
                 title: item.title,
                 notes: item.note.isEmpty ? nil : item.note,
                 status: item.isDoneBucket ? "done" : "open",
-                dueAtMs: nil,
+                dueAtMs: item.dueAtMs,
+                remindAtMs: item.remindAtMs,
                 priority: item.pinned ? 1 : nil,
                 sourceDeviceId: deviceId,
                 updatedAtMs: item.updatedAtMs > 0 ? item.updatedAtMs : item.createdAtMs,
@@ -569,6 +612,7 @@ final class PersonalTodoStore {
                     notes: nil,
                     status: "archived",
                     dueAtMs: nil,
+                    remindAtMs: nil,
                     priority: nil,
                     sourceDeviceId: deviceId,
                     updatedAtMs: deletedAtMs,
@@ -619,6 +663,8 @@ final class PersonalTodoStore {
                     createdAtMs: localItem?.createdAtMs ?? remote.updatedAtMs,
                     updatedAtMs: remote.updatedAtMs,
                     completedAtMs: isDone ? (localItem?.completedAtMs ?? remote.updatedAtMs) : nil,
+                    dueAtMs: remote.dueAtMs ?? (remoteModified == localModified ? localItem?.dueAtMs : nil),
+                    remindAtMs: remote.remindAtMs ?? localItem?.remindAtMs,
                     conversationId: localItem?.conversationId,
                     sourceLabel: localItem?.sourceLabel
                 )

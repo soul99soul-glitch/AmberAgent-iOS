@@ -1,14 +1,42 @@
+import CryptoKit
 import Foundation
 @preconcurrency import Shared
 
 @MainActor
 enum IOSWakeToolExecutor {
+    struct DualReminderSyncOutcome: Equatable, Sendable {
+        var cloudWakeupSynced: Bool = false
+        var cloudWakeupId: String? = nil
+        var localNotificationScheduled: Bool = false
+        var localNotificationId: String? = nil
+    }
+
+    typealias CloudWakeupSyncHandler = @MainActor (CloudProactiveWakeupCreateRequest) async throws -> CloudProactiveWakeupRecord
+    typealias CloudWakeupCancelHandler = @MainActor (String) async throws -> Void
+
+    nonisolated static func localFallbackNotificationIdentifier(forRequestID requestID: String) -> String {
+        "amber.wake.fallback.\(stableRequestHash(requestID))"
+    }
+
+    nonisolated static func cloudWakeupIdentifier(forRequestID requestID: String) -> String {
+        "wk_ios_\(stableRequestHash(requestID))"
+    }
+
+    private nonisolated static func stableRequestHash(_ requestID: String) -> String {
+        let digest = SHA256.hash(data: Data(requestID.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func execute(
         tool: UIMessagePart.Tool,
         runID: String,
         conversationID: String?,
         messages: [UIMessage],
-        scheduler: IOSWakeScheduler
+        scheduler: IOSWakeScheduler,
+        cloudWakeupSync: CloudWakeupSyncHandler? = nil,
+        cloudWakeupCancel: CloudWakeupCancelHandler? = nil,
+        localNotificationCenter: (any IOSLocalNotificationCenter)? = nil,
+        now: @escaping () -> Date = Date.init
     ) async -> String {
         guard let conversationID, !conversationID.isEmpty, !runID.isEmpty else {
             return failure(tool.toolName, "续跑任务缺少所属会话或运行标识。")
@@ -83,6 +111,7 @@ enum IOSWakeToolExecutor {
                 guard !callID.isEmpty else {
                     return failure(tool.toolName, "计划缺少工具调用标识，无法保证重复投递不创建重复任务。")
                 }
+                let requestID = "\(runID):\(callID)"
                 let task = try await scheduler.schedule(
                     conversationID: conversationID,
                     sourceRunID: runID,
@@ -92,11 +121,33 @@ enum IOSWakeToolExecutor {
                     fireAt: fireAt,
                     event: event,
                     requiresForeground: args["requires_foreground"] as? Bool ?? false,
-                    requestID: "\(runID):\(callID)",
+                    requestID: requestID,
                     intervalMinutes: intervalMinutes,
                     watchCondition: watchCondition,
                     stopWhenTriggered: stopWhenTriggered
                 )
+                let dualOutcome = await registerDualGuaranteedReminderIfNeeded(
+                    task: task,
+                    conversationID: conversationID,
+                    cloudWakeupSync: cloudWakeupSync,
+                    localNotificationCenter: localNotificationCenter,
+                    now: now
+                )
+                let noteText: String = {
+                    if task.isRecurringWatch {
+                        return "周期盯梢任务已保存；未命中触发条件时会自动静默续期到下一周期，命中条件时提醒用户。iOS 不保证准点执行或自动切到前台。"
+                    }
+                    if dualOutcome.cloudWakeupSynced && dualOutcome.localNotificationScheduled {
+                        return "计划已保存，并已同步云端 24×7 APNs 提醒与本机断网兜底通知（共享 requestID 去重）。"
+                    }
+                    if dualOutcome.cloudWakeupSynced {
+                        return "计划已保存，并已同步云端 24×7 APNs 提醒准点触达。"
+                    }
+                    if dualOutcome.localNotificationScheduled {
+                        return "计划已保存，并已注册本机准点通知提醒；后台自动续跑仍受 iOS 系统调度约束。"
+                    }
+                    return "计划已保存；iOS 不保证准点执行或自动切到前台。requires_foreground 的工作等待前台执行机会。event 只由快捷指令或外部入口显式报告同名事件触发，不代表正在监听其他 App。"
+                }()
                 var response: [String: Any] = [
                     "ok": true,
                     "tool": tool.toolName,
@@ -106,10 +157,16 @@ enum IOSWakeToolExecutor {
                     "task": try jsonObject(task),
                     "execution_guaranteed": false,
                     "scheduling_status": scheduler.schedulingStatus,
-                    "note": task.isRecurringWatch
-                        ? "周期盯梢任务已保存；未命中触发条件时会自动静默续期到下一周期，命中条件时提醒用户。iOS 不保证准点执行或自动切到前台。"
-                        : "计划已保存；iOS 不保证准点执行或自动切到前台。requires_foreground 的工作等待前台执行机会。event 只由快捷指令或外部入口显式报告同名事件触发，不代表正在监听其他 App。"
+                    "cloud_wakeup_synced": dualOutcome.cloudWakeupSynced,
+                    "local_notification_fallback_scheduled": dualOutcome.localNotificationScheduled,
+                    "note": noteText
                 ]
+                if let cloudWakeupId = dualOutcome.cloudWakeupId {
+                    response["cloud_wakeup_id"] = cloudWakeupId
+                }
+                if let localNotificationId = dualOutcome.localNotificationId {
+                    response["local_notification_id"] = localNotificationId
+                }
                 if let interval = task.intervalMinutes {
                     response["interval_minutes"] = interval
                 }
@@ -132,8 +189,16 @@ enum IOSWakeToolExecutor {
                       let id = nonemptyString(args["task_id"]) else {
                     return failure(tool.toolName, "请提供当前会话中的 task_id。")
                 }
+                let existingTask = scheduler.tasks(conversationID: conversationID).first { $0.id == id }
                 try await scheduler.cancel(id: id, conversationID: conversationID)
-                let task = scheduler.tasks(conversationID: conversationID).first { $0.id == id }
+                let task = scheduler.tasks(conversationID: conversationID).first { $0.id == id } ?? existingTask
+                if let requestID = task?.requestID, !requestID.isEmpty {
+                    await cancelDualGuaranteedReminder(
+                        requestID: requestID,
+                        cloudWakeupCancel: cloudWakeupCancel,
+                        localNotificationCenter: localNotificationCenter
+                    )
+                }
                 return IOSWorkspaceStore.json([
                     "ok": true, "tool": tool.toolName, "status": task?.status.rawValue ?? "cancel_requested", "task_id": id,
                     "note": "取消不能撤销已经发生的操作；已完成的任务保留实际完成状态。"
@@ -143,6 +208,111 @@ enum IOSWakeToolExecutor {
             }
         } catch {
             return failure(tool.toolName, (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+    }
+
+    /// Registers a dual-guaranteed reminder for explicit timed one-shot `wake_schedule` tasks:
+    /// 1) Syncs a Cloud `ProactiveWakeup` (24x7 APNs delivery) whenever Amber Cloud is paired;
+    /// 2) Schedules an on-device `UNTimeIntervalNotificationTrigger` offline fallback sharing a
+    ///    deterministic identifier derived from `task.requestID` so retries never duplicate alerts.
+    private static func registerDualGuaranteedReminderIfNeeded(
+        task: IOSWakeTask,
+        conversationID: String,
+        cloudWakeupSync: CloudWakeupSyncHandler?,
+        localNotificationCenter: (any IOSLocalNotificationCenter)?,
+        now: @escaping () -> Date
+    ) async -> DualReminderSyncOutcome {
+        guard !task.isRecurringWatch, let fireAt = task.fireAt else {
+            return DualReminderSyncOutcome()
+        }
+        var outcome = DualReminderSyncOutcome()
+        let currentDate = now()
+        guard fireAt.timeIntervalSince(currentDate) >= 5 else {
+            return outcome
+        }
+
+        let stableCloudId = cloudWakeupIdentifier(forRequestID: task.requestID)
+        let resolvedCloudSync: CloudWakeupSyncHandler? = cloudWakeupSync ?? {
+            guard let client = MacGatewayStore.shared.slot(for: .cloud).client else { return nil }
+            return { request in
+                try await client.createProactiveWakeup(request)
+            }
+        }()
+
+        if let resolvedCloudSync {
+            let triggerMs = Int64((fireAt.timeIntervalSince1970 * 1_000).rounded())
+            let detail = String(task.origin.userText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
+            let request = CloudProactiveWakeupCreateRequest(
+                id: stableCloudId,
+                requestId: task.requestID,
+                kind: "agent",
+                title: String(task.title.prefix(100)),
+                detail: detail,
+                checkPrompt: String(task.prompt.prefix(2_000)),
+                triggerAtEpochMs: triggerMs,
+                userRequested: true,
+                sourceConversationId: conversationID
+            )
+            if let created = try? await resolvedCloudSync(request) {
+                outcome.cloudWakeupSynced = true
+                outcome.cloudWakeupId = created.id
+            }
+        }
+
+        let center: any IOSLocalNotificationCenter = localNotificationCenter ?? IOSUserNotificationCenterAdapter(now: now)
+        if await center.authorization() == .allowed,
+           let deepLink = IOSAppDeepLink.url(for: .conversation(id: conversationID))
+               ?? IOSAppDeepLink.url(for: .latestConversation) {
+            let fallbackId = localFallbackNotificationIdentifier(forRequestID: task.requestID)
+            center.removePendingRequests(identifiers: [fallbackId])
+            let cleanPrompt = task.prompt
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = cleanPrompt.isEmpty ? "到点了，点按回到对话查看提醒。" : String(cleanPrompt.prefix(160))
+            let notificationRequest = IOSLocalNotificationRequest(
+                identifier: fallbackId,
+                title: String(task.title.prefix(80)),
+                body: body,
+                fireDate: fireAt,
+                deepLink: deepLink,
+                userInfo: [
+                    "wakeRequestID": task.requestID,
+                    "wakeTaskID": task.id,
+                    "conversationID": conversationID,
+                    "fallback": "true"
+                ],
+                playsSound: true,
+                timeSensitive: false
+            )
+            if (try? await center.add(notificationRequest)) != nil {
+                outcome.localNotificationScheduled = true
+                outcome.localNotificationId = fallbackId
+            }
+        }
+
+        return outcome
+    }
+
+    private static func cancelDualGuaranteedReminder(
+        requestID: String,
+        cloudWakeupCancel: CloudWakeupCancelHandler?,
+        localNotificationCenter: (any IOSLocalNotificationCenter)?
+    ) async {
+        let fallbackId = localFallbackNotificationIdentifier(forRequestID: requestID)
+        let center: any IOSLocalNotificationCenter = localNotificationCenter ?? IOSUserNotificationCenterAdapter()
+        center.removePendingRequests(identifiers: [fallbackId])
+        center.removeDeliveredRequests(identifiers: [fallbackId])
+
+        let stableCloudId = cloudWakeupIdentifier(forRequestID: requestID)
+        let resolvedCancel: CloudWakeupCancelHandler? = cloudWakeupCancel ?? {
+            guard let client = MacGatewayStore.shared.slot(for: .cloud).client else { return nil }
+            return { id in
+                try await client.cancelProactiveWakeup(id: id)
+            }
+        }()
+        if let resolvedCancel {
+            try? await resolvedCancel(stableCloudId)
         }
     }
 

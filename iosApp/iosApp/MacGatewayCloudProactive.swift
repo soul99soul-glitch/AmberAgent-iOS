@@ -500,6 +500,18 @@ struct CloudProactiveSignalResponse: Codable, Equatable, Sendable {
     var event: MacGatewayCloudDialogueEvent
 }
 
+struct CloudProactiveWakeupCreateRequest: Codable, Equatable, Sendable {
+    var id: String? = nil
+    var requestId: String? = nil
+    var kind: String = "agent"
+    var title: String
+    var detail: String = ""
+    var checkPrompt: String? = nil
+    var triggerAtEpochMs: Int64
+    var userRequested: Bool = true
+    var sourceConversationId: String? = nil
+}
+
 // MARK: - MacGatewayClient Proactive Endpoints
 
 extension MacGatewayClient {
@@ -693,9 +705,34 @@ extension MacGatewayClient {
         _ = try await send("DELETE", "/v2/proactive/mail-watches/\(encoded)")
     }
 
+    @discardableResult
+    func createProactiveWakeup(_ request: CloudProactiveWakeupCreateRequest) async throws -> CloudProactiveWakeupRecord {
+        struct WrappedResponse: Decodable { var wakeup: CloudProactiveWakeupRecord }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bodyData = try encoder.encode(request)
+        let raw = try await sendData("POST", "/v2/proactive/wakeups", bodyData: bodyData)
+        if let wrapped: WrappedResponse = try? decode(raw) {
+            return wrapped.wakeup
+        }
+        return try decode(raw)
+    }
+
     func cancelProactiveWakeup(id: String) async throws {
         let encoded = try Self.validatedEncodedWakeupId(id)
         _ = try await send("DELETE", "/v2/proactive/wakeups/\(encoded)")
+    }
+
+    @discardableResult
+    func uploadProactiveFollowups(_ candidates: [ProactiveFollowupCandidate]) async throws -> ProactiveFollowupUploadResponse {
+        let sanitized = ProactiveInsightSignalBridge.sanitizedCandidates(candidates)
+        guard !sanitized.isEmpty else {
+            return ProactiveFollowupUploadResponse(accepted: 0, skipped: 0)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bodyData = try encoder.encode(ProactiveFollowupUploadRequest(candidates: sanitized))
+        return try decode(await sendData("POST", "/v2/proactive/followups", bodyData: bodyData))
     }
 
     @discardableResult

@@ -856,7 +856,10 @@ extension MacGatewayStore {
                     guard let current = known[item.id] else { return true }
                     let localTime = max(item.updatedAtMs, item.deletedAtMs ?? 0)
                     let remoteTime = max(current.updatedAtMs, current.deletedAtMs ?? 0)
-                    return localTime > remoteTime || (localTime == remoteTime && item.deletedAtMs != nil && current.deletedAtMs == nil)
+                    return localTime > remoteTime
+                        || (localTime == remoteTime && item.deletedAtMs != nil && current.deletedAtMs == nil)
+                        || (localTime == remoteTime && item.dueAtMs != current.dueAtMs && item.dueAtMs != nil)
+                        || (localTime == remoteTime && item.remindAtMs != current.remindAtMs && item.remindAtMs != nil)
                 }
                 for offset in stride(from: 0, to: changes.count, by: 40) {
                     let batch = Array(changes[offset..<min(offset + 40, changes.count)])

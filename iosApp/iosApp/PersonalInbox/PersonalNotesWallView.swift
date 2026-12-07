@@ -123,7 +123,8 @@ private struct PersonalNotesWallContent: View {
                             FocusPostcardNoteCard(
                                 entry: focus,
                                 nowMs: nowMs,
-                                onTap: { openDetail(focus) }
+                                onTap: { openDetail(focus) },
+                                onContinueInChat: { continueFromWall(focus) }
                             )
                         }
 
@@ -160,8 +161,7 @@ private struct PersonalNotesWallContent: View {
                     entry: entry,
                     nowMs: nowMs,
                     onContinueInChat: {
-                        selectedNoteId = nil
-                        actions.onContinueInChat?(entry)
+                        continueFromWall(entry)
                     },
                     onTogglePin: {
                         togglePin(entry)
@@ -455,15 +455,24 @@ private struct PersonalNotesWallContent: View {
     // MARK: - Actions
 
     private func openDetail(_ entry: NotesWallEntry) {
-        if !entry.read {
-            if entry.isCloudCard {
-                _ = notesStore.markCloudCardRead(entry.rawId)
-                sendCloudFeedback(.opened, for: entry)
-            } else {
-                _ = notesStore.markRead(entry.rawId)
-            }
-        }
+        markEntryReadIfNeeded(entry)
         selectedNoteId = entry.id
+    }
+
+    private func continueFromWall(_ entry: NotesWallEntry) {
+        markEntryReadIfNeeded(entry)
+        selectedNoteId = nil
+        actions.onContinueInChat?(entry)
+    }
+
+    private func markEntryReadIfNeeded(_ entry: NotesWallEntry) {
+        guard !entry.read else { return }
+        if entry.isCloudCard {
+            _ = notesStore.markCloudCardRead(entry.rawId)
+            sendCloudFeedback(.opened, for: entry)
+        } else {
+            _ = notesStore.markRead(entry.rawId)
+        }
     }
 
     private func togglePin(_ entry: NotesWallEntry) {
@@ -510,6 +519,7 @@ private struct FocusPostcardNoteCard: View {
     let entry: NotesWallEntry
     let nowMs: Int64
     let onTap: () -> Void
+    let onContinueInChat: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -529,7 +539,7 @@ private struct FocusPostcardNoteCard: View {
             timestampMs: entry.createdAtMs,
             nowMs: nowMs
         )
-        let metadata = [entry.followupSourceLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
+        let metadata = [entry.sourceBadgeLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(entry.body)
         let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(cleanBody)
@@ -540,70 +550,92 @@ private struct FocusPostcardNoteCard: View {
             codeBackground: AmberTheme.foreground.opacity(colorScheme == .dark ? 0.14 : 0.08)
         )
 
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 10) {
-                    NoteAuthorAvatarView(
-                        isMainPersona: entry.isMainPersona,
-                        emoji: entry.authorAvatarEmoji,
-                        size: 34
-                    )
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: onTap) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 10) {
+                        NoteAuthorAvatarView(
+                            isMainPersona: entry.isMainPersona,
+                            emoji: entry.authorAvatarEmoji,
+                            size: 34
+                        )
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(entry.authorName)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(AmberTheme.foreground)
-                            .lineLimit(1)
-                        if !metadata.isEmpty {
-                            Text(verbatim: metadata)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(AmberTheme.muted2)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(entry.authorName)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(AmberTheme.foreground)
                                 .lineLimit(1)
+                            if !metadata.isEmpty {
+                                Text(verbatim: metadata)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(AmberTheme.muted2)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer(minLength: 6)
+
+                        if entry.pinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(AmberTheme.accent)
+                                .accessibilityLabel("已置顶")
+                        }
+                        if !entry.read {
+                            Circle()
+                                .fill(AmberTheme.accent)
+                                .frame(width: 8, height: 8)
+                                .accessibilityIdentifier("notes-unread-dot-\(entry.id)")
                         }
                     }
 
-                    Spacer(minLength: 6)
-
-                    if entry.pinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(AmberTheme.accent)
-                            .accessibilityLabel("已置顶")
+                    if !entry.title.isEmpty {
+                        Text(entry.title)
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(AmberTheme.foreground)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
                     }
-                    if !entry.read {
-                        Circle()
-                            .fill(AmberTheme.accent)
-                            .frame(width: 8, height: 8)
-                            .accessibilityIdentifier("notes-unread-dot-\(entry.id)")
+
+                    if !strippedBody.isEmpty && strippedBody != entry.title {
+                        Text(previewBody)
+                            .font(.system(size: 13))
+                            .foregroundStyle(AmberTheme.foreground2)
+                            .lineSpacing(3)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
                     }
                 }
-
-                if !entry.title.isEmpty {
-                    Text(entry.title)
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(AmberTheme.foreground)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-
-                if !strippedBody.isEmpty && strippedBody != entry.title {
-                    Text(previewBody)
-                        .font(.system(size: 13))
-                        .foregroundStyle(AmberTheme.foreground2)
-                        .lineSpacing(3)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(cardFill, in: shape)
-            .overlay {
-                shape.stroke(borderColor, lineWidth: 0.75)
+            .buttonStyle(.plain)
+
+            HStack {
+                Spacer()
+                Button(action: onContinueInChat) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "bubble.left.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(IOSAppLocalization.string("接着聊", defaultValue: "接着聊"))
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(AmberTheme.accent)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(AmberTheme.accent.opacity(0.12), in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("notes-focus-continue-chat")
             }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardFill, in: shape)
+        .overlay {
+            shape.stroke(borderColor, lineWidth: 0.75)
+        }
         .accessibilityIdentifier("notes-focus-card")
     }
 }
@@ -648,7 +680,7 @@ private struct StickyGridNoteCard: View {
             timestampMs: entry.createdAtMs,
             nowMs: nowMs
         )
-        let metadata = [entry.followupSourceLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
+        let metadata = [entry.sourceBadgeLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(entry.body)
         let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(cleanBody)
@@ -738,7 +770,7 @@ private struct PersonalNoteDetailSheet: View {
             timestampMs: entry.createdAtMs,
             nowMs: nowMs
         )
-        let metadata = [entry.followupSourceLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
+        let metadata = [entry.sourceBadgeLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 10) {
                 NoteAuthorAvatarView(

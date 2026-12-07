@@ -18,6 +18,7 @@ enum PersonalTodoToolCatalog {
     Tasks inbox & recap (`todo_add` / `todo_complete` / `todo_list`):
     - Use distilled, natural human-readable titles (never raw placeholders or IDs).
     - Record with `todo_add(kind="todo")` when the user delegates a concrete task or asks to track/follow up on something; call `todo_complete(..., result_summary=...)` once finished.
+    - Whenever the user mentions a concrete date, deadline, appointment, or preparation time (e.g. a medical exam requiring fasting the night before), ALWAYS pass structured ISO8601 `due_at` and/or `remind_at` so Amber Cloud can remind them on time.
     - When you finish a substantial multi-step task directly in chat, you may file a brief recap via `todo_add(kind="done", title=..., result_summary=...)`.
     - When you spot a genuinely overlooked follow-up or high-value next action from conversation or memory, surface it via `todo_add(kind="suggested", title=..., note=...)`.
     - Never record casual chit-chat or trivial greetings.
@@ -52,6 +53,14 @@ enum PersonalTodoToolCatalog {
                     "pinned": {
                       "type": "boolean",
                       "description": "Optional. Pin urgent or high-priority items to the top. Defaults to false."
+                    },
+                    "due_at": {
+                      "type": "string",
+                      "description": "Optional ISO8601 deadline or event time with timezone (e.g. 2026-12-13T08:00:00+08:00)."
+                    },
+                    "remind_at": {
+                      "type": "string",
+                      "description": "Optional ISO8601 proactive reminder time with timezone (e.g. 2026-12-12T21:30:00+08:00)."
                     }
                   },
                   "required": ["title"],
@@ -195,6 +204,36 @@ enum PersonalTodoToolService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let pinned = parseBool(args["pinned"]) ?? false
 
+        let rawDueAt = args["due_at"] ?? args["dueAt"]
+        let dueAtMs: Int64?
+        if let rawDueAt, !(rawDueAt is NSNull) {
+            guard let parsed = parseISO8601EpochMs(rawDueAt) else {
+                return json([
+                    "ok": false,
+                    "error": "invalid_arguments",
+                    "message": "due_at 必须是带时区的 ISO8601 时间（例如 2026-12-13T08:00:00+08:00）。",
+                ])
+            }
+            dueAtMs = parsed
+        } else {
+            dueAtMs = nil
+        }
+
+        let rawRemindAt = args["remind_at"] ?? args["remindAt"]
+        let remindAtMs: Int64?
+        if let rawRemindAt, !(rawRemindAt is NSNull) {
+            guard let parsed = parseISO8601EpochMs(rawRemindAt) else {
+                return json([
+                    "ok": false,
+                    "error": "invalid_arguments",
+                    "message": "remind_at 必须是带时区的 ISO8601 时间（例如 2026-12-12T21:30:00+08:00）。",
+                ])
+            }
+            remindAtMs = parsed
+        } else {
+            remindAtMs = nil
+        }
+
         let resolvedSourceLabel: String? = {
             if let bot = specialistBotStore.findByConversationId(conversationId) {
                 return bot.name
@@ -209,6 +248,8 @@ enum PersonalTodoToolService {
                 kind: kind,
                 resultSummary: resultSummary,
                 pinned: pinned,
+                dueAtMs: dueAtMs,
+                remindAtMs: remindAtMs,
                 conversationId: conversationId,
                 sourceLabel: resolvedSourceLabel
             )
@@ -318,8 +359,40 @@ enum PersonalTodoToolService {
         if !item.note.isEmpty { dict["note"] = item.note }
         if !item.resultSummary.isEmpty { dict["result_summary"] = item.resultSummary }
         if let completedAtMs = item.completedAtMs { dict["completed_at_ms"] = completedAtMs }
+        if let dueAtMs = item.dueAtMs {
+            dict["due_at_ms"] = dueAtMs
+            dict["due_at"] = formatISO8601EpochMs(dueAtMs)
+        }
+        if let remindAtMs = item.remindAtMs {
+            dict["remind_at_ms"] = remindAtMs
+            dict["remind_at"] = formatISO8601EpochMs(remindAtMs)
+        }
         if let sourceLabel = item.sourceLabel { dict["source_label"] = sourceLabel }
         return dict
+    }
+
+    private static func parseISO8601EpochMs(_ value: Any?) -> Int64? {
+        guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            return nil
+        }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: text) {
+            return Int64((date.timeIntervalSince1970 * 1_000).rounded())
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        if let date = standard.date(from: text) {
+            return Int64((date.timeIntervalSince1970 * 1_000).rounded())
+        }
+        return nil
+    }
+
+    private static func formatISO8601EpochMs(_ ms: Int64) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: Date(timeIntervalSince1970: Double(ms) / 1_000))
     }
 
     private static func parseBool(_ value: Any?) -> Bool? {

@@ -750,6 +750,43 @@ enum CloudProactiveNotification {
         }
     }
 
+    static func foregroundPresentationOptions(
+        userInfo: [AnyHashable: Any],
+        interruptionLevel: UNNotificationInterruptionLevel? = nil
+    ) -> UNNotificationPresentationOptions {
+        let aps = userInfo["aps"] as? [AnyHashable: Any]
+        let rawLevel = (
+            (aps?["interruption-level"] as? String)
+                ?? (userInfo["interruption-level"] as? String)
+                ?? (userInfo["interruptionLevel"] as? String)
+        )?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if let rawLevel, !rawLevel.isEmpty {
+            switch rawLevel {
+            case "active", "time-sensitive", "critical":
+                return [.banner, .list, .sound]
+            case "passive":
+                return [.list]
+            default:
+                break
+            }
+        }
+        if userInfo["silent"] as? Bool == true {
+            return [.list]
+        }
+        if let interruptionLevel {
+            switch interruptionLevel {
+            case .active, .timeSensitive, .critical:
+                return [.banner, .list, .sound]
+            case .passive:
+                return [.list]
+            @unknown default:
+                return [.list]
+            }
+        }
+        return [.list]
+    }
+
     static func failureTitle() -> String {
         IOSAppLocalization.string("操作未完成", defaultValue: "操作未完成")
     }
@@ -1011,6 +1048,7 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
         identifier: String,
         categoryIdentifier: String,
         userInfo: [AnyHashable: Any],
+        interruptionLevel: UNNotificationInterruptionLevel? = nil,
         pollCloudDialogue: @escaping @MainActor () async -> Void = {
             _ = await MacGatewayStore.shared.slot(for: .cloud).pollCloudDialogueEvents()
         }
@@ -1019,7 +1057,10 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
             Task { @MainActor in
                 await pollCloudDialogue()
             }
-            return [.list]
+            return CloudProactiveNotification.foregroundPresentationOptions(
+                userInfo: userInfo,
+                interruptionLevel: interruptionLevel
+            )
         }
         if let pushType = userInfo["type"] as? String,
            ["approval", "handoff", "relay", "cloud_reply"].contains(pushType) {
@@ -1121,7 +1162,8 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
         handleWillPresent(
             identifier: notification.request.identifier,
             categoryIdentifier: notification.request.content.categoryIdentifier,
-            userInfo: notification.request.content.userInfo
+            userInfo: notification.request.content.userInfo,
+            interruptionLevel: notification.request.content.interruptionLevel
         )
     }
 

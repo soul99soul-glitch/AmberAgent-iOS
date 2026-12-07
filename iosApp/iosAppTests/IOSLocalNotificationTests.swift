@@ -323,24 +323,56 @@ struct IOSLocalNotificationTests {
         #expect(mute.options.contains(.destructive))
     }
 
-    @Test func proactiveWillPresentReturnsListOnlyAndTriggersCloudDialoguePoll() async {
+    @Test func proactiveWillPresentDistinguishesActiveAndPassiveAndTriggersCloudDialoguePoll() async {
         let delegate = AmberAppDelegate()
         var pollCount = 0
 
-        let options = delegate.handleWillPresent(
-            identifier: "proactive-1",
+        // Passive / legacy proactive alert stays quiet in foreground list while polling cloud dialogue.
+        let passiveOptions = delegate.handleWillPresent(
+            identifier: "proactive-passive-1",
             categoryIdentifier: CloudProactiveNotification.category,
-            userInfo: ["signalId": "wt_signal_1"],
+            userInfo: [
+                "signalId": "wt_signal_1",
+                "aps": ["interruption-level": "passive"]
+            ],
+            interruptionLevel: .passive,
             pollCloudDialogue: {
                 pollCount += 1
             }
         )
+        #expect(passiveOptions == [.list])
 
-        #expect(options == [.list])
-        for _ in 0..<10 where pollCount == 0 {
+        // Active high-priority proactive alert (e.g. Track 1 reminder / wakeup) surfaces foreground banner + sound.
+        let activeOptions = delegate.handleWillPresent(
+            identifier: "proactive-active-1",
+            categoryIdentifier: CloudProactiveNotification.category,
+            userInfo: [
+                "signalId": "wk_signal_1",
+                "aps": ["interruption-level": "active", "sound": "default"]
+            ],
+            interruptionLevel: .active,
+            pollCloudDialogue: {
+                pollCount += 1
+            }
+        )
+        #expect(activeOptions == [.banner, .list, .sound])
+
+        // Time-sensitive proactive alert also surfaces foreground banner + sound.
+        let urgentOptions = delegate.handleWillPresent(
+            identifier: "proactive-urgent-1",
+            categoryIdentifier: CloudProactiveNotification.category,
+            userInfo: ["signalId": "wk_urgent_1"],
+            interruptionLevel: .timeSensitive,
+            pollCloudDialogue: {
+                pollCount += 1
+            }
+        )
+        #expect(urgentOptions == [.banner, .list, .sound])
+
+        for _ in 0..<20 where pollCount < 3 {
             await Task.yield()
         }
-        #expect(pollCount == 1)
+        #expect(pollCount == 3)
 
         // Non-proactive categories retain existing foreground presentation behavior.
         let other = delegate.handleWillPresent(
@@ -352,7 +384,7 @@ struct IOSLocalNotificationTests {
             }
         )
         #expect(other == [.banner, .sound])
-        #expect(pollCount == 1)
+        #expect(pollCount == 3)
     }
 
     @Test func proactiveDidReceiveActAndDefaultTapSubmitValidatedDeepLinks() async throws {

@@ -1412,4 +1412,118 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         )
         XCTAssertEqual(projection.suggestedItems.map(\.rawId), ["cand-distinct"])
     }
+
+    func testPersonalTodoDueAndRemindAtToolParsingPersistenceAndCloudSyncExport() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TodoDueAtSync-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("todos.json")
+        let store = PersonalTodoStore(storageFileURL: fileURL, clock: { 1_796_720_400_000 })
+
+        let badResp = PersonalTodoToolService.execute(
+            toolName: PersonalTodoToolCatalog.addToolName,
+            arguments: #"{"title":"体检","due_at":"not-a-date"}"#,
+            conversationId: nil,
+            store: store
+        )
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(badResp)?["ok"] as? Bool, false)
+
+        let addResp = PersonalTodoToolService.execute(
+            toolName: PersonalTodoToolCatalog.addToolName,
+            arguments: #"{"title":"12月13日京东门诊体检","note":"前一晚22点后禁食禁水","due_at":"2026-12-13T08:00:00+08:00","remind_at":"2026-12-12T21:30:00+08:00"}"#,
+            conversationId: "conv-1",
+            store: store
+        )
+        let addObj = try XCTUnwrap(ChatToolCallParsing.jsonObject(addResp))
+        XCTAssertEqual(addObj["ok"] as? Bool, true)
+        let todoObj = try XCTUnwrap(addObj["todo"] as? [String: Any])
+        let dueAtMs = try XCTUnwrap(todoObj["due_at_ms"] as? Int64 ?? (todoObj["due_at_ms"] as? NSNumber)?.int64Value)
+        let remindAtMs = try XCTUnwrap(todoObj["remind_at_ms"] as? Int64 ?? (todoObj["remind_at_ms"] as? NSNumber)?.int64Value)
+        XCTAssertLessThan(remindAtMs, dueAtMs)
+
+        // Reload from disk preserves dueAtMs and remindAtMs.
+        let reloaded = PersonalTodoStore(storageFileURL: fileURL)
+        let persisted = try XCTUnwrap(reloaded.list().first)
+        XCTAssertEqual(persisted.dueAtMs, dueAtMs)
+        XCTAssertEqual(persisted.remindAtMs, remindAtMs)
+
+        // Export to cloud sync preserves dueAtMs and remindAtMs.
+        let exported = reloaded.exportSyncItems(deviceId: "iphone-1")
+        let syncItem = try XCTUnwrap(exported.first)
+        XCTAssertEqual(syncItem.dueAtMs, dueAtMs)
+        XCTAssertEqual(syncItem.remindAtMs, remindAtMs)
+
+        // Merge from cloud round-trip (even if older cloud omits remindAtMs) preserves both fields.
+        var echoed = syncItem
+        echoed.remindAtMs = nil
+        try reloaded.mergeSyncedItems([echoed])
+        XCTAssertEqual(reloaded.list().first?.dueAtMs, dueAtMs)
+        XCTAssertEqual(reloaded.list().first?.remindAtMs, remindAtMs)
+    }
+
+    func testAgentNotesWallInsightRetention72HoursBadgesAndContinuePrompt() throws {
+        let nowMs: Int64 = 1_796_720_400_000
+        let hourMs: Int64 = 3_600_000
+
+        // Insight card 48h old (even with a short 2h legacy expiresAtMs) must remain visible for 72h.
+        let recentInsight = MacGatewayCloudDialogueEvent(
+            seq: 50,
+            id: "proactive:ins-48h",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "明早体检记得今晚十点后别再吃喝，身份证顺手装包里。",
+            topicId: "insight:checkup-1213",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "ins-48h",
+                topicKey: "insight:checkup-1213",
+                category: "PROACTIVE_INSIGHT",
+                title: "明早体检前禁食提醒",
+                sourceLabel: "洞察留言",
+                expiresAtMs: (nowMs - 48 * hourMs) + 2 * hourMs
+            ),
+            createdAtMs: nowMs - 48 * hourMs
+        )
+        // Care card 75h old expires after the 72h insight retention window.
+        let expiredCare = MacGatewayCloudDialogueEvent(
+            seq: 51,
+            id: "proactive:care-75h",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "已经超过 72 小时的旧主动关怀。",
+            topicId: "care:old-1",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "care-75h",
+                topicKey: "care:old-1",
+                category: "CARE_CHECKIN",
+                title: "旧主动关怀",
+                sourceLabel: "主动关怀",
+                expiresAtMs: nil
+            ),
+            createdAtMs: nowMs - 75 * hourMs
+        )
+        let localInsight = AgentNoteItem(
+            id: "local-ins-1",
+            authorName: "Amber",
+            isMainPersona: true,
+            title: "发布会彩排冲突空档",
+            body: "周三上午 10 点有冲突，下午 3 点整段空闲可挪动。",
+            createdAtMs: nowMs - hourMs,
+            sourceKind: .botNote,
+            category: .insight
+        )
+
+        let projection = AgentNotesWallBuilder.buildProjection(
+            notesState: AgentNotesState(notes: [localInsight]),
+            cloudProactiveEvents: [recentInsight, expiredCare],
+            nowMs: nowMs
+        )
+        let cloudEntry = try XCTUnwrap(projection.findById("cloud:ins-48h"))
+        XCTAssertEqual(cloudEntry.sourceBadgeLabel, "洞察留言")
+        XCTAssertTrue(cloudEntry.continueInChatPrompt.contains("明早体检前禁食提醒"))
+        XCTAssertTrue(cloudEntry.continueInChatPrompt.contains("十点后别再吃喝"))
+        XCTAssertNil(projection.findById("cloud:care-75h"))
+
+        let localEntry = try XCTUnwrap(projection.findById("note:local-ins-1"))
+        XCTAssertEqual(localEntry.sourceBadgeLabel, "洞察留言")
+    }
 }

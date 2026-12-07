@@ -1882,11 +1882,12 @@ extension ChatView {
         Task { @MainActor in
             let cloud = MacGatewayStore.shared
             if entry.isCloudCard {
-                guard cloud.connection != nil else {
-                    composerState.cloudDialogueErrorMessage = "云端尚未连接，请连接后再继续这条动态。"
-                    return
-                }
-                if let event = entry.cloudEvent, event.isWallEligibleFollowup,
+                if cloud.connection == nil {
+                    if activeSpecialistBot != nil {
+                        await selectMainPersonaConversation()
+                    }
+                    if cloud.isCloudMainDialogueSelected { selectMainDialogueHost(useCloud: false) }
+                } else if let event = entry.cloudEvent, event.isWallEligibleFollowup,
                    let conversationId = event.conversationId?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !conversationId.isEmpty,
                    conversationId != cloud.cloudMainConversationScope {
@@ -1926,9 +1927,7 @@ extension ChatView {
                 }
             }
             if viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                viewModel.inputText = entry.title.isEmpty
-                    ? "接着聊聊刚才这条动态："
-                    : "关于「\(entry.title)」，我想接着聊聊："
+                viewModel.inputText = entry.continueInChatPrompt
             }
             composerState.isInputFocused = true
         }

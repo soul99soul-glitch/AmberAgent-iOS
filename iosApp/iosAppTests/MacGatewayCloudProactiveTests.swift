@@ -1472,4 +1472,97 @@ extension MacGatewayCloudProactiveTests {
         #expect(gateway.cloudDialogueSubmissions.first?.isUnifiedDelegation == true)
         #expect(gateway.cloudDialogueSubmissions.first?.replyTo?.preview == "")
     }
+
+    @Test @MainActor
+    func livePresenceReportPreserves24HourTTLWhenCalendarSharingEnabled() async throws {
+        let suite = "ProactivePresenceTTL.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        #expect(MacGatewayStore.livePresenceTTLSeconds(
+            shareCalendarUpcoming: true,
+            shareRemindersDue: false,
+            shareWorkspaceArtifacts: false
+        ) == 86_400)
+        #expect(MacGatewayStore.livePresenceTTLSeconds(
+            shareCalendarUpcoming: false,
+            shareRemindersDue: false,
+            shareWorkspaceArtifacts: false
+        ) == 3_600)
+
+        let server = MockProactiveServer { method, path, body in
+            if method == "PUT", path == "/v2/device-context/snapshot" {
+                return (200, #"{"status":"active","deviceId":"iphone","capturedAtEpochMs":1,"ttlSeconds":86400,"expiresAtEpochMs":86400001,"domains":["calendarUpcoming"]}"#)
+            }
+            return (404, #"{"error":"not_found"}"#)
+        }
+        let client = makeClient(server: server)
+        let store = MacGatewayStore(defaults: defaults)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["cloud.example"], port: 443, fingerprint: "fp", deviceId: "iphone"),
+            client: client
+        )
+        store.shareCalendarUpcomingEnabled = true
+        store.shareLiveDevicePresenceEnabled = true
+
+        let ok = await store.reportLiveDevicePresence(foregroundState: "background", trigger: .foreground)
+        #expect(ok == true)
+        let putReq = try #require(await server.requests.last(where: { $0.method == "PUT" && $0.path == "/v2/device-context/snapshot" }))
+        let bodyData = try #require(putReq.body?.data(using: .utf8))
+        let payloadObj = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect((payloadObj["ttlSeconds"] as? NSNumber)?.int64Value == 86_400)
+        #expect(payloadObj["domains"] == nil)
+    }
+
+    @Test
+    func proactiveWakeupCreateAndFollowupsUploadEncodeWireContracts() async throws {
+        let server = MockProactiveServer { method, path, _ in
+            switch (method, path) {
+            case ("POST", "/v2/proactive/wakeups"):
+                return (201, #"{"wakeup":{"id":"wk_ios_1234","kind":"agent","title":"体检前禁食","detail":"22点后禁食","triggerAtEpochMs":1797166800000,"userRequested":true,"status":"pending","createdAtEpochMs":1796720400000}}"#)
+            case ("POST", "/v2/proactive/followups"):
+                return (200, #"{"accepted":1,"skipped":0}"#)
+            default:
+                return (404, #"{"error":"not_found"}"#)
+            }
+        }
+        let client = makeClient(server: server)
+
+        let wakeup = try await client.createProactiveWakeup(
+            CloudProactiveWakeupCreateRequest(
+                id: "wk_ios_1234",
+                requestId: "run-1:call-1",
+                title: "体检前禁食",
+                detail: "22点后禁食",
+                checkPrompt: "提醒用户禁食",
+                triggerAtEpochMs: 1_797_166_800_000,
+                userRequested: true,
+                sourceConversationId: "conv-1"
+            )
+        )
+        #expect(wakeup.id == "wk_ios_1234")
+        #expect(wakeup.userRequested == true)
+
+        let candidate = ProactiveFollowupCandidate(
+            id: "fu_checkup_1",
+            kind: .careCheckin,
+            subject: "12月13日京东门诊体检",
+            contextHint: "前一晚22点后禁食禁水",
+            windowStartMs: 1_797_166_800_000,
+            windowEndMs: 1_797_174_000_000,
+            needsWebCheck: false,
+            sourceEpisodeId: "ep_123"
+        )
+        let uploadResp = try await client.uploadProactiveFollowups([candidate])
+        #expect(uploadResp.accepted == 1)
+        #expect(uploadResp.skipped == 0)
+
+        let requests = await server.requests
+        let followupReq = try #require(requests.first(where: { $0.method == "POST" && $0.path == "/v2/proactive/followups" }))
+        let decoded = try JSONDecoder().decode(
+            ProactiveFollowupUploadRequest.self,
+            from: Data(try #require(followupReq.body).utf8)
+        )
+        #expect(decoded.candidates == [candidate])
+    }
 }

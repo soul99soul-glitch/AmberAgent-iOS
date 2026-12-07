@@ -18,6 +18,20 @@ extension MacGatewayStore {
     nonisolated static let deviceContextCalendarChangedThrottleSeconds: TimeInterval = 60
     nonisolated static let deviceContextCalendarChangedDebounceSeconds: TimeInterval = 3
     nonisolated static let deviceContextLivePresenceThrottleSeconds: TimeInterval = 60
+    nonisolated static let deviceContextFullSnapshotTTLSeconds: Int64 = 86_400
+    nonisolated static let deviceContextPresenceOnlyTTLSeconds: Int64 = 3_600
+
+    nonisolated static func livePresenceTTLSeconds(
+        shareCalendarUpcoming: Bool,
+        shareRemindersDue: Bool,
+        shareWorkspaceArtifacts: Bool,
+        existingMetadataTTLSeconds: Int64? = nil
+    ) -> Int64 {
+        let hasLongLivedDomains = shareCalendarUpcoming || shareRemindersDue || shareWorkspaceArtifacts
+        let base = hasLongLivedDomains ? deviceContextFullSnapshotTTLSeconds : deviceContextPresenceOnlyTTLSeconds
+        let resolved = max(base, existingMetadataTTLSeconds ?? 0)
+        return min(max(resolved, 900), deviceContextFullSnapshotTTLSeconds)
+    }
 
     enum DeviceContextSyncTrigger: Sendable {
         case foreground
@@ -261,6 +275,7 @@ extension MacGatewayStore {
     }
 
     func handleForegroundBecameActive() async {
+        ProactiveInsightSignalBridge.shared.startObserving()
         async let macRefresh: Void = refreshMacCrossDeviceInbox()
         await refreshCloudOnForeground()
         await macRefresh
@@ -338,10 +353,16 @@ extension MacGatewayStore {
         let networkType = IOSNetworkTypeProbe.shared.snapshot()
         let nowMs = Int64(now.timeIntervalSince1970 * 1_000)
         let cleanSummary = activeSummary.map { Self.truncatedRedacted($0, maxLength: 200) }
+        let ttlSeconds = Self.livePresenceTTLSeconds(
+            shareCalendarUpcoming: shareCalendarUpcomingEnabled,
+            shareRemindersDue: shareRemindersDueEnabled,
+            shareWorkspaceArtifacts: shareWorkspaceArtifactsEnabled,
+            existingMetadataTTLSeconds: deviceContextMetadata?.ttlSeconds
+        )
         let payload = IOSDeviceContextSnapshotPayload(
             deviceId: connection.deviceId,
             capturedAtEpochMs: nowMs,
-            ttlSeconds: 3_600,
+            ttlSeconds: ttlSeconds,
             domains: nil,
             platform: "ios",
             foregroundState: foregroundState,

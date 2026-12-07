@@ -1595,6 +1595,7 @@ struct CrossDeviceSyncTodoItem: Codable, Equatable, Sendable, Identifiable {
     var notes: String? = nil
     var status: String = "open"
     var dueAtMs: Int64? = nil
+    var remindAtMs: Int64? = nil
     var priority: Int? = nil
     var sourceDeviceId: String? = nil
     var updatedAtMs: Int64

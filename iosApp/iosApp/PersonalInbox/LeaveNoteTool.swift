@@ -15,8 +15,10 @@ enum LeaveNoteToolCatalog {
 
     nonisolated static let guidancePrompt: String = """
     Notes wall (`leave_note`):
-    - When you uncover a useful discovery, finish researching something worth revisiting, or spot an overlooked item, you may call `leave_note(title, body)` to post a crisp human-readable note on the user's "动态" wall.
-    - Keep the tone natural and concise; never post raw logs, internal IDs, or routine chit-chat.
+    - Only post a note when there is genuine new information value: a cross-source insight (`category="insight"`), an important open-loop follow-up (`category="followup"`), a key timely reminder (`category="reminder"`), or a concrete new discovery (`category="discovery"`).
+    - STRICTLY FORBIDDEN: repetitive meeting prep notes for routine/recurring meetings, zero-delta status broadcasts, or generic boilerplate/template phrasing (never write "我注意到", "根据您的日程", "1. 明确目标 2. 梳理卡点 3. 会后出纪要", or "希望对你有帮助").
+    - When tracking a recurring topic, event, or todo, pass a stable `dedup_key` (e.g. `event:<id>`, `todo:<id>`, `topic:<slug>`) so the same subject is never spammed within 72 hours.
+    - Prefer silence over low-value filler; keep the tone natural, warm, and concise (short headline, direct takeaway first, no raw logs or internal IDs).
     """
 
     nonisolated static var declaration: Tool {
@@ -26,11 +28,24 @@ enum LeaveNoteToolCatalog {
           "properties": {
             "title": {
               "type": "string",
-              "description": "Short, natural human-readable headline for the note (e.g. 本周餐饮预算超支提醒, GTA VI 发售信息已核对)."
+              "description": "Short, natural human-readable headline for the note (ideally <= 18 chars, e.g. 明晚体检前需禁食, 本周餐饮预算超支)."
             },
             "body": {
               "type": "string",
-              "description": "Concise, warm, plain-language or Markdown note content with key takeaways. Avoid raw logs, JSON, or UUIDs."
+              "description": "Concise, warm, plain-language or Markdown note content leading directly with the key insight or takeaway. Never use generic templates, raw logs, JSON, or UUIDs."
+            },
+            "dedup_key": {
+              "type": "string",
+              "description": "Optional stable deduplication key (e.g. event:<id>, todo:<id>, topic:<slug>) to prevent posting duplicate notes on the same topic within 72 hours."
+            },
+            "category": {
+              "type": "string",
+              "enum": ["insight", "followup", "reminder", "discovery"],
+              "description": "Optional note category: insight (cross-source connection), followup (open-loop check-in), reminder (timely key prep/reminder), or discovery (meaningful new finding)."
+            },
+            "user_requested": {
+              "type": "boolean",
+              "description": "Optional. Set true only when the user explicitly asked to leave this note right now; bypasses the daily automatic note cap. Defaults to false."
             }
           },
           "required": ["title", "body"],
@@ -40,7 +55,7 @@ enum LeaveNoteToolCatalog {
         let base = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
             toolId: toolName,
             version: "1",
-            description: "Leave a warm, human-readable sticky note on the user's Notes wall (动态) when you finish a meaningful finding, spot an overlooked detail, or want to leave a concise briefing they can revisit later.",
+            description: "Leave a concise, high-value, human-readable note on the user's Notes wall (动态) only when you have a genuine insight, meaningful discovery, or timely follow-up. Never use for repetitive routine meeting prep or template filler.",
             inputsJson: schema,
             effectClass: "pure"
         )
@@ -99,6 +114,32 @@ enum LeaveNoteToolService {
             ])
         }
 
+        let dedupKey = ((args["dedup_key"] as? String) ?? (args["dedupKey"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfBlank
+        let rawCategory = (args["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let category: AgentNoteCategory?
+        if let rawCategory, !rawCategory.isEmpty {
+            guard let parsed = AgentNoteCategory.parse(rawCategory) else {
+                return json([
+                    "ok": false,
+                    "error": "invalid_category",
+                    "message": "category 仅支持 insight、followup、reminder 或 discovery。",
+                ])
+            }
+            category = parsed
+        } else {
+            category = nil
+        }
+        let isUserRequested: Bool = {
+            let raw = args["user_requested"] ?? args["userRequested"]
+            if let value = raw as? Bool { return value }
+            if let str = raw as? String {
+                return str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+            }
+            return false
+        }()
+
         let author = resolveAuthor(
             conversationId: conversationId,
             specialistBotStore: specialistBotStore,
@@ -114,19 +155,42 @@ enum LeaveNoteToolService {
                 authorAvatarEmoji: author.avatarEmoji,
                 isMainPersona: author.isMainPersona,
                 conversationId: conversationId,
-                sourceKind: .botNote
+                sourceKind: .botNote,
+                dedupKey: dedupKey,
+                category: category,
+                isUserRequested: isUserRequested
             )
+            var notePayload: [String: Any] = [
+                "id": created.id,
+                "title": created.title,
+                "body": created.body,
+                "author_name": created.authorName,
+                "is_main_persona": created.isMainPersona,
+                "created_at_ms": created.createdAtMs,
+            ]
+            if let dedupKey = created.dedupKey { notePayload["dedup_key"] = dedupKey }
+            if let category = created.category { notePayload["category"] = category.wireValue }
             return json([
                 "ok": true,
                 "status": "posted",
-                "note": [
-                    "id": created.id,
-                    "title": created.title,
-                    "body": created.body,
-                    "author_name": created.authorName,
-                    "is_main_persona": created.isMainPersona,
-                    "created_at_ms": created.createdAtMs,
-                ],
+                "note": notePayload,
+            ])
+        } catch AgentNotesStoreError.duplicateNote(let existingId, let reason) {
+            return json([
+                "ok": false,
+                "status": "skipped_duplicate",
+                "error": "duplicate_note",
+                "reason": reason,
+                "existing_note_id": existingId,
+                "message": "72 小时内已有相同或高度相似的便签，已自动去重跳过。",
+            ])
+        } catch AgentNotesStoreError.dailyQuotaExceeded(let limit) {
+            return json([
+                "ok": false,
+                "status": "quota_exceeded",
+                "error": "daily_quota_exceeded",
+                "limit": limit,
+                "message": "今日自动主动留言已达上限（\(limit) 条/天），为避免打扰本次已跳过。",
             ])
         } catch {
             return json([

@@ -13,6 +13,32 @@ enum AgentNoteSourceKind: String, Codable, Equatable, CaseIterable, Sendable {
     var wireValue: String { rawValue }
 }
 
+enum AgentNoteCategory: String, Codable, Equatable, CaseIterable, Sendable {
+    case insight = "insight"
+    case followup = "followup"
+    case reminder = "reminder"
+    case discovery = "discovery"
+
+    var wireValue: String { rawValue }
+
+    var displayBadge: String {
+        switch self {
+        case .insight: return "洞察留言"
+        case .followup: return "主动跟进"
+        case .reminder: return "关键提醒"
+        case .discovery: return "新发现"
+        }
+    }
+
+    static func parse(_ raw: String?) -> AgentNoteCategory? {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        return AgentNoteCategory(rawValue: normalized)
+    }
+}
+
 struct AgentNoteItem: Codable, Equatable, Identifiable, Sendable {
     var id: String
     var authorBotId: String? = nil
@@ -27,6 +53,9 @@ struct AgentNoteItem: Codable, Equatable, Identifiable, Sendable {
     var read: Bool = false
     var archived: Bool = false
     var sourceKind: AgentNoteSourceKind = .botNote
+    var dedupKey: String? = nil
+    var category: AgentNoteCategory? = nil
+    var isUserRequested: Bool = false
 
     init(
         id: String,
@@ -41,7 +70,10 @@ struct AgentNoteItem: Codable, Equatable, Identifiable, Sendable {
         pinned: Bool = false,
         read: Bool = false,
         archived: Bool = false,
-        sourceKind: AgentNoteSourceKind = .botNote
+        sourceKind: AgentNoteSourceKind = .botNote,
+        dedupKey: String? = nil,
+        category: AgentNoteCategory? = nil,
+        isUserRequested: Bool = false
     ) {
         self.id = id
         self.authorBotId = authorBotId
@@ -56,11 +88,15 @@ struct AgentNoteItem: Codable, Equatable, Identifiable, Sendable {
         self.read = read
         self.archived = archived
         self.sourceKind = sourceKind
+        self.dedupKey = dedupKey
+        self.category = category
+        self.isUserRequested = isUserRequested
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, authorBotId, authorName, authorAvatarEmoji, isMainPersona
         case title, body, createdAtMs, conversationId, pinned, read, archived, sourceKind
+        case dedupKey, category, isUserRequested
     }
 
     init(from decoder: Decoder) throws {
@@ -78,6 +114,9 @@ struct AgentNoteItem: Codable, Equatable, Identifiable, Sendable {
         read = try container.decodeIfPresent(Bool.self, forKey: .read) ?? false
         archived = try container.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         sourceKind = try container.decodeIfPresent(AgentNoteSourceKind.self, forKey: .sourceKind) ?? .botNote
+        dedupKey = try container.decodeIfPresent(String.self, forKey: .dedupKey)
+        category = try container.decodeIfPresent(AgentNoteCategory.self, forKey: .category)
+        isUserRequested = try container.decodeIfPresent(Bool.self, forKey: .isUserRequested) ?? false
     }
 }
 
@@ -104,12 +143,18 @@ private struct PersistedAgentNotesEnvelope: Codable {
 
 enum AgentNotesStoreError: LocalizedError, Equatable {
     case emptyContent
+    case duplicateNote(existingId: String, reason: String)
+    case dailyQuotaExceeded(limit: Int)
     case storageWriteFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .emptyContent:
             return "便签标题与内容不能为空"
+        case .duplicateNote:
+            return "72 小时内已存在相同或高度相似的便签，已自动去重跳过"
+        case .dailyQuotaExceeded(let limit):
+            return "今日自动留言已达上限（\(limit) 条/天），为避免打扰已跳过"
         case .storageWriteFailed(let detail):
             return "保存便签失败：\(detail)"
         }
@@ -130,7 +175,11 @@ final class AgentNotesStore {
     static let maxTitleLength = 120
     static let maxBodyLength = 4_000
     static let maxAuthorLength = 48
+    nonisolated static let maxDedupKeyLength = 128
     static let maxStoredNotes = 240
+    nonisolated static let dedupWindowMs: Int64 = 72 * 3_600_000
+    nonisolated static let maxAutoNotesPerDay = 3
+    nonisolated static let titleSimilarityThreshold: Double = 0.72
     nonisolated static let maxTrackedCloudIds = 500
 
     private(set) var state: AgentNotesState = AgentNotesState()
@@ -139,15 +188,18 @@ final class AgentNotesStore {
     @ObservationIgnored private let storageFileURL: URL?
     @ObservationIgnored private var storageLoadError: String?
     @ObservationIgnored private let clock: () -> Int64
+    @ObservationIgnored private let calendar: Calendar
     @ObservationIgnored private let idGenerator: () -> String
 
     init(
         storageFileURL: URL? = AgentNotesStore.defaultStorageFileURL(),
         clock: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1_000).rounded()) },
+        calendar: Calendar = .current,
         idGenerator: @escaping () -> String = { UUID().uuidString.lowercased() }
     ) {
         self.storageFileURL = storageFileURL
         self.clock = clock
+        self.calendar = calendar
         self.idGenerator = idGenerator
         do {
             self.state = try Self.loadFromDisk(fileURL: storageFileURL)
@@ -198,7 +250,10 @@ final class AgentNotesStore {
         conversationId: String? = nil,
         sourceKind: AgentNoteSourceKind = .botNote,
         pinned: Bool = false,
-        id: String? = nil
+        id: String? = nil,
+        dedupKey: String? = nil,
+        category: AgentNoteCategory? = nil,
+        isUserRequested: Bool = false
     ) throws -> AgentNoteItem {
         let cleanBody = Self.sanitizeMultiLine(body, maxLength: Self.maxBodyLength)
         let rawCleanTitle = Self.sanitizeSingleLine(title, maxLength: Self.maxTitleLength)
@@ -214,6 +269,7 @@ final class AgentNotesStore {
         let cleanConvId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
         let cleanBotId = authorBotId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
         let explicitId = id?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+        let cleanDedupKey = dedupKey.map { Self.sanitizeSingleLine($0, maxLength: Self.maxDedupKeyLength) }?.nilIfBlank
 
         if let explicitId, let existing = state.notes.first(where: { $0.id == explicitId }) {
             // Idempotent write for retries: never resurrect an archived note or duplicate it.
@@ -221,6 +277,60 @@ final class AgentNotesStore {
         }
 
         let wasArchived = explicitId.map(state.archivedNoteIds.contains) ?? false
+        let now = clock()
+        if wasArchived {
+            return AgentNoteItem(
+                id: explicitId ?? idGenerator(),
+                authorBotId: cleanBotId,
+                authorName: cleanAuthor,
+                authorAvatarEmoji: cleanEmoji,
+                isMainPersona: isMainPersona,
+                title: cleanTitle,
+                body: cleanBody,
+                createdAtMs: now,
+                conversationId: cleanConvId,
+                pinned: false,
+                read: true,
+                archived: true,
+                sourceKind: sourceKind,
+                dedupKey: cleanDedupKey,
+                category: category,
+                isUserRequested: isUserRequested
+            )
+        }
+
+        // Guardrail 1: Explicit dedupKey deduplication within 72h rolling window (including archived notes).
+        if let cleanDedupKey,
+           let existing = state.notes.first(where: { note in
+               note.dedupKey == cleanDedupKey
+                   && Self.isWithinWindow(createdAtMs: note.createdAtMs, nowMs: now, windowMs: Self.dedupWindowMs)
+           }) {
+            throw AgentNotesStoreError.duplicateNote(existingId: existing.id, reason: "dedup_key")
+        }
+
+        // Guardrail 2: Normalized title similarity deduplication within 72h for automated notes.
+        if !isUserRequested && explicitId == nil,
+           let existing = state.notes.first(where: { note in
+               Self.isWithinWindow(createdAtMs: note.createdAtMs, nowMs: now, windowMs: Self.dedupWindowMs)
+                   && Self.isSimilarTitle(cleanTitle, note.title)
+           }) {
+            throw AgentNotesStoreError.duplicateNote(existingId: existing.id, reason: "similar_title")
+        }
+
+        // Guardrail 3: Daily auto-note quota (<= 3/day, explicit user requests and explicit-ID system writes excluded).
+        let countsTowardAutoQuota = explicitId == nil && !isUserRequested && (sourceKind == .botNote || sourceKind == .heartbeat)
+        if countsTowardAutoQuota {
+            let todayDate = Date(timeIntervalSince1970: Double(now) / 1_000)
+            let autoCountToday = state.notes.filter { note in
+                !note.isUserRequested
+                    && (note.sourceKind == .botNote || note.sourceKind == .heartbeat)
+                    && calendar.isDate(Date(timeIntervalSince1970: Double(note.createdAtMs) / 1_000), inSameDayAs: todayDate)
+            }.count
+            if autoCountToday >= Self.maxAutoNotesPerDay {
+                throw AgentNotesStoreError.dailyQuotaExceeded(limit: Self.maxAutoNotesPerDay)
+            }
+        }
+
         let item = AgentNoteItem(
             id: explicitId ?? idGenerator(),
             authorBotId: cleanBotId,
@@ -229,14 +339,16 @@ final class AgentNotesStore {
             isMainPersona: isMainPersona,
             title: cleanTitle,
             body: cleanBody,
-            createdAtMs: clock(),
+            createdAtMs: now,
             conversationId: cleanConvId,
-            pinned: pinned && !wasArchived,
-            read: wasArchived,
-            archived: wasArchived,
-            sourceKind: sourceKind
+            pinned: pinned,
+            read: false,
+            archived: false,
+            sourceKind: sourceKind,
+            dedupKey: cleanDedupKey,
+            category: category,
+            isUserRequested: isUserRequested
         )
-        if wasArchived { return item }
         var next = state
         next.notes = Array(([item] + next.notes).prefix(Self.maxStoredNotes))
         try commit(next)
@@ -391,6 +503,97 @@ final class AgentNotesStore {
         }
         state = next
         revision &+= 1
+    }
+
+    // MARK: - Deduplication & Title Similarity
+
+    private nonisolated static func isWithinWindow(createdAtMs: Int64, nowMs: Int64, windowMs: Int64) -> Bool {
+        let delta = nowMs - createdAtMs
+        return delta >= 0 && delta < windowMs
+    }
+
+    nonisolated static func normalizedTitleForDedup(_ raw: String) -> String {
+        let stripped = AgentNoteMarkdownFormatter.stripMarkdownSyntax(raw)
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = stripped
+        let boilerplatePrefixes = ["会前准备：", "会前准备:", "会议准备：", "会议准备:", "主动提醒：", "主动提醒:", "提醒：", "提醒:"]
+        for prefix in boilerplatePrefixes where text.hasPrefix(prefix) {
+            text = String(text.dropFirst(prefix.count))
+        }
+        let filteredScalars = text.unicodeScalars.filter { scalar in
+            CharacterSet.alphanumerics.contains(scalar) || isCJKScalar(scalar)
+        }
+        return String(String.UnicodeScalarView(filteredScalars))
+    }
+
+    nonisolated static func titleSimilarity(_ lhs: String, _ rhs: String) -> Double {
+        let a = normalizedTitleForDedup(lhs)
+        let b = normalizedTitleForDedup(rhs)
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        if a == b { return 1.0 }
+        let shorterLen = min(a.count, b.count)
+        if shorterLen >= 4 && (a.contains(b) || b.contains(a)) {
+            return 0.90
+        }
+        let tokensA = similarityTokens(a)
+        let tokensB = similarityTokens(b)
+        guard !tokensA.isEmpty, !tokensB.isEmpty else { return 0 }
+        let intersection = tokensA.intersection(tokensB).count
+        return (2.0 * Double(intersection)) / Double(tokensA.count + tokensB.count)
+    }
+
+    nonisolated static func isSimilarTitle(_ lhs: String, _ rhs: String) -> Bool {
+        titleSimilarity(lhs, rhs) >= titleSimilarityThreshold
+    }
+
+    private nonisolated static func isCJKScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0x3040...0x30FF, 0xAC00...0xD7AF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private nonisolated static func similarityTokens(_ normalized: String) -> Set<String> {
+        var tokens = Set<String>()
+        var asciiBuffer = ""
+        var cjkBuffer: [Character] = []
+
+        func flushASCII() {
+            if asciiBuffer.count >= 2 {
+                tokens.insert(asciiBuffer)
+            }
+            asciiBuffer.removeAll(keepingCapacity: true)
+        }
+
+        func flushCJK() {
+            if cjkBuffer.count == 1 {
+                tokens.insert(String(cjkBuffer[0]))
+            } else if cjkBuffer.count >= 2 {
+                for idx in 0..<(cjkBuffer.count - 1) {
+                    tokens.insert(String([cjkBuffer[idx], cjkBuffer[idx + 1]]))
+                }
+            }
+            cjkBuffer.removeAll(keepingCapacity: true)
+        }
+
+        for char in normalized {
+            if let scalar = char.unicodeScalars.first, isCJKScalar(scalar) {
+                flushASCII()
+                cjkBuffer.append(char)
+            } else if char.isASCII && (char.isLetter || char.isNumber) {
+                flushCJK()
+                asciiBuffer.append(char)
+            } else {
+                flushASCII()
+                flushCJK()
+            }
+        }
+        flushASCII()
+        flushCJK()
+        return tokens
     }
 
     // MARK: - Sanitization

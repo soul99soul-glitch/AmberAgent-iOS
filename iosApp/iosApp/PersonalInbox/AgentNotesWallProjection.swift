@@ -15,7 +15,44 @@ struct NotesWallEntry: Identifiable, Equatable {
     let pinned: Bool
     let read: Bool
     let sourceKind: AgentNoteSourceKind
+    let category: AgentNoteCategory?
     let cloudEvent: MacGatewayCloudDialogueEvent?
+
+    init(
+        id: String,
+        rawId: String,
+        isCloudCard: Bool,
+        authorBotId: String?,
+        authorName: String,
+        authorAvatarEmoji: String?,
+        isMainPersona: Bool,
+        title: String,
+        body: String,
+        createdAtMs: Int64,
+        conversationId: String?,
+        pinned: Bool,
+        read: Bool,
+        sourceKind: AgentNoteSourceKind,
+        category: AgentNoteCategory? = nil,
+        cloudEvent: MacGatewayCloudDialogueEvent?
+    ) {
+        self.id = id
+        self.rawId = rawId
+        self.isCloudCard = isCloudCard
+        self.authorBotId = authorBotId
+        self.authorName = authorName
+        self.authorAvatarEmoji = authorAvatarEmoji
+        self.isMainPersona = isMainPersona
+        self.title = title
+        self.body = body
+        self.createdAtMs = createdAtMs
+        self.conversationId = conversationId
+        self.pinned = pinned
+        self.read = read
+        self.sourceKind = sourceKind
+        self.category = category
+        self.cloudEvent = cloudEvent
+    }
 
     var followupSourceLabel: String? {
         guard cloudEvent?.isWallEligibleFollowup == true else { return nil }
@@ -24,6 +61,43 @@ struct NotesWallEntry: Identifiable, Equatable {
         case "帮你补上", "新闻后续": return label
         default: return nil
         }
+    }
+
+    var sourceBadgeLabel: String? {
+        if let followup = followupSourceLabel { return followup }
+        if let rawLabel = cloudEvent?.proactive?.sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawLabel.isEmpty {
+            switch rawLabel {
+            case "洞察留言", "主动关怀", "待办提醒", "日程提醒", "日程冲突", "网页监控", "邮件跟进", "晨报", "自设提醒":
+                return rawLabel
+            default:
+                break
+            }
+        }
+        if let category {
+            return category.displayBadge
+        }
+        return nil
+    }
+
+    var continueInChatPrompt: String {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(
+            AgentNoteMarkdownFormatter.sanitizeNoteBody(body)
+        )
+        .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        let brief = cleanBody.count > 120 ? String(cleanBody.prefix(119)) + "…" : cleanBody
+        if !cleanTitle.isEmpty, !brief.isEmpty, brief != cleanTitle {
+            return "关于「\(cleanTitle)」（\(brief)），我想接着聊聊："
+        }
+        if !cleanTitle.isEmpty {
+            return "关于「\(cleanTitle)」，我想接着聊聊："
+        }
+        if !brief.isEmpty {
+            return "关于这条动态「\(brief)」，我想接着聊聊："
+        }
+        return "接着聊聊刚才这条动态："
     }
 }
 
@@ -54,8 +128,22 @@ enum AgentNotesWallBuilder {
     }
 
     private nonisolated static let legacyPrepCardTTLMs: Int64 = 2 * 3_600_000
+    nonisolated static let insightCardRetentionMs: Int64 = 72 * 3_600_000
     private nonisolated static let cloudCardMaxAgeMs: Int64 = 7 * 86_400_000
     nonisolated static let maxGridNotes = 12
+
+    nonisolated static func isInsightCloudCard(_ meta: MacGatewayCloudProactiveMeta?) -> Bool {
+        guard let meta else { return false }
+        let label = meta.sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if label == "洞察留言" || label == "主动关怀" {
+            return true
+        }
+        let category = meta.category.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if category == "PROACTIVE_INSIGHT" || category == "INSIGHT_CHECKIN" || category == "CARE_CHECKIN" {
+            return true
+        }
+        return meta.topicKey.hasPrefix("insight:") || meta.topicKey.hasPrefix("care:")
+    }
 
     /// Projects persisted agent notes (local wake/cron/heartbeat + `leave_note`) and Cloud Proactive
     /// messages into a unified, warm human-readable Notes wall:
@@ -125,6 +213,7 @@ enum AgentNotesWallBuilder {
                     pinned: note.pinned,
                     read: note.read,
                     sourceKind: note.sourceKind,
+                    category: note.category,
                     cloudEvent: nil
                 )
             )
@@ -165,7 +254,16 @@ enum AgentNotesWallBuilder {
             }()
 
             if !isPinned {
-                if let expiresAtMs = event.proactive?.expiresAtMs {
+                let isInsight = Self.isInsightCloudCard(event.proactive)
+                if isInsight {
+                    let floorExpiry = createdAtMs > 0 ? createdAtMs + insightCardRetentionMs : nil
+                    if let expiresAtMs = event.proactive?.expiresAtMs {
+                        let effectiveExpiry = floorExpiry.map { max(expiresAtMs, $0) } ?? expiresAtMs
+                        if nowMs >= effectiveExpiry { continue }
+                    } else if let floorExpiry, nowMs >= floorExpiry {
+                        continue
+                    }
+                } else if let expiresAtMs = event.proactive?.expiresAtMs {
                     if nowMs >= expiresAtMs { continue }
                 } else if let topicKey = event.proactive?.topicKey,
                           topicKey.hasPrefix("prep:event:"),
