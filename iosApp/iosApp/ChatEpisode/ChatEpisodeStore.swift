@@ -1059,13 +1059,13 @@ final class ChatEpisodeStore {
             if let last = ep.messageIds.last, !last.isEmpty { lookupIds.insert(last) }
         }
 
-        let fetchedPairs = (try? await storage.fetchNodesByMessageId(
-            id: uuid,
-            messageIds: Array(lookupIds)
-        )) ?? []
+        guard !storage.isReadOnlyLegacyFallback,
+              let fetchedPairs = try? await storage.fetchNodesByMessageId(id: uuid, messageIds: Array(lookupIds)) else {
+            return false
+        }
         let lookup = Self.nodeLookupByMessageId(from: fetchedPairs)
 
-        for ep in legacy.episodes {
+        let rows = legacy.episodes.compactMap { ep -> ConversationEpisodeRow? in
             let endHit = lookup[ep.afterMessageId.lowercased()]
                 ?? lookup[ep.endMessageId.lowercased()]
                 ?? ep.messageIds.reversed().compactMap({ lookup[$0.lowercased()] }).first
@@ -1074,11 +1074,11 @@ final class ChatEpisodeStore {
                 ?? endHit
 
             // §3.1: Drop any legacy episode whose boundary messages no longer map in `message_ids`.
-            guard let startHit, let endHit else { continue }
+            guard let startHit, let endHit else { return nil }
             let startSeq = min(startHit.seq, endHit.seq)
             let endSeq = max(startHit.seq, endHit.seq)
             let endMsgId = ep.afterMessageId.isEmpty ? ep.endMessageId : ep.afterMessageId
-            let row = ConversationEpisodeRow(
+            return ConversationEpisodeRow(
                 conversationId: uuid,
                 episodeId: ep.id,
                 ordinal: Int32(ep.ordinal),
@@ -1096,24 +1096,13 @@ final class ChatEpisodeStore {
                 summary: ep.summary,
                 distillationStatus: ep.distillationStatus.rawValue
             )
-            do {
-                try await storage.insertEpisode(row: row)
-            } catch {
-                NSLog("[AmberEpisode] Failed to import legacy episode %@ for %@: %@", ep.id, key, error.localizedDescription)
-                return false
-            }
         }
-
-        if !legacy.messageTimestampsMillis.isEmpty {
-            let kotlinEntries = Dictionary(
-                uniqueKeysWithValues: legacy.messageTimestampsMillis.map { ($0.key, KotlinLong(value: $0.value)) }
-            )
-            do {
-                try await storage.recordMessageTimestamps(conversationId: uuid, entries: kotlinEntries)
-            } catch {
-                NSLog("[AmberEpisode] Failed to import legacy timestamps for %@: %@", key, error.localizedDescription)
-                return false
-            }
+        let timestamps = legacy.messageTimestampsMillis.mapValues { KotlinLong(value: $0) }
+        do {
+            try await storage.importEpisodeLedger(conversationId: uuid, episodes: rows, timestamps: timestamps)
+        } catch {
+            NSLog("[AmberEpisode] Failed to import legacy ledger for %@: %@", key, error.localizedDescription)
+            return false
         }
 
         // Rename legacy sidecar to `.imported` (NEVER delete, §3.1).

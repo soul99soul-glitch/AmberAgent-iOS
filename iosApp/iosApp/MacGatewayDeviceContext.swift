@@ -296,7 +296,19 @@ extension MacGatewayStore {
         }
         if self.client === client, endpointRole == .cloud {
             await syncCloudMemoryIfNeeded(trigger: .foreground, observedRev: nil)
-            _ = await syncCloudTodos()
+            let syncedTodos = await syncCloudTodos()
+            if self.client === client {
+                let bridge = ProactiveInsightSignalBridge.shared
+                if syncedTodos {
+                    let nowMs = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
+                    let candidates = PersonalTodoStore.shared.state.items
+                        .compactMap { ProactiveInsightSignalBridge.candidate(from: $0, nowMs: nowMs) }
+                        .filter { $0.windowStartMs <= nowMs + ProactiveInsightSignalBridge.defaultPreDueLeadMs }
+                        .sorted { $0.windowEndMs < $1.windowEndMs }
+                    _ = await bridge.report(candidates: candidates)
+                }
+                await bridge.retryPendingEpisodeCandidates()
+            }
             await refreshPendingCrossDeviceApprovals()
             await refreshIncomingHandoffs(allowAutoReply: true)
             await resumePendingRoundtripsIfNeeded()

@@ -106,10 +106,16 @@ extension ChatView {
 
     /// 消息集合只在点击时读取，避免 topBar 随流式内容重算；进度与失败由 `IOSShareActivity` 浮层呈现。
     func exportConversation(_ format: IOSConversationExportFormat) {
-        let title = conversationStore.currentConversation?.title ?? ""
-        let messages = viewModel.messages
+        guard let conversation = conversationStore.currentConversation else { return }
+        let id = conversation.id
+        let title = conversation.title
         Task { @MainActor in
-            await IOSConversationExporter.share(format: format, title: title, messages: messages)
+            await IOSConversationExporter.share(format: format, title: title) {
+                guard let messages = try? await conversationStore.messagesForExport(for: id) else {
+                    return .failed("无法读取这段对话，可能已被删除或读取失败。")
+                }
+                return .loaded(messages)
+            }
         }
     }
 

@@ -243,17 +243,20 @@ internal inline fun <T> inImmediateTransaction(
     connection: SQLiteConnection,
     block: () -> T,
 ): T {
-    connection.execSQL("BEGIN IMMEDIATE")
-    var committed = false
+    return inTransaction(connection, "BEGIN IMMEDIATE", block)
+}
+
+internal inline fun <T> inReadTransaction(connection: SQLiteConnection, block: () -> T): T =
+    inTransaction(connection, "BEGIN", block)
+
+private inline fun <T> inTransaction(connection: SQLiteConnection, begin: String, block: () -> T): T {
+    connection.execSQL(begin)
     return try {
         val result = block()
         connection.execSQL("COMMIT")
-        committed = true
         result
     } catch (error: Throwable) {
-        if (!committed) {
-            runCatching { connection.execSQL("ROLLBACK") }
-        }
+        runCatching { connection.execSQL("ROLLBACK") }
         throw error
     }
 }

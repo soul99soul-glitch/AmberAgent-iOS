@@ -84,7 +84,19 @@ final class ChatScheduledWakeTests: XCTestCase {
         phoneControl: IOSPhoneControlController = .shared
     ) -> ChatViewModel {
         let defaults = UserDefaults(suiteName: "ChatScheduledWakeTests-\(UUID().uuidString)")!
-        let settings = IOSSharedSettingsStore(userDefaults: defaults)
+        var credentials: [String: String] = [:]
+        let settings = IOSSharedSettingsStore(
+            userDefaults: defaults,
+            loadCredential: { credentials[$0] },
+            storeCredential: { key, value in
+                credentials[key] = value
+                return true
+            },
+            deleteCredential: { key in
+                credentials.removeValue(forKey: key)
+                return true
+            }
+        )
         let configured = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
             name: "Wake test", apiKey: "sk-test", baseUrl: "https://opencode.ai/zen/go/v1",
             modelName: "Wake test", modelId: "gpt-wake-test"
@@ -412,7 +424,9 @@ final class ChatScheduledWakeTests: XCTestCase {
         let suite = "ChatScheduledWakePhone-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let controller = IOSPhoneControlController(defaults: defaults)
+        let controller = IOSPhoneControlController(
+            defaults: defaults, credentials: MemoryPairingStore(data: nil), localTunnel: PhoneControlTunnelStub()
+        )
         controller.enabled = true
         controller.selectedBundleIDs = ["app.example.current-target"]
         let provider = Provider(hold: true)
@@ -473,7 +487,9 @@ final class ChatScheduledWakeTests: XCTestCase {
         let suite = "ChatScheduledWakePhoneGates-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let controller = IOSPhoneControlController(defaults: defaults)
+        let controller = IOSPhoneControlController(
+            defaults: defaults, credentials: MemoryPairingStore(data: nil), localTunnel: PhoneControlTunnelStub()
+        )
         controller.enabled = true
         controller.selectedBundleIDs = ["app.example.allowed"]
         let provider = Provider(hold: true)
@@ -723,14 +739,14 @@ final class ChatScheduledWakeTests: XCTestCase {
 
         // Replaying terminal callback AND direct conclusion-card helper for the same run is strictly idempotent.
         await scheduler.recordRunTerminal(runID: runID, status: "completed", result: "[WATCH_TRIGGERED] " + longBody)
-        let insertedAgain = await viewModel.appendWakeConclusionCardIfNeeded(
+        let alreadyDurable = await viewModel.ensureWakeConclusionCard(
             for: completed,
             runID: runID,
             terminalStatus: .completed,
             rawResult: "[WATCH_TRIGGERED] " + longBody,
             attemptNumber: 0
         )
-        XCTAssertFalse(insertedAgain)
+        XCTAssertTrue(alreadyDurable)
         let loadedParentReplay = await store.messages(for: parentID)
         let parentAfterReplay = try XCTUnwrap(loadedParentReplay)
         XCTAssertEqual(parentAfterReplay.count, 2)
@@ -790,6 +806,48 @@ final class ChatScheduledWakeTests: XCTestCase {
         XCTAssertEqual(cards.count, 1)
         XCTAssertEqual(cards.first?.taskId, failedTask.id)
         XCTAssertEqual(cards.first?.status, ChatExecutionCardStatus.failed.rawValue)
+    }
+
+    func testColdReconciliationRecoversTriggeredResultFromExecutionLine() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory.appendingPathComponent("conversations"))
+        await store.bootstrap()
+        let parentID = try XCTUnwrap(store.currentConversation?.id)
+        let origin = UIMessage.companion.user(prompt: "有变化时提醒")
+        await store.saveCurrent(messages: [origin])
+        let line = await store.createExecutionLine(parent: parentID, title: "巡检")
+        let lineID = try XCTUnwrap(line)
+        let tasks = IOSWakeTaskStore(fileURL: directory.appendingPathComponent("wake/tasks.json"))
+        let scheduler = IOSWakeScheduler(store: tasks, isForeground: { true })
+        let vm = makeViewModel(store: store, provider: Provider(), wakeScheduler: scheduler)
+        scheduler.attach(chatViewModel: vm)
+        let task = try await scheduler.schedule(
+            conversationID: parentID.toHexDashString(), sourceRunID: "src-recovery",
+            origin: IOSWakeOrigin(userMessageID: origin.id.toHexDashString(), userText: origin.toText()),
+            title: "恢复巡检结果", prompt: "检查状态", fireAt: Date().addingTimeInterval(-60),
+            event: nil, requiresForeground: false, requestID: "req-cold-recovery",
+            intervalMinutes: 60, watchCondition: "有变化", stopWhenTriggered: true
+        )
+        let runID = "cold-\(UUID().uuidString)"
+        _ = try tasks.bindExecutionConversationID(lineID.toHexDashString(), for: task.id)
+        let claimed = try tasks.claim(id: task.id, runID: runID)
+        let marker = try ChatViewModel.scheduledWakeMessage(claimed)
+        let result = UIMessage.companion.assistant(prompt: "[WATCH_TRIGGERED] 已核实变化")
+        let saved = await store.save(messages: [marker, result], to: lineID)
+        XCTAssertTrue(saved)
+        _ = try await vm.runStore.startChatRun(
+            runId: runID, startedAt: 100, inputDigest: "digest", conversationId: lineID.toHexDashString()
+        )
+        _ = try await vm.runStore.transition(runId: runID, expected: .running, to: .completed, at: 200)
+
+        _ = await scheduler.runDueTasks()
+
+        XCTAssertEqual(tasks.task(id: task.id)?.status, .completed)
+        XCTAssertEqual(store.currentMessages.map { $0.toText() }, [origin.toText(), "已核实变化"])
+        let card = try XCTUnwrap(store.currentMessages.last)
+        XCTAssertEqual(card.id, IOSWakeTaskOutput.conclusionCardMessageID(taskID: task.id, runID: runID))
+        XCTAssertFalse(store.summaries.contains { $0.id == lineID })
     }
 
     func testLegacyWakeTaskWithoutExecutionConversationIDDecodesAndColdReadsFromOriginalConversation() async throws {

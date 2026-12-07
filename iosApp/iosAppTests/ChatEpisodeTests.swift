@@ -873,7 +873,8 @@ final class ChatEpisodeTests: XCTestCase {
             vm.reloadFromStore()
             let convId = try XCTUnwrap(vm.currentConversationId)
             let convKey = convId.toHexDashString()
-            let episodeStore = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: f.root.appendingPathComponent("ep-backfill"))
+            let episodeStore = ChatEpisodeStore.shared
+            defer { episodeStore.remove(conversationIds: [convKey]) }
 
             // Seed 230 turns (460 nodes > 400 threshold) into SQLite.
             var allMsgs: [UIMessage] = []
@@ -885,11 +886,9 @@ final class ChatEpisodeTests: XCTestCase {
 
             // Reload hot window (capped at 400 nodes with `hasOlder == true`).
             _ = await f.conversationStore.selectConversation(id: convId)
-            vm.reloadFromStore()
             XCTAssertTrue(f.conversationStore.hasOlder(for: convId))
-            XCTAssertLessThanOrEqual(vm.messages.count, 400)
 
-            let center = NotificationCenter()
+            let center = NotificationCenter.default
             var notifCount = 0
             let token = center.addObserver(
                 forName: ChatEpisodeConstants.proactiveEpisodeSealedNotificationName,
@@ -898,12 +897,10 @@ final class ChatEpisodeTests: XCTestCase {
             ) { _ in notifCount += 1 }
             defer { center.removeObserver(token) }
 
-            let backfilledResult = await vm.ensureEpisodesLoadedAndBackfillIfNeeded(
-                conversationId: convId,
-                episodeStore: episodeStore,
-                nowMillis: 1_733_560_000_000
-            )
-            let backfilled = try XCTUnwrap(backfilledResult)
+            vm.reloadFromStore()
+            await vm.orchestratedStatusRefreshTask?.value
+            XCTAssertLessThanOrEqual(vm.messages.count, 400)
+            let backfilled = try XCTUnwrap(episodeStore.episodes(for: convKey).first)
             XCTAssertEqual(backfilled.sealReason, .legacyBackfill)
             XCTAssertEqual(backfilled.distillationStatus, .skippedShort, "legacyBackfill must never schedule LLM distillation")
             XCTAssertEqual(backfilled.startSeq, 0, "Backfill episode must cover from the very first unsealed node in SQLite")

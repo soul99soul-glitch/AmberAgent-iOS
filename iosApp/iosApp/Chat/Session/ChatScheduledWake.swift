@@ -16,7 +16,6 @@ private enum IOSWakeExecutionLineCache {
     }
 
     static var ids: [Key: KotlinUuid] = [:]
-    static var runIDs: Set<String> = []
 }
 
 extension ChatViewModel {
@@ -76,6 +75,11 @@ extension ChatViewModel {
         let run = runRegistry.current(for: executionConversationID)
         let state = run.state
 
+        await ChatEpisodeStore.shared.loadIfNeeded(
+            conversationId: executionConversationID.toHexDashString(),
+            storage: store.storage,
+            windowStartSeq: store.windowStartSeq(for: executionConversationID)
+        )
         guard !Task.isCancelled, isClaimCurrent() else { return .deferred("本次续跑准备已取消。") }
         guard conversationStore === store, runRegistry.run(for: executionConversationID) === run else {
             return .deferred("会话状态已变化，等待重新准备续跑。")
@@ -111,7 +115,6 @@ extension ChatViewModel {
         ) else {
             return .failed(store.lastIOError?.message ?? "未能保存续跑消息，任务尚未启动。")
         }
-        await store.refreshSummaries()
         guard !Task.isCancelled, isClaimCurrent() else { return .deferred("本次续跑准备已取消，已保存的任务仍可重试。") }
         guard conversationStore === store, runRegistry.run(for: executionConversationID) === run else {
             return .deferred("会话状态已变化，任务已保存并等待重试。")
@@ -140,7 +143,6 @@ extension ChatViewModel {
         state.generationConfiguration = (provider, params, dynamicSnapshot)
         let host = run.host ?? makeKernelRunHost(state: state)
         run.host = host
-        IOSWakeExecutionLineCache.runIDs.insert(runID)
         host.start(
             providerSetting: provider, params: params,
             inputDigest: chatInputDigest(for: snapshot.map { $0.toText() }.joined(separator: "\n")),
@@ -151,10 +153,6 @@ extension ChatViewModel {
             externallyManagedBackgroundExecution: externallyManagedBackgroundExecution
         )
         return .started
-    }
-
-    func consumeExecutionLineRun(runID: String) -> Bool {
-        IOSWakeExecutionLineCache.runIDs.remove(runID) != nil
     }
 
     private func resolveOrCreateExecutionLine(
@@ -202,10 +200,10 @@ extension ChatViewModel {
         return .success((createdID, initialMessages))
     }
 
-    /// Inserts a single idempotent assistant conclusion card into the original parent
-    /// conversation for triggered, completed, failed, or interrupted execution-line runs.
+    /// Ensures the run's conclusion card is durable in the parent conversation.
+    /// Replays succeed when the same card is already stored.
     @discardableResult
-    func appendWakeConclusionCardIfNeeded(
+    func ensureWakeConclusionCard(
         for task: IOSWakeTask,
         runID: String,
         terminalStatus: IOSWakeTask.Status,
@@ -224,11 +222,7 @@ extension ChatViewModel {
             id: parentID,
             messageIds: [cardIDHex]
         ), !existingNodes.isEmpty {
-            return false
-        }
-        if let parentRun = runRegistry.run(for: parentID),
-           parentRun.state.messages.contains(where: { $0.id == cardID }) {
-            return false
+            return true
         }
 
         var conclusion = IOSWakeTaskOutput.truncatedConclusion(rawResult)
@@ -280,7 +274,7 @@ extension ChatViewModel {
             let baseline = store.writeBaseline(for: parentID)
             guard let existing = await store.messages(for: parentID) else { return false }
             if existing.contains(where: { $0.id == cardID }) {
-                return false
+                return true
             }
             let updated = existing + [cardMessage]
             let saved = await store.save(

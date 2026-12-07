@@ -42,6 +42,7 @@ data class ConversationWindow(
     val windowStartSeq: Long,
     val hasOlder: Boolean,
     val totalNodeCount: Int,
+    val isExecutionLine: Boolean = false,
 )
 
 /** Older page returned by [SqliteConversationStorage.loadOlderNodes]. */
@@ -183,8 +184,9 @@ class SqliteConversationStorage(
         pool.fallbackLegacyStorage?.let { return it.loadConversation(id) }
         return pool.readerMutex.withLock {
             withContext(Dispatchers.Default) {
-                val disk = SqliteRowCodec.readFullConversationDiskForm(pool.reader, id.toString().lowercase())
-                    ?: return@withContext null
+                val disk = inReadTransaction(pool.reader) {
+                    SqliteRowCodec.readFullConversationDiskForm(pool.reader, id.toString().lowercase())
+                } ?: return@withContext null
                 hydrateConversation(disk)
             }
         }
@@ -311,7 +313,10 @@ class SqliteConversationStorage(
                     pool.invalidateCache(childId.toString().lowercase())
                     runCatching { blobCodec.deleteAll(childId) }
                 }
-                runCatching { blobCodec.deleteAll(id) }
+                // The frozen JSON still owns its attachments for read-only recovery.
+                if (!baseDir.child("$idText.json").exists()) {
+                    runCatching { blobCodec.deleteAll(id) }
+                }
             }
         }
     }
@@ -399,104 +404,107 @@ class SqliteConversationStorage(
         val pool = ensureReady()
         pool.fallbackLegacyStorage?.let { legacy ->
             val full = legacy.loadConversation(id) ?: return null
-            val capped = if (full.messageNodes.size > hardCap) {
-                full.copy(messageNodes = full.messageNodes.takeLast(hardCap))
-            } else full
             return ConversationWindow(
-                conversation = capped,
+                conversation = full,
                 windowStartSeq = Long.MIN_VALUE,
-                hasOlder = full.messageNodes.size > capped.messageNodes.size,
+                hasOlder = false,
                 totalNodeCount = full.messageNodes.size,
             )
         }
         return pool.readerMutex.withLock {
             withContext(Dispatchers.Default) {
                 val idText = id.toString().lowercase()
-                val header = SqliteRowCodec.readHeader(pool.reader, idText) ?: return@withContext null
-                val totalNodeCount = countMessages(pool.reader, idText)
-                if (totalNodeCount == 0) {
-                    return@withContext ConversationWindow(
-                        conversation = header.copy(messageNodes = emptyList(), newConversation = false),
-                        windowStartSeq = Long.MIN_VALUE,
-                        hasOlder = false,
-                        totalNodeCount = 0,
-                    )
-                }
-
-                val effectiveMinTail = minTail.coerceAtLeast(1)
-                val effectiveHardCap = hardCap.coerceAtLeast(1)
-
-                // Tail start seq (smallest seq among the last minTail nodes)
-                var tailStartSeq = Long.MIN_VALUE
-                pool.reader.prepare(
-                    "SELECT seq FROM messages WHERE conversation_id = ? ORDER BY seq DESC LIMIT ?",
-                ).use { stmt ->
-                    stmt.bindText(1, idText)
-                    stmt.bindInt(2, effectiveMinTail)
-                    while (stmt.step()) {
-                        tailStartSeq = stmt.getLong(0)
+                inReadTransaction(pool.reader) {
+                    val row = readConversationMetaRow(pool.reader, idText) ?: return@inReadTransaction null
+                    val header = row.header
+                    val isExecutionLine = row.kind == ConversationSqlSchema.KIND_EXECUTION_LINE
+                    val totalNodeCount = countMessages(pool.reader, idText)
+                    if (totalNodeCount == 0) {
+                        return@inReadTransaction ConversationWindow(
+                            conversation = header.copy(messageNodes = emptyList(), newConversation = false),
+                            windowStartSeq = Long.MIN_VALUE,
+                            hasOlder = false,
+                            totalNodeCount = 0,
+                            isExecutionLine = isExecutionLine,
+                        )
                     }
-                }
 
-                // Current Episode start seq = first message with seq > last episode's end_seq
-                val lastEpisodeEndSeq = ConversationEpisodeRows.lastEpisodeEndSeq(pool.reader, id)
-                val episodeStartSeq: Long? = if (lastEpisodeEndSeq != null) {
+                    val effectiveMinTail = minTail.coerceAtLeast(1)
+                    val effectiveHardCap = hardCap.coerceAtLeast(1)
+
+                    // Tail start seq (smallest seq among the last minTail nodes)
+                    var tailStartSeq = Long.MIN_VALUE
                     pool.reader.prepare(
-                        "SELECT MIN(seq) FROM messages WHERE conversation_id = ? AND seq > ?",
+                        "SELECT seq FROM messages WHERE conversation_id = ? ORDER BY seq DESC LIMIT ?",
                     ).use { stmt ->
                         stmt.bindText(1, idText)
-                        stmt.bindLong(2, lastEpisodeEndSeq)
-                        if (stmt.step() && !stmt.isNull(0)) stmt.getLong(0) else null
+                        stmt.bindInt(2, effectiveMinTail)
+                        while (stmt.step()) {
+                            tailStartSeq = stmt.getLong(0)
+                        }
                     }
-                } else null
 
-                val candidateStartSeq = if (episodeStartSeq != null) {
-                    minOf(tailStartSeq, episodeStartSeq)
-                } else {
-                    tailStartSeq
-                }
+                    // Current Episode start seq = first message with seq > last episode's end_seq
+                    val lastEpisodeEndSeq = ConversationEpisodeRows.lastEpisodeEndSeq(pool.reader, id)
+                    val episodeStartSeq: Long? = if (lastEpisodeEndSeq != null) {
+                        pool.reader.prepare(
+                            "SELECT MIN(seq) FROM messages WHERE conversation_id = ? AND seq > ?",
+                        ).use { stmt ->
+                            stmt.bindText(1, idText)
+                            stmt.bindLong(2, lastEpisodeEndSeq)
+                            if (stmt.step() && !stmt.isNull(0)) stmt.getLong(0) else null
+                        }
+                    } else null
 
-                // Load rows >= candidateStartSeq capped to the latest hardCap rows.
-                val windowRows = ArrayList<Pair<Long, MessageNode>>()
-                pool.reader.prepare(
-                    """
-                    SELECT seq, node_json FROM (
-                      SELECT seq, node_json
-                      FROM messages
-                      WHERE conversation_id = ? AND seq >= ?
-                      ORDER BY seq DESC
-                      LIMIT ?
-                    ) ORDER BY seq ASC
-                    """.trimIndent(),
-                ).use { stmt ->
-                    stmt.bindText(1, idText)
-                    stmt.bindLong(2, candidateStartSeq)
-                    stmt.bindInt(3, effectiveHardCap)
-                    while (stmt.step()) {
-                        val seq = stmt.getLong(0)
-                        val node = JsonInstant.decodeFromString<MessageNode>(stmt.getText(1))
-                        windowRows += seq to node
+                    val candidateStartSeq = if (episodeStartSeq != null) {
+                        minOf(tailStartSeq, episodeStartSeq)
+                    } else {
+                        tailStartSeq
                     }
-                }
 
-                val actualStartSeq = windowRows.firstOrNull()?.first ?: Long.MIN_VALUE
-                val hasOlder = if (windowRows.isEmpty()) {
-                    false
-                } else {
-                    hasMessagesBefore(pool.reader, idText, actualStartSeq)
-                }
+                    // Load rows >= candidateStartSeq capped to the latest hardCap rows.
+                    val windowRows = ArrayList<Pair<Long, MessageNode>>()
+                    pool.reader.prepare(
+                        """
+                        SELECT seq, node_json FROM (
+                          SELECT seq, node_json
+                          FROM messages
+                          WHERE conversation_id = ? AND seq >= ?
+                          ORDER BY seq DESC
+                          LIMIT ?
+                        ) ORDER BY seq ASC
+                        """.trimIndent(),
+                    ).use { stmt ->
+                        stmt.bindText(1, idText)
+                        stmt.bindLong(2, candidateStartSeq)
+                        stmt.bindInt(3, effectiveHardCap)
+                        while (stmt.step()) {
+                            val seq = stmt.getLong(0)
+                            val node = JsonInstant.decodeFromString<MessageNode>(stmt.getText(1))
+                            windowRows += seq to node
+                        }
+                    }
 
-                val diskConv = header.copy(
-                    messageNodes = windowRows.map { it.second },
-                    newConversation = false,
-                )
-                val hydrated = hydrateConversation(diskConv)
-                ConversationWindow(
-                    conversation = hydrated,
-                    windowStartSeq = actualStartSeq,
-                    hasOlder = hasOlder,
-                    totalNodeCount = totalNodeCount,
-                )
+                    val actualStartSeq = windowRows.firstOrNull()?.first ?: Long.MIN_VALUE
+                    val hasOlder = if (windowRows.isEmpty()) {
+                        false
+                    } else {
+                        hasMessagesBefore(pool.reader, idText, actualStartSeq)
+                    }
+
+                    val diskConv = header.copy(
+                        messageNodes = windowRows.map { it.second },
+                        newConversation = false,
+                    )
+                    val hydrated = hydrateConversation(diskConv)
+                    ConversationWindow(
+                        conversation = hydrated,
+                        windowStartSeq = actualStartSeq,
+                        hasOlder = hasOlder,
+                        totalNodeCount = totalNodeCount,
+                        isExecutionLine = isExecutionLine,
+                    )
+                }
             }
         }
     }
@@ -577,6 +585,7 @@ class SqliteConversationStorage(
         var mergedConversation: Conversation = incoming
         var newWindowStartSeq = Long.MIN_VALUE
         var hasOlder = false
+        var isExecutionLine = false
         var totalNodeCount = 0
         var deletedNodeIds: List<String> = emptyList()
         val pendingCacheUpdates = HashMap<String, CachedNodeWrite>()
@@ -590,6 +599,7 @@ class SqliteConversationStorage(
                 incoming
             }
             val kind = existingRow?.kind ?: ConversationSqlSchema.KIND_MAIN
+            isExecutionLine = kind == ConversationSqlSchema.KIND_EXECUTION_LINE
             val parentId = existingRow?.parentConversationId
             val currentNextSeq = existingRow?.nextSeq ?: 0L
 
@@ -786,8 +796,17 @@ class SqliteConversationStorage(
                 !isBlobReferenced(pool.writer, idText, blobName)
             }
             if (unreferenced.isNotEmpty()) {
-                val hasRemaining = hasAnyBlobRefs(pool.writer, idText)
-                runCatching { blobCodec.deleteUnreferencedBlobs(id, unreferenced, hasRemaining) }
+                runCatching {
+                    val legacyFile = baseDir.child("$idText.json")
+                    val legacyRefs = if (legacyFile.exists()) {
+                        JsonInstant.decodeFromString<Conversation>(legacyFile.readText() ?: return@runCatching)
+                            .messageNodes.flatMapTo(mutableSetOf()) { extractNodeBlobNames(it, id) }
+                    } else {
+                        emptySet()
+                    }
+                    val hasRemaining = hasAnyBlobRefs(pool.writer, idText)
+                    blobCodec.deleteUnreferencedBlobs(id, unreferenced - legacyRefs, hasRemaining)
+                }
             }
         }
 
@@ -800,6 +819,7 @@ class SqliteConversationStorage(
             windowStartSeq = newWindowStartSeq,
             hasOlder = hasOlder,
             totalNodeCount = totalNodeCount,
+            isExecutionLine = isExecutionLine,
         )
     }
 
@@ -1161,9 +1181,11 @@ class SqliteConversationStorage(
         }
         return pool.readerMutex.withLock {
             withContext(Dispatchers.Default) {
-                val disk = SqliteRowCodec.readFullConversationDiskForm(pool.reader, id.toString().lowercase())
-                    ?: return@withContext null
-                JsonInstant.encodeToString(disk)
+                inReadTransaction(pool.reader) {
+                    val disk = SqliteRowCodec.readFullConversationDiskForm(pool.reader, id.toString().lowercase())
+                        ?: return@inReadTransaction null
+                    JsonInstant.encodeToString(disk)
+                }
             }
         }
     }
@@ -1277,6 +1299,26 @@ class SqliteConversationStorage(
             withContext(Dispatchers.Default) {
                 inImmediateTransaction(pool.writer) {
                     ConversationEpisodeRows.upsertEpisode(pool.writer, row)
+                }
+            }
+        }
+    }
+
+    @Throws(Throwable::class)
+    suspend fun importEpisodeLedger(
+        conversationId: Uuid,
+        episodes: List<ConversationEpisodeRow>,
+        timestamps: Map<String, Long>,
+    ) {
+        val pool = ensureReady()
+        requireWritable(pool)
+        pool.writerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                inImmediateTransaction(pool.writer) {
+                    for (episode in episodes) {
+                        ConversationEpisodeRows.upsertEpisode(pool.writer, episode)
+                    }
+                    ConversationEpisodeRows.recordMessageTimestamps(pool.writer, conversationId, timestamps)
                 }
             }
         }

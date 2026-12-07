@@ -8,6 +8,7 @@ import app.amber.core.model.DEFAULT_ASSISTANT_ID
 import app.amber.core.model.MessageNode
 import app.amber.core.storage.conversation.ConversationFile
 import app.amber.core.storage.conversation.ConversationStorageException
+import app.amber.core.storage.conversation.JsonConversationStorage
 import app.amber.core.storage.conversation.MISSING_BLOB_METADATA_KEY
 import app.amber.core.storage.conversation.MISSING_BLOB_PLACEHOLDER_URL
 import kotlinx.coroutines.test.runTest
@@ -172,6 +173,34 @@ class SaveWindowDiffTest {
             assertEquals(1, episodes.size)
             assertEquals(1024L, episodes[0].startSeq)
             assertEquals(2048L, episodes[0].endSeq)
+        } finally {
+            storage.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deletingMigratedImageFromSqliteKeepsFrozenJsonAttachmentReadable() = runTest {
+        val dir = tempDir("sqlite-legacy-blob")
+        val baseDir = ConversationFile(dir.absolutePath)
+        val legacy = JsonConversationStorage(baseDir)
+        val storage = SqliteConversationStorage(baseDir, lazyBlobHydration = false)
+        try {
+            val id = Uuid.random()
+            val originalUrl = makePngDataUrl(8)
+            val image = MessageNode.of(UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Image(originalUrl))))
+            legacy.saveConversation(Conversation(id = id, assistantId = DEFAULT_ASSISTANT_ID, messageNodes = listOf(image)))
+            val originalJson = File(dir, "$id.json").readText()
+            val window = assertNotNull(storage.loadHotWindow(id))
+            storage.saveWindow(window.conversation.copy(messageNodes = emptyList()), window.windowStartSeq)
+            assertTrue(assertNotNull(storage.loadConversation(id)).messageNodes.isEmpty())
+            assertEquals(originalJson, File(dir, "$id.json").readText())
+
+            val afterPrune = assertNotNull(legacy.loadConversation(id))
+            assertEquals(originalUrl, (afterPrune.currentMessages.single().parts.single() as UIMessagePart.Image).url)
+            storage.deleteConversation(id)
+            val restored = assertNotNull(JsonConversationStorage(baseDir).loadConversation(id))
+            assertEquals(originalUrl, (restored.currentMessages.single().parts.single() as UIMessagePart.Image).url)
         } finally {
             storage.close()
             dir.deleteRecursively()

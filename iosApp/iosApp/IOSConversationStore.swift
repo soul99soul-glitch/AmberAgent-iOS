@@ -97,6 +97,7 @@ struct IOSConversationWriteBaseline: Equatable {
     fileprivate let importEpoch: UInt64
     /// Hot window start seq at the time this baseline was captured (§2.7).
     fileprivate let windowStartSeq: Int64
+    fileprivate let firstMessageID: KotlinUuid?
 }
 
 /// iOS 端会话生命周期管理器。把 [SqliteConversationStorage]（KMP SQLite WAL 存储）包成
@@ -170,7 +171,12 @@ final class IOSConversationStore {
 
     /// 每个会话当前热窗口的起点 seq（§2.7）。
     @ObservationIgnored private var windowStartSeqByConversation: [String: Int64] = [:]
+    @ObservationIgnored private var executionLineIDs: Set<String> = []
     @ObservationIgnored private var totalNodeCountByConversation: [String: Int32] = [:]
+
+    func isExecutionLine(_ id: KotlinUuid) -> Bool {
+        executionLineIDs.contains(sequenceKey(for: id))
+    }
 
     func hasOlder(for id: KotlinUuid) -> Bool {
         hasOlderByConversation[sequenceKey(for: id)] ?? false
@@ -443,6 +449,9 @@ final class IOSConversationStore {
         let selectionRevision = conversationSwitchedRevision
         let selectionUnchanged = { self.conversationSwitchedRevision == selectionRevision }
         _ = await loadSummaryProjectionIfNeeded()
+        if storage.isReadOnlyLegacyFallback {
+            publishIOError(operation: "升级对话存储", detail: "历史对话暂以只读方式打开，下次启动会重新尝试升级。")
+        }
         guard didLoadSummaries, selectionUnchanged() else { return }
 
         if let first = summaries.first,
@@ -605,6 +614,7 @@ final class IOSConversationStore {
         deletedConversationIds.removeAll()
         writeSequences.removeAll()
         windowStartSeqByConversation.removeAll()
+        executionLineIDs.removeAll()
         hasOlderByConversation.removeAll()
         totalNodeCountByConversation.removeAll()
         cachedBranchIdentifierByConversation.removeAll()
@@ -753,13 +763,12 @@ final class IOSConversationStore {
             return false
         }
         if let loadedWindow, commitIf() {
+            let fullBranchID = try? await storage.branchIdentifier(id: id)
+            guard !isDeletedConversation(id),
+                  acceptsImportEpoch(operationImportEpoch, allowDuringImport: allowDuringImport),
+                  commitIf() else { return false }
+            cachedBranchIdentifierByConversation[sequenceKey(for: id)] = fullBranchID
             recordWindow(loadedWindow)
-            if let fullBranchID = try? await storage.branchIdentifier(id: id),
-               !isDeletedConversation(id),
-               acceptsImportEpoch(operationImportEpoch, allowDuringImport: allowDuringImport) {
-                cachedBranchIdentifierByConversation[sequenceKey(for: id)] = fullBranchID
-            }
-            guard commitIf() else { return false }
             setCurrentAsSwitch(loadedWindow.conversation)
             return true
         }
@@ -843,8 +852,12 @@ final class IOSConversationStore {
     func loadOlderPage(for id: KotlinUuid) async -> Int {
         let operationImportEpoch = importEpoch
         let key = sequenceKey(for: id)
+        let switchRevision = conversationSwitchedRevision
+        let baseline = writeBaseline(for: id)
         guard acceptsImportEpoch(operationImportEpoch),
               !isDeletedConversation(id),
+              !isMessageMutationInProgress(for: id),
+              messageSnapshotWriteCounts[key, default: 0] == 0,
               currentConversation?.id == id,
               hasOlderByConversation[key] == true else {
             return 0
@@ -865,8 +878,11 @@ final class IOSConversationStore {
             publishIOError(operation: "加载更早历史", detail: "\(id): \(error)")
             return 0
         }
-        guard acceptsImportEpoch(operationImportEpoch),
+        guard acceptsWrite(to: id, baseline: baseline, expectedImportEpoch: operationImportEpoch),
               !isDeletedConversation(id),
+              !isMessageMutationInProgress(for: id),
+              messageSnapshotWriteCounts[key, default: 0] == 0,
+              conversationSwitchedRevision == switchRevision,
               let current = currentConversation,
               current.id == id else {
             return 0
@@ -902,6 +918,7 @@ final class IOSConversationStore {
         do {
             _ = try await storage.createExecutionLine(id: lineID, parentId: parentID, title: title)
             let key = sequenceKey(for: lineID)
+            executionLineIDs.insert(key)
             windowStartSeqByConversation[key] = Int64.min
             hasOlderByConversation[key] = false
             totalNodeCountByConversation[key] = 0
@@ -958,7 +975,7 @@ final class IOSConversationStore {
                     id: id,
                     fromSeq: desiredStartSeq,
                     toSeq: window.windowStartSeq - 1,
-                    limit: 1_000
+                    limit: window.totalNodeCount
                 )
                 let prefixNodes = prefixPairs.compactMap { $0.second }
                 if !prefixNodes.isEmpty, let firstSeq = prefixPairs.first?.first?.int64Value {
@@ -984,6 +1001,7 @@ final class IOSConversationStore {
 
     private func recordWindow(_ window: ConversationWindow) {
         let key = sequenceKey(for: window.conversation.id)
+        if window.isExecutionLine { executionLineIDs.insert(key) }
         windowStartSeqByConversation[key] = window.windowStartSeq
         hasOlderByConversation[key] = window.hasOlder
         totalNodeCountByConversation[key] = window.totalNodeCount
@@ -1020,7 +1038,8 @@ final class IOSConversationStore {
             key: key,
             sequence: writeSequences[key, default: 0],
             importEpoch: importEpoch,
-            windowStartSeq: windowStartSeqByConversation[key] ?? Int64.min
+            windowStartSeq: windowStartSeqByConversation[key] ?? Int64.min,
+            firstMessageID: currentConversation?.id == id ? currentConversation?.messageNodes.first?.currentMessage.id : nil
         )
     }
 
@@ -1065,8 +1084,22 @@ final class IOSConversationStore {
             expectedImportEpoch: operationImportEpoch
         ) else { return false }
 
+        var snapshot = messages
+        // A queued snapshot can predate a history prepend without any durable write.
+        // Preserve the newly loaded prefix when committing that older snapshot.
+        if currentConversation?.id == id,
+           let baseline, baseline.windowStartSeq > windowStartSeq(for: id),
+           let firstID = baseline.firstMessageID,
+           let index = conversation.currentMessages.firstIndex(where: { $0.id == firstID }) {
+            let prefix = conversation.currentMessages.prefix(index)
+            let incomingIDs = Set(snapshot.map(\.id))
+            if !prefix.contains(where: { incomingIDs.contains($0.id) }) {
+                snapshot = Array(prefix) + snapshot
+            }
+        }
+
         // updateCurrentMessages 已做 identity 短路：消息没变时返回同一引用，节省落盘。
-        var updated = conversation.updateCurrentMessages(messages: messages)
+        var updated = conversation.updateCurrentMessages(messages: snapshot)
         if updated !== conversation {
             updated = conversationWithNodes(updated, nodes: updated.messageNodes)
         }
@@ -1506,6 +1539,7 @@ final class IOSConversationStore {
             hasOlderByConversation.removeValue(forKey: key)
             totalNodeCountByConversation.removeValue(forKey: key)
             cachedBranchIdentifierByConversation.removeValue(forKey: key)
+            executionLineIDs.remove(key)
         }
 
         onDeletionCommitted(allDeletedIDs)
@@ -1719,12 +1753,18 @@ final class IOSConversationStore {
                 minTail: Self.defaultHotWindowMinTail,
                 hardCap: Self.defaultHotWindowHardCap
             ) else { return nil }
+            if currentConversation?.id == id { return currentMessages }
             recordWindow(window)
             return window.conversation.currentMessages as? [UIMessage]
         } catch {
             publishIOError(operation: "加载会话", detail: "\(id): \(error)")
             return nil
         }
+    }
+
+    func messagesForExport(for id: KotlinUuid) async throws -> [UIMessage]? {
+        guard !isDeletedConversation(id) else { return nil }
+        return try await storage.loadConversation(id: id)?.currentMessages
     }
 
     private static func isReusableEmptyConversation(_ conversation: Conversation) -> Bool {
@@ -2058,6 +2098,7 @@ final class IOSConversationStore {
     }
 
     private func upsertSummaryOrRefresh(for conversation: Conversation) async {
+        guard !isExecutionLine(conversation.id) else { return }
         guard didLoadSummaries else {
             await refreshSummaries()
             return
@@ -2085,6 +2126,7 @@ final class IOSConversationStore {
         id: KotlinUuid,
         transform: (ConversationSummary) -> ConversationSummary
     ) async {
+        guard !isExecutionLine(id) else { return }
         guard didLoadSummaries,
               let existing = allSummaries.first(where: { $0.id == id }) else {
             await refreshSummaries()

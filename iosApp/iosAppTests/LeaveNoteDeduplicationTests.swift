@@ -366,6 +366,41 @@ final class LeaveNoteDeduplicationTests: XCTestCase {
         XCTAssertEqual(uploadedTodo.windowEndMs, nowMs + 48 * 3_600_000)
     }
 
+    func testEpisodeSignalRetriesOnceAfterCloudBecomesAvailable() async {
+        enum TestError: Error { case offline }
+        let now: Int64 = 1_796_720_400_000
+        var attempts = 0
+        let bridge = ProactiveInsightSignalBridge(nowMs: { now }, uploader: { batch in
+            attempts += 1
+            if attempts == 1 { throw TestError.offline }
+            return ProactiveFollowupUploadResponse(accepted: batch.count)
+        })
+        let candidate = ProactiveFollowupCandidate(
+            id: "fu_retry", kind: .openQuestion, subject: "核对交付", contextHint: "等待更新",
+            windowStartMs: now, windowEndMs: now + 3_600_000
+        )
+
+        let first = await bridge.report(candidates: [candidate], retryOnFailure: true)
+        XCTAssertEqual(first, 0)
+        await bridge.retryPendingEpisodeCandidates()
+        await bridge.retryPendingEpisodeCandidates()
+
+        XCTAssertEqual(attempts, 2)
+    }
+
+    func testDueOnlyCandidateKeepsAStableWindowAndDropsExpiredDeadline() throws {
+        let now: Int64 = 1_796_720_400_000
+        let due = now + 3_600_000
+        let todo = PersonalTodoItem(id: "deadline", title: "提交材料", createdAtMs: now, updatedAtMs: now, dueAtMs: due)
+        let first = try XCTUnwrap(ProactiveInsightSignalBridge.candidate(from: todo, nowMs: now))
+        let later = try XCTUnwrap(ProactiveInsightSignalBridge.candidate(from: todo, nowMs: now + 10_000))
+
+        XCTAssertEqual(first, later)
+        XCTAssertEqual(first.windowEndMs, due)
+        XCTAssertLessThanOrEqual(first.windowStartMs, now)
+        XCTAssertNil(ProactiveInsightSignalBridge.candidate(from: todo, nowMs: due + 1))
+    }
+
     func testEpisodeStoreSealedNotificationFeedsProactiveInsightSignalBridgeEndToEnd() async throws {
         let nc = NotificationCenter()
         let nowMs: Int64 = 1_765_100_000_000

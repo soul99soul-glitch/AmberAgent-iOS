@@ -770,7 +770,7 @@ struct ConversationsView: View {
         Task { @MainActor in
             await IOSConversationExporter.share(format: format, title: title) {
                 // 存储层的错误弹窗只挂在聊天页，会话列表上看不到，所以这里始终由浮层给出提示。
-                guard let messages = await conversationStore.messages(for: id) else {
+                guard let messages = try? await conversationStore.messagesForExport(for: id) else {
                     return .failed("无法读取这段对话，可能已被删除或读取失败。")
                 }
                 return .loaded(messages)

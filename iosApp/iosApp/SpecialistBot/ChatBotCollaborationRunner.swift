@@ -147,7 +147,13 @@ final class ChatBotCollaborationRunner {
             return BotMessageTurnOutcome(succeeded: false)
         }
 
-        guard let provider = chatViewModel.makeProviderSetting() else {
+        await ChatEpisodeStore.shared.loadIfNeeded(
+            conversationId: targetUuid.toHexDashString(),
+            storage: store.storage,
+            windowStartSeq: store.windowStartSeq(for: targetUuid)
+        )
+        guard !Task.isCancelled, !run.hasActiveOrQueuedTask, !state.isLoading,
+              let provider = chatViewModel.makeProviderSetting() else {
             return BotMessageTurnOutcome(succeeded: false)
         }
 
@@ -164,7 +170,7 @@ final class ChatBotCollaborationRunner {
             incomingMillis: Int64(Date().timeIntervalSince1970 * 1_000.0),
             conversationId: targetUuid,
             messages: storedMessages,
-            isExecutionLine: false
+            conversationMemoryMode: ensured.memoryMode
         )
         let relayMessage = Self.makeRelayUserMessage(text: messageText, metadata: metadata)
         let snapshot = storedMessages + [relayMessage]

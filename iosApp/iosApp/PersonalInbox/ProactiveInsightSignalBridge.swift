@@ -87,7 +87,6 @@ final class ProactiveInsightSignalBridge {
     nonisolated static let maxContextHintLength = 300
     nonisolated static let defaultPreDueLeadMs: Int64 = 2 * 3_600_000
     nonisolated static let defaultRemindWindowMs: Int64 = 2 * 3_600_000
-    nonisolated static let overdueCutoffMs: Int64 = 24 * 3_600_000
 
     private static let logger = Logger(subsystem: "app.amber.ios", category: "ProactiveInsightBridge")
 
@@ -98,6 +97,11 @@ final class ProactiveInsightSignalBridge {
     private var todoObserver: NSObjectProtocol?
     private var recentlyUploadedFingerprints: Set<String> = []
     private var orderedFingerprints: [String] = []
+    private var pendingEpisodeCandidates: [String: ProactiveFollowupCandidate] = [:]
+
+    private enum UploadError: Error {
+        case cloudUnavailable
+    }
     private let maxRememberedFingerprints = 128
 
     init(
@@ -109,7 +113,7 @@ final class ProactiveInsightSignalBridge {
         self.nowMs = nowMs
         self.uploader = uploader ?? { candidates in
             guard let client = MacGatewayStore.shared.slot(for: .cloud).client else {
-                return ProactiveFollowupUploadResponse(accepted: 0, skipped: candidates.count)
+                throw UploadError.cloudUnavailable
             }
             return try await client.uploadProactiveFollowups(candidates)
         }
@@ -127,7 +131,7 @@ final class ProactiveInsightSignalBridge {
                     return
                 }
                 Task { @MainActor [weak self] in
-                    _ = await self?.report(candidates: candidates)
+                    _ = await self?.report(candidates: candidates, retryOnFailure: true)
                 }
             }
         }
@@ -162,8 +166,17 @@ final class ProactiveInsightSignalBridge {
         }
     }
 
+    func retryPendingEpisodeCandidates() async {
+        let now = nowMs()
+        let pending = pendingEpisodeCandidates.values
+            .filter { $0.windowEndMs >= now }
+            .sorted { $0.windowEndMs < $1.windowEndMs }
+        pendingEpisodeCandidates.removeAll()
+        _ = await report(candidates: pending, retryOnFailure: true)
+    }
+
     @discardableResult
-    func report(candidates: [ProactiveFollowupCandidate]) async -> Int {
+    func report(candidates: [ProactiveFollowupCandidate], retryOnFailure: Bool = false) async -> Int {
         let sanitized = Self.sanitizedCandidates(candidates)
         guard !sanitized.isEmpty else { return 0 }
 
@@ -175,12 +188,24 @@ final class ProactiveInsightSignalBridge {
 
         do {
             let response = try await uploader(fresh)
+            if retryOnFailure {
+                for candidate in fresh { pendingEpisodeCandidates.removeValue(forKey: candidate.id) }
+            }
             return response.accepted
         } catch {
             for key in freshKeys {
                 recentlyUploadedFingerprints.remove(key)
             }
             orderedFingerprints.removeAll { freshKeys.contains($0) }
+            if retryOnFailure {
+                let now = nowMs()
+                pendingEpisodeCandidates = pendingEpisodeCandidates.filter { $0.value.windowEndMs >= now }
+                for candidate in fresh where candidate.windowEndMs >= now {
+                    if pendingEpisodeCandidates.count < Self.maxBatchSize || pendingEpisodeCandidates[candidate.id] != nil {
+                        pendingEpisodeCandidates[candidate.id] = candidate
+                    }
+                }
+            }
             Self.logger.warning("Failed to upload proactive followups: \(error.localizedDescription, privacy: .public)")
             return 0
         }
@@ -200,13 +225,14 @@ final class ProactiveInsightSignalBridge {
             let fallbackEnd = remindAtMs + defaultRemindWindowMs
             windowEndMs = max(fallbackEnd, todo.dueAtMs ?? fallbackEnd)
         } else if let dueAtMs = todo.dueAtMs {
-            windowStartMs = max(nowMs, dueAtMs - defaultPreDueLeadMs)
-            windowEndMs = max(dueAtMs, windowStartMs)
+            guard dueAtMs >= nowMs else { return nil }
+            windowStartMs = max(1, dueAtMs - defaultPreDueLeadMs)
+            windowEndMs = dueAtMs
         } else {
             return nil
         }
 
-        guard windowEndMs > nowMs - overdueCutoffMs else { return nil }
+        guard windowEndMs >= nowMs else { return nil }
 
         let safeTodoId = sanitizeIdSegment(todo.id)
         guard !safeTodoId.isEmpty else { return nil }

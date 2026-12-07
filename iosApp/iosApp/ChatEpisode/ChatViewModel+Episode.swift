@@ -91,6 +91,7 @@ extension ChatViewModel {
         conversationId targetConversationId: KotlinUuid? = nil,
         messages overrideMessages: [UIMessage]? = nil,
         isExecutionLine: Bool = false,
+        conversationMemoryMode: ConversationMemoryMode? = nil,
         automationLines: IOSPhoneAutomationLines = .shared,
         episodeStore: ChatEpisodeStore = .shared,
         calendar: Calendar = .current,
@@ -100,6 +101,7 @@ extension ChatViewModel {
             return nil
         }
         let isCurrent = conversationId == currentConversationId
+        let isExecutionLine = isExecutionLine || conversationStore?.isExecutionLine(conversationId) == true
         if isCurrent && currentConversationIsOrchestratedChild {
             return nil
         }
@@ -159,7 +161,9 @@ extension ChatViewModel {
         }
 
         if !isExecutionLine && reason.allowsBackgroundDistillation {
-            let memoryMode = conversationStore?.currentConversation?.memoryMode ?? .enabled
+            let memoryMode = conversationMemoryMode
+                ?? (isCurrent ? conversationStore?.currentConversation?.memoryMode : nil)
+                ?? .enabled
             ChatEpisodeDistiller.shared.scheduleDistillationIfEligible(
                 episode: sealed,
                 episodeMessages: episodeSlice,
@@ -208,7 +212,7 @@ extension ChatViewModel {
             storage: store.storage,
             nowMillis: nowMillis
         )
-        if isCurrent {
+        if conversationStore === store, currentConversationId == conversationId {
             refreshContextCompactBoundaries()
         }
         return backfilled

@@ -76,7 +76,9 @@ extension ChatViewModel {
             }
         }
         runRegistry.retainActive(keeping: selectedRun)
-        refreshIntelligentUIReceipts(messages: messages, conversationID: store.currentConversation?.id.toHexDashString())
+        let selectedID = store.currentConversation?.id
+        ChatEpisodeStore.shared.bindStorage(store.storage, for: selectedID?.toHexDashString())
+        refreshIntelligentUIReceipts(messages: messages, conversationID: selectedID?.toHexDashString())
         refreshContextCompactBoundaries()
         // P1-a: 队列随会话切换重灌（冷启动恢复：只进队列 UI，不自动发送）。
         syncObservedRunActivity()
@@ -84,8 +86,15 @@ extension ChatViewModel {
         chatSuggestions = []
         // P1-e: 会话切换时异步刷新子线程只读缓存（Room 一次查询；composer 判定
         // 在切换后立即生效）。
+        orchestratedStatusRefreshTask?.cancel()
         orchestratedStatusRefreshTask = Task { @MainActor [weak self] in
-            await self?.refreshCurrentConversationOrchestratedStatus()
+            guard let self else { return }
+            await self.refreshCurrentConversationOrchestratedStatus()
+            guard !Task.isCancelled,
+                  self.conversationStore === store,
+                  self.currentConversationId == selectedID,
+                  let selectedID else { return }
+            await self.ensureEpisodesLoadedAndBackfillIfNeeded(conversationId: selectedID)
         }
     }
 

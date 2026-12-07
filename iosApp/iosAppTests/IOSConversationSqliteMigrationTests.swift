@@ -139,6 +139,26 @@ final class IOSConversationSqliteMigrationTests: IOSConversationStoreTestCase {
         XCTAssertTrue(docs.contains { $0.contains(dataURL) && !$0.contains("amber-blob://") })
     }
 
+    func testSnapshotCapturedBeforePagingPreservesPrependedHistory() async throws {
+        let dir = try makeTempDir("IOSWindowBeforePaging")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = IOSConversationStore(baseDirectory: dir)
+        await store.bootstrap()
+        let id = try XCTUnwrap(store.currentConversation?.id)
+        let original = (0..<200).map { UIMessage.companion.user(prompt: "window-\($0)") }
+        await store.saveCurrent(messages: original)
+        await store.selectConversation(id: id)
+        let baseline = store.writeBaseline(for: id)
+        let tail = store.currentMessages
+        let prepended = await store.loadOlderPage(for: id)
+        XCTAssertEqual(prepended, 60)
+        let next = UIMessage.companion.assistant(prompt: "after-page")
+        let saved = await store.save(messages: tail + [next], to: id, ifUnchangedSince: baseline)
+        XCTAssertTrue(saved)
+        let exported = try await store.messagesForExport(for: id)
+        XCTAssertEqual(exported?.map(\.id), (original + [next]).map(\.id))
+    }
+
     /// Wave A acceptance #4, #6, #7 & §2.7:
     /// Verifies hot window loading, `loadOlderPage` without bumping `conversationSwitchedRevision`,
     /// full-conversation `branchIdentifier`, global FTS search, and execution line cascade deletion.
