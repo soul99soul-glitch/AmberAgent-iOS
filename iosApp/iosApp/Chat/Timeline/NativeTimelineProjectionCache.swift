@@ -46,6 +46,18 @@ final class NativeTimelineProjectionCache {
         rebuildPreparedDisplayTexts(messages: messages, from: initialWindowStart)
     }
 
+    /// SQLite cursor prepend invalidates the cached projection and facts completely
+    /// (no index-shifting optimization; §5 Track B1) and prepares display texts for
+    /// the newly revealed window `[max(0, prependedCount - historyPageSize), messages.count)`.
+    func invalidateForHistoryPrepend(
+        messages: [UIMessage],
+        prependedCount: Int
+    ) {
+        reset(forRevision: nil, preservingPreparedFacts: false)
+        let revealedStart = max(0, min(messages.count, prependedCount - NativeChatTimelineView.historyPageSize))
+        rebuildPreparedDisplayTexts(messages: messages, from: revealedStart)
+    }
+
     private func rebuildPreparedDisplayTexts(messages: [UIMessage], from start: Int) {
         var prepared: [ObjectIdentifier: NativeTimelineMessageFacts] = [:]
         prepared.reserveCapacity(messages.count - start)
@@ -326,6 +338,9 @@ final class NativeTimelineProjectionCache {
         expandedPhoneToolGroupIDs: Set<String> = [],
         contentHashProvider: (ChatMessageRowModel, Bool) -> Int
     ) -> NativeTimelineProjection {
+        if event == .historyPrepended, cachedProjection != nil, self.sourceRevision != sourceRevision {
+            reset(forRevision: nil, preservingPreparedFacts: false)
+        }
         let lastID: String? = {
             guard let last = messages.last else { return nil }
             if let cached = factsByObjectID[ObjectIdentifier(last)] {

@@ -156,7 +156,8 @@ final class ColdStartAndLargeSessionScalePerfTests: XCTestCase {
         XCTAssertEqual(toolFallbackText?.text, IOSToolImageRequestBudget.missingBlobText)
 
         // 6) Backup export still inlines all 50 blobs into a self-contained archive.
-        let zip = try XCTUnwrap(IOSSyncBackup.conversationsZip(fromDirectory: root))
+        let exportedZip = try await IOSSyncBackup.conversationsZip(fromStorage: lazyStore.storage, baseDirectory: root)
+        let zip = try XCTUnwrap(exportedZip)
         let exportedDocs = try IOSSyncBackup.conversationDocuments(zipData: zip)
         XCTAssertEqual(exportedDocs.count, 1)
         XCTAssertFalse(exportedDocs[0].contains("amber-blob://"))
@@ -233,7 +234,8 @@ final class ColdStartAndLargeSessionScalePerfTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("latest-image-gen-v1.json").path))
 
         // Backup must exclude latest-image-gen-v1.json sidecar.
-        let zip = try XCTUnwrap(IOSSyncBackup.conversationsZip(fromDirectory: root))
+        let exportedZip = try await IOSSyncBackup.conversationsZip(fromStorage: restarted.storage, baseDirectory: root)
+        let zip = try XCTUnwrap(exportedZip)
         let docs = try IOSSyncBackup.conversationDocuments(zipData: zip)
         XCTAssertEqual(docs.count, 261)
 
@@ -300,6 +302,81 @@ final class ColdStartAndLargeSessionScalePerfTests: XCTestCase {
         }
         XCTAssertEqual(decoded.cgImage?.width, ChatDataImageLoader.defaultMaxPixelSize)
         XCTAssertEqual(decoded.cgImage?.height, 1600)
+    }
+
+    // MARK: - Stage 1 Wave B1: 3,000-Node Session Cold Switch Bounded Hot Window
+
+    func testThreeThousandNodeSessionColdSwitchLoadsBoundedHotWindow() async throws {
+        let root = try makeTempDirectory(prefix: "B1-Scale3000")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let seedStore = IOSConversationStore(baseDirectory: root, lazyBlobHydration: true)
+        await seedStore.bootstrap()
+        let smallConvID = try XCTUnwrap(seedStore.currentConversation?.id)
+        await seedStore.saveCurrent(messages: [
+            UIMessage.companion.user(prompt: "small session hello"),
+            UIMessage.companion.assistant(prompt: "small session reply"),
+        ])
+
+        let largeConvID = KotlinUuid.companion.random()
+        let totalNodes = 3_000
+        let nodes: [MessageNode] = (0..<totalNodes).map { index in
+            let message = index % 2 == 0
+                ? UIMessage.companion.user(prompt: "第 \(index) 条长会话用户消息：用于验证 3,000 节点冷切换只加载热窗口。")
+                : UIMessage.companion.assistant(prompt: "第 \(index) 条长会话助手回复：SQLite 游标分页按需加载更早历史。")
+            return MessageNode.companion.of(message: message)
+        }
+        let largeConversation = Conversation.companion.ofId(
+            id: largeConvID,
+            assistantId: AssistantKt.DEFAULT_ASSISTANT_ID,
+            messages: nodes,
+            newConversation: false
+        )
+        _ = try await seedStore.storage.saveConversation(conversation: largeConversation)
+
+        // Cold open into a fresh store, start on the small conversation, then cold-switch to the 3,000-node session.
+        let coldStore = IOSConversationStore(baseDirectory: root, lazyBlobHydration: true)
+        await coldStore.bootstrap()
+        let selectedSmall = await coldStore.selectConversationIfAvailable(id: smallConvID)
+        XCTAssertTrue(selectedSmall)
+        await coldStore.clearMemoryCache()
+
+        let switchStart = CFAbsoluteTimeGetCurrent()
+        let switched = await coldStore.selectConversationIfAvailable(id: largeConvID)
+        let switchMs = (CFAbsoluteTimeGetCurrent() - switchStart) * 1_000
+        XCTAssertTrue(switched)
+
+        let loadedNodeCount = coldStore.currentConversation?.messageNodes.count ?? 0
+        XCTAssertGreaterThanOrEqual(loadedNodeCount, 80, "Hot window must keep at least minTail (80) nodes")
+        XCTAssertLessThanOrEqual(
+            loadedNodeCount,
+            400,
+            "3,000-node cold switch must bound in-memory nodes to ≤ 400 (got \(loadedNodeCount))"
+        )
+        XCTAssertTrue(coldStore.hasOlder(for: largeConvID))
+        XCTAssertEqual(
+            coldStore.summaries.first(where: { $0.id == largeConvID })?.messageCount,
+            Int32(totalNodes),
+            "Summary messageCount must preserve full 3,000-node count"
+        )
+
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        viewModel.conversationStore = coldStore
+        viewModel.reloadFromStore(reason: .conversationSwitch)
+        XCTAssertEqual(viewModel.messages.count, loadedNodeCount)
+        XCTAssertLessThanOrEqual(viewModel.messages.count, 400)
+
+        let prepended = await viewModel.loadOlderPage()
+        XCTAssertEqual(prepended, 60)
+        XCTAssertEqual(viewModel.messages.count, loadedNodeCount + 60)
+        XCTAssertEqual(viewModel.messageUpdateSignal.reason, .historyPrepended)
+        XCTAssertEqual(viewModel.messageUpdateSignal.prependedCount, 60)
+        XCTAssertTrue(coldStore.hasOlder(for: largeConvID))
+
+        print(String(
+            format: "B1_IOS_BENCH 3000_node_cold_switch_ms=%.2f loaded_nodes=%d total_nodes=%d",
+            switchMs, loadedNodeCount, totalNodes
+        ))
     }
 
     // MARK: - Helpers

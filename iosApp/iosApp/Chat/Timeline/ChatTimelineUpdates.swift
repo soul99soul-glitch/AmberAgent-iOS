@@ -19,6 +19,8 @@ final class ChatTimelineUpdates {
     let signals = PassthroughSubject<ChatMessageUpdateSignal, Never>()
     let inlineApprovalRequestIDs = CurrentValueSubject<Set<String>, Never>([])
     let projectionCache = NativeTimelineProjectionCache()
+    var hasOlderProvider: (() -> Bool)?
+    var loadOlderPageHandler: (() async -> Int)?
     private(set) var structuralMessages: [UIMessage] = []
     private(set) var latestSignal = ChatMessageUpdateSignal()
     private var trackedMessages: [UIMessage] = []
@@ -136,6 +138,12 @@ final class ChatTimelineUpdates {
             projectionCache.prepareDisplayTextsForWindowReset(
                 messages: messages,
                 windowSize: NativeChatTimelineView.initialViewportPageSize
+            )
+        case .historyPrepended:
+            resetsWindow = false
+            projectionCache.invalidateForHistoryPrepend(
+                messages: messages,
+                prependedCount: signal.prependedCount
             )
         default:
             resetsWindow = false

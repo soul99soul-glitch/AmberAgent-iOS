@@ -201,24 +201,22 @@ final class ChatSessionReadTool {
         let requestedMax = (args["max_messages"] as? Int) ?? sessionReadDefaultMaxMessages
         let maxMessages = min(max(requestedMax, 1), sessionReadMaxMessages)
 
-        // 当前会话优先走内存（P1-c loadConversationForOrchestration 同契约）。
-        let conversation: Conversation?
-        if store.currentConversation?.id == conversationId {
-            conversation = store.currentConversation
-        } else {
-            conversation = try? await store.loadConversationForOrchestration(conversationId)
-        }
-        guard let conversation else {
+        guard let resolved = await resolveConversationWindow(
+            conversationId,
+            store: store,
+            minTail: Int32(max(maxMessages, 80))
+        ) else {
             return IOSWorkspaceStore.json([
                 "status": "error",
                 "reason": "conversation not found",
             ])
         }
-        let messages = Self.searchableMessages(of: conversation)
+        let conversation = resolved.conversation
 
         // `message_id` selects a single persisted message for lossless paging.
-        // It is deliberately matched as the stored string; unlike the
-        // conversation id above, it must not pass through KotlinUuid.parse.
+        // Direct SQLite lookup (`fetchNodesByMessageId`) works even when the message
+        // lies outside the in-memory hot window; falls back to hot window for
+        // unsaved in-memory messages.
         if let rawMessageId = args["message_id"] {
             guard let requestedMessageId = (rawMessageId as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !requestedMessageId.isEmpty else {
@@ -230,9 +228,18 @@ final class ChatSessionReadTool {
             }
 
             let normalizedMessageId = requestedMessageId.lowercased()
-            guard let message = messages.first(where: {
-                Self.sessionMessageId($0).lowercased() == normalizedMessageId
-            }) else {
+            let fetchedNodes = (try? await store.storage.fetchNodesByMessageId(
+                id: conversationId,
+                messageIds: [requestedMessageId]
+            )) ?? []
+            let message = fetchedNodes
+                .compactMap { $0.second }
+                .flatMap { $0.messages }
+                .first(where: { Self.sessionMessageId($0).lowercased() == normalizedMessageId })
+                ?? Self.searchableMessages(of: conversation).first(where: {
+                    Self.sessionMessageId($0).lowercased() == normalizedMessageId
+                })
+            guard let message else {
                 return IOSWorkspaceStore.json([
                     "ok": false,
                     "tool": toolCall.toolName,
@@ -298,11 +305,12 @@ final class ChatSessionReadTool {
                 status: "failed"
             )
         }
+        let messages = Self.searchableMessages(of: conversation)
         let rows = Self.projectLatestMessages(messages, maxMessages: maxMessages)
         return Self.boundedSessionReadJSON(
             conversationId: conversation.id.toHexDashString(),
             title: conversation.title,
-            messageCount: messages.count,
+            messageCount: max(messages.count, resolved.totalMessageCount),
             rows: rows
         )
     }
@@ -325,38 +333,95 @@ final class ChatSessionReadTool {
                 status: "failed"
             )
         }
-        guard let conversation = await resolveConversation(conversationId, store: store) else {
+        guard let resolved = await resolveConversationWindow(conversationId, store: store) else {
             return ChatToolOutputFormatter.toolFailureJSON(
                 toolName: toolCall.toolName,
                 reason: "当前会话不可用。",
                 status: "failed"
             )
         }
+        let conversation = resolved.conversation
         let requestedLimit = (args["limit"] as? Int) ?? 5
         let limit = min(max(requestedLimit, 1), 8)
-        let messages = searchableMessages(of: conversation)
-        let conversationId = conversation.id.toHexDashString()
-        let covered = compactedMessageIds(conversation: conversation, messages: messages)
+        let hotMessages = searchableMessages(of: conversation)
+        let hotWindowMessageIDs = Set(hotMessages.map(sessionMessageId))
+        let resolvedConversationId = conversation.id.toHexDashString()
+        let covered = compactedMessageIds(conversation: conversation, messages: hotMessages)
         var seen = Set<String>()
         var results: [[String: Any]] = []
         var remainingBudget = 4_000
 
-        for message in messages.reversed() {
+        func consider(_ message: UIMessage) -> Bool {
             let messageId = sessionMessageId(message)
-            guard seen.insert(messageId).inserted else { continue }
+            guard seen.insert(messageId).inserted else { return false }
             let text = projectMessageText(message, includeToolDetails: true)
-            guard let range = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else { continue }
+            guard let range = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else {
+                return false
+            }
             let snippet = snippet(around: range, in: text, radius: 120)
-            guard remainingBudget >= snippet.count else { break }
+            guard remainingBudget >= snippet.count else { return true }
             remainingBudget -= snippet.count
+            let isStale = covered.contains(messageId) || !hotWindowMessageIDs.contains(messageId)
             results.append([
                 "message_id": messageId,
                 "role": roleName(message.role),
                 "snippet": snippet,
-                "stale": covered.contains(messageId),
-                "anchor": ["conversation_id": conversationId, "message_id": messageId],
+                "stale": isStale,
+                "anchor": ["conversation_id": resolvedConversationId, "message_id": messageId],
             ])
-            if results.count >= limit { break }
+            return results.count >= limit
+        }
+
+        if store.storage.isReadOnlyLegacyFallback {
+            let fallbackConv = (try? await store.loadConversationForOrchestration(conversation.id)) ?? conversation
+            for message in searchableMessages(of: fallbackConv).reversed() {
+                if consider(message) { break }
+            }
+        } else {
+            let hotNodesByID: [String: MessageNode] = Dictionary(
+                uniqueKeysWithValues: conversation.messageNodes.map {
+                    ($0.id.toHexDashString().lowercased(), $0)
+                }
+            )
+            let candidateLimit = Int32(min(max(limit * 6, 32), 200))
+            let hits = (try? await store.storage.searchMessages(
+                query: query,
+                conversationId: conversation.id,
+                limit: candidateLimit
+            )) ?? []
+
+            var budgetOrLimitReached = false
+            for hit in hits {
+                let nodeKey = hit.nodeId.toHexDashString().lowercased()
+                let resolvedNode: MessageNode?
+                if let hotNode = hotNodesByID[nodeKey] {
+                    resolvedNode = hotNode
+                } else {
+                    let pairs = (try? await store.storage.nodesInSeqRange(
+                        id: conversation.id,
+                        fromSeq: hit.seq,
+                        toSeq: hit.seq,
+                        limit: 16
+                    )) ?? []
+                    let nodes = pairs.compactMap { $0.second }
+                    resolvedNode = nodes.first(where: { $0.id == hit.nodeId }) ?? nodes.first
+                }
+                guard let node = resolvedNode else { continue }
+                for message in node.messages.reversed() {
+                    if consider(message) {
+                        budgetOrLimitReached = true
+                        break
+                    }
+                }
+                if budgetOrLimitReached { break }
+            }
+
+            // Cover any unsaved in-memory hot-window messages or synthetic tool status labels.
+            if !budgetOrLimitReached, results.count < limit {
+                for message in hotMessages.reversed() {
+                    if consider(message) { break }
+                }
+            }
         }
 
         let staleCount = results.filter { $0["stale"] as? Bool == true }.count
@@ -365,9 +430,9 @@ final class ChatSessionReadTool {
             "tool": toolCall.toolName,
             "status": "ok",
             "scope": "current_conversation",
-            "conversation_id": conversationId,
+            "conversation_id": resolvedConversationId,
             "query": query,
-            "total_messages": messages.count,
+            "total_messages": max(hotMessages.count, resolved.totalMessageCount),
             "results": results,
             "stale_count": staleCount,
             "hint": results.isEmpty
@@ -391,15 +456,19 @@ final class ChatSessionReadTool {
                 status: "failed"
             )
         }
-        guard let conversation = await resolveConversation(conversationId, store: store) else {
+        guard let resolved = await resolveConversationWindow(conversationId, store: store) else {
             return ChatToolOutputFormatter.toolFailureJSON(
                 toolName: toolCall.toolName,
                 reason: "当前会话不可用。",
                 status: "failed"
             )
         }
-        let messages = searchableMessages(of: conversation)
-        let covered = compactedMessageIds(conversation: conversation, messages: messages)
+        let conversation = resolved.conversation
+        let hotMessages = searchableMessages(of: conversation)
+        let hotWindowMessageIDs = Set(hotMessages.map { sessionMessageId($0).lowercased() })
+        let covered = Set(compactedMessageIds(conversation: conversation, messages: hotMessages).map { $0.lowercased() })
+        let normalizedMessageId = rawMessageId.lowercased()
+        let isStale = covered.contains(normalizedMessageId) || !hotWindowMessageIDs.contains(normalizedMessageId)
         let resolvedConversationId = conversation.id.toHexDashString()
         return await executeSessionRead(
             toolCall: toolCall,
@@ -407,7 +476,7 @@ final class ChatSessionReadTool {
             conversationIdOverride: conversation.id,
             pageToolName: toolCall.toolName,
             pageExtra: [
-                "stale": covered.contains(rawMessageId.lowercased()),
+                "stale": isStale,
                 "source": "original_transcript",
                 "anchor": ["conversation_id": resolvedConversationId, "message_id": rawMessageId],
             ],
@@ -415,17 +484,28 @@ final class ChatSessionReadTool {
         )
     }
 
-    /// 历史工具必须读 run 所属会话；后台/唤醒运行的 `currentConversation` 可能是
-    /// 用户此刻打开的另一条会话。current 优先，跨会话回退到持久化加载。
-    private static func resolveConversation(
+    /// 历史工具必须读 run 所属会话的热窗口；避免因跨会话/后台读取整份加载全量节点。
+    private static func resolveConversationWindow(
         _ conversationId: KotlinUuid?,
-        store: IOSConversationStore
-    ) async -> Conversation? {
-        guard let conversationId else { return store.currentConversation }
-        if store.currentConversation?.id == conversationId {
-            return store.currentConversation
+        store: IOSConversationStore,
+        minTail: Int32 = 80
+    ) async -> (conversation: Conversation, totalMessageCount: Int)? {
+        guard let resolvedId = conversationId ?? store.currentConversation?.id else { return nil }
+        guard !store.isDeletedConversation(resolvedId) else { return nil }
+        if let current = store.currentConversation, current.id == resolvedId {
+            let summaryCount = store.allSummaries
+                .first(where: { $0.id == resolvedId })
+                .map { Int($0.messageCount) } ?? 0
+            return (current, max(current.messageNodes.count, summaryCount))
         }
-        return try? await store.loadConversationForOrchestration(conversationId)
+        if let window = try? await store.storage.loadHotWindow(
+            id: resolvedId,
+            minTail: minTail,
+            hardCap: 400
+        ) {
+            return (window.conversation, max(window.conversation.messageNodes.count, Int(window.totalNodeCount)))
+        }
+        return nil
     }
 
     private static func compactedMessageIds(

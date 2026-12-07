@@ -411,12 +411,39 @@ final class IOSWakeScheduler {
                             lastError = "已完成运行的原会话尚未就绪，等待恢复结果。"
                             continue
                         }
-                        guard let messages = await conversationStore.messages(for: conversationID) else {
-                            didReconcile = false
-                            lastError = conversationStore.lastIOError?.message ?? "暂时无法读取原会话，已保留任务等待恢复。"
-                            continue
+                        let markerID = IOSWakeTaskOutput.messageID(
+                            taskID: task.id,
+                            attemptNumber: task.attemptNumber ?? 0
+                        )
+                        let markerIDString = markerID.toHexDashString()
+                        let markerNodes = try await conversationStore.storage.fetchNodesByMessageId(
+                            id: conversationID,
+                            messageIds: [markerIDString]
+                        )
+                        if let markerMessage = markerNodes
+                            .compactMap({ $0.second })
+                            .flatMap({ $0.messages })
+                            .first(where: { $0.id == markerID && $0.role == .user }) {
+                            let trailingNodes = try await conversationStore.storage.nodesAfterMessage(
+                                id: conversationID,
+                                messageId: markerIDString,
+                                limit: 200
+                            )
+                            let trailingMessages: [UIMessage] = trailingNodes.compactMap { pair in
+                                guard let node = pair.second else { return nil }
+                                let idx = Int(node.selectIndex)
+                                guard node.messages.indices.contains(idx) else { return node.messages.first }
+                                return node.messages[idx]
+                            }
+                            result = IOSWakeTaskOutput.text(for: task, in: [markerMessage] + trailingMessages)
+                        } else {
+                            guard let messages = await conversationStore.messages(for: conversationID) else {
+                                didReconcile = false
+                                lastError = conversationStore.lastIOError?.message ?? "暂时无法读取原会话，已保留任务等待恢复。"
+                                continue
+                            }
+                            result = IOSWakeTaskOutput.text(for: task, in: messages)
                         }
-                        result = IOSWakeTaskOutput.text(for: task, in: messages)
                     }
                     await recordRunTerminal(runID: runID, status: terminal.status.wireName, result: result)
                     if store.task(id: task.id)?.status == .running { didReconcile = false }

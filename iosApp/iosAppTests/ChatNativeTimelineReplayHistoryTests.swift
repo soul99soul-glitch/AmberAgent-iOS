@@ -662,4 +662,232 @@ final class ChatNativeTimelineReplayHistoryTests: ChatNativeTimelineReplayTestCa
         XCTAssertFalse(viewport.followPaused, "切换会话必须清掉上个会话的暂停态")
         XCTAssertFalse(viewport.showScrollToBottom)
     }
+
+    func testSqliteCursorPrependPreservesAnchorMinYWithinHalfPointAndStopsAtTop() async throws {
+        let suite = "SqlitePrepend-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        // Seed 200 messages (100 turns) into SQLite so cold open loads the 80-node hot window
+        // (indices 120..<200, hasOlder == true) with 120 older nodes remaining in SQLite (2 pages of 60).
+        let seedStore = IOSConversationStore(baseDirectory: directory, subagentConversationIDsProvider: { [] })
+        await seedStore.bootstrap()
+        let conversationID = try XCTUnwrap(seedStore.currentConversation?.id)
+        let fullMessages = longConversation(turns: 100)
+        let seededConv = Conversation.companion.ofId(
+            id: conversationID,
+            assistantId: AssistantKt.DEFAULT_ASSISTANT_ID,
+            messages: fullMessages.map { MessageNode.companion.of(message: $0) },
+            newConversation: false
+        )
+        _ = try await seedStore.storage.saveConversation(conversation: seededConv)
+
+        // Cold open into a fresh store + ChatViewModel.
+        let store = IOSConversationStore(baseDirectory: directory, subagentConversationIDsProvider: { [] })
+        await store.bootstrap()
+        XCTAssertEqual(store.currentConversation?.id, conversationID)
+        XCTAssertEqual(store.currentMessages.count, 80, "Cold open must load only the 80-node hot window")
+        XCTAssertTrue(store.hasOlder(for: conversationID))
+
+        let settings = SettingsStore(userDefaults: defaults)
+        let shared = IOSSharedSettingsStore(userDefaults: defaults)
+        let viewModel = ChatViewModel(settingsStore: settings, sharedSettings: shared, autoGenerateResponses: false)
+        viewModel.conversationStore = store
+        viewModel.reloadFromStore(reason: .initialLoad)
+
+        let anchor1ID = ChatMessageProjector.messageId(for: fullMessages[120])
+        let anchor2ID = ChatMessageProjector.messageId(for: fullMessages[60])
+        var trackedFrames: [String: CGRect] = [:]
+        NativeChatTimelineView.trackedMessageFrameIDsForTesting = [anchor1ID, anchor2ID]
+        NativeChatTimelineView.onTrackedMessageFrameForTesting = { id, frame in
+            trackedFrames[id] = frame
+        }
+        defer {
+            NativeChatTimelineView.trackedMessageFrameIDsForTesting = []
+            NativeChatTimelineView.onTrackedMessageFrameForTesting = nil
+        }
+
+        // Bind a real NativeChatTimelineView driven by viewModel.timelineUpdates.
+        let workspaceStore = IOSWorkspaceStore(baseDirectory: directory.appendingPathComponent("ws", isDirectory: true))
+        var latestViewport = ChatViewportState()
+        var requestedVariantIndices: Set<Int> = []
+        let timelineRoot = SqlitePagedTimelineHost(
+            viewModel: viewModel,
+            displaySetting: shared.displaySetting,
+            generativeUiSetting: shared.snapshot.agentRuntime.generativeUi,
+            workspaceStore: workspaceStore,
+            onVariantRequested: { requestedVariantIndices.insert($0) },
+            onViewportStateChange: { latestViewport = $0 }
+        )
+        let host = UIHostingController(rootView: timelineRoot)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+        }
+
+        func awaitUntil(timeout: TimeInterval, _ predicate: () -> Bool) async -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if predicate() { return true }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            return predicate()
+        }
+
+        // Wait until entry settles at bottom AND progressive backfill (12 -> 60, i.e. startIndex == 20) finishes.
+        let entrySettled = await awaitUntil(timeout: 6) {
+            latestViewport.isAtBottom && latestViewport.isContentScrollable && requestedVariantIndices.contains(20)
+        }
+        XCTAssertTrue(entrySettled, "Progressive backfill must mount indices 20..<80 before history paging starts")
+        try await Task.sleep(for: .milliseconds(250))
+        let scrollView = try XCTUnwrap(Fixture.findScrollView(in: host.view))
+
+        // Step 1: Scroll to top once to reveal the remaining 20 in-memory hot-window messages (startIndex 20 -> 0).
+        let topOffset = -scrollView.adjustedContentInset.top
+        scrollView.setContentOffset(CGPoint(x: 0, y: topOffset), animated: false)
+        let revealedHotWindow = await awaitUntil(timeout: 5) {
+            requestedVariantIndices.contains(0) && scrollView.contentOffset.y > topOffset + 100
+        }
+        XCTAssertTrue(revealedHotWindow, "First scroll-to-top must reveal the remaining in-memory hot-window messages (startIndex 20 -> 0)")
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(viewModel.messages.count, 80, "In-memory reveal must not yet hit SQLite")
+
+        // Gate SQLite loads so we can capture the anchor message's exact laid-out minY at topOffset
+        // right when the top boundary triggers, before the SQLite prepend commits.
+        var sqlitePrependCount = 0
+        var pendingGateContinuation: CheckedContinuation<Void, Never>?
+        var gateArmed = false
+        let originalHandler = viewModel.timelineUpdates.loadOlderPageHandler
+        viewModel.timelineUpdates.loadOlderPageHandler = {
+            sqlitePrependCount += 1
+            if gateArmed {
+                await withCheckedContinuation { continuation in
+                    pendingGateContinuation = continuation
+                }
+            }
+            return await originalHandler?() ?? 0
+        }
+
+        // Step 2: SQLite prepend #1 (80 -> 140 messages; anchor = first visible message of hot window).
+        let heightBeforePrepend1 = scrollView.contentSize.height
+        gateArmed = true
+        scrollView.setContentOffset(CGPoint(x: 0, y: topOffset), animated: false)
+        let triggeredPrepend1 = await awaitUntil(timeout: 4) {
+            pendingGateContinuation != nil && trackedFrames[anchor1ID] != nil
+        }
+        XCTAssertTrue(triggeredPrepend1, "Scrolling to top at startIndex == 0 with hasOlder must trigger SQLite loadOlderPage")
+
+        let anchorMinYBefore1 = try XCTUnwrap(trackedFrames[anchor1ID]?.minY)
+        gateArmed = false
+        pendingGateContinuation?.resume()
+        pendingGateContinuation = nil
+
+        let completedPrepend1 = await awaitUntil(timeout: 5) {
+            viewModel.messages.count == 140 &&
+                scrollView.contentSize.height > heightBeforePrepend1 + 100 &&
+                scrollView.contentOffset.y > topOffset + 100
+        }
+        XCTAssertTrue(completedPrepend1, "Hitting startIndex == 0 with hasOlder must prepend 60 nodes from SQLite")
+        try await Task.sleep(for: .milliseconds(350))
+
+        let anchorMinYAfter1 = try XCTUnwrap(trackedFrames[anchor1ID]?.minY)
+        XCTAssertEqual(
+            anchorMinYAfter1,
+            anchorMinYBefore1,
+            accuracy: 0.5,
+            "SQLite 前插保锚 0 跳动：锚点消息前插前后 minY 偏差必须 ≤ 0.5pt (before=\(anchorMinYBefore1), after=\(anchorMinYAfter1))"
+        )
+        XCTAssertEqual(sqlitePrependCount, 1, "顶部触顶单飞，只允许一次 SQLite 前插在途")
+        XCTAssertTrue(store.hasOlder(for: conversationID))
+
+        // Step 3: SQLite prepend #2 (140 -> 200 messages, reaching the very top where hasOlder becomes false).
+        let heightBeforePrepend2 = scrollView.contentSize.height
+        gateArmed = true
+        scrollView.setContentOffset(CGPoint(x: 0, y: topOffset), animated: false)
+        let triggeredPrepend2 = await awaitUntil(timeout: 4) {
+            pendingGateContinuation != nil && trackedFrames[anchor2ID] != nil
+        }
+        XCTAssertTrue(triggeredPrepend2, "Second scroll to top must trigger final SQLite loadOlderPage")
+
+        let anchorMinYBefore2 = try XCTUnwrap(trackedFrames[anchor2ID]?.minY)
+        gateArmed = false
+        pendingGateContinuation?.resume()
+        pendingGateContinuation = nil
+
+        let completedPrepend2 = await awaitUntil(timeout: 5) {
+            viewModel.messages.count == 200 &&
+                scrollView.contentSize.height > heightBeforePrepend2 + 100 &&
+                scrollView.contentOffset.y > topOffset + 100
+        }
+        XCTAssertTrue(completedPrepend2, "Second SQLite prepend must load remaining 60 nodes to reach total 200")
+        try await Task.sleep(for: .milliseconds(350))
+
+        let anchorMinYAfter2 = try XCTUnwrap(trackedFrames[anchor2ID]?.minY)
+        XCTAssertEqual(
+            anchorMinYAfter2,
+            anchorMinYBefore2,
+            accuracy: 0.5,
+            "最后一次 SQLite 前插（hasOlder 变 false 且顶部按钮消失）仍须保锚 ≤ 0.5pt (before=\(anchorMinYBefore2), after=\(anchorMinYAfter2))"
+        )
+        XCTAssertFalse(store.hasOlder(for: conversationID), "All 200 nodes loaded; hasOlder must now be false")
+        XCTAssertEqual(sqlitePrependCount, 2)
+
+        // Step 4: Scrolling to top once more after reaching top must NOT trigger any further load.
+        scrollView.setContentOffset(CGPoint(x: 0, y: topOffset), animated: false)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(sqlitePrependCount, 2, "到顶后再次触顶不得再触发前插请求")
+        XCTAssertEqual(viewModel.messages.count, 200)
+    }
+}
+
+private struct SqlitePagedTimelineHost: View {
+    let viewModel: ChatViewModel
+    let displaySetting: DisplaySetting
+    let generativeUiSetting: GenerativeUiSetting
+    let workspaceStore: IOSWorkspaceStore
+    let onVariantRequested: (Int) -> Void
+    let onViewportStateChange: (ChatViewportState) -> Void
+
+    var body: some View {
+        NativeChatTimelineView(
+            signal: viewModel.timelineStructuralSignal,
+            timelineUpdates: viewModel.timelineUpdates,
+            configurationIssue: nil,
+            isGenerationActive: viewModel.isGenerationActive,
+            isLoading: viewModel.isLoading,
+            isRecognizingImages: false,
+            contextCompactState: viewModel.contextCompactState,
+            contextCompactBoundaries: viewModel.contextCompactBoundaries,
+            followGeneration: true,
+            displaySetting: displaySetting,
+            generativeUiSetting: generativeUiSetting,
+            reasoningLevelLabel: nil,
+            workspaceStore: workspaceStore,
+            scrollToBottomTrigger: 0,
+            scrollToBottomSource: .button,
+            messageAnchor: nil,
+            currentConversationID: viewModel.currentConversationId?.toHexDashString(),
+            messagesProvider: { viewModel.messages },
+            variantInfoProvider: { index in
+                onVariantRequested(index)
+                return nil
+            },
+            onAction: { _ in },
+            onViewportStateChange: onViewportStateChange,
+            onDismissKeyboard: {}
+        )
+        .environment(\.scenePhase, .active)
+    }
 }

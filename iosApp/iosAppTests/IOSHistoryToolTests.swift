@@ -249,6 +249,112 @@ final class IOSHistoryToolTests: XCTestCase {
         XCTAssertEqual(payload["error"] as? String, "message_not_found")
     }
 
+    func testHistorySearchFetchAndSessionReadHitMessagesOutsideHotWindowDirectlyFromSqlite() async throws {
+        // Seed a 160-message conversation so cold-reopen only loads the 80-node hot window
+        // (indices 80..<160) while early messages (indices 0..<80) live exclusively in SQLite.
+        let conversationId = try XCTUnwrap(store.currentConversation?.id)
+        let needle = "archival-token-\(UUID().uuidString.prefix(8))"
+        let rawSecret = "sk-proj-outOfWindowSecret9876543210"
+        let earlyUser = UIMessage.companion.user(
+            prompt: "早期记录 \(needle) 以及 极光 关键词，附密钥 \(rawSecret) 必须脱敏。"
+        )
+        let earlyAssistant = UIMessage.companion.assistant(
+            prompt: "收到早期记录 \(needle) 的完整原文，用于验证窗口外回查。"
+        )
+        var allMessages: [UIMessage] = []
+        for idx in 0..<5 {
+            allMessages.append(UIMessage.companion.user(prompt: "热身消息 \(idx)"))
+        }
+        allMessages.append(earlyUser)
+        allMessages.append(earlyAssistant)
+        for idx in 0..<153 {
+            allMessages.append(
+                idx % 2 == 0
+                    ? UIMessage.companion.user(prompt: "后续普通对话 \(idx)")
+                    : UIMessage.companion.assistant(prompt: "后续普通回复 \(idx)")
+            )
+        }
+        let fullConversation = Conversation.companion.ofId(
+            id: conversationId,
+            assistantId: AssistantKt.DEFAULT_ASSISTANT_ID,
+            messages: allMessages.map { MessageNode.companion.of(message: $0) },
+            newConversation: false
+        )
+        _ = try await store.storage.saveConversation(conversation: fullConversation)
+
+        // Cold reopen a fresh store so memory ONLY holds the 80-node hot window.
+        let coldStore = IOSConversationStore(baseDirectory: directory)
+        await coldStore.bootstrap()
+        XCTAssertEqual(coldStore.currentConversation?.id, conversationId)
+        XCTAssertEqual(coldStore.currentMessages.count, 80, "Hot window must only keep 80 nodes in memory")
+        XCTAssertTrue(coldStore.hasOlder(for: conversationId))
+        XCTAssertFalse(
+            coldStore.currentMessages.contains(where: { $0.id == earlyUser.id }),
+            "earlyUser must be outside the in-memory hot window"
+        )
+
+        let tool = ChatSessionReadTool(conversationStoreProvider: { coldStore })
+
+        // 1) history_search hits both out-of-window messages directly via SQLite, marks them stale,
+        //    redacts credentials, and reports total_messages == 160.
+        let searchOutput = await tool.dispatch(makeTool("history_search", #"{"query":"\#(needle)","limit":5}"#))
+        XCTAssertFalse(searchOutput.contains(rawSecret), "Out-of-window history_search must redact secrets")
+        let searchPayload = try XCTUnwrap(json(searchOutput))
+        XCTAssertEqual(searchPayload["ok"] as? Bool, true)
+        XCTAssertEqual(searchPayload["total_messages"] as? Int, 160)
+        XCTAssertEqual(searchPayload["stale_count"] as? Int, 2)
+        let searchResults = try XCTUnwrap(searchPayload["results"] as? [[String: Any]])
+        XCTAssertEqual(searchResults.count, 2)
+        XCTAssertEqual(searchResults[0]["message_id"] as? String, earlyAssistant.id.toHexDashString())
+        XCTAssertEqual(searchResults[0]["stale"] as? Bool, true)
+        XCTAssertEqual(searchResults[1]["message_id"] as? String, earlyUser.id.toHexDashString())
+        XCTAssertEqual(searchResults[1]["stale"] as? Bool, true)
+
+        // 2) 2-character Chinese keyword (<3 chars LIKE fallback path) also hits out-of-window message.
+        let shortQueryOut = await tool.dispatch(makeTool("history_search", #"{"query":"极光","limit":5}"#))
+        let shortResults = try XCTUnwrap(json(shortQueryOut)?["results"] as? [[String: Any]])
+        XCTAssertEqual(shortResults.count, 1)
+        XCTAssertEqual(shortResults[0]["message_id"] as? String, earlyUser.id.toHexDashString())
+        XCTAssertEqual(shortResults[0]["stale"] as? Bool, true)
+
+        // 3) history_fetch reads out-of-window message_id directly via fetchNodesByMessageId.
+        let fetchOutput = await tool.dispatch(
+            makeTool("history_fetch", #"{"message_id":"\#(earlyUser.id.toHexDashString())","max_chars":4000}"#)
+        )
+        XCTAssertFalse(fetchOutput.contains(rawSecret), "Out-of-window history_fetch must redact secrets")
+        let fetchPayload = try XCTUnwrap(json(fetchOutput))
+        XCTAssertEqual(fetchPayload["ok"] as? Bool, true)
+        XCTAssertEqual(fetchPayload["stale"] as? Bool, true)
+        XCTAssertTrue((fetchPayload["text"] as? String)?.contains(needle) == true)
+
+        // 4) session_read(message_id:) reads out-of-window message even from another active conversation.
+        await coldStore.newConversation()
+        XCTAssertNotEqual(coldStore.currentConversation?.id, conversationId)
+        let crossFetchOut = await tool.dispatch(
+            makeTool(
+                "session_read",
+                #"{"conversation_id":"\#(conversationId.toHexDashString())","message_id":"\#(earlyAssistant.id.toHexDashString())"}"#
+            )
+        )
+        let crossFetchPayload = try XCTUnwrap(json(crossFetchOut))
+        XCTAssertEqual(crossFetchPayload["ok"] as? Bool, true)
+        XCTAssertTrue((crossFetchPayload["text"] as? String)?.contains(needle) == true)
+
+        // 5) session_read latest N returns tail from hot window without loading all 160 nodes.
+        let latestOut = await tool.dispatch(
+            makeTool(
+                "session_read",
+                #"{"conversation_id":"\#(conversationId.toHexDashString())","max_messages":5}"#
+            )
+        )
+        let latestPayload = try XCTUnwrap(json(latestOut))
+        XCTAssertEqual(latestPayload["ok"] as? Bool, true)
+        XCTAssertEqual(latestPayload["message_count"] as? Int, 160)
+        let latestRows = try XCTUnwrap(latestPayload["messages"] as? [[String: Any]])
+        XCTAssertEqual(latestRows.count, 5)
+        XCTAssertEqual(latestRows.last?["message_id"] as? String, allMessages.last?.id.toHexDashString())
+    }
+
     private func makeTool(_ name: String, _ input: String) -> UIMessagePart.Tool {
         UIMessagePart.Tool(
             toolCallId: "call-\(UUID().uuidString)",

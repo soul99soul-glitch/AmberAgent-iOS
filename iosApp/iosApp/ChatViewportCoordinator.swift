@@ -49,6 +49,7 @@ enum ChatEvent: Equatable {
     case conversationLoaded
     case conversationSwitched
     case branchChanged
+    case historyPrepended
     case settingsRefreshed
 
     var contract: ChatEventContract {
@@ -170,6 +171,15 @@ enum ChatEvent: Equatable {
                 allowsAnimation: false,
                 requiresPersistence: true
             )
+        case .historyPrepended:
+            return ChatEventContract(
+                source: .conversationStore,
+                owner: .messages,
+                payload: .conversation,
+                affectsViewport: false,
+                allowsAnimation: false,
+                requiresPersistence: false
+            )
         case .settingsRefreshed:
             return ChatEventContract(
                 source: .settings,
@@ -188,7 +198,7 @@ enum ChatEvent: Equatable {
              .awaitingToolApproval, .generationCompleted, .generationFailed, .generationHandedOffToBackground:
             return true
         case .userMessageAppended, .generationCancelled, .conversationLoaded, .conversationSwitched,
-             .branchChanged, .settingsRefreshed:
+             .branchChanged, .historyPrepended, .settingsRefreshed:
             return false
         }
     }
@@ -210,6 +220,7 @@ enum ChatMessageUpdateReason: Equatable {
     case generationCancelled
     case generationHandedOffToBackground
     case branchChange
+    case historyPrepended
     case settingsRefresh
 
     var event: ChatEvent {
@@ -240,6 +251,8 @@ enum ChatMessageUpdateReason: Equatable {
             return .generationHandedOffToBackground
         case .branchChange:
             return .branchChanged
+        case .historyPrepended:
+            return .historyPrepended
         case .settingsRefresh:
             return .settingsRefreshed
         }
@@ -253,6 +266,8 @@ struct ChatMessageUpdateSignal: Equatable {
     /// 积压连续衰减到 0，滚动核心据此连续收紧跟随时间常数，使完成瞬间的
     /// 钉底零跳变。非 streamDelta reason 不消费该字段。
     var lagAllowance: CGFloat = 1
+    /// Number of older messages prepended by SQLite cursor paging (`.historyPrepended`).
+    var prependedCount: Int = 0
 
     var event: ChatEvent {
         reason.event
@@ -405,7 +420,7 @@ enum ChatViewportPolicy {
              .generationHandedOffToBackground:
             guard canAutoFollow, isContentScrollable else { return .none }
             return .followBottom(animated: false, targetBottomAnchor: true, deferred: false)
-        case .branchChanged, .settingsRefreshed:
+        case .branchChanged, .historyPrepended, .settingsRefreshed:
             return .none
         }
     }

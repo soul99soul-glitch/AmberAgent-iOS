@@ -561,7 +561,7 @@ struct ChatSwiftUIMessageList: View {
             if followGeneration, runtime.followMode == .followingBottom {
                 scheduleStreamBottomFollow()
             }
-        case .settingsRefreshed:
+        case .settingsRefreshed, .historyPrepended:
             break
         }
     }

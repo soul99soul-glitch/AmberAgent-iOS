@@ -173,6 +173,7 @@ final class ChatViewModel {
     @ObservationIgnored private var imageGenerationResumeCache: [String: ImageGenerationResumeCacheEntry] = [:]
     @ObservationIgnored private var imageGenerationResumeCacheStoreID: ObjectIdentifier?
     @ObservationIgnored private var retryingFailedRunIds: Set<String> = []
+    @ObservationIgnored private var isLoadingOlderPage = false
     @ObservationIgnored var retryMutationRunId: String?
     @ObservationIgnored var isStartingWatchQuestion = false
     @ObservationIgnored var agentSoulStore: AgentSoulStore = .shared
@@ -1358,9 +1359,68 @@ final class ChatViewModel {
         runRegistry.onConversationFeedbackIdle = { [weak self] conversationId in
             self?.notifyConversationMayBeIdleForReturnResult(conversationId)
         }
+        timelineUpdates.hasOlderProvider = { [weak self] in
+            guard let self, let store = self.conversationStore,
+                  let id = store.currentConversation?.id else { return false }
+            return store.hasOlder(for: id)
+        }
+        timelineUpdates.loadOlderPageHandler = { [weak self] in
+            await self?.loadOlderPage() ?? 0
+        }
     }
 
     // MARK: - Actions
 
+    /// Loads one older page from SQLite for the current conversation, prepends it to the
+    /// active message window without resetting viewport/scroll state, and emits a
+    /// `.historyPrepended` structural signal carrying `prependedCount` (§5 Track B1).
+    @discardableResult
+    func loadOlderPage() async -> Int {
+        guard !isLoadingOlderPage,
+              let store = conversationStore,
+              let conversationId = store.currentConversation?.id,
+              store.hasOlder(for: conversationId) else {
+            return 0
+        }
+        let switchRevision = store.conversationSwitchedRevision
+        isLoadingOlderPage = true
+        defer { isLoadingOlderPage = false }
+
+        let prependedNodes = await store.loadOlderPage(for: conversationId)
+        guard prependedNodes > 0,
+              store.conversationSwitchedRevision == switchRevision,
+              let updatedConversation = store.currentConversation,
+              updatedConversation.id == conversationId else {
+            return 0
+        }
+
+        let currentMessages = currentRun.state.messages
+        let existingIDs = Set(currentMessages.map { $0.id.toHexDashString() })
+        let prependedMessages: [UIMessage] = updatedConversation.messageNodes
+            .prefix(prependedNodes)
+            .compactMap { node in
+                let index = Int(node.selectIndex)
+                guard node.messages.indices.contains(index) else { return node.messages.first }
+                return node.messages[index]
+            }
+            .filter { !existingIDs.contains($0.id.toHexDashString()) }
+        guard !prependedMessages.isEmpty else { return 0 }
+
+        let prependedCount = prependedMessages.count
+        messages = prependedMessages + currentMessages
+        refreshContextCompactBoundaries()
+        messageRevision &+= 1
+        let signal = ChatMessageUpdateSignal(
+            revision: messageRevision,
+            reason: .historyPrepended,
+            prependedCount: prependedCount
+        )
+        messageUpdateSignal = signal
+        let state = currentRun.state
+        if timelineUpdates.publish(signal, messages: state.untrackedMessages, sourceState: state) {
+            timelineStructuralSignal = signal
+        }
+        return prependedCount
+    }
 
 }

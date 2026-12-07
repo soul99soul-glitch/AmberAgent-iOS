@@ -10,6 +10,8 @@ struct NativeChatTimelineView: View {
     #if DEBUG
     private static let contentCoordinateSpace = "NativeChatTimelineView.content"
     static var onTurnStageAnchorFrameForTesting: ((CGRect) -> Void)?
+    static var trackedMessageFrameIDsForTesting: Set<String> = []
+    static var onTrackedMessageFrameForTesting: ((String, CGRect) -> Void)?
     static var shouldDeferProgressiveHistoryBackfillForTesting: (() -> Bool)?
     #endif
 
@@ -107,6 +109,9 @@ struct NativeChatTimelineView: View {
     @State private var islandToolHighlightTask: Task<Void, Never>?
     @State private var historyStartIndex: Int?
     @State private var historyResetRevision: Int?
+    @State private var historyPrependRevision: Int?
+    @State private var isLoadingOlderPage = false
+    @State private var olderPageLoadController = NativeTimelineOlderPageController()
     @State private var activeTailStartBlockIndex: Int?
     @State private var historyRevealAnchor: HistoryRevealAnchor?
     @State private var historyBoundaryIDs: Set<String> = []
@@ -188,7 +193,9 @@ struct NativeChatTimelineView: View {
         })
         let firstLocalEntryID = placement.leading.isEmpty ? projection.entries.first?.id : nil
         let firstHistoryMessageEntry = projection.entries.first(where: { $0.kind == .message })
-        let historyLoadTriggerID = startIndex > 0 ? firstHistoryMessageEntry?.id : nil
+        let hasOlderInStorage = timelineUpdates?.hasOlderProvider?() ?? false
+        let canLoadEarlier = startIndex > 0 || hasOlderInStorage
+        let historyLoadTriggerID = canLoadEarlier ? firstHistoryMessageEntry?.id : nil
         let tracksInitialHistoryPosition = startIndex > max(0, messages.count - Self.historyPageSize)
         let activityAnchorID = activity?.anchorMessageID ?? activitySource?.anchorMessageID
         let hasActivityAnchor = activityAnchorID.map { anchorID in
@@ -217,6 +224,9 @@ struct NativeChatTimelineView: View {
         let _ = chunkCallbacks.boundary = { id, previous, current in
             ChatRenderProbe.record("history-boundary-action", id: id)
             guard id == historyLoadTriggerID else { return }
+            if let current {
+                olderPageLoadController.recordBoundaryPosition(id: id, relativeTop: current)
+            }
             if tracksInitialHistoryPosition, let current {
                 progressiveBackfill.viewportAnchor = HistoryRevealAnchor(
                     id: "history-boundary-" + id,
@@ -229,7 +239,7 @@ struct NativeChatTimelineView: View {
                     (signal.event == .conversationLoaded || signal.event == .conversationSwitched ||
                      signal.event == .branchChanged)),
                   messageAnchor == nil || messageAnchor == consumedMessageAnchor else { return }
-            loadEarlierMessages(position: UnitPoint(x: 0.5, y: current))
+            loadEarlierMessages(position: UnitPoint(x: 0.5, y: current), fromScrollBoundary: true)
         }
         let allChunks = projectionCache.chunks(for: projection)
         let activeStartBlock = resolvedActiveTailStartBlockIndex(chunks: allChunks)
@@ -267,13 +277,13 @@ struct NativeChatTimelineView: View {
             ScrollView {
                 ZStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 0) {
-                        if startIndex > 0 {
+                        if canLoadEarlier {
                             Button("加载更早的消息") {
                                 loadEarlierMessages()
                             }
                             .font(.footnote)
                             .frame(maxWidth: .infinity, minHeight: 44)
-                            .disabled(historyRevealAnchor != nil)
+                            .disabled(historyRevealAnchor != nil || isLoadingOlderPage)
                             .accessibilityIdentifier("chat-load-earlier")
                         }
                         // Only materialize the loaded history window. Its eager height model
@@ -620,6 +630,8 @@ struct NativeChatTimelineView: View {
             .onDisappear {
                 progressiveBackfill.cancel()
                 progressiveBackfill.viewportAnchor = nil
+                olderPageLoadController.cancel()
+                isLoadingOlderPage = false
                 highlightedMessageAnchor = nil
                 isNativeScrollSurfaceVisible = false
                 scrollMotionBox.reset()
@@ -652,14 +664,21 @@ struct NativeChatTimelineView: View {
                 let latestMessages = messagesProvider()
                 if ChatTurnStagePolicy.resets(on: newSignal.event) {
                     progressiveBackfill.cancel()
+                    olderPageLoadController.cancel()
+                    isLoadingOlderPage = false
                     turnStage = nil
                     historyRevealAnchor = nil
                     historyBoundaryIDs.removeAll()
                     historyStartIndex = startIndex
+                    historyPrependRevision = nil
                     activeTailStartBlockIndex = activeStartBlock
                     historyResetRevision = newSignal.revision
                     updateGrowthFollowState()
                     scheduleProgressiveHistoryBackfillIfNeeded(messages: latestMessages, revision: newSignal.revision)
+                } else if newSignal.event == .historyPrepended, newSignal.prependedCount > 0 {
+                    historyStartIndex = max(0, newSignal.prependedCount - Self.historyPageSize)
+                    historyPrependRevision = newSignal.revision
+                    activeTailStartBlockIndex = activeStartBlock
                 }
                 updateRendererMemory(event: newSignal.event, messages: latestMessages)
                 submitNativeScrollIntent(for: newSignal.event, lagAllowance: newSignal.lagAllowance,
@@ -733,6 +752,11 @@ struct NativeChatTimelineView: View {
            signal.event == .conversationLoaded || signal.event == .conversationSwitched ||
             signal.event == .branchChanged {
             return initialTailStart
+        }
+        if historyPrependRevision != signal.revision,
+           signal.event == .historyPrepended,
+           signal.prependedCount > 0 {
+            return max(0, signal.prependedCount - Self.historyPageSize)
         }
         return min(historyStartIndex ?? initialTailStart, initialTailStart)
     }
@@ -826,6 +850,10 @@ struct NativeChatTimelineView: View {
         if historyResetRevision != signal.revision,
            signal.event == .conversationLoaded || signal.event == .conversationSwitched ||
             signal.event == .branchChanged {
+            return tailBlock
+        }
+        if historyPrependRevision != signal.revision,
+           signal.event == .historyPrepended {
             return tailBlock
         }
         return activeTailStartBlockIndex ?? tailBlock
@@ -959,33 +987,95 @@ struct NativeChatTimelineView: View {
         }
     }
 
-    private func loadEarlierMessages(position: UnitPoint = .top) {
+    private func loadEarlierMessages(position: UnitPoint = .top, fromScrollBoundary: Bool = false) {
         progressiveBackfill.cancel()
+        guard historyRevealAnchor == nil, !isLoadingOlderPage else { return }
         let messages = messagesProvider()
         let startIndex = resolvedHistoryStartIndex(messages: messages)
-        guard startIndex > 0, historyRevealAnchor == nil else { return }
-        ChatRenderProbe.record("scroll:load-earlier")
-        ChatRenderProbe.measureUs("us:scroll-load-earlier") {
-            let nextStart = max(0, startIndex - Self.historyPageSize)
-            projectionCache.prepareDisplayTexts(messages: messages, from: nextStart, through: startIndex)
-            guard let firstVisible = messages.dropFirst(startIndex).first(where: ChatMessageProjector.isVisibleInTimeline) else {
+        if startIndex > 0 {
+            ChatRenderProbe.record("scroll:load-earlier")
+            ChatRenderProbe.measureUs("us:scroll-load-earlier") {
+                let nextStart = max(0, startIndex - Self.historyPageSize)
+                projectionCache.prepareDisplayTexts(messages: messages, from: nextStart, through: startIndex)
+                guard let firstVisible = messages.dropFirst(startIndex).first(where: ChatMessageProjector.isVisibleInTimeline) else {
+                    historyStartIndex = nextStart
+                    return
+                }
+                let anchorID = "message-\(ChatMessageProjector.messageId(for: firstVisible))"
+                historyBoundaryIDs.insert(anchorID)
+                historyRevealAnchor = HistoryRevealAnchor(
+                    id: "history-boundary-" + anchorID,
+                    position: position
+                )
+                scrollDriver.submit(.userDragBegan)
+                nativeScrollFallbackReplayToken &+= 1
+                nativeScrollFallbackShouldReplayBottom = false
+                var paused = viewportState
+                paused.isAtBottom = false
+                paused.followPaused = true
+                paused.showScrollToBottom = true
+                publishViewportState(paused)
                 historyStartIndex = nextStart
+            }
+            return
+        }
+
+        // Hot-window front reached (`startIndex == 0`): fetch one older page from SQLite.
+        // Single-flight at the top; once `hasOlder` turns false, never re-triggers (§5 Track B1).
+        guard timelineUpdates?.hasOlderProvider?() == true,
+              let loadOlderHandler = timelineUpdates?.loadOlderPageHandler else {
+            return
+        }
+        ChatRenderProbe.record("scroll:load-earlier-sqlite")
+        let firstVisible = messages.first(where: ChatMessageProjector.isVisibleInTimeline)
+        let anchorMessageID = firstVisible.map(ChatMessageProjector.messageId(for:))
+        let anchorID = anchorMessageID.map { "message-\($0)" }
+        let requestConversationID = currentConversationID
+        let requestResetRevision = historyResetRevision
+        if let anchorID {
+            historyBoundaryIDs.insert(anchorID)
+        }
+        scrollDriver.submit(.userDragBegan)
+        nativeScrollFallbackReplayToken &+= 1
+        nativeScrollFallbackShouldReplayBottom = false
+        var paused = viewportState
+        paused.isAtBottom = false
+        paused.followPaused = true
+        paused.showScrollToBottom = true
+        publishViewportState(paused)
+        isLoadingOlderPage = true
+
+        olderPageLoadController.start {
+            let prepended = await loadOlderHandler()
+            isLoadingOlderPage = false
+            guard !Task.isCancelled,
+                  isNativeScrollSurfaceVisible,
+                  currentConversationID == requestConversationID,
+                  historyResetRevision == requestResetRevision,
+                  prepended > 0 else {
                 return
             }
-            let anchorID = "message-\(ChatMessageProjector.messageId(for: firstVisible))"
-            historyBoundaryIDs.insert(anchorID)
-            historyRevealAnchor = HistoryRevealAnchor(
-                id: "history-boundary-" + anchorID,
-                position: position
-            )
-            scrollDriver.submit(.userDragBegan)
-            nativeScrollFallbackReplayToken &+= 1
-            nativeScrollFallbackShouldReplayBottom = false
-            var paused = viewportState
-            paused.isAtBottom = false
-            paused.followPaused = true
-            paused.showScrollToBottom = true
-            publishViewportState(paused)
+            let nextStart = max(0, prepended - Self.historyPageSize)
+            let updatedMessages = messagesProvider()
+            let newFirstVisibleID = updatedMessages
+                .dropFirst(nextStart)
+                .first(where: ChatMessageProjector.isVisibleInTimeline)
+                .map(ChatMessageProjector.messageId(for:))
+            if let anchorID, let anchorMessageID, newFirstVisibleID != anchorMessageID {
+                let resolvedPosition: UnitPoint
+                if fromScrollBoundary,
+                   let liveY = olderPageLoadController.latestBoundaryRelativeTop(for: anchorID),
+                   liveY >= 0 {
+                    resolvedPosition = UnitPoint(x: 0.5, y: liveY)
+                } else {
+                    resolvedPosition = position
+                }
+                historyBoundaryIDs.insert(anchorID)
+                historyRevealAnchor = HistoryRevealAnchor(
+                    id: "history-boundary-" + anchorID,
+                    position: resolvedPosition
+                )
+            }
             historyStartIndex = nextStart
         }
     }
@@ -1310,7 +1400,8 @@ struct NativeChatTimelineView: View {
             return true
         case .userMessageAppended, .assistantStreamDelta, .assistantStreamClosed,
              .toolCallStarted, .toolResultAppended, .awaitingToolApproval,
-             .conversationLoaded, .conversationSwitched, .branchChanged, .settingsRefreshed:
+             .conversationLoaded, .conversationSwitched, .branchChanged,
+             .historyPrepended, .settingsRefreshed:
             return false
         }
     }
@@ -1459,6 +1550,11 @@ struct NativeChatTimelineView: View {
                     if messageId == context.turnStageAnchorID, Self.onTurnStageAnchorFrameForTesting != nil {
                         Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
                             Self.onTurnStageAnchorFrameForTesting?($0)
+                        }
+                    }
+                    if Self.trackedMessageFrameIDsForTesting.contains(messageId), Self.onTrackedMessageFrameForTesting != nil {
+                        Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                            Self.onTrackedMessageFrameForTesting?(messageId, $0)
                         }
                     }
                 }
@@ -1658,7 +1754,7 @@ struct NativeChatTimelineView: View {
                 case .userMessageAppended, .toolCallStarted, .toolResultAppended,
                      .assistantStreamClosed, .generationCompleted, .generationFailed,
                      .generationCancelled, .generationHandedOffToBackground,
-                     .awaitingToolApproval, .settingsRefreshed:
+                     .awaitingToolApproval, .historyPrepended, .settingsRefreshed:
                     return messages.count >= projectionCache.cachedMessageCount
                 default:
                     return false
@@ -1938,7 +2034,7 @@ struct NativeChatTimelineView: View {
              .generationHandedOffToBackground:
             guard followGeneration else { return }
             scrollDriver.submit(.generationTerminated)
-        case .settingsRefreshed:
+        case .settingsRefreshed, .historyPrepended:
             break
         }
     }
@@ -2003,7 +2099,7 @@ struct NativeChatTimelineView: View {
              .generationCancelled, .generationHandedOffToBackground:
             guard canRunStreamingSwiftUIFallback, canRunNativeSwiftUIFallbackBottomFollow else { return }
             requestNativeSwiftUIFallbackBottom(animated: false)
-        case .branchChanged, .settingsRefreshed:
+        case .branchChanged, .historyPrepended, .settingsRefreshed:
             break
         }
     }
@@ -2183,6 +2279,36 @@ private final class NativeTimelineProgressiveBackfillController {
         task?.cancel()
         task = nil
         activeRevision = nil
+    }
+}
+
+/// Non-observable owner for single-flight SQLite older-page loads and live
+/// boundary position sampling so scroll geometry updates never invalidate SwiftUI.
+@MainActor
+private final class NativeTimelineOlderPageController {
+    private var task: Task<Void, Never>?
+    private var latestRelativeTopByBoundaryID: [String: CGFloat] = [:]
+
+    func recordBoundaryPosition(id: String, relativeTop: CGFloat) {
+        latestRelativeTopByBoundaryID[id] = relativeTop
+    }
+
+    func latestBoundaryRelativeTop(for id: String) -> CGFloat? {
+        latestRelativeTopByBoundaryID[id]
+    }
+
+    func start(_ operation: @escaping @MainActor () async -> Void) {
+        guard task == nil else { return }
+        task = Task { @MainActor [weak self] in
+            await operation()
+            self?.task = nil
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        latestRelativeTopByBoundaryID.removeAll()
     }
 }
 
