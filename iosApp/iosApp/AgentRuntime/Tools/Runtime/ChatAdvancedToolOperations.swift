@@ -323,7 +323,8 @@ extension ChatToolRuntime {
         toolExposureBridge: IosToolExposureBridge? = nil,
         execStoreScope: IOSJsStoreScope? = nil,
         phoneControlOverride: IOSPhoneControlController? = nil,
-        egressAuthorization: CrossDeviceEgressAuthorization? = nil
+        egressAuthorization: CrossDeviceEgressAuthorization? = nil,
+        isOrchestratedChild: Bool? = nil
     ) async -> String {
         guard isAdvancedToolEnabled(toolCall.toolName) else {
             return IOSWorkspaceStore.json([
@@ -611,11 +612,20 @@ extension ChatToolRuntime {
             )
             .execute(toolName: name, arguments: toolCall.input)
         case let name where BotCollaborationToolCatalog.toolNames.contains(name):
+            let resolvedIsOrchestratedChild: Bool
+            if let isOrchestratedChild {
+                resolvedIsOrchestratedChild = isOrchestratedChild
+            } else if let cid = conversationId, let svc = orchestrationToolService {
+                resolvedIsOrchestratedChild = await svc.isOrchestratedChild(conversationId: cid)
+            } else {
+                resolvedIsOrchestratedChild = false
+            }
             return await BotCollaborationCoordinator.shared.execute(
                 toolName: name,
                 arguments: toolCall.input,
                 conversationId: conversationId?.toHexDashString(),
-                messages: baseMessages
+                messages: baseMessages,
+                isOrchestratedChild: resolvedIsOrchestratedChild
             )
         case IOSMessageReactionToolCatalog.toolName:
             return IOSMessageReactionToolService.execute(

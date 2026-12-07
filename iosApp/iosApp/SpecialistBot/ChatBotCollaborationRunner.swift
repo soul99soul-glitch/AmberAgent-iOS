@@ -44,7 +44,12 @@ final class ChatBotCollaborationRunner {
                    !SpecialistBotStore.shared.isSpecialistBotConversation(currentId) {
                     return currentId
                 }
-                return SpecialistBotStore.shared.mainConversationId
+                if let remembered = SpecialistBotStore.shared.mainConversationId,
+                   !IOSPhoneAutomationLines.shared.isDedicated(conversationID: remembered),
+                   !SpecialistBotStore.shared.isSpecialistBotConversation(remembered) {
+                    return remembered
+                }
+                return nil
             },
             dispatcher: queue
         )

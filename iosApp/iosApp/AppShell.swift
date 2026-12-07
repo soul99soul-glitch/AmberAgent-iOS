@@ -1259,7 +1259,7 @@ struct AppShell: View {
             rootRouter.path = [.chat]
 
         case .latestConversation:
-            guard let summary = conversationStore.summaries.first else {
+            guard let summary = conversationStore.defaultSelectableSummaries.first else {
                 conversationStore.publishUserVisibleError(IOSUserVisibleError(
                     title: "无法打开最近对话",
                     message: "目前没有可打开的对话。",

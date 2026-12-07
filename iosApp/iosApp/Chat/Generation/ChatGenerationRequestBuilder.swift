@@ -437,11 +437,18 @@ extension ChatViewModel {
     func makeTextGenerationParams(
         includePhoneControlTools: Bool = false,
         state: ChatConversationRunState? = nil,
-        excludedToolNames: Set<String> = []
+        excludedToolNames: Set<String> = [],
+        specialistBotStore: SpecialistBotStore = .shared,
+        phoneAutomationLines: IOSPhoneAutomationLines = .shared
     ) -> TextGenerationParams {
         let state = state ?? currentRun.state
-        let isSpecialistBot = SpecialistBotStore.shared.isSpecialistBotConversation(
-            state.conversationId?.toHexDashString()
+        let conversationIdHex = state.conversationId?.toHexDashString()
+        let isSpecialistBot = specialistBotStore.isSpecialistBotConversation(conversationIdHex)
+        let canCreateSpecialistBot = BotCollaborationToolCatalog.canCreateBot(
+            conversationId: conversationIdHex,
+            isOrchestratedChild: state.isOrchestratedChild,
+            specialistBotStore: specialistBotStore,
+            automationLines: phoneAutomationLines
         )
         let messages = state.messages
         let includesPhoneTools = includePhoneControlTools
@@ -629,7 +636,7 @@ extension ChatViewModel {
         if !state.isOrchestratedChild {
             toolDeclarations.append(ChatEpisodeRecallTool.declaration)
             toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations.filter {
-                !isSpecialistBot || $0.name != BotCollaborationToolCatalog.createToolName
+                canCreateSpecialistBot || $0.name != BotCollaborationToolCatalog.createToolName
             })
             toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
             toolDeclarations.append(contentsOf: PersonalTodoToolCatalog.declarations)
@@ -721,8 +728,10 @@ extension ChatViewModel {
                 IOSRelayToolCatalog.deviceSendFileToolName,
                 IOSRelayToolCatalog.delegateToToolName,
             ]
-            if !isSpecialistBot {
+            if canCreateSpecialistBot {
                 residentTools.append(BotCollaborationToolCatalog.createToolName)
+            }
+            if !isSpecialistBot {
                 residentTools.append(VoiceCallTool.name)
             }
             if !excludedToolNames.isEmpty {

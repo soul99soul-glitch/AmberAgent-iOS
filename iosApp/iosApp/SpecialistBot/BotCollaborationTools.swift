@@ -100,6 +100,21 @@ enum BotCollaborationToolCatalog {
     - Use `bot_list` to inspect existing specialist bots and their running/unread state, and `bot_send_message` to delegate or coordinate asynchronously across bots (max_hops=\(maxRelayHops)).
     """
 
+    /// Single source of truth shared across tool exposure, prompt guidance, and runtime gating.
+    @MainActor
+    static func canCreateBot(
+        conversationId: String?,
+        isOrchestratedChild: Bool = false,
+        specialistBotStore: SpecialistBotStore = .shared,
+        automationLines: IOSPhoneAutomationLines = .shared
+    ) -> Bool {
+        guard !isOrchestratedChild else { return false }
+        let normalized = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !normalized.isEmpty else { return true }
+        return !automationLines.isDedicated(conversationID: normalized)
+            && specialistBotStore.findByConversationId(normalized) == nil
+    }
+
     private nonisolated static func makeTool(name: String, description: String, schema: String) -> Tool {
         let base = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
             toolId: name,
@@ -256,17 +271,20 @@ final class BotCollaborationCoordinator {
 
     private let specialistBotStore: SpecialistBotStore
     private let agentSoulStore: AgentSoulStore
+    private let automationLines: IOSPhoneAutomationLines
     private var mainConversationIdProvider: @MainActor () -> String?
     private var dispatcher: (any BotMessageDispatching)?
 
     init(
         specialistBotStore: SpecialistBotStore = .shared,
         agentSoulStore: AgentSoulStore = .shared,
+        automationLines: IOSPhoneAutomationLines = .shared,
         mainConversationIdProvider: (@MainActor () -> String?)? = nil,
         dispatcher: (any BotMessageDispatching)? = nil
     ) {
         self.specialistBotStore = specialistBotStore
         self.agentSoulStore = agentSoulStore
+        self.automationLines = automationLines
         self.mainConversationIdProvider = mainConversationIdProvider ?? { [weak specialistBotStore] in
             specialistBotStore?.mainConversationId
         }
@@ -361,15 +379,18 @@ final class BotCollaborationCoordinator {
     private func resolvedMainConversationId(fallbackSenderId: String?) -> String? {
         if let provided = mainConversationIdProvider()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !provided.isEmpty,
+           !automationLines.isDedicated(conversationID: provided),
            specialistBotStore.findByConversationId(provided) == nil {
             return provided
         }
         if let remembered = specialistBotStore.mainConversationId?.lowercased(),
+           !automationLines.isDedicated(conversationID: remembered),
            specialistBotStore.findByConversationId(remembered) == nil {
             return remembered
         }
         if let fallback = fallbackSenderId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !fallback.isEmpty,
+           !automationLines.isDedicated(conversationID: fallback),
            specialistBotStore.findByConversationId(fallback) == nil {
             return fallback
         }
@@ -470,16 +491,16 @@ final class BotCollaborationCoordinator {
         senderConversationId: String,
         currentHop: Int
     ) async -> String {
-        guard !senderConversationId.isEmpty,
-              !IOSPhoneAutomationLines.shared.isDedicated(conversationID: senderConversationId) else {
+        guard !senderConversationId.isEmpty else {
             return Self.json([
                 "ok": false,
                 "error": "main_session_only",
                 "message": "只有主化身会话可以创建新的专职 Bot。",
             ])
         }
-        // Strictly main persona session only: any Specialist Bot conversation is rejected,
-        // and if a distinct main conversation is pinned, non-main sessions are also rejected.
+        // Align with macOS: any ordinary main-persona conversation may create a Specialist Bot
+        // even if the user switched foreground tabs or resumed headless in the background.
+        // Only Specialist Bot conversations, dedicated phone-automation lines, and subagents are denied.
         if specialistBotStore.findByConversationId(senderConversationId) != nil {
             return Self.json([
                 "ok": false,
@@ -487,12 +508,16 @@ final class BotCollaborationCoordinator {
                 "message": "只有主化身会话可以创建新的专职 Bot，专职 Bot 无法再创建下级 Bot。",
             ])
         }
-        if let mainId = resolvedMainConversationId(fallbackSenderId: senderConversationId),
-           mainId.caseInsensitiveCompare(senderConversationId) != .orderedSame {
+        guard BotCollaborationToolCatalog.canCreateBot(
+            conversationId: senderConversationId,
+            isOrchestratedChild: false,
+            specialistBotStore: specialistBotStore,
+            automationLines: automationLines
+        ) else {
             return Self.json([
                 "ok": false,
                 "error": "main_session_only",
-                "message": "只有主化身会话可以创建新的专职 Bot，请在主对话中创建。",
+                "message": "只有主化身会话可以创建新的专职 Bot。",
             ])
         }
 

@@ -423,7 +423,8 @@ extension ChatToolRuntime {
                 }
                 let executionCall = grant == nil ? self.toolCall(name: toolName, input: arguments) : call
                 let result = await self.dispatchAdvancedToolCall(executionCall, providerSetting: providerSetting, params: params,
-                    runId: runId, conversationId: conversationId, baseMessages: messages, egressAuthorization: grant)
+                    runId: runId, conversationId: conversationId, baseMessages: messages, egressAuthorization: grant,
+                    isOrchestratedChild: isOrchestratedChild)
                 if let image = CrossDeviceToolNames.imageOutputURL(toolName, output: result) {
                     return .filledParts([UIMessagePart.Text(text: result, metadata: nil), UIMessagePart.Image(url: image, metadata: nil)])
                 }

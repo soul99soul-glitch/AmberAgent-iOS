@@ -354,6 +354,7 @@ struct ChatRuntimeContextBuilder {
     var workspaceStore: IOSWorkspaceStore? = nil
     var soulStore: AgentSoulStore? = nil
     var specialistBotStore: SpecialistBotStore? = nil
+    var phoneAutomationLines: IOSPhoneAutomationLines? = nil
     var ruleStore: IOSProceduralRuleStore? = nil
     var conversationId: String? = nil
     var projectId: String? = nil
@@ -529,7 +530,15 @@ struct ChatRuntimeContextBuilder {
 
     @MainActor
     private func messagesByInjectingSoul(_ messages: [UIMessage]) -> [UIMessage] {
-        let activeBot = (specialistBotStore ?? .shared).findByConversationId(conversationId)
+        let resolvedBotStore = specialistBotStore ?? .shared
+        let resolvedAutomationLines = phoneAutomationLines ?? .shared
+        let activeBot = resolvedBotStore.findByConversationId(conversationId)
+        let canCreateBot = BotCollaborationToolCatalog.canCreateBot(
+            conversationId: conversationId,
+            isOrchestratedChild: isOrchestratedChild,
+            specialistBotStore: resolvedBotStore,
+            automationLines: resolvedAutomationLines
+        )
         let markdown = Self.resolvedSoulMarkdown(
             sharedSettings: sharedSettings,
             soulStore: soulStore,
@@ -538,7 +547,7 @@ struct ChatRuntimeContextBuilder {
         guard let soul = Self.soulSystemMessage(
             markdown: markdown,
             includeMainSoulGuidance: activeBot == nil && !isOrchestratedChild,
-            includeBotCollaborationGuidance: activeBot == nil && !isOrchestratedChild,
+            includeBotCollaborationGuidance: canCreateBot,
             includePersonalInboxGuidance: !isOrchestratedChild
         ) else {
             return messages

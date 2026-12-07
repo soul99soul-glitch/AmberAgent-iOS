@@ -260,6 +260,190 @@ struct SpecialistBotAndReactionsTests {
         #expect(ChatToolCallParsing.jsonObject(hopExceededRaw)?["error"] as? String == "max_hops_exceeded")
     }
 
+    @Test @MainActor func botCreateAllowsBackgroundOrNonSelectedMainSessionAndBlocksDedicatedOrSubagent() async throws {
+        let defaults = makeIsolatedDefaults()
+        let foregroundMainConvId = "11111111-2222-3333-4444-555555555555"
+        let backgroundMainConvId = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+        let headlessMainConvId = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+        let dedicatedConvId = "88888888-9999-aaaa-bbbb-cccccccccccc"
+
+        let botStore = SpecialistBotStore(storageURL: nil, userDefaults: defaults)
+        let soulStore = AgentSoulStore(userDefaults: defaults)
+        let automationLines = IOSPhoneAutomationLines(defaults: defaults)
+        #expect(automationLines.bindSavedTask(actionID: "duolingo", title: "多邻国打卡", conversationID: dedicatedConvId))
+
+        let queue = BotPerTargetDispatchQueue { _, _, _ in
+            BotMessageTurnOutcome(succeeded: true, replyText: "ok")
+        }
+        var currentForegroundMainId: String? = foregroundMainConvId
+        let coordinator = BotCollaborationCoordinator(
+            specialistBotStore: botStore,
+            agentSoulStore: soulStore,
+            automationLines: automationLines,
+            mainConversationIdProvider: { currentForegroundMainId },
+            dispatcher: queue
+        )
+
+        // 1. Background / non-foreground ordinary main conversation can still create a Specialist Bot.
+        let createFromOtherMainRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.createToolName,
+            arguments: #"{"name":"英语陪练","instructions":"陪练日常口语","avatar_emoji":"📚"}"#,
+            conversationId: backgroundMainConvId
+        )
+        #expect(ChatToolCallParsing.jsonObject(createFromOtherMainRaw)?["ok"] as? Bool == true)
+        let createdBot = try #require(botStore.findByIdOrName("英语陪练"))
+
+        // 2. Headless background recovery (no foreground conversation selected) also allows bot_create.
+        currentForegroundMainId = nil
+        let createHeadlessRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.createToolName,
+            arguments: #"{"name":"日程助理","instructions":"协助整理日程","avatar_emoji":"📅"}"#,
+            conversationId: headlessMainConvId
+        )
+        #expect(ChatToolCallParsing.jsonObject(createHeadlessRaw)?["ok"] as? Bool == true)
+
+        // 3. Dedicated phone-automation line is rejected with main_session_only.
+        let createFromDedicatedRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.createToolName,
+            arguments: #"{"name":"越权专用线Bot","instructions":"不应创建"}"#,
+            conversationId: dedicatedConvId
+        )
+        let createFromDedicatedObj = ChatToolCallParsing.jsonObject(createFromDedicatedRaw)
+        #expect(createFromDedicatedObj?["ok"] as? Bool == false)
+        #expect(createFromDedicatedObj?["error"] as? String == "main_session_only")
+
+        // 4. Specialist bot conversation is still rejected.
+        let createFromBotRaw = await coordinator.execute(
+            toolName: BotCollaborationToolCatalog.createToolName,
+            arguments: #"{"name":"下级Bot","instructions":"不应创建"}"#,
+            conversationId: createdBot.conversationId
+        )
+        #expect(ChatToolCallParsing.jsonObject(createFromBotRaw)?["error"] as? String == "main_session_only")
+
+        // 5. Orchestrated subagent is rejected both directly and through ChatToolRuntime dispatch forwarding.
+        let runtime = ChatToolRuntime(
+            settingsStore: SettingsStore(userDefaults: defaults),
+            sharedSettings: IOSSharedSettingsStore(userDefaults: defaults),
+            localToolExecutor: nil,
+            searchTransport: IOSURLSessionSearchHTTPTransport(),
+            mcpManager: IOSMcpManager(serverProvider: { [] })
+        )
+        let provider = IOSCouncilRoomRunner.makeProviderSetting(baseUrl: "https://example.invalid", apiKey: "")
+        let model = Model(
+            modelId: "test", displayName: "test", id: KotlinUuid.companion.random(), type: .chat,
+            customHeaders: [], customBodies: [], inputModalities: [], outputModalities: [],
+            abilities: [], tools: Set<BuiltInTools>(), contextWindowTokens: nil, providerOverwrite: nil
+        )
+        let params = TextGenerationParams(
+            model: model, temperature: nil, topP: nil, maxTokens: nil,
+            tools: [], reasoningLevel: .off, customHeaders: [], customBody: []
+        )
+        let createCall = runtime.toolCall(
+            name: BotCollaborationToolCatalog.createToolName,
+            input: #"{"name":"子代理越权Bot","instructions":"不应创建"}"#
+        )
+        let dispatchedSubagentRaw = await runtime.dispatchAdvancedToolCall(
+            createCall,
+            providerSetting: provider,
+            params: params,
+            runId: "run-subagent-bot-create",
+            conversationId: KotlinUuid.companion.random(),
+            isOrchestratedChild: true
+        )
+        #expect(ChatToolCallParsing.jsonObject(dispatchedSubagentRaw)?["error"] as? String == "subagent_not_allowed")
+    }
+
+    @Test @MainActor func botCreateExposureAndPromptStayConsistentAcrossMainBotSubagentAndDedicatedLine() throws {
+        let defaults = makeIsolatedDefaults()
+        let sharedSettings = IOSSharedSettingsStore(userDefaults: defaults)
+        let soulStore = AgentSoulStore(userDefaults: defaults, settingsStore: sharedSettings)
+        let botStore = SpecialistBotStore(storageURL: nil, userDefaults: defaults)
+        let bot = try botStore.create(name: "记账专员", instructions: "只处理家庭记账")
+        let automationLines = IOSPhoneAutomationLines(defaults: defaults)
+
+        let mainUuid = KotlinUuid.companion.random()
+        let dedicatedUuid = KotlinUuid.companion.random()
+        let childUuid = KotlinUuid.companion.random()
+        let botUuid = try #require(IOSOrchestrationLaunchPolicy.parseKotlinUuid(bot.conversationId))
+        #expect(automationLines.bindSavedTask(
+            actionID: "daily-checkin",
+            title: "每日打卡",
+            conversationID: dedicatedUuid.toHexDashString()
+        ))
+
+        let viewModel = ChatViewModel(
+            settingsStore: SettingsStore(userDefaults: defaults),
+            sharedSettings: sharedSettings,
+            autoGenerateResponses: false
+        )
+
+        let mainState = viewModel.runRegistry.current(for: mainUuid).state
+        let mainParams = viewModel.makeTextGenerationParams(
+            state: mainState,
+            specialistBotStore: botStore,
+            phoneAutomationLines: automationLines
+        )
+        #expect(mainParams.tools.contains { $0.name == BotCollaborationToolCatalog.createToolName })
+
+        let dedicatedState = viewModel.runRegistry.current(for: dedicatedUuid).state
+        let dedicatedParams = viewModel.makeTextGenerationParams(
+            state: dedicatedState,
+            specialistBotStore: botStore,
+            phoneAutomationLines: automationLines
+        )
+        #expect(!dedicatedParams.tools.contains { $0.name == BotCollaborationToolCatalog.createToolName })
+        #expect(!(dedicatedState.toolExposureBridge?.fullToolDeclarations().contains {
+            $0.name == BotCollaborationToolCatalog.createToolName
+        } ?? false))
+        #expect(dedicatedParams.tools.contains { $0.name == BotCollaborationToolCatalog.listToolName })
+        #expect(dedicatedParams.tools.contains { $0.name == BotCollaborationToolCatalog.sendMessageToolName })
+
+        let botState = viewModel.runRegistry.current(for: botUuid).state
+        let botParams = viewModel.makeTextGenerationParams(
+            state: botState,
+            specialistBotStore: botStore,
+            phoneAutomationLines: automationLines
+        )
+        #expect(!botParams.tools.contains { $0.name == BotCollaborationToolCatalog.createToolName })
+        #expect(!(botState.toolExposureBridge?.fullToolDeclarations().contains {
+            $0.name == BotCollaborationToolCatalog.createToolName
+        } ?? false))
+
+        let childState = viewModel.runRegistry.current(for: childUuid).state
+        childState.isOrchestratedChild = true
+        let childParams = viewModel.makeTextGenerationParams(
+            state: childState,
+            specialistBotStore: botStore,
+            phoneAutomationLines: automationLines
+        )
+        for name in BotCollaborationToolCatalog.toolNames {
+            #expect(!childParams.tools.contains { $0.name == name })
+            #expect(!(childState.toolExposureBridge?.fullToolDeclarations().contains { $0.name == name } ?? false))
+        }
+
+        // Prompt guidance consistency: only ordinary main persona session receives bot_create guidance.
+        let baseMessages = [UIMessage.companion.user(prompt: "帮我建个专职助手")]
+        func hasBotCreateGuidance(conversationId: String, isOrchestratedChild: Bool = false) -> Bool {
+            let injected = ChatRuntimeContextBuilder(
+                sharedSettings: sharedSettings,
+                mcpTools: [],
+                miniAppRepository: .shared,
+                miniAppRuntimeEnabled: false,
+                soulStore: soulStore,
+                specialistBotStore: botStore,
+                phoneAutomationLines: automationLines,
+                conversationId: conversationId,
+                isOrchestratedChild: isOrchestratedChild
+            ).injectingRuntimeContext(into: baseMessages, coalesceSystemMessages: false)
+            return injected.contains { $0.toText().contains(BotCollaborationToolCatalog.mainPersonaGuidancePrompt) }
+        }
+
+        #expect(hasBotCreateGuidance(conversationId: mainUuid.toHexDashString()) == true)
+        #expect(hasBotCreateGuidance(conversationId: dedicatedUuid.toHexDashString()) == false)
+        #expect(hasBotCreateGuidance(conversationId: bot.conversationId) == false)
+        #expect(hasBotCreateGuidance(conversationId: childUuid.toHexDashString(), isOrchestratedChild: true) == false)
+    }
+
     @Test @MainActor func botDispatchQueueSerializesSameTargetAndRunsDistinctBotsConcurrently() async throws {
         let defaults = makeIsolatedDefaults()
         let mainConvId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"

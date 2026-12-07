@@ -91,7 +91,8 @@ final class ChatDynamicToolLifecycle {
                     nestedTools: nestedTools,
                     toolExposureBridge: toolExposureBridge,
                     phoneControlOverride: pending.phoneControl,
-                    egressAuthorization: grant
+                    egressAuthorization: grant,
+                    isOrchestratedChild: isOrchestratedChild
                 )
                 if let image = CrossDeviceToolNames.imageOutputURL(toolName, output: output) {
                     return .completed(runtime.messagesByFinishingToolCall(
@@ -681,7 +682,8 @@ final class ChatDynamicToolLifecycle {
             // 已不含旧变体；压缩只作用于上传，不裁剪 working）。
             execStoreScope: toolName == "exec"
                 ? ChatToolRuntime.execStoreScope(toolCall: pending.toolCall, runId: pending.runId, branchMessages: pending.baseMessages)
-                : nil
+                : nil,
+            isOrchestratedChild: isOrchestratedChild
         )
         return .completed(runtime.messagesByFinishingToolCall(
             pending.toolCall,
