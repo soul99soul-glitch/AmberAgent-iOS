@@ -1069,6 +1069,36 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         }
     }
 
+    func testLateReferenceDefinitionInvalidatesAWholeFrozenDocument() async {
+        let prefix = "[先前的引用][source] " + String(repeating: "长段落", count: 140)
+        let initial = prefix + "\n\n追记"
+        let final = initial + "\n\n[source]: https://example.com\n"
+
+        for coalesced in [true, false] {
+            let frozen = await ChatStableStreamingMarkdownControllerTestSupport.measureIncrementalStreamParsing(
+                steps: [initial], coalesced: coalesced
+            )
+            XCTAssertGreaterThan(frozen.frozenChunkCount, 0)
+            let resolved = await ChatStableStreamingMarkdownControllerTestSupport.measureIncrementalStreamParsing(
+                steps: [initial, final], coalesced: coalesced
+            )
+            XCTAssertTrue(resolved.finalTextMatched)
+            XCTAssertEqual(resolved.frozenChunkCount, 0)
+            XCTAssertEqual(resolved.lastTailUTF8Bytes, final.utf8.count)
+        }
+    }
+
+    func testSegmentedScannerDiscardsCachedCommitWhenAnInteriorBoundaryChanges() {
+        let head = String(repeating: "a", count: 80)
+        let tail = String(repeating: "b", count: 300)
+        var scanner = ChatSegmentedMarkdownCommitScanner()
+        XCTAssertEqual(scanner.committedUTF16Count(in: head + "\n\n" + tail, isStreaming: true), head.utf16.count)
+
+        let replacement = head + "  " + tail + "c"
+        XCTAssertEqual(scanner.committedUTF16Count(in: replacement, isStreaming: true), 0)
+        XCTAssertTrue(scanner.didReset)
+    }
+
     func testThinGateModifiersPreserveStructuralIdentityAcrossActiveToIdleTransitions() async throws {
         ChatLiveEntranceRegistry.resetForTesting()
         ChatUserSendEntranceGate.resetForTesting()

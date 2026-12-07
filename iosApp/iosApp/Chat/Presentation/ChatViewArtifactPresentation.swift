@@ -56,12 +56,21 @@ extension ChatView {
         ))
     }
 
-    func updateArtifactShelf(_ action: (IOSConversationArtifactStore, String) throws -> Void) {
-        guard let id = currentConversationIdString else { return }
-        do {
-            try action(conversationStore.artifactStore, id)
-        } catch {
-            showArtifactError(error.localizedDescription)
+    func updateArtifactShelf(_ action: @escaping (IOSConversationArtifactStore, String) throws -> Void) {
+        guard let conversationID = conversationStore.currentConversation?.id else { return }
+        let baseline = conversationStore.writeBaseline(for: conversationID)
+        let store = conversationStore.artifactStore
+        Task { @MainActor in
+            await store.awaitHydrationIfNeeded()
+            guard conversationStore.canApplyAuxiliaryResult(since: baseline) else {
+                showArtifactError("对话已删除或恢复，请从当前消息重新操作。")
+                return
+            }
+            do {
+                try action(store, conversationID.toHexDashString())
+            } catch {
+                showArtifactError(error.localizedDescription)
+            }
         }
     }
 

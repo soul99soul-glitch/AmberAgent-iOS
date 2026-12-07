@@ -551,6 +551,36 @@ final class IOSWakeSchedulerTests: XCTestCase {
         XCTAssertTrue(afterContinuousTrigger.resultText?.contains("已发布 v2.1.0") == true)
     }
 
+    func testRecurringWakeTaskShowsLatestFailureAfterSuccessfulCheck() async throws {
+        let (store, url) = try makeStore()
+        let task = try store.schedule(
+            conversationID: conversationID, sourceRunID: "source",
+            origin: IOSWakeOrigin(userMessageID: "message", userText: "检查是否已有结果"),
+            title: "检查研究结果", prompt: "检查是否已有结果", fireAt: date, event: nil,
+            requiresForeground: false, requestID: "watch", intervalMinutes: 60,
+            watchCondition: "已有结果"
+        )
+        let previousSummary = "暂未发现研究结果。"
+        let latestFailure = "暂时无法启动模型，请检查配置。"
+        var launches = 0
+        let scheduler = IOSWakeScheduler(store: store, now: { self.date }, startRun: { _, _ in
+            launches += 1
+            return launches == 1 ? .started : .failed(latestFailure)
+        })
+
+        let initial = await scheduler.runTask(id: task.id)
+        let runID = try XCTUnwrap(initial.runIDs.first)
+        await scheduler.recordRunTerminal(runID: runID, status: "completed", result: "[WATCH_SILENT] \(previousSummary)")
+        let retry = await scheduler.runTask(id: task.id)
+        XCTAssertEqual(retry.failedCount, 1)
+
+        let restoredStore = IOSWakeTaskStore(fileURL: url, now: { self.date })
+        let failed = try XCTUnwrap(restoredStore.task(id: task.id))
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.lastCheckSummary, previousSummary)
+        XCTAssertEqual(IOSWakeTaskPresentation.meaningfulSummary(for: failed), latestFailure)
+    }
+
     func testWakeTaskPresentationPartitionsFiltersBoilerplateAndMapsSemanticTones() {
         let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
         let origin = IOSWakeOrigin(userMessageID: "u1", userText: "origin")

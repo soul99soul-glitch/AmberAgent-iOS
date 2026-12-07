@@ -208,6 +208,20 @@ class JsonConversationStorageTest {
     }
 
     @Test
+    fun reconcileRecoversConcurrentCanonicalSaveAfterIndexWriteFailure() = runTest {
+        val conversation = sampleConversation(id = Uuid.random(), title = "saved during scan")
+        val index = tempDir.child("index.json")
+        storage.beforeReconcileMergeForTesting = {
+            assertTrue(index.mkdirs())
+            storage.saveConversation(conversation)
+            assertTrue(index.delete())
+        }
+
+        assertTrue(storage.reconcileIndex())
+        assertEquals(listOf(conversation.toSummary()), storage.listSummaries())
+    }
+
+    @Test
     fun failedDerivedWriteCannotResurrectAnOldIndexAfterMemoryPressure() = runTest {
         val original = sampleConversation(id = Uuid.random())
         val added = sampleConversation(id = Uuid.random())

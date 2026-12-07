@@ -11,7 +11,7 @@ final class IOSConversationRecapStoreTests: XCTestCase {
         let task: Task<Void, Never>
     }
 
-    func testRecapStorePersistsAndRemovesOnlyTheRequestedConversation() throws {
+    func testRecapStorePersistsAndRemovesOnlyTheRequestedConversation() async throws {
         let (fileURL, directory) = makeStoreURL()
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = IOSConversationRecapStore(fileURL: fileURL)
@@ -25,7 +25,9 @@ final class IOSConversationRecapStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.recap(for: "conversation-a"), first)
         XCTAssertEqual(reloaded.recap(for: "conversation-b"), second)
 
-        try reloaded.removeConversation("conversation-a")
+        let loadingStore = IOSConversationRecapStore(fileURL: fileURL, asyncPersistence: true)
+        try await loadingStore.removeConversation("conversation-a")
+        await loadingStore.flush()
         let afterRemoval = IOSConversationRecapStore(fileURL: fileURL)
         XCTAssertNil(afterRemoval.recap(for: "conversation-a"))
         XCTAssertEqual(afterRemoval.recap(for: "conversation-b"), second)

@@ -240,11 +240,16 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
                     val targetFile = directory.child(parsed.blobName)
                     if (!validateBlob(targetFile, canonicalRef).matches) {
                         val bytes = sourceFile.readBytesOrNull()
-                        if (bytes != null && sha256Hex(bytes) == parsed.blobName.substringBeforeLast('.')) {
-                            runCatching {
-                                directory.mkdirs()
-                                targetFile.writeBytesDurably(bytes)
-                            }
+                        if (bytes == null || sha256Hex(bytes) != parsed.blobName.substringBeforeLast('.')) {
+                            throw ConversationStorageException("Cannot copy conversation image: ${parsed.blobName}")
+                        }
+                        val copied = runCatching {
+                            directory.mkdirs()
+                            targetFile.writeBytesDurably(bytes)
+                        }.isSuccess
+                        if (!copied) {
+                            val mime = MIME_BY_EXTENSION.getValue(parsed.blobName.substringAfterLast('.'))
+                            return part.copy(url = "data:$mime$BASE64_MARKER${Base64.encode(bytes)}")
                         }
                     }
                 }
@@ -451,19 +456,21 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
         blobDirectory(id).deleteRecursively()
     }
 
+    data class OrphanDirectory(val id: Uuid, val directory: ConversationFile, val version: ConversationFileVersion)
+
     /**
-     * Removes `{id}.blobs` directories whose conversation is gone: no `{id}.json` and no other
+     * Finds `{id}.blobs` directories whose conversation is gone: no `{id}.json` and no other
      * `{id}.*` file (import staging/backup), not seen by this process, and untouched for at
      * least [minAgeSeconds] (directory mtime moves on every blob write or delete).
      * Uses an O(N) HashSet prefix index so lock-free maintenance scales cleanly with 261+ sessions.
      */
-    fun sweepOrphanDirectories(
+    fun findOrphanDirectories(
         nowEpochSeconds: Long,
         minAgeSeconds: Long,
-        protectedIds: Set<Uuid> = protectedConversationIds(),
-    ) {
+        protectedIds: Set<Uuid>,
+    ): List<OrphanDirectory> {
         val names = baseDir.listChildNames()
-        if (names.isEmpty()) return
+        if (names.isEmpty()) return emptyList()
         val activePrefixes = HashSet<String>(names.size)
         val blobDirs = ArrayList<Pair<String, Uuid>>()
         for (name in names) {
@@ -477,13 +484,22 @@ internal class ConversationBlobCodec(private val baseDir: ConversationFile) {
                 }
             }
         }
-        for ((dirName, id) in blobDirs) {
-            if (id.toString().lowercase() in activePrefixes) continue
-            if (id in protectedIds) continue
+        return blobDirs.mapNotNull { (dirName, id) ->
+            if (id.toString().lowercase() in activePrefixes || id in protectedIds) return@mapNotNull null
             val directory = baseDir.child(dirName)
-            val version = directory.fileVersion() ?: continue
-            if (nowEpochSeconds - version.modifiedSeconds < minAgeSeconds) continue
-            runCatching { directory.deleteRecursively() }
+            val version = directory.fileVersion() ?: return@mapNotNull null
+            if (nowEpochSeconds - version.modifiedSeconds < minAgeSeconds) return@mapNotNull null
+            OrphanDirectory(id, directory, version)
+        }
+    }
+
+    /** Revalidate after the unlocked scan, under the same mutex as conversation writers. */
+    fun deleteOrphanDirectories(candidates: List<OrphanDirectory>) {
+        if (candidates.isEmpty()) return
+        val protected = protectedConversationIds()
+        for ((id, directory, version) in candidates) {
+            if (id in protected || baseDir.child("$id.json").exists()) continue
+            if (directory.fileVersion() == version) runCatching { directory.deleteRecursively() }
         }
     }
 }

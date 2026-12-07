@@ -248,9 +248,10 @@ extension MacGatewayStore {
             .workItemId
     }
 
-    var hasInFlightStopWorkItemRequest: Bool {
+    func hasInFlightStopWorkItemRequest(forConversationId conversationId: String) -> Bool {
         cloudDialogueSubmissions.contains {
             $0.kind == .stopWorkItem && busyCloudDialogueRequestIds.contains($0.requestId)
+                && ($0.conversationId ?? cloudMainConversationScope).caseInsensitiveCompare(conversationId) == .orderedSame
         }
     }
 
@@ -883,19 +884,9 @@ extension MacGatewayStore {
         if scopedDelegatedConversationIds.contains(key) {
             return true
         }
-        if cloudDialogueSubmissions.contains(where: { Self.normalizedScopedConversationKey($0.conversationId) == key }) {
-            scopedDelegatedConversationIds.insert(key)
-            return true
-        }
-        if cloudDialogueProgressByWorkItem.values.contains(where: { Self.normalizedScopedConversationKey($0.conversationId) == key }) {
-            scopedDelegatedConversationIds.insert(key)
-            return true
-        }
-        if cloudDialogueEvents.contains(where: { Self.normalizedScopedConversationKey($0.conversationId) == key }) {
-            scopedDelegatedConversationIds.insert(key)
-            return true
-        }
-        return false
+        return cloudDialogueSubmissions.contains { Self.normalizedScopedConversationKey($0.conversationId) == key }
+            || cloudDialogueProgressByWorkItem.values.contains { Self.normalizedScopedConversationKey($0.conversationId) == key }
+            || cloudDialogueEvents.contains { Self.normalizedScopedConversationKey($0.conversationId) == key }
     }
 
     func registerScopedDialogueHistory(_ history: ScopedCloudDialogueHistory) {
@@ -1033,25 +1024,20 @@ final class ScopedCloudDialogueHistory {
             }
         }
         if updatedReactions != reactions { reactions = updatedReactions }
-        if updated.count != events.count {
-            events = Array(updated.suffix(MacGatewayStore.maxRetainedCloudDialogueEvents))
-        }
+        if updated.count != events.count { publishRows(updated) }
         if !page.items.isEmpty {
             cursor = max(cursor, max(page.nextCursor, page.items.map(\.seq).max() ?? 0))
         }
         let hasNextPage = cursor > previous && page.items.count == 100
         if !hasNextPage { caughtUp = true }
-        if updated.count > events.count {
-            let retained = Set(events.map(\.timelineOrigin))
-            liveArrivalDates = liveArrivalDates.filter { retained.contains($0.key) }
-        }
         return hasNextPage
     }
 
     /// Direct SSE `dialogue.event` ingestion so connected clients receive scoped conversation events
     /// immediately without running a 1s/5s periodic HTTP polling loop.
     func ingestStreamedEvent(_ event: MacGatewayCloudDialogueEvent, store: MacGatewayStore) {
-        guard let expected = scope,
+        guard let expected = scope, let client = store.client,
+              expected.clientID == ObjectIdentifier(client),
               event.conversationId?.caseInsensitiveCompare(expected.conversationId) == .orderedSame else {
             return
         }
@@ -1070,33 +1056,34 @@ final class ScopedCloudDialogueHistory {
                 sourceLedgerId: event.originLedgerId ?? event.ledgerId ?? target.originLedgerId
             )
             if updatedReactions != reactions { reactions = updatedReactions }
-            cursor = max(cursor, event.seq)
             return
         }
         guard event.requiresConversationScope else { return }
         switch event.kind {
         case .userMessage, .followup, .assistantReply, .taskResult, .proactiveMessage:
             let origin = event.timelineOrigin
-            guard !events.contains(where: { $0.timelineOrigin == origin }) else {
-                cursor = max(cursor, event.seq)
-                return
-            }
+            guard !events.contains(where: { $0.timelineOrigin == origin }) else { return }
             if event.timelineDate == nil {
                 liveArrivalDates[origin] = Date()
             }
             var updated = events
             updated.append(MacGatewayStore.cloudDialogueDisplayEvent(event))
-            if updated.count > MacGatewayStore.maxRetainedCloudDialogueEvents {
-                updated = Array(updated.suffix(MacGatewayStore.maxRetainedCloudDialogueEvents))
-                let retained = Set(updated.map(\.timelineOrigin))
-                liveArrivalDates = liveArrivalDates.filter { retained.contains($0.key) }
-            }
-            events = updated
-            cursor = max(cursor, event.seq)
-            caughtUp = true
+            // Only an HTTP page proves that all preceding scoped events have been read.
+            publishRows(updated)
             store.finishScopedDialogueTurn(event, conversationId: expected.conversationId)
         default:
             break
+        }
+    }
+
+    private func publishRows(_ rows: [MacGatewayCloudDialogueEvent]) {
+        let sorted = rows.sorted { lhs, rhs in
+            lhs.seq != rhs.seq ? lhs.seq < rhs.seq : lhs.timelineOrigin.canonicalKey < rhs.timelineOrigin.canonicalKey
+        }
+        events = Array(sorted.suffix(MacGatewayStore.maxRetainedCloudDialogueEvents))
+        if rows.count > events.count {
+            let retained = Set(events.map(\.timelineOrigin))
+            liveArrivalDates = liveArrivalDates.filter { retained.contains($0.key) }
         }
     }
 }
@@ -1131,44 +1118,16 @@ struct ScopedCloudDialoguePolling: ViewModifier {
             isSSEConnected: isSSEConnected,
             sseReconnectRevision: store.crossDeviceEventStreamReconnectRevision
         )
-        content.task(id: taskKey) {
-            guard !Task.isCancelled else { return }
-            if !history.matches(scope: active) {
-                history.reset(to: active)
-            }
-            guard let active, let client = store.client else { return }
-            store.registerScopedDialogueHistory(history)
-            defer { store.unregisterScopedDialogueHistory(history) }
+        content
+            .onAppear { updateScopedSubscription(active) }
+            .onChange(of: active) { _, scope in updateScopedSubscription(scope) }
+            .onDisappear { store.unregisterScopedDialogueHistory(history) }
+            .task(id: taskKey) {
+                guard !Task.isCancelled else { return }
+                if !history.matches(scope: active) { history.reset(to: active) }
+                guard taskKey.isEligible, let active, let client = store.client else { return }
 
-            // Pure local conversations with no cloud delegation skip periodic polling completely;
-            // the history remains registered above so incoming SSE events are still delivered directly.
-            guard taskKey.isEligible else { return }
-
-            // Perform one catch-up alignment (on enter, foreground return, or SSE reconnect).
-            do {
-                while !Task.isCancelled, try await history.readPage(store: store, scope: active) {}
-            } catch {
-                guard !Task.isCancelled, store.client === client else { return }
-                if store.forgetIfRevoked(error, for: client) { return }
-                if case MacGatewayError.forbidden = error { history.reset(to: active) }
-            }
-
-            // When SSE is connected, scoped events arrive via `dialogue.event` direct routing —
-            // do not run a 1s/5s periodic HTTP polling loop.
-            guard Self.shouldRunPeriodicFallbackPolling(
-                isEligible: taskKey.isEligible,
-                isSSEConnected: store.isCrossDeviceEventStreamConnected
-            ) else {
-                return
-            }
-
-            while !Task.isCancelled, !store.isCrossDeviceEventStreamConnected {
-                let interval = store.hasActiveCloudDialogueWork ? store.currentCloudDialoguePollInterval()
-                    : store.cloudDialoguePollStepDurations.last ?? .seconds(5)
-                do { try await Task.sleep(for: interval) } catch { return }
-                guard !Task.isCancelled,
-                      store.client === client,
-                      !store.isCrossDeviceEventStreamConnected else { return }
+                // Perform one catch-up alignment (on enter, foreground return, or SSE reconnect).
                 do {
                     while !Task.isCancelled, try await history.readPage(store: store, scope: active) {}
                 } catch {
@@ -1176,7 +1135,40 @@ struct ScopedCloudDialoguePolling: ViewModifier {
                     if store.forgetIfRevoked(error, for: client) { return }
                     if case MacGatewayError.forbidden = error { history.reset(to: active) }
                 }
+
+                // When SSE is connected, scoped events arrive via `dialogue.event` direct routing —
+                // do not run a 1s/5s periodic HTTP polling loop.
+                guard Self.shouldRunPeriodicFallbackPolling(
+                    isEligible: taskKey.isEligible,
+                    isSSEConnected: store.isCrossDeviceEventStreamConnected
+                ) else {
+                    return
+                }
+
+                while !Task.isCancelled, !store.isCrossDeviceEventStreamConnected {
+                    let interval = store.hasActiveCloudDialogueWork ? store.currentCloudDialoguePollInterval()
+                        : store.cloudDialoguePollStepDurations.last ?? .seconds(5)
+                    do { try await Task.sleep(for: interval) } catch { return }
+                    guard !Task.isCancelled,
+                          store.client === client,
+                          !store.isCrossDeviceEventStreamConnected else { return }
+                    do {
+                        while !Task.isCancelled, try await history.readPage(store: store, scope: active) {}
+                    } catch {
+                        guard !Task.isCancelled, store.client === client else { return }
+                        if store.forgetIfRevoked(error, for: client) { return }
+                        if case MacGatewayError.forbidden = error { history.reset(to: active) }
+                    }
+                }
             }
+    }
+
+    private func updateScopedSubscription(_ active: MacGatewayDialogueReadScope?) {
+        if !history.matches(scope: active) { history.reset(to: active) }
+        if active != nil {
+            store.registerScopedDialogueHistory(history)
+        } else {
+            store.unregisterScopedDialogueHistory(history)
         }
     }
 }

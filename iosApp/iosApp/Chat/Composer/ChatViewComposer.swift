@@ -1428,13 +1428,14 @@ extension ChatView {
 
     private var isCurrentComposerStopInFlight: Bool {
         if isCloudMainDialogueActive {
-            return MacGatewayStore.shared.hasInFlightStopWorkItemRequest
+            let store = MacGatewayStore.shared
+            return store.hasInFlightStopWorkItemRequest(forConversationId: store.cloudMainConversationScope)
         }
         if isCurrentConversationRunActive {
             return viewModel.isCancellingCurrentConversation
         }
-        if let role = activeUnifiedDelegationRole {
-            return MacGatewayStore.shared.slot(for: role).hasInFlightStopWorkItemRequest
+        if let role = activeUnifiedDelegationRole, let conversationId = currentConversationIdString {
+            return MacGatewayStore.shared.slot(for: role).hasInFlightStopWorkItemRequest(forConversationId: conversationId)
         }
         return false
     }

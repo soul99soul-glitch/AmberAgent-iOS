@@ -1056,16 +1056,24 @@ final class ChatStreamingRevealPacerBox {
     }
 }
 
-/// Reusable O(Δ) incremental UTF-8 scanner for segmented Markdown block commits.
-/// Tracks `processedUTF8Offset` (end of the last newline-terminated line),
-/// `scannedUTF8Offset` (total bytes scanned including any open trailing line),
-/// code-fence state, display-math state, running UTF-16 offsets, and head/mid/tail
-/// checkpoints so each 48ms streaming delta scans only newly appended bytes.
-struct ChatSegmentedMarkdownCommitScanner: Sendable {
-    private static let headCheckpointLength = 16
-    private static let midCheckpointLength = 16
-    private static let tailCheckpointLength = 32
+enum ChatStreamingSourcePrefix {
+    static func matches(_ prefix: String, in source: String, count: Int) -> Bool {
+        var source = source
+        return source.withUTF8 { matches(prefix, in: $0, count: count) }
+    }
 
+    static func matches(_ prefix: String, in source: UnsafeBufferPointer<UInt8>, count: Int) -> Bool {
+        guard count > 0 else { return true }
+        guard source.count >= count else { return false }
+        var prefix = prefix
+        return prefix.withUTF8 { previous in
+            previous.count >= count && memcmp(source.baseAddress!, previous.baseAddress!, count) == 0
+        }
+    }
+}
+
+/// Tracks completed lines, fences and UTF-16 offsets so appends scan only new Markdown.
+struct ChatSegmentedMarkdownCommitScanner: Sendable {
     private(set) var processedUTF8Offset: Int = 0
     private(set) var processedUTF16Offset: Int = 0
     private(set) var scannedUTF8Offset: Int = 0
@@ -1080,13 +1088,6 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
     private var lastNonBlankContentEndUTF16: Int = 0
     private var hasUncommittedBlockContent: Bool = false
 
-    private var headCheckpointLen: Int = 0
-    private var headCheckpointHash: UInt64 = 0
-    private var midCheckpointOffset: Int = 0
-    private var midCheckpointLen: Int = 0
-    private var midCheckpointHash: UInt64 = 0
-    private var tailCheckpointLen: Int = 0
-    private var tailCheckpointHash: UInt64 = 0
     private var lastSource: String?
 
     var isInsideCodeFence: Bool { fenceMarkerByte != 0 }
@@ -1102,13 +1103,6 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
         insideMathBlock = false
         lastNonBlankContentEndUTF16 = 0
         hasUncommittedBlockContent = false
-        headCheckpointLen = 0
-        headCheckpointHash = 0
-        midCheckpointOffset = 0
-        midCheckpointLen = 0
-        midCheckpointHash = 0
-        tailCheckpointLen = 0
-        tailCheckpointHash = 0
         lastSource = nil
     }
 
@@ -1150,9 +1144,7 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
            lastSource == source {
             return true
         }
-        return scannedUTF8Offset > 0
-            && buffer.count >= scannedUTF8Offset
-            && checkpointsMatch(in: buffer)
+        return scannedUTF8Offset > 0 && canAppend(to: buffer)
     }
 
     private mutating func scan(
@@ -1161,7 +1153,7 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
         previouslyCommittedUTF16Count: Int
     ) -> Int {
         let byteCount = buffer.count
-        let isAppend = byteCount >= scannedUTF8Offset && checkpointsMatch(in: buffer)
+        let isAppend = canAppend(to: buffer)
         didReset = !isAppend
         if !isAppend {
             reset()
@@ -1202,15 +1194,11 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
             if buffer[byteCount - 1] == 0x0D {
                 scannedUTF8Offset = byteCount - 1
                 scannedUTF16Count -= 1
-                lastSource = nil
             } else {
                 scannedUTF8Offset = byteCount
-                lastSource = source
             }
-            updateCheckpoints(in: buffer, length: scannedUTF8Offset)
-        } else {
-            lastSource = source
         }
+        lastSource = source
 
         let safePrevious = min(max(0, previouslyCommittedUTF16Count), scannedUTF16Count)
         return max(safePrevious, committedUTF16Count)
@@ -1441,78 +1429,10 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
         return (s, e)
     }
 
-    private func checkpointsMatch(in buffer: UnsafeBufferPointer<UInt8>) -> Bool {
+    private func canAppend(to buffer: UnsafeBufferPointer<UInt8>) -> Bool {
         guard scannedUTF8Offset > 0 else { return true }
-        guard buffer.count >= scannedUTF8Offset else { return false }
-        if headCheckpointLen > 0 {
-            guard headCheckpointLen <= scannedUTF8Offset,
-                  Self.fnv1aHash(buffer, start: 0, count: headCheckpointLen) == headCheckpointHash else {
-                return false
-            }
-        }
-        if midCheckpointLen > 0 {
-            guard midCheckpointOffset + midCheckpointLen <= scannedUTF8Offset,
-                  Self.fnv1aHash(buffer, start: midCheckpointOffset, count: midCheckpointLen) == midCheckpointHash else {
-                return false
-            }
-        }
-        if tailCheckpointLen > 0 {
-            let start = scannedUTF8Offset - tailCheckpointLen
-            guard start >= 0,
-                  Self.fnv1aHash(buffer, start: start, count: tailCheckpointLen) == tailCheckpointHash else {
-                return false
-            }
-        }
-        return true
-    }
-
-    private mutating func updateCheckpoints(in buffer: UnsafeBufferPointer<UInt8>, length: Int) {
-        guard length > 0 else {
-            headCheckpointLen = 0
-            headCheckpointHash = 0
-            midCheckpointOffset = 0
-            midCheckpointLen = 0
-            midCheckpointHash = 0
-            tailCheckpointLen = 0
-            tailCheckpointHash = 0
-            return
-        }
-        let headLen = min(length, Self.headCheckpointLength)
-        if headCheckpointLen != headLen {
-            headCheckpointLen = headLen
-            headCheckpointHash = Self.fnv1aHash(buffer, start: 0, count: headLen)
-        }
-        if length > Self.headCheckpointLength + Self.tailCheckpointLength {
-            let midLen = min(Self.midCheckpointLength, length - Self.headCheckpointLength - Self.tailCheckpointLength)
-            let clampedOffset = min(length / 2, length - midLen)
-            midCheckpointOffset = clampedOffset
-            midCheckpointLen = midLen
-            midCheckpointHash = Self.fnv1aHash(buffer, start: clampedOffset, count: midLen)
-        } else {
-            midCheckpointOffset = 0
-            midCheckpointLen = 0
-            midCheckpointHash = 0
-        }
-        let tailLen = min(length, Self.tailCheckpointLength)
-        tailCheckpointLen = tailLen
-        tailCheckpointHash = Self.fnv1aHash(buffer, start: length - tailLen, count: tailLen)
-    }
-
-    @inline(__always)
-    private static func fnv1aHash(
-        _ buffer: UnsafeBufferPointer<UInt8>,
-        start: Int,
-        count: Int
-    ) -> UInt64 {
-        var hash: UInt64 = 0xcbf29ce484222325
-        let end = start + count
-        var i = start
-        while i < end {
-            hash ^= UInt64(buffer[i])
-            hash &*= 0x100000001b3
-            i += 1
-        }
-        return hash
+        guard let lastSource else { return false }
+        return ChatStreamingSourcePrefix.matches(lastSource, in: buffer, count: scannedUTF8Offset)
     }
 }
 

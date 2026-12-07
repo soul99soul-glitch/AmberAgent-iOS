@@ -379,6 +379,23 @@ final class ChatPerformanceWasteFixesTests: ChatNativeTimelineReplayTestCase {
         }
     }
 
+    func testTableTailUpdateReparsesAfterAnInteriorPrefixCorrection() async {
+        let lead = String(repeating: "a", count: 80)
+        let original = lead + " first text " + lead + "\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nTrailing prose"
+        let correction = original.replacingOccurrences(of: "first text", with: "fixed text") + " appended"
+        let controller = ChatStreamingMarkdownBlockController(text: original, includeTrailingPartialTableRow: false)
+        XCTAssertGreaterThan(controller.blocks.count, 1)
+
+        controller.scheduleParse(text: correction, includeTrailingPartialTableRow: true)
+        for _ in 0..<100 where controller.parsedText != correction {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(controller.parsedText, correction)
+        XCTAssertEqual(controller.blocks, ChatStreamingMarkdownBlockParser.blocks(
+            in: correction, includeTrailingPartialTableRow: true
+        ))
+    }
+
     func testTableDetectionStateShortCircuitsIdenticalTicksAndResolvesSnapshotFlags() {
         // Counts measure incremental parser consumption, excluding snapshot flag reads.
         var detector = ChatStreamingTableDetectionState()

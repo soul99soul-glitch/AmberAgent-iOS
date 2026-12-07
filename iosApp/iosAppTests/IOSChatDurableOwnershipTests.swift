@@ -37,6 +37,26 @@ final class IOSChatDurableOwnershipTests: IOSChatKernelRunHostTestCase {
         }
     }
 
+    @MainActor
+    private final class PayloadCommitGate {
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        private var released = false
+        private(set) var entered = false
+
+        func wait() async {
+            entered = true
+            if released { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+
+        func release() {
+            released = true
+            let pending = waiters
+            waiters.removeAll()
+            pending.forEach { $0.resume() }
+        }
+    }
+
     private struct Fixture {
         let harness: IOSChatForegroundHarness
         let coordinator: IOSChatBackgroundGenerationCoordinator
@@ -217,17 +237,21 @@ final class IOSChatDurableOwnershipTests: IOSChatKernelRunHostTestCase {
                                      backgroundCoordinator: fixture.coordinator)
         let session = ChatDurableResponseSession(host: host, runId: runId, backgroundCoordinator: fixture.coordinator)
         let response = try XCTUnwrap(persistedHandoff(fixture, runId: runId))
-        XCTAssertNotNil(session.checkpoint(responseId: "response-first", sequenceNumber: 1, handoff: response))
+        let checkpoint = await session.checkpoint(responseId: "response-first", sequenceNumber: 1, handoff: response)
+        XCTAssertNotNil(checkpoint)
         let continuation = ChatRunBackgroundHandoffBuilder.continuingAfterResponse(
             response, messages: response.displayMessages + [F.assistantText("complete")]
         )
         let completedRequestToken = session.provider.requestTokenForTesting
-        fixture.coordinator.persistHandoffOverrideForTesting = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+        fixture.coordinator.beforePayloadCommitForTesting = { _ in throw CocoaError(.fileWriteOutOfSpace) }
 
-        XCTAssertFalse(session.persistContinuation(continuation))
-        XCTAssertNil(session.checkpoint(responseId: "response-first", sequenceNumber: 2,
-                                        handoff: response, requestToken: completedRequestToken),
-                     "Queued callbacks cannot reclaim a completed response after transfer fails")
+        let continued = await session.persistContinuation(continuation)
+        XCTAssertFalse(continued)
+        let stale = await session.checkpoint(
+            responseId: "response-first", sequenceNumber: 2,
+            handoff: response, requestToken: completedRequestToken
+        )
+        XCTAssertNil(stale, "Queued callbacks cannot reclaim a completed response after transfer fails")
         XCTAssertFalse(session.canDetach(handoff: response))
         XCTAssertTrue(session.requiresRecovery)
         XCTAssertEqual(persistedHandoff(fixture, runId: runId)?.responseId, "response-first")
@@ -247,27 +271,32 @@ final class IOSChatDurableOwnershipTests: IOSChatKernelRunHostTestCase {
                                      backgroundCoordinator: fixture.coordinator)
         let session = ChatDurableResponseSession(host: host, runId: runId, backgroundCoordinator: fixture.coordinator)
         let source = try XCTUnwrap(persistedHandoff(fixture, runId: runId))
-        let first = try XCTUnwrap(session.checkpoint(responseId: "response-first", sequenceNumber: 1, handoff: source))
+        let firstCheckpoint = await session.checkpoint(responseId: "response-first", sequenceNumber: 1, handoff: source)
+        let first = try XCTUnwrap(firstCheckpoint)
         let firstBridge = try XCTUnwrap(fixture.coordinator.activeJobs[requestId]?.toolExposureBridge)
         var sequenceWrites = 0
         fixture.coordinator.persistHandoffOverrideForTesting = { _, _ in sequenceWrites += 1 }
-        let second = try XCTUnwrap(session.checkpoint(responseId: "response-first", sequenceNumber: 2, handoff: first.handoff))
-        let third = try XCTUnwrap(session.checkpoint(responseId: "response-first", sequenceNumber: 3, handoff: second.handoff))
+        let secondCheckpoint = await session.checkpoint(responseId: "response-first", sequenceNumber: 2, handoff: first)
+        let second = try XCTUnwrap(secondCheckpoint)
+        let thirdCheckpoint = await session.checkpoint(responseId: "response-first", sequenceNumber: 3, handoff: second)
+        let third = try XCTUnwrap(thirdCheckpoint)
 
         XCTAssertEqual(sequenceWrites, 0, "Sequence progress must not persist a cursor without its partial messages")
-        XCTAssertEqual(third.handoff.responseSequenceNumber, 3)
+        XCTAssertEqual(third.responseSequenceNumber, 3)
         XCTAssertEqual(persistedHandoff(fixture, runId: runId)?.responseSequenceNumber, 1)
         XCTAssertTrue(fixture.coordinator.activeJobs[requestId]?.toolExposureBridge === firstBridge)
         fixture.coordinator.persistHandoffOverrideForTesting = nil
 
-        let next = try XCTUnwrap(session.checkpoint(responseId: "response-second", sequenceNumber: 1, handoff: third.handoff))
+        let nextCheckpoint = await session.checkpoint(responseId: "response-second", sequenceNumber: 1, handoff: third)
+        let next = try XCTUnwrap(nextCheckpoint)
         let nextBridge = try XCTUnwrap(fixture.coordinator.activeJobs[requestId]?.toolExposureBridge)
         XCTAssertEqual(persistedHandoff(fixture, runId: runId)?.responseId, "response-second")
         XCTAssertFalse(nextBridge === firstBridge)
         let continuation = ChatRunBackgroundHandoffBuilder.continuingAfterResponse(
-            next.handoff, messages: next.handoff.displayMessages + [F.assistantText("complete")]
+            next, messages: next.displayMessages + [F.assistantText("complete")]
         )
-        XCTAssertTrue(session.persistContinuation(continuation))
+        let continued = await session.persistContinuation(continuation)
+        XCTAssertTrue(continued)
         XCTAssertEqual(persistedHandoff(fixture, runId: runId)?.mode, .continueModel)
         XCTAssertNil(persistedHandoff(fixture, runId: runId)?.responseId)
         XCTAssertFalse(fixture.coordinator.activeJobs[requestId]?.toolExposureBridge === nextBridge)
@@ -292,12 +321,23 @@ final class IOSChatDurableOwnershipTests: IOSChatKernelRunHostTestCase {
         let runId = try XCTUnwrap(host.currentRunId)
         cleanupRunId = runId
         host.installDurableResponseSessionForTesting()
-        host.recordDurableResponseCheckpoint(runId: runId, responseId: "response-first", sequenceNumber: 1)
+        await host.recordDurableResponseCheckpoint(runId: runId, responseId: "response-first", sequenceNumber: 1)
         let requestId = try XCTUnwrap(fixture.coordinator.taskMap().first { $0.value == runId }?.key)
         fixture.coordinator.withDependenciesForTesting(
             conversationStore: fixture.store, toolRuntime: fixture.runtime, sharedSettings: fixture.settings
         ) { _ = fixture.coordinator.job(for: requestId) }
+        let gate = PayloadCommitGate()
+        fixture.coordinator.beforePayloadCommitForTesting = { handoff in
+            if handoff.mode == .continueModel { await gate.wait() }
+        }
+        defer { gate.release() }
         provider.release()
+        let reachedCommit = await waitForCondition { gate.entered }
+        XCTAssertTrue(reachedCommit)
+        XCTAssertEqual(persistedHandoff(fixture, runId: runId)?.mode, .resumeResponse)
+        XCTAssertNil(harness.pendingSearchApproval)
+        XCTAssertFalse(search.isExecuting)
+        gate.release()
         let approval = await harness.waitForPendingSearchApproval()
         XCTAssertNotNil(approval)
         host.approvePendingSearchTool()
@@ -309,6 +349,88 @@ final class IOSChatDurableOwnershipTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(fixture.coordinator.activeJobs[requestId]?.mode, .continueModel)
         XCTAssertNil(fixture.coordinator.activeJobs[requestId]?.responseId)
         XCTAssertNotNil(F.toolPart(toolCallId: "cursor-search", in: checkpoint.displayMessages))
+    }
+
+    func testDisconnectWaitsForFirstDurableCheckpoint() async throws {
+        let provider = GatedProvider()
+        let harness = makeHarness()
+        let fixture = try await fixture(harness: harness, provider: provider)
+        let gate = PayloadCommitGate()
+        var cleanupRunId: String?
+        var detached = 0
+        fixture.coordinator.beforePayloadCommitForTesting = { _ in await gate.wait() }
+        fixture.coordinator.resumeDetachedResponsesOverrideForTesting = { detached += 1 }
+        let host = ChatKernelRunHost(
+            dependencies: harness.dependencies, bindings: harness.bindings, backgroundExecution: harness.keepAlive,
+            toolLedger: harness.ledger, textProvider: provider, backgroundCoordinator: fixture.coordinator
+        )
+        defer { gate.release(); host.cancel(); cleanUp(fixture, runId: cleanupRunId) }
+        host.start(providerSetting: fixture.provider, params: harness.params, inputDigest: "first-checkpoint-disconnect",
+                   conversationId: fixture.store.currentConversation?.id, uploadMessages: harness.messages,
+                   toolExposureBridge: harness.toolExposureBridge)
+        let started = await waitForCondition { provider.callCount == 1 }
+        XCTAssertTrue(started)
+        let runId = try XCTUnwrap(host.currentRunId)
+        cleanupRunId = runId
+        host.installDurableResponseSessionForTesting()
+
+        let first = Task {
+            await host.recordDurableResponseCheckpoint(runId: runId, responseId: "response-first", sequenceNumber: 1)
+        }
+        let didStage = await waitForCondition { gate.entered }
+        XCTAssertTrue(didStage)
+        var disconnectEntered = false
+        let disconnected = Task {
+            disconnectEntered = true
+            await host.handleDurableDisconnect(
+                runId: runId, message: "connection lost",
+                checkpoint: .init(responseId: "response-first", sequenceNumber: 2)
+            )
+        }
+        let didDisconnect = await waitForCondition { disconnectEntered }
+        XCTAssertTrue(didDisconnect)
+        XCTAssertEqual(detached, 0)
+        XCTAssertNil(persistedHandoff(fixture, runId: runId))
+
+        gate.release()
+        await first.value
+        await disconnected.value
+        XCTAssertEqual(detached, 1)
+        XCTAssertFalse(host.isRunning)
+        XCTAssertEqual(persistedHandoff(fixture, runId: runId)?.responseSequenceNumber, 1)
+        let writes = await fixture.coordinator.payloadWriter.completedWriteCount
+        XCTAssertEqual(writes, 1, "A disconnect and concurrent progress share the same first checkpoint")
+    }
+
+    func testDiscardDuringFirstCheckpointCannotRepublishPayload() async throws {
+        let provider = GatedProvider()
+        let harness = makeHarness()
+        let fixture = try await fixture(harness: harness, provider: provider)
+        let gate = PayloadCommitGate()
+        let runId = "discard-first-response-\(UUID().uuidString)"
+        defer { gate.release(); cleanUp(fixture, runId: runId) }
+        fixture.coordinator.beforePayloadCommitForTesting = { _ in await gate.wait() }
+        let handoff = IOSChatBackgroundHandoff(
+            runId: runId, startedAt: 1, inputDigest: runId,
+            conversationId: try XCTUnwrap(fixture.store.currentConversation?.id),
+            providerId: fixture.provider.id.toHexDashString(), providerSetting: fixture.provider,
+            params: harness.params, uploadMessages: harness.messages, displayMessages: harness.messages,
+            mode: .resumeResponse, responseId: "response-first", generativeUiRequirement: .none,
+            generativeUiFallbackAttempted: false, fullToolNames: []
+        )
+        let checkpoint = Task { await fixture.coordinator.checkpointDurableResponseAsync(handoff) }
+        let didStage = await waitForCondition { gate.entered }
+        XCTAssertTrue(didStage)
+        let requestId = try XCTUnwrap(fixture.coordinator.pendingPayloadWrites.keys.first)
+        XCTAssertFalse(fixture.coordinator.taskMap().values.contains(runId))
+        fixture.coordinator.discardDurableResponse(runId: runId)
+        gate.release()
+        let persisted = await checkpoint.value
+        XCTAssertFalse(persisted)
+        XCTAssertNil(fixture.coordinator.taskMap()[requestId])
+        fixture.coordinator.withDependenciesForTesting(
+            conversationStore: fixture.store, toolRuntime: fixture.runtime, sharedSettings: fixture.settings
+        ) { XCTAssertNil(fixture.coordinator.loadHandoff(requestId: requestId)) }
     }
 
     func testNextForegroundRoundCannotDetachUsingPreviousResponseCheckpoint() async throws {
@@ -333,7 +455,7 @@ final class IOSChatDurableOwnershipTests: IOSChatKernelRunHostTestCase {
         XCTAssertTrue(began)
         runId = try XCTUnwrap(host.currentRunId)
         host.installDurableResponseSessionForTesting()
-        host.recordDurableResponseCheckpoint(runId: runId!, responseId: "response-first", sequenceNumber: 1)
+        await host.recordDurableResponseCheckpoint(runId: runId!, responseId: "response-first", sequenceNumber: 1)
         provider.release()
         let approval = await harness.waitForPendingSearchApproval()
         XCTAssertNotNil(approval)
@@ -351,7 +473,7 @@ final class IOSChatDurableOwnershipTests: IOSChatKernelRunHostTestCase {
         XCTAssertNil(persistedHandoff(fixture, runId: runId!)?.responseId)
         XCTAssertFalse(F.toolPart(toolCallId: "cursor-search", in: persistedHandoff(fixture, runId: runId!)?.displayMessages ?? [])?.output.isEmpty ?? true)
         guard host.isRunning else { return }
-        host.recordDurableResponseCheckpoint(runId: runId!, responseId: "response-second", sequenceNumber: 1)
+        await host.recordDurableResponseCheckpoint(runId: runId!, responseId: "response-second", sequenceNumber: 1)
         XCTAssertTrue(host.handoffCurrentGenerationToBackground(conversationStore: fixture.store))
         XCTAssertEqual(detached, 1)
         XCTAssertEqual(persistedHandoff(fixture, runId: runId!)?.responseId, "response-second")
@@ -381,7 +503,7 @@ final class IOSChatDurableOwnershipTests: IOSChatKernelRunHostTestCase {
         )
         XCTAssertTrue(recorded)
         host.installDurableResponseSessionForTesting()
-        host.recordDurableResponseCheckpoint(runId: ownedRunId, responseId: "cached-first", sequenceNumber: 1)
+        await host.recordDurableResponseCheckpoint(runId: ownedRunId, responseId: "cached-first", sequenceNumber: 1)
         let requestId = try XCTUnwrap(fixture.coordinator.taskMap().first { $0.value == ownedRunId }?.key)
         let initial = try XCTUnwrap(persistedHandoff(fixture, runId: ownedRunId))
         XCTAssertEqual(initial.runDisplayBaseline?.map(\.id), originalDisplayBaseline.map(\.id))

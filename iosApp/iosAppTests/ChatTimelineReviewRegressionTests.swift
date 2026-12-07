@@ -33,7 +33,8 @@ final class ChatTimelineReviewRegressionTests: ChatNativeTimelineReplayTestCase 
         func section(_ row: UnifiedDelegatedTimelineRow) -> ChatTimelineHistorySectionView<EmptyView, EmptyView> {
             ChatTimelineHistorySectionView(
                 chunks: [], orderedMessageIDs: [], sectionSignature: 0, tracksSectionInvalidation: false,
-                firstEntryID: nil, historyLoadTriggerID: nil, historyBoundaryIDs: [], activity: nil,
+                firstEntryID: nil, historyLoadTriggerID: nil, tracksInitialHistoryPosition: false,
+                historyBoundaryIDs: [], activity: nil,
                 hasActivityAnchor: true, contextCompactState: .idle, callbacks: callbacks,
                 delegatedAfterEntry: ["message-anchor": [row]], presentationSignatureForChunk: { _ in 0 },
                 delegatedRowView: { _ in EmptyView() }, entryView: { _ in EmptyView() }

@@ -631,7 +631,7 @@ extension ChatViewModel {
                 slot.lastSyncedVisibleProseSignature = nil
                 slot.currentTranscript[slot.currentTranscript.count - 1] = message
                 slot.generatedMessages[slot.generatedMessages.count - 1] = message
-                state.messages[index] = slot.conversationMessage(for: message)
+                state.replaceProvisionalMessage(slot.conversationMessage(for: message), at: index)
                 slot.lastSplicedTailIndex = index
                 if message.role == .assistant, slot.isActiveOrQueued, let id = slot.lastSplicedTailID,
                    !state.liveTaskTailMessageIds.contains(id) {

@@ -7,6 +7,7 @@ import XCTest
 final class IOSMemorySyncTests: XCTestCase {
     private func makeIsolatedContext(
         initialData: Data? = nil,
+        asyncDebouncedWrites: Bool = false,
         transport: @escaping @Sendable (URLRequest, Bool) async throws -> (Data, URLResponse)
     ) throws -> (IOSMemoryPersistence, MacGatewayStore, URL, UserDefaults, [MemoryRecord]) {
         let root = FileManager.default.temporaryDirectory
@@ -20,7 +21,7 @@ final class IOSMemorySyncTests: XCTestCase {
         let originalRecords = IosMemoryFactory.shared.snapshotRecords()
         IosMemoryFactory.shared.replaceAll(records: [])
 
-        let persistence = IOSMemoryPersistence(fileURL: fileURL)
+        let persistence = IOSMemoryPersistence(fileURL: fileURL, asyncDebouncedWrites: asyncDebouncedWrites)
         persistence.load()
 
         let suite = "IOSMemorySyncTests.\(UUID().uuidString)"
@@ -241,7 +242,7 @@ final class IOSMemorySyncTests: XCTestCase {
     }
 
     func testFailedPageWriteKeepsCursorForRetry() async throws {
-        let (persistence, store, root, _, originalRecords) = try makeIsolatedContext { request, _ in
+        let (persistence, store, root, _, originalRecords) = try makeIsolatedContext(asyncDebouncedWrites: true) { request, _ in
             let item = IOSCloudSyncMemory(uid: "disk-test", rev: 12, scope: "core", kind: "note", content: "磁盘恢复后可读")
             let page = IOSCloudMemoryChangesResponse(items: [item], nextRev: 12, hasMore: false)
             return Self.httpResponse(url: try XCTUnwrap(request.url), status: 200, body: try JSONEncoder().encode(page))
@@ -258,8 +259,9 @@ final class IOSMemorySyncTests: XCTestCase {
         try FileManager.default.removeItem(at: file)
         await store.syncCloudMemoryIfNeeded(trigger: .manualRefresh, observedRev: nil, persistence: persistence)
         XCTAssertEqual(store.cloudMemoryCursor(), 12)
-        persistence.load()
-        XCTAssertEqual(persistence.records.first?.content, "磁盘恢复后可读")
+        let reopened = IOSMemoryPersistence(fileURL: file)
+        reopened.load()
+        XCTAssertEqual(reopened.records.first?.content, "磁盘恢复后可读")
     }
 
     func testDuplicateConflictLocalOnlySensitiveTombstoneAndResetRequired() async throws {

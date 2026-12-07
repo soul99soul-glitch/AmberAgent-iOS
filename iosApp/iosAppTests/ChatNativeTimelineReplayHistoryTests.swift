@@ -223,6 +223,9 @@ final class ChatNativeTimelineReplayHistoryTests: ChatNativeTimelineReplayTestCa
     }
 
     func testConversationEntryAnchorsToBottom() {
+        var delayBackfill = true
+        NativeChatTimelineView.shouldDeferProgressiveHistoryBackfillForTesting = { delayBackfill }
+        defer { NativeChatTimelineView.shouldDeferProgressiveHistoryBackfillForTesting = nil }
         let fixture = makeFixture()
         defer { fixture.tearDown() }
 
@@ -244,15 +247,22 @@ final class ChatNativeTimelineReplayHistoryTests: ChatNativeTimelineReplayTestCa
             )
         }
         XCTAssertTrue(viewport.isContentScrollable, "225 轮对话必须可滚动")
-        XCTAssertEqual(fixture.model.requestedVariantIndices, Set(390..<450),
-                       "从空页加载长会话的第一帧也只能构建最后60条，并保留绝对索引")
+        XCTAssertEqual(fixture.model.requestedVariantIndices, Set(438..<450),
+                       "从空页进入时首帧只构建最后 12 条，并保留绝对索引")
         XCTAssertTrue(viewport.isAtBottom, "进入长会话必须锚定到底部(入场重试梯)")
         XCTAssertFalse(viewport.followPaused)
         XCTAssertFalse(viewport.showScrollToBottom)
+        delayBackfill = false
+        XCTAssertTrue(pumpUntil(timeout: 4) {
+            fixture.model.requestedVariantIndices == Set(390..<450) && fixture.model.latestViewport.isAtBottom
+        }, "补齐 60 条后仍须保持贴底")
     }
 
     func testConversationAndBranchSwitchDoNotRenderPreviousHistoryWindow() {
         for reason in [ChatMessageUpdateReason.conversationSwitch, .branchChange] {
+            var delayBackfill = true
+            NativeChatTimelineView.shouldDeferProgressiveHistoryBackfillForTesting = { delayBackfill }
+            defer { NativeChatTimelineView.shouldDeferProgressiveHistoryBackfillForTesting = nil }
             let fixture = makeFixture { $0.messages = longConversation(turns: 2) }
             defer { fixture.tearDown() }
             pump(seconds: 0.1)
@@ -262,8 +272,12 @@ final class ChatNativeTimelineReplayHistoryTests: ChatNativeTimelineReplayTestCa
             XCTAssertTrue(pumpUntil(timeout: 4) {
                 fixture.model.requestedVariantIndices.contains(449)
             })
-            XCTAssertEqual(fixture.model.requestedVariantIndices, Set(390..<450),
+            XCTAssertEqual(fixture.model.requestedVariantIndices, Set(438..<450),
                            "切换或分支变更的第一帧不能沿用上一段短会话的窗口")
+            delayBackfill = false
+            XCTAssertTrue(pumpUntil(timeout: 4) {
+                fixture.model.requestedVariantIndices == Set(390..<450)
+            }, "切换后仍须补齐正确会话的 60 条历史")
         }
     }
 

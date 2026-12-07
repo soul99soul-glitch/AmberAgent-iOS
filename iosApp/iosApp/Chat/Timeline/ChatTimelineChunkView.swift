@@ -18,6 +18,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
     let presentationSignature: Int
     let firstEntryID: String?
     let historyLoadTriggerID: String?
+    let tracksInitialHistoryPosition: Bool
     let historyBoundaryIDs: Set<String>
     let activity: ChatTimelineActivity?
     let hasActivityAnchor: Bool
@@ -31,6 +32,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
         ChatRenderProbe.record("chunk-compare", id: lhs.chunk.id)
         return lhs.chunk.signature == rhs.chunk.signature &&
             lhs.presentationSignature == rhs.presentationSignature &&
+            lhs.tracksInitialHistoryPosition == rhs.tracksInitialHistoryPosition &&
             lhs.activity == rhs.activity &&
             lhs.delegatedAfterEntry == rhs.delegatedAfterEntry &&
             lhs.hasActivityAnchor == rhs.hasActivityAnchor
@@ -123,11 +125,12 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                             .frame(height: 0)
                             .id("history-boundary-" + entry.id)
                             .accessibilityHidden(true)
-                            .onGeometryChange(for: CGFloat?.self) { proxy in
+                            .onGeometryChange(for: CGFloat?.self) { [tracksInitialHistoryPosition] proxy in
                                 guard observesHistoryBoundary,
                                       let viewport = proxy.bounds(of: .scrollView),
                                       viewport.height > 0 else { return nil }
                                 let relativeTop = -viewport.minY / viewport.height
+                                if tracksInitialHistoryPosition { return relativeTop }
                                 return relativeTop < 0 ? -1 : relativeTop
                             } action: { previous, current in
                                 guard observesHistoryBoundary else { return }
@@ -182,6 +185,7 @@ struct ChatTimelineActiveChunkHost<EntryContent: View, DelegatedContent: View>: 
     let basePresentationSignature: Int
     let firstEntryID: String?
     let historyLoadTriggerID: String?
+    let tracksInitialHistoryPosition: Bool
     let historyBoundaryIDs: Set<String>
     let contextCompactState: ChatContextCompactState
     let callbacks: ChatTimelineChunkCallbacks
@@ -207,6 +211,7 @@ struct ChatTimelineActiveChunkHost<EntryContent: View, DelegatedContent: View>: 
             presentationSignature: effectivePresentationSignature,
             firstEntryID: firstEntryID,
             historyLoadTriggerID: historyLoadTriggerID,
+            tracksInitialHistoryPosition: tracksInitialHistoryPosition,
             historyBoundaryIDs: historyBoundaryIDs,
             activity: chunkActivity,
             hasActivityAnchor: hasActivityAnchor,
@@ -230,6 +235,7 @@ struct ChatTimelineHistorySectionActivityHost<EntryContent: View, DelegatedConte
     let observesActivitySource: Bool
     let firstEntryID: String?
     let historyLoadTriggerID: String?
+    let tracksInitialHistoryPosition: Bool
     let historyBoundaryIDs: Set<String>
     let hasActivityAnchor: Bool
     let contextCompactState: ChatContextCompactState
@@ -261,6 +267,7 @@ struct ChatTimelineHistorySectionActivityHost<EntryContent: View, DelegatedConte
             tracksSectionInvalidation: tracksSectionInvalidation,
             firstEntryID: firstEntryID,
             historyLoadTriggerID: historyLoadTriggerID,
+            tracksInitialHistoryPosition: tracksInitialHistoryPosition,
             historyBoundaryIDs: historyBoundaryIDs,
             activity: historyActivity,
             hasActivityAnchor: hasActivityAnchor,
@@ -286,6 +293,7 @@ struct ChatTimelineHistorySectionView<EntryContent: View, DelegatedContent: View
     let tracksSectionInvalidation: Bool
     let firstEntryID: String?
     let historyLoadTriggerID: String?
+    let tracksInitialHistoryPosition: Bool
     let historyBoundaryIDs: Set<String>
     let activity: ChatTimelineActivity?
     let hasActivityAnchor: Bool
@@ -298,6 +306,7 @@ struct ChatTimelineHistorySectionView<EntryContent: View, DelegatedContent: View
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.sectionSignature == rhs.sectionSignature &&
+            lhs.tracksInitialHistoryPosition == rhs.tracksInitialHistoryPosition &&
             lhs.activity == rhs.activity &&
             lhs.hasActivityAnchor == rhs.hasActivityAnchor &&
             lhs.delegatedAfterEntry == rhs.delegatedAfterEntry
@@ -320,6 +329,7 @@ struct ChatTimelineHistorySectionView<EntryContent: View, DelegatedContent: View
                         presentationSignature: presentationSignatureForChunk(chunk),
                         firstEntryID: firstEntryID,
                         historyLoadTriggerID: historyLoadTriggerID,
+                        tracksInitialHistoryPosition: tracksInitialHistoryPosition,
                         historyBoundaryIDs: historyBoundaryIDs,
                         activity: chunkActivity,
                         hasActivityAnchor: hasActivityAnchor,

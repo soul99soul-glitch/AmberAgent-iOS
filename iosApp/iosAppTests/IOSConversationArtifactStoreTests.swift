@@ -30,7 +30,7 @@ final class IOSConversationArtifactStoreTests: XCTestCase {
         XCTAssertEqual(afterUnpin.adoptedVersionID(for: "conversation-a", path: "docs/plan.md"), "version-2")
     }
 
-    func testRemoveConversationClearsOnlyItsStoredData() throws {
+    func testRemoveConversationClearsOnlyItsStoredData() async throws {
         let (fileURL, directory) = makeStoreURL()
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = IOSConversationArtifactStore(fileURL: fileURL)
@@ -40,7 +40,9 @@ final class IOSConversationArtifactStoreTests: XCTestCase {
         try store.pin(first, for: "conversation-a")
         try store.pin(second, for: "conversation-b")
         try store.adopt(versionID: "v1", path: "notes.md", for: "conversation-a")
-        try store.removeConversation("conversation-a")
+        let loadingStore = IOSConversationArtifactStore(fileURL: fileURL, asyncPersistence: true)
+        try await loadingStore.removeConversation("conversation-a")
+        await loadingStore.flush()
 
         let reloaded = IOSConversationArtifactStore(fileURL: fileURL)
         XCTAssertEqual(reloaded.snippets(for: "conversation-a"), [])
@@ -48,7 +50,7 @@ final class IOSConversationArtifactStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.snippets(for: "conversation-b"), [second])
     }
 
-    func testCorruptStoreIsMovedAsideAndStoreStartsEmpty() throws {
+    func testCorruptStoreIsMovedAsideAndStoreStartsEmpty() async throws {
         let (fileURL, directory) = makeStoreURL()
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -66,7 +68,7 @@ final class IOSConversationArtifactStoreTests: XCTestCase {
 
         let snippet = IOSPinnedSnippet(id: "m1", messageID: "m1", turn: 1, text: "text", kind: .message)
         try store.pin(snippet, for: "conversation-a")
-        try store.removeConversation("conversation-b")
+        try await store.removeConversation("conversation-b")
         let reloaded = IOSConversationArtifactStore(fileURL: fileURL)
         XCTAssertNil(reloaded.storageError)
         XCTAssertEqual(reloaded.snippets(for: "conversation-a"), [snippet])

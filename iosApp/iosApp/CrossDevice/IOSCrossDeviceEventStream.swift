@@ -453,6 +453,9 @@ extension MacGatewayStore {
         guard let connection, !Task.isCancelled else { return }
         let streamClient = client
         let generation = crossDeviceEventStreamGeneration
+        await initialPayloadHydrationTask?.value
+        guard !Task.isCancelled, crossDeviceEventStreamGeneration == generation,
+              client === streamClient else { return }
         let isReset = envelope.type == "stream.reset"
         guard isReset || envelope.eventSeq == 0 || envelope.eventSeq > lastCrossDeviceEventSeq else { return }
         let decoder = JSONDecoder()

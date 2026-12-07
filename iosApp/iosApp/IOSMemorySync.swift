@@ -287,6 +287,7 @@ final class IOSCloudMemorySyncCoordinator {
         let gatewayId = connection.gatewayId
         let defaults = gatewayStore.defaults
         guard isMemorySyncEnabled(defaults: defaults, gatewayId: gatewayId) else { return }
+        await persistence.awaitHydrationIfNeeded()
         guard persistence.loadState == .loaded || persistence.loadState == .missing else { return }
 
         // Ensure local writes hook into 3s debounced sync once attached.
@@ -295,6 +296,7 @@ final class IOSCloudMemorySyncCoordinator {
         }
 
         do {
+            try checkConnection(client, store: gatewayStore, gatewayId: gatewayId)
             _ = try persistence.prepareLegacyRecordsForSync()
             _ = try persistence.purgeExpiredTombstones(nowMs: nowMs)
 

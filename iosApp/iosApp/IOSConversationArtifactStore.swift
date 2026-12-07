@@ -120,10 +120,14 @@ final class IOSConversationArtifactStore {
         }
     }
 
-    func flush() async {
+    func awaitHydrationIfNeeded() async {
         if let hydrationTask {
             await hydrationTask.value
         }
+    }
+
+    func flush() async {
+        await awaitHydrationIfNeeded()
         if let task = snapshotFile?.pending {
             await task.value
         }
@@ -251,7 +255,8 @@ final class IOSConversationArtifactStore {
         }
     }
 
-    func removeConversation(_ conversationID: String) throws {
+    func removeConversation(_ conversationID: String) async throws {
+        await awaitHydrationIfNeeded()
         guard state.conversations[conversationID] != nil else { return }
         var next = state
         next.conversations.removeValue(forKey: conversationID)

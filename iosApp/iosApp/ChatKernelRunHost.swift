@@ -266,7 +266,7 @@ final class ChatKernelRunHost {
             crossDeviceRoundtripContinuity: crossDeviceRoundtripContinuity,
             isCurrentRun: { [weak self] in self?.currentRunId == runId },
             onPreparedUpload: { [weak self] provider, effectiveParams, messages in
-                try self?.refreshBackgroundHandoff(
+                try await self?.refreshBackgroundHandoff(
                     runId: runId, providerSetting: provider,
                     params: effectiveParams, uploadMessages: messages
                 )
@@ -790,6 +790,7 @@ final class ChatKernelRunHost {
                 defaultValue: "Generation interrupted by the system."
             )
         }
+        durableResponseSession?.cancelPendingCheckpoint()
         backgroundCoordinator.discardDurableResponse(runId: runId)
         cancelRemoteDurableResponseIfNeeded()
         cancelBaseline = bindings.capturePersistMessagesBaseline(currentConversationIdForRun)
@@ -859,6 +860,10 @@ final class ChatKernelRunHost {
               !didFinalizeTerminal,
               !hasPendingToolApproval,
               durableResponseSession?.requiresRecovery != true else { return false }
+        if durableResponseSession?.hasCheckpointInFlight == true {
+            pendingBackgroundConversationStore = conversationStore
+            return false
+        }
         if detachDurableResponse(runId: runId) { return true }
         if honorKeepAliveLease {
             switch backgroundExecution.executionAssertion(for: runId) {
@@ -926,40 +931,25 @@ final class ChatKernelRunHost {
         return session.provider
     }
 
-    func recordDurableResponseCheckpointAsync(
-        runId: String, responseId: String, sequenceNumber: Int64,
-        requestToken: UUID? = nil
-    ) async {
-        guard currentRunId == runId, cancelCause == nil,
-              let handoff = backgroundHandoff,
-              let session = durableResponseSession,
-              let checkpoint = await session.checkpointAsync(
-                responseId: responseId, sequenceNumber: sequenceNumber, handoff: handoff,
-                requestToken: requestToken
-              ) else { return }
-        guard currentRunId == runId, cancelCause == nil else { return }
-        backgroundHandoff = checkpoint.handoff
-        if checkpoint.isNew, canReportPhoneWorkProgress(runId: runId) {
-            backgroundExecution.advanceProgress(runId)
-        }
-        if pendingBackgroundConversationStore != nil {
-            _ = detachDurableResponse(runId: runId)
-        }
-    }
-
     func recordDurableResponseCheckpoint(
         runId: String, responseId: String, sequenceNumber: Int64,
         requestToken: UUID? = nil
-    ) {
-        guard currentRunId == runId, cancelCause == nil,
+    ) async {
+        guard currentRunId == runId, cancelCause == nil, !didFinalizeTerminal,
               let handoff = backgroundHandoff,
               let session = durableResponseSession,
-              let checkpoint = session.checkpoint(
+              let checkpoint = await session.checkpoint(
                 responseId: responseId, sequenceNumber: sequenceNumber, handoff: handoff,
                 requestToken: requestToken
-              ) else { return }
-        backgroundHandoff = checkpoint.handoff
-        if checkpoint.isNew, canReportPhoneWorkProgress(runId: runId) {
+              ), let sequence = checkpoint.responseSequenceNumber else { return }
+        guard currentRunId == runId, cancelCause == nil, !didFinalizeTerminal,
+              durableResponseSession === session else { return }
+        if let requestToken, !session.provider.isCurrentRequest(requestToken) { return }
+        let previousSequence = backgroundHandoff?.responseId == responseId
+            ? backgroundHandoff?.responseSequenceNumber : nil
+        if let previousSequence, sequence < previousSequence { return }
+        backgroundHandoff = checkpoint
+        if previousSequence != sequence, canReportPhoneWorkProgress(runId: runId) {
             backgroundExecution.advanceProgress(runId)
         }
         if pendingBackgroundConversationStore != nil {
@@ -967,8 +957,15 @@ final class ChatKernelRunHost {
         }
     }
 
-    func handleDurableDisconnect(runId: String, message: String, requestToken: UUID? = nil) {
-        guard currentRunId == runId, cancelCause == nil else { return }
+    func handleDurableDisconnect(
+        runId: String, message: String, requestToken: UUID? = nil,
+        checkpoint: ChatKernelDurableTextProvider.ResponseCursor
+    ) async {
+        await recordDurableResponseCheckpoint(
+            runId: runId, responseId: checkpoint.responseId,
+            sequenceNumber: checkpoint.sequenceNumber, requestToken: requestToken
+        )
+        guard currentRunId == runId, cancelCause == nil, !didFinalizeTerminal else { return }
         if let requestToken, durableResponseSession?.provider.isCurrentRequest(requestToken) != true { return }
         if !detachDurableResponse(runId: runId) {
             durableResponseSession?.provider.failLocalStream(message: message)
@@ -1283,10 +1280,12 @@ final class ChatKernelRunHost {
         }
         callbacks.onAssistantTurnCompleted = { [weak self] messages in
             guard let self, self.currentRunId == runId, self.cancelCause == nil else { return false }
-            guard let session = self.durableResponseSession, session.hasPersistedOwner,
+            guard let session = self.durableResponseSession,
+                  session.hasPersistedOwner || session.hasCheckpointInFlight,
                   let handoff = self.backgroundHandoff else { return true }
             let continuation = ChatRunBackgroundHandoffBuilder.continuingAfterResponse(handoff, messages: messages)
-            guard session.persistContinuation(continuation) else { return false }
+            guard await session.persistContinuation(continuation),
+                  self.currentRunId == runId, self.cancelCause == nil, !self.didFinalizeTerminal else { return false }
             self.backgroundHandoff = continuation
             return true
         }
@@ -1443,7 +1442,7 @@ final class ChatKernelRunHost {
     private func refreshBackgroundHandoff(
         runId: String, providerSetting: ProviderSetting,
         params: TextGenerationParams, uploadMessages: [UIMessage]
-    ) throws {
+    ) async throws {
         guard currentRunId == runId, let conversationId = currentConversationIdForRun else {
             backgroundHandoff = nil
             return
@@ -1458,10 +1457,11 @@ final class ChatKernelRunHost {
             generativeUiRequirement: uploadPreparation?.requirement ?? .none,
             generativeUiFallbackAttempted: uploadPreparation?.fallbackAttempted ?? false
         )
-        guard durableResponseSession?.persistContinuation(preparedHandoff) != false else {
+        guard await durableResponseSession?.persistContinuation(preparedHandoff) != false else {
             throw NSError(domain: "AmberAgent.ChatCheckpoint", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "无法保存下一轮恢复信息，生成已暂停，请重试。"])
         }
+        guard currentRunId == runId, cancelCause == nil, !didFinalizeTerminal else { throw CancellationError() }
         backgroundHandoff = preparedHandoff
     }
 
@@ -1556,6 +1556,7 @@ final class ChatKernelRunHost {
         ChatPerfTrace.event("RunTerminal")
         let runConversationId = currentConversationIdForRun
         if terminalStatus != .recoveryPending || durableResponseSession?.hasPersistedOwner != true {
+            durableResponseSession?.cancelPendingCheckpoint()
             backgroundCoordinator.discardDurableResponse(runId: runId)
         }
         if terminalEvent == .generationCompleted {

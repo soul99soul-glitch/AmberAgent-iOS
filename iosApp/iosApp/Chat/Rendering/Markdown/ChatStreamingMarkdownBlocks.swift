@@ -124,8 +124,7 @@ final class ChatStreamingMarkdownBlockController: ObservableObject {
     private var frozenPrefixBlocks: [ChatStreamingMarkdownBlock] = []
     private var frozenTailBlockID: String?
     private var frozenTailStartUTF8Offset: Int = 0
-    private var frozenPrefixHeadCheckpoint: [UInt8] = []
-    private var frozenPrefixTailCheckpoint: [UInt8] = []
+    private var frozenPrefixSource: String?
     private var tailTableDetector = ChatStreamingTableDetectionState()
     private var pendingParse: (text: String, includeTrailingPartialTableRow: Bool)?
     private var parseTask: Task<Void, Never>?
@@ -283,11 +282,7 @@ final class ChatStreamingMarkdownBlockController: ObservableObject {
         frozenPrefixBlocks = Array(blocks.dropLast())
         frozenTailBlockID = last.id
         frozenTailStartUTF8Offset = startOffset
-        let headLen = min(startOffset, 16)
-        let tailLen = min(startOffset, 32)
-        frozenPrefixHeadCheckpoint = Array(utf8.prefix(headLen))
-        let tailCheckpointStart = utf8.index(boundaryIndex, offsetBy: -tailLen)
-        frozenPrefixTailCheckpoint = Array(utf8[tailCheckpointStart..<boundaryIndex])
+        frozenPrefixSource = source
         tailTableDetector = ChatStreamingTableDetectionState(text: tailContent)
     }
 
@@ -295,36 +290,21 @@ final class ChatStreamingMarkdownBlockController: ObservableObject {
         frozenPrefixBlocks.removeAll(keepingCapacity: true)
         frozenTailBlockID = nil
         frozenTailStartUTF8Offset = 0
-        frozenPrefixHeadCheckpoint.removeAll(keepingCapacity: true)
-        frozenPrefixTailCheckpoint.removeAll(keepingCapacity: true)
+        frozenPrefixSource = nil
         tailTableDetector = ChatStreamingTableDetectionState()
     }
 
     private func tryIncrementalTrailingTextUpdate(for text: String) -> [ChatStreamingMarkdownBlock]? {
         guard let tailBlockID = frozenTailBlockID,
-              !frozenPrefixBlocks.isEmpty,
-              frozenTailStartUTF8Offset > 0 else {
+              let frozenPrefixSource else {
+            return nil
+        }
+        guard ChatStreamingSourcePrefix.matches(frozenPrefixSource, in: text, count: frozenTailStartUTF8Offset) else {
+            resetFrozenPrefixBoundary()
             return nil
         }
         let utf8 = text.utf8
-        guard utf8.count >= frozenTailStartUTF8Offset else {
-            resetFrozenPrefixBoundary()
-            return nil
-        }
-        let headLen = frozenPrefixHeadCheckpoint.count
-        if headLen > 0, !utf8.prefix(headLen).elementsEqual(frozenPrefixHeadCheckpoint) {
-            resetFrozenPrefixBoundary()
-            return nil
-        }
         let boundaryIndex = utf8.index(utf8.startIndex, offsetBy: frozenTailStartUTF8Offset)
-        let tailLen = frozenPrefixTailCheckpoint.count
-        if tailLen > 0 {
-            let checkStart = utf8.index(boundaryIndex, offsetBy: -tailLen)
-            if !utf8[checkStart..<boundaryIndex].elementsEqual(frozenPrefixTailCheckpoint) {
-                resetFrozenPrefixBoundary()
-                return nil
-            }
-        }
         let tailSlice = text[boundaryIndex...]
         guard !tailSlice.utf8.contains(0x0D) else { return nil }
         let tailText = String(tailSlice)

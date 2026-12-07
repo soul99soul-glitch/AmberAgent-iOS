@@ -1,11 +1,12 @@
 @preconcurrency import BackgroundTasks
+import Darwin
 import Foundation
 import OSLog
 import UIKit
 @preconcurrency import Shared
 
-/// Serial background actor that encodes and atomically writes durable chat handoff payloads
-/// completely off `@MainActor`, with per-request generation fencing and latest-wins coalescing.
+/// Encodes and writes a durable handoff to a staging file off `@MainActor`.
+/// The coordinator decides whether the staged payload still owns the final file.
 actor IOSChatBackgroundPayloadWriter {
     struct EncodableSnapshot: @unchecked Sendable {
         let runId: String
@@ -94,114 +95,22 @@ actor IOSChatBackgroundPayloadWriter {
         }
     }
 
-    private var latestGenerationByRequestId: [String: UInt64] = [:]
-    private var scheduledTasksByRequestId: [String: Task<Void, Never>] = [:]
-    private(set) var completedWriteCount: Int = 0
-    private(set) var coalescedSkipCount: Int = 0
+#if DEBUG
+    private(set) var completedWriteCount = 0
     private(set) var lastWriteRanOnMainThread: Bool?
+#endif
 
-    func persistNow(
-        snapshot: EncodableSnapshot,
-        requestId: String,
-        generation: UInt64,
-        directory: URL,
-        url: URL
-    ) throws {
-        scheduledTasksByRequestId.removeValue(forKey: requestId)?.cancel()
-        latestGenerationByRequestId[requestId] = max(latestGenerationByRequestId[requestId] ?? 0, generation)
-        guard latestGenerationByRequestId[requestId] == generation else {
-            coalescedSkipCount += 1
-            return
-        }
+    func stage(snapshot: EncodableSnapshot, at stagedURL: URL) throws {
+#if DEBUG
         lastWriteRanOnMainThread = Thread.isMainThread
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let json = snapshot.encodeJSON()
-        guard latestGenerationByRequestId[requestId] == generation else {
-            coalescedSkipCount += 1
-            return
-        }
-        try Data(json.utf8).write(to: url, options: [.atomic])
+#endif
+        try FileManager.default.createDirectory(
+            at: stagedURL.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try Data(snapshot.encodeJSON().utf8).write(to: stagedURL, options: [.atomic])
+#if DEBUG
         completedWriteCount += 1
-    }
-
-    func enqueueCoalesced(
-        snapshot: EncodableSnapshot,
-        requestId: String,
-        generation: UInt64,
-        directory: URL,
-        url: URL,
-        debounceMs: UInt64,
-        onFinished: @escaping @Sendable (UInt64, Error?) -> Void
-    ) {
-        if let existing = scheduledTasksByRequestId.removeValue(forKey: requestId) {
-            existing.cancel()
-            coalescedSkipCount += 1
-        }
-        latestGenerationByRequestId[requestId] = max(latestGenerationByRequestId[requestId] ?? 0, generation)
-        let expectedGen = latestGenerationByRequestId[requestId] ?? generation
-        guard expectedGen == generation else {
-            coalescedSkipCount += 1
-            onFinished(generation, nil)
-            return
-        }
-        scheduledTasksByRequestId[requestId] = Task(priority: .utility) { [weak self] in
-            if debounceMs > 0 {
-                try? await Task.sleep(for: .milliseconds(debounceMs))
-            }
-            guard !Task.isCancelled, let self else { return }
-            await self.performCoalescedWrite(
-                snapshot: snapshot,
-                requestId: requestId,
-                generation: generation,
-                directory: directory,
-                url: url,
-                onFinished: onFinished
-            )
-        }
-    }
-
-    private func performCoalescedWrite(
-        snapshot: EncodableSnapshot,
-        requestId: String,
-        generation: UInt64,
-        directory: URL,
-        url: URL,
-        onFinished: @escaping @Sendable (UInt64, Error?) -> Void
-    ) {
-        guard latestGenerationByRequestId[requestId] == generation else {
-            coalescedSkipCount += 1
-            return
-        }
-        do {
-            lastWriteRanOnMainThread = Thread.isMainThread
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let json = snapshot.encodeJSON()
-            guard latestGenerationByRequestId[requestId] == generation else {
-                coalescedSkipCount += 1
-                return
-            }
-            try Data(json.utf8).write(to: url, options: [.atomic])
-            completedWriteCount += 1
-            scheduledTasksByRequestId.removeValue(forKey: requestId)
-            onFinished(generation, nil)
-        } catch {
-            scheduledTasksByRequestId.removeValue(forKey: requestId)
-            onFinished(generation, error)
-        }
-    }
-
-    func cancelAndRemove(requestId: String, generation: UInt64, url: URL?) {
-        scheduledTasksByRequestId.removeValue(forKey: requestId)?.cancel()
-        latestGenerationByRequestId[requestId] = max(latestGenerationByRequestId[requestId] ?? 0, generation)
-        if let url {
-            try? FileManager.default.removeItem(at: url)
-        }
-    }
-
-    func flush(requestId: String) async {
-        if let task = scheduledTasksByRequestId[requestId] {
-            await task.value
-        }
+#endif
     }
 }
 
@@ -212,83 +121,37 @@ extension IOSChatBackgroundGenerationCoordinator {
         if let override = persistHandoffOverrideForTesting { try override(handoff, requestId); return }
 #endif
         let snapshot = IOSChatBackgroundPayloadWriter.EncodableSnapshot(handoff: handoff)
-        let json = snapshot.encodeJSON()
-        let directory = try jobsDirectory()
-        let url = payloadURL(for: requestId, in: directory)
-        pendingPayloadGeneration &+= 1
-        let gen = pendingPayloadGeneration
-        pendingPayloadSnapshots.removeValue(forKey: requestId)
-        try Data(json.utf8).write(to: url, options: [.atomic])
-        Task(priority: .utility) { [payloadWriter] in
-            await payloadWriter.cancelAndRemove(requestId: requestId, generation: gen, url: nil)
-        }
+        let url = payloadURL(for: requestId, in: try jobsDirectory())
+        try Data(snapshot.encodeJSON().utf8).write(to: url, options: [.atomic])
+        pendingPayloadWrites.removeValue(forKey: requestId)
     }
 
-    /// Encodes and atomically writes the durable handoff payload completely off `@MainActor`.
     func persistAsync(handoff: IOSChatBackgroundHandoff, requestId: String) async throws {
+        let directory = resolvedJobsDirectoryURL()
+        let url = payloadURL(for: requestId, in: directory)
+        let writeID = UUID()
+        let stagedURL = directory.appendingPathComponent(".\(writeID.uuidString).tmp")
+        pendingPayloadWrites[requestId] = writeID
+        defer {
+            if pendingPayloadWrites[requestId] == writeID {
+                pendingPayloadWrites.removeValue(forKey: requestId)
+            }
+            try? FileManager.default.removeItem(at: stagedURL)
+        }
+        let snapshot = IOSChatBackgroundPayloadWriter.EncodableSnapshot(handoff: handoff)
+        try Task.checkCancellation()
 #if DEBUG
         if let override = persistHandoffOverrideForTesting { try override(handoff, requestId); return }
 #endif
-        let directory = resolvedJobsDirectoryURL()
-        let url = payloadURL(for: requestId, in: directory)
-        pendingPayloadGeneration &+= 1
-        let generation = pendingPayloadGeneration
-        pendingPayloadSnapshots[requestId] = (generation: generation, handoff: handoff)
-        let snapshot = IOSChatBackgroundPayloadWriter.EncodableSnapshot(handoff: handoff)
-        do {
-            try await payloadWriter.persistNow(
-                snapshot: snapshot,
-                requestId: requestId,
-                generation: generation,
-                directory: directory,
-                url: url
-            )
-            if pendingPayloadSnapshots[requestId]?.generation == generation {
-                pendingPayloadSnapshots.removeValue(forKey: requestId)
-            }
-        } catch {
-            if pendingPayloadSnapshots[requestId]?.generation == generation {
-                pendingPayloadSnapshots.removeValue(forKey: requestId)
-            }
-            throw error
-        }
-    }
-
-    /// Schedules a coalesced off-`@MainActor` encode & atomic write, preserving immediate
-    /// in-memory visibility for `loadHandoff(requestId:)` until the background write completes.
-    func enqueueOffMainActorPersist(
-        handoff: IOSChatBackgroundHandoff,
-        requestId: String,
-        debounceMs: UInt64 = 40,
-        onFailure: (@MainActor (Error) -> Void)? = nil
-    ) {
-        let directory = resolvedJobsDirectoryURL()
-        let url = payloadURL(for: requestId, in: directory)
-        pendingPayloadGeneration &+= 1
-        let generation = pendingPayloadGeneration
-        pendingPayloadSnapshots[requestId] = (generation: generation, handoff: handoff)
-        let snapshot = IOSChatBackgroundPayloadWriter.EncodableSnapshot(handoff: handoff)
-        let writer = payloadWriter
-        Task(priority: .utility) { [weak self] in
-            await writer.enqueueCoalesced(
-                snapshot: snapshot,
-                requestId: requestId,
-                generation: generation,
-                directory: directory,
-                url: url,
-                debounceMs: debounceMs
-            ) { [weak self] completedGen, error in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.pendingPayloadSnapshots[requestId]?.generation == completedGen {
-                        self.pendingPayloadSnapshots.removeValue(forKey: requestId)
-                    }
-                    if let error {
-                        NSLog("[AmberChatBG] Off-MainActor checkpoint persist failed for \(requestId): \(error)")
-                        onFailure?(error)
-                    }
-                }
-            }
+        try await payloadWriter.stage(snapshot: snapshot, at: stagedURL)
+#if DEBUG
+        try await beforePayloadCommitForTesting?(handoff)
+#endif
+        try Task.checkCancellation()
+        // Publish on the owner so terminal cleanup or a newer write can invalidate the stage.
+        guard pendingPayloadWrites[requestId] == writeID else { throw CancellationError() }
+        guard rename(stagedURL.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 
@@ -330,9 +193,6 @@ extension IOSChatBackgroundGenerationCoordinator {
     }
 
     func loadHandoff(requestId: String) -> IOSChatBackgroundHandoff? {
-        if let staged = pendingPayloadSnapshots[requestId]?.handoff {
-            return staged
-        }
         do {
             let url = payloadURL(for: requestId, in: try jobsDirectory())
             let data = try Data(contentsOf: url)
@@ -405,14 +265,9 @@ extension IOSChatBackgroundGenerationCoordinator {
     }
 
     func removePayload(requestId: String) {
-        pendingPayloadGeneration &+= 1
-        let generation = pendingPayloadGeneration
-        pendingPayloadSnapshots.removeValue(forKey: requestId)
+        pendingPayloadWrites.removeValue(forKey: requestId)
         let url = payloadURL(for: requestId, in: resolvedJobsDirectoryURL())
         try? FileManager.default.removeItem(at: url)
-        Task(priority: .utility) { [payloadWriter] in
-            await payloadWriter.cancelAndRemove(requestId: requestId, generation: generation, url: url)
-        }
     }
 
     /// Persisted values are untrusted after a crash or version change. An

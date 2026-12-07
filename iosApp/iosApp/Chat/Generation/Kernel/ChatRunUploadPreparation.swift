@@ -22,7 +22,7 @@ final class ChatRunUploadPreparation {
     let crossDeviceRoundtripSystemPrompt: String?
     let crossDeviceRoundtripContinuity: PendingCrossDeviceContinuityContext?
     let isCurrentRun: () -> Bool
-    let onPreparedUpload: (ProviderSetting, TextGenerationParams, [UIMessage]) throws -> Void
+    let onPreparedUpload: @MainActor (ProviderSetting, TextGenerationParams, [UIMessage]) async throws -> Void
     var requirement: IOSGenerativeUiRequirement = .none
     var fallbackAttempted = false
     var retryIssue: String?
@@ -43,7 +43,7 @@ final class ChatRunUploadPreparation {
         crossDeviceRoundtripSystemPrompt: String? = nil,
         crossDeviceRoundtripContinuity: PendingCrossDeviceContinuityContext? = nil,
         isCurrentRun: @escaping () -> Bool,
-        onPreparedUpload: @escaping (ProviderSetting, TextGenerationParams, [UIMessage]) throws -> Void
+        onPreparedUpload: @escaping @MainActor (ProviderSetting, TextGenerationParams, [UIMessage]) async throws -> Void
     ) {
         self.runId = runId
         self.conversationId = conversationId
@@ -369,7 +369,7 @@ final class ChatRunUploadPreparation {
             : ChatRuntimeContextBuilder.coalescingSystemMessages(finalizedUploadMessages)
         // 召回标记(P2-b):不 force,去抖生效(CG-C :2049-2050)。
         bindings.recordMemoryUsage(selectedMemoryIds, false)
-        try onPreparedUpload(provider, effectiveParams, finalUploadMessages)
+        try await onPreparedUpload(provider, effectiveParams, finalUploadMessages)
         completedFastFirstUpload = true
         return finalUploadMessages
     }
@@ -422,7 +422,11 @@ final class ChatRunUploadPreparation {
         let box = WaitBox()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                guard box.install(continuation), !Task.isCancelled else {
+                guard box.install(continuation) else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                guard !Task.isCancelled else {
                     box.resumeCancelled()
                     return
                 }

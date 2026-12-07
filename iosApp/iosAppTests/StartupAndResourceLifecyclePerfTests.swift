@@ -537,7 +537,7 @@ final class StartupAndResourceLifecyclePerfTests: XCTestCase {
         XCTAssertTrue(notesWallSource.contains("reduceMotionOverride: true"))
     }
 
-    func testDurableCheckpointRunsOffMainActorDeduplicatesBaselineAndCoalescesWrites() async throws {
+    func testDurableCheckpointRunsOffMainActorAndDeduplicatesBaseline() async throws {
         let runId = "w5-ckpt-\(UUID().uuidString)"
         let requestId = "app.amber.ios.chat.\(runId)"
         let provider = ProviderSetting.OpenAI(
@@ -617,18 +617,8 @@ final class StartupAndResourceLifecyclePerfTests: XCTestCase {
         let ranOnMain = await coordinator.payloadWriter.lastWriteRanOnMainThread
         XCTAssertEqual(ranOnMain, false, "Durable checkpoint JSON encode & atomic write must execute off MainActor")
 
-        // Verify coalescing of rapid back-to-back checkpoint updates.
-        for seq in Int64(2)...Int64(6) {
-            var next = handoff
-            next.responseSequenceNumber = seq
-            coordinator.enqueueOffMainActorPersist(handoff: next, requestId: requestId, debounceMs: 80)
-        }
-        // Staged snapshot is immediately visible without blocking MainActor.
-        XCTAssertEqual(coordinator.loadHandoff(requestId: requestId)?.responseSequenceNumber, 6)
-        try? await Task.sleep(for: .milliseconds(200))
-        await coordinator.payloadWriter.flush(requestId: requestId)
-        let skipped = await coordinator.payloadWriter.coalescedSkipCount
-        XCTAssertGreaterThanOrEqual(skipped, 3, "Rapid burst checkpoints must coalesce and skip intermediate encodes")
+        let writes = await coordinator.payloadWriter.completedWriteCount
+        XCTAssertEqual(writes, 1)
     }
 
     func testSSEConsumesHeartbeatsOffMainActorAndDisablesScopedPollingWhenConnectedOrLocal() async throws {

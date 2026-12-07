@@ -1663,7 +1663,7 @@ final class IOSMemoryPersistence {
         }
 
         do {
-            try writeRecordsToDisk(snapshot, metaById: nextMeta, tombstones: nextTombstones)
+            try writeRecordsToDisk(snapshot, metaById: nextMeta, tombstones: nextTombstones, allowsDebounce: true)
             syncMetaById = nextMeta
             tombstones = nextTombstones
             records = snapshot
@@ -1694,14 +1694,15 @@ final class IOSMemoryPersistence {
     private func writeRecordsToDisk(
         _ snapshot: [MemoryRecord],
         metaById: [Int32: IOSMemorySyncMeta],
-        tombstones: [IOSMemoryTombstone]
+        tombstones: [IOSMemoryTombstone],
+        allowsDebounce: Bool = false
     ) throws {
         var persisted = snapshot.map { record -> PersistedMemoryRecord in
             let meta = metaById[record.id]
             return PersistedMemoryRecord.from(record, meta: meta)
         }
         persisted.append(contentsOf: tombstones.map { PersistedMemoryRecord.fromTombstone($0) })
-        if asyncDebouncedWrites, let recordsSnapshotFile {
+        if allowsDebounce, let recordsSnapshotFile {
             pendingPersistedRecords = persisted
             let payload = persisted
             recordsSnapshotFile.schedule(encode: {
@@ -1717,6 +1718,10 @@ final class IOSMemoryPersistence {
         )
         let data = try encoder.encode(persisted)
         try data.write(to: fileURL, options: [.atomic])
+        // Cloud sync can now send these records or advance its cursor. A queued local
+        // snapshot from before this commit must never replace the committed state.
+        recordsSnapshotFile?.cancel()
+        pendingPersistedRecords = nil
     }
 
     // MARK: - C-MEM-V1 Sync Storage Helpers (Invariant I2: fromSync never sets dirty or emits onLocalSyncableMutation)

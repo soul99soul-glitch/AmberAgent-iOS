@@ -280,11 +280,14 @@ final class IOSIntelligentUIStateStore {
         commit()
     }
 
-    func removeConversation(_ conversationID: String) {
-        removeConversations([conversationID])
+    func removeConversation(_ conversationID: String) async {
+        await removeConversations([conversationID])
     }
 
-    func removeConversations(_ conversationIDs: Set<String>) {
+    func removeConversations(_ conversationIDs: Set<String>) async {
+        if let hydrationTask {
+            await hydrationTask.value
+        }
         let nextDrafts = drafts.filter { !conversationIDs.contains($0.key.conversationID) }
         let nextActive = activeSources.filter { !conversationIDs.contains($0.key) }
         guard nextDrafts != drafts || nextActive != activeSources else { return }

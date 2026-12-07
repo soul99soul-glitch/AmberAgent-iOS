@@ -73,13 +73,7 @@ enum IOSWakeTaskPresentation {
     }
 
     static func meaningfulSummary(for task: IOSWakeTask) -> String? {
-        if let checkSummary = cleanedMeaningfulText(task.lastCheckSummary) {
-            return checkSummary
-        }
-        if let message = cleanedMeaningfulText(task.lastMessage), message != task.lastCheckSummary?.trimmingCharacters(in: .whitespacesAndNewlines) {
-            return message
-        }
-        return nil
+        cleanedMeaningfulText(task.lastMessage) ?? cleanedMeaningfulText(task.lastCheckSummary)
     }
 
     private static func cleanedMeaningfulText(_ raw: String?) -> String? {
@@ -140,7 +134,7 @@ struct IOSWakeTasksSection: View {
     }
 
     private var dangerColor: Color {
-        colorScheme == .dark ? MacDelegationSemanticInk.danger : AmberTheme.accentRed
+        MacDelegationSemanticInk.danger
     }
 
     var body: some View {
@@ -238,7 +232,7 @@ struct IOSWakeTasksSection: View {
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
             }
-            .foregroundStyle(AmberTheme.accent)
+            .foregroundStyle(AmberTheme.foreground)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(AmberTheme.accentTint, in: Capsule(style: .continuous))
@@ -519,7 +513,7 @@ struct IOSWakeTasksSection: View {
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
             }
-            .foregroundStyle(AmberTheme.accent)
+            .foregroundStyle(AmberTheme.foreground)
             .padding(.horizontal, 11)
             .frame(minHeight: 30)
             .background(AmberTheme.accentTint, in: Capsule(style: .continuous))
@@ -699,7 +693,7 @@ struct IOSWakeTasksSection: View {
         let background: Color
         switch tone {
         case .active:
-            foreground = AmberTheme.accent
+            foreground = AmberTheme.foreground
             background = AmberTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12)
         case .danger:
             foreground = dangerColor
@@ -708,7 +702,7 @@ struct IOSWakeTasksSection: View {
             foreground = MacDelegationSemanticInk.success
             background = MacDelegationSemanticInk.success.opacity(colorScheme == .dark ? 0.20 : 0.10)
         case .neutral:
-            foreground = AmberTheme.muted
+            foreground = AmberTheme.foreground2
             background = AmberTheme.surface2
         }
 

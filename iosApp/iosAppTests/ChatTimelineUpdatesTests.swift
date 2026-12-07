@@ -40,6 +40,46 @@ final class ChatTimelineUpdatesTests: ChatNativeTimelineReplayTestCase {
         XCTAssertTrue(channel.structuralMessages.first === editedHistory)
     }
 
+    func testProvisionalPublicationSkipsHistoryOnlyForOneVerifiedTailMutation() {
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        let state = viewModel.currentRun.state
+        let user = makeUserMessage("continue")
+        state.messages = longConversation(turns: 120) + [user]
+        viewModel.bumpMessageRevision(reason: .initialLoad)
+        let slot = ChatAsyncTaskSlot(
+            conversationId: state.conversationId, inputDigest: "test",
+            anchorUserMessageId: ChatMessageProjector.messageId(for: user), phoneControlUserInitiated: false,
+            providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
+            params: IOSChatForegroundFixtures.makeParams(toolNames: []), toolExposureBridge: nil,
+            recipeCatalogSnapshot: nil, baselineMessages: state.messages
+        )
+        viewModel.currentRun.registerSlot(slot)
+        let projection = ChatKernelProjection(bindings: viewModel.makeGenerationBindings(state: state, taskSlot: slot))
+        let timeline = viewModel.timelineUpdates
+        timeline.attach(owner: UUID()) { _, _ in true }
+        let tailID = KotlinUuid.companion.random()
+        projection.publishProvisionalAssistant(makeAssistantMessage(id: tailID, text: "first", finished: false))
+        let structuralRevision = viewModel.timelineStructuralSignal.revision
+
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        defer {
+            ChatRenderProbe.enabled = false
+            ChatRenderProbe.reset()
+        }
+        projection.publishProvisionalAssistant(makeAssistantMessage(id: tailID, text: "first next", finished: false))
+        XCTAssertEqual(viewModel.timelineStructuralSignal.revision, structuralRevision)
+        XCTAssertEqual(ChatRenderProbe.counts["tail-fastpath:verified-tail-mutation"]?.values.reduce(0, +), 1)
+
+        // A historical replacement between publications must invalidate the proof even with the same count and tail ID.
+        let edited = makeAssistantMessage(id: state.messages[0].id, text: "edited history", finished: true)
+        state.messages[0] = edited
+        projection.publishProvisionalAssistant(makeAssistantMessage(id: tailID, text: "first next again", finished: false))
+        XCTAssertGreaterThan(viewModel.timelineStructuralSignal.revision, structuralRevision)
+        XCTAssertTrue(timeline.structuralMessages.first === edited)
+        XCTAssertEqual(ChatRenderProbe.counts["tail-fastpath:verified-tail-mutation"]?.values.reduce(0, +), 1)
+    }
+
     func testChunkMembershipSurvivesPrependingHistory() {
         let messages = (0..<35).map { makeAssistantMessage(text: "row \($0)", finished: true) }
         let short = NativeTimelineProjector.build(messages: messages, event: .conversationLoaded, startIndex: 23)

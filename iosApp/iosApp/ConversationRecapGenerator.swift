@@ -239,6 +239,8 @@ final class ConversationRecapGenerator {
             return
         }
         do {
+            await recapStore.awaitHydrationIfNeeded()
+            guard activeRequestTokens[key] == token else { return }
             // canApplyAuxiliaryResult fences restore and deletion, while allowing
             // a newer message to coexist with an older recap marked stale.
             guard conversationStore.canApplyAuxiliaryResult(since: baseline) else {

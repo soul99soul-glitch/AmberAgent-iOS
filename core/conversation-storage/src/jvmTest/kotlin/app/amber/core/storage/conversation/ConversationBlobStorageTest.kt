@@ -459,6 +459,56 @@ class ConversationBlobStorageTest {
     }
 
     @Test
+    fun reconcileDoesNotDeleteAnOrphanReusedByAConcurrentSave() = runTest {
+        val unchangedImage = pngDataUrl(25)
+        val id = Uuid.random()
+        val original = conversation(id, listOf(screenshotTool("call", unchangedImage)))
+        storage.saveConversation(original)
+        assertTrue(File(root, "$id.json").delete())
+        val blobDirectory = File(root, "$id.blobs")
+        val old = System.currentTimeMillis() - 2 * 60 * 60 * 1000L
+        assertTrue(blobDirectory.setLastModified(old))
+
+        val reopened = JsonConversationStorage(dir)
+        reopened.beforeReconcileMergeForTesting = { reopened.saveConversation(original) }
+        reopened.reconcileIndex()
+
+        // Reusing a verified blob leaves the directory timestamp unchanged.
+        assertEquals(old, blobDirectory.lastModified())
+        val cold = JsonConversationStorage(dir)
+        assertEquals(unchangedImage, allImages(assertNotNull(cold.loadConversation(id))).single().url)
+        assertEquals(listOf(id), cold.listSummaries().map { it.id })
+    }
+
+    @Test
+    fun forkKeepsImageInlineWhenTheTargetBlobCannotBeWritten() = runTest {
+        val lazyStorage = JsonConversationStorage(dir, reconcileOnFirstList = false, lazyBlobHydration = true)
+        val image = pngDataUrl(26)
+        val parent = lazyStorage.saveConversation(conversation(Uuid.random(), listOf(screenshotTool("call", image))))
+        val childId = Uuid.random()
+        val target = File(root, "$childId.blobs/${blobNameOf(image)}")
+        assertTrue(target.mkdirs())
+
+        lazyStorage.saveConversation(parent.copy(id = childId))
+
+        val child = assertNotNull(JsonConversationStorage(dir).loadConversation(childId))
+        assertEquals(image, allImages(child).single().url)
+    }
+
+    @Test
+    fun forkWithLostSourceBlobDoesNotCommitUnreadableChild() = runTest {
+        val lazyStorage = JsonConversationStorage(dir, reconcileOnFirstList = false, lazyBlobHydration = true)
+        val parent = lazyStorage.saveConversation(
+            conversation(Uuid.random(), listOf(screenshotTool("call", pngDataUrl(27)))),
+        )
+        val childId = Uuid.random()
+        lazyStorage.deleteConversation(parent.id)
+
+        assertFailsWith<ConversationStorageException> { lazyStorage.saveConversation(parent.copy(id = childId)) }
+        assertNull(lazyStorage.loadConversation(childId))
+    }
+
+    @Test
     fun exportFailsLoudlyInsteadOfDroppingScreenshots() = runTest {
         val id = Uuid.random()
         storage.saveConversation(conversation(id, listOf(screenshotTool("t", pngDataUrl(24)))))

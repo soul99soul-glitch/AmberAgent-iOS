@@ -18,6 +18,8 @@ extension MacGatewayStore {
         guard let connection, let client else {
             return .failure(MacGatewayError.server(localized("未与云端或 Mac 配对")))
         }
+        await initialPayloadHydrationTask?.value
+        guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
         let existing = cloudDialogueSubmissions.first {
             $0.requestId == requestId && $0.kind == .mainMessage
         }
@@ -136,6 +138,8 @@ extension MacGatewayStore {
         guard let connection, let client else {
             return .failure(MacGatewayError.server(localized("未与云端或 Mac 配对")))
         }
+        await initialPayloadHydrationTask?.value
+        guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
         let existing = cloudDialogueSubmissions.first {
             $0.requestId == requestId && $0.kind == .followupInput
         }
@@ -245,6 +249,8 @@ extension MacGatewayStore {
         guard let connection, let client else {
             return .failure(MacGatewayError.server(localized("未与云端或 Mac 配对")))
         }
+        await initialPayloadHydrationTask?.value
+        guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
         let existing = cloudDialogueSubmissions.first {
             $0.requestId == requestId && $0.kind == .stopWorkItem
         }
@@ -338,6 +344,8 @@ extension MacGatewayStore {
         guard let client else {
             return .failure(MacGatewayError.server(localized("未与云端或 Mac 配对")))
         }
+        await initialPayloadHydrationTask?.value
+        guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
         do {
             let receipt = try await client.dialogueReceipt(requestId: requestId)
             guard self.client === client else { return .failure(CancellationError()) }
@@ -513,6 +521,8 @@ extension MacGatewayStore {
         guard let client else {
             return .failure(MacGatewayError.server(localized("未与云端或 Mac 配对")))
         }
+        await initialPayloadHydrationTask?.value
+        guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
         if reconcileSubmissions { await reconcilePendingCloudDialogueSubmissionsIfNeeded() }
         guard !Task.isCancelled, self.client === client else { return .failure(CancellationError()) }
         let currentCursor = cloudDialogueCursor

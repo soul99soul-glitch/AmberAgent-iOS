@@ -22,6 +22,8 @@ final class ChatTimelineUpdates {
     private(set) var structuralMessages: [UIMessage] = []
     private(set) var latestSignal = ChatMessageUpdateSignal()
     private var trackedMessages: [UIMessage] = []
+    private weak var trackedSourceState: ChatConversationRunState?
+    private var trackedSourceRevision: UInt64?
     private var loadedIdentitiesByObjectID: [ObjectIdentifier: ChatMessageContentIdentity] = [:]
     private var verifiedMetadataEpoch: UInt64 = ChatTimelineUpdates.partMetadataMutationEpoch
     private var lastTailIdentity: ChatMessageContentIdentity?
@@ -50,12 +52,25 @@ final class ChatTimelineUpdates {
     /// True means the caller must publish its structural signal. Raw signal
     /// consumers keep receiving every event even when the timeline stays quiet.
     @discardableResult
-    func publish(_ signal: ChatMessageUpdateSignal, messages: [UIMessage]) -> Bool {
+    func publish(
+        _ signal: ChatMessageUpdateSignal,
+        messages: [UIMessage],
+        sourceState: ChatConversationRunState? = nil
+    ) -> Bool {
         #if DEBUG
         if ChatRenderProbe.enabled {
             ChatRenderProbe.record("timeline-publish:\(signal.event)")
         }
         #endif
+        let previousProvisionalTail: UIMessage?
+        if let sourceState, sourceState === trackedSourceState,
+           let trackedSourceRevision, sourceState.messagesMutationRevision == trackedSourceRevision &+ 1 {
+            previousProvisionalTail = sourceState.replacedProvisionalTail
+        } else {
+            previousProvisionalTail = nil
+        }
+        trackedSourceState = sourceState
+        trackedSourceRevision = sourceState?.messagesMutationRevision
         latestSignal = signal
         defer { signals.send(signal) }
         if signal.event == .assistantStreamDelta {
@@ -80,7 +95,9 @@ final class ChatTimelineUpdates {
                 lastTailIdentity = canBypassNextStreamDelta ? loadedIdentitiesByObjectID[ObjectIdentifier(tail)] : nil
                 return true
             }
-            if let tailParts = canUpdateOnlyTail(messages, previousTailIdentity: previousTailIdentity) {
+            if let tailParts = canUpdateOnlyTail(
+                messages, previousTailIdentity: previousTailIdentity, replacedProvisionalTail: previousProvisionalTail
+            ) {
                 let nextTailIdentity = ChatMessageContentIdentity(
                     tail,
                     index: messages.count - 1,
@@ -190,7 +207,8 @@ final class ChatTimelineUpdates {
     /// O(1) live-tail fast path applies, or `nil` when a structural publication is required.
     private func canUpdateOnlyTail(
         _ messages: [UIMessage],
-        previousTailIdentity: ChatMessageContentIdentity
+        previousTailIdentity: ChatMessageContentIdentity,
+        replacedProvisionalTail: UIMessage?
     ) -> [UIMessagePart]? {
         let previous = previousTailIdentity.message
         guard trackedMessages.count == messages.count else {
@@ -236,19 +254,23 @@ final class ChatTimelineUpdates {
             return nil
         }
         let historyCount = max(0, messages.count - 1)
-        let prefixMatched = trackedMessages.withUnsafeBufferPointer { srcBuf in
-            messages.withUnsafeBufferPointer { msgBuf in
-                for index in 0..<historyCount {
-                    if srcBuf[index] !== msgBuf[index] {
-                        return false
+        if replacedProvisionalTail === previous {
+            ChatRenderProbe.record("tail-fastpath:verified-tail-mutation")
+        } else {
+            let prefixMatched = trackedMessages.withUnsafeBufferPointer { srcBuf in
+                messages.withUnsafeBufferPointer { msgBuf in
+                    for index in 0..<historyCount {
+                        if srcBuf[index] !== msgBuf[index] {
+                            return false
+                        }
                     }
+                    return true
                 }
-                return true
             }
-        }
-        guard prefixMatched else {
-            ChatRenderProbe.record("tail-fastpath:fail-history-match")
-            return nil
+            guard prefixMatched else {
+                ChatRenderProbe.record("tail-fastpath:fail-history-match")
+                return nil
+            }
         }
         if verifiedMetadataEpoch != Self.partMetadataMutationEpoch {
             let metadataCheckStart = metadataCheckStartIndex(for: messages.count)

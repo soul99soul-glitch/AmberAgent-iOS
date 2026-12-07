@@ -62,7 +62,7 @@ final class ChatRunKernelAdapter {
         /// B2 流式投影:引擎回调的 MainActor 转递(取消后一律忽略)。
         var onAssistantTurnStarted: () -> Void = {}
         var onAssistantTurnSuperseded: () -> Void = {}
-        var onAssistantTurnCompleted: ([UIMessage]) -> Bool = { _ in true }
+        var onAssistantTurnCompleted: @MainActor ([UIMessage]) async -> Bool = { _ in true }
         var onAssistantProgressPlan: ([String]) -> Void = { _ in }
         var onToolExecutionStarted: (String, String) -> Void = { _, _ in }
         var onAssistantStage: (AgentActivityStage) -> Void = { _ in }
@@ -429,18 +429,7 @@ final class ChatRunKernelAdapter {
                     },
                     onAssistantTurnSuperseded: { [weak self] in self?.callbacks.onAssistantTurnSuperseded() },
                     onAssistantTurnCompleted: { [weak self] messages in
-                        let box = UncheckedMessagesBox(messages)
-                        return await MainActor.run {
-                            guard let self, !self.isStoppedByHost else { return false }
-                            self.lastAppliedSnapshotSeq = self.snapshotSeq
-                            if self.working != box.value || self.hasProvisionalSnapshot {
-                                self.hasProvisionalSnapshot = false
-                                self.latestProvisionalAssistant = nil
-                                self.working = box.value
-                                self.callbacks.onMessagesUpdated(box.value)
-                            }
-                            return self.callbacks.onAssistantTurnCompleted(box.value)
-                        }
+                        await self?.commitAssistantTurn(UncheckedMessagesBox(messages)) ?? false
                     },
                     onAssistantProgressPlan: { [weak self] stages in
                         guard let self, !self.isStoppedByHost else { return }
@@ -679,6 +668,18 @@ final class ChatRunKernelAdapter {
             callbacks.onRunTerminal(Self.terminalWireName(of: result))
             return result.messages
         }
+    }
+
+    private func commitAssistantTurn(_ messages: UncheckedMessagesBox) async -> Bool {
+        guard !isStoppedByHost else { return false }
+        lastAppliedSnapshotSeq = snapshotSeq
+        if working != messages.value || hasProvisionalSnapshot {
+            hasProvisionalSnapshot = false
+            latestProvisionalAssistant = nil
+            working = messages.value
+            callbacks.onMessagesUpdated(messages.value)
+        }
+        return await callbacks.onAssistantTurnCompleted(messages.value)
     }
 
     /// Called only from the engine's serial streaming callbacks. The state is

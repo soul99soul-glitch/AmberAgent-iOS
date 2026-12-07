@@ -4,17 +4,18 @@ import Foundation
 /// Owns one durable provider, response cursor, and persisted checkpoint gate.
 @MainActor
 final class ChatDurableResponseSession {
-    struct Checkpoint {
-        let handoff: IOSChatBackgroundHandoff
-        let isNew: Bool
-    }
-
     let provider: ChatKernelDurableTextProvider
     private let backgroundCoordinator: IOSChatBackgroundGenerationCoordinator
     private var cursor: (responseId: String, sequenceNumber: Int64)?
     private var persistedMode: IOSChatBackgroundHandoffMode?
+    private var pendingCheckpoint: (responseId: String, task: Task<Bool, Never>)?
+    private var isPersistingContinuation = false
     private var checkpointWriteFailed = false
     var hasPersistedOwner: Bool { persistedMode != nil }
+    var hasCheckpointInFlight: Bool {
+        pendingCheckpoint != nil || isPersistingContinuation
+            || (provider.latestResponseId != nil && !checkpointPersisted)
+    }
     var requiresRecovery: Bool { checkpointWriteFailed }
     var checkpointPersisted: Bool { persistedMode == .resumeResponse && !checkpointWriteFailed }
 
@@ -24,49 +25,20 @@ final class ChatDurableResponseSession {
         provider = ChatKernelDurableTextProvider(
             onCheckpoint: { [weak host] responseId, sequenceNumber, requestToken in
                 Task { @MainActor in
-                    await host?.recordDurableResponseCheckpointAsync(
+                    await host?.recordDurableResponseCheckpoint(
                         runId: runId, responseId: responseId,
                         sequenceNumber: sequenceNumber, requestToken: requestToken
                     )
                 }
             },
-            onDurableDisconnect: { [weak host] message, requestToken in
+            onDurableDisconnect: { [weak host] message, requestToken, checkpoint in
                 Task { @MainActor in
-                    host?.handleDurableDisconnect(runId: runId, message: message, requestToken: requestToken)
+                    await host?.handleDurableDisconnect(
+                        runId: runId, message: message, requestToken: requestToken, checkpoint: checkpoint
+                    )
                 }
             }
         )
-    }
-
-    func checkpointAsync(
-        responseId: String,
-        sequenceNumber: Int64,
-        handoff source: IOSChatBackgroundHandoff,
-        requestToken: UUID? = nil
-    ) async -> Checkpoint? {
-        if let requestToken, !provider.isCurrentRequest(requestToken) { return nil }
-        var handoff = source
-        let isNew = handoff.responseId != responseId
-            || handoff.responseSequenceNumber == nil
-            || sequenceNumber > (handoff.responseSequenceNumber ?? -1)
-        handoff.mode = .resumeResponse
-        handoff.responseId = responseId
-        handoff.responseSequenceNumber = sequenceNumber
-        // Resume replays from event zero, so sequence-only progress stays with
-        // this live cursor rather than advancing disk beyond its message snapshot.
-        if persistedMode == .resumeResponse, cursor?.responseId == responseId, !checkpointWriteFailed {
-            cursor = (responseId, sequenceNumber)
-            return Checkpoint(handoff: handoff, isNew: isNew)
-        }
-        guard await backgroundCoordinator.checkpointDurableResponseAsync(handoff) else {
-            checkpointWriteFailed = true
-            return nil
-        }
-        if let requestToken, !provider.isCurrentRequest(requestToken) { return nil }
-        cursor = (responseId, sequenceNumber)
-        persistedMode = .resumeResponse
-        checkpointWriteFailed = false
-        return Checkpoint(handoff: handoff, isNew: isNew)
     }
 
     func checkpoint(
@@ -74,40 +46,53 @@ final class ChatDurableResponseSession {
         sequenceNumber: Int64,
         handoff source: IOSChatBackgroundHandoff,
         requestToken: UUID? = nil
-    ) -> Checkpoint? {
+    ) async -> IOSChatBackgroundHandoff? {
+        guard !isPersistingContinuation else { return nil }
         if let requestToken, !provider.isCurrentRequest(requestToken) { return nil }
         var handoff = source
-        let isNew = handoff.responseId != responseId
-            || handoff.responseSequenceNumber == nil
-            || sequenceNumber > (handoff.responseSequenceNumber ?? -1)
         handoff.mode = .resumeResponse
         handoff.responseId = responseId
         handoff.responseSequenceNumber = sequenceNumber
-        // Resume replays from event zero, so sequence-only progress stays with
-        // this live cursor rather than advancing disk beyond its message snapshot.
-        if persistedMode == .resumeResponse, cursor?.responseId == responseId, !checkpointWriteFailed {
-            cursor = (responseId, sequenceNumber)
-            return Checkpoint(handoff: handoff, isNew: isNew)
+        if persistedMode != .resumeResponse || cursor?.responseId != responseId || checkpointWriteFailed {
+            let write: Task<Bool, Never>
+            if let pendingCheckpoint {
+                guard pendingCheckpoint.responseId == responseId else { return nil }
+                write = pendingCheckpoint.task
+            } else {
+                let snapshot = handoff
+                write = Task { @MainActor [weak self, backgroundCoordinator] in
+                    let persisted = await backgroundCoordinator.checkpointDurableResponseAsync(snapshot)
+                    guard let self else { return false }
+                    self.pendingCheckpoint = nil
+                    self.checkpointWriteFailed = !persisted
+                    if persisted {
+                        self.cursor = (responseId, sequenceNumber)
+                        self.persistedMode = .resumeResponse
+                    }
+                    return persisted
+                }
+                pendingCheckpoint = (responseId, write)
+            }
+            guard await write.value, !isPersistingContinuation else { return nil }
+            if let requestToken, !provider.isCurrentRequest(requestToken) { return nil }
         }
-        guard backgroundCoordinator.checkpointDurableResponse(handoff, onBackgroundFailure: { [weak self] _ in
-            self?.checkpointWriteFailed = true
-        }) else {
-            checkpointWriteFailed = true
-            return nil
-        }
-        cursor = (responseId, sequenceNumber)
-        persistedMode = .resumeResponse
-        checkpointWriteFailed = false
-        return Checkpoint(handoff: handoff, isNew: isNew)
+        // Resume replays from event zero. Progress after the first durable cursor stays in memory.
+        let latestSequence = cursor?.responseId == responseId
+            ? max(cursor?.sequenceNumber ?? sequenceNumber, sequenceNumber) : sequenceNumber
+        cursor = (responseId, latestSequence)
+        handoff.responseSequenceNumber = latestSequence
+        return handoff
     }
 
-    func persistContinuation(_ handoff: IOSChatBackgroundHandoff) -> Bool {
-        guard hasPersistedOwner else { return true }
+    func persistContinuation(_ handoff: IOSChatBackgroundHandoff) async -> Bool {
         // Queued cursor callbacks from the completed request cannot reclaim this round.
         provider.invalidateCompletedRequest()
-        guard backgroundCoordinator.checkpointForegroundContinuation(handoff, onBackgroundFailure: { [weak self] _ in
-            self?.checkpointWriteFailed = true
-        }) else {
+        isPersistingContinuation = true
+        defer { isPersistingContinuation = false }
+        if let pendingCheckpoint { _ = await pendingCheckpoint.task.value }
+        guard !Task.isCancelled else { return false }
+        guard hasPersistedOwner else { return true }
+        guard await backgroundCoordinator.checkpointForegroundContinuation(handoff) else {
             checkpointWriteFailed = true
             return false
         }
@@ -118,18 +103,22 @@ final class ChatDurableResponseSession {
     }
 
     func canDetach(handoff: IOSChatBackgroundHandoff?) -> Bool {
-        checkpointPersisted && handoff?.mode == .resumeResponse
+        !isPersistingContinuation && checkpointPersisted && handoff?.mode == .resumeResponse
             && handoff?.responseId == cursor?.responseId
     }
 
+    func cancelPendingCheckpoint() {
+        pendingCheckpoint?.task.cancel()
+    }
+
     func cancelRemote(handoff: IOSChatBackgroundHandoff?) {
-        guard let cursor,
+        guard let responseId = provider.latestResponseId ?? pendingCheckpoint?.responseId ?? cursor?.responseId,
               let handoff,
               let openAI = handoff.providerSetting as? ProviderSetting.OpenAI else { return }
         provider.cancelLocalStream()
         _ = try? IOSSharedKmpProviders.openAIBackgroundTransport.cancelBackground(
             providerSetting: openAI,
-            responseId: cursor.responseId,
+            responseId: responseId,
             customHeaders: handoff.params.customHeaders,
             onComplete: {},
             onError: { _ in }

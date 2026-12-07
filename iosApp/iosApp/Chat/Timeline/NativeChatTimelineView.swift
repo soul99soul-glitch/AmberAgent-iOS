@@ -10,6 +10,7 @@ struct NativeChatTimelineView: View {
     #if DEBUG
     private static let contentCoordinateSpace = "NativeChatTimelineView.content"
     static var onTurnStageAnchorFrameForTesting: ((CGRect) -> Void)?
+    static var shouldDeferProgressiveHistoryBackfillForTesting: (() -> Bool)?
     #endif
 
     /// Stage 1 first-screen progressive mount window (~2 screens high) for <40ms initial layout.
@@ -188,6 +189,7 @@ struct NativeChatTimelineView: View {
         let firstLocalEntryID = placement.leading.isEmpty ? projection.entries.first?.id : nil
         let firstHistoryMessageEntry = projection.entries.first(where: { $0.kind == .message })
         let historyLoadTriggerID = startIndex > 0 ? firstHistoryMessageEntry?.id : nil
+        let tracksInitialHistoryPosition = startIndex > max(0, messages.count - Self.historyPageSize)
         let activityAnchorID = activity?.anchorMessageID ?? activitySource?.anchorMessageID
         let hasActivityAnchor = activityAnchorID.map { anchorID in
             projection.entries.contains { $0.messageId == anchorID }
@@ -214,7 +216,14 @@ struct NativeChatTimelineView: View {
         let _ = chunkCallbacks.action = onAction
         let _ = chunkCallbacks.boundary = { id, previous, current in
             ChatRenderProbe.record("history-boundary-action", id: id)
-            guard id == historyLoadTriggerID, let previous, let current,
+            guard id == historyLoadTriggerID else { return }
+            if tracksInitialHistoryPosition, let current {
+                progressiveBackfill.viewportAnchor = HistoryRevealAnchor(
+                    id: "history-boundary-" + id,
+                    position: UnitPoint(x: 0.5, y: current)
+                )
+            }
+            guard let previous, let current,
                   previous < 0, current >= 0,
                   !(historyResetRevision != signal.revision &&
                     (signal.event == .conversationLoaded || signal.event == .conversationSwitched ||
@@ -282,6 +291,7 @@ struct NativeChatTimelineView: View {
                                 observesActivitySource: observesHistoryActivity,
                                 firstEntryID: firstLocalEntryID,
                                 historyLoadTriggerID: historyLoadTriggerID,
+                                tracksInitialHistoryPosition: tracksInitialHistoryPosition,
                                 historyBoundaryIDs: historyBoundaryIDs,
                                 hasActivityAnchor: hasActivityAnchor,
                                 contextCompactState: contextCompactState,
@@ -320,6 +330,7 @@ struct NativeChatTimelineView: View {
                                 basePresentationSignature: basePresentationSig,
                                 firstEntryID: firstLocalEntryID,
                                 historyLoadTriggerID: historyLoadTriggerID,
+                                tracksInitialHistoryPosition: tracksInitialHistoryPosition,
                                 historyBoundaryIDs: historyBoundaryIDs,
                                 contextCompactState: contextCompactState,
                                 callbacks: chunkCallbacks,
@@ -366,13 +377,13 @@ struct NativeChatTimelineView: View {
                 } action: { firstMessageID in
                     laidOutHistoryFirstMessageID = firstMessageID
                     restoreHistoryRevealAnchorIfReady(using: historyScrollProxy)
-                    scrollToMessageAnchorIfAvailable()
+                    scrollToMessageAnchorIfAvailable(using: historyScrollProxy)
                 }
                 .background {
                     NativeTimelineScrollViewResolver(
                         onResolve: { scrollView in
                             guard nativeScrollDriverDesired else { return }
-                            handleNativeScrollViewResolved(scrollView)
+                            handleNativeScrollViewResolved(scrollView, proxy: historyScrollProxy)
                         },
                         onMetricsChanged: {
                             guard isNativeScrollDriverActive else { return }
@@ -586,7 +597,7 @@ struct NativeChatTimelineView: View {
                 nativeScrollFallbackReason = nil
                 updateRendererMemory(event: signal.event, messages: messages)
                 consumeExternalScrollToBottomTriggerIfNeeded()
-                scrollToMessageAnchorIfAvailable()
+                scrollToMessageAnchorIfAvailable(using: historyScrollProxy)
                 scheduleProgressiveHistoryBackfillIfNeeded(messages: messages, revision: signal.revision)
             }
             .onChange(of: inlineApprovalIDs) { _, ids in
@@ -608,6 +619,7 @@ struct NativeChatTimelineView: View {
             }
             .onDisappear {
                 progressiveBackfill.cancel()
+                progressiveBackfill.viewportAnchor = nil
                 highlightedMessageAnchor = nil
                 isNativeScrollSurfaceVisible = false
                 scrollMotionBox.reset()
@@ -652,17 +664,17 @@ struct NativeChatTimelineView: View {
                 updateRendererMemory(event: newSignal.event, messages: latestMessages)
                 submitNativeScrollIntent(for: newSignal.event, lagAllowance: newSignal.lagAllowance,
                                          startsTurnStage: pendingStage != nil)
-                scrollToMessageAnchorIfAvailable()
+                scrollToMessageAnchorIfAvailable(using: historyScrollProxy)
             }
             .onChange(of: messageAnchor) { _, newAnchor in
                 if newAnchor == nil {
                     awaitingMessageAnchorLayout = false
                 }
-                scrollToMessageAnchorIfAvailable()
+                scrollToMessageAnchorIfAvailable(using: historyScrollProxy)
             }
             .onChange(of: expandedPhoneToolGroupIDs) { _, _ in
                 // A pending anchor into a just-expanded phone-step group can now land.
-                scrollToMessageAnchorIfAvailable()
+                scrollToMessageAnchorIfAvailable(using: historyScrollProxy)
             }
             .onChange(of: scrollToBottomTrigger) { _, trigger in
                 consumeExternalScrollToBottomTriggerIfNeeded(trigger)
@@ -674,7 +686,7 @@ struct NativeChatTimelineView: View {
                     nativeScrollFallbackShouldReplayBottom = false
                     return
                 }
-                if scrollToMessageAnchorIfAvailable() {
+                if scrollToMessageAnchorIfAvailable(using: historyScrollProxy) {
                     nativeScrollFallbackShouldReplayBottom = false
                     return
                 }
@@ -762,10 +774,8 @@ struct NativeChatTimelineView: View {
             }.value
             let prewarmed = prewarmedBox.value
             guard !Task.isCancelled else { return }
-            // Never interrupt an active user drag or deceleration; wait briefly until idle.
-            var waitAttempts = 0
-            while (nativeUserScrollActive || scrollMotionBox.isScrolling) && waitAttempts < 12 {
-                waitAttempts += 1
+            // Preserve the current history position once the user settles the scroll view.
+            while shouldDeferProgressiveHistoryBackfill {
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
             }
             guard !Task.isCancelled,
@@ -778,20 +788,18 @@ struct NativeChatTimelineView: View {
             let liveStart = resolvedHistoryStartIndex(messages: liveMessages)
             let liveTargetStart = max(0, liveMessages.count - Self.historyPageSize)
             guard liveStart > liveTargetStart else { return }
+            let keepBottomAnchored = viewportState.isAtBottom && !viewportState.followPaused
+            if !keepBottomAnchored,
+               let firstEntry = projectionCache.latestProjectionEntries().first(where: { $0.kind == .message }) {
+                guard let anchor = progressiveBackfill.viewportAnchor,
+                      anchor.id == "history-boundary-" + firstEntry.id else { return }
+                historyBoundaryIDs.insert(firstEntry.id)
+                historyRevealAnchor = anchor
+            }
             if !prewarmed.isEmpty {
                 projectionCache.installPrewarmedFacts(prewarmed, messages: liveMessages, windowStart: liveTargetStart)
             }
             projectionCache.prepareDisplayTexts(messages: liveMessages, from: liveTargetStart, through: liveStart)
-            let keepBottomAnchored = viewportState.isAtBottom && !viewportState.followPaused && !nativeUserScrollActive
-            if !keepBottomAnchored,
-               let firstVisible = liveMessages.dropFirst(liveStart).first(where: ChatMessageProjector.isVisibleInTimeline) {
-                let anchorID = "message-\(ChatMessageProjector.messageId(for: firstVisible))"
-                historyBoundaryIDs.insert(anchorID)
-                historyRevealAnchor = HistoryRevealAnchor(
-                    id: "history-boundary-" + anchorID,
-                    position: .top
-                )
-            }
             historyStartIndex = liveTargetStart
             if keepBottomAnchored, isNativeScrollDriverActive, effectiveStageIsNil {
                 scrollDriver.submit(.explicitBottom(source: .button, animated: false, keyboardToken: nil))
@@ -800,6 +808,13 @@ struct NativeChatTimelineView: View {
                 }
             }
         }
+    }
+
+    private var shouldDeferProgressiveHistoryBackfill: Bool {
+        #if DEBUG
+        if Self.shouldDeferProgressiveHistoryBackfillForTesting?() == true { return true }
+        #endif
+        return nativeUserScrollActive || scrollMotionBox.isScrolling || scrollDriver.isUIKitUserInteracting
     }
 
     private var effectiveStageIsNil: Bool {
@@ -1037,7 +1052,7 @@ struct NativeChatTimelineView: View {
         nativeScrollFallbackReason == nil && isNativeScrollSurfaceVisible
     }
 
-    private func handleNativeScrollViewResolved(_ scrollView: UIScrollView) {
+    private func handleNativeScrollViewResolved(_ scrollView: UIScrollView, proxy: ScrollViewProxy) {
         guard isNativeScrollDriverDesired else { return }
         scrollDriver.setAutomaticFollowEnabled(followGeneration)
         scrollDriver.onFallback = { reason, shouldReplayBottom in
@@ -1045,7 +1060,7 @@ struct NativeChatTimelineView: View {
         }
         let didAttach = scrollDriver.attach(scrollView)
         guard didAttach, scrollDriver.isAttached else { return }
-        if scrollToMessageAnchorIfAvailable() {
+        if scrollToMessageAnchorIfAvailable(using: proxy) {
             return
         }
         if nativeUserScrollActive || viewportState.followPaused {
@@ -1093,7 +1108,7 @@ struct NativeChatTimelineView: View {
     }
 
     @discardableResult
-    private func scrollToMessageAnchorIfAvailable() -> Bool {
+    private func scrollToMessageAnchorIfAvailable(using proxy: ScrollViewProxy) -> Bool {
         guard let request = messageAnchor,
               scheduledMessageAnchor != request,
               consumedMessageAnchor != request else {
@@ -1139,7 +1154,6 @@ struct NativeChatTimelineView: View {
         }
         awaitingMessageAnchorLayout = false
         scheduledMessageAnchor = request
-        let scrollTargetID = resolvedScrollTargetEntryID(for: request)
         Task { @MainActor in
             await Task.yield()
             let currentMessages = messagesProvider()
@@ -1148,19 +1162,23 @@ struct NativeChatTimelineView: View {
                 return
             }
             let liveScrollTargetID = resolvedScrollTargetEntryID(for: request)
+            let entryID = ChatTimelinePlanner.messageEntryIDPrefix + request.messageID
+            let isVisibleImagePart = liveScrollTargetID == entryID
+                && request.toolCallID.map(resolved.imageToolCallIDs.contains) == true
+            // ScrollViewReader can resolve an image's nested .id inside a history chunk.
+            let destination = isVisibleImagePart ? targetID : liveScrollTargetID
             if reduceMotion {
-                scrollPosition.scrollTo(id: liveScrollTargetID, anchor: .center)
+                proxy.scrollTo(destination, anchor: .center)
                 await Task.yield()
                 completeMessageAnchorScroll(request: request, targetID: targetID, scrollTargetID: liveScrollTargetID)
             } else {
                 withAnimation(.easeOut(duration: 0.24), completionCriteria: .logicallyComplete) {
-                    scrollPosition.scrollTo(id: liveScrollTargetID, anchor: .center)
+                    proxy.scrollTo(destination, anchor: .center)
                 } completion: {
                     completeMessageAnchorScroll(request: request, targetID: targetID, scrollTargetID: liveScrollTargetID)
                 }
             }
         }
-        _ = scrollTargetID
         return true
     }
 
@@ -2146,6 +2164,7 @@ private struct QuantizedScrollGeometry: Equatable {
 private final class NativeTimelineProgressiveBackfillController {
     private var task: Task<Void, Never>?
     private var activeRevision: Int?
+    var viewportAnchor: HistoryRevealAnchor?
 
     func schedule(revision: Int, operation: @escaping @MainActor () async -> Void) {
         if activeRevision == revision, task != nil { return }

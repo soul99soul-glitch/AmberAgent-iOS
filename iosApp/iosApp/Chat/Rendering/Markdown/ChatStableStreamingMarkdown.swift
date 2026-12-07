@@ -491,6 +491,11 @@ enum ChatStableStreamingMarkdownPrefixSplitter {
         }
         return false
     }
+
+    static func containsReferenceLinkDefinition(in text: String, from offset: Int) -> Bool {
+        var source = text
+        return source.withUTF8 { containsReferenceLinkDefinition(in: $0, from: offset) }
+    }
 }
 
 @MainActor
@@ -610,8 +615,6 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
     private var renderedSnapshot: RenderSnapshot?
     private var renderedSignature: RenderSignature?
     private var restoredFromCache = false
-    private var frozenPrefixHeadCheckpoint: [UInt8] = []
-    private var frozenPrefixTailCheckpoint: [UInt8] = []
     private var cachedFrozenConfig: (visualHash: Int, config: SwiftStreamingMarkdown.MarkdownRenderConfig)?
     private var pendingParse: (
         text: String,
@@ -942,8 +945,11 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
             if let existing = renderedSnapshot,
                renderedSignature?.visualConfigHash == signature.visualConfigHash,
                !preservesRenderedTable {
-                canKeepExistingFrozen = existing.tailStartUTF8Offset == 0
-                    || frozenPrefixMatches(in: text, offset: existing.tailStartUTF8Offset)
+                let tailStart = existing.tailStartUTF8Offset
+                canKeepExistingFrozen = tailStart == 0 || (
+                    renderedText.map { ChatStreamingSourcePrefix.matches($0, in: text, count: tailStart) } == true
+                        && !ChatStableStreamingMarkdownPrefixSplitter.containsReferenceLinkDefinition(in: text, from: tailStart)
+                )
             } else {
                 canKeepExistingFrozen = false
             }
@@ -1094,7 +1100,6 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
             renderedSnapshot = nextSnapshot
             renderedSignature = signature
             restoredFromCache = cached != nil
-            captureFrozenPrefixCheckpoints(in: text, offset: nextSnapshot.tailStartUTF8Offset)
             if let cacheIdentity {
                 Self.storeIdentitySnapshot(
                     nextSnapshot,
@@ -1118,44 +1123,6 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
             }
             revision &+= 1
         }
-    }
-
-    private func captureFrozenPrefixCheckpoints(in text: String, offset: Int) {
-        guard offset > 0 else {
-            frozenPrefixHeadCheckpoint.removeAll(keepingCapacity: true)
-            frozenPrefixTailCheckpoint.removeAll(keepingCapacity: true)
-            return
-        }
-        let utf8 = text.utf8
-        guard offset <= utf8.count else {
-            frozenPrefixHeadCheckpoint.removeAll(keepingCapacity: true)
-            frozenPrefixTailCheckpoint.removeAll(keepingCapacity: true)
-            return
-        }
-        let headLen = min(offset, 16)
-        frozenPrefixHeadCheckpoint = Array(utf8.prefix(headLen))
-        let tailLen = min(offset, 32)
-        let boundary = utf8.index(utf8.startIndex, offsetBy: offset)
-        let tailStart = utf8.index(boundary, offsetBy: -tailLen)
-        frozenPrefixTailCheckpoint = Array(utf8[tailStart..<boundary])
-    }
-
-    private func frozenPrefixMatches(in text: String, offset: Int) -> Bool {
-        guard offset > 0 else { return true }
-        let utf8 = text.utf8
-        guard utf8.count >= offset else { return false }
-        if !frozenPrefixHeadCheckpoint.isEmpty,
-           !utf8.prefix(frozenPrefixHeadCheckpoint.count).elementsEqual(frozenPrefixHeadCheckpoint) {
-            return false
-        }
-        if !frozenPrefixTailCheckpoint.isEmpty {
-            let boundary = utf8.index(utf8.startIndex, offsetBy: offset)
-            let tailStart = utf8.index(boundary, offsetBy: -frozenPrefixTailCheckpoint.count)
-            if !utf8[tailStart..<boundary].elementsEqual(frozenPrefixTailCheckpoint) {
-                return false
-            }
-        }
-        return true
     }
 
     private func preclaimInitialCardBlocksIfNeeded(

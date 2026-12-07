@@ -103,6 +103,7 @@ class JsonConversationStorage(
     internal var beforeConversationDecodeForTesting: (() -> Unit)? = null
     internal var beforeImportCommitForTesting: ((Int) -> Unit)? = null
     internal var beforeReconcileScanForTesting: (suspend () -> Unit)? = null
+    internal var beforeReconcileMergeForTesting: (suspend () -> Unit)? = null
 
     init {
         // 确保目录存在；不存在则静默创建（首次启动/全新安装场景）。
@@ -124,11 +125,10 @@ class JsonConversationStorage(
     /**
      * Check the derived index against canonical files and reclaim unowned blob directories.
      *
-     * Directory scan, summary-cache lookup, lightweight header extraction and orphan blob
-     * sweeping all execute completely outside [operationMutex] on [conversationMaintenanceDispatcher],
+     * Directory scan, summary-cache lookup, lightweight header extraction and orphan discovery
+     * execute outside [operationMutex] on [conversationMaintenanceDispatcher],
      * eliminating priority inversion against foreground `loadConversation`/`saveConversation`.
-     * Only the final merge into `index.json` acquires [operationMutex] briefly (<1ms) and
-     * CAS-skips any conversation mutated concurrently during the scan.
+     * The final merge skips concurrent mutations and revalidates orphan candidates under the mutex.
      */
     @Throws(Throwable::class)
     suspend fun reconcileIndex(): Boolean = withContext(conversationMaintenanceDispatcher) {
@@ -143,27 +143,36 @@ class JsonConversationStorage(
             )
         }
 
-        // Phase 2: completely lock-free directory scan, lightweight summary decode & orphan sweep.
+        // Phase 2: lock-free directory scan, summary decode and orphan discovery.
         beforeReconcileScanForTesting?.invoke()
         val scanResult = scanConversationSummariesUnlocked(snapshot.warmSummaryCache)
-        blobCodec.sweepOrphanDirectories(
+        val orphanDirectories = blobCodec.findOrphanDirectories(
             nowEpochSeconds = Clock.System.now().epochSeconds,
             minAgeSeconds = ORPHAN_BLOB_DIRECTORY_MIN_AGE_SECONDS,
             protectedIds = snapshot.protectedBlobIds,
         )
+        beforeReconcileMergeForTesting?.invoke()
 
-        // Phase 3: brief CAS merge under mutex (<1ms).
+        // Phase 3: merge and delete only directories that are still orphaned.
         var cacheToPersist: Pair<Long, Map<String, SummaryCacheEntry>>? = null
         val changed = operationMutex.withLock {
             if (importGeneration != snapshot.importGeneration) {
                 needsStartupReconciliation = false
                 return@withLock false
             }
+            blobCodec.deleteOrphanDirectories(orphanDirectories)
+            val current = readIndex()
+            if (current == null && mutationGenerations != snapshot.mutationGenerations) {
+                // A concurrent canonical save can succeed while its index write fails.
+                // With no current index, the unlocked scan cannot account for that save.
+                rebuildIndex()
+                needsStartupReconciliation = false
+                return@withLock true
+            }
             if (!didLoadSummaryCache) {
                 summaryCache.putAll(scanResult.initialDiskCache)
                 didLoadSummaryCache = true
             }
-            val current = readIndex()
             val currentById = current?.associateBy { it.id }.orEmpty()
             val merged = ArrayList<ConversationSummary>(scanResult.summaries.size)
             val seenIds = HashSet<Uuid>(scanResult.summaries.size)

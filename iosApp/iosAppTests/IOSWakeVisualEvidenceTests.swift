@@ -34,10 +34,11 @@ final class IOSWakeVisualEvidenceTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory)
         }
 
-        for (name, width, typeSize) in [
-            ("regular-402", CGFloat(402), DynamicTypeSize.large),
-            ("narrow-320", CGFloat(320), DynamicTypeSize.large),
-            ("accessibility3-402", CGFloat(402), DynamicTypeSize.accessibility3),
+        for (name, width, typeSize, scheme) in [
+            ("regular-402", CGFloat(402), DynamicTypeSize.large, ColorScheme.light),
+            ("narrow-320", CGFloat(320), DynamicTypeSize.large, ColorScheme.light),
+            ("accessibility3-402", CGFloat(402), DynamicTypeSize.accessibility3, ColorScheme.light),
+            ("dark-402", CGFloat(402), DynamicTypeSize.large, ColorScheme.dark),
         ] {
             let size = CGSize(width: width, height: 852)
             let host = UIHostingController(rootView: ScrollView {
@@ -48,7 +49,7 @@ final class IOSWakeVisualEvidenceTests: XCTestCase {
                 .defaultAppStorage(defaults)
                 .environment(\.locale, Locale(identifier: "zh_Hans"))
                 .environment(\.dynamicTypeSize, typeSize)
-                .preferredColorScheme(.light))
+                .preferredColorScheme(scheme))
             window.rootViewController = host
             window.frame = CGRect(origin: .zero, size: size)
             window.makeKeyAndVisible()

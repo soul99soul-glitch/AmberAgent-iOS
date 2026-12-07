@@ -748,7 +748,7 @@ extension MacGatewayStore {
     private struct AsyncPayloadHydrationResult: @unchecked Sendable {
         let tasks: [MacGatewayCloudTaskRecord]
         let tasksNeedPersist: Bool
-        let dialogueNeedsMainThreadJournalLoad: Bool
+        let dialogueNeedsOwnerLoad: Bool
         let envelope: MacGatewayCloudDialoguePersistedEnvelope?
         let normalizedEnvelope: MacGatewayCloudDialoguePersistedEnvelope?
         let encodedBytes: Int
@@ -781,12 +781,15 @@ extension MacGatewayStore {
                     tasksNeedPersist = filtered.count != decoded.count
                 }
 
-                // 2. Decode dialogue snapshot + run 10-regex redaction off MainActor.
-                if let journalURL, FileManager.default.fileExists(atPath: journalURL.path) {
+                // Migration and journal replay can change disk state. Run those only after
+                // the owner checks that the pairing still matches this read.
+                let hasLegacyDialogue = targetDefaults.data(forKey: dialogueKey) != nil
+                let hasJournal = journalURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+                if hasDialogueFiles && (hasLegacyDialogue || hasJournal) {
                     return AsyncPayloadHydrationResult(
                         tasks: hydratedTasks,
                         tasksNeedPersist: tasksNeedPersist,
-                        dialogueNeedsMainThreadJournalLoad: true,
+                        dialogueNeedsOwnerLoad: true,
                         envelope: nil,
                         normalizedEnvelope: nil,
                         encodedBytes: 0,
@@ -798,6 +801,7 @@ extension MacGatewayStore {
                 var restoredEnvelope: MacGatewayCloudDialoguePersistedEnvelope?
                 var restoredSize = 0
                 var dialogueError: String?
+                var dialogueNeedsOwnerLoad = false
 
                 if hasDialogueFiles, let snapshotURL {
                     do {
@@ -808,20 +812,7 @@ extension MacGatewayStore {
                                 restoredEnvelope = candidate
                                 restoredSize = data.count
                             } else {
-                                try? FileManager.default.removeItem(at: snapshotURL)
-                            }
-                        }
-                        if let legacy = targetDefaults.data(forKey: dialogueKey),
-                           let candidate = try? decoder.decode(MacGatewayCloudDialoguePersistedEnvelope.self, from: legacy),
-                           candidate.gatewayId == connection.gatewayId && candidate.deviceId == connection.deviceId {
-                            if restoredEnvelope == nil {
-                                restoredEnvelope = candidate
-                                restoredSize = legacy.count
-                                if (try? DebouncedSnapshotFile.write(legacy, to: snapshotURL)) != nil {
-                                    targetDefaults.removeObject(forKey: dialogueKey)
-                                }
-                            } else {
-                                targetDefaults.removeObject(forKey: dialogueKey)
+                                dialogueNeedsOwnerLoad = true
                             }
                         }
                     } catch {
@@ -838,7 +829,7 @@ extension MacGatewayStore {
                 return AsyncPayloadHydrationResult(
                     tasks: hydratedTasks,
                     tasksNeedPersist: tasksNeedPersist,
-                    dialogueNeedsMainThreadJournalLoad: false,
+                    dialogueNeedsOwnerLoad: dialogueNeedsOwnerLoad,
                     envelope: restoredEnvelope,
                     normalizedEnvelope: normalized,
                     encodedBytes: restoredSize,
@@ -863,7 +854,7 @@ extension MacGatewayStore {
                 }
             }
 
-            if result.dialogueNeedsMainThreadJournalLoad {
+            if result.dialogueNeedsOwnerLoad {
                 self.loadPersistedCloudDialogueState()
                 return
             }

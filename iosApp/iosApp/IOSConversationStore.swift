@@ -474,12 +474,12 @@ final class IOSConversationStore {
             reason: "对话已恢复，请重新生成回顾。"
         )
         do {
-            for id in restoredIds { try artifactStore.removeConversation(id) }
+            for id in restoredIds { try await artifactStore.removeConversation(id) }
         } catch {
             publishIOError(operation: "清理产物架", detail: error.localizedDescription)
         }
         do {
-            for id in restoredIds { try recapStore.removeConversation(id) }
+            for id in restoredIds { try await recapStore.removeConversation(id) }
         } catch {
             publishIOError(operation: "清理回顾", detail: error.localizedDescription)
         }
@@ -1229,14 +1229,14 @@ final class IOSConversationStore {
         await clearIntelligentUIDrafts(for: Set(deletedConversationKeys))
         do {
             for deletedID in [id] + descendants {
-                try artifactStore.removeConversation(deletedID.toHexDashString())
+                try await artifactStore.removeConversation(deletedID.toHexDashString())
             }
         } catch {
             publishIOError(operation: "清理产物架", detail: error.localizedDescription)
         }
         do {
             for conversationID in deletedConversationKeys {
-                try recapStore.removeConversation(conversationID)
+                try await recapStore.removeConversation(conversationID)
             }
         } catch {
             publishIOError(operation: "清理回顾", detail: error.localizedDescription)
@@ -1270,7 +1270,7 @@ final class IOSConversationStore {
 
     /// Local drafts do not follow restored documents or survive deletion of their source.
     private func clearIntelligentUIDrafts(for conversationIDs: Set<String>) async {
-        intelligentUIStateStore.removeConversations(conversationIDs)
+        await intelligentUIStateStore.removeConversations(conversationIDs)
         do {
             try await intelligentUIStateStore.flush()
         } catch {

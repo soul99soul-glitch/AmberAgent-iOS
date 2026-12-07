@@ -21,6 +21,8 @@ final class ChatConversationRunState {
     let conversationId: KotlinUuid?
     @ObservationIgnored let completionFeedback = ChatCompletionFeedback()
     @ObservationIgnored private var _messages: [UIMessage] = []
+    @ObservationIgnored private(set) var messagesMutationRevision: UInt64 = 0
+    @ObservationIgnored private(set) var replacedProvisionalTail: UIMessage?
     var messages: [UIMessage] {
         get {
             access(keyPath: \.messages)
@@ -29,13 +31,27 @@ final class ChatConversationRunState {
         set {
             withMutation(keyPath: \.messages) {
                 _messages = newValue
+                messagesMutationRevision &+= 1
+                replacedProvisionalTail = nil
             }
         }
         _modify {
             access(keyPath: \.messages)
             _$observationRegistrar.willSet(self, keyPath: \.messages)
-            defer { _$observationRegistrar.didSet(self, keyPath: \.messages) }
+            defer {
+                messagesMutationRevision &+= 1
+                replacedProvisionalTail = nil
+                _$observationRegistrar.didSet(self, keyPath: \.messages)
+            }
             yield &_messages
+        }
+    }
+
+    func replaceProvisionalMessage(_ message: UIMessage, at index: Int) {
+        withMutation(keyPath: \.messages) {
+            replacedProvisionalTail = index == _messages.count - 1 ? _messages[index] : nil
+            _messages[index] = message
+            messagesMutationRevision &+= 1
         }
     }
     /// 无 `@Observable` 依赖登记的只读入口，共享单一底层数组存储，不引入第二份 CoW 引用。

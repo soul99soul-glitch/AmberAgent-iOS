@@ -531,6 +531,46 @@ final class ChatNativeTimelineReplayPerformanceTests: ChatNativeTimelineReplayTe
         )
     }
 
+    func testProgressiveBackfillPreservesPositionWithinInitialHistoryWindow() throws {
+        var holdBackfill = true
+        NativeChatTimelineView.shouldDeferProgressiveHistoryBackfillForTesting = { holdBackfill }
+        defer { NativeChatTimelineView.shouldDeferProgressiveHistoryBackfillForTesting = nil }
+
+        let messages = longConversation(turns: 60)
+        let initialStart = messages.count - NativeChatTimelineView.initialViewportPageSize
+        let backfilledStart = messages.count - NativeChatTimelineView.historyPageSize
+        let fixture = makeFixture(exclusiveWindow: true) { model in
+            model.messages = messages
+            model.send(.initialLoad)
+        }
+        defer { fixture.tearDown() }
+
+        XCTAssertTrue(pumpUntil(timeout: 4) {
+            fixture.model.latestViewport.isAtBottom && fixture.model.latestViewport.isContentScrollable
+        })
+        // Let the native entry's bottom-settling commands finish before moving into history.
+        pump(seconds: 0.4)
+        let cache = fixture.model.timelineUpdates.projectionCache
+        XCTAssertEqual(cache.cachedLoadedStartIndex, initialStart)
+        let scrollView = try XCTUnwrap(fixture.scrollView)
+        let initialHeight = scrollView.contentSize.height
+        let top = -scrollView.adjustedContentInset.top
+        let bottom = initialHeight - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
+        XCTAssertGreaterThan(bottom - top, ChatLayout.bottomStickThreshold * 2)
+        scrollView.setContentOffset(CGPoint(x: 0, y: (top + bottom) / 2), animated: false)
+        XCTAssertTrue(pumpUntil(timeout: 3) { !fixture.model.latestViewport.isAtBottom })
+        let bottomDistance = initialHeight - scrollView.contentOffset.y
+        XCTAssertGreaterThan(scrollView.contentOffset.y - top, ChatLayout.bottomStickThreshold)
+
+        holdBackfill = false
+        XCTAssertTrue(pumpUntil(timeout: 4) {
+            cache.cachedLoadedStartIndex == backfilledStart && scrollView.contentSize.height > initialHeight
+        })
+        pump(seconds: 0.15)
+        XCTAssertEqual(scrollView.contentSize.height - scrollView.contentOffset.y, bottomDistance, accuracy: 2)
+        XCTAssertFalse(fixture.model.latestViewport.isAtBottom)
+    }
+
     func testTargetedInteractionStoreAndFastLargeDataURLArtifactDedup() {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("w5-t4-reactions-\(UUID().uuidString)", isDirectory: true)

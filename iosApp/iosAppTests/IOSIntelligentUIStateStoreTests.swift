@@ -163,11 +163,13 @@ final class IOSIntelligentUIStateStoreTests: XCTestCase {
         let second = source(conversationID: "other")
         try store.update(source: first, definition: card, selectedOptionID: "a", values: [:])
         try store.update(source: second, definition: card, selectedOptionID: "b", values: [:])
-        store.removeConversation(first.conversationID)
-        let afterRemoval = store.revision
-        store.removeConversation(first.conversationID)
-        XCTAssertEqual(store.revision, afterRemoval)
         try await store.flush()
+        let loadingStore = IOSIntelligentUIStateStore(fileURL: fileURL, asyncInitialLoad: true)
+        await loadingStore.removeConversation(first.conversationID)
+        let afterRemoval = loadingStore.revision
+        await loadingStore.removeConversation(first.conversationID)
+        XCTAssertEqual(loadingStore.revision, afterRemoval)
+        try await loadingStore.flush()
 
         let restored = IOSIntelligentUIStateStore(fileURL: fileURL)
         restored.register(source: first, definition: card)

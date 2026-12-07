@@ -2,18 +2,23 @@ import Foundation
 @preconcurrency import Shared
 
 final class ChatKernelDurableTextProvider: IOSAgentTextProvider, IOSAgentStreamingProvider, @unchecked Sendable {
+    struct ResponseCursor: Sendable {
+        let responseId: String
+        let sequenceNumber: Int64
+    }
+
     private let base = OpenAIKmpProviderAdapter()
     private let onCheckpoint: @Sendable (String, Int64, UUID) -> Void
-    private let onDurableDisconnect: @Sendable (String, UUID) -> Void
+    private let onDurableDisconnect: @Sendable (String, UUID, ResponseCursor) -> Void
     private let lock = NSLock()
     private var activeJob: Kotlinx_coroutines_coreJob?
     private var activeOnError: (@Sendable (KotlinThrowable) -> Void)?
-    private var hasCheckpoint = false
+    private var latestCheckpoint: ResponseCursor?
     private var requestToken = UUID()
 
     init(
         onCheckpoint: @escaping @Sendable (String, Int64, UUID) -> Void,
-        onDurableDisconnect: @escaping @Sendable (String, UUID) -> Void
+        onDurableDisconnect: @escaping @Sendable (String, UUID, ResponseCursor) -> Void
     ) {
         self.onCheckpoint = onCheckpoint
         self.onDurableDisconnect = onDurableDisconnect
@@ -67,7 +72,7 @@ final class ChatKernelDurableTextProvider: IOSAgentTextProvider, IOSAgentStreami
         }
 
         lock.lock()
-        hasCheckpoint = false
+        latestCheckpoint = nil
         let token = UUID()
         requestToken = token
         activeOnError = onError
@@ -82,7 +87,9 @@ final class ChatKernelDurableTextProvider: IOSAgentTextProvider, IOSAgentStreami
                     guard let self else { return }
                     guard self.lock.withLock({
                         guard self.requestToken == token else { return false }
-                        self.hasCheckpoint = true
+                        self.latestCheckpoint = ResponseCursor(
+                            responseId: responseId, sequenceNumber: sequenceNumber.int64Value
+                        )
                         return true
                     }) else { return }
                     self.onCheckpoint(responseId, sequenceNumber.int64Value, token)
@@ -93,11 +100,11 @@ final class ChatKernelDurableTextProvider: IOSAgentTextProvider, IOSAgentStreami
                 },
                 onDisconnected: { [weak self] error in
                     guard let self else { return }
-                    self.lock.lock()
-                    let canDetach = self.requestToken == token && self.hasCheckpoint
-                    self.lock.unlock()
-                    if canDetach {
-                        self.onDurableDisconnect(error.message ?? String(describing: error), token)
+                    let checkpoint = self.lock.withLock {
+                        self.requestToken == token ? self.latestCheckpoint : nil
+                    }
+                    if let checkpoint {
+                        self.onDurableDisconnect(error.message ?? String(describing: error), token, checkpoint)
                     } else {
                         self.clearActiveJob(token: token)
                         onError(KotlinThrowable(message: error.message ?? String(describing: error)))
@@ -127,8 +134,15 @@ final class ChatKernelDurableTextProvider: IOSAgentTextProvider, IOSAgentStreami
         lock.withLock { requestToken == token }
     }
 
+    var latestResponseId: String? {
+        lock.withLock { latestCheckpoint?.responseId }
+    }
+
     func invalidateCompletedRequest() {
-        lock.withLock { requestToken = UUID() }
+        lock.withLock {
+            requestToken = UUID()
+            latestCheckpoint = nil
+        }
     }
 
     func cancelLocalStream() {

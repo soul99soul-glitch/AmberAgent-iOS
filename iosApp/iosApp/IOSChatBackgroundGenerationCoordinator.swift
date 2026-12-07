@@ -98,8 +98,7 @@ final class IOSChatBackgroundGenerationCoordinator {
     var activeRunStates: [String: IOSChatBackgroundRunState] = [:]
     var activeBackgroundTasks: [String: IOSChatBackgroundExecution] = [:]
     let payloadWriter = IOSChatBackgroundPayloadWriter()
-    var pendingPayloadSnapshots: [String: (generation: UInt64, handoff: IOSChatBackgroundHandoff)] = [:]
-    var pendingPayloadGeneration: UInt64 = 0
+    var pendingPayloadWrites: [String: UUID] = [:]
     var subAgentTimeoutTasks: [String: Task<Void, Never>] = [:]
     private(set) var activeDetachedResponseTasks: [String: Task<Void, Never>] = [:]
     var activeDetachedResponseJobs: [String: Kotlinx_coroutines_coreJob] = [:]
@@ -133,6 +132,7 @@ final class IOSChatBackgroundGenerationCoordinator {
     var registerRequestOverrideForTesting: ((String) -> Bool)?
     var resumeDetachedResponsesOverrideForTesting: (() -> Void)?
     var persistHandoffOverrideForTesting: ((IOSChatBackgroundHandoff, String) throws -> Void)?
+    var beforePayloadCommitForTesting: (@MainActor (IOSChatBackgroundHandoff) async throws -> Void)?
 #endif
     private let registersPersistedTasksOnStart: Bool
 
@@ -514,6 +514,8 @@ final class IOSChatBackgroundGenerationCoordinator {
         guard register(requestId: requestId) else { return false }
         do {
             try await persistAsync(handoff: handoff, requestId: requestId)
+        } catch is CancellationError {
+            return false
         } catch {
             NSLog("[AmberChatBG] Failed to persist durable response checkpoint: \(error)")
             return false
@@ -527,72 +529,37 @@ final class IOSChatBackgroundGenerationCoordinator {
     /// second model run. The existing payload/task map becomes the single
     /// cold-start owner; later sequence updates stay in memory because resume
     /// replays this response from its beginning.
-    func checkpointDurableResponse(
-        _ handoff: IOSChatBackgroundHandoff,
-        onBackgroundFailure: (@MainActor (Error) -> Void)? = nil
-    ) -> Bool {
-        guard handoff.mode == .resumeResponse,
-              handoff.responseId != nil else {
-            return false
-        }
-        WatchTaskCoordinator.shared.registerRun(
-            runId: handoff.runId,
-            startedAt: handoff.startedAt
-        )
+    func checkpointDurableResponse(_ handoff: IOSChatBackgroundHandoff) -> Bool {
+        guard handoff.mode == .resumeResponse, handoff.responseId != nil else { return false }
+        WatchTaskCoordinator.shared.registerRun(runId: handoff.runId, startedAt: handoff.startedAt)
         let requestId = requestIdentifier(for: handoff.runId)
         guard register(requestId: requestId) else { return false }
-#if DEBUG
-        if persistHandoffOverrideForTesting != nil {
-            do {
-                try persist(handoff: handoff, requestId: requestId)
-            } catch {
-                NSLog("[AmberChatBG] Failed to persist durable response checkpoint: \(error)")
-                return false
-            }
-            remember(runId: handoff.runId, requestId: requestId)
-            refreshCachedCheckpoint(handoff, requestId: requestId)
-            return true
+        do {
+            try persist(handoff: handoff, requestId: requestId)
+        } catch {
+            NSLog("[AmberChatBG] Failed to persist durable response checkpoint: \(error)")
+            return false
         }
-#endif
-        enqueueOffMainActorPersist(
-            handoff: handoff,
-            requestId: requestId,
-            debounceMs: 0,
-            onFailure: onBackgroundFailure
-        )
         remember(runId: handoff.runId, requestId: requestId)
         refreshCachedCheckpoint(handoff, requestId: requestId)
         return true
     }
 
     /// Advance the foreground owner's durable payload without starting or ending its run.
-    func checkpointForegroundContinuation(
-        _ handoff: IOSChatBackgroundHandoff,
-        onBackgroundFailure: (@MainActor (Error) -> Void)? = nil
-    ) -> Bool {
+    func checkpointForegroundContinuation(_ handoff: IOSChatBackgroundHandoff) async -> Bool {
         let requestId = requestIdentifier(for: handoff.runId)
         guard handoff.mode == .continueModel, handoff.responseId == nil,
               taskMap()[requestId] == handoff.runId,
               activeBackgroundTasks[requestId] == nil,
               activeDetachedResponseTasks[requestId] == nil else { return false }
-#if DEBUG
-        if persistHandoffOverrideForTesting != nil {
-            do {
-                try persist(handoff: handoff, requestId: requestId)
-            } catch {
-                NSLog("[AmberChatBG] Failed to advance foreground checkpoint: \(error)")
-                return false
-            }
-            refreshCachedCheckpoint(handoff, requestId: requestId)
-            return true
+        do {
+            try await persistAsync(handoff: handoff, requestId: requestId)
+        } catch is CancellationError {
+            return false
+        } catch {
+            NSLog("[AmberChatBG] Failed to advance foreground checkpoint: \(error)")
+            return false
         }
-#endif
-        enqueueOffMainActorPersist(
-            handoff: handoff,
-            requestId: requestId,
-            debounceMs: 40,
-            onFailure: onBackgroundFailure
-        )
         refreshCachedCheckpoint(handoff, requestId: requestId)
         return true
     }
@@ -627,7 +594,8 @@ final class IOSChatBackgroundGenerationCoordinator {
         if let override = resumeDetachedResponsesOverrideForTesting { override(); return }
 #endif
         for (requestId, _) in taskMap() {
-            guard activeBackgroundTasks[requestId] == nil,
+            guard pendingPayloadWrites[requestId] == nil,
+                  activeBackgroundTasks[requestId] == nil,
                   activeDetachedResponseTasks[requestId] == nil,
                   let job = job(for: requestId),
                   job.mode == .resumeResponse,
@@ -1538,7 +1506,11 @@ final class IOSChatBackgroundGenerationCoordinator {
                 removePayload(requestId: requestId)
             }
         } else if let runId {
-            let matching = map.filter { $0.value == runId }.map(\.key)
+            var matching = Set(map.filter { $0.value == runId }.map(\.key))
+            let pendingRequestId = requestIdentifier(for: runId)
+            if pendingPayloadWrites[pendingRequestId] != nil {
+                matching.insert(pendingRequestId)
+            }
             for requestId in matching {
                 backgroundInterruptedRequestIds.remove(requestId)
                 foregroundResumeInFlightRequestIds.remove(requestId)

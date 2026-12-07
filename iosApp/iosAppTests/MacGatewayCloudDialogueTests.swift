@@ -6,6 +6,102 @@ import UIKit
 
 @Suite("Mac Gateway Cloud Dialogue v1", .serialized)
 struct MacGatewayCloudDialogueTests {
+    @Test @MainActor func connectedScopedHistoryReceivesStreamDuringAndAfterCatchUp() async throws {
+        actor HistoryGateway {
+            private(set) var requestedCursors: [Int64] = []
+            private var firstPage: CheckedContinuation<Void, Never>?
+            private var released = false
+
+            func waitForFirstPage(after cursor: Int64) async {
+                requestedCursors.append(cursor)
+                guard cursor == 0, !released else { return }
+                await withCheckedContinuation { firstPage = $0 }
+            }
+
+            func release() {
+                released = true
+                firstPage?.resume()
+                firstPage = nil
+            }
+        }
+
+        let conversationID = "scoped-history"
+        let deviceID = "scoped-device"
+        func reply(_ seq: Int64) -> MacGatewayCloudDialogueEvent {
+            .init(seq: seq, id: "reply-\(seq)", kind: .assistantReply, role: "assistant", text: "Reply \(seq)",
+                  topicId: "turn-\(seq)", conversationId: conversationID, privateAudienceOnly: true,
+                  audienceOwnerId: deviceID)
+        }
+        let pages = [
+            0: try JSONEncoder().encode(MacGatewayCloudDialogueEventsPage(
+                items: (1...100).map { reply(Int64($0)) }, nextCursor: 100
+            )),
+            100: try JSONEncoder().encode(MacGatewayCloudDialogueEventsPage(items: [reply(101)], nextCursor: 101))
+        ]
+        let gateway = HistoryGateway()
+        defer { Task { await gateway.release() } }
+        let store = MacGatewayStore(defaults: try #require(UserDefaults(suiteName: UUID().uuidString)))
+        let client = MacGatewayClient(
+            addrs: ["example.invalid"], port: 443, fingerprint: "scoped-fingerprint", token: "scoped-token",
+            transport: { request, _ in
+                let url = try #require(request.url)
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                let cursor = query?.first(where: { $0.name == "after" })?.value.flatMap(Int64.init) ?? -1
+                await gateway.waitForFirstPage(after: cursor)
+                let data = try #require(pages[Int(cursor)])
+                return (data, try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+            }
+        )
+        store.configureForTesting(
+            connection: .init(gatewayId: "scoped-gateway", name: "Cloud", addrs: ["example.invalid"],
+                              port: 443, fingerprint: "scoped-fingerprint", deviceId: deviceID),
+            client: client
+        )
+        store.crossDeviceEventStreamState = .connected
+        store.markScopedConversationDelegated(conversationID)
+        let scope = try #require(MacGatewayDialogueReadScope(store: store, conversationId: conversationID))
+        let history = ScopedCloudDialogueHistory()
+        let host = UIHostingController(rootView: Text("Scoped history")
+            .modifier(ScopedCloudDialoguePolling(store: store, scope: scope, history: history))
+            .environment(\.scenePhase, .active))
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+
+        let clock = ContinuousClock()
+        let startDeadline = clock.now.advanced(by: .seconds(2))
+        while await gateway.requestedCursors.isEmpty, clock.now < startDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let initialRequests = await gateway.requestedCursors
+        try #require(initialRequests == [0])
+        func streamReply(_ seq: Int64) async throws {
+            let event = reply(seq)
+            let envelope = CrossDeviceEventEnvelope(
+                eventSeq: seq, eventId: event.id, type: "dialogue.event", occurredAtMs: 1000,
+                conversationId: conversationID, payloadData: try JSONEncoder().encode(event)
+            )
+            await store.handleCrossDeviceStreamEvent(envelope)
+        }
+
+        try await streamReply(250)
+        #expect(history.rows(in: scope).map(\.seq) == [250])
+        await gateway.release()
+        let catchUpDeadline = clock.now.advanced(by: .seconds(2))
+        while history.cursor < 101, clock.now < catchUpDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let cursors = await gateway.requestedCursors
+        #expect(cursors == [0, 100], "SSE must not skip an intervening page")
+        #expect(history.rows(in: scope).suffix(2).map(\.seq) == [101, 250])
+
+        try await streamReply(251)
+        #expect(history.rows(in: scope).suffix(3).map(\.seq) == [101, 250, 251])
+    }
+
     @Test @MainActor func delegatedWorkDatesDistinguishBackfillFromLiveArrival() throws {
         let store = MacGatewayStore(defaults: try #require(UserDefaults(suiteName: UUID().uuidString)))
         func item(_ seq: Int64, _ work: String, updated: Int64? = nil) -> MacGatewayCloudDialogueEvent {
@@ -192,6 +288,58 @@ struct MacGatewayCloudDialogueTests {
         }
         try await Task.sleep(for: .milliseconds(350))
         #expect(events.count == 2, "Failure, cancellation and blocking are not successful completion")
+    }
+
+    @Test @MainActor func stopInFlightBelongsToItsConversation() throws {
+        let suite = "GatewayStopScope.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults)
+        store.cloudDialogueSubmissions = [MacGatewayCloudDialoguePersistedSubmission(
+            gatewayId: "gateway", deviceId: "device", kind: .stopWorkItem, requestId: "stop-a",
+            workItemId: "work:a", text: nil, receipt: nil, lastError: nil, updatedAt: Date(),
+            isConfirmedNotExecuted: false, conversationId: "Conversation-A"
+        )]
+        store.busyCloudDialogueRequestIds.insert("stop-a")
+
+        #expect(store.hasInFlightStopWorkItemRequest(forConversationId: "conversation-a"))
+        #expect(!store.hasInFlightStopWorkItemRequest(forConversationId: "conversation-b"))
+        store.busyCloudDialogueRequestIds.remove("stop-a")
+        #expect(!store.hasInFlightStopWorkItemRequest(forConversationId: "conversation-a"))
+    }
+
+    @Test @MainActor func firstDialoguePollUsesTheHydratedCursor() async throws {
+        let suite = "GatewayHydration.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults)
+        let connection = MacGatewayConnection(gatewayId: "gateway", name: "Gateway", addrs: ["example.invalid"],
+                                              port: 443, fingerprint: "fixture", deviceId: "device")
+        let client = MacGatewayClient(
+            addrs: connection.addrs, port: 443, fingerprint: "fixture", token: "fixture",
+            transport: { request, _ in
+                let url = try #require(request.url)
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                #expect(query?.first { $0.name == "after" }?.value == "11")
+                let page = MacGatewayCloudDialogueEventsPage(items: [], nextCursor: 11)
+                let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                return (try JSONEncoder().encode(page), response)
+            }
+        )
+        store.configureForTesting(connection: connection, client: client)
+        let persisted = MacGatewayCloudDialoguePersistedEnvelope(
+            gatewayId: connection.gatewayId, deviceId: connection.deviceId, isCloudMainDialogueSelected: true,
+            cursor: 11, events: [], receipts: [:], followups: [], progressByWorkItem: [:], submissions: []
+        )
+        defaults.set(try JSONEncoder().encode(persisted), forKey: MacGatewayStore.cloudDialogueStateKey)
+        store.initialPayloadHydrationTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(20))
+            store.loadPersistedCloudDialogueState()
+        }
+        defer { store.initialPayloadHydrationTask = nil }
+
+        _ = try await store.pollCloudDialogueEvents(reconcileSubmissions: false).get()
+        #expect(store.cloudDialogueCursor == 11)
     }
 
     @Test @MainActor func standaloneResultNormalizesEveryDisplayConsumerAndPersistence() throws {
