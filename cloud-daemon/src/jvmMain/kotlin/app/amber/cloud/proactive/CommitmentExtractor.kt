@@ -50,6 +50,7 @@ class CommitmentExtractor(
     queueCapacity: Int = DEFAULT_QUEUE_CAPACITY,
     private val onOptionalReaction: (suspend (conversationId: String, anchorEventId: String, userText: String, assistantText: String, emoji: String) -> Unit)? = null,
     private val openLoopScorer: OpenLoopScorer? = null,
+    private val onDiagnosticError: (kind: String, detail: String) -> Unit = { _, _ -> },
 ) : Closeable {
 
     private sealed interface QueueCommand {
@@ -105,8 +106,14 @@ class CommitmentExtractor(
                         processTurn(cmd)
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (_: Throwable) {
-                        // 后台异步抽取异常不得影响主对话或中断消费循环
+                    } catch (t: Throwable) {
+                        // 后台异步抽取异常不得影响主对话或中断消费循环，但需落盘诊断事件
+                        runCatching {
+                            onDiagnosticError(
+                                "commitment_extractor_error",
+                                CredentialRedactor.redact("conv=${cmd.conversationId}, error=${t::class.simpleName}: ${t.message.orEmpty()}").take(300),
+                            )
+                        }
                     } finally {
                         if (cmd.scoreOnly) scoreOnlyPending.set(false)
                     }

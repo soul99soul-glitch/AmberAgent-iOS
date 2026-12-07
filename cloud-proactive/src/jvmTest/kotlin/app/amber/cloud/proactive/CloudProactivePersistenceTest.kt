@@ -303,23 +303,59 @@ class CloudProactivePersistenceTest {
             val startMs = nowMs + 20 * 60_000L
             val endMs = startMs + 60 * 60_000L
 
-            // Empty recalledMemories drops BEFORE recordDedupKey
-            val dropped = filter.evaluate(
+            // Routine non-important event without agenda/conflict drops with 0 output
+            val routineDropped = filter.evaluate(
+                ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                    signalId = "prep_ev_routine",
+                    eventSignature = "sig-routine",
+                    eventTitle = "每日例会",
+                    startMs = startMs,
+                    endMs = endMs,
+                    minutesUntilStart = 20,
+                    recalledMemories = emptyList(),
+                    isRoutine = true,
+                    isImportant = false,
+                    timestampEpochMs = nowMs,
+                )
+            )
+            assertIs<L1Outcome.DroppedUnchanged>(routineDropped)
+
+            // Non-routine event without memory -> Track 1 single-line deterministic reminder (skipL2=true, active)
+            val lightReminder = assertIs<L1Outcome.PassedWithDelta>(
+                filter.evaluate(
+                    ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                        signalId = "prep_ev_nomem",
+                        eventSignature = "sig-nomem",
+                        eventTitle = "项目对齐会",
+                        startMs = startMs,
+                        endMs = endMs,
+                        minutesUntilStart = 20,
+                        recalledMemories = emptyList(),
+                        timestampEpochMs = nowMs,
+                    )
+                )
+            )
+            assertTrue(lightReminder.skipL2)
+            assertTrue(lightReminder.preferActiveDelivery)
+            assertEquals(endMs + 30 * 60_000L, lightReminder.expiresAtEpochMs)
+            assertFalse(lightReminder.deltaSummary.contains("明确目标"))
+
+            // Same event without material change -> 14d rolling prep:v2 dedup drops it
+            val dupNoChange = filter.evaluate(
                 ProactiveTriggerSignal.UpcomingEventPrepSignal(
                     signalId = "prep_ev_nomem",
                     eventSignature = "sig-nomem",
                     eventTitle = "项目对齐会",
                     startMs = startMs,
                     endMs = endMs,
-                    minutesUntilStart = 20,
+                    minutesUntilStart = 19,
                     recalledMemories = emptyList(),
-                    timestampEpochMs = nowMs,
+                    timestampEpochMs = nowMs + 60_000L,
                 )
             )
-            assertIs<L1Outcome.DroppedUnchanged>(dropped)
-            assertFalse(filter.hasProcessedDeduplicationKey("prep:event:sig-nomem"))
+            assertIs<L1Outcome.DroppedUnchanged>(dupNoChange)
 
-            // Same event later gains relevant memory -> passes with expiresAtEpochMs = endMs + 30min
+            // Same event later gains relevant memory (materialHash changes) -> passes to lightweight L2 with expiresAtEpochMs = endMs + 30min
             val passed = filter.evaluate(
                 ProactiveTriggerSignal.UpcomingEventPrepSignal(
                     signalId = "prep_ev_nomem",
@@ -333,9 +369,16 @@ class CloudProactivePersistenceTest {
                 )
             )
             val delta = assertIs<L1Outcome.PassedWithDelta>(passed)
+            assertFalse(delta.skipL2)
+            assertTrue(delta.preferActiveDelivery)
             assertEquals(endMs + 30 * 60_000L, delta.expiresAtEpochMs)
             assertFalse(delta.deltaSummary.contains("未检索到历史关联记忆"))
-            assertTrue(filter.hasProcessedDeduplicationKey("prep:event:sig-nomem"))
+            val expectedHash = L1DeterministicFilter.buildPrepMaterialHash(
+                startMs = startMs,
+                endMs = endMs,
+                memoryMaterialSignature = "项目对齐会需要确认里程碑日期",
+            )
+            assertTrue(filter.hasProcessedDeduplicationKey("prep:v2:sig-nomem:$expectedHash"))
 
             // Morning briefing expires at 22:00 on briefing date in zoneId
             val briefZone = ZoneId.of("Asia/Tokyo")

@@ -39,10 +39,24 @@ class DeviceContextPrepTriggerSource(
 
         for (snap in snapshots) {
             val deviceLabel = snap.deviceName.ifBlank { snap.deviceId }
+            val freshItems = snap.freshCalendarItems(nowEpochMs)
+            val nonAllDayItems = freshItems.filter { !it.allDay }
 
-            // 1. 会前 15–30 分钟临近日程（非全天、非未标重点的周期会、日历域 24h 内新鲜）
-            for (item in snap.freshCalendarItems(nowEpochMs)) {
-                if (item.allDay || (item.routine && !item.important)) continue
+            // 1. 会前 15–30 分钟临近日程（非全天、非无实质变更的常规周期例会、日历域 24h 内新鲜）
+            for (item in nonAllDayItems) {
+                val hasAgenda = !item.notesSummary.isNullOrBlank()
+                val conflictPeers = nonAllDayItems.filter { other ->
+                    other !== item &&
+                        !(item.routine && other.routine) &&
+                        item.startMs < other.endMs &&
+                        other.startMs < item.endMs
+                }
+                val conflictSig = conflictPeers
+                    .map { "${it.title.trim().lowercase()}@${it.startMs}-${it.endMs}" }
+                    .sorted()
+                    .takeIf { it.isNotEmpty() }
+                    ?.joinToString(";")
+                if (item.routine && !item.important && !hasAgenda) continue
                 val deltaMs = item.startMs - nowEpochMs
                 if (deltaMs < UPCOMING_WINDOW_MIN_MS || deltaMs > UPCOMING_WINDOW_MAX_MS) continue
                 val normalizedTitle = item.title.trim().replace(WHITESPACE_REGEX, " ").lowercase()
@@ -51,18 +65,28 @@ class DeviceContextPrepTriggerSource(
                 ).take(24)
                 if (!seenEventSignatures.add(sig)) continue
 
-                val queryTerms = tokenizeQueryTerms(item.title)
-                val recalled = if (queryTerms.isEmpty()) {
+                val queryTerms = tokenizeQueryTerms(
+                    listOfNotNull(item.title, item.notesSummary).joinToString(" ")
+                )
+                val matchedRecords = if (queryTerms.isEmpty()) {
                     emptyList()
                 } else {
-                    memoryStore.recallForPrompt(query = item.title, limit = Int.MAX_VALUE, requireMatch = true)
+                    memoryStore.listMemories()
                         .asSequence()
                         .filter { isRelevantMemory(it.content, queryTerms) }
-                        .map { it.content }
-                        .distinct()
+                        .sortedWith(
+                            compareByDescending<app.amber.core.memory.model.MemoryRecord> { it.pinned }
+                                .thenByDescending { record -> queryTerms.count { term -> record.content.lowercase().contains(term) } }
+                                .thenByDescending { it.updatedAt }
+                        )
+                        .distinctBy { it.content }
                         .take(5)
                         .toList()
                 }
+                val recalled = matchedRecords.map { it.content }
+                val memoryMaterialSig = matchedRecords
+                    .sortedBy { it.id }
+                    .joinToString(",") { "${it.id}:${it.updatedAt}" }
                 val minutesUntil = (deltaMs.toDouble() / 60_000.0).roundToInt().coerceIn(15, 30)
                 val topicKey = item.seriesKey?.let { "prep:event:s:$it" } ?: "prep:event:$sig"
                 signals.add(
@@ -77,6 +101,13 @@ class DeviceContextPrepTriggerSource(
                         recalledMemories = recalled,
                         topicKey = topicKey,
                         timestampEpochMs = nowEpochMs,
+                        seriesKey = item.seriesKey,
+                        isRoutine = item.routine,
+                        isImportant = item.important,
+                        location = item.location,
+                        notesSummary = item.notesSummary,
+                        memoryMaterialSignature = memoryMaterialSig,
+                        conflictSignature = conflictSig,
                     )
                 )
             }
@@ -122,9 +153,40 @@ class DeviceContextPrepTriggerSource(
         const val UPCOMING_WINDOW_MAX_MS = 30 * 60_000L
         const val OVERDUE_THRESHOLD_MS = 24 * 60 * 60 * 1000L
         private val WHITESPACE_REGEX = Regex("\\s+")
+        private val ASCII_TOKEN_REGEX = Regex("[a-z0-9]+(?:[._-][a-z0-9]+)*")
+        private val CJK_RUN_REGEX = Regex("[\\u4E00-\\u9FFF\\u3400-\\u4DBF]+")
+        private val GENERIC_MEETING_BIGRAMS = setOf(
+            "会议", "例会", "周会", "日会", "站会", "讨论", "同步", "日程", "提醒",
+            "安排", "预占", "内容", "专项", "准备", "时间", "沟通", "每周", "每日",
+        )
 
-        internal fun tokenizeQueryTerms(query: String): List<String> =
-            query.lowercase().split(WHITESPACE_REGEX).filter { it.length >= 2 }.distinct()
+        /**
+         * 中英文混合分词：ASCII 词元（len ≥ 2）+ CJK 连续汉字 2-gram（剔除纯例会泛词）。
+         */
+        internal fun tokenizeQueryTerms(query: String): List<String> {
+            val lowered = query.lowercase()
+            val out = LinkedHashSet<String>()
+            for (match in ASCII_TOKEN_REGEX.findAll(lowered)) {
+                val token = match.value
+                if (token.length >= 2) {
+                    out.add(token)
+                }
+            }
+            for (match in CJK_RUN_REGEX.findAll(lowered)) {
+                val run = match.value
+                if (run.length < 2) continue
+                for (i in 0 until run.length - 1) {
+                    val bigram = run.substring(i, i + 2)
+                    if (bigram !in GENERIC_MEETING_BIGRAMS) {
+                        out.add(bigram)
+                    }
+                }
+            }
+            return out.toList()
+        }
+
+        private fun isCjkToken(term: String): Boolean =
+            term.isNotEmpty() && term.all { ch -> ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF' }
 
         internal fun isRelevantMemory(content: String, queryTerms: List<String>): Boolean {
             if (queryTerms.isEmpty()) return false
@@ -132,12 +194,12 @@ class DeviceContextPrepTriggerSource(
             var matchedDistinct = 0
             for (term in queryTerms) {
                 if (lowered.contains(term)) {
-                    if (term.length >= 3) return true
+                    if (!isCjkToken(term) && term.length >= 3) return true
                     matchedDistinct++
                     if (matchedDistinct >= 2) return true
                 }
             }
-            return false
+            return matchedDistinct == 1 && queryTerms.size == 1 && isCjkToken(queryTerms[0])
         }
     }
 }

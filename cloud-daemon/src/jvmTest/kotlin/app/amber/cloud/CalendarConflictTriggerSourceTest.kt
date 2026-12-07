@@ -89,8 +89,9 @@ class CalendarConflictTriggerSourceTest {
                 {"title":"客户方案评审","startMs":$tomorrow1440,"endMs":$tomorrow1450,"allDay":false,"routine":false}
                 """.trimIndent(),
             )
-            // Before 18:00, tomorrow is NOT checked yet
-            assertTrue(kernel.calendarConflictTriggerSource.pollAll(epochMsAt(2026, 12, 5, 17, 59)).isEmpty())
+            // P0-5: Tomorrow conflicts are detected during daytime (non-quiet hours) without waiting for 18:00
+            val daytimePolled = kernel.calendarConflictTriggerSource.pollAll(epochMsAt(2026, 12, 5, 10, 0))
+            assertEquals(1, daytimePolled.size)
 
             val polled = kernel.calendarConflictTriggerSource.pollAll(eveningNow)
             assertEquals(1, polled.size)

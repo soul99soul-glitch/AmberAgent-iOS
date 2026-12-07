@@ -315,6 +315,7 @@ class HeartbeatDigOrchestrator(
     private val onPublicHighTierNotify: suspend (conversationId: String, signalId: String, title: String, text: String, tier: Int, silent: Boolean) -> Unit = { _, _, _, _, _, _ -> },
     private val clockMs: () -> Long = System::currentTimeMillis,
     internal var publicFetcherOverride: (suspend (OpenLoopRecord) -> PublicEvidenceFetchResult?)? = null,
+    private val onDiagnosticError: (kind: String, detail: String) -> Unit = { _, _ -> },
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val inFlight = AtomicBoolean(false)
@@ -368,12 +369,25 @@ class HeartbeatDigOrchestrator(
         val dedicatedJudge = configuredJudge?.takeIf { it.supportsBoundedOutput }
         val publicJudge = dedicatedJudge ?: mainModel.takeIf { useMainModelForPublicDig && it.supportsBoundedOutput }
         val loop = openLoopStore.selectNextDueLoop(nowMs, mailSpreadMs, includePublicLoops = publicJudge != null)
-            ?: return HeartbeatTickOutcome.Skipped("no_due_loop")
+        if (loop == null) {
+            restraintGate.recordHeartbeatCheck(nowMs, outcome = "no_due_loop")
+            return HeartbeatTickOutcome.Skipped("no_due_loop")
+        }
 
-        return when (loop.kind) {
+        val outcome = when (loop.kind) {
             OpenLoopRecord.KIND_MAIL_WATCH -> executeMailWatchDig(loop, nowMs)
             else -> executePublicLoopDig(loop, nowMs, checkNotNull(publicJudge), includeConversationSummaries = dedicatedJudge != null)
         }
+        val outcomeCode = when (outcome) {
+            is HeartbeatTickOutcome.Skipped -> outcome.reason
+            is HeartbeatTickOutcome.NoDeltaSilent -> outcome.reason
+            is HeartbeatTickOutcome.DeferredForNewConversation -> "deferred_new_conversation"
+            is HeartbeatTickOutcome.AbortedBeforePublish -> outcome.reason
+            is HeartbeatTickOutcome.Published -> "published"
+            is HeartbeatTickOutcome.MailWatchWaiting -> outcome.status
+        }
+        restraintGate.recordHeartbeatCheck(nowMs, outcome = outcomeCode)
+        return outcome
     }
 
     private suspend fun executePublicLoopDig(
@@ -402,7 +416,13 @@ class HeartbeatDigOrchestrator(
             fetch()
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            runCatching {
+                onDiagnosticError(
+                    "heartbeat_public_fetch_error",
+                    CredentialRedactor.redact("loopId=${loop.id}, error=${t::class.simpleName}: ${t.message.orEmpty()}").take(300),
+                )
+            }
             openLoopStore.recordDigAttempt(loop.id, loop.version, nowMs)
             return HeartbeatTickOutcome.NoDeltaSilent(loop.id, "fetch_failed")
         }

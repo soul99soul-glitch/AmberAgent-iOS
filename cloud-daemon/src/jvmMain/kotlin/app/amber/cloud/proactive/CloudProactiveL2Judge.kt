@@ -32,10 +32,10 @@ class CloudProactiveL2Judge(
 
         val taskGuidance = when {
             isMeetingPrep -> """
-                这是一条即将开始的日程提醒。请结合日程标题和给出的历史记忆评估是否值得主动提醒：
-                - 只有当给出的历史记忆提供了与本次日程直接相关、可执行的准备点时，才设 `noteworthy=true`；
-                - 只根据标题就能写出的通用建议一律设 `noteworthy=false`；
-                - `summary` 只能引用给出的记忆里的事实，简洁输出会前要点（总长不超过 320 字）。
+                这是一条即将开始的日程提醒。请结合日程标题和给出的历史记忆评估是否需要附带具体事实提醒：
+                - 只有当给出的历史记忆提供了与本次日程直接相关、可执行的事实/待办时，才设 `noteworthy=true`；
+                - 严禁仅凭标题编造通用模板废话（绝对禁止输出「1. 明确目标」「2. 列出卡点」「2. 梳理卡点」「3. 会后出纪要」「根据您的日程」「希望对你有帮助」等套话），无实质事实一律设 `noteworthy=false`；
+                - `summary` 只能引用给出的记忆里的真实事实，用 1–2 句自然短句直接说重点，总长不超过 140 字。
             """.trimIndent()
             isOverdueReminder -> """
                 这是一条已延期超过 24 小时的待办汇总。请在 `summary` 中温和汇总提醒用户「是否需要改期或先拆出第一步」，语气克制不催促。
@@ -82,7 +82,11 @@ class CloudProactiveL2Judge(
         val parsed = NoteworthyResponseParser.parseModelReply(reply.toText())
             ?: return conservativeFallback("L2 输出非合法结构化 JSON，保守跳过")
 
-        return parsed.copy(summary = CredentialRedactor.redact(parsed.summary).take(400))
+        if (isMeetingPrep && parsed.noteworthy && containsBannedMeetingTemplate(parsed.summary)) {
+            return conservativeFallback("命中通用会议准备模板废话，拦截")
+        }
+
+        return parsed.copy(summary = CredentialRedactor.redact(parsed.summary).take(if (isMeetingPrep) 140 else 400))
     }
 
     private fun conservativeFallback(reason: String): L2NoteworthyScore =
@@ -96,6 +100,17 @@ class CloudProactiveL2Judge(
         )
 
     companion object {
+        internal val BANNED_TEMPLATE_PATTERNS = listOf(
+            Regex("""1[.、．]\s*明确(?:会议)?目标"""),
+            Regex("""2[.、．]\s*(?:列出|梳理)卡点"""),
+            Regex("""3[.、．]\s*会后出纪要"""),
+            Regex("""明确会议目标.*会后出纪要"""),
+            Regex("""根据您的日程"""),
+            Regex("""希望对你有帮助"""),
+        )
+
+        internal fun containsBannedMeetingTemplate(text: String): Boolean =
+            BANNED_TEMPLATE_PATTERNS.any { it.containsMatchIn(text) }
         /** Explicit public L2 only. Callers decide whether their workflow permits a fallback. */
         fun configuredModelClientOrNull(
             config: CloudDaemonConfig,

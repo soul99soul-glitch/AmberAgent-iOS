@@ -39,6 +39,7 @@ kotlin {
                 implementation("com.google.zxing:core:3.5.4")
                 implementation("org.jsoup:jsoup:1.23.2")
                 implementation("com.nimbusds:nimbus-jose-jwt:10.10")
+                implementation("org.slf4j:slf4j-simple:2.0.17")
                 implementation(libs.ktor.client.content.negotiation)
                 implementation(libs.ktor.serialization.kotlinx.json)
                 implementation("io.ktor:ktor-server-core-jvm:${libs.versions.ktor.get()}")

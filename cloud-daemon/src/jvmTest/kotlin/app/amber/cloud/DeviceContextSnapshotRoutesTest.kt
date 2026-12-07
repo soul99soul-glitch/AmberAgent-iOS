@@ -525,4 +525,57 @@ class DeviceContextSnapshotRoutesTest {
         }
     }
 
+    @Test
+    fun `P0-1 1h live presence heartbeat never shortens 24h calendar snapshot TTL or erases calendar capturedAt`() = runBlocking {
+        val dir = Files.createTempDirectory("devctx-p01-ttl").toFile()
+        val state = CloudGatewayState(dir)
+        try {
+            val pair = state.pairDevice(state.issuePairingTicket(), "ios", "Owner iPhone") as CloudGatewayState.PairResult.Success
+            val owner = state.findDeviceById(pair.deviceId)!!
+            val t0 = 1_796_500_000_000L
+            val fullPayload = """
+                {
+                  "capturedAtEpochMs": $t0,
+                  "ttlSeconds": 86400,
+                  "domains": {
+                    "calendarUpcoming": {
+                      "items": [
+                        {"title": "12月手机新品发布会彩排", "startMs": ${t0 + 4 * 3_600_000L}, "endMs": ${t0 + 5 * 3_600_000L}, "allDay": false, "location": "科技园篮球馆"}
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+            val storedFull = state.deviceContextStore.putRawJson(owner, fullPayload.toByteArray(), t0) as DeviceContextSnapshotStore.PutResult.Stored
+            assertEquals(t0 + 86_400_000L, storedFull.snapshot.expiresAtEpochMs)
+            assertEquals(t0, storedFull.snapshot.domains.calendarUpcoming?.capturedAtEpochMs)
+
+            // 5 minutes later, live presence heartbeat arrives with domains=null and ttlSeconds=3600
+            val tHeartbeat = t0 + 5 * 60_000L
+            val presencePayload = """
+                {
+                  "capturedAtEpochMs": $tHeartbeat,
+                  "ttlSeconds": 3600,
+                  "foregroundState": "background",
+                  "batteryPercent": 82
+                }
+            """.trimIndent()
+            val storedPresence = state.deviceContextStore.putRawJson(owner, presencePayload.toByteArray(), tHeartbeat) as DeviceContextSnapshotStore.PutResult.Stored
+            assertEquals(t0 + 86_400_000L, storedPresence.snapshot.expiresAtEpochMs, "1 小时在场心跳绝不能把 24 小时快照过期时间缩短为 1 小时")
+            assertEquals(t0, storedPresence.snapshot.domains.calendarUpcoming?.capturedAtEpochMs, "calendarUpcoming.capturedAtEpochMs 必须保持原上传时间")
+
+            // 2 hours later (past the 1h heartbeat TTL!), listActiveSnapshots still returns full calendar items intact
+            val tPlus2h = t0 + 2 * 3_600_000L
+            val active = state.deviceContextStore.listActiveSnapshots(nowEpochMs = tPlus2h, allowedDeviceIds = setOf(owner.id))
+            assertEquals(1, active.size, "2 小时后快照不得被误删")
+            val calItem = active.single().domains.calendarUpcoming!!.items.single()
+            assertEquals("12月手机新品发布会彩排", calItem.title)
+            assertEquals("科技园篮球馆", calItem.location)
+            assertEquals("background", active.single().foregroundState)
+            assertEquals(82, active.single().batteryPercent)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
 }

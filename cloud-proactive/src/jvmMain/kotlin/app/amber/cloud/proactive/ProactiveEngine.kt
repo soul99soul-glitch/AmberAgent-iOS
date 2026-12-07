@@ -183,6 +183,7 @@ class ProactiveEngine(
                     urgency = l1.urgency,
                     userRequested = l1.userRequested,
                     signalId = l1.signalId,
+                    preferActiveDelivery = l1.preferActiveDelivery,
                 )
 
                 return when (verdict) {

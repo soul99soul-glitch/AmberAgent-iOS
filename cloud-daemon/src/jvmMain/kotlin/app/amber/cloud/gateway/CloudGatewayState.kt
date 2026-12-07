@@ -1161,6 +1161,9 @@ class CloudGatewayState(
         signalId: String,
         silentDelivery: Boolean,
         urgency: ProactiveUrgency = ProactiveUrgency.NORMAL,
+        cardTitle: String? = null,
+        cardBody: String? = null,
+        hidePreview: Boolean = false,
     ): PushMessagePayload? {
         val (provider, pushToken) = device.pushRegistration() ?: return null
         val interruptionLevel = when {
@@ -1168,12 +1171,31 @@ class CloudGatewayState(
             silentDelivery -> "passive"
             else -> "active"
         }
+        val resolvedTitle = if (hidePreview) {
+            "Amber 主动提醒"
+        } else {
+            cardTitle
+                ?.let { CredentialRedactor.redact(it) }
+                ?.replace('\r', ' ')
+                ?.replace('\n', ' ')
+                ?.trim()
+                ?.take(48)
+                ?.takeIf { it.isNotEmpty() }
+                ?: "Amber 主动提醒"
+        }
+        val resolvedBody = if (hidePreview) {
+            "点击查看提醒详情"
+        } else {
+            extractPushPreviewLine(cardBody)
+                ?.take(90)
+                ?: "点击查看提醒详情"
+        }
         return PushMessagePayload(
             deviceId = device.id,
             platform = device.platform,
             pushToken = pushToken,
-            title = "Amber 主动提醒",
-            body = "点击查看提醒详情",
+            title = resolvedTitle,
+            body = resolvedBody,
             sessionKey = null,
             toolCallId = null,
             category = "amber.proactive.card",
@@ -1188,6 +1210,21 @@ class CloudGatewayState(
             pushProvider = provider,
             tag = "proactive:$signalId",
         )
+    }
+
+    private fun extractPushPreviewLine(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        return CredentialRedactor.redact(raw)
+            .lineSequence()
+            .map { line ->
+                line.trim()
+                    .removePrefix("**摘要**：")
+                    .removePrefix("**摘要**:")
+                    .trimStart('#', '>', '•', '-', '*', ' ')
+                    .replace(Regex("""\s+"""), " ")
+                    .trim()
+            }
+            .firstOrNull { it.isNotEmpty() }
     }
 
     /**

@@ -96,6 +96,13 @@ sealed interface ProactiveTriggerSignal {
         val recalledMemories: List<String> = emptyList(),
         override val topicKey: String = "prep:event:$eventSignature",
         override val timestampEpochMs: Long = System.currentTimeMillis(),
+        val seriesKey: String? = null,
+        val isRoutine: Boolean = false,
+        val isImportant: Boolean = false,
+        val location: String? = null,
+        val notesSummary: String? = null,
+        val memoryMaterialSignature: String = "",
+        val conflictSignature: String? = null,
     ) : ProactiveTriggerSignal {
         override val category: TriggerCategory = TriggerCategory.EXTERNAL_SENSOR
     }
@@ -180,6 +187,36 @@ sealed interface ProactiveTriggerSignal {
     ) : ProactiveTriggerSignal {
         override val category: TriggerCategory =
             if (kind == "commitment") TriggerCategory.MEMORY_COMMITMENT else TriggerCategory.CLOCK_CRON
+    }
+
+    /** 类别 4D：统一待办临期提醒信号（轨道一确定性提醒，skipL2 = true） */
+    data class TodoDeadlineSignal(
+        override val signalId: String,
+        val todoId: String,
+        val dateKey: String,
+        val todoTitle: String,
+        val reminderText: String,
+        val dueAtMs: Long,
+        val remindAtMs: Long? = null,
+        override val topicKey: String = "todo:due:$todoId:$dateKey",
+        override val timestampEpochMs: Long = System.currentTimeMillis(),
+    ) : ProactiveTriggerSignal {
+        override val category: TriggerCategory = TriggerCategory.MEMORY_COMMITMENT
+    }
+
+    /** 类别 4E：云端主动洞察留言信号（轨道二，已通过四维门控与 SOUL.md 人格生成） */
+    data class ProactiveInsightSignal(
+        override val signalId: String,
+        val insightTopicHash: String,
+        val title: String,
+        val body: String,
+        val insightCategory: String, // "unclosed_followup" | "cross_source" | "external_delta" | "timely_care"
+        val followupCandidateId: String? = null,
+        val activeDelivery: Boolean = false,
+        override val topicKey: String = "insight:$insightTopicHash",
+        override val timestampEpochMs: Long = System.currentTimeMillis(),
+    ) : ProactiveTriggerSignal {
+        override val category: TriggerCategory = TriggerCategory.MEMORY_COMMITMENT
     }
 }
 

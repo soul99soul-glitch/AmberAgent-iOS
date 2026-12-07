@@ -931,7 +931,7 @@ class CloudProactiveCombo1Test {
             assertTrue(kernel.runProactiveCycle(nowOverrideMs = nowMs).isEmpty())
             assertEquals(0, l2CallCount.get())
 
-            // ② non-routine event without relevant memory -> L1 returns DroppedUnchanged, 0 L2 calls, dedup key not consumed
+            // ② non-routine event without relevant memory -> Track 1 single-line deterministic reminder (skipL2=true, 0 L2 calls, active)
             val noMemSnapshot = """
                 {
                   "capturedAtEpochMs": ${nowMs - 30_000L},
@@ -954,11 +954,12 @@ class CloudProactiveCombo1Test {
             assertTrue(noMemSignal.recalledMemories.isEmpty())
             val noMemCycle = kernel.runProactiveCycle(nowOverrideMs = nowMs)
             assertEquals(1, noMemCycle.size)
-            assertIs<ProactiveRunResult.DroppedAtL1>(noMemCycle.single())
-            assertEquals(0, l2CallCount.get())
-            assertFalse(kernel.proactiveEngine.l1Filter.hasProcessedDeduplicationKey("prep:event:${noMemSignal.eventSignature}"))
+            val noMemPushed = assertIs<ProactiveRunResult.PushedAtL3>(noMemCycle.single())
+            assertTrue(noMemPushed.l1Delta.skipL2)
+            assertFalse(noMemPushed.restraintVerdict.silentDelivery, "非例会无记忆轻提醒应走轨道一 active 推送")
+            assertEquals(0, l2CallCount.get(), "无记忆轻提醒严禁调用 L2 编造模板")
 
-            // ③ Title "Q2/Q5 背屏 AI 应用卡日会" with memory matching only 2-char token "ai" -> treated as no memory
+            // ③ Title "Q2/Q5 背屏 AI 应用卡日会" with memory matching only 2-char token "ai" -> treated as no memory (0 L2 calls)
             kernel.memoryStore.upsertMemory("我平时习惯用 AI 工具整理读书笔记", pinned = true)
             val shortAiSnapshot = """
                 {
@@ -981,30 +982,35 @@ class CloudProactiveCombo1Test {
             val shortAiSignal = assertIs<ProactiveTriggerSignal.UpcomingEventPrepSignal>(shortAiSignals.single())
             assertTrue(shortAiSignal.recalledMemories.isEmpty(), "仅命中 2 字词 ai 时必须按没有记忆处理")
             val shortAiCycle = kernel.runProactiveCycle(nowOverrideMs = nowMs)
-            assertIs<ProactiveRunResult.DroppedAtL1>(shortAiCycle.single())
+            val shortAiPushed = assertIs<ProactiveRunResult.PushedAtL3>(shortAiCycle.single())
+            assertTrue(shortAiPushed.l1Delta.skipL2)
             assertEquals(0, l2CallCount.get())
 
             // ④ Non-routine event WITH relevant memory -> pushed, proactive.expiresAtMs == endMs + 30min, L2 prompt has no hardcoded 4/4
+            // Reset daily prep category budget by testing on next day or fresh gate so ④ isn't capped by ②+③
+            val nextDayNow = nowMs + 86_400_000L
+            val nextDayStart = nextDayNow + 20 * 60_000L
+            val nextDayEnd = nextDayStart + 60 * 60_000L
             kernel.memoryStore.upsertMemory("VENICE 终版确认需要核对签署清单与上线时间")
             val relevantSnapshot = """
                 {
-                  "capturedAtEpochMs": ${nowMs - 10_000L},
+                  "capturedAtEpochMs": ${nextDayNow - 10_000L},
                   "ttlSeconds": 86400,
                   "domains": {
                     "calendarUpcoming": {
                       "items": [
-                        {"title": "VENICE 终版确认", "startMs": $startMs, "endMs": $endMs, "allDay": false, "routine": false}
+                        {"title": "VENICE 终版确认", "startMs": $nextDayStart, "endMs": $nextDayEnd, "allDay": false, "routine": false}
                       ]
                     }
                   }
                 }
             """.trimIndent()
             assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
-                kernel.gatewayState.deviceContextStore.putRawJson(device, relevantSnapshot.toByteArray(), nowMs)
+                kernel.gatewayState.deviceContextStore.putRawJson(device, relevantSnapshot.toByteArray(), nextDayNow)
             )
-            val relevantCycle = kernel.runProactiveCycle(nowOverrideMs = nowMs)
+            val relevantCycle = kernel.runProactiveCycle(nowOverrideMs = nextDayNow)
             val pushed = assertIs<ProactiveRunResult.PushedAtL3>(relevantCycle.single())
-            assertEquals(endMs + 30 * 60_000L, pushed.l1Delta.expiresAtEpochMs)
+            assertEquals(nextDayEnd + 30 * 60_000L, pushed.l1Delta.expiresAtEpochMs)
             assertEquals(1, l2CallCount.get())
             val l2SystemPrompt = seenL2SystemPrompts.single()
             assertFalse(l2SystemPrompt.contains("urgency = 4"), "会前 L2 提示词不得写死 urgency = 4")
@@ -1012,26 +1018,26 @@ class CloudProactiveCombo1Test {
             assertTrue(l2SystemPrompt.contains("noteworthy=false"))
             val storedEvent = kernel.orchestrationStore.dialogue.findEvent("proactive:${pushed.l1Delta.signalId}")
             assertNotNull(storedEvent)
-            assertEquals(endMs + 30 * 60_000L, storedEvent.proactive?.expiresAtMs)
+            assertEquals(nextDayEnd + 30 * 60_000L, storedEvent.proactive?.expiresAtMs)
 
             // Morning briefing sets proactive.expiresAtMs to same-day 22:00 in zoneId
-            val briefTimeMs = epochMsAt(2026, 12, 5, 8, 30)
+            val briefTimeMs = epochMsAt(2026, 12, 6, 8, 30)
             val briefSignal = ProactiveTriggerSignal.ClockCronSignal(
-                signalId = "brief_2026-12-05",
+                signalId = "brief_2026-12-06",
                 scheduleName = "morning_briefing",
-                dateString = "2026-12-05",
+                dateString = "2026-12-06",
                 timestampEpochMs = briefTimeMs,
             )
             val briefRes = assertIs<ProactiveRunResult.PushedAtL3>(
                 kernel.triggerProactiveSignal(briefSignal, nowOverrideMs = briefTimeMs)
             )
-            val expectedBriefExpiry = epochMsAt(2026, 12, 5, 22, 0)
+            val expectedBriefExpiry = epochMsAt(2026, 12, 6, 22, 0)
             assertEquals(expectedBriefExpiry, briefRes.l1Delta.expiresAtEpochMs)
             val storedBrief = kernel.orchestrationStore.dialogue.findEvent("proactive:${briefSignal.signalId}")
             assertEquals(expectedBriefExpiry, storedBrief?.proactive?.expiresAtMs)
 
             // ⑤ Last calendar upload was 25h ago, followed only by heartbeats -> snapshot active, calendar prep signals == 0
-            val futureCheckAt = epochMsAt(2026, 12, 7, 8, 45)
+            val futureCheckAt = epochMsAt(2026, 12, 8, 8, 45)
             val calUploadAt = futureCheckAt - 25 * 3_600_000L
             val futureStartMs = futureCheckAt + 20 * 60_000L
             val futureEndMs = futureStartMs + 60 * 60_000L
@@ -1202,13 +1208,13 @@ class CloudProactiveCombo1Test {
                 """{"noteworthy":true,"urgency":5,"importance":5,"actionable":true,"recommended_channel":"im_direct","summary":"1. 核对关键评审事项"}"""
             )
         }
-        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "p1c5-combo-secret")
+        val nowMs = epochMsAt(2026, 12, 5, 14, 0)
+        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "p1c5-combo-secret", clockMs = { nowMs })
         try {
             val ios = pairIosWithPush(kernel)
             val device = kernel.gatewayState.findDeviceById(ios.deviceId)!!
             kernel.memoryStore.upsertMemory("核心评审会议需要核对上线指标与风险清单")
 
-            val nowMs = epochMsAt(2026, 12, 5, 14, 0)
             val start1 = nowMs + 20 * 60_000L
             val end1 = start1 + 30 * 60_000L
             val start2 = nowMs + 22 * 60_000L

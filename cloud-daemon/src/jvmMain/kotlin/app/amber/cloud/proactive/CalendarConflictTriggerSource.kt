@@ -6,9 +6,9 @@ import java.time.Instant
 import java.time.LocalTime
 
 /**
- * 日程重叠冲突主动提醒触发源（P1-5 T5，只做冲突，不做负荷）：
+ * 日程重叠冲突主动提醒触发源（P1-5 T5 / P0-5，只做冲突，不做负荷）：
  * - 静默时段不发射；
- * - 检查今天，本地时间 ≥ 18:00 时额外检查明天；
+ * - 非静默时段即同时检查今天与明天，提前预检次日严重重叠（不再硬等 18:00）；
  * - 仅取非全天、日历域 24h 内采集且尚未开始（`startMs > now`）的日程；
  * - 用 [L1DeterministicFilter.computeCalendarConflicts] 计算重叠对，剔除双方均为 routine 的冲突对与已上报冲突；
  * - 剩余为空则静默不发射，否则发出 [ProactiveTriggerSignal.CalendarSnapshotSignal]（`skipL2 = true`，0 次 L2 调用）。
@@ -29,12 +29,7 @@ class CalendarConflictTriggerSource(
         val zoneId = restraintGate.budgetConfig.zoneId
         val localNow = Instant.ofEpochMilli(nowEpochMs).atZone(zoneId)
         val today = localNow.toLocalDate()
-        val datesToCheck = buildList {
-            add(today)
-            if (!localNow.toLocalTime().isBefore(TOMORROW_LOOKAHEAD_TIME)) {
-                add(today.plusDays(1))
-            }
-        }
+        val datesToCheck = listOf(today, today.plusDays(1))
 
         val signals = mutableListOf<ProactiveTriggerSignal>()
         for (date in datesToCheck) {

@@ -409,4 +409,73 @@ class ApnsPushSenderTest {
         assertEquals(Triple(paired.deviceId, "token-live-01", "Unregistered"), clearedEvents.single())
         assertNull(state.findDeviceById(paired.deviceId)?.pushToken, "收到 410/Unregistered 后必须清理设备 pushToken")
     }
+
+    @Test
+    fun `P0-5 proactive push payload sets active interruption level readable redacted title and honors hidePreview`(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("apns-p05-preview").toFile()
+        val state = CloudGatewayState(dir)
+        val (_, pem) = generateTestEcKeyPair()
+        val requests = CopyOnWriteArrayList<HttpRequestData>()
+        try {
+            val paired = state.pairDevice(state.issuePairingTicket(), "ios", "Owner iPhone") as CloudGatewayState.PairResult.Success
+            state.registerPushToken(state.findDeviceById(paired.deviceId)!!, "token-p05-01", "production")
+            val device = state.findDeviceById(paired.deviceId)!!
+
+            val mockClient = HttpClient(MockEngine { req ->
+                requests.add(req)
+                respond("", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()))
+            })
+            val sender = ApnsPushSender(
+                config = ApnsConfig("KID1", "TID1", "app.amber.ios", pem),
+                deviceLookup = state::findDeviceById,
+                httpClient = mockClient,
+            )
+
+            // Track 1 active reminder with readable redacted title (<=48) and first-line preview (<=90)
+            val activePayload = assertNotNull(
+                state.buildProactivePushPayload(
+                    device = device,
+                    signalId = "td_p05_1",
+                    silentDelivery = false,
+                    cardTitle = "「12月手机新品发布会彩排」20 分钟后开始 sk-secret-123456789012345678901234",
+                    cardBody = "**摘要**：记得带演示机和翻页笔，token=ghp_123456789012345678901234567890123456\n第二行详细说明",
+                    hidePreview = false,
+                )
+            )
+            assertEquals("active", activePayload.interruptionLevel)
+            assertFalse(activePayload.silent)
+            assertTrue(activePayload.title.length <= 48)
+            assertTrue(activePayload.title.contains("12月手机新品发布会彩排"))
+            assertFalse(activePayload.title.contains("sk-secret-"))
+            assertTrue(activePayload.body.length <= 90)
+            assertTrue(activePayload.body.contains("记得带演示机和翻页笔"))
+            assertFalse(activePayload.body.contains("ghp_123456"))
+            assertFalse(activePayload.body.contains("第二行"))
+
+            assertTrue(sender.send(activePayload).isSuccess)
+            val sentBody = json.parseToJsonElement((requests[0].body as TextContent).text).jsonObject
+            val aps = sentBody["aps"]!!.jsonObject
+            assertEquals("active", aps["interruption-level"]!!.jsonPrimitive.content)
+            assertEquals("default", aps["sound"]!!.jsonPrimitive.content)
+            assertEquals(activePayload.title, aps["alert"]!!.jsonObject["title"]!!.jsonPrimitive.content)
+            assertEquals(activePayload.body, aps["alert"]!!.jsonObject["body"]!!.jsonPrimitive.content)
+
+            // Privacy mode hidePreview=true falls back to generic title/body
+            val hiddenPayload = assertNotNull(
+                state.buildProactivePushPayload(
+                    device = device,
+                    signalId = "td_p05_2",
+                    silentDelivery = false,
+                    cardTitle = "12月13日京东门诊体检",
+                    cardBody = "前一晚22:00禁食",
+                    hidePreview = true,
+                )
+            )
+            assertEquals("Amber 主动提醒", hiddenPayload.title)
+            assertEquals("点击查看提醒详情", hiddenPayload.body)
+            assertEquals("active", hiddenPayload.interruptionLevel)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

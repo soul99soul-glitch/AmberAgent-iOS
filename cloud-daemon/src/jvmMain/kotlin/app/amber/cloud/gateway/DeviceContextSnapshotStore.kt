@@ -31,6 +31,8 @@ data class CalendarUpcomingItem(
     val routine: Boolean = false,
     val seriesKey: String? = null,
     val important: Boolean = false,
+    val location: String? = null,
+    val notesSummary: String? = null,
 )
 
 @Serializable
@@ -271,12 +273,24 @@ class DeviceContextSnapshotStore(
             return PutResult.Stored(existing)
         }
 
+        val maxHardExpiresAt = nowEpochMs + MAX_TTL_SECONDS * 1000L
+        val effectiveExpiresAt = if (domainsEl == null && existing != null) {
+            maxOf(existing.expiresAtEpochMs, expiresAt).coerceAtMost(maxHardExpiresAt)
+        } else {
+            expiresAt
+        }
+        val effectiveTtlSeconds = if (domainsEl == null && existing != null) {
+            ((effectiveExpiresAt - minOf(capturedAt, nowEpochMs)) / 1000L).coerceIn(ttlSeconds, MAX_TTL_SECONDS)
+        } else {
+            ttlSeconds
+        }
+
         val snapshot = StoredDeviceContextSnapshot(
             deviceId = device.id,
             deviceName = CredentialRedactor.redact(device.name).take(120),
             capturedAtEpochMs = capturedAt,
-            ttlSeconds = ttlSeconds,
-            expiresAtEpochMs = expiresAt,
+            ttlSeconds = effectiveTtlSeconds,
+            expiresAtEpochMs = effectiveExpiresAt,
             domains = DeviceContextDomains(
                 calendarUpcoming = calendarDomain,
                 remindersDue = remindersDomain,
@@ -473,6 +487,30 @@ class DeviceContextSnapshotStore(
             } else {
                 false
             }
+            val location = if ("location" in itemObj) {
+                val prim = (itemObj["location"] as? JsonPrimitive)?.takeIf { it.isString }
+                    ?: error("calendar item location 必须为字符串")
+                CredentialRedactor.redact(prim.content)
+                    .replace('\r', ' ')
+                    .replace('\n', ' ')
+                    .trim()
+                    .take(MAX_TITLE_CHARS)
+                    .takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val notesSummary = if ("notesSummary" in itemObj) {
+                val prim = (itemObj["notesSummary"] as? JsonPrimitive)?.takeIf { it.isString }
+                    ?: error("calendar item notesSummary 必须为字符串")
+                CredentialRedactor.redact(prim.content)
+                    .replace('\r', ' ')
+                    .replace('\n', ' ')
+                    .trim()
+                    .take(MAX_ACTIVE_SUMMARY_CHARS)
+                    .takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
             CalendarUpcomingItem(
                 title = CredentialRedactor.redact(rawTitle).take(MAX_TITLE_CHARS),
                 startMs = startMs,
@@ -481,6 +519,8 @@ class DeviceContextSnapshotStore(
                 routine = routine,
                 seriesKey = seriesKey,
                 important = important,
+                location = location,
+                notesSummary = notesSummary,
             )
         }
         CalendarUpcomingDomain(items, capturedAtEpochMs = capturedAtEpochMs)
@@ -723,7 +763,7 @@ class DeviceContextSnapshotStore(
             "activeSummary",
         )
         val ALLOWED_DOMAIN_KEYS = setOf("calendarUpcoming", "remindersDue", "workspaceArtifacts")
-        val ALLOWED_CALENDAR_ITEM_KEYS = setOf("title", "startMs", "endMs", "allDay", "routine", "seriesKey", "important")
+        val ALLOWED_CALENDAR_ITEM_KEYS = setOf("title", "startMs", "endMs", "allDay", "routine", "seriesKey", "important", "location", "notesSummary")
         private val SERIES_KEY_REGEX = Regex("^[0-9a-f]{16}$")
         val ALLOWED_REMINDER_ITEM_KEYS = setOf("title", "dueMs", "priority")
         val ALLOWED_ARTIFACT_ITEM_KEYS = setOf("id", "title", "type", "updatedAtMs", "summary")

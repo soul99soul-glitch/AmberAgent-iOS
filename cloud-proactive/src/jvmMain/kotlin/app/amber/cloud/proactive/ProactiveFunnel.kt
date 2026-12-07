@@ -63,6 +63,7 @@ sealed class L1Outcome {
         val originSignalId: String? = null,
         val checkPrompt: String? = null,
         val expiresAtEpochMs: Long? = null,
+        val preferActiveDelivery: Boolean = false,
     ) : L1Outcome() {
         val requiresPrivateConversation: Boolean
             get() = requiresPrivateOrigin(topicKey) || deltaSummary.contains("<untrusted_device_data", ignoreCase = true)
@@ -131,6 +132,7 @@ class L1DeterministicFilter(
         val watchtowerSnapshots: Map<String, WatchtowerPageSnapshot> = emptyMap(),
         val reportedConflictSignatures: List<String> = emptyList(),
         val processedDeduplicationKeys: List<String> = emptyList(),
+        val timedDedupKeys: Map<String, Long> = emptyMap(),
     )
 
     companion object {
@@ -138,8 +140,38 @@ class L1DeterministicFilter(
         const val REPORTED_LINES = 8
         const val MAX_LINE_CHARS = 300
         const val UPCOMING_EVENT_EXPIRY_GRACE_MS = 30L * 60_000L
+        const val PREP_DEDUP_WINDOW_MS = 14L * 86_400_000L
+        const val INSIGHT_DEDUP_WINDOW_MS = 7L * 86_400_000L
         private const val MAX_DEDUP_KEYS = 5_000
         private val persistenceJson = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
+
+        fun buildPrepMaterialHash(
+            startMs: Long,
+            endMs: Long,
+            location: String? = null,
+            notesSummary: String? = null,
+            memoryMaterialSignature: String = "",
+            conflictSignature: String? = null,
+        ): String {
+            val raw = listOf(
+                startMs.toString(),
+                endMs.toString(),
+                location.orEmpty().trim(),
+                notesSummary.orEmpty().trim(),
+                memoryMaterialSignature.trim(),
+                conflictSignature.orEmpty().trim(),
+            ).joinToString("|")
+            return sha256Hex(raw).take(16)
+        }
+
+        fun buildPrepDedupKey(
+            seriesKey: String?,
+            eventSignature: String,
+            materialHash: String,
+        ): String {
+            val seriesOrEvent = seriesKey?.trim()?.takeIf { it.isNotEmpty() }?.let { "s:$it" } ?: eventSignature
+            return "prep:v2:$seriesOrEvent:$materialHash"
+        }
 
         private val SCRIPT_STYLE_REGEX = Regex("""(?is)<(script|style)\b[^>]*>.*?</\1>""")
         private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
@@ -257,6 +289,7 @@ class L1DeterministicFilter(
     private val watchtowerSnapshots = LinkedHashMap<String, WatchtowerPageSnapshot>()
     private val reportedConflictSignatures = LinkedHashSet<String>()
     private val processedDeduplicationKeys = LinkedHashSet<String>()
+    private val timedDedupKeys = LinkedHashMap<String, Long>()
 
     init {
         loadFromDisk()
@@ -278,7 +311,14 @@ class L1DeterministicFilter(
     }
 
     @Synchronized
-    fun hasProcessedDeduplicationKey(key: String): Boolean = processedDeduplicationKeys.contains(key)
+    fun hasProcessedDeduplicationKey(key: String): Boolean =
+        processedDeduplicationKeys.contains(key) || timedDedupKeys.containsKey(key)
+
+    @Synchronized
+    fun hasActiveTimedDedupKey(key: String, nowEpochMs: Long, windowMs: Long): Boolean {
+        val recorded = timedDedupKeys[key] ?: return false
+        return nowEpochMs >= recorded && (nowEpochMs - recorded) < windowMs
+    }
 
     @Synchronized
     fun hasReportedConflictSignature(signature: String): Boolean = reportedConflictSignatures.contains(signature)
@@ -291,7 +331,7 @@ class L1DeterministicFilter(
         val outcome = when (signal) {
             is ProactiveTriggerSignal.WatchtowerPageSignal -> evaluateWatchtower(signal)
             is ProactiveTriggerSignal.CalendarSnapshotSignal -> evaluateCalendar(signal, zoneId)
-            is ProactiveTriggerSignal.UpcomingEventPrepSignal -> evaluateUpcomingEventPrep(signal)
+            is ProactiveTriggerSignal.UpcomingEventPrepSignal -> evaluateUpcomingEventPrep(signal, zoneId)
             is ProactiveTriggerSignal.WebhookInboundSignal -> evaluateWebhookInbound(signal)
             is ProactiveTriggerSignal.ClockCronSignal -> evaluateClockCron(signal, zoneId)
             is ProactiveTriggerSignal.EdgeNodeSensorSignal -> evaluateEdgeNode(signal)
@@ -299,9 +339,33 @@ class L1DeterministicFilter(
             is ProactiveTriggerSignal.OverdueReminderPrepSignal -> evaluateOverdueReminderPrep(signal)
             is ProactiveTriggerSignal.TaskLifecycleSignal -> evaluateTaskLifecycle(signal)
             is ProactiveTriggerSignal.SelfWakeupSignal -> evaluateSelfWakeup(signal)
+            is ProactiveTriggerSignal.TodoDeadlineSignal -> evaluateTodoDeadline(signal)
+            is ProactiveTriggerSignal.ProactiveInsightSignal -> evaluateProactiveInsight(signal)
         }
         persistToDisk()
         return outcome
+    }
+
+    private fun recordTimedDedupKey(key: String, nowEpochMs: Long, windowMs: Long): Boolean {
+        val existing = timedDedupKeys[key]
+        if (existing != null && nowEpochMs >= existing && (nowEpochMs - existing) < windowMs) {
+            return false
+        }
+        timedDedupKeys.remove(key)
+        timedDedupKeys[key] = nowEpochMs
+        // Prune expired entries beyond max rolling window (14d) or cap size
+        val maxWindow = maxOf(PREP_DEDUP_WINDOW_MS, INSIGHT_DEDUP_WINDOW_MS)
+        val iter = timedDedupKeys.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            val expired = nowEpochMs >= entry.value && (nowEpochMs - entry.value) >= maxWindow
+            if (expired || timedDedupKeys.size > MAX_DEDUP_KEYS) {
+                iter.remove()
+            } else {
+                break
+            }
+        }
+        return true
     }
 
     private fun recordDedupKey(key: String): Boolean {
@@ -340,6 +404,10 @@ class L1DeterministicFilter(
         reportedConflictSignatures.addAll(state.reportedConflictSignatures.takeLast(MAX_DEDUP_KEYS))
         processedDeduplicationKeys.clear()
         processedDeduplicationKeys.addAll(state.processedDeduplicationKeys.takeLast(MAX_DEDUP_KEYS))
+        timedDedupKeys.clear()
+        state.timedDedupKeys.entries.toList().takeLast(MAX_DEDUP_KEYS).forEach { (k, ts) ->
+            if (k.isNotBlank()) timedDedupKeys[k] = ts
+        }
     }
 
     private fun persistToDisk() {
@@ -348,6 +416,7 @@ class L1DeterministicFilter(
             watchtowerSnapshots = watchtowerSnapshots.toMap(),
             reportedConflictSignatures = reportedConflictSignatures.toList().takeLast(MAX_DEDUP_KEYS),
             processedDeduplicationKeys = processedDeduplicationKeys.toList().takeLast(MAX_DEDUP_KEYS),
+            timedDedupKeys = timedDedupKeys.entries.toList().takeLast(MAX_DEDUP_KEYS).associate { it.key to it.value },
         )
         ProactiveFilePersistence.atomicWrite0600(file, persistenceJson.encodeToString(snapshot))
     }
@@ -576,22 +645,79 @@ class L1DeterministicFilter(
         )
     }
 
-    private fun evaluateUpcomingEventPrep(signal: ProactiveTriggerSignal.UpcomingEventPrepSignal): L1Outcome {
+    private fun evaluateUpcomingEventPrep(
+        signal: ProactiveTriggerSignal.UpcomingEventPrepSignal,
+        zoneId: ZoneId,
+    ): L1Outcome {
         val memories = signal.recalledMemories.map { it.trim() }.filter { it.isNotEmpty() }
-        if (memories.isEmpty()) {
-            return L1Outcome.DroppedUnchanged(reason = "临近日程无相关历史记忆，跳过会前准备")
+        val safeNotes = signal.notesSummary?.let { CredentialRedactor.redact(it).trim() }?.takeIf { it.isNotEmpty() }
+        val safeLocation = signal.location?.let { CredentialRedactor.redact(it).trim() }?.takeIf { it.isNotEmpty() }
+        val hasAgendaOrConflict = safeNotes != null || !signal.conflictSignature.isNullOrBlank()
+        // 反重复例会硬约束：常规周期例会无新增议程/实质变更/冲突 -> 0 输出、0 L2 调用
+        if (signal.isRoutine && !signal.isImportant && !hasAgendaOrConflict) {
+            return L1Outcome.DroppedUnchanged(reason = "常规周期例会无新增议程或实质变化，跳过会前准备")
         }
-        val dedupKey = "prep:event:${signal.eventSignature}"
-        if (!recordDedupKey(dedupKey)) {
-            return L1Outcome.DroppedUnchanged(reason = "临近日程 $dedupKey 已生成过会前准备")
+
+        val effectiveMemSig = signal.memoryMaterialSignature.trim().ifEmpty {
+            memories.sorted().joinToString("\n")
         }
+        val materialHash = buildPrepMaterialHash(
+            startMs = signal.startMs,
+            endMs = signal.endMs,
+            location = safeLocation,
+            notesSummary = safeNotes,
+            memoryMaterialSignature = effectiveMemSig,
+            conflictSignature = signal.conflictSignature,
+        )
+        val dedupKey = buildPrepDedupKey(
+            seriesKey = signal.seriesKey,
+            eventSignature = signal.eventSignature,
+            materialHash = materialHash,
+        )
+        if (!recordTimedDedupKey(dedupKey, signal.timestampEpochMs, PREP_DEDUP_WINDOW_MS)) {
+            return L1Outcome.DroppedUnchanged(reason = "临近日程 $dedupKey 14 天内已生成过会前准备且无实质变更")
+        }
+
         val safeTitle = CredentialRedactor.redact(signal.eventTitle.trim()).ifBlank { "临近日程" }
+        val startLocal = Instant.ofEpochMilli(signal.startMs).atZone(zoneId).toLocalTime()
+        val startTimeText = "%02d:%02d".format(startLocal.hour, startLocal.minute)
+
+        // 非例会/标星会无记忆增量时：走轨道一发 1 行清爽时间/地点确定性轻提醒（skipL2 = true），绝不进 L2 编模板充数
+        if (memories.isEmpty()) {
+            val singleLine = buildString {
+                append("「$safeTitle」将在 $startTimeText（约 ${signal.minutesUntilStart} 分钟后）开始")
+                if (safeLocation != null) {
+                    append("，地点：$safeLocation")
+                }
+                if (safeNotes != null) {
+                    append("（${safeNotes.take(60)}）")
+                }
+                append("。")
+            }
+            return L1Outcome.PassedWithDelta(
+                signalId = signal.signalId,
+                category = signal.category,
+                topicKey = signal.topicKey,
+                title = "「$safeTitle」${signal.minutesUntilStart} 分钟后开始",
+                deltaSummary = singleLine,
+                skipL2 = true,
+                preferActiveDelivery = true,
+                expiresAtEpochMs = signal.endMs + UPCOMING_EVENT_EXPIRY_GRACE_MS,
+            )
+        }
+
         val deltaSummary = buildString {
-            append("临近日程「$safeTitle」将在约 ${signal.minutesUntilStart} 分钟后开始")
+            append("临近日程「$safeTitle」将在 $startTimeText（约 ${signal.minutesUntilStart} 分钟后）开始")
+            if (safeLocation != null) {
+                append("，地点：$safeLocation")
+            }
             if (signal.deviceName.isNotBlank()) {
                 append("（来源设备：${CredentialRedactor.redact(signal.deviceName)}）")
             }
             append("。\n")
+            if (safeNotes != null) {
+                append("议程备注：").append(safeNotes.take(180)).append('\n')
+            }
             append("相关历史记忆：\n")
             memories.take(5).forEach { mem ->
                 append("• ").append(CredentialRedactor.redact(mem).take(180)).append('\n')
@@ -602,8 +728,9 @@ class L1DeterministicFilter(
             signalId = signal.signalId,
             category = signal.category,
             topicKey = signal.topicKey,
-            title = "会前主动准备 · $safeTitle",
+            title = "会前提醒 · $safeTitle",
             deltaSummary = deltaSummary,
+            preferActiveDelivery = true,
             expiresAtEpochMs = signal.endMs + UPCOMING_EVENT_EXPIRY_GRACE_MS,
         )
     }
@@ -731,6 +858,47 @@ class L1DeterministicFilter(
             wakeupId = signal.wakeupId,
             originSignalId = signal.originSignalId,
             checkPrompt = safeCheckPrompt,
+        )
+    }
+
+    private fun evaluateTodoDeadline(signal: ProactiveTriggerSignal.TodoDeadlineSignal): L1Outcome {
+        val dedupKey = "todo:due:${signal.todoId}:${signal.dateKey}"
+        if (!recordDedupKey(dedupKey)) {
+            return L1Outcome.DroppedUnchanged(reason = "待办临期提醒 $dedupKey 已触发")
+        }
+        val safeTitle = CredentialRedactor.redact(signal.todoTitle.trim()).take(80).ifBlank { "待办临近提醒" }
+        val safeBody = CredentialRedactor.redact(signal.reminderText.trim()).take(400).ifBlank { safeTitle }
+        return L1Outcome.PassedWithDelta(
+            signalId = signal.signalId,
+            category = signal.category,
+            topicKey = signal.topicKey,
+            title = safeTitle,
+            deltaSummary = safeBody,
+            skipL2 = true,
+            preferActiveDelivery = true,
+            expiresAtEpochMs = maxOf(signal.dueAtMs, signal.timestampEpochMs) + 24L * 3_600_000L,
+        )
+    }
+
+    private fun evaluateProactiveInsight(signal: ProactiveTriggerSignal.ProactiveInsightSignal): L1Outcome {
+        val dedupKey = "insight:${signal.insightTopicHash}"
+        if (!recordTimedDedupKey(dedupKey, signal.timestampEpochMs, INSIGHT_DEDUP_WINDOW_MS)) {
+            return L1Outcome.DroppedUnchanged(reason = "主动洞察主题 $dedupKey 7 天内已留言")
+        }
+        val safeTitle = CredentialRedactor.redact(signal.title.trim()).take(48).ifBlank { "顺手提醒你一句" }
+        val safeBody = CredentialRedactor.redact(signal.body.trim()).take(140)
+        if (safeBody.isBlank()) {
+            return L1Outcome.DroppedUnchanged(reason = "主动洞察正文为空")
+        }
+        return L1Outcome.PassedWithDelta(
+            signalId = signal.signalId,
+            category = signal.category,
+            topicKey = signal.topicKey,
+            title = safeTitle,
+            deltaSummary = safeBody,
+            skipL2 = true,
+            preferActiveDelivery = signal.activeDelivery,
+            expiresAtEpochMs = signal.timestampEpochMs + 72L * 3_600_000L,
         )
     }
 }

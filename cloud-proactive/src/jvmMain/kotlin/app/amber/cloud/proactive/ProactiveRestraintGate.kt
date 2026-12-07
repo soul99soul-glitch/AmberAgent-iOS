@@ -200,8 +200,10 @@ data class RestraintStatusSnapshot(
     val heartbeatTokensReservedToday: Int = 0,
     val heartbeatDeliveriesToday: Int = 0,
     val heartbeatLastCheckAtMs: Long? = null,
+    val heartbeatLastOutcome: String? = null,
     val heartbeatNextEligibleAtMs: Long? = null,
     val heartbeatConfigVersion: Long = 0L,
+    val pushHidePreview: Boolean = false,
 )
 
 /**
@@ -249,9 +251,11 @@ class ProactiveRestraintGate(
         val heartbeatTokensToday: Int = 0,
         val heartbeatDeliveriesToday: Int = 0,
         val heartbeatLastCheckAtMs: Long? = null,
+        val heartbeatLastOutcome: String? = null,
         val heartbeatConfigVersion: Long = 0L,
         val consumedHeartbeatSignalIds: List<String> = emptyList(),
         val silentHeartbeatSignalIds: Set<String> = emptySet(),
+        val pushHidePreview: Boolean = false,
     )
 
     companion object {
@@ -274,6 +278,7 @@ class ProactiveRestraintGate(
             topicKey.startsWith("prep:event:") -> "prep"
             topicKey.startsWith("prep:overdue") -> "overdue"
             topicKey.startsWith("calendar:") -> "conflict"
+            topicKey.startsWith("insight:") -> "insight"
             else -> null
         }
     }
@@ -300,6 +305,7 @@ class ProactiveRestraintGate(
     private var pulseTime: LocalTime = LocalTime.of(8, 30)
     private var commitmentExtractionEnabled: Boolean = true
     private var autoReactionsEnabled: Boolean = true
+    private var pushHidePreview: Boolean = false
     private var lastGlobalPushEpochMs: Long = Long.MIN_VALUE
     private val lastPushByTopic = mutableMapOf<String, Long>()
     private val consecutiveIgnoresByTopic = mutableMapOf<String, Int>()
@@ -314,6 +320,7 @@ class ProactiveRestraintGate(
     private var heartbeatTokensToday: Int = 0
     private var heartbeatDeliveriesToday: Int = 0
     private var heartbeatLastCheckAtMs: Long? = null
+    private var heartbeatLastOutcome: String? = null
     private var heartbeatConfigVersion: Long = 0L
     private val consumedHeartbeatSignalIds = LinkedHashSet<String>()
     private val silentHeartbeatSignalIds = mutableSetOf<String>()
@@ -342,6 +349,7 @@ class ProactiveRestraintGate(
         heartbeatMaxDigsPerDay: Int? = null,
         heartbeatMaxTokensPerDay: Int? = null,
         heartbeatMaxDeliveriesPerDay: Int? = null,
+        pushHidePreview: Boolean? = null,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): RestraintStatusSnapshot {
         val nextStart = quietHoursStart?.let(::parseConfigTime) ?: quietHours.start
@@ -364,6 +372,7 @@ class ProactiveRestraintGate(
         }
         val nextCommitmentExtractionEnabled = commitmentExtractionEnabled ?: this.commitmentExtractionEnabled
         val nextAutoReactionsEnabled = autoReactionsEnabled ?: this.autoReactionsEnabled
+        val nextPushHidePreview = pushHidePreview ?: this.pushHidePreview
 
         val nextHeartbeatInterval = heartbeatIntervalMinutes ?: heartbeatConfig.intervalMinutes
         val nextHeartbeatMaxDigs = heartbeatMaxDigsPerDay ?: heartbeatConfig.maxDigsPerDay
@@ -385,6 +394,7 @@ class ProactiveRestraintGate(
             pulseTimeValue = nextPulseTime,
             commitmentExtractionEnabledValue = nextCommitmentExtractionEnabled,
             autoReactionsEnabledValue = nextAutoReactionsEnabled,
+            pushHidePreviewValue = nextPushHidePreview,
             heartbeatValue = nextHeartbeat,
             heartbeatConfigVersionValue = nextVersion,
         )
@@ -394,6 +404,7 @@ class ProactiveRestraintGate(
         this.pulseTime = nextPulseTime
         this.commitmentExtractionEnabled = nextCommitmentExtractionEnabled
         this.autoReactionsEnabled = nextAutoReactionsEnabled
+        this.pushHidePreview = nextPushHidePreview
         this.heartbeatConfig = nextHeartbeat
         this.heartbeatConfigVersion = nextVersion
         return statusSnapshot(nowEpochMs)
@@ -462,8 +473,10 @@ class ProactiveRestraintGate(
             heartbeatTokensReservedToday = effectiveReserved,
             heartbeatDeliveriesToday = effectiveHeartbeatDeliveries,
             heartbeatLastCheckAtMs = heartbeatLastCheckAtMs,
+            heartbeatLastOutcome = heartbeatLastOutcome,
             heartbeatNextEligibleAtMs = nextEligibleAtMs,
             heartbeatConfigVersion = heartbeatConfigVersion,
+            pushHidePreview = pushHidePreview,
         )
     }
 
@@ -522,16 +535,31 @@ class ProactiveRestraintGate(
     }
 
     /**
-     * 记录一次心跳检查完成时间，防止时钟前跳或重启后补跑错过的所有 tick。
+     * 记录一次心跳检查完成时间与最近结果码，防止时钟前跳或重启后补跑错过的所有 tick（不消耗 dig 额度）。
      */
     @Synchronized
-    fun recordHeartbeatCheck(nowEpochMs: Long) {
+    fun recordHeartbeatCheck(nowEpochMs: Long, outcome: String? = null) {
         rolloverHeartbeatDayLocked(nowEpochMs)
         val prev = heartbeatLastCheckAtMs
+        var changed = false
         if (prev == null || nowEpochMs >= prev) {
             heartbeatLastCheckAtMs = nowEpochMs
+            changed = true
+        }
+        val cleanOutcome = outcome?.trim()?.take(64)?.takeIf { it.isNotEmpty() }
+        if (cleanOutcome != null && cleanOutcome != heartbeatLastOutcome) {
+            heartbeatLastOutcome = cleanOutcome
+            changed = true
+        }
+        if (changed) {
             persistToDisk()
         }
+    }
+
+    @Synchronized
+    fun isTopicMuted(topicKey: String, nowEpochMs: Long = System.currentTimeMillis()): Boolean {
+        val until = mutedUntilByTopic[topicKey] ?: return false
+        return nowEpochMs < until
     }
 
     /**
@@ -755,6 +783,11 @@ class ProactiveRestraintGate(
             }
             ProactiveFeedbackAction.DISMISS -> {
                 consecutiveIgnoresByTopic[topicKey] = (consecutiveIgnoresByTopic[topicKey] ?: 0) + 1
+                if (topicKey.startsWith("prep:event:") || topicKey.startsWith("insight:")) {
+                    val until = nowEpochMs + muteHours.coerceIn(1, 720) * 3_600_000L
+                    mutedUntilByTopic[topicKey] = maxOf(mutedUntilByTopic[topicKey] ?: 0L, until)
+                    mutedUntil = mutedUntilByTopic[topicKey]
+                }
             }
             ProactiveFeedbackAction.MUTE_TOPIC -> {
                 val until = nowEpochMs + muteHours.coerceIn(1, 720) * 3_600_000L
@@ -837,9 +870,10 @@ class ProactiveRestraintGate(
         userRequested: Boolean = false,
         signalId: String? = null,
         allowMorningBuffer: Boolean = true,
+        preferActiveDelivery: Boolean = false,
     ): RestraintVerdict = evaluateAndConsumeLocked(
         topicKey, summary, score, noteworthy, nowEpochMs, isScheduledBriefing,
-        urgency, userRequested, signalId, allowMorningBuffer,
+        urgency, userRequested, signalId, allowMorningBuffer, preferActiveDelivery,
     )
 
     private fun evaluateAndConsumeLocked(
@@ -853,6 +887,7 @@ class ProactiveRestraintGate(
         userRequested: Boolean,
         signalId: String?,
         allowMorningBuffer: Boolean,
+        preferActiveDelivery: Boolean = false,
         onNormalPush: (silentDelivery: Boolean) -> Unit = {},
     ): RestraintVerdict {
         val cleanSignalId = signalId?.trim()?.takeIf { it.isNotEmpty() }
@@ -1087,7 +1122,8 @@ class ProactiveRestraintGate(
             score >= 14 -> 2
             else -> 1
         }
-        val silentDelivery = if (tier >= 3) {
+        val wantsActiveDelivery = tier >= 3 || preferActiveDelivery
+        val silentDelivery = if (wantsActiveDelivery) {
             if (notificationsToday >= budgetConfig.dailyMaxNotifications) {
                 true
             } else {
@@ -1168,6 +1204,7 @@ class ProactiveRestraintGate(
         pulseTime = loadedPulseTime
         commitmentExtractionEnabled = state.commitmentExtractionEnabled
         autoReactionsEnabled = state.autoReactionsEnabled
+        pushHidePreview = state.pushHidePreview
         lastGlobalPushEpochMs = state.lastGlobalPushEpochMs
         lastPushByTopic.clear()
         lastPushByTopic.putAll(state.lastPushByTopic)
@@ -1211,6 +1248,7 @@ class ProactiveRestraintGate(
         heartbeatTokensToday = state.heartbeatTokensToday.coerceAtLeast(0)
         heartbeatDeliveriesToday = state.heartbeatDeliveriesToday.coerceAtLeast(0)
         heartbeatLastCheckAtMs = state.heartbeatLastCheckAtMs
+        heartbeatLastOutcome = state.heartbeatLastOutcome
         heartbeatConfigVersion = state.heartbeatConfigVersion.coerceAtLeast(0L)
         consumedHeartbeatSignalIds.clear()
         consumedHeartbeatSignalIds.addAll(state.consumedHeartbeatSignalIds.takeLast(MAX_CONSUMED_HEARTBEAT_SIGNALS))
@@ -1225,6 +1263,7 @@ class ProactiveRestraintGate(
         pulseTimeValue: LocalTime = pulseTime,
         commitmentExtractionEnabledValue: Boolean = commitmentExtractionEnabled,
         autoReactionsEnabledValue: Boolean = autoReactionsEnabled,
+        pushHidePreviewValue: Boolean = pushHidePreview,
         heartbeatValue: HeartbeatConfig = heartbeatConfig,
         heartbeatConfigVersionValue: Long = heartbeatConfigVersion,
     ) {
@@ -1236,6 +1275,7 @@ class ProactiveRestraintGate(
             pulseTimeValue = pulseTimeValue,
             commitmentExtractionEnabledValue = commitmentExtractionEnabledValue,
             autoReactionsEnabledValue = autoReactionsEnabledValue,
+            pushHidePreviewValue = pushHidePreviewValue,
             heartbeatValue = heartbeatValue,
             heartbeatConfigVersionValue = heartbeatConfigVersionValue,
         )
@@ -1255,6 +1295,7 @@ class ProactiveRestraintGate(
         pulseTimeValue: LocalTime = pulseTime,
         commitmentExtractionEnabledValue: Boolean = commitmentExtractionEnabled,
         autoReactionsEnabledValue: Boolean = autoReactionsEnabled,
+        pushHidePreviewValue: Boolean = pushHidePreview,
         heartbeatValue: HeartbeatConfig = heartbeatConfig,
         heartbeatConfigVersionValue: Long = heartbeatConfigVersion,
     ): PersistedRestraintState = PersistedRestraintState(
@@ -1291,8 +1332,10 @@ class ProactiveRestraintGate(
         heartbeatTokensToday = heartbeatTokensToday,
         heartbeatDeliveriesToday = heartbeatDeliveriesToday,
         heartbeatLastCheckAtMs = heartbeatLastCheckAtMs,
+        heartbeatLastOutcome = heartbeatLastOutcome,
         heartbeatConfigVersion = heartbeatConfigVersionValue,
         consumedHeartbeatSignalIds = consumedHeartbeatSignalIds.toList().takeLast(MAX_CONSUMED_HEARTBEAT_SIGNALS),
         silentHeartbeatSignalIds = silentHeartbeatSignalIds.toSet(),
+        pushHidePreview = pushHidePreviewValue,
     )
 }
