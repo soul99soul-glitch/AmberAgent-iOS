@@ -832,4 +832,280 @@ final class IOSJevClientTests: XCTestCase {
             for: [question], rawAnswers: ["target": .init(type: "box", confidence: 0.9)]
         ).isEmpty)
     }
+
+    // MARK: geminiDecisions（Google 原生 Gemini Decisions API）
+
+    private func geminiInput(
+        questions: [IOSJevQuestion],
+        model: String = "gemini-decision-1",
+        state: String = "state",
+        apiKey: String = "gemini-key",
+        assets: [String: IOSJevImageAsset] = [:]
+    ) -> IOSJevClient.RequestInput {
+        IOSJevClient.RequestInput(
+            endpoint: IOSJevProvider.gemini.endpoint,
+            apiKey: apiKey,
+            model: model,
+            state: state,
+            questions: questions,
+            style: .geminiDecisions,
+            assets: assets
+        )
+    }
+
+    private func geminiHTTPResponse(status: Int = 200) -> HTTPURLResponse {
+        HTTPURLResponse(
+            url: IOSJevProvider.gemini.endpoint,
+            statusCode: status,
+            httpVersion: nil,
+            headerFields: nil
+        )!
+    }
+
+    func testGeminiDecisionsTextRequestHeadersEncodingAndAnswerMapping() async throws {
+        var capturedRequest: URLRequest?
+        let responsePayload: [String: Any] = [
+            "model": "gemini-decision-1",
+            "answers": [
+                "n1": ["type": "noul", "noul": 0.91, "confidence": 0.82],
+                "c1": ["type": "choice", "choice": "open", "confidence": 0.77],
+                "s1": ["type": "score", "score": 2.4, "confidence": 0.68],
+            ],
+            "usage": [
+                "total_input_tokens": 180,
+                "total_output_tokens": 24,
+            ],
+        ]
+        let transport = JevStubTransport { request in
+            capturedRequest = request
+            return (try JSONSerialization.data(withJSONObject: responsePayload), self.geminiHTTPResponse())
+        }
+        let client = IOSJevClient(transport: transport)
+        let questions: [IOSJevQuestion] = [
+            IOSJevQuestion(id: "n1", type: "noul", criteria: nil, instructions: nil),
+            .choice(id: "c1", options: ["open": "Open page", "close": nil], instructions: "Pick action"),
+            .score(id: "s1", levels: ["0", "1", "2", "3"], instructions: "Rate relevance"),
+        ]
+        let decision = try await client.decide(
+            geminiInput(questions: questions, state: "Current text state"),
+            policy: policy
+        )
+
+        let request = try XCTUnwrap(capturedRequest)
+        XCTAssertEqual(request.url?.absoluteString, "https://generativelanguage.googleapis.com/v1beta/decisions")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "gemini-key")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"), "Gemini 原生端点不得发送 Authorization Bearer 头")
+        XCTAssertNil(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images"))
+        XCTAssertNil(request.value(forHTTPHeaderField: "ai-model-id"))
+
+        let body = try XCTUnwrap(transport.lastBody)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["model", "input", "questions"])
+        XCTAssertEqual(object["model"] as? String, "gemini-decision-1")
+        XCTAssertEqual(object["input"] as? String, "Current text state", "无图片时 input 必须直接编为 String")
+        let questionsMap = try XCTUnwrap(object["questions"] as? [String: [String: Any]])
+        let n1 = try XCTUnwrap(questionsMap["n1"])
+        XCTAssertEqual(n1["type"] as? String, "noul")
+        XCTAssertEqual(n1["instructions"] as? String, "", "nil instructions 必须兜底为空串")
+        XCTAssertNil(n1["id"], "Google Decisions API 题面不应包含多余的 id 字段")
+        XCTAssertNil(n1["criteria"])
+        let c1 = try XCTUnwrap(questionsMap["c1"])
+        XCTAssertEqual(c1["type"] as? String, "choice")
+        XCTAssertEqual(c1["instructions"] as? String, "Pick action")
+        XCTAssertNil(c1["id"])
+        let s1 = try XCTUnwrap(questionsMap["s1"])
+        XCTAssertEqual(s1["type"] as? String, "score")
+        XCTAssertEqual(s1["criteria"] as? [String], ["0", "1", "2", "3"])
+
+        XCTAssertEqual(decision.answers.count, 3)
+        XCTAssertEqual(decision.answers.first { $0.id == "n1" }?.noul, 0.91)
+        XCTAssertEqual(decision.answers.first { $0.id == "n1" }?.confidence, 0.82)
+        XCTAssertEqual(decision.answers.first { $0.id == "c1" }?.choice, "open")
+        XCTAssertEqual(decision.answers.first { $0.id == "c1" }?.confidence, 0.77)
+        XCTAssertEqual(decision.answers.first { $0.id == "s1" }?.score, 2.4)
+        XCTAssertEqual(decision.answers.first { $0.id == "s1" }?.confidence, 0.68)
+        XCTAssertEqual(decision.usage, IOSJevUsage(inputTokens: 180, outputTokens: 24))
+        XCTAssertEqual(decision.modelVersion, "gemini-decision-1")
+    }
+
+    func testGeminiDecisionsImageInputSplitsInlineContentPartsAndValidatesReferences() async throws {
+        let firstRef = "img-first-ref"
+        let secondRef = "img-second-ref"
+        let firstData = Data([0xff, 0xd8, 0x01])
+        let secondData = Data([0x89, 0x50, 0x4e, 0x47])
+        let transport = JevStubTransport { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "gemini-key")
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertNil(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images"))
+            let payload: [String: Any] = [
+                "answers": ["t1": ["type": "score", "score": 0.8, "confidence": 0.9]],
+                "usage": ["total_input_tokens": 500, "total_output_tokens": 12],
+            ]
+            return (try JSONSerialization.data(withJSONObject: payload), self.geminiHTTPResponse())
+        }
+        let client = IOSJevClient(transport: transport)
+        let input = geminiInput(
+            questions: makeQuestions(["t1"]),
+            state: "Before: \(firstRef)\nAfter: \(secondRef)\nDone.",
+            assets: [
+                secondRef: IOSJevImageAsset(data: secondData, format: "png"),
+                firstRef: IOSJevImageAsset(data: firstData, format: "jpg"),
+            ]
+        )
+        let prepared = try IOSJevClient.PreparedRequest(input)
+        let decision = try await client.decide(prepared, policy: policy, deadlineMs: policy.deadlineMs)
+
+        let body = try XCTUnwrap(transport.lastBody)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["model", "input", "questions"])
+        let parts = try XCTUnwrap(object["input"] as? [[String: Any]])
+        XCTAssertEqual(parts.compactMap { $0["type"] as? String }, ["text", "image", "text", "image", "text"])
+        XCTAssertEqual(parts[0]["text"] as? String, "Before: ")
+        XCTAssertEqual(parts[1]["data"] as? String, firstData.base64EncodedString())
+        XCTAssertEqual(parts[1]["mime_type"] as? String, "image/jpeg")
+        XCTAssertEqual(parts[2]["text"] as? String, "\nAfter: ")
+        XCTAssertEqual(parts[3]["data"] as? String, secondData.base64EncodedString())
+        XCTAssertEqual(parts[3]["mime_type"] as? String, "image/png")
+        XCTAssertEqual(parts[4]["text"] as? String, "\nDone.")
+        XCTAssertEqual(decision.requestBytes, body.count)
+        XCTAssertEqual(decision.modelVersion, "gemini-decision-1", "响应省略 model 时回落出站模型 ID")
+
+        // 非法图片引用（问题内引用、重复引用、未引用、重叠引用）必须在发网前拒绝。
+        let singleAsset = ["image-ref": IOSJevImageAsset(data: Data([1]), format: "jpg")]
+        let invalidInputs = [
+            geminiInput(questions: [.noul(id: "t1", instructions: "Inspect image-ref")], state: "image-ref", assets: singleAsset),
+            geminiInput(questions: makeQuestions(["t1"]), state: "image-ref and image-ref", assets: singleAsset),
+            geminiInput(questions: makeQuestions(["t1"]), state: "plain text", assets: singleAsset),
+            geminiInput(questions: makeQuestions(["t1"]), state: "image-ref-ext", assets: [
+                "image-ref": .init(data: Data([1]), format: "jpg"),
+                "image-ref-ext": .init(data: Data([2]), format: "png"),
+            ]),
+        ]
+        for invalid in invalidInputs {
+            do {
+                _ = try await client.decide(invalid, policy: policy)
+                XCTFail("invalid Gemini image references must be rejected locally")
+            } catch let error as IOSJevRequestError {
+                guard case .invalidRequest = error else { return XCTFail("wrong error: \(error)") }
+            }
+        }
+        XCTAssertEqual(transport.calls, 1)
+    }
+
+    func testGeminiDecisionsPromptFeedbackBlockReasonThrowsInvalidResponse() async {
+        let payload: [String: Any] = [
+            "prompt_feedback": ["block_reason": "SAFETY"],
+            "answers": ["t1": ["type": "score", "score": 0.5]],
+        ]
+        let transport = JevStubTransport { _ in
+            (try JSONSerialization.data(withJSONObject: payload), self.geminiHTTPResponse())
+        }
+        let client = IOSJevClient(transport: transport)
+        do {
+            _ = try await client.decide(geminiInput(questions: makeQuestions(["t1"])), policy: policy)
+            XCTFail("prompt_feedback.block_reason must fail explicitly")
+        } catch let error as IOSJevRequestError {
+            XCTAssertEqual(error, .invalidResponse("blocked: SAFETY"))
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+    }
+
+    func testGeminiDecisionsRejectsBoxBeforeNetwork() async {
+        let transport = JevStubTransport { _ in (Data(), self.geminiHTTPResponse()) }
+        let client = IOSJevClient(transport: transport)
+        do {
+            _ = try await client.decide(
+                geminiInput(questions: [.box(id: "target", instructions: "Find button")]),
+                policy: policy
+            )
+            XCTFail("Gemini Decisions must reject box questions locally")
+        } catch let error as IOSJevRequestError {
+            XCTAssertEqual(error, .invalidRequest("box questions require native API"))
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+        XCTAssertEqual(transport.calls, 0)
+    }
+
+    // MARK: opencodeGoSystemone（OpenCode Go Decision Models）
+
+    func testOpenCodeGoSystemoneRequestResponseAndCapabilityGuards() async throws {
+        var capturedRequest: URLRequest?
+        let responsePayload: [String: Any] = [
+            "model": "gemini-decision-1",
+            "answers": [
+                "n1": ["type": "noul", "noul": 0.75],
+                "c1": ["type": "choice", "choice": "yes", "confidence": 0.88],
+            ],
+            "usage": [
+                "input_tokens": 64,
+                "output_tokens": 16,
+            ],
+        ]
+        let response = HTTPURLResponse(
+            url: IOSJevProvider.opencodeGo.endpoint,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: nil
+        )!
+        let transport = JevStubTransport { request in
+            capturedRequest = request
+            return (try JSONSerialization.data(withJSONObject: responsePayload), response)
+        }
+        let client = IOSJevClient(transport: transport)
+        let questions: [IOSJevQuestion] = [
+            .noul(id: "n1", instructions: "Proceed?"),
+            .choice(id: "c1", options: ["yes": "Proceed", "no": "Stop"], instructions: "Pick"),
+        ]
+        let input = IOSJevClient.RequestInput(
+            endpoint: IOSJevProvider.opencodeGo.endpoint,
+            apiKey: "opencode-key",
+            model: "gemini-decision-1",
+            state: "OpenCode Go state",
+            questions: questions,
+            style: .opencodeGoSystemone
+        )
+        let decision = try await client.decide(input, policy: policy)
+
+        let request = try XCTUnwrap(capturedRequest)
+        XCTAssertEqual(request.url?.absoluteString, "https://opencode.ai/inference/go/systemone/v1/systemone")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer opencode-key")
+        XCTAssertNil(request.value(forHTTPHeaderField: "x-goog-api-key"))
+        XCTAssertNil(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images"))
+
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(transport.lastBody)) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["model", "state", "questions"])
+        XCTAssertEqual(object["model"] as? String, "gemini-decision-1")
+        XCTAssertEqual(object["state"] as? String, "OpenCode Go state")
+
+        XCTAssertEqual(decision.answers.first { $0.id == "n1" }?.noul, 0.75)
+        XCTAssertEqual(decision.answers.first { $0.id == "c1" }?.choice, "yes")
+        XCTAssertEqual(decision.answers.first { $0.id == "c1" }?.confidence, 0.88)
+        XCTAssertEqual(decision.usage, IOSJevUsage(inputTokens: 64, outputTokens: 16))
+        XCTAssertEqual(decision.modelVersion, "gemini-decision-1")
+
+        // 图片与 box 题均须在出站前拒绝。
+        var imageInput = input
+        imageInput.state = "Screen img-ref"
+        imageInput.assets = ["img-ref": IOSJevImageAsset(data: Data([1, 2]), format: "jpg")]
+        do {
+            _ = try await client.decide(imageInput, policy: policy)
+            XCTFail("OpenCode Go must reject image assets locally")
+        } catch let error as IOSJevRequestError {
+            XCTAssertEqual(error, .invalidRequest("images unsupported by provider"))
+        }
+
+        var boxInput = input
+        boxInput.questions = [.box(id: "target", instructions: "Find button")]
+        do {
+            _ = try await client.decide(boxInput, policy: policy)
+            XCTFail("OpenCode Go must reject box questions locally")
+        } catch let error as IOSJevRequestError {
+            XCTAssertEqual(error, .invalidRequest("box questions require native API"))
+        }
+        XCTAssertEqual(transport.calls, 1)
+    }
 }

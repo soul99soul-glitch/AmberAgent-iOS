@@ -125,9 +125,9 @@ enum IOSJevDataScope: String, Codable, CaseIterable, Identifiable, Sendable {
 ///
 /// 同品类 = 送 state + 带类型问句（noul/choice/score），收回概率答案，不生成
 /// 文本。可接入的服务差异只有三处：请求体契约（systemone 原生 / Vercel
-/// Gateway 的 decision-model）、endpoint、模型 ID。三者都收在 `IOSJevProvider`
-/// 注册表里，新增供应商 = 这里加一个 case + 注册表加一条；只有在遇到全新
-/// 契约时才需要动客户端的编码分支。
+/// Gateway 的 decision-model / Google Gemini Decisions）、endpoint、模型 ID。
+/// 三者都收在 `IOSJevProvider` 注册表里，新增供应商 = 这里加一个 case + 注册表加一条；
+/// 只有在遇到全新契约时才需要动客户端的编码分支。
 enum IOSJevAPIStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     /// TypeSafe 原生 `POST /v1/systemone`（Jev）。
     case systemone
@@ -137,6 +137,10 @@ enum IOSJevAPIStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     case perplexityDecisions
     /// Liquid AI decision models（`POST /decisions/v1/systemone`，d1 / d1-ultra）。
     case liquidSystemone
+    /// Google Gemini Decisions API（`POST /v1beta/decisions`，gemini-decision-1）。
+    case geminiDecisions
+    /// OpenCode Go Decision Models（`POST /inference/go/systemone/v1/systemone`）。
+    case opencodeGoSystemone
 
     var id: String { rawValue }
 
@@ -162,11 +166,12 @@ enum IOSJevAPIStyle: String, Codable, CaseIterable, Identifiable, Sendable {
 /// 一个可选供应商的静态描述。设置页列表、默认模型、endpoint、Key 提示、
 /// 诊断标识都从这里取，避免散落在 UI 与客户端的 switch 里。
 struct IOSJevProvider: Equatable, Sendable {
-    /// 请求体契约。目前只有两种：TypeSafe 原生 schema，与 Vercel AI Gateway
-    /// 的 @ai-sdk/gateway decision-model schema。
+    /// 请求体契约：TypeSafe 原生 schema、Vercel AI Gateway 的 @ai-sdk/gateway
+    /// decision-model schema、Google Gemini Decisions API schema。
     enum Contract: String, Sendable {
         case systemone
         case vercelDecisionModel
+        case geminiDecisions
     }
 
     var style: IOSJevAPIStyle
@@ -186,7 +191,14 @@ struct IOSJevProvider: Equatable, Sendable {
     /// 是否支持图片输入（决定能否下发 assets；未实现图片编码的供应商必须为 false）。
     var supportsImages: Bool
 
-    static let all: [IOSJevProvider] = [.typesafe, .vercelGateway, .perplexity, .liquid]
+    static let all: [IOSJevProvider] = [
+        .typesafe,
+        .vercelGateway,
+        .perplexity,
+        .liquid,
+        .gemini,
+        .opencodeGo,
+    ]
 
     /// 历史默认模型。早期只有 Gateway 一种非原生形态，存量 `vercelModel` 可能
     /// 仍是这些值；切供应商时按"未自定义"处理，避免把旧 slug 发到新厂商。
@@ -255,6 +267,38 @@ struct IOSJevProvider: Equatable, Sendable {
         keyPlaceholder: "粘贴 Liquid AI API Key",
         serviceIdentifier: "liquid.decisions",
         statusValue: "liquid_systemone",
+        supportsBoxQuestions: false,
+        supportsImages: false
+    )
+
+    /// Google 原生 Gemini Decisions API（`POST /v1beta/decisions`，`x-goog-api-key` 鉴权）；
+    /// 无图时 `input` 编为纯字符串，带图时切分为 `DecisionInputContent` 数组。
+    static let gemini = IOSJevProvider(
+        style: .geminiDecisions,
+        displayName: "Gemini 原生",
+        contract: .geminiDecisions,
+        endpoint: URL(string: "https://generativelanguage.googleapis.com/v1beta/decisions")!,
+        defaultModel: "gemini-decision-1",
+        modelPlaceholder: "如 gemini-decision-1",
+        keyPlaceholder: "粘贴 Gemini API Key",
+        serviceIdentifier: "google.gemini_decisions",
+        statusValue: "gemini_decisions",
+        supportsBoxQuestions: false,
+        supportsImages: true
+    )
+
+    /// OpenCode Go Decision Models（`POST /inference/go/systemone/v1/systemone`，
+    /// Bearer 鉴权 + 标准 systemone 契约）。
+    static let opencodeGo = IOSJevProvider(
+        style: .opencodeGoSystemone,
+        displayName: "OpenCode Go",
+        contract: .systemone,
+        endpoint: URL(string: "https://opencode.ai/inference/go/systemone/v1/systemone")!,
+        defaultModel: "gemini-decision-1",
+        modelPlaceholder: "如 gemini-decision-1、jev-1.14 或 gpt-6-luna-decision",
+        keyPlaceholder: "粘贴 OpenCode Go API Key",
+        serviceIdentifier: "opencode.go_decisions",
+        statusValue: "opencode_go_systemone",
         supportsBoxQuestions: false,
         supportsImages: false
     )
@@ -484,9 +528,9 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
 
     var supportsPhoneScreenshots: Bool {
         switch apiStyle {
-        case .systemone: true
+        case .systemone, .geminiDecisions: true
         case .vercelGateway: providerModel == Self.vercelDefaultModel
-        default: false
+        case .perplexityDecisions, .liquidSystemone, .opencodeGoSystemone: false
         }
     }
 

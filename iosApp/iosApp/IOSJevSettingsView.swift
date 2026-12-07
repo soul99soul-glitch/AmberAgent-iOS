@@ -215,20 +215,16 @@ struct IOSJevSettingsView: View {
         commitProviderModel()
         commitPinnedModel()
         var settings = sharedSettings.jevSettings
-        let hadKey = hasKey
         settings.setAPIStyle(style)
         sharedSettings.updateJevSettings(settings)
-        // 换供应商后旧 Key 属于另一家，继续留在槽位里会被发到新厂商的域名（
-        // 跨厂商泄露凭据 + 必然 401）。这里直接清掉，强制用户录入新厂商的 Key。
-        sharedSettings.clearJevApiKey()
-        // SecureField 里可能还留着刚粘贴的旧 Key 文本，与 hasKey == false 不一致。
+        // 各供应商持有独立 Keychain 槽位，切换不清除原供应商 Key；只清空输入框避免把刚粘贴的文本误存到新槽位。
         apiKeyInput = ""
         providerModelInput = settings.providerModel
         pinnedModelInput = settings.pinnedModelVersion ?? ""
         connectionResult = nil
-        keyMessage = hadKey
-            ? IOSAppLocalization.string("已切换供应商，原 Key 已清除，请重新录入。", defaultValue: "已切换供应商，原 Key 已清除，请重新录入。")
-            : IOSAppLocalization.string("已切换供应商，请录入新的 API Key。", defaultValue: "已切换供应商，请录入新的 API Key。")
+        keyMessage = hasKey
+            ? IOSAppLocalization.formatted("已切换至 %@，已使用该供应商已保存的 API Key。", defaultValue: "已切换至 %@，已使用该供应商已保存的 API Key。", arguments: [style.displayName])
+            : IOSAppLocalization.formatted("已切换至 %@，请录入该供应商的 API Key。", defaultValue: "已切换至 %@，请录入该供应商的 API Key。", arguments: [style.displayName])
     }
 
     private func commitProviderModel() {
@@ -486,9 +482,7 @@ struct IOSJevSettingsView: View {
         commitProviderModel()
         commitPinnedModel()
         let startedRevision = sharedSettings.jevSettings.revision
-        let apiKey = IOSJevClient.sanitizedAPIKey(
-            IOSCredentialSideTable.load(key: IOSCredentialSideTable.jevApiKey) ?? ""
-        )
+        let apiKey = sharedSettings.loadJevApiKey()
         guard !apiKey.isEmpty else {
             connectionResult = ConnectionTestPresentation(
                 succeeded: false,

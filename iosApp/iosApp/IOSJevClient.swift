@@ -293,7 +293,12 @@ final class IOSJevClient {
             switch (question.type, raw.type) {
             case ("noul", "noul"):
                 guard let value = raw.noul, value.isFinite, (0.0...1.0).contains(value) else { continue }
-                results.append(IOSJevAnswer(id: question.id, type: "noul", noul: value))
+                results.append(IOSJevAnswer(
+                    id: question.id,
+                    type: "noul",
+                    noul: value,
+                    confidence: sanitizedConfidence(raw.confidence)
+                ))
             case ("score", "score"):
                 // Score 分数落在 0..级数-1（概率加权可落在两级之间）。
                 let maxLevel: Double
@@ -424,6 +429,99 @@ final class IOSJevClient {
         }
     }
 
+    // MARK: geminiDecisions（Google 原生 Gemini Decisions API 契约）
+
+    private struct GeminiDecisionQuestion: Encodable {
+        var type: String
+        var instructions: String
+        var criteria: IOSJevQuestion.JevCriteria?
+
+        init(_ question: IOSJevQuestion) {
+            type = question.type
+            instructions = question.instructions ?? ""
+            criteria = question.criteria
+        }
+    }
+
+    private struct GeminiDecisionInputContent: Encodable {
+        var type: String
+        var text: String?
+        var data: String?
+        var mimeType: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case type, text, data
+            case mimeType = "mime_type"
+        }
+
+        init(text: String) {
+            type = "text"
+            self.text = text
+        }
+
+        init(image: IOSJevImageAsset) {
+            type = "image"
+            data = image.data.base64EncodedString()
+            mimeType = image.format == "png" ? "image/png" : "image/jpeg"
+        }
+    }
+
+    private enum GeminiDecisionInput: Encodable {
+        case text(String)
+        case contents([GeminiDecisionInputContent])
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            switch self {
+            case .text(let value):
+                try container.encode(value)
+            case .contents(let contents):
+                try container.encode(contents)
+            }
+        }
+    }
+
+    private struct GeminiDecisionBody: Encodable {
+        var model: String
+        var input: GeminiDecisionInput
+        var questions: [String: GeminiDecisionQuestion]
+    }
+
+    private struct GeminiDecisionResponse: Decodable {
+        var model: String?
+        var answers: [String: RawAnswer]?
+        var usage: GeminiUsage?
+        var promptFeedback: PromptFeedback?
+
+        private enum CodingKeys: String, CodingKey {
+            case model, answers, usage
+            case promptFeedback = "prompt_feedback"
+        }
+
+        struct GeminiUsage: Decodable {
+            var totalInputTokens: Int?
+            var totalOutputTokens: Int?
+
+            private enum CodingKeys: String, CodingKey {
+                case totalInputTokens = "total_input_tokens"
+                case totalOutputTokens = "total_output_tokens"
+            }
+        }
+
+        struct PromptFeedback: Decodable {
+            var blockReason: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case blockReason = "block_reason"
+            }
+        }
+    }
+
+    private enum InlineStateSegment {
+        case text(String)
+        case image(IOSJevImageAsset)
+    }
+
     /// Keep the wire bytes paired with the input used for headers and answer validation.
     struct PreparedRequest {
         fileprivate let input: RequestInput
@@ -463,6 +561,15 @@ final class IOSJevClient {
                 let stateParts = try gatewayStateParts(state: state, assets: assets)
                 return try encoder.encode(GatewayDecisionBody(
                     stateParts: stateParts, questions: questionMap.mapValues(GatewayQuestion.init)
+                ))
+            case .geminiDecisions:
+                let decisionInput: GeminiDecisionInput = assets.isEmpty
+                    ? .text(state)
+                    : .contents(try geminiInputContents(state: state, assets: assets))
+                return try encoder.encode(GeminiDecisionBody(
+                    model: model,
+                    input: decisionInput,
+                    questions: questionMap.mapValues(GeminiDecisionQuestion.init)
                 ))
             }
         } catch let error as IOSJevRequestError {
@@ -510,46 +617,70 @@ final class IOSJevClient {
             guard state.contains(reference) || referencedInQuestion else {
                 throw IOSJevRequestError.invalidRequest("unreferenced image asset")
             }
-            if style.contract == IOSJevProvider.Contract.vercelDecisionModel {
+            if style.contract == .vercelDecisionModel || style.contract == .geminiDecisions {
                 guard !referencedInQuestion else {
-                    throw IOSJevRequestError.invalidRequest("gateway image references are only supported in state")
+                    throw IOSJevRequestError.invalidRequest("inline image references are only supported in state")
                 }
                 guard let occurrence = state.range(of: reference),
                       state.range(of: reference, range: occurrence.upperBound..<state.endIndex) == nil else {
-                    throw IOSJevRequestError.invalidRequest("gateway image reference must occur once in state")
+                    throw IOSJevRequestError.invalidRequest("inline image reference must occur once in state")
                 }
             }
         }
     }
 
     /// Replace each state image reference in place, retaining the surrounding text as context.
-    private static func gatewayStateParts(
+    private static func inlineStateSegments(
         state: String,
         assets: [String: IOSJevImageAsset]
-    ) throws -> [GatewayStatePart] {
-        guard !assets.isEmpty else { return [GatewayStatePart(text: state)] }
+    ) throws -> [InlineStateSegment] {
+        guard !assets.isEmpty else { return [.text(state)] }
         let images = try assets.map { reference, asset -> (range: Range<String.Index>, asset: IOSJevImageAsset) in
             guard let range = state.range(of: reference) else {
                 throw IOSJevRequestError.invalidRequest("unreferenced image asset")
             }
             return (range, asset)
         }.sorted { $0.range.lowerBound < $1.range.lowerBound }
-        var parts: [GatewayStatePart] = []
+        var segments: [InlineStateSegment] = []
         var cursor = state.startIndex
         for image in images {
             guard cursor <= image.range.lowerBound else {
-                throw IOSJevRequestError.invalidRequest("overlapping gateway image references")
+                throw IOSJevRequestError.invalidRequest("overlapping inline image references")
             }
             if cursor < image.range.lowerBound {
-                parts.append(GatewayStatePart(text: String(state[cursor..<image.range.lowerBound])))
+                segments.append(.text(String(state[cursor..<image.range.lowerBound])))
             }
-            parts.append(GatewayStatePart(image: image.asset))
+            segments.append(.image(image.asset))
             cursor = image.range.upperBound
         }
         if cursor < state.endIndex {
-            parts.append(GatewayStatePart(text: String(state[cursor...])))
+            segments.append(.text(String(state[cursor...])))
         }
-        return parts
+        return segments
+    }
+
+    private static func gatewayStateParts(
+        state: String,
+        assets: [String: IOSJevImageAsset]
+    ) throws -> [GatewayStatePart] {
+        try inlineStateSegments(state: state, assets: assets).map { segment in
+            switch segment {
+            case .text(let text): GatewayStatePart(text: text)
+            case .image(let asset): GatewayStatePart(image: asset)
+            }
+        }
+    }
+
+    private static func geminiInputContents(
+        state: String,
+        assets: [String: IOSJevImageAsset]
+    ) throws -> [GeminiDecisionInputContent] {
+        try inlineStateSegments(state: state, assets: assets).map { segment in
+            switch segment {
+            case .text(let text): GeminiDecisionInputContent(text: text)
+            case .image(let asset): GeminiDecisionInputContent(image: asset)
+            }
+        }
     }
 
     // MARK: Execute
@@ -607,12 +738,17 @@ final class IOSJevClient {
         request.httpMethod = "POST"
         request.httpBody = bodyData
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        if input.style == .systemone,
-           !input.assets.isEmpty || input.questions.contains(where: { $0.type == "box" }) {
-            request.setValue("true", forHTTPHeaderField: "TypeSafe-Danger-Zone-Images")
-        }
-        if input.style.contract == .vercelDecisionModel {
+        switch input.style.contract {
+        case .geminiDecisions:
+            request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        case .systemone:
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            if input.style == .systemone,
+               !input.assets.isEmpty || input.questions.contains(where: { $0.type == "box" }) {
+                request.setValue("true", forHTTPHeaderField: "TypeSafe-Danger-Zone-Images")
+            }
+        case .vercelDecisionModel:
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
             // 按契约而非供应商身份分支：将来若有第二家走 decision-model 契约，
             // 协议头不会静默丢失。
             // @ai-sdk/gateway decision-model 协议头：模型 ID 与 spec 版本
@@ -717,6 +853,28 @@ final class IOSJevClient {
                 return IOSJevUsage(inputTokens: inputTokens, outputTokens: outputTokens)
             }
             return (mapped, usage, raw.model)
+
+        case .geminiDecisions:
+            let raw: GeminiDecisionResponse
+            do {
+                raw = try JSONDecoder().decode(GeminiDecisionResponse.self, from: data)
+            } catch {
+                throw IOSJevRequestError.invalidResponse("decode failed: \(error.localizedDescription)")
+            }
+            if let reason = raw.promptFeedback?.blockReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !reason.isEmpty {
+                throw IOSJevRequestError.invalidResponse("blocked: \(reason)")
+            }
+            guard let answers = raw.answers else {
+                throw IOSJevRequestError.invalidResponse("missing answers map")
+            }
+            let usage = raw.usage.flatMap { rawUsage -> IOSJevUsage? in
+                guard let inputTokens = rawUsage.totalInputTokens,
+                      let outputTokens = rawUsage.totalOutputTokens,
+                      inputTokens >= 0, outputTokens >= 0 else { return nil }
+                return IOSJevUsage(inputTokens: inputTokens, outputTokens: outputTokens)
+            }
+            return (answers, usage, raw.model)
         }
     }
 
@@ -781,6 +939,18 @@ final class IOSJevClient {
 // MARK: - Keychain helper
 
 extension IOSCredentialSideTable {
-    /// Jev API Key 的 Keychain side-table ref。
+    /// Jev API Key 的 Keychain side-table ref（TypeSafe 原生 / 历史单槽位）。
     static var jevApiKey: String { settingsPath("jev.apiKey") }
+
+    /// 按供应商 `serviceIdentifier` 隔离的 Keychain 槽位。
+    /// TypeSafe 原生（`.systemone`）沿用历史 `jev.apiKey` 槽位以兼容存量配置；
+    /// 其余供应商独占 `jev.<serviceIdentifier>.apiKey`，切换供应商互不串台。
+    static func jevApiKey(for style: IOSJevAPIStyle) -> String {
+        switch style {
+        case .systemone:
+            return jevApiKey
+        case .vercelGateway, .perplexityDecisions, .liquidSystemone, .geminiDecisions, .opencodeGoSystemone:
+            return settingsPath("jev.\(style.serviceIdentifier).apiKey")
+        }
+    }
 }

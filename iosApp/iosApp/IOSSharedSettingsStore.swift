@@ -289,25 +289,30 @@ final class IOSSharedSettingsStore {
 
     /// 更新并持久化 Jev 设置。revision 递增使在途判断的返回值失效、缓存失效。
     func updateJevSettings(_ settings: IOSJevSettings) {
+        let styleChanged = settings.apiStyle != jevSettings.apiStyle
         IOSJevDecisionCoordinator.shared.beginConfigurationChange()
         defer { IOSJevDecisionCoordinator.shared.endConfigurationChange() }
         jevSettings = settings
         if let data = try? JSONEncoder().encode(settings) {
             defaults.set(data, forKey: jevSettingsKey)
         }
+        if styleChanged {
+            IOSJevDecisionCoordinator.shared.resetAuthState()
+        }
         Self.invalidateJevPersistedSnapshot()
         IOSJevWebMountLoopService.sharedReplay.clear()
     }
 
-    /// 保存 API Key。Keychain 写入成功才更新 UI 状态；失败时保持原可用 Key。
+    /// 保存当前（或指定）供应商的 API Key。Keychain 写入成功才更新 UI 状态；失败时保持原可用 Key。
     /// 成功后解除协调器的认证暂停（凭据已变化）。
     @discardableResult
-    func storeJevApiKey(_ key: String) -> Bool {
+    func storeJevApiKey(_ key: String, for style: IOSJevAPIStyle? = nil) -> Bool {
         let sanitized = IOSJevClient.sanitizedAPIKey(key)
         guard !sanitized.isEmpty else { return false }
+        let keyRef = IOSCredentialSideTable.jevApiKey(for: style ?? jevSettings.apiStyle)
         IOSJevDecisionCoordinator.shared.beginConfigurationChange()
         defer { IOSJevDecisionCoordinator.shared.endConfigurationChange() }
-        guard IOSCredentialSideTable.store(key: IOSCredentialSideTable.jevApiKey, value: sanitized) else {
+        guard IOSCredentialSideTable.store(key: keyRef, value: sanitized) else {
             return false
         }
         IOSJevDecisionCoordinator.shared.resetAuthState()
@@ -322,11 +327,12 @@ final class IOSSharedSettingsStore {
         return true
     }
 
-    /// 清除 API Key（Keychain + 缓存失效 + revision 递增使在途结果不可应用）。
-    func clearJevApiKey() {
+    /// 清除当前（或指定）供应商的 API Key（Keychain + 缓存失效 + revision 递增使在途结果不可应用）。
+    func clearJevApiKey(for style: IOSJevAPIStyle? = nil) {
+        let keyRef = IOSCredentialSideTable.jevApiKey(for: style ?? jevSettings.apiStyle)
         IOSJevDecisionCoordinator.shared.beginConfigurationChange()
         defer { IOSJevDecisionCoordinator.shared.endConfigurationChange() }
-        IOSCredentialSideTable.delete(key: IOSCredentialSideTable.jevApiKey)
+        IOSCredentialSideTable.delete(key: keyRef)
         IOSJevDecisionCoordinator.shared.resetAuthState()
         IOSJevWebMountLoopService.sharedReplay.clear()
         var settings = jevSettings
@@ -338,11 +344,13 @@ final class IOSSharedSettingsStore {
         Self.invalidateJevPersistedSnapshot()
     }
 
-    func hasJevApiKey() -> Bool {
-        guard let key = IOSCredentialSideTable.load(key: IOSCredentialSideTable.jevApiKey) else {
-            return false
-        }
-        return !IOSJevClient.sanitizedAPIKey(key).isEmpty
+    func loadJevApiKey(for style: IOSJevAPIStyle? = nil) -> String {
+        let keyRef = IOSCredentialSideTable.jevApiKey(for: style ?? jevSettings.apiStyle)
+        return IOSJevClient.sanitizedAPIKey(IOSCredentialSideTable.load(key: keyRef) ?? "")
+    }
+
+    func hasJevApiKey(for style: IOSJevAPIStyle? = nil) -> Bool {
+        !loadJevApiKey(for: style).isEmpty
     }
 
     /// 协调器的轻量读取入口：不走完整 store 初始化（rehydrate 等重活）。

@@ -53,4 +53,54 @@ final class IOSJevSettingsViewLifecycleTests: XCTestCase {
         XCTAssertEqual(saved.effectiveMode(for: .phoneActions), .active)
         XCTAssertEqual(saved.allowedScopes(for: .phoneActions), scopes)
     }
+
+    func testMountAndUnmountPreserveGeminiDecisionsAndOpenCodeGoSettings() async throws {
+        for style in [IOSJevAPIStyle.geminiDecisions, .opencodeGoSystemone] {
+            let suite = "JevSettingsLifecycle-\(style.rawValue).\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let store = IOSSharedSettingsStore(userDefaults: defaults)
+            var fixture = store.jevSettings
+            fixture.setAPIStyle(style)
+            fixture.setMode(.active, for: .phoneActions)
+            let scopes = IOSJevUseCase.phoneActions.defaultDataScopes.union([.phoneScreenshots])
+            fixture.setScopes(scopes, for: .phoneActions)
+            store.updateJevSettings(fixture)
+
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let previous = scene.windows.first(where: \.isKeyWindow)
+            let window = UIWindow(windowScene: scene)
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+                previous?.makeKey()
+            }
+
+            let appeared = expectation(description: "Jev settings view appeared for \(style)")
+            let disappeared = expectation(description: "Jev settings view disappeared for \(style)")
+            let content = IOSJevSettingsView(sharedSettings: store)
+                .onAppear { appeared.fulfill() }
+                .onDisappear { disappeared.fulfill() }
+                .defaultAppStorage(defaults)
+            let host = UIHostingController(rootView: AnyView(content))
+            window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.frame = window.bounds
+            window.layoutIfNeeded()
+            await fulfillment(of: [appeared], timeout: 2)
+
+            host.rootView = AnyView(EmptyView())
+            window.layoutIfNeeded()
+            await fulfillment(of: [disappeared], timeout: 2)
+
+            let saved = IOSSharedSettingsStore(userDefaults: defaults).jevSettings
+            XCTAssertEqual(saved.apiStyle, style)
+            XCTAssertEqual(saved.providerModel, "gemini-decision-1")
+            XCTAssertEqual(saved.providerModelStyle, style)
+            XCTAssertEqual(saved.effectiveMode(for: .phoneActions), .active)
+            XCTAssertEqual(saved.canSendPhoneScreenshots(for: .phoneActions), style == .geminiDecisions)
+        }
+    }
 }

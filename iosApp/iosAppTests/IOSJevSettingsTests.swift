@@ -202,30 +202,167 @@ final class IOSJevSettingsTests: XCTestCase {
         XCTAssertEqual(IOSJevSettings().providerModel, "")
     }
 
-    /// 四家供应商的端点 / 默认模型 / 截图能力一次锁定。
+    /// 六家供应商的端点 / 默认模型 / 标识 / 截图与 Box 能力一次锁定。
     func testAllProvidersResolveEndpointModelAndCapabilities() {
         struct Expectation {
             let style: IOSJevAPIStyle
             let endpoint: URL
             let model: String
+            let serviceIdentifier: String
+            let statusValue: String
+            let supportsImages: Bool
+            let supportsBox: Bool
             let screenshots: Bool
         }
         let expected = [
-            Expectation(style: .systemone, endpoint: IOSJevProvider.typesafe.endpoint, model: "jev-1.14.0", screenshots: true),
-            Expectation(style: .vercelGateway, endpoint: IOSJevProvider.vercelGateway.endpoint, model: "typesafe-ai/jev-1.14.0", screenshots: true),
-            Expectation(style: .perplexityDecisions, endpoint: IOSJevProvider.perplexity.endpoint, model: "pplx-decider-v1.2", screenshots: false),
-            Expectation(style: .liquidSystemone, endpoint: IOSJevProvider.liquid.endpoint, model: "d1", screenshots: false),
+            Expectation(
+                style: .systemone,
+                endpoint: IOSJevProvider.typesafe.endpoint,
+                model: "jev-1.14.0",
+                serviceIdentifier: "typesafe.systemone",
+                statusValue: "systemone",
+                supportsImages: true,
+                supportsBox: true,
+                screenshots: true
+            ),
+            Expectation(
+                style: .vercelGateway,
+                endpoint: IOSJevProvider.vercelGateway.endpoint,
+                model: "typesafe-ai/jev-1.14.0",
+                serviceIdentifier: "vercel.ai_gateway",
+                statusValue: "vercel_gateway",
+                supportsImages: true,
+                supportsBox: false,
+                screenshots: true
+            ),
+            Expectation(
+                style: .perplexityDecisions,
+                endpoint: IOSJevProvider.perplexity.endpoint,
+                model: "pplx-decider-v1.2",
+                serviceIdentifier: "perplexity.decisions",
+                statusValue: "perplexity_decisions",
+                supportsImages: false,
+                supportsBox: false,
+                screenshots: false
+            ),
+            Expectation(
+                style: .liquidSystemone,
+                endpoint: IOSJevProvider.liquid.endpoint,
+                model: "d1",
+                serviceIdentifier: "liquid.decisions",
+                statusValue: "liquid_systemone",
+                supportsImages: false,
+                supportsBox: false,
+                screenshots: false
+            ),
+            Expectation(
+                style: .geminiDecisions,
+                endpoint: URL(string: "https://generativelanguage.googleapis.com/v1beta/decisions")!,
+                model: "gemini-decision-1",
+                serviceIdentifier: "google.gemini_decisions",
+                statusValue: "gemini_decisions",
+                supportsImages: true,
+                supportsBox: false,
+                screenshots: true
+            ),
+            Expectation(
+                style: .opencodeGoSystemone,
+                endpoint: URL(string: "https://opencode.ai/inference/go/systemone/v1/systemone")!,
+                model: "gemini-decision-1",
+                serviceIdentifier: "opencode.go_decisions",
+                statusValue: "opencode_go_systemone",
+                supportsImages: false,
+                supportsBox: false,
+                screenshots: false
+            ),
         ]
+        XCTAssertEqual(expected.count, IOSJevAPIStyle.allCases.count)
         for item in expected {
             var settings = IOSJevSettings()
             settings.setAPIStyle(item.style)
             XCTAssertEqual(settings.resolvedEndpoint, item.endpoint, "\(item.style)")
             XCTAssertEqual(settings.recommendedModelForAPI, item.model, "\(item.style)")
+            XCTAssertEqual(item.style.serviceIdentifier, item.serviceIdentifier, "\(item.style)")
+            XCTAssertEqual(item.style.statusValue, item.statusValue, "\(item.style)")
+            XCTAssertEqual(item.style.supportsImages, item.supportsImages, "\(item.style)")
+            XCTAssertEqual(item.style.supportsBoxQuestions, item.supportsBox, "\(item.style)")
             if item.style != .systemone {
                 XCTAssertEqual(settings.activeModelVersion, item.model, "\(item.style) 选型应自动填入默认模型")
+                XCTAssertEqual(settings.providerModelStyle, item.style, "\(item.style) 应记下模型归属")
             }
             XCTAssertEqual(settings.supportsPhoneScreenshots, item.screenshots, "\(item.style)")
         }
+    }
+
+    func testGeminiAndOpenCodeGoSwitchingOwnershipAndPhoneScreenshots() {
+        var settings = IOSJevSettings()
+        settings.setMode(.active, for: .phoneActions)
+        settings.setScopes(IOSJevUseCase.phoneActions.defaultDataScopes.union([.phoneScreenshots]), for: .phoneActions)
+
+        settings.setAPIStyle(.geminiDecisions)
+        XCTAssertEqual(settings.providerModel, "gemini-decision-1")
+        XCTAssertEqual(settings.providerModelStyle, .geminiDecisions)
+        XCTAssertEqual(settings.effectiveMode(for: .phoneActions), .active)
+        XCTAssertTrue(settings.canSendPhoneScreenshots(for: .phoneActions))
+
+        settings.setProviderModel("gemini-decision-1-exp")
+        settings.setAPIStyle(.systemone)
+        settings.setAPIStyle(.geminiDecisions)
+        XCTAssertEqual(settings.providerModel, "gemini-decision-1-exp", "同家往返保留自定义 Gemini 模型")
+
+        settings.setAPIStyle(.opencodeGoSystemone)
+        XCTAssertEqual(settings.providerModel, "gemini-decision-1", "切到 OpenCode Go 不得串用 Gemini 自定义模型")
+        XCTAssertEqual(settings.providerModelStyle, .opencodeGoSystemone)
+        XCTAssertFalse(settings.canSendPhoneScreenshots(for: .phoneActions))
+
+        settings.setProviderModel("gpt-6-luna-decision")
+        settings.setAPIStyle(.geminiDecisions)
+        XCTAssertEqual(settings.providerModel, "gemini-decision-1", "切回 Gemini 原生不得串用 OpenCode Go 自定义模型")
+        XCTAssertEqual(settings.providerModelStyle, .geminiDecisions)
+    }
+
+    func testKeychainSlotsAreIsolatedByServiceIdentifierAcrossAllSixProviders() {
+        let defaults = isolatedDefaults()
+        let store = IOSSharedSettingsStore(userDefaults: defaults)
+        let allStyles = IOSJevAPIStyle.allCases
+        let slotKeys = allStyles.map { IOSCredentialSideTable.jevApiKey(for: $0) }
+        XCTAssertEqual(Set(slotKeys).count, allStyles.count, "6 家供应商必须拥有 6 个互不重叠的 Keychain 槽位")
+        XCTAssertEqual(IOSCredentialSideTable.jevApiKey(for: .geminiDecisions), "settings.jev.google.gemini_decisions.apiKey")
+        XCTAssertEqual(IOSCredentialSideTable.jevApiKey(for: .opencodeGoSystemone), "settings.jev.opencode.go_decisions.apiKey")
+
+        for slot in slotKeys { IOSCredentialSideTable.delete(key: slot) }
+        defer {
+            for slot in slotKeys { IOSCredentialSideTable.delete(key: slot) }
+        }
+
+        // 逐一写入独立 Key。
+        for style in allStyles {
+            var settings = store.jevSettings
+            settings.setAPIStyle(style)
+            store.updateJevSettings(settings)
+            XCTAssertFalse(store.hasJevApiKey(), "\(style) 切换过来前不应读到其他供应商的 Key")
+            XCTAssertTrue(store.storeJevApiKey("key-for-\(style.serviceIdentifier)"))
+            XCTAssertTrue(store.hasJevApiKey())
+        }
+
+        // 来回切换核验每一家只读到自己的 Key。
+        for style in allStyles.reversed() {
+            var settings = store.jevSettings
+            settings.setAPIStyle(style)
+            store.updateJevSettings(settings)
+            XCTAssertEqual(store.loadJevApiKey(), "key-for-\(style.serviceIdentifier)", "\(style) 槽位不得串台")
+        }
+
+        // 清除 Gemini 原生 Key 不影响 OpenCode Go 与 TypeSafe。
+        var geminiSettings = store.jevSettings
+        geminiSettings.setAPIStyle(.geminiDecisions)
+        store.updateJevSettings(geminiSettings)
+        store.clearJevApiKey()
+        XCTAssertFalse(store.hasJevApiKey())
+        XCTAssertTrue(store.hasJevApiKey(for: .opencodeGoSystemone))
+        XCTAssertEqual(store.loadJevApiKey(for: .opencodeGoSystemone), "key-for-opencode.go_decisions")
+        XCTAssertTrue(store.hasJevApiKey(for: .systemone))
+        XCTAssertEqual(store.loadJevApiKey(for: .systemone), "key-for-typesafe.systemone")
     }
 
     /// 非原生供应商没有模型时不能报 active：否则 runtime_status 显示 active，
@@ -598,9 +735,11 @@ final class IOSJevSettingsTests: XCTestCase {
             outcome: "observed", latencyMs: 120, requestBytes: 100, responseBytes: 200,
             inputTokens: 1, outputTokens: 2, reason: nil
         ))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: IOSJevMetricsStore.storageFileURL.path))
         XCTAssertNil(UserDefaults.standard.data(forKey: "app.amber.ios.jevMetrics.v1"))
         IOSJevMetricsStore.flush()
-        let data = try XCTUnwrap(UserDefaults.standard.data(forKey: "app.amber.ios.jevMetrics.v1"))
+        XCTAssertNil(UserDefaults.standard.data(forKey: "app.amber.ios.jevMetrics.v1"))
+        let data = try Data(contentsOf: IOSJevMetricsStore.storageFileURL)
         XCTAssertEqual(try JSONDecoder().decode([IOSJevMetricsRecord].self, from: data).count, 1)
     }
 
@@ -616,7 +755,9 @@ final class IOSJevSettingsTests: XCTestCase {
             outcome: "late", latencyMs: 500, requestBytes: 100, responseBytes: 100,
             inputTokens: nil, outputTokens: nil, reason: "late"
         ))
-        let data = try XCTUnwrap(UserDefaults.standard.data(forKey: "app.amber.ios.jevMetrics.v1"))
+        // 排空后台 I/O 队列以等待 append 已触发的立即落盘（此时 unflushedCount 已归零，flush 不触发新写入）。
+        IOSJevMetricsStore.flush()
+        let data = try Data(contentsOf: IOSJevMetricsStore.storageFileURL)
         XCTAssertEqual(try JSONDecoder().decode([IOSJevMetricsRecord].self, from: data).last?.outcome, "late")
     }
 

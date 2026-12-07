@@ -855,12 +855,14 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
 // MARK: - Shared coordinator
 
 extension IOSJevDecisionCoordinator {
-    /// 生产共享实例：设置读持久化 Jev 配置，Key 读 Keychain side-table。
+    /// 生产共享实例：设置读持久化 Jev 配置，Key 读当前供应商对应的 Keychain 槽位。
     static let shared = IOSJevDecisionCoordinator(deps: Dependencies(
         client: IOSJevClient(transport: IOSJevURLSessionTransport(session: URLSession.shared)),
         settingsProvider: { IOSSharedSettingsStore.loadPersistedJevSettings() },
         apiKeyProvider: {
-            IOSJevClient.sanitizedAPIKey(IOSCredentialSideTable.load(key: IOSCredentialSideTable.jevApiKey) ?? "")
+            let style = IOSSharedSettingsStore.loadPersistedJevSettings().apiStyle
+            let keyRef = IOSCredentialSideTable.jevApiKey(for: style)
+            return IOSJevClient.sanitizedAPIKey(IOSCredentialSideTable.load(key: keyRef) ?? "")
         },
         now: { Date() }
     ))

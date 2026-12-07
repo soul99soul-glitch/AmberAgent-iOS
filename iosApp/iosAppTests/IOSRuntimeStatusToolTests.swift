@@ -427,6 +427,44 @@ final class IOSRuntimeStatusToolTests: XCTestCase {
         XCTAssertEqual(entry["available_now"] as? Bool, false)
     }
 
+    func testGeminiDecisionsAndOpenCodeGoReportedWithIsolatedKeySlots() async {
+        let geminiSlot = IOSCredentialSideTable.jevApiKey(for: .geminiDecisions)
+        let opencodeSlot = IOSCredentialSideTable.jevApiKey(for: .opencodeGoSystemone)
+        IOSCredentialSideTable.delete(key: geminiSlot)
+        IOSCredentialSideTable.delete(key: opencodeSlot)
+        defer {
+            IOSCredentialSideTable.delete(key: geminiSlot)
+            IOSCredentialSideTable.delete(key: opencodeSlot)
+        }
+        IOSJevDecisionCoordinator.shared.resetAuthState()
+
+        let sharedSettings = IOSSharedSettingsStore(userDefaults: isolatedDefaults())
+        var settings = sharedSettings.jevSettings
+        settings.setAPIStyle(.geminiDecisions)
+        settings.setMode(.active, for: .toolDiscovery)
+        sharedSettings.updateJevSettings(settings)
+        XCTAssertTrue(sharedSettings.storeJevApiKey("gemini-secret-xyz"))
+
+        let runtime = makeRuntime(sharedSettings: sharedSettings)
+        let geminiOutput = await executeRuntimeStatus(runtime: runtime, toolCall: makeToolCall())
+        XCTAssertFalse(geminiOutput.contains("gemini-secret-xyz"))
+        let geminiJev = jevObject(parseJSON(geminiOutput))
+        XCTAssertEqual(geminiJev["api_mode"] as? String, "gemini_decisions")
+        XCTAssertEqual(geminiJev["service"] as? String, "google.gemini_decisions")
+        XCTAssertEqual(geminiJev["model"] as? String, "gemini-decision-1")
+        XCTAssertEqual(geminiJev["key_configured"] as? Bool, true)
+
+        // 切到 OpenCode Go 时不得串用 Gemini 的 Key。
+        var opencodeSettings = sharedSettings.jevSettings
+        opencodeSettings.setAPIStyle(.opencodeGoSystemone)
+        sharedSettings.updateJevSettings(opencodeSettings)
+        let opencodeJev = jevObject(parseJSON(await executeRuntimeStatus(runtime: runtime, toolCall: makeToolCall())))
+        XCTAssertEqual(opencodeJev["api_mode"] as? String, "opencode_go_systemone")
+        XCTAssertEqual(opencodeJev["service"] as? String, "opencode.go_decisions")
+        XCTAssertEqual(opencodeJev["model"] as? String, "gemini-decision-1")
+        XCTAssertEqual(opencodeJev["key_configured"] as? Bool, false)
+    }
+
     // MARK: - 后台与子代理路径
 
     func testBackgroundExecutorReturnsSameContract() async throws {
