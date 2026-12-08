@@ -426,12 +426,19 @@ final class ChatViewModelGenerationParamsTests: XCTestCase {
 
         let child = IOSThreadOrchestrationToolService.childUploadMessages(
             targetMessages: [UIMessage.companion.user(prompt: "child")],
-            soulMarkdown: "SOUL_CANARY_UNIQUE"
+            soulMarkdown: "SOUL_CANARY_UNIQUE",
+            nickname: "勇者"
         )
         XCTAssertEqual(
             child.filter { $0.toText().contains("SOUL_CANARY_UNIQUE") }.count,
-            1
+            0
         )
+        XCTAssertTrue(child.contains {
+            let text = $0.toText()
+            return text.contains("【像素小分队独立身份与统领层级】")
+                && text.contains("勇者")
+                && text.contains(IOSSubAgentPixelPersonaCatalog.flavor(for: "勇者"))
+        })
         XCTAssertTrue(child.contains { $0.toText().contains("child agent thread") })
     }
 
