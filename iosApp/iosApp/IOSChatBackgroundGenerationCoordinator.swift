@@ -46,6 +46,8 @@ final class IOSBackgroundEgressApprovals {
 final class IOSChatBackgroundGenerationCoordinator {
     static let shared = IOSChatBackgroundGenerationCoordinator()
     let egressApprovals = IOSBackgroundEgressApprovals()
+    let subAgentModelPool = IOSSubAgentModelPool()
+    var subAgentPoolFallbackRunIDs: Set<String> = []
 
     /// Background continuations need enough rounds for a child-agent tool
     /// chain to finish. Keep this separate from the user-configurable
@@ -668,11 +670,13 @@ final class IOSChatBackgroundGenerationCoordinator {
     }
 
     var activeModelCounts: [String: Int] {
-        Dictionary(grouping: activeJobs.values, by: { $0.params.model.id.toHexDashString() }).mapValues(\.count)
+        let jobs = activeJobs.values.filter { !subAgentPoolFallbackRunIDs.contains($0.runId) }
+        return Dictionary(grouping: jobs, by: { $0.params.model.id.toHexDashString() }).mapValues(\.count)
     }
 
     var activeProviderCounts: [String: Int] {
-        Dictionary(grouping: activeJobs.values, by: { $0.providerSetting.id.toHexDashString() }).mapValues(\.count)
+        let jobs = activeJobs.values.filter { !subAgentPoolFallbackRunIDs.contains($0.runId) }
+        return Dictionary(grouping: jobs, by: { $0.providerSetting.id.toHexDashString() }).mapValues(\.count)
     }
 
     /// A released runtime owner can still have a durable result waiting to be

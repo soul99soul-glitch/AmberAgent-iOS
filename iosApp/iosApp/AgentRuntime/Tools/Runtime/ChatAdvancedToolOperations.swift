@@ -467,8 +467,8 @@ extension ChatToolRuntime {
             } else if roleOverride?.modelId == nil, !poolCandidates.isEmpty {
                 selectedPoolCandidate = subAgentModelPool.select(
                     from: poolCandidates,
-                    activeModelCounts: activeLegacyModelCounts,
-                    activeProviderCounts: activeLegacyProviderCounts
+                    activeModelCounts: [:],
+                    activeProviderCounts: [:]
                 )
             } else if roleOverride?.modelId == nil,
                       settingsSnapshot.agentRuntime.subAgent.modelPool.isEmpty == false {
@@ -541,17 +541,7 @@ extension ChatToolRuntime {
                 runParams = effectiveReasoningOverride.map { params.replacingReasoningLevel($0) } ?? params
             }
             let modelReservation = selectedPoolCandidate.map { subAgentModelPool.reserve($0) }
-            if let selectedPoolCandidate {
-                activeLegacyModelCounts[selectedPoolCandidate.modelId, default: 0] += 1
-                activeLegacyProviderCounts[selectedPoolCandidate.providerId, default: 0] += 1
-            }
-            defer {
-                subAgentModelPool.release(modelReservation)
-                if let selectedPoolCandidate {
-                    decrementLegacyCount(&activeLegacyModelCounts, key: selectedPoolCandidate.modelId)
-                    decrementLegacyCount(&activeLegacyProviderCounts, key: selectedPoolCandidate.providerId)
-                }
-            }
+            defer { subAgentModelPool.release(modelReservation) }
             let globalTimeoutSeconds = min(
                 3_600,
                 max(1, Double(settingsSnapshot.agentRuntime.subAgent.timeoutMs) / 1_000)
@@ -588,7 +578,10 @@ extension ChatToolRuntime {
                 ),
                 toolCallId: toolCall.toolCallId,
                 sourceConversationId: conversationId?.toHexDashString(),
-                timeoutSeconds: timeoutSeconds
+                timeoutSeconds: timeoutSeconds,
+                fallbackCandidates: poolCandidates,
+                modelPool: subAgentModelPool,
+                modelReservation: modelReservation
             )
         case "model_council_run":
             let args = ChatToolCallParsing.jsonObject(toolCall.input)
@@ -942,15 +935,6 @@ extension ChatToolRuntime {
         case "xhigh": return .xhigh
         case "max": return .max
         default: return nil
-        }
-    }
-
-    private func decrementLegacyCount(_ values: inout [String: Int], key: String) {
-        guard let count = values[key] else { return }
-        if count <= 1 {
-            values.removeValue(forKey: key)
-        } else {
-            values[key] = count - 1
         }
     }
 

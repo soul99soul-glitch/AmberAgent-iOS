@@ -43,6 +43,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
         hash.combine(chunk.layoutSignature)
         hash.combine(presentationSignature)
         hash.combine(hasActivityAnchor)
+        hash.combine(activity?.anchorMessageID)
         hash.combine(delegatedAfterEntry.count)
         if !delegatedAfterEntry.isEmpty {
             for entry in chunk.entries {
@@ -165,7 +166,12 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
             let text = entry.displayTexts[partIndex] ?? textPart.text
             return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
         }.joined(separator: "\n\n")
-        return ChatSubAgentResultItem(id: entry.id, sender: sender, displayText: body)
+        return ChatSubAgentResultItem(
+            id: entry.id,
+            sender: sender,
+            nickname: IOSSubAgentOutputProjection.mailboxPixelNickname(in: message),
+            displayText: body
+        )
     }
 
     var body: some View {

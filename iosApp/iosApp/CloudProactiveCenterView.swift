@@ -301,6 +301,7 @@ struct CloudProactiveCenterView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
+    @State private var pixelHelpers: IOSProactivePixelHelperStore?
     @State private var busyWakeupIds: Set<String> = []
     @State private var busyMonitorIds: Set<String> = []
     @State private var busyWebhookIds: Set<String> = []
@@ -837,7 +838,9 @@ struct CloudProactiveCenterView: View {
         }()
         let triggerText = CloudProactiveCenterPresentation.formatTimestamp(wakeup.triggerAtEpochMs)
         let trimmedDetail = wakeup.detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        let helperName = IOSProactivePixelHelperStore.shared.helperName(forKey: "wakeup:\(wakeup.id)")
+        let helperKey = "wakeup:\(wakeup.id)"
+        let helperName = pixelHelpers?.existingHelperName(forKey: helperKey)
+            ?? ChatSubAgentPixelSpriteLibrary.spriteName(for: helperKey)
 
         return HStack(alignment: .center, spacing: 10) {
             ChatSubAgentPixelAvatar(
@@ -901,6 +904,7 @@ struct CloudProactiveCenterView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+        .task(id: helperKey) { bindPixelHelper(for: helperKey) }
     }
 
     // MARK: - Restraint, Quiet Hours, Pulse & Commitment Extraction
@@ -1357,7 +1361,9 @@ struct CloudProactiveCenterView: View {
             }
         )
 
-        let helperName = IOSProactivePixelHelperStore.shared.helperName(forKey: "watchtower:\(monitor.id)")
+        let helperKey = "watchtower:\(monitor.id)"
+        let helperName = pixelHelpers?.existingHelperName(forKey: helperKey)
+            ?? ChatSubAgentPixelSpriteLibrary.spriteName(for: helperKey)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
@@ -1428,6 +1434,13 @@ struct CloudProactiveCenterView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+        .task(id: helperKey) { bindPixelHelper(for: helperKey) }
+    }
+
+    private func bindPixelHelper(for key: String) {
+        let store = IOSProactivePixelHelperStore.shared
+        store.helperName(forKey: key)
+        pixelHelpers = store
     }
 
     private var githubReleaseTemplateSheet: some View {

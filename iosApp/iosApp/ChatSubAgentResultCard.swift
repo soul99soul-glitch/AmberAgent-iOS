@@ -25,6 +25,7 @@ struct ChatSubAgentResultCard: View {
         self.init(
             sender: bridge.sender(message: message)
                 ?? (bridge.kind(message: message) == "FINAL_ANSWER" ? "subagent" : "agent"),
+            nickname: IOSSubAgentOutputProjection.mailboxPixelNickname(in: message),
             displayText: textParts
                 .map { IOSSubAgentOutputProjection.userFacingMailboxDisplayText(part: $0) }
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -35,13 +36,14 @@ struct ChatSubAgentResultCard: View {
 
     init(
         sender: String,
+        nickname: String? = nil,
         displayText: String,
         displaySetting: DisplaySetting? = nil,
         initiallyExpanded: Bool = false
     ) {
         // `displayText` is already projected; render-time initialization must not decode envelopes.
         self.sender = sender
-        self.resolvedIdentity = Self.resolveSenderIdentity(sender)
+        self.resolvedIdentity = Self.resolveSenderIdentity(sender, nickname: nickname)
         self.displayText = displayText
         self.displaySetting = displaySetting
         self.summary = Self.compactSummary(displayText)
@@ -193,7 +195,10 @@ struct ChatSubAgentResultCard: View {
         return String(IOSAppLocalization.string("已返回结果", defaultValue: "已返回结果").prefix(7))
     }
 
-    nonisolated static func resolveSenderIdentity(_ sender: String) -> ChatSubAgentResolvedIdentity {
+    nonisolated static func resolveSenderIdentity(
+        _ sender: String,
+        nickname: String? = nil
+    ) -> ChatSubAgentResolvedIdentity {
         let normalized = sender
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: { $0 == "/" || $0 == "\\" })
@@ -212,7 +217,7 @@ struct ChatSubAgentResultCard: View {
         }
         let seedToken = cleaned.isEmpty ? "subagent" : cleaned.lowercased()
         return ChatSubAgentNaming.resolve(
-            nickname: nil,
+            nickname: nickname,
             roleName: cleaned.isEmpty ? nil : cleaned,
             rawIdentifier: cleaned.isEmpty ? nil : cleaned,
             fallbackIdentity: "dynamic:\(seedToken)"
@@ -235,8 +240,8 @@ struct ChatSubAgentResultItem: Identifiable, Equatable {
     let displayText: String
     let summary: String
 
-    init(id: String, sender: String, displayText: String) {
-        let resolved = ChatSubAgentResultCard.resolveSenderIdentity(sender)
+    init(id: String, sender: String, nickname: String? = nil, displayText: String) {
+        let resolved = ChatSubAgentResultCard.resolveSenderIdentity(sender, nickname: nickname)
         self.id = id
         self.sender = sender
         self.displayName = resolved.displayName

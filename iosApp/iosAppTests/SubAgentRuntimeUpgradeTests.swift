@@ -148,6 +148,20 @@ final class SubAgentRuntimeUpgradeTests: IOSOrchestrationToolTestCase {
         let pending = try await db.mailboxDao().pendingForRecipient(recipientId: parentHex)
         let finalEnvelope = try XCTUnwrap(pending.first { $0.type == MailboxEnvelopeType.finalAnswer.name })
         XCTAssertTrue(finalEnvelope.payload.contains("已核实：当前版本为 v2.4.1"))
+        let message = amberMailboxMessage(
+            envelopeId: finalEnvelope.id,
+            authorThreadId: finalEnvelope.authorThreadId,
+            type: finalEnvelope.type,
+            payload: finalEnvelope.payload
+        )
+        let nickname = try XCTUnwrap(spawned["nickname"] as? String)
+        let returnedNickname = IOSSubAgentOutputProjection.mailboxPixelNickname(in: message)
+        XCTAssertEqual(returnedNickname, nickname)
+        let returnedItem = ChatSubAgentResultItem(
+            id: "returned", sender: finalEnvelope.authorThreadId, nickname: returnedNickname, displayText: "已核实"
+        )
+        XCTAssertEqual(returnedItem.displayName, nickname)
+        XCTAssertEqual(ChatSubAgentPixelSpriteLibrary.spriteName(for: returnedItem.avatarIdentity), nickname)
 
         // 临时会话已自动清理、边标为 Closed，不再污染主会话列表与 SQLite 存储。
         let loadedEdgeAfter = try await db.threadEdgeDao().edgeFor(childThreadId: childHex)
@@ -157,6 +171,78 @@ final class SubAgentRuntimeUpgradeTests: IOSOrchestrationToolTestCase {
         let existsAfter = try await store.conversationExistsOrThrow(id: childId)
         XCTAssertFalse(existsAfter, "ephemeral 子代理收口后不应残留在 SQLite 会话库")
         XCTAssertFalse(store.summaries.contains { $0.id == childId })
+    }
+
+    func testEphemeralCleanupPreservesLongReportsAndOpenTranscripts() async throws {
+        let base = makeTempDirectory("EphemeralTranscriptRetention")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = makeStore(directory: base)
+        await store.newConversation()
+        let parentId = try XCTUnwrap(store.currentConversation?.id)
+        let db = makeDatabase(directory: base)
+        let scheduler = FakeBackgroundScheduler()
+        let service = makeService(store: store, db: db, scheduler: scheduler, currentConversationId: { parentId })
+
+        for (taskName, viewing, report) in [
+            ("long_report", false, String(repeating: "事实与依据。", count: 400)),
+            ("open_transcript", true, "已完成核对。")
+        ] {
+            let launched = parseJSON(await service.execute(
+                toolName: "spawn_agent",
+                arguments: IOSWorkspaceStore.json([
+                    "task_name": taskName, "message": "核查", "fork_turns": "none", "execution_mode": "ephemeral"
+                ]),
+                providerSetting: makeProviderSetting(),
+                params: makeParams(),
+                runId: "parent-\(taskName)"
+            ))
+            let childHex = try XCTUnwrap(launched["child_thread_id"] as? String)
+            let childId = KotlinUuid.companion.parse(uuidString: childHex)
+            let handoff = try XCTUnwrap(scheduler.startedHandoff)
+            let reportMessage = UIMessage.companion.assistant(prompt: report)
+            let finalMessages = handoff.displayMessages + [reportMessage]
+            let persisted = await IOSOrchestrationPersistence.persistTargetMessages(
+                store: store, conversationId: childId, messages: finalMessages
+            )
+            XCTAssertTrue(persisted)
+            IOSOrchestrationEphemeralRegistry.setTranscriptVisible(childHex, visible: viewing)
+            defer { IOSOrchestrationEphemeralRegistry.setTranscriptVisible(childHex, visible: false) }
+
+            await service.notifyRunTerminal(
+                conversationId: childId,
+                runId: handoff.runId,
+                finalMessages: finalMessages,
+                displayBaseline: handoff.displayMessages,
+                terminalStatus: .completed
+            )
+
+            let stored = try await store.loadConversationForOrchestration(childId)
+            XCTAssertEqual(stored?.currentMessages.last?.toText(), report)
+            let edge = try await db.threadEdgeDao().edgeFor(childThreadId: childHex)
+            XCTAssertEqual(edge?.status, IOSThreadOrchestrationToolService.EdgeStatus.open)
+            let envelopes = try await db.mailboxDao().pendingForRecipient(recipientId: parentId.toHexDashString())
+            let delivered = try XCTUnwrap(envelopes.first { $0.parentTurnId == handoff.runId })
+            if !viewing {
+                XCTAssertTrue(delivered.payload.contains(reportMessage.id.toHexDashString()))
+                XCTAssertTrue(delivered.payload.contains("session_read"))
+            }
+        }
+    }
+
+    func testForegroundSpawnAdvertisesExecutionModeAndDecisionCheckpointsStayDurable() throws {
+        let tool = try XCTUnwrap(ChatStaticToolDeclarationCache.baseBlock3Tools.first { $0.name == "spawn_agent" })
+        let json = try XCTUnwrap(tool.parametersJsonSchema())
+        let schema = try XCTUnwrap(ChatToolCallParsing.jsonObject(json))
+        let properties = try XCTUnwrap(schema["properties"] as? [String: Any])
+        let executionMode = try XCTUnwrap(properties["execution_mode"] as? [String: Any])
+        XCTAssertEqual(executionMode["enum"] as? [String], ["ephemeral", "durable"])
+        XCTAssertEqual(Set(schema["required"] as? [String] ?? []), ["task_name", "message"])
+        XCTAssertEqual(IOSOrchestrationLaunchPolicy.resolveExecutionMode(
+            arguments: ["execution_mode": "ephemeral"],
+            roleId: "explorer",
+            forkTurns: "none",
+            checkpointPolicy: "pause_for_decision"
+        ), .durable)
     }
 
     func testDurableSubAgentRetainsPersistedSessionAndInvalidExecutionModeIsRejected() async throws {
@@ -346,6 +432,8 @@ final class SubAgentRuntimeUpgradeTests: IOSOrchestrationToolTestCase {
             .rateLimited429
         )
         XCTAssertNil(IOSSubAgentModelPool.fallbackReason(forProviderFailure: "HTTP 500 internal error for order 14220"))
+        XCTAssertNil(IOSSubAgentModelPool.fallbackReason(forProviderFailure: "OpenAI request failed: 400 invalid reference 429"))
+        XCTAssertNil(IOSSubAgentModelPool.fallbackReason(forProviderFailure: "HTTP 401: unauthorized on a rate limit endpoint"))
     }
 
     func testSubAgentRunnerAutomaticallyFallsBackOnceOn422SensitiveAnd429RateLimit() async throws {
@@ -645,7 +733,12 @@ final class SubAgentRuntimeUpgradeTests: IOSOrchestrationToolTestCase {
             isOrchestratedChild: true
         )
         let childInjected = childBuilder.injectingRuntimeContext(
-            into: [UIMessage.companion.user(prompt: "子线程输入")]
+            into: [
+                IOSOrchestrationConfigurationCodec.orchestrationConfigurationMessage(
+                    IOSOrchestrationAgentConfiguration(nickname: "巫师")
+                ),
+                UIMessage.companion.user(prompt: "子线程输入")
+            ]
         )
         let childInjectedSystem = childInjected
             .filter { $0.role == .system }
@@ -653,6 +746,8 @@ final class SubAgentRuntimeUpgradeTests: IOSOrchestrationToolTestCase {
             .joined(separator: "\n")
         XCTAssertFalse(childInjectedSystem.contains("主代理私密人设"), "isOrchestratedChild == true 时不得注入主代理 AgentSoul")
         XCTAssertFalse(childInjectedSystem.contains("始终称呼用户为宝宝"))
+        XCTAssertTrue(childInjectedSystem.contains("像素小分队成员「巫师」"))
+        XCTAssertFalse(childInjected.contains(where: IOSOrchestrationConfigurationCodec.isOrchestrationConfigurationMessage))
 
         let mainBuilder = ChatRuntimeContextBuilder(
             sharedSettings: sharedSettings,

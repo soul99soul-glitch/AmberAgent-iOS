@@ -1537,6 +1537,7 @@ final class IOSConversationStore {
     @discardableResult
     func deleteConversation(
         id: KotlinUuid,
+        onlyIfInactiveLeaf: Bool = false,
         onDeletionCommitted: ([KotlinUuid]) -> Void = { _ in }
     ) async -> Bool {
         let operationImportEpoch = importEpoch
@@ -1559,6 +1560,11 @@ final class IOSConversationStore {
         } catch {
             publishIOError(operation: "读取关联执行线，删除未执行", detail: "\(error)")
             return false
+        }
+        if onlyIfInactiveLeaf {
+            guard descendants.isEmpty, executionLines.isEmpty,
+                  currentConversation?.id != id,
+                  IOSOrchestrationEphemeralRegistry.viewedChildID != id.toHexDashString() else { return false }
         }
         guard beginConversationWrite(expectedImportEpoch: operationImportEpoch, allowDuringImport: false) else {
             return false

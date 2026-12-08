@@ -415,6 +415,7 @@ struct CloudProactiveCardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    @State private var pixelHelpers: IOSProactivePixelHelperStore?
     @State private var inFlightAction: CloudProactiveCardAction?
     @State private var completedAction: CloudProactiveCardAction?
     @State private var feedbackMessage: String?
@@ -551,7 +552,8 @@ struct CloudProactiveCardView: View {
     }
 
     private func headerSection(_ model: CloudProactiveCardPresentation) -> some View {
-        let helperName = IOSProactivePixelHelperStore.shared.helperName(forKey: model.pixelHelperKey)
+        let helperName = pixelHelpers?.existingHelperName(forKey: model.pixelHelperKey)
+            ?? ChatSubAgentPixelSpriteLibrary.spriteName(for: model.pixelHelperKey)
         return VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .center, spacing: 6) {
                 HStack(spacing: 4) {
@@ -613,6 +615,11 @@ struct CloudProactiveCardView: View {
                 .font(.headline.weight(.semibold))
                 .foregroundStyle(AmberTheme.foreground)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+        .task(id: model.pixelHelperKey) {
+            let store = IOSProactivePixelHelperStore.shared
+            store.helperName(forKey: model.pixelHelperKey)
+            pixelHelpers = store
         }
     }
 

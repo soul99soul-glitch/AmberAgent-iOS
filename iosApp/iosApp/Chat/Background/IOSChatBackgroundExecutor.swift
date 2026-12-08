@@ -410,8 +410,14 @@ extension IOSChatBackgroundGenerationCoordinator {
                    ),
                    let fallbackTarget = await self.resolveSubAgentPoolFallback(
                        failedProvider: requestProvider,
-                       failedParams: requestParams
+                       failedParams: requestParams,
+                       runId: job.runId
                    ) {
+                    defer {
+                        self.subAgentModelPool.release(fallbackTarget.reservation)
+                        self.subAgentPoolFallbackRunIDs.remove(job.runId)
+                    }
+                    if Task.isCancelled { return initialResult }
                     IOSBackgroundLifecycleLog.record(
                         "subAgentPoolFallback(run=\(job.runId.prefix(8)),reason=\(fallbackReason.rawValue),from=\(requestParams.model.modelId),to=\(fallbackTarget.params.model.modelId))"
                     )
@@ -920,11 +926,12 @@ extension IOSChatBackgroundGenerationCoordinator {
 
     private func resolveSubAgentPoolFallback(
         failedProvider: ProviderSetting,
-        failedParams: TextGenerationParams
-    ) async -> (provider: ProviderSetting, params: TextGenerationParams)? {
+        failedParams: TextGenerationParams,
+        runId: String
+    ) async -> (provider: ProviderSetting, params: TextGenerationParams, reservation: IOSSubAgentModelPool.Reservation)? {
         guard let sharedSettings = dependencies?.sharedSettings else { return nil }
         let settings = sharedSettings.snapshot
-        let pool = IOSSubAgentModelPool()
+        let pool = subAgentModelPool
         let candidates = pool.candidates(settings: settings, sharedSettings: sharedSettings)
         guard let chosen = pool.selectFallbackCandidate(
             from: candidates,
@@ -936,12 +943,16 @@ extension IOSChatBackgroundGenerationCoordinator {
         ) else {
             return nil
         }
+        let reservation = pool.reserve(chosen)
+        subAgentPoolFallbackRunIDs.insert(runId)
         let resolvedProvider: ProviderSetting
         do {
             resolvedProvider = try await IOSGrokWebProviderResolver.resolved(
                 try await IOSCodexProviderResolver.resolved(chosen.provider)
             )
         } catch {
+            pool.release(reservation)
+            subAgentPoolFallbackRunIDs.remove(runId)
             NSLog("[AmberChatBG] SubAgent pool fallback provider resolution failed: \(error.localizedDescription)")
             return nil
         }
@@ -967,7 +978,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             IOSCodexProviderResolver.augmentParamsForCodex(baseFallbackParams, provider: resolvedProvider),
             provider: resolvedProvider
         )
-        return (resolvedProvider, augmentedParams)
+        return (resolvedProvider, augmentedParams, reservation)
     }
 
     static func hasProducedEffectiveAssistantBody(

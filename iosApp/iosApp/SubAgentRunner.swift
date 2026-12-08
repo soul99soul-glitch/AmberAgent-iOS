@@ -271,6 +271,7 @@ final class SubAgentRunner {
         provider: any IOSAgentTextProvider = OpenAIKmpProviderAdapter(),
         fallbackCandidates: [IOSSubAgentModelPool.Candidate] = [],
         modelPool: IOSSubAgentModelPool = IOSSubAgentModelPool(),
+        modelReservation: IOSSubAgentModelPool.Reservation? = nil,
         pixelNickname: String? = nil,
         mainAgentName: String? = nil
     ) async -> String {
@@ -486,6 +487,7 @@ final class SubAgentRunner {
         var poolFallbackToProvider: String?
         if case .result(let initialResult) = execution,
            !initialResult.wasCancelled,
+           !Task.isCancelled,
            initialResult.pendingApproval == nil,
            initialResult.toolOutcomeUnknown == nil,
            reportCapture.captured == nil,
@@ -499,6 +501,9 @@ final class SubAgentRunner {
                activeModelCounts: [:],
                activeProviderCounts: [:]
            ) {
+            modelPool.release(modelReservation)
+            let fallbackReservation = modelPool.reserve(fallbackCandidate)
+            defer { modelPool.release(fallbackReservation) }
             poolFallbackReason = reason
             poolFallbackFromModel = params.model.modelId
             poolFallbackToModel = fallbackCandidate.model.modelId
@@ -519,7 +524,8 @@ final class SubAgentRunner {
                 maxTokens: params.maxTokens,
                 tools: params.tools,
                 reasoningLevel: fallbackReasoning,
-                customHeaders: fallbackCandidate.model.customHeaders,
+                customHeaders: IOSProviderRequestHeaderStore.headers(for: fallbackCandidate.providerId)
+                    + fallbackCandidate.model.customHeaders,
                 customBody: fallbackCandidate.model.customBodies
             )
             let retryMessages = Self.strippingTrailingEngineFailureMessage(

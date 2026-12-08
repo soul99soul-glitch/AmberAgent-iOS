@@ -22,6 +22,16 @@ import Foundation
 enum IOSOrchestrationEphemeralRegistry {
     private static let storageKey = "amber.orchestration.ephemeralChildIds"
     private static var cachedIds: Set<String>?
+    private(set) static var viewedChildID: String?
+
+    static func setTranscriptVisible(_ id: String, visible: Bool) {
+        let id = id.lowercased()
+        if visible {
+            viewedChildID = id
+        } else if viewedChildID == id {
+            viewedChildID = nil
+        }
+    }
 
     private static func loadIfNeeded() -> Set<String> {
         if let cachedIds { return cachedIds }
@@ -67,6 +77,7 @@ enum IOSOrchestrationEphemeralRegistry {
 #if DEBUG
     static func resetForTesting() {
         cachedIds = []
+        viewedChildID = nil
         UserDefaults.standard.removeObject(forKey: storageKey)
     }
 #endif
@@ -268,7 +279,8 @@ final class IOSThreadOrchestrationToolService {
         self.jsCellRegistry = jsCellRegistry
         self.jevSettingsProvider = jevSettingsProvider
         self.taskStore = taskStore
-        let modelPool = IOSSubAgentModelPool()
+        let modelPool = (backgroundCoordinator as? IOSChatBackgroundGenerationCoordinator)?.subAgentModelPool
+            ?? IOSSubAgentModelPool()
         self.modelPool = modelPool
         self.launchPolicy = IOSOrchestrationLaunchPolicy(sharedSettingsProvider: sharedSettingsProvider, modelPool: modelPool, backgroundCoordinator: backgroundCoordinator)
         self.jevRouting = IOSOrchestrationJevRouting(sharedSettingsProvider: sharedSettingsProvider, modelPool: modelPool, jevCoordinator: jevCoordinator, jevSettingsProvider: jevSettingsProvider)
@@ -539,7 +551,7 @@ final class IOSThreadOrchestrationToolService {
         let openSiblings = await IOSOrchestrationPersistence.children(
             of: parentAgentPath,
             threadEdgeDao: threadEdgeDao
-        ).filter { $0.status == EdgeStatus.open }
+        ).filter { $0.parentThreadId == parentHex && $0.status == EdgeStatus.open }
         var usedNicknames = Set(
             openSiblings.compactMap { $0.nickname?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
@@ -1045,6 +1057,7 @@ final class IOSThreadOrchestrationToolService {
                     reason: "任务入队失败，请重试。"
                 )
             }
+            IOSOrchestrationEphemeralRegistry.clear(target.hex)
             await activityCenter.signal(conversationIdHex: target.hex)
             return IOSWorkspaceStore.json([
                 "ok": true,
@@ -1052,6 +1065,7 @@ final class IOSThreadOrchestrationToolService {
                 "target": targetRaw,
                 "agent_path": target.edge?.agentPath ?? "/root",
                 "recipient_thread_id": target.hex,
+                "nickname": target.edge?.nickname ?? "",
                 "status": "queued",
             ])
         }
@@ -1160,7 +1174,8 @@ final class IOSThreadOrchestrationToolService {
             executionPolicy: executionPolicy,
             configuration: launch.configuration,
             modelReservation: launch.modelReservation,
-            nickname: target.edge?.nickname ?? launch.configuration?.nickname
+            nickname: target.edge?.nickname ?? launch.configuration?.nickname,
+            isChild: target.edge != nil
         ) else {
             return Self.errorJSON(
                 toolName: "followup_task",
@@ -1197,6 +1212,7 @@ final class IOSThreadOrchestrationToolService {
                 deliveredAt: KotlinLong(value: now)
             )
         )
+        IOSOrchestrationEphemeralRegistry.clear(target.hex)
         await activityCenter.signal(conversationIdHex: target.hex)
         return IOSWorkspaceStore.json([
             "ok": true,
@@ -1204,6 +1220,7 @@ final class IOSThreadOrchestrationToolService {
             "target": targetRaw,
             "agent_path": target.edge?.agentPath ?? "/root",
             "recipient_thread_id": target.hex,
+            "nickname": target.edge?.nickname ?? "",
             "status": "started",
         ])
     }
@@ -1230,7 +1247,8 @@ final class IOSThreadOrchestrationToolService {
         configuration: IOSOrchestrationAgentConfiguration? = nil,
         modelReservation: IOSSubAgentModelPool.Reservation? = nil,
         executionMode: IOSOrchestrationExecutionMode = .durable,
-        nickname: String? = nil
+        nickname: String? = nil,
+        isChild: Bool = true
     ) async -> IOSChatBackgroundHandoff? {
         defer { modelPool.release(modelReservation) }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -1271,13 +1289,21 @@ final class IOSThreadOrchestrationToolService {
         // 管线闭环场景 C：子线程的后台 upload 不经 ChatViewModel 注入管线，
         // 直接在 handoff 里注入子线程向编排语境（仅 upload，不进展示/持久化）。
         // 切断对主代理 AgentSoul 亲密人设的继承，改按 DQ 像素昵称注入独立风格与统领层级。
-        var uploadMessages = IOSOrchestrationConfigurationCodec.childUploadMessages(
-            targetMessages: targetMessages,
-            soulMarkdown: "",
-            configuration: configuration,
-            availableToolNames: Set(fullToolNames),
-            nickname: nickname ?? configuration?.nickname
-        )
+        var uploadMessages: [UIMessage]
+        if isChild {
+            uploadMessages = IOSOrchestrationConfigurationCodec.childUploadMessages(
+                targetMessages: targetMessages,
+                configuration: configuration,
+                availableToolNames: Set(fullToolNames),
+                nickname: nickname ?? configuration?.nickname
+            )
+        } else {
+            uploadMessages = [UIMessage.companion.system(prompt: ChatViewModel.orchestrationContextPrompt)]
+            if let soul = ChatRuntimeContextBuilder.soulSystemMessage(markdown: soulMarkdown()) {
+                uploadMessages.append(soul)
+            }
+            uploadMessages += IOSOrchestrationConfigurationCodec.removingOrchestrationConfigurationMessages(from: targetMessages)
+        }
         var extraModeLines: [String] = []
         if executionMode == .ephemeral {
             extraModeLines.append("Execution mode: ephemeral (one-shot lightweight errand). Deliver a concise, self-contained final answer; this temporary session will be cleaned up automatically after reporting to the parent.")
@@ -1315,7 +1341,7 @@ final class IOSThreadOrchestrationToolService {
             generativeUiFallbackAttempted: false,
             fullToolNames: fullToolNames,
             executionPolicy: executionPolicy,
-            subAgentTimeoutSeconds: launchPolicy.subAgentTimeoutSeconds(for: configuration),
+            subAgentTimeoutSeconds: isChild ? launchPolicy.subAgentTimeoutSeconds(for: configuration) : nil,
             runDisplayBaseline: targetMessages
         )
         let didStart = !Task.isCancelled && backgroundCoordinator.start(
@@ -1361,7 +1387,7 @@ final class IOSThreadOrchestrationToolService {
                 terminalReason: terminalReason
             )
         }
-        await controlCommands.notifyRunTerminal(
+        let deliveredWithoutTranscriptReference = await controlCommands.notifyRunTerminal(
             conversationId: conversationId,
             runId: runId,
             finalMessages: finalMessages,
@@ -1369,48 +1395,25 @@ final class IOSThreadOrchestrationToolService {
             terminalStatus: terminalStatus,
             terminalReason: terminalReason
         )
-        if let conversationId {
-            let childHex = conversationId.toHexDashString()
-            if IOSOrchestrationEphemeralRegistry.isEphemeral(childHex) {
-                await cleanupEphemeralChildIfSafe(
-                    conversationId: conversationId,
-                    childHex: childHex
-                )
-            }
-        }
-    }
+        guard terminalStatus == .completed, deliveredWithoutTranscriptReference, let conversationId else { return }
+        let childHex = conversationId.toHexDashString()
+        guard IOSOrchestrationEphemeralRegistry.isEphemeral(childHex) else { return }
 
-    /// Cleans up a temporary `ephemeral` child session after its `FINAL_ANSWER`
-    /// has been delivered to the parent mailbox. Skips deletion if a followup
-    /// task is already queued for this child, if open grandchildren still exist,
-    /// or if the user is actively viewing the child session.
-    private func cleanupEphemeralChildIfSafe(
-        conversationId: KotlinUuid,
-        childHex: String
-    ) async {
-        let pendingForChild = await IOSOrchestrationPersistence.pendingCount(
-            mailboxDao: mailboxDaoProvider(),
-            recipientId: childHex
-        )
-        guard pendingForChild == 0 else { return }
+        await acquireFollowupGate(for: childHex)
+        defer { releaseFollowupGate(for: childHex) }
+        guard IOSOrchestrationEphemeralRegistry.isEphemeral(childHex),
+              let store = conversationStoreProvider(),
+              let pending = try? await mailboxDaoProvider().pendingForRecipient(recipientId: childHex),
+              pending.isEmpty,
+              let descendants = try? await threadEdgeDaoProvider().descendantsOf(rootThreadId: childHex),
+              descendants.isEmpty else { return }
 
-        let threadEdgeDao = threadEdgeDaoProvider()
-        let descendants = await IOSOrchestrationPersistence.descendants(
-            of: childHex,
-            threadEdgeDao: threadEdgeDao
-        )
-        guard descendants.allSatisfy({ $0.status != EdgeStatus.open }) else { return }
-
-        _ = try? await threadEdgeDao.setStatus(
-            childThreadId: childHex,
-            status: EdgeStatus.closed
-        )
+        let activeRunId = foregroundActiveRunId(childHex)
+            ?? backgroundCoordinator.activeRunId(conversationHex: childHex)
+        guard activeRunId == nil || activeRunId == runId,
+              await store.deleteConversation(id: conversationId, onlyIfInactiveLeaf: true) else { return }
+        _ = try? await threadEdgeDaoProvider().setStatus(childThreadId: childHex, status: EdgeStatus.closed)
         IOSOrchestrationEphemeralRegistry.clear(childHex)
-
-        if let store = conversationStoreProvider(),
-           store.currentConversation?.id != conversationId {
-            _ = await store.deleteConversation(id: conversationId)
-        }
     }
 
     /// Keep the service's existing outcome entry point for callers that record

@@ -384,12 +384,12 @@ final class IOSOrchestrationLaunchPolicy {
         forkTurns: String,
         checkpointPolicy: String?
     ) -> IOSOrchestrationExecutionMode {
+        if IOSOrchestrationCheckpointPolicy(rawPolicy: checkpointPolicy) == .pauseForDecision {
+            return .durable
+        }
         if let rawMode = optionalTrimmedString(arguments["execution_mode"]),
            let explicit = IOSOrchestrationExecutionMode(rawMode: rawMode) {
             return explicit
-        }
-        if IOSOrchestrationCheckpointPolicy(rawPolicy: checkpointPolicy) == .pauseForDecision {
-            return .durable
         }
         let normalizedRole = roleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if forkTurns == "none",

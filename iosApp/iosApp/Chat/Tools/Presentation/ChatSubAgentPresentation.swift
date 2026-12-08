@@ -157,10 +157,11 @@ struct ChatSubAgentCapsulePresentation: Equatable {
         workSummary: String?,
         threadID: String?,
         hasAcceptedReceipt: Bool,
-        rawIdentifier: String? = nil
+        rawIdentifier: String? = nil,
+        nickname: String? = nil
     ) {
         let resolved = ChatSubAgentNaming.resolve(
-            nickname: nil,
+            nickname: nickname,
             roleName: displayName,
             rawIdentifier: rawIdentifier ?? displayName,
             fallbackIdentity: identity

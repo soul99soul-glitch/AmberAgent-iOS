@@ -228,16 +228,22 @@ final class IOSSubAgentModelPool {
             return nil
         }
         let lower = raw.lowercased()
+        if lower.contains("nsurlerrordomain") { return nil }
+        if let status = providerHTTPStatus(in: lower) {
+            switch status {
+            case 422: return .contentModeration422
+            case 429: return .rateLimited429
+            default: return nil
+            }
+        }
         if lower.contains("new_sensitive")
             || lower.contains("content_filter")
             || lower.contains("content moderation")
             || lower.contains("inappropriate content")
-            || containsStatusToken("422", in: lower)
             || (containsStatusToken("1027", in: lower) && (lower.contains("sensitive") || lower.contains("error") || lower.contains("code") || lower.contains("output"))) {
             return .contentModeration422
         }
-        if containsStatusToken("429", in: lower)
-            || lower.contains("rate limit")
+        if lower.contains("rate limit")
             || lower.contains("rate_limit")
             || lower.contains("too many requests")
             || lower.contains("resource_exhausted")
@@ -245,6 +251,14 @@ final class IOSSubAgentModelPool {
             return .rateLimited429
         }
         return nil
+    }
+
+    nonisolated static func providerHTTPStatus(in message: String) -> Int? {
+        // Match the transport status, not numbers inside the upstream JSON body.
+        guard let match = message.firstMatch(of: /(?:^|\bhttp\s+|\brequest failed:\s+|\binvalid:\s+|\bstatus(?: code)?:?\s+)([45][0-9]{2})(?:\b|$)/) else {
+            return nil
+        }
+        return Int(match.1)
     }
 
     private nonisolated static func containsStatusToken(_ code: String, in lowercasedText: String) -> Bool {

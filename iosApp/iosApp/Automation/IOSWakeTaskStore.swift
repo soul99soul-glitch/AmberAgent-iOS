@@ -545,9 +545,9 @@ final class IOSWakeTaskStore {
 
 /// Persists Dragon-Quest pixel helper bindings for cloud proactive monitors,
 /// pending wakeups, and proactive reminder cards by stable task/topic key.
-/// Keeps an in-memory cache so SwiftUI body lookups never perform disk I/O
-/// once bound.
+/// Views read the in-memory bindings and create them from view tasks.
 @MainActor
+@Observable
 final class IOSProactivePixelHelperStore {
     static let shared = IOSProactivePixelHelperStore()
 

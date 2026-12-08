@@ -892,7 +892,8 @@ struct ChatToolStepModel: Identifiable {
             status: status,
             workSummary: compactSubAgentWork(work, status: status),
             threadID: threadID,
-            hasAcceptedReceipt: hasAcceptedReceipt
+            hasAcceptedReceipt: hasAcceptedReceipt,
+            nickname: value(result, ["nickname", "pixel_nickname"])
         )
     }
 

@@ -555,19 +555,19 @@ final class IOSOrchestrationControlCommands {
         displayBaseline: [UIMessage]?,
         terminalStatus: AgentRunStatus?,
         terminalReason: String?
-    ) async {
-        guard let conversationId else { return }
+    ) async -> Bool {
+        guard let conversationId else { return false }
         let childHex = conversationId.toHexDashString()
         guard let edge = await IOSOrchestrationPersistence.edgeFor(childThreadId: childHex, threadEdgeDao: threadEdgeDaoProvider()),
               edge.status == IOSThreadOrchestrationToolService.EdgeStatus.open else {
-            return
+            return false
         }
         if let store = conversationStoreProvider() {
             let parentID = KotlinUuid.companion.parse(uuidString: edge.parentThreadId)
             do {
                 // Deleted parents cannot consume mail. The child transcript is
                 // retained and remains accessible from conversation storage.
-                guard try await store.conversationExistsOrThrow(id: parentID) else { return }
+                guard try await store.conversationExistsOrThrow(id: parentID) else { return false }
             } catch {
                 // A read error does not prove deletion; keep the result durable
                 // in the mailbox and surface the storage error.
@@ -624,6 +624,9 @@ final class IOSOrchestrationControlCommands {
             ? "[run ended without assistant output]"
             : text
         var terminalMetadata: [String: Any] = [:]
+        if let nickname = edge.nickname {
+            terminalMetadata["pixel_nickname"] = nickname
+        }
         if let terminalStatus {
             terminalMetadata["run_ended"] = true
             terminalMetadata["terminal_status"] = terminalStatus.wireName
@@ -693,9 +696,22 @@ final class IOSOrchestrationControlCommands {
         )
         // 幂等去重：同 runId 的终态信封已存在（cancel/finishStreaming 双触发）
         // 时 enqueueIfAbsent 静默跳过（IGNORE），不抛冲突异常、不双发。
-        try? await IOSOrchestrationPersistence.enqueueIfAbsent(mailboxDao: mailboxDaoProvider(), envelope: envelope)
-        // P1-d: FINAL_ANSWER 落父 mailbox → 广播活动（父线程的 wait_agent 由此醒来）。
+        // Cleanup requires proof that this callback stored the complete report.
+        // An existing envelope may reference the transcript through session_read.
+        let canCleanUp = terminalStatus == .completed
+            && IOSOrchestrationEphemeralRegistry.isEphemeral(childHex)
+            && payloadSource.count <= IOSThreadOrchestrationToolService.finalAnswerMaxChars
+        do {
+            if canCleanUp {
+                try await IOSOrchestrationPersistence.enqueue(mailboxDao: mailboxDaoProvider(), envelope: envelope)
+            } else {
+                try await IOSOrchestrationPersistence.enqueueIfAbsent(mailboxDao: mailboxDaoProvider(), envelope: envelope)
+            }
+        } catch {
+            return false
+        }
         await activityCenter.signal(conversationIdHex: edge.parentThreadId)
+        return canCleanUp
     }
 
     static func lastAssistantText(_ messages: [UIMessage]) -> String {

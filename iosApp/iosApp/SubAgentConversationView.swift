@@ -212,10 +212,14 @@ struct SubAgentConversationView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(false)
         .toolbar(.visible, for: .navigationBar)
-        .onAppear { isVisible = true }
+        .onAppear {
+            isVisible = true
+            IOSOrchestrationEphemeralRegistry.setTranscriptVisible(conversationId, visible: true)
+        }
         .task(id: refreshKey) { await loadMessages() }
         .onDisappear {
             isVisible = false
+            IOSOrchestrationEphemeralRegistry.setTranscriptVisible(conversationId, visible: false)
             conversationActivityCenter?.transcriptConversationDidDisappear(id: conversationId)
         }
         .alert(item: $actionError) { error in

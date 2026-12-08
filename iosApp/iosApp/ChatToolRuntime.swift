@@ -48,8 +48,6 @@ final class ChatToolRuntime {
     /// view is process-local because the runner predates BackgroundScheduling.
     let subAgentModelPool = IOSSubAgentModelPool()
     var activeLegacySubAgentRuns = 0
-    var activeLegacyModelCounts: [String: Int] = [:]
-    var activeLegacyProviderCounts: [String: Int] = [:]
     lazy var councilRunner = CouncilRunner()
     /// Agent 自配置 provider/model（SharedSettings 真源；密钥永不进 tool result）。
     lazy var providerConfigToolService = IOSProviderConfigToolService(

@@ -51,6 +51,15 @@ final class SubAgentPixelExperienceTests: XCTestCase {
         let authError = ChatViewModel.userFacingGenerationError("401 Unauthorized: invalid API key")
         XCTAssertTrue(authError.contains("API Key 无效或没有权限"))
         XCTAssertFalse(authError.contains("内容安全拦截"))
+
+        for raw in [
+            #"HTTP 400: {"error":{"code":"unknown_parameter","param":"content_filter"}}"#,
+            "HTTP 403: access to the content policy endpoint is forbidden",
+            "HTTP 429: rate limit for content_filter endpoint",
+            "OpenAI request failed: 500 content filter service unavailable"
+        ] {
+            XCTAssertFalse(ChatViewModel.userFacingGenerationError(raw).contains("内容安全拦截"), raw)
+        }
     }
 
     // MARK: - 2. DQ Sprite Naming Priority, Figure-Name Alignment, Suffix Stripping & Randomness

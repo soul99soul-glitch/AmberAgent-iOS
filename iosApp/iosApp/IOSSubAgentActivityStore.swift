@@ -309,7 +309,7 @@ final class IOSSubAgentActivityStore {
         // The legacy task title includes objective text. Only the real nickname /
         // role name belongs in this cross-conversation presentation, prioritizing
         // Dragon-Quest RPG names over English slugs with numeric suffixes.
-        let nickname = task.metadata["nickname"] ?? task.metadata["dq_name"]
+        let nickname = task.metadata["pixel_nickname"] ?? task.metadata["nickname"] ?? task.metadata["dq_name"]
         let roleName = task.metadata["role_name"]
         let rawSlug = task.roleId ?? task.metadata["agent_path"] ?? roleName
         let seedBase = (nickname ?? roleName ?? rawSlug ?? "subagent")

@@ -713,6 +713,7 @@ private struct MessageBubbleStatefulContent: View {
             if isSubAgentResult {
                 ChatSubAgentResultCard(
                     sender: IosMailboxMessageBridge.shared.sender(message: message) ?? "subagent",
+                    nickname: IOSSubAgentOutputProjection.mailboxPixelNickname(in: message),
                     displayText: stripAssistantBubbleSplitMarkers(
                         text: cachedParts.enumerated().compactMap { index, part in
                             guard let text = part as? UIMessagePart.Text else { return nil }

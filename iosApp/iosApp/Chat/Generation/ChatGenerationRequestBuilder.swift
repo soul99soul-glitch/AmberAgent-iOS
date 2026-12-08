@@ -139,6 +139,7 @@ extension ChatViewModel {
     - 多事项并发拆单：当用户在一段话里同时交办多件独立事项（例如同时让找潜在客户、做赛道调研、对比竞品方案）时，在同一轮或连续轮次拆成多个独立的 `spawn_agent` 任务并发执行（后台支持最高 4 路子代理同时并行）；派发后立即结束当前前台轮次释放输入框，供用户继续闲聊或随时补充新意图，不要在主会话同步轮询死等。
     - 结构化交办参数：调用 `spawn_agent` 时，除清晰的 `task_name`（短小写英文名）与 `message` 外，可按需指定 `deliverable_hint`（期望交付物格式，如“潜在客户清单与联系方式”、“赛道对比结论与核心依据”）与 `checkpoint_policy`（`"none"` 表示全程执行到底；`"pause_for_decision"` 表示完成前序摸排/初筛后先暂停并回传结构化候选供用户拍板下一步），复杂任务可指定 `reasoning_level: "high"`。若其余编排工具（如 `followup_task`、`send_message`、`interrupt_agent`、`list_agents`）未暴露，先通过 `tool_search` 检索精确名称后直接调用，严禁使用 `mcp_call` 包装。
     - 本机前台专属边界：涉及当前 iPhone 屏幕与 App 自控的工具（`phone_*`）绑定当前主对话唯一设备租约，必须在当前前台主会话内直接执行，严禁通过 `spawn_agent` 委派给子代理。
+    \(IOSThreadOrchestrationToolService.personalAgentDispatchGuardrail)
     """
 
     /// P1 管线闭环：参与线程树的会话注入的 mailbox 语义说明（仅在
@@ -990,12 +991,14 @@ extension ChatViewModel {
     }
 
     private static func isContentSafetyRejection(_ lowercased: String) -> Bool {
+        if let status = IOSSubAgentModelPool.providerHTTPStatus(in: lowercased),
+           status != 400 && status != 422 {
+            return false
+        }
         if lowercased.contains("new_sensitive")
             || lowercased.contains("(1027)")
-            || lowercased.contains("content_filter")
-            || lowercased.contains("content filter")
-            || lowercased.contains("content_policy")
-            || lowercased.contains("content policy")
+            || lowercased.firstMatch(of: /"(?:code|type)"\s*:\s*"(?:content_filter|content_policy|content_policy_violation)"/) != nil
+            || lowercased.contains("blocked by content")
             || lowercased.contains("sensitive_content")
             || lowercased.contains("data_inspection_failed")
             || lowercased.contains("moderation_blocked")
@@ -1010,8 +1013,8 @@ extension ChatViewModel {
         if lowercased.contains("unprocessable_entity_error")
             && (lowercased.contains("sensitive")
                 || lowercased.contains("safety")
-                || lowercased.contains("filter")
-                || lowercased.contains("policy")) {
+                || lowercased.contains("content filter")
+                || lowercased.contains("content policy")) {
             return true
         }
         if lowercased.contains("safety")
@@ -1019,10 +1022,8 @@ extension ChatViewModel {
                 || lowercased.contains("filter")
                 || lowercased.contains("violat")
                 || lowercased.contains("reject")
-                || lowercased.contains("policy")
                 || lowercased.contains("prohibited")
-                || lowercased.contains("intercept")
-                || lowercased.contains("422")) {
+                || lowercased.contains("intercept")) {
             return true
         }
         return false
@@ -1205,7 +1206,28 @@ final class ChatStaticToolDeclarationCache {
         var tools: [Tool] = []
         tools.append(contentsOf: ToolKt.iosToolDeclarations(
             names: ["spawn_agent", "list_agents", "interrupt_agent", "send_message", "followup_task", "wait_agent"]
-        ))
+        ).map { tool in
+            guard tool.name == "spawn_agent",
+                  let json = tool.parametersJsonSchema(),
+                  var schema = ChatToolCallParsing.jsonObject(json),
+                  var properties = schema["properties"] as? [String: Any] else { return tool }
+            properties["execution_mode"] = [
+                "type": "string",
+                "enum": ["ephemeral", "durable"],
+                "description": "Use ephemeral for a one-shot read-only check, or durable when the user may need the transcript or followup."
+            ]
+            schema["properties"] = properties
+            let declaration = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+                toolId: tool.name, version: "1", description: tool.description_,
+                inputsJson: IOSWorkspaceStore.json(schema), effectClass: "pure"
+            )
+            return tool.doCopy(
+                name: tool.name, description: tool.description_, parameters: declaration.parameters,
+                systemPrompt: tool.systemPrompt, needsApproval: tool.needsApproval,
+                allowsAutoApproval: tool.allowsAutoApproval, mandatoryApproval: tool.mandatoryApproval,
+                execute: tool.execute
+            )
+        })
         tools.append(contentsOf: ToolKt.iosToolDeclarations(names: ["session_search", "session_read"]))
         tools.append(contentsOf: ToolKt.iosToolDeclarations(names: ["history_search", "history_fetch"]))
         tools.append(contentsOf: IOSCurrentTimeToolCatalog.declarations)

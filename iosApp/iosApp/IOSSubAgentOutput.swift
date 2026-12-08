@@ -293,6 +293,18 @@ enum IOSSubAgentOutputProjection {
         return base
     }
 
+    static func mailboxPixelNickname(in message: UIMessage) -> String? {
+        guard IosMailboxMessageBridge.shared.kind(message: message) == "FINAL_ANSWER" else { return nil }
+        for case let part as UIMessagePart.Text in message.parts {
+            if let split = splitHostMarker(in: part.text),
+               let name = parseHostTrailerJSON(from: split.trailerBody)?["pixel_nickname"] as? String,
+               ChatSubAgentPixelSpriteLibrary.spriteIndex(forName: name) != nil {
+                return name
+            }
+        }
+        return nil
+    }
+
     private static func splitHostMarker(in text: String) -> (marker: String, bodyPrefix: String, trailerBody: String)? {
         let markers = [childResultExcerptMarker, childRunEndedMarker]
         var earliestRange: Range<String.Index>? = nil
