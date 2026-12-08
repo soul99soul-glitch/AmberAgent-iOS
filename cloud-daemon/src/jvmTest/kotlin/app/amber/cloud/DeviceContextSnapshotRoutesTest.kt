@@ -332,4 +332,251 @@ class DeviceContextSnapshotRoutesTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test
+    fun `P0-C routine validation legacy payload compatibility and legacy persisted snapshot deserialization`() = runBlocking {
+        val dir = Files.createTempDirectory("devctx-p0c-routine").toFile()
+        val kernel = CloudAgentKernel(dir, dummyModelClient(), masterSecretOverride = "devctx-p0c")
+        try {
+            val ios = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "ios", "Owner Phone") as CloudGatewayState.PairResult.Success
+            val now = 1_796_200_000_000L
+            testApplication {
+                application { configureCloudGateway(kernel.gatewayState, agentApi = AgentCentricApi(kernel)) }
+
+                // ⑥ routine:"yes" -> 400; routine:"true" (string) -> 400
+                assertEquals(400, client.put("/v2/device-context/snapshot") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"capturedAtEpochMs":$now,"domains":{"calendarUpcoming":{"items":[{"title":"日会","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"routine":"yes"}]}}}""")
+                }.status.value)
+                assertEquals(400, client.put("/v2/device-context/snapshot") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"capturedAtEpochMs":$now,"domains":{"calendarUpcoming":{"items":[{"title":"日会","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"routine":"true"}]}}}""")
+                }.status.value)
+
+                // ⑥ legacy payload without routine -> 200, defaults routine=false and stamps calendarUpcoming.capturedAtEpochMs
+                val legacyPut = client.put("/v2/device-context/snapshot") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"capturedAtEpochMs":$now,"domains":{"calendarUpcoming":{"items":[{"title":"一次性评审","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false}]}}}""")
+                }
+                assertEquals(200, legacyPut.status.value)
+                val storedLegacy = kernel.gatewayState.deviceContextStore.read(ios.deviceId, now) as DeviceContextSnapshotStore.ReadResult.Active
+                val legacyCal = storedLegacy.snapshot.domains.calendarUpcoming!!
+                assertEquals(false, legacyCal.items.single().routine)
+                assertEquals(now, legacyCal.capturedAtEpochMs)
+
+                // routine:true -> 200 and stored as true
+                val routinePut = client.put("/v2/device-context/snapshot") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"capturedAtEpochMs":${now + 1_000},"domains":{"calendarUpcoming":{"items":[{"title":"站会","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"routine":true}]}}}""")
+                }
+                assertEquals(200, routinePut.status.value)
+                val storedRoutine = kernel.gatewayState.deviceContextStore.read(ios.deviceId, now + 1_000) as DeviceContextSnapshotStore.ReadResult.Active
+                val routineCal = storedRoutine.snapshot.domains.calendarUpcoming!!
+                assertEquals(true, routineCal.items.single().routine)
+                assertEquals(now + 1_000, routineCal.capturedAtEpochMs)
+            }
+
+            // ⑦ Legacy persisted snapshot file on disk (no routine, no calendarUpcoming.capturedAtEpochMs) deserializes cleanly
+            val legacyCapturedAt = now + 2_000L
+            val legacyFile = File(dir, "device-context/${DeviceContextSnapshotStore.sha256Hex(ios.deviceId)}.json")
+            legacyFile.writeText(
+                """
+                {
+                  "deviceId": "${ios.deviceId}",
+                  "deviceName": "Owner Phone",
+                  "capturedAtEpochMs": $legacyCapturedAt,
+                  "ttlSeconds": 86400,
+                  "expiresAtEpochMs": ${legacyCapturedAt + 86_400_000L},
+                  "domains": {
+                    "calendarUpcoming": {
+                      "items": [
+                        {"title": "旧版持久化日程", "startMs": ${legacyCapturedAt + 60_000L}, "endMs": ${legacyCapturedAt + 120_000L}, "allDay": false}
+                      ]
+                    }
+                  }
+                }
+                """.trimIndent()
+            )
+            val loaded = kernel.gatewayState.deviceContextStore.read(ios.deviceId, legacyCapturedAt + 10_000L)
+                as DeviceContextSnapshotStore.ReadResult.Active
+            val loadedCal = loaded.snapshot.domains.calendarUpcoming!!
+            assertEquals("旧版持久化日程", loadedCal.items.single().title)
+            assertEquals(false, loadedCal.items.single().routine)
+            assertEquals(null, loadedCal.capturedAtEpochMs)
+
+            // Subsequent heartbeat inherits legacy calendar capture time instead of refreshing it
+            val heartbeatAt = legacyCapturedAt + 3_600_000L
+            val hbRes = kernel.gatewayState.deviceContextStore.putRawJson(
+                device = kernel.gatewayState.findDeviceById(ios.deviceId)!!,
+                rawBytes = """{"capturedAtEpochMs":$heartbeatAt,"ttlSeconds":86400,"foregroundState":"active"}""".toByteArray(),
+                nowEpochMs = heartbeatAt,
+            )
+            assertTrue(hbRes is DeviceContextSnapshotStore.PutResult.Stored)
+            assertEquals(legacyCapturedAt, hbRes.snapshot.domains.calendarUpcoming!!.capturedAtEpochMs)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `P1-C3 seriesKey and important validation legacy payload and persisted snapshot compatibility`() = runBlocking {
+        val dir = Files.createTempDirectory("devctx-p1c3-series").toFile()
+        val kernel = CloudAgentKernel(dir, dummyModelClient(), masterSecretOverride = "devctx-p1c3")
+        try {
+            val ios = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "ios", "Owner Phone") as CloudGatewayState.PairResult.Success
+            val now = 1_796_300_000_000L
+            testApplication {
+                application { configureCloudGateway(kernel.gatewayState, agentApi = AgentCentricApi(kernel)) }
+
+                // Invalid seriesKey values -> 400
+                val badSeriesValues = listOf(
+                    "\"short123\"",
+                    "\"0123456789ABCDEF\"", // uppercase
+                    "\"0123456789abcdeg\"", // non-hex
+                    "\"0123456789abcdef0\"", // 17 chars
+                    "1234567890123456",
+                    "null",
+                )
+                for (bad in badSeriesValues) {
+                    assertEquals(
+                        400,
+                        client.put("/v2/device-context/snapshot") {
+                            bearerAuth(ios.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"capturedAtEpochMs":$now,"domains":{"calendarUpcoming":{"items":[{"title":"周会","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"seriesKey":$bad}]}}}""")
+                        }.status.value,
+                        "Expected 400 for seriesKey=$bad",
+                    )
+                }
+
+                // Invalid important values -> 400
+                for (bad in listOf("\"yes\"", "\"true\"", "1", "null")) {
+                    assertEquals(
+                        400,
+                        client.put("/v2/device-context/snapshot") {
+                            bearerAuth(ios.token)
+                            contentType(ContentType.Application.Json)
+                            setBody("""{"capturedAtEpochMs":$now,"domains":{"calendarUpcoming":{"items":[{"title":"周会","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"important":$bad}]}}}""")
+                        }.status.value,
+                        "Expected 400 for important=$bad",
+                    )
+                }
+
+                // Legacy payload without seriesKey/important -> 200
+                val legacyRes = client.put("/v2/device-context/snapshot") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"capturedAtEpochMs":$now,"domains":{"calendarUpcoming":{"items":[{"title":"旧版日历","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"routine":false}]}}}""")
+                }
+                assertEquals(200, legacyRes.status.value)
+                val legacyItem = (kernel.gatewayState.deviceContextStore.read(ios.deviceId, now) as DeviceContextSnapshotStore.ReadResult.Active)
+                    .snapshot.domains.calendarUpcoming!!.items.single()
+                assertEquals(null, legacyItem.seriesKey)
+                assertEquals(false, legacyItem.important)
+
+                // Valid seriesKey + important=true -> 200
+                val validRes = client.put("/v2/device-context/snapshot") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"capturedAtEpochMs":${now + 1_000},"domains":{"calendarUpcoming":{"items":[{"title":"架构例会","startMs":${now + 60_000},"endMs":${now + 120_000},"allDay":false,"routine":true,"seriesKey":"0123456789abcdef","important":true}]}}}""")
+                }
+                assertEquals(200, validRes.status.value)
+                val validItem = (kernel.gatewayState.deviceContextStore.read(ios.deviceId, now + 1_000) as DeviceContextSnapshotStore.ReadResult.Active)
+                    .snapshot.domains.calendarUpcoming!!.items.single()
+                assertEquals("0123456789abcdef", validItem.seriesKey)
+                assertEquals(true, validItem.important)
+                assertEquals(true, validItem.routine)
+            }
+
+            // Legacy persisted snapshot on disk without seriesKey/important decodes cleanly
+            val diskAt = now + 2_000L
+            val snapFile = File(dir, "device-context/${DeviceContextSnapshotStore.sha256Hex(ios.deviceId)}.json")
+            snapFile.writeText(
+                """
+                {
+                  "deviceId": "${ios.deviceId}",
+                  "deviceName": "Owner Phone",
+                  "capturedAtEpochMs": $diskAt,
+                  "ttlSeconds": 86400,
+                  "expiresAtEpochMs": ${diskAt + 86_400_000L},
+                  "domains": {
+                    "calendarUpcoming": {
+                      "capturedAtEpochMs": $diskAt,
+                      "items": [
+                        {"title": "旧磁盘例会", "startMs": ${diskAt + 60_000L}, "endMs": ${diskAt + 120_000L}, "allDay": false, "routine": true}
+                      ]
+                    }
+                  }
+                }
+                """.trimIndent()
+            )
+            val decoded = (kernel.gatewayState.deviceContextStore.read(ios.deviceId, diskAt + 5_000L) as DeviceContextSnapshotStore.ReadResult.Active)
+                .snapshot.domains.calendarUpcoming!!.items.single()
+            assertEquals("旧磁盘例会", decoded.title)
+            assertEquals(null, decoded.seriesKey)
+            assertEquals(false, decoded.important)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `P0-1 1h live presence heartbeat never shortens 24h calendar snapshot TTL or erases calendar capturedAt`() = runBlocking {
+        val dir = Files.createTempDirectory("devctx-p01-ttl").toFile()
+        val state = CloudGatewayState(dir)
+        try {
+            val pair = state.pairDevice(state.issuePairingTicket(), "ios", "Owner iPhone") as CloudGatewayState.PairResult.Success
+            val owner = state.findDeviceById(pair.deviceId)!!
+            val t0 = 1_796_500_000_000L
+            val fullPayload = """
+                {
+                  "capturedAtEpochMs": $t0,
+                  "ttlSeconds": 86400,
+                  "domains": {
+                    "calendarUpcoming": {
+                      "items": [
+                        {"title": "12月手机新品发布会彩排", "startMs": ${t0 + 4 * 3_600_000L}, "endMs": ${t0 + 5 * 3_600_000L}, "allDay": false, "location": "科技园篮球馆"}
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+            val storedFull = state.deviceContextStore.putRawJson(owner, fullPayload.toByteArray(), t0) as DeviceContextSnapshotStore.PutResult.Stored
+            assertEquals(t0 + 86_400_000L, storedFull.snapshot.expiresAtEpochMs)
+            assertEquals(t0, storedFull.snapshot.domains.calendarUpcoming?.capturedAtEpochMs)
+
+            // 5 minutes later, live presence heartbeat arrives with domains=null and ttlSeconds=3600
+            val tHeartbeat = t0 + 5 * 60_000L
+            val presencePayload = """
+                {
+                  "capturedAtEpochMs": $tHeartbeat,
+                  "ttlSeconds": 3600,
+                  "foregroundState": "background",
+                  "batteryPercent": 82
+                }
+            """.trimIndent()
+            val storedPresence = state.deviceContextStore.putRawJson(owner, presencePayload.toByteArray(), tHeartbeat) as DeviceContextSnapshotStore.PutResult.Stored
+            assertEquals(t0 + 86_400_000L, storedPresence.snapshot.expiresAtEpochMs, "1 小时在场心跳绝不能把 24 小时快照过期时间缩短为 1 小时")
+            assertEquals(t0, storedPresence.snapshot.domains.calendarUpcoming?.capturedAtEpochMs, "calendarUpcoming.capturedAtEpochMs 必须保持原上传时间")
+
+            // 2 hours later (past the 1h heartbeat TTL!), listActiveSnapshots still returns full calendar items intact
+            val tPlus2h = t0 + 2 * 3_600_000L
+            val reopened = DeviceContextSnapshotStore(state.deviceContextStore.dir)
+            val active = reopened.listActiveSnapshots(nowEpochMs = tPlus2h, allowedDeviceIds = setOf(owner.id))
+            assertEquals(1, active.size, "2 小时后快照不得被误删")
+            val calItem = active.single().domains.calendarUpcoming!!.items.single()
+            assertEquals("12月手机新品发布会彩排", calItem.title)
+            assertEquals("科技园篮球馆", calItem.location)
+            assertEquals("background", active.single().foregroundState)
+            assertEquals(82, active.single().batteryPercent)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
 }

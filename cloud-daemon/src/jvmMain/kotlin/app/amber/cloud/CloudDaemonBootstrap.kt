@@ -32,17 +32,22 @@ internal fun loadConfiguredDaemon(
     val vault = EnvelopeCredentialVault(File(dataDir, "secrets.enc.json"), masterSecretOverride = masterSecret)
     val ownerBinding = OwnerBindingManager(persistenceFile = File(dataDir, "owner-bindings.json"))
     val config = CloudConfigLoader.loadAndIngest(configFile, env, vault, logger, ownerBinding)
-    val manager = CloudConfigurationManager(vault, CloudGatewayState(dataDir).identity.id, config)
-    val proactiveDir = File(dataDir, "proactive").also { ProactiveFilePersistence.ensureOwnerOnlyDir(it) }
-    val l2ModelClient = CloudProactiveL2Judge.configuredModelClientOrNull(
-        config = config,
+    val gatewayId = CloudGatewayState(dataDir).use { it.identity.id }
+    val publicDigUseMainModel = env["PROACTIVE_PUBLIC_DIG_USE_MAIN_MODEL"]?.trim()?.lowercase()?.toBooleanStrictOrNull() ?: true
+    val manager = CloudConfigurationManager(
         vault = vault,
-        env = env,
+        gatewayId = gatewayId,
+        bootstrap = config,
+        publicDigUseMainModel = publicDigUseMainModel,
     )
+    val proactiveDir = File(dataDir, "proactive").also { ProactiveFilePersistence.ensureOwnerOnlyDir(it) }
     val zoneId = config.resolveZoneId()
     val proactive = ProactiveEngine(
         l1Filter = L1DeterministicFilter(persistenceFile = File(proactiveDir, "l1-filter.json")),
-        l2Judge = CloudProactiveL2Judge(l2ModelClient ?: manager.modelClient),
+        l2Judge = CloudProactiveL2Judge {
+            val snapshot = manager.snapshot()
+            snapshot.proactiveL2Model ?: snapshot.model
+        },
         restraintGate = ProactiveRestraintGate(
             quietHours = config.toQuietHoursConfig(zoneId),
             budgetConfig = config.toInterruptionBudgetConfig(zoneId),
@@ -57,19 +62,21 @@ internal fun loadConfiguredDaemon(
         searchSources = config.searchSources.split(',').map { it.trim() }.filter { it.isNotEmpty() }, searchMode = config.searchMode,
         workerApprovals = config.workerApprovals,
         timezone = zoneId,
-        publicL2ModelClient = l2ModelClient,
+        publicL2ModelClient = null,
+        publicDigUseMainModel = publicDigUseMainModel,
     )
-    val apnsSender = CloudConfigLoader.createApnsPushSenderOrNull(
+    val compositePushSender = CloudConfigLoader.createCompositePushSender(
         config = config,
         vault = vault,
+        gatewayId = kernel.gatewayState.identity.id,
         logger = logger,
         deviceLookup = kernel.gatewayState::findDeviceById,
         onInvalidToken = { deviceId, pushToken, reason ->
             kernel.gatewayState.clearPushToken(deviceId = deviceId, expectedToken = pushToken, reason = reason)
         },
     )
-    if (apnsSender != null) {
-        kernel.gatewayState.pushSender = apnsSender
+    if (compositePushSender.hasAnyConfigured()) {
+        kernel.gatewayState.pushSender = compositePushSender
     }
     return ConfiguredCloudDaemon(config, kernel)
 }

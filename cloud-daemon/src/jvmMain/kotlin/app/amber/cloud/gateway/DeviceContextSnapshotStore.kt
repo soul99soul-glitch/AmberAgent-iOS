@@ -28,11 +28,17 @@ data class CalendarUpcomingItem(
     val startMs: Long,
     val endMs: Long,
     val allDay: Boolean,
+    val routine: Boolean = false,
+    val seriesKey: String? = null,
+    val important: Boolean = false,
+    val location: String? = null,
+    val notesSummary: String? = null,
 )
 
 @Serializable
 data class CalendarUpcomingDomain(
     val items: List<CalendarUpcomingItem> = emptyList(),
+    val capturedAtEpochMs: Long? = null,
 )
 
 @Serializable
@@ -89,7 +95,13 @@ data class StoredDeviceContextSnapshot(
     val networkType: String? = null,
     val lastActiveAtMs: Long? = null,
     val activeSummary: String? = null,
-)
+) {
+    internal fun freshCalendarItems(nowEpochMs: Long): List<CalendarUpcomingItem> {
+        val calendar = domains.calendarUpcoming ?: return emptyList()
+        val calendarCapturedAt = calendar.capturedAtEpochMs ?: capturedAtEpochMs
+        return if (calendarCapturedAt >= nowEpochMs - 24 * 60 * 60 * 1000L) calendar.items else emptyList()
+    }
+}
 
 /**
  * Per-device `0600` snapshot store for iOS foreground context sharing (§3.3 B1 / X3).
@@ -97,8 +109,7 @@ data class StoredDeviceContextSnapshot(
 class DeviceContextSnapshotStore(
     val dir: File,
 ) {
-    private val strictJson = Json { ignoreUnknownKeys = false; prettyPrint = false; encodeDefaults = false }
-    private val tolerantJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val snapshotJson = Json
 
     init {
         dir.mkdirs()
@@ -229,12 +240,14 @@ class DeviceContextSnapshotStore(
 
         val existing = (read(device.id, nowEpochMs) as? ReadResult.Active)?.snapshot
         val calendarDomain = if ("calendarUpcoming" in domainsObj) {
-            parseCalendarDomain(domainsObj["calendarUpcoming"]).let { res ->
+            parseCalendarDomain(domainsObj["calendarUpcoming"], capturedAt).let { res ->
                 if (res.isFailure) return PutResult.Error(400, res.exceptionOrNull()?.message ?: "calendarUpcoming 格式错误")
                 res.getOrNull()
             }
         } else if (domainsEl == null) {
-            existing?.domains?.calendarUpcoming
+            existing?.domains?.calendarUpcoming?.let { prev ->
+                if (prev.capturedAtEpochMs != null) prev else prev.copy(capturedAtEpochMs = existing.capturedAtEpochMs)
+            }
         } else null
 
         val remindersDomain = if ("remindersDue" in domainsObj) {
@@ -259,12 +272,24 @@ class DeviceContextSnapshotStore(
             return PutResult.Stored(existing)
         }
 
+        val maxHardExpiresAt = nowEpochMs + MAX_TTL_SECONDS * 1000L
+        val effectiveExpiresAt = if (domainsEl == null && existing != null) {
+            maxOf(existing.expiresAtEpochMs, expiresAt).coerceAtMost(maxHardExpiresAt)
+        } else {
+            expiresAt
+        }
+        val effectiveTtlSeconds = if (domainsEl == null && existing != null) {
+            ((effectiveExpiresAt - minOf(capturedAt, nowEpochMs)) / 1000L).coerceIn(ttlSeconds, MAX_TTL_SECONDS)
+        } else {
+            ttlSeconds
+        }
+
         val snapshot = StoredDeviceContextSnapshot(
             deviceId = device.id,
             deviceName = CredentialRedactor.redact(device.name).take(120),
             capturedAtEpochMs = capturedAt,
-            ttlSeconds = ttlSeconds,
-            expiresAtEpochMs = expiresAt,
+            ttlSeconds = effectiveTtlSeconds,
+            expiresAtEpochMs = effectiveExpiresAt,
             domains = DeviceContextDomains(
                 calendarUpcoming = calendarDomain,
                 remindersDue = remindersDomain,
@@ -279,7 +304,7 @@ class DeviceContextSnapshotStore(
             activeSummary = if ("activeSummary" in obj) activeSummary else existing?.activeSummary,
         )
         val target = fileForDevice(device.id)
-        atomicWrite0600(target, tolerantJson.encodeToString(snapshot))
+        atomicWrite0600(target, snapshotJson.encodeToString(snapshot))
         return PutResult.Stored(snapshot)
     }
 
@@ -288,7 +313,7 @@ class DeviceContextSnapshotStore(
         val file = fileForDevice(deviceId)
         if (!file.exists()) return ReadResult.Missing
         val snapshot = runCatching {
-            strictJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
+            snapshotJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
         }.getOrElse {
             file.delete()
             return ReadResult.Missing
@@ -318,7 +343,7 @@ class DeviceContextSnapshotStore(
         val active = mutableListOf<StoredDeviceContextSnapshot>()
         for (file in files) {
             val snapshot = runCatching {
-                strictJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
+                snapshotJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
             }.getOrNull()
             if (snapshot == null || nowEpochMs >= snapshot.expiresAtEpochMs) {
                 file.delete()
@@ -338,7 +363,7 @@ class DeviceContextSnapshotStore(
         var removed = 0
         for (file in files) {
             val snapshot = runCatching {
-                strictJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
+                snapshotJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
             }.getOrNull()
             if (snapshot == null || nowEpochMs >= snapshot.expiresAtEpochMs) {
                 if (file.delete()) removed++
@@ -421,7 +446,10 @@ class DeviceContextSnapshotStore(
         }
     }
 
-    private fun parseCalendarDomain(el: kotlinx.serialization.json.JsonElement?): Result<CalendarUpcomingDomain> = runCatching {
+    private fun parseCalendarDomain(
+        el: kotlinx.serialization.json.JsonElement?,
+        capturedAtEpochMs: Long,
+    ): Result<CalendarUpcomingDomain> = runCatching {
         val obj = el as? JsonObject ?: error("calendarUpcoming 必须为对象")
         val extra = obj.keys - setOf("items")
         require(extra.isEmpty()) { "calendarUpcoming 不允许额外字段: ${extra.joinToString(",")}" }
@@ -435,14 +463,66 @@ class DeviceContextSnapshotStore(
             val startMs = itemObj["startMs"]?.jsonPrimitive?.longOrNull ?: error("calendar item 缺少 startMs")
             val endMs = itemObj["endMs"]?.jsonPrimitive?.longOrNull ?: error("calendar item 缺少 endMs")
             val allDay = itemObj["allDay"]?.jsonPrimitive?.booleanOrNull ?: error("calendar item 缺少 allDay")
+            val routine = if ("routine" in itemObj) {
+                val prim = (itemObj["routine"] as? JsonPrimitive)?.takeUnless { it.isString }
+                    ?: error("calendar item routine 必须为布尔值")
+                prim.booleanOrNull ?: error("calendar item routine 必须为布尔值")
+            } else {
+                false
+            }
+            val seriesKey = if ("seriesKey" in itemObj) {
+                val prim = (itemObj["seriesKey"] as? JsonPrimitive)?.takeIf { it.isString }
+                    ?: error("calendar item seriesKey 必须为 16 位小写十六进制字符串")
+                val raw = prim.content
+                require(SERIES_KEY_REGEX.matches(raw)) { "calendar item seriesKey 必须匹配 ^[0-9a-f]{16}$" }
+                raw
+            } else {
+                null
+            }
+            val important = if ("important" in itemObj) {
+                val prim = (itemObj["important"] as? JsonPrimitive)?.takeUnless { it.isString }
+                    ?: error("calendar item important 必须为布尔值")
+                prim.booleanOrNull ?: error("calendar item important 必须为布尔值")
+            } else {
+                false
+            }
+            val location = if ("location" in itemObj) {
+                val prim = (itemObj["location"] as? JsonPrimitive)?.takeIf { it.isString }
+                    ?: error("calendar item location 必须为字符串")
+                CredentialRedactor.redact(prim.content)
+                    .replace('\r', ' ')
+                    .replace('\n', ' ')
+                    .trim()
+                    .take(MAX_TITLE_CHARS)
+                    .takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val notesSummary = if ("notesSummary" in itemObj) {
+                val prim = (itemObj["notesSummary"] as? JsonPrimitive)?.takeIf { it.isString }
+                    ?: error("calendar item notesSummary 必须为字符串")
+                CredentialRedactor.redact(prim.content)
+                    .replace('\r', ' ')
+                    .replace('\n', ' ')
+                    .trim()
+                    .take(MAX_ACTIVE_SUMMARY_CHARS)
+                    .takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
             CalendarUpcomingItem(
                 title = CredentialRedactor.redact(rawTitle).take(MAX_TITLE_CHARS),
                 startMs = startMs,
                 endMs = endMs,
                 allDay = allDay,
+                routine = routine,
+                seriesKey = seriesKey,
+                important = important,
+                location = location,
+                notesSummary = notesSummary,
             )
         }
-        CalendarUpcomingDomain(items)
+        CalendarUpcomingDomain(items, capturedAtEpochMs = capturedAtEpochMs)
     }
 
     private fun parseRemindersDomain(el: kotlinx.serialization.json.JsonElement?): Result<RemindersDueDomain> = runCatching {
@@ -682,7 +762,8 @@ class DeviceContextSnapshotStore(
             "activeSummary",
         )
         val ALLOWED_DOMAIN_KEYS = setOf("calendarUpcoming", "remindersDue", "workspaceArtifacts")
-        val ALLOWED_CALENDAR_ITEM_KEYS = setOf("title", "startMs", "endMs", "allDay")
+        val ALLOWED_CALENDAR_ITEM_KEYS = setOf("title", "startMs", "endMs", "allDay", "routine", "seriesKey", "important", "location", "notesSummary")
+        private val SERIES_KEY_REGEX = Regex("^[0-9a-f]{16}$")
         val ALLOWED_REMINDER_ITEM_KEYS = setOf("title", "dueMs", "priority")
         val ALLOWED_ARTIFACT_ITEM_KEYS = setOf("id", "title", "type", "updatedAtMs", "summary")
 

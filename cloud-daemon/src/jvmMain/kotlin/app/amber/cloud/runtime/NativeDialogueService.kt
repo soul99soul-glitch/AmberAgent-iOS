@@ -362,8 +362,13 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                             persistReply("reply:${it.id}:$n", text)
                         }
                     }
-                    events.routerResult(it, visible, privateAudienceOnly = privateReply, mailConsentReceipt = mailConsentReceipt,
-                        historyDeviceId = historyDeviceId)
+                    events.routerResult(
+                        it,
+                        visible,
+                        privateAudienceOnly = privateReply,
+                        mailConsentReceipt = mailConsentReceipt,
+                        historyDeviceId = historyDeviceId,
+                    )
                     enqueued.remove(id)
                     val state = feedback[id]
                     if (visible.isNotEmpty() && state != null) {

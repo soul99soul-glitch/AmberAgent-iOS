@@ -114,6 +114,7 @@ object DialogueEventKinds {
     val checkPrompt: String? = null,
     val wakeupId: String? = null,
     val originSignalId: String? = null,
+    val expiresAtMs: Long? = null,
 )
 
 @Serializable data class DialogueInput(
@@ -244,6 +245,11 @@ class DialogueReactionConflict(val current: DialogueReactionResult) : IllegalArg
 class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any) {
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
+    @Volatile
+    var onEventAppended: ((DialogueEvent) -> Unit)? = null
+
+    private val pendingPostCommitEvents = mutableListOf<DialogueEvent>()
+
     private enum class WorkItemLifecycle(val persisted: String) {
         ACTIVE("active"),
         STOPPING("stopping"),
@@ -352,10 +358,30 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         """.trimIndent())
     }
 
-    private fun <T> transaction(block: () -> T): T = synchronized(lock) {
-        db.execSQL("BEGIN IMMEDIATE")
-        try { val value = block(); db.execSQL("COMMIT"); value }
-        catch (t: Throwable) { db.execSQL("ROLLBACK"); throw t }
+    private fun <T> transaction(block: () -> T): T {
+        val committedEvents: List<DialogueEvent>
+        val result = synchronized(lock) {
+            pendingPostCommitEvents.clear()
+            db.execSQL("BEGIN IMMEDIATE")
+            try {
+                val value = block()
+                db.execSQL("COMMIT")
+                committedEvents = pendingPostCommitEvents.toList()
+                pendingPostCommitEvents.clear()
+                value
+            } catch (t: Throwable) {
+                pendingPostCommitEvents.clear()
+                db.execSQL("ROLLBACK")
+                throw t
+            }
+        }
+        val listener = onEventAppended
+        if (listener != null && committedEvents.isNotEmpty()) {
+            for (event in committedEvents) {
+                runCatching { listener(event) }
+            }
+        }
+        return result
     }
 
     private fun hasWorkItemsTableLocked(): Boolean =
@@ -802,12 +828,15 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
     internal fun hasInterveningOwnerInputLocked(
         conversationId: String,
         afterSeq: Long,
+        includePrivate: Boolean,
         matches: (DialogueEvent) -> Boolean,
     ): Boolean {
+        val audienceFilter = if (includePrivate) "" else "AND COALESCE(json_extract(payload,'$.privateAudienceOnly'),0)=0"
         val sql = """
             SELECT payload FROM dialogue_events
             WHERE seq > ? AND json_extract(payload,'$.kind') IN ('user_message','followup')
               AND COALESCE(json_extract(payload,'$.conversationId'), ?) = ?
+              $audienceFilter
             ORDER BY seq DESC
         """.trimIndent()
         return db.prepare(sql).use { stmt ->
@@ -829,9 +858,13 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
 
     private fun appendEventRawLocked(event: DialogueEvent): Boolean {
         val stamped = if (event.createdAtMs != null) event else event.copy(createdAtMs = System.currentTimeMillis())
-        return db.prepare("INSERT OR IGNORE INTO dialogue_events(id,payload) VALUES(?,?) RETURNING id").use {
-            it.bindText(1, stamped.id); it.bindText(2, json.encodeToString(stamped)); it.step()
-        }
+        val insertedSeq = db.prepare("INSERT OR IGNORE INTO dialogue_events(id,payload) VALUES(?,?) RETURNING seq").use {
+            it.bindText(1, stamped.id)
+            it.bindText(2, json.encodeToString(stamped))
+            if (it.step()) it.getLong(0) else null
+        } ?: return false
+        pendingPostCommitEvents.add(stamped.copy(seq = insertedSeq))
+        return true
     }
 
     fun append(event: DialogueEvent): Boolean = transaction {
@@ -1372,7 +1405,8 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         val privateAudience = if (scopedConv == null || viewerDeviceId == null) "" else
             "OR json_extract(e.payload,'$.audienceOwnerId') = ?"
         val audienceFilter = "AND (COALESCE(json_extract(e.payload,'$.privateAudienceOnly'), 0) = 0 $privateAudience)"
-        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $reactionFilter $dismissedProactiveFilter $conversationFilter $audienceFilter ORDER BY e.seq LIMIT ?"
+        val mailWatchGlobalFilter = if (scopedConv == null) "AND COALESCE(json_extract(e.payload,'$.proactive.category'),'') <> 'MAIL_WATCH'" else ""
+        val sql = "SELECT e.seq,e.payload FROM dialogue_events e WHERE e.seq>? $legacyFilter $reactionFilter $dismissedProactiveFilter $conversationFilter $audienceFilter $mailWatchGlobalFilter ORDER BY e.seq LIMIT ?"
         val primary = PRIMARY_CONVERSATION_ID.toString()
         val items = db.prepare(sql).use { stmt ->
             var idx = 1
@@ -1385,7 +1419,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             stmt.bindLong(idx, limit.toLong())
             buildList {
                 while (stmt.step()) {
-                    var decoded = json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0))
+                    var decoded = json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0), mailConsentReceipt = null, historyDeviceId = null)
                     if (legacyClient || !supportsReplyRef) decoded = decoded.copy(replyTo = null)
                     if (legacyClient || !supportsAttachments) decoded = decoded.copy(attachments = null)
                     add(decoded)

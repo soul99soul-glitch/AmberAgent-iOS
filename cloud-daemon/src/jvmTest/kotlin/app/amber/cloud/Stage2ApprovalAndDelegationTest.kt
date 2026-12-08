@@ -205,11 +205,11 @@ class Stage2ApprovalAndDelegationTest {
         assertEquals(true, approvalObj["requiresLocalApproval"]?.jsonPrimitive?.booleanOrNull)
         assertEquals("ssh_profile_create: prod.internal", approvalObj["targetSummary"]?.jsonPrimitive?.contentOrNull)
 
-        // Local-only requests stay pending even for a biometrically verified foreground client.
+        // H-02 temporary containment: self-declared foreground/biometric headers are never accepted
+        // as proof for remote L3 approval; target-local L3 stays 403 and remote deny remains 200.
         val deny403 = client.post("/v1/amber/decision") {
             bearerAuth(token)
             header("X-Amber-Trusted-Foreground", "true")
-            header("X-Amber-Biometric-Verified", "true")
             contentType(ContentType.Application.Json)
             setBody("""{"sessionKey":"${card.sessionKey}","toolCallId":"${card.toolCallId}","allow":true}""")
         }
@@ -217,10 +217,31 @@ class Stage2ApprovalAndDelegationTest {
         val errJson = json.parseToJsonElement(deny403.bodyAsText()).jsonObject
         assertEquals(true, errJson["requiresLocalApproval"]?.jsonPrimitive?.booleanOrNull)
         assertEquals("L3", errJson["riskLevel"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("requires_local_approval", errJson["code"]?.jsonPrimitive?.contentOrNull)
         assertEquals("ssh_profile_create: prod.internal", errJson["targetSummary"]?.jsonPrimitive?.contentOrNull)
         assertEquals("mac-studio", errJson["targetDevice"]?.jsonPrimitive?.contentOrNull)
         assertEquals(card.diffPreview, errJson["diffPreview"]?.jsonPrimitive?.contentOrNull)
         assertTrue(errJson["error"]?.jsonPrimitive?.contentOrNull.orEmpty().contains("L3"))
+
+        val allowSelfDeclared403 = client.post("/v1/amber/decision") {
+            bearerAuth(token)
+            header("X-Amber-Trusted-Foreground", "true")
+            header("X-Amber-Biometric-Verified", "true")
+            contentType(ContentType.Application.Json)
+            setBody("""{"sessionKey":"${card.sessionKey}","toolCallId":"${card.toolCallId}","allow":true,"trustedForeground":true,"biometricVerified":true}""")
+        }
+        assertEquals(403, allowSelfDeclared403.status.value)
+        val selfDeclaredErr = json.parseToJsonElement(allowSelfDeclared403.bodyAsText()).jsonObject
+        assertEquals(true, selfDeclaredErr["requiresLocalApproval"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("requires_local_approval", selfDeclaredErr["code"]?.jsonPrimitive?.contentOrNull)
+
+        // Remote deny remains available (200)
+        val deny200 = client.post("/v1/amber/decision") {
+            bearerAuth(token)
+            contentType(ContentType.Application.Json)
+            setBody("""{"sessionKey":"${card.sessionKey}","toolCallId":"${card.toolCallId}","allow":false}""")
+        }
+        assertEquals(200, deny200.status.value)
     }
 
     @Test

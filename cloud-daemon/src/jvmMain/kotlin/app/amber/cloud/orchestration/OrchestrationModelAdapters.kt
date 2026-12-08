@@ -148,7 +148,7 @@ class ModelRouterBrain(
             RouterDecision(
                 reply = reply,
                 containsPrivateDeviceData = true,
-                mailConsentReceipt = mailReceipt(),
+                mailConsentReceipt = if (turnPrivacyState.usedPrivateMailSource.get()) mailReceipt() else null,
                 historyDeviceId = turnPrivacyState.historyDeviceId,
             )
         } else {
@@ -158,7 +158,7 @@ class ModelRouterBrain(
             if (step > 0 && !turnPrivacyState.usedPrivateDeviceData && messages.firstOrNull()?.role == MessageRole.SYSTEM) {
                 contextMessages(input).firstOrNull { it.role == MessageRole.SYSTEM }?.let { messages[0] = it }
             }
-            // Once the model sees private evidence, only further private reads may leave this turn.
+            // Once the model sees private evidence, only further reads of the same source may leave this turn.
             val declared = if (turnPrivacyState.usedPrivateDeviceData) tools.filter { it.name == "device_tool_invoke" } else tools
             val receipt = if (turnPrivacyState.usedPrivateMailSource.get()) mailReceipt() else null
             if (receipt != null && mailQuoteSource(receipt, client.mailDestination) == null) {

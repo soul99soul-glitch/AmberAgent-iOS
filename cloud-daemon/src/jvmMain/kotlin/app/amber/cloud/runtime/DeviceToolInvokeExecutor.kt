@@ -9,6 +9,8 @@ import app.amber.cloud.gateway.DeviceContextSnapshotStore
 import app.amber.cloud.gateway.DeviceInvokeOutcome
 import app.amber.cloud.gateway.DeviceToolMailbox
 import app.amber.cloud.gateway.PairedDevice
+import app.amber.cloud.gateway.WorkItemOrchestrationTracker
+import app.amber.cloud.gateway.WorkerDeviceCallAuthContext
 import app.amber.cloud.orchestration.RouterTurnAuthContext
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.core.model.MemoryScope
@@ -41,7 +43,7 @@ private const val CONNECTED_DEVICES_OPEN_TAG = "<connected-devices>"
 class TurnPrivacyState(privateSource: Boolean = false, val mailDestination: String? = null) {
     val usedPrivateMailSource = AtomicBoolean(privateSource)
     val usedPrivateHistorySource = AtomicBoolean(false)
-    var historyDeviceId: String? = null
+    @Volatile var historyDeviceId: String? = null
         private set
     val usedPrivateDeviceData: Boolean
         get() = usedPrivateMailSource.get() || usedPrivateHistorySource.get()
@@ -119,7 +121,7 @@ class DeviceToolInvokeExecutor(
 
     fun toolDefinition(): CloudToolDefinition = CloudToolDefinition(
         name = "device_tool_invoke",
-        description = "调用主人已配对且授权的跨端设备工具（支持状态查询、剪贴板、媒体桥接、Android 虚拟屏、日历、提醒、历史、记忆与受限邮件读取）。可指定 targetDeviceId/device 或 targetPlatform，默认自动匹配首个在线且授权的设备。",
+        description = "调用主人已配对且授权的跨端设备工具（支持状态查询、远端唤醒解锁、剪贴板、媒体桥接、Android 虚拟屏、日历、提醒、历史、记忆与受限邮件读取）。当 device_status 返回 keyguardLocked=true 且 canRemoteWake=true 时，可先调用 device_wake（参数 bringToForeground，默认 true）点亮屏幕并解散无密码锁屏，再继续调用剪贴板/相册/虚拟屏工具。可指定 targetDeviceId/device 或 targetPlatform，默认自动匹配首个在线且授权的设备。",
         highRisk = false,
         effect = ToolEffect.NETWORK_READ,
         ownerOnly = true,
@@ -128,14 +130,285 @@ class DeviceToolInvokeExecutor(
               "device":{"type":"string","description":"目标设备 ID 或 auto"},
               "targetDeviceId":{"type":"string","description":"可选：指定目标设备 ID（与 device 等价）"},
               "targetPlatform":{"type":"string","enum":["ios","macos","android","harmony"],"description":"可选：限定目标平台"},
-              "tool":{"type":"string","enum":["local_mail_search","local_mail_read","local_calendar_list","local_reminders_list","local_history_search","local_memory_search","device_status","device_clipboard_read","device_clipboard_write","device_media_search","device_media_latest","device_media_read","android_virtual_screen_screenshot","android_virtual_screen_run"]},
-              "args":{"type":"object","description":"对应设备工具的结构化参数"},
-              "timeoutMs":{"type":"integer","description":"可选：覆盖超时时间（毫秒），虚拟屏任务最高 60000"}
+              "tool":{"type":"string","enum":["local_mail_search","local_mail_read","local_calendar_list","local_reminders_list","local_history_search","local_memory_search","device_status","device_wake","device_clipboard_read","device_clipboard_write","device_media_search","device_media_latest","device_media_read","android_virtual_screen_screenshot","android_virtual_screen_run"]},
+              "args":{"type":"object","description":"对应设备工具的结构化参数（device_wake 支持可选布尔参数 bringToForeground，默认 true）"},
+              "timeoutMs":{"type":"integer","description":"可选：覆盖超时时间（毫秒），device_wake 默认 30000，虚拟屏任务最高 60000"}
             }""",
             "tool",
         ),
         handler = { args -> execute(args) },
     )
+
+    fun deviceListToolDefinition(): CloudToolDefinition = CloudToolDefinition(
+        name = "device_list",
+        description = "列出主人已配对的设备、在线状态与已授权能力列表（供跨设备调用与编排前核对目标设备）。",
+        highRisk = false,
+        effect = ToolEffect.PURE,
+        ownerOnly = true,
+        allowWorkerOwnerDelegated = true,
+        parameters = app.amber.cloud.tasks.schema("{}"),
+        handler = { executeDeviceList() },
+    )
+
+    fun deviceCallToolDefinition(): CloudToolDefinition = CloudToolDefinition(
+        name = "device_call",
+        description = "在主人已授权范围内远程调用指定已配对设备的工具（支持跨设备多步编排，复用 relayId 传递文件，自动推送 orchestration.step_updated 进度卡片）。",
+        highRisk = false,
+        effect = ToolEffect.NETWORK_READ,
+        ownerOnly = true,
+        allowWorkerOwnerDelegated = true,
+        parameters = app.amber.cloud.tasks.schema(
+            """{
+              "deviceId":{"type":"string","description":"目标设备 ID"},
+              "tool":{"type":"string","description":"目标设备已声明并授权的工具名"},
+              "arguments":{"type":"object","description":"工具参数对象"},
+              "stepId":{"type":"string","description":"可选：编排步骤 ID（如 s1、s2）"},
+              "stepTitle":{"type":"string","description":"可选：展示在进度卡片上的步骤标题"},
+              "taskTitle":{"type":"string","description":"可选：展示在进度卡片上的任务标题"},
+              "timeoutMs":{"type":"integer","description":"可选：超时毫秒数"}
+            }""",
+            "deviceId",
+            "tool",
+        ),
+        handler = { args -> executeDeviceCall(args) },
+    )
+
+    suspend fun executeDeviceList(): JsonElement {
+        val turnAuth = currentCoroutineContext()[RouterTurnAuthContext]
+        val workerAuth = currentCoroutineContext()[WorkerDeviceCallAuthContext]
+        val authorized = (turnAuth != null && turnAuth.ownerAuthorized && !turnAuth.isHubIsolated) ||
+            (workerAuth != null && workerAuth.ownerAuthorized)
+        if (!authorized) {
+            return errorResponse("device_tool_forbidden", "当前会话或身份无权查询主人设备列表")
+        }
+        val paired = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
+        val capsById = mailbox.listCapabilities().associateBy { it.deviceId }
+        return buildJsonArray {
+            for (dev in paired) {
+                val cap = capsById[dev.id]
+                val enabledTools = cap?.tools
+                    ?.filter { it !in ToolRiskPolicy.P3_PRIVATE_DATA_TOOLS && DeviceToolMailbox.isToolConsentSatisfied(it, cap.consent) }
+                    .orEmpty()
+                add(
+                    buildJsonObject {
+                        put("deviceId", dev.id)
+                        put("name", dev.name)
+                        put("platform", dev.platform)
+                        put("online", cap?.live == true)
+                        put("pushReachable", gatewayState.isDevicePushReachable(dev))
+                        put("lastActiveAt", cap?.updatedAtMs ?: (dev.lastSeenAt * 1_000.0).toLong())
+                        put("capabilities", buildJsonArray { enabledTools.forEach { add(JsonPrimitive(it)) } })
+                        cap?.toolSpecs?.let { specs ->
+                            put("toolSpecs", JsonArray(specs.filterNot { spec ->
+                                ((spec as? JsonObject)?.get("name") as? JsonPrimitive)?.content in ToolRiskPolicy.P3_PRIVATE_DATA_TOOLS
+                            }))
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    suspend fun executeDeviceCall(rawArgs: JsonObject): JsonObject {
+        val turnAuth = currentCoroutineContext()[RouterTurnAuthContext]
+        val workerAuth = currentCoroutineContext()[WorkerDeviceCallAuthContext]
+        val authorized = (turnAuth != null && turnAuth.ownerAuthorized && !turnAuth.isHubIsolated) ||
+            (workerAuth != null && workerAuth.ownerAuthorized)
+        if (!authorized) {
+            return errorResponse("device_tool_forbidden", "当前会话或身份无权调用主人设备工具")
+        }
+
+        val deviceId = (rawArgs["deviceId"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+        if (deviceId.isEmpty() || deviceId.length > 128 || deviceId.any(Char::isISOControl)) {
+            return errorResponse("invalid_args", "缺少合法的 deviceId")
+        }
+        val toolName = (rawArgs["tool"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+        if (toolName.isEmpty() || toolName.length > 128 || toolName.any(Char::isISOControl)) {
+            return errorResponse("invalid_args", "缺少合法的 tool")
+        }
+        if (toolName in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS) {
+            gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "device" to deviceId, "status" to "forbidden_mail_tool"))
+            return errorResponse("device_tool_forbidden", "私人邮件能力不支持通过 device_call 或云端 Worker 调用", deviceId = deviceId)
+        }
+        if (toolName in ToolRiskPolicy.P3_PRIVATE_HISTORY_TOOLS) {
+            gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "device" to deviceId, "status" to "forbidden_private_history_tool"))
+            return errorResponse("device_tool_forbidden", "本机历史检索仅支持主人原生私聊会话通过私密通道调用，不支持 device_call 或云端 Worker 调用", deviceId = deviceId)
+        }
+        if (toolName !in ToolRiskPolicy.P3_CLIENT_CALLABLE_TOOLS) {
+            gatewayState.recordAudit("device-call", mapOf("tool" to toolName, "device" to deviceId, "status" to "device_unsupported"))
+            return errorResponse("device_unsupported", "工具 $toolName 不在允许的跨设备调用白名单内", deviceId = deviceId)
+        }
+        val arguments = when (val argEl = rawArgs["arguments"] ?: rawArgs["args"]) {
+            null, JsonNull -> JsonObject(emptyMap())
+            is JsonObject -> argEl
+            else -> return errorResponse("invalid_args", "arguments 必须是对象")
+        }
+        val requestedTimeoutMs = rawArgs["timeoutMs"]?.let {
+            (it as? JsonPrimitive)?.longOrNull ?: return errorResponse("invalid_args", "timeoutMs 必须是整数")
+        }
+
+        val pairedDevices = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
+        val targetDevice = pairedDevices.firstOrNull { it.id == deviceId }
+            ?: return errorResponse("device_not_found", "目标设备未配对或不存在", deviceId = deviceId)
+        val requester = if (toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL || toolName == DeviceToolMailbox.MAC_RUN_TASK) {
+            pairedDevices.firstOrNull { it.id == workerAuth?.sourceDeviceId }
+        } else null
+        if (toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL && requester == null) {
+            return errorResponse("device_tool_forbidden", "录屏需要从已配对的设备发起", deviceId = deviceId)
+        }
+
+        val caps = mailbox.capabilitiesOf(deviceId)
+            ?: return errorResponse("device_offline", "目标设备当前不在线", deviceId = deviceId)
+        val canWakeStandby = !caps.live &&
+            !DeviceToolMailbox.isWakeupForbiddenTool(toolName) &&
+            toolName in caps.tools &&
+            DeviceToolMailbox.isToolConsentSatisfied(toolName, caps.consent) &&
+            gatewayState.isDeviceStandbyWakeable(targetDevice)
+        if (!caps.live && !canWakeStandby) {
+            return errorResponse("device_offline", "目标设备当前不在线", deviceId = deviceId)
+        }
+        if (toolName !in caps.tools) {
+            return errorResponse("device_unsupported", "目标设备未开放该能力：$toolName", deviceId = deviceId)
+        }
+        if (!DeviceToolMailbox.isToolConsentSatisfied(toolName, caps.consent)) {
+            return errorResponse("device_denied", "目标设备未开启该能力授权开关", deviceId = deviceId)
+        }
+
+        val stepIdHint = (rawArgs["stepId"] as? JsonPrimitive)?.contentOrNull
+        val stepTitleHint = (rawArgs["stepTitle"] as? JsonPrimitive)?.contentOrNull
+        val taskTitleHint = (rawArgs["taskTitle"] as? JsonPrimitive)?.contentOrNull
+        val trackedStepId: String? = if (workerAuth != null) {
+            val (stepId, runningCard) = gatewayState.orchestrationTracker.beginStep(
+                workItemId = workerAuth.workItemId,
+                sourceDeviceId = workerAuth.sourceDeviceId ?: "cloud-daemon",
+                sourceDeviceName = workerAuth.sourceDeviceName ?: gatewayState.identity.name,
+                taskTitle = taskTitleHint ?: workerAuth.taskTitle,
+                conversationId = workerAuth.conversationId,
+                stepId = stepIdHint,
+                stepTitle = stepTitleHint,
+                targetDeviceId = targetDevice.id,
+                targetDeviceName = targetDevice.name,
+                tool = toolName,
+            )
+            gatewayState.publishOrchestrationStepUpdated(
+                card = runningCard,
+                conversationId = workerAuth.conversationId,
+                targetDeviceId = workerAuth.sourceDeviceId,
+            )
+            stepId
+        } else null
+
+        val effectiveArgs = if (
+            workerAuth?.sourceDeviceId != null &&
+            (toolName == DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL ||
+                toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL ||
+                toolName == DeviceToolMailbox.MAC_RUN_TASK)
+        ) {
+            JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(workerAuth.sourceDeviceId)))
+        } else {
+            arguments
+        }
+        val defaultTimeout = when {
+            toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
+                toolName in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
+                toolName == DeviceToolMailbox.MAC_RUN_TASK -> DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
+            toolName == DeviceToolMailbox.DEVICE_WAKE_TOOL -> DeviceToolMailbox.DEFAULT_WAKE_TIMEOUT_MS
+            canWakeStandby -> DeviceToolMailbox.MAX_TIMEOUT_MS
+            else -> DeviceToolMailbox.DEFAULT_TIMEOUT_MS
+        }
+        val outcome = mailbox.invoke(
+            deviceId = deviceId,
+            tool = toolName,
+            args = effectiveArgs,
+            timeoutMs = requestedTimeoutMs ?: defaultTimeout,
+            background = false,
+            requester = requester,
+            conversationId = workerAuth?.conversationId,
+            macTaskWorkerId = workerAuth?.workItemId?.takeIf { toolName == DeviceToolMailbox.MAC_RUN_TASK },
+        )
+
+        val response = when (outcome) {
+            is DeviceInvokeOutcome.Completed -> {
+                gatewayState.recordAudit(
+                    "device-call",
+                    mapOf("tool" to toolName, "device" to deviceId, "status" to outcome.status, "callId" to outcome.callId),
+                )
+                val stepSucceeded = outcome.status == "ok"
+                if (workerAuth != null && trackedStepId != null) {
+                    val (relayId, attachments) = WorkItemOrchestrationTracker.extractRelayAndAttachments(outcome.result)
+                    val summary = WorkItemOrchestrationTracker.extractOutputSummary(outcome.result)
+                    val updatedCard = gatewayState.orchestrationTracker.completeStep(
+                        workItemId = workerAuth.workItemId,
+                        stepId = trackedStepId,
+                        stepStatus = if (stepSucceeded) "done" else "failed",
+                        callId = outcome.callId,
+                        outputSummary = summary,
+                        relayId = relayId,
+                        attachments = attachments,
+                    )
+                    if (updatedCard != null) {
+                        gatewayState.publishOrchestrationStepUpdated(
+                            card = updatedCard,
+                            conversationId = workerAuth.conversationId,
+                            targetDeviceId = workerAuth.sourceDeviceId,
+                        )
+                    }
+                }
+                if (stepSucceeded) {
+                    buildJsonObject {
+                        put("callId", outcome.callId)
+                        put("status", "completed")
+                        put("result", outcome.result)
+                        put("error", JsonNull)
+                    }
+                } else {
+                    val code = when (outcome.status) {
+                        "denied" -> "device_denied"
+                        "unsupported" -> "device_unsupported"
+                        "device_locked" -> "device_locked"
+                        else -> "device_error"
+                    }
+                    val msg = WorkItemOrchestrationTracker.extractOutputSummary(outcome.result) ?: "目标设备执行失败"
+                    buildJsonObject {
+                        put("callId", outcome.callId)
+                        put("status", "failed")
+                        put("result", JsonNull)
+                        put("error", buildJsonObject { put("code", code); put("message", CredentialRedactor.redact(msg)) })
+                    }
+                }
+            }
+            is DeviceInvokeOutcome.Error -> {
+                gatewayState.recordAudit(
+                    "device-call",
+                    mapOf("tool" to toolName, "device" to deviceId, "status" to outcome.code),
+                )
+                if (workerAuth != null && trackedStepId != null) {
+                    val updatedCard = gatewayState.orchestrationTracker.completeStep(
+                        workItemId = workerAuth.workItemId,
+                        stepId = trackedStepId,
+                        stepStatus = "failed",
+                        callId = outcome.callId,
+                        outputSummary = outcome.message,
+                        relayId = null,
+                    )
+                    if (updatedCard != null) {
+                        gatewayState.publishOrchestrationStepUpdated(
+                            card = updatedCard,
+                            conversationId = workerAuth.conversationId,
+                            targetDeviceId = workerAuth.sourceDeviceId,
+                        )
+                    }
+                }
+                buildJsonObject {
+                    put("callId", outcome.callId.orEmpty())
+                    put("status", "failed")
+                    put("result", JsonNull)
+                    put("error", buildJsonObject { put("code", outcome.code); put("message", CredentialRedactor.redact(outcome.message)) })
+                }
+            }
+        }
+        return response
+    }
 
     suspend fun execute(rawArgs: JsonObject): JsonObject {
         val turnAuth = currentCoroutineContext()[RouterTurnAuthContext]
@@ -237,6 +510,36 @@ class DeviceToolInvokeExecutor(
             }
 
             is DeviceToolMailbox.DeviceSelectionResult.Offline -> {
+                val targetPaired = pairedDevices.firstOrNull { it.id == selection.deviceId }
+                val canWakeStandby = !isMailTool &&
+                    !DeviceToolMailbox.isWakeupForbiddenTool(toolName) &&
+                    targetPaired != null &&
+                    gatewayState.isDeviceStandbyWakeable(targetPaired)
+                if (canWakeStandby) {
+                    if (isHistoryTool) turnAuth.turnPrivacyState.markPrivateHistoryAccessed(selection.deviceId)
+                    val defaultStandbyTimeout = if (toolName == DeviceToolMailbox.DEVICE_WAKE_TOOL) {
+                        DeviceToolMailbox.DEFAULT_WAKE_TIMEOUT_MS
+                    } else {
+                        DeviceToolMailbox.MAX_TIMEOUT_MS
+                    }
+                    val effectiveTimeout = requestedTimeoutMs ?: defaultStandbyTimeout
+                    when (val outcome = mailbox.invoke(
+                        deviceId = selection.deviceId,
+                        tool = toolName,
+                        args = validatedArgs,
+                        timeoutMs = effectiveTimeout,
+                        background = false,
+                    )) {
+                        is DeviceInvokeOutcome.Completed -> return handleInvokeOutcome(toolName, selection.deviceId, outcome)
+                        is DeviceInvokeOutcome.Error -> {
+                            if (outcome.code == "device_offline") {
+                                val fallback = tryOfflineFallback(toolName, validatedArgs, fallbackDevices, selection.deviceId)
+                                if (fallback != null) return fallback
+                            }
+                            return handleInvokeOutcome(toolName, selection.deviceId, outcome)
+                        }
+                    }
+                }
                 // Target device is not live: never queue; degrade for eligible non-mail tools or return device_offline.
                 if (!isMailTool) {
                     val fallback = tryOfflineFallback(toolName, validatedArgs, fallbackDevices, selection.deviceId)
@@ -255,11 +558,13 @@ class DeviceToolInvokeExecutor(
                     return errorResponse("device_denied", "本轮邮件查询的账号绑定已变化")
                 }
                 if (isHistoryTool) turnAuth.turnPrivacyState.markPrivateHistoryAccessed(selection.deviceId)
-                val defaultTimeout = if (toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) {
-                    val requestedSec = validatedArgs["timeoutSeconds"]?.jsonPrimitive?.longOrNull
-                    requestedSec?.let { it * 1_000L } ?: DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
-                } else {
-                    DeviceToolMailbox.DEFAULT_TIMEOUT_MS
+                val defaultTimeout = when {
+                    toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS -> {
+                        val requestedSec = validatedArgs["timeoutSeconds"]?.jsonPrimitive?.longOrNull
+                        requestedSec?.let { it * 1_000L } ?: DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS
+                    }
+                    toolName == DeviceToolMailbox.DEVICE_WAKE_TOOL -> DeviceToolMailbox.DEFAULT_WAKE_TIMEOUT_MS
+                    else -> DeviceToolMailbox.DEFAULT_TIMEOUT_MS
                 }
                 val effectiveTimeout = requestedTimeoutMs ?: defaultTimeout
                 val outcome = mailbox.invoke(
@@ -592,6 +897,16 @@ class DeviceToolInvokeExecutor(
             "device_status" -> {
                 if (args.isNotEmpty()) return null
                 JsonObject(emptyMap())
+            }
+
+            "device_wake" -> {
+                if ((args.keys - setOf("bringToForeground")).isNotEmpty()) return null
+                val bringToForeground = when (val raw = args["bringToForeground"]) {
+                    null, JsonNull -> true
+                    is JsonPrimitive -> raw.takeUnless { it.isString }?.booleanOrNull ?: return null
+                    else -> return null
+                }
+                buildJsonObject { put("bringToForeground", bringToForeground) }
             }
 
             "device_clipboard_read" -> {

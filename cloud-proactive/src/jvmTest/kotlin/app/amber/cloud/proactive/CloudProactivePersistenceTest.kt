@@ -163,10 +163,12 @@ class CloudProactivePersistenceTest {
                 startMs = nowMs + 20 * 60_000L,
                 endMs = nowMs + 80 * 60_000L,
                 minutesUntilStart = 18,
+                recalledMemories = listOf("上次评审确认优先完成主动引擎持久化"),
                 timestampEpochMs = nowMs + 120_000L,
             )
         )
         assertIs<L1Outcome.DroppedUnchanged>(prepDup)
+        assertTrue(prepDup.reason.contains("已生成过会前准备"))
 
         val whReplay = filter2.evaluate(
             ProactiveTriggerSignal.WebhookInboundSignal(
@@ -289,5 +291,234 @@ class CloudProactivePersistenceTest {
         assertTrue(pushed.card.markdownBody.contains("夜间暂存洞察"))
         assertEquals(0, gate2.peekBufferedPulseItems().size)
         assertEquals(0, l2Calls.get())
+    }
+
+    @Test
+    fun `P0-C L1 drops empty-memory prep without burning dedup key sets expiry and preserves PassedWithDelta defaults`() = runTest {
+        val dir = Files.createTempDirectory("proactive-p0c-l1").toFile()
+        try {
+            val l1File = File(dir, "l1-filter.json")
+            val filter = L1DeterministicFilter(persistenceFile = l1File)
+            val nowMs = epochMsAt(2026, 12, 5, 14, 0)
+            val startMs = nowMs + 20 * 60_000L
+            val endMs = startMs + 60 * 60_000L
+
+            // Routine non-important event without agenda/conflict drops with 0 output
+            val routineDropped = filter.evaluate(
+                ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                    signalId = "prep_ev_routine",
+                    eventSignature = "sig-routine",
+                    eventTitle = "每日例会",
+                    startMs = startMs,
+                    endMs = endMs,
+                    minutesUntilStart = 20,
+                    recalledMemories = emptyList(),
+                    isRoutine = true,
+                    isImportant = false,
+                    timestampEpochMs = nowMs,
+                )
+            )
+            assertIs<L1Outcome.DroppedUnchanged>(routineDropped)
+
+            // Non-routine event without memory -> Track 1 single-line deterministic reminder (skipL2=true, active)
+            val lightReminder = assertIs<L1Outcome.PassedWithDelta>(
+                filter.evaluate(
+                    ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                        signalId = "prep_ev_nomem",
+                        eventSignature = "sig-nomem",
+                        eventTitle = "项目对齐会",
+                        startMs = startMs,
+                        endMs = endMs,
+                        minutesUntilStart = 20,
+                        recalledMemories = emptyList(),
+                        timestampEpochMs = nowMs,
+                    )
+                )
+            )
+            assertTrue(lightReminder.skipL2)
+            assertTrue(lightReminder.preferActiveDelivery)
+            assertEquals(endMs + 30 * 60_000L, lightReminder.expiresAtEpochMs)
+            assertFalse(lightReminder.deltaSummary.contains("明确目标"))
+
+            // Same event without material change -> 14d rolling prep:v2 dedup drops it
+            val dupNoChange = filter.evaluate(
+                ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                    signalId = "prep_ev_nomem",
+                    eventSignature = "sig-nomem",
+                    eventTitle = "项目对齐会",
+                    startMs = startMs,
+                    endMs = endMs,
+                    minutesUntilStart = 19,
+                    recalledMemories = emptyList(),
+                    timestampEpochMs = nowMs + 60_000L,
+                )
+            )
+            assertIs<L1Outcome.DroppedUnchanged>(dupNoChange)
+
+            // Same event later gains relevant memory (materialHash changes) -> passes to lightweight L2 with expiresAtEpochMs = endMs + 30min
+            val passed = filter.evaluate(
+                ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                    signalId = "prep_ev_nomem",
+                    eventSignature = "sig-nomem",
+                    eventTitle = "项目对齐会",
+                    startMs = startMs,
+                    endMs = endMs,
+                    minutesUntilStart = 18,
+                    recalledMemories = listOf("项目对齐会需要确认里程碑日期"),
+                    timestampEpochMs = nowMs + 120_000L,
+                )
+            )
+            val delta = assertIs<L1Outcome.PassedWithDelta>(passed)
+            assertFalse(delta.skipL2)
+            assertTrue(delta.preferActiveDelivery)
+            assertEquals(endMs + 30 * 60_000L, delta.expiresAtEpochMs)
+            assertFalse(delta.deltaSummary.contains("未检索到历史关联记忆"))
+            val expectedHash = L1DeterministicFilter.buildPrepMaterialHash(
+                startMs = startMs,
+                endMs = endMs,
+                memoryMaterialSignature = "项目对齐会需要确认里程碑日期",
+            )
+            assertTrue(filter.hasProcessedDeduplicationKey("prep:v2:sig-nomem:$expectedHash"))
+
+            // Morning briefing expires at 22:00 on briefing date in zoneId
+            val briefZone = ZoneId.of("Asia/Tokyo")
+            val briefOutcome = filter.evaluate(
+                ProactiveTriggerSignal.ClockCronSignal(
+                    signalId = "brief_2026-12-05",
+                    scheduleName = "morning_briefing",
+                    dateString = "2026-12-05",
+                    timestampEpochMs = epochMsAt(2026, 12, 5, 8, 30),
+                ),
+                zoneId = briefZone,
+            )
+            val briefDelta = assertIs<L1Outcome.PassedWithDelta>(briefOutcome)
+            val expected22 = LocalDateTime.of(2026, 12, 5, 22, 0).atZone(briefZone).toInstant().toEpochMilli()
+            assertEquals(expected22, briefDelta.expiresAtEpochMs)
+
+            // ⑦ Legacy PassedWithDelta constructor compatibility (expiresAtEpochMs defaults to null)
+            val legacyDelta = L1Outcome.PassedWithDelta(
+                signalId = "sig-legacy",
+                category = TriggerCategory.EXTERNAL_SENSOR,
+                topicKey = "watchtower:legacy",
+                title = "旧版增量",
+                deltaSummary = "变更摘要",
+            )
+            assertNull(legacyDelta.expiresAtEpochMs)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `P1-C5 notification cap per-category cap midnight reset legacy persistence and heartbeat tier3 cap`() = runTest {
+        val dir = Files.createTempDirectory("proactive-p1c5-quotas").toFile()
+        try {
+            val gateFile = File(dir, "restraint-gate.json")
+            val day1 = epochMsAt(2026, 12, 5, 10, 0)
+            val day2 = epochMsAt(2026, 12, 6, 10, 0)
+
+            // ④ Legacy persisted restraint-gate.json without dailyMaxNotifications / notificationsToday / categoryCountsToday loads cleanly with default 3
+            gateFile.writeText(
+                """
+                {
+                  "version": 1,
+                  "quietHoursEnabled": false,
+                  "quietHoursStart": "23:00",
+                  "quietHoursEnd": "08:00",
+                  "zoneId": "Asia/Shanghai",
+                  "dailyMaxPushes": 5,
+                  "currentDay": "2026-12-05",
+                  "pushesToday": 0
+                }
+                """.trimIndent()
+            )
+            val legacyGate = ProactiveRestraintGate(
+                persistenceFile = gateFile,
+                heartbeatSeed = HeartbeatConfig(intervalMinutes = 30),
+            )
+            val legacySnap = legacyGate.statusSnapshot(day1)
+            assertEquals(3, legacySnap.dailyMaxNotifications)
+            assertEquals(0, legacySnap.notificationsToday)
+
+            // ② 4 tier-3 signals in uncapped categories: first 3 silentDelivery=false, 4th silentDelivery=true (still AllowedToPush)
+            for (i in 1..3) {
+                val v = assertIs<RestraintVerdict.AllowedToPush>(
+                    legacyGate.evaluateAndConsume("watchtower:site-$i", "重要异动 $i", score = 20, noteworthy = true, nowEpochMs = day1 + i * 1_000L)
+                )
+                assertEquals(3, v.tier)
+                assertFalse(v.silentDelivery, "第 $i 条 tier-3 应响铃")
+            }
+            val v4 = assertIs<RestraintVerdict.AllowedToPush>(
+                legacyGate.evaluateAndConsume("watchtower:site-4", "重要异动 4", score = 20, noteworthy = true, nowEpochMs = day1 + 4_000L)
+            )
+            assertEquals(3, v4.tier)
+            assertTrue(v4.silentDelivery, "超出每日通知上限后第 4 条应静默贴墙")
+            assertEquals(3, legacyGate.statusSnapshot(day1 + 5_000L).notificationsToday)
+
+            // ⑥ Public tier-3 heartbeat delivery also respects notification cap (silentDelivery=true once cap is full)
+            val hbVerdict = assertIs<RestraintVerdict.AllowedToPush>(
+                legacyGate.evaluateAndConsumeHeartbeatDelivery(
+                    signalId = "hb-tier3-over-cap",
+                    topicKey = "openloop:c1:1234",
+                    summary = "公开高分补查",
+                    score = 22,
+                    noteworthy = true,
+                    nowEpochMs = day1 + 6_000L,
+                    isPrivateSource = false,
+                )
+            )
+            assertEquals(3, hbVerdict.tier)
+            assertTrue(hbVerdict.silentDelivery, "通知上限已满时心跳公开 tier-3 投递也必须静默")
+            val reopenedGate = ProactiveRestraintGate(persistenceFile = gateFile)
+            val replayed = assertIs<RestraintVerdict.AllowedToPush>(
+                reopenedGate.evaluateAndConsumeHeartbeatDelivery(
+                    signalId = "hb-tier3-over-cap",
+                    topicKey = "openloop:c1:1234",
+                    summary = "公开高分补查",
+                    score = 22,
+                    noteworthy = true,
+                    nowEpochMs = day1 + 7_000L,
+                    isPrivateSource = false,
+                )
+            )
+            assertTrue(replayed.silentDelivery)
+            val afterReplay = reopenedGate.statusSnapshot(day1 + 7_000L)
+            assertEquals(3, afterReplay.notificationsToday)
+            assertEquals(5, afterReplay.pushesToday)
+            assertEquals(1, afterReplay.heartbeatDeliveriesToday)
+
+            // ③ Midnight rollover resets notificationsToday and categoryCountsToday
+            val nextDayV1 = assertIs<RestraintVerdict.AllowedToPush>(
+                legacyGate.evaluateAndConsume("watchtower:next-1", "次日异动", score = 20, noteworthy = true, nowEpochMs = day2)
+            )
+            assertFalse(nextDayV1.silentDelivery)
+            assertEquals(1, legacyGate.statusSnapshot(day2 + 1_000L).notificationsToday)
+
+            // ① Per-category cap (maxPerCategoryPerDay = 2): 3rd prep:event: on same day is DeferredByBudget
+            assertIs<RestraintVerdict.AllowedToPush>(
+                legacyGate.evaluateAndConsume("prep:event:ev1", "会前 1", score = 16, noteworthy = true, nowEpochMs = day2 + 2_000L)
+            )
+            assertIs<RestraintVerdict.AllowedToPush>(
+                legacyGate.evaluateAndConsume("prep:event:ev2", "会前 2", score = 16, noteworthy = true, nowEpochMs = day2 + 3_000L)
+            )
+            assertIs<RestraintVerdict.DeferredByBudget>(
+                legacyGate.evaluateAndConsume("prep:event:ev3", "会前 3", score = 16, noteworthy = true, nowEpochMs = day2 + 4_000L)
+            )
+
+            // Cross-day resets category counts too
+            val day3 = epochMsAt(2026, 12, 7, 10, 0)
+            assertIs<RestraintVerdict.AllowedToPush>(
+                legacyGate.evaluateAndConsume("prep:event:ev4", "第三天会前", score = 16, noteworthy = true, nowEpochMs = day3)
+            )
+
+            // dailyMaxNotifications = 0 makes all tier-3 notifications silent
+            legacyGate.updateConfig(dailyMaxNotifications = 0, nowEpochMs = day3)
+            val silentWhenZero = assertIs<RestraintVerdict.AllowedToPush>(
+                legacyGate.evaluateAndConsume("watchtower:zero-cap", "高分但上限为0", score = 25, noteworthy = true, nowEpochMs = day3 + 1_000L)
+            )
+            assertTrue(silentWhenZero.silentDelivery)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

@@ -20,6 +20,7 @@ import io.ktor.server.request.header
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
@@ -79,6 +80,12 @@ fun Application.configureCloudGateway(
     gatewayPort: Int = 47821,
     publicAddresses: List<String> = emptyList(),
 ) {
+    val gatewayJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
     install(ContentNegotiation) {
         json(gatewayJson)
     }
@@ -101,12 +108,25 @@ fun Application.configureCloudGateway(
     configureTodoSyncRoutes(state, state.todoSyncStore)
     configureHandoffRoutes(state, state.handoffStore)
     configureDeviceEventRoutes(state, state.deviceEventBus, state.sessionCheckpointStore)
+    configureCrossDeviceInboxRoutes(state)
+    configureCrossDeviceEventsRoutes(state, state.eventBus)
+    configureMacGatewayMergeRoutes(state)
 
-    suspend fun ApplicationCall.respondJson(status: Int, payload: String) =
-        respondGatewayJson(payload, HttpStatusCode.fromValue(status))
+    suspend fun ApplicationCall.respondJson(status: Int, payload: String) {
+        respondText(
+            text = payload,
+            contentType = ContentType.Application.Json,
+            status = HttpStatusCode.fromValue(status),
+        )
+    }
 
-    suspend fun ApplicationCall.respondError(status: Int, message: String) =
-        respondGatewayError(status, message)
+    suspend fun ApplicationCall.respondError(status: Int, message: String) {
+        val body = gatewayJson.encodeToString(
+            JsonObject.serializer(),
+            buildJsonObject { put("error", message) },
+        )
+        respondJson(status, body)
+    }
 
     suspend fun ApplicationCall.parseJsonBody(): JsonObject {
         val raw = runCatching { receiveText() }.getOrDefault("")
@@ -116,7 +136,24 @@ fun Application.configureCloudGateway(
         }.getOrDefault(JsonObject(emptyMap()))
     }
 
-    suspend fun ApplicationCall.authenticate(): PairedDevice? = authenticateGatewayDevice(state)
+    suspend fun ApplicationCall.authenticate(): PairedDevice? {
+        val authHeader = request.header(HttpHeaders.Authorization)
+        val token = authHeader
+            ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
+            ?.substringAfter(" ")
+            ?.trim()
+        return when (val res = state.authenticateBearer(token)) {
+            is CloudGatewayState.AuthResult.Authenticated -> res.device
+            is CloudGatewayState.AuthResult.Unauthorized -> {
+                respondError(401, "unauthorized")
+                null
+            }
+            is CloudGatewayState.AuthResult.CorruptedStore -> {
+                respondError(500, res.error)
+                null
+            }
+        }
+    }
 
     routing {
         post("/v1/pair") {
@@ -282,12 +319,26 @@ fun Application.configureCloudGateway(
             val body = call.parseJsonBody()
             val token = body["token"]?.jsonPrimitive?.contentOrNull
             val environment = body["environment"]?.jsonPrimitive?.contentOrNull
-            val (status, err) = state.registerPushToken(device, token, environment)
+            val provider = body["provider"]?.jsonPrimitive?.contentOrNull
+            val appId = body["appId"]?.jsonPrimitive?.contentOrNull
+            val (status, err) = state.registerPushToken(
+                device = device,
+                token = token,
+                environment = environment,
+                provider = provider,
+                appId = appId,
+            )
             if (err != null) {
                 call.respondError(status, err)
             } else {
                 call.respondJson(200, "{}")
             }
+        }
+
+        delete("/v1/push-token") {
+            val device = call.authenticate() ?: return@delete
+            state.clearPushToken(deviceId = device.id, expectedToken = null, reason = "device_unregistered")
+            call.respondJson(200, "{}")
         }
 
         post("/v1/test-push") {
@@ -308,15 +359,19 @@ fun Application.configureCloudGateway(
             val toolCallId = body["toolCallId"]?.jsonPrimitive?.contentOrNull
             val allow = body["allow"]?.jsonPrimitive?.booleanOrNull
 
-            // Keep the legacy foreground/biometric contract for ordinary approvals only.
-            val surface = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
-            val foreground = call.request.header("X-Amber-Trusted-Foreground").equals("true", ignoreCase = true) ||
-                body["trustedForeground"]?.jsonPrimitive?.booleanOrNull == true
+            // H-02 temporary containment: client self-reported foreground/biometric headers and
+            // JSON booleans are never accepted as proof for L3 (remote L3 stays suspended).
+            // Preserve the legacy foreground/biometric surface check for ordinary (L1/L2) approvals only.
+            val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
+            val foregroundHeader = call.request.header("X-Amber-Trusted-Foreground")?.trim()?.lowercase()
+            val foregroundBody = body["trustedForeground"]?.jsonPrimitive?.booleanOrNull
+            val foreground = (foregroundHeader == "true" || foregroundBody == true) &&
+                foregroundHeader != "false" && foregroundBody != false
             val biometricHeader = call.request.header("X-Amber-Biometric-Verified")?.lowercase()
             val biometricBody = body["biometricVerified"]?.jsonPrimitive?.booleanOrNull
-            val biometric = (biometricHeader == "true" || biometricBody == true) && biometricHeader != "false" && biometricBody != false
-            val trustedNativeSurface = state.isTrustedNativeApprovalSurface(device) && surface !in UNTRUSTED_SURFACES &&
-                foreground && biometric
+            val biometricVerified = (biometricHeader == "true" || biometricBody == true) &&
+                biometricHeader != "false" && biometricBody != false
+            val trustedNativeSurface = device.isTrustedApprovalSurface(surfaceHeader) && foreground && biometricVerified
 
             val decisionResult = state.processDecision(
                 sessionKey = sessionKey,
@@ -392,7 +447,16 @@ fun Application.configureCloudGateway(
                 call.respondError(400, "需要 enabled 布尔值")
                 return@post
             }
-            val (status, result) = state.setScheduleEnabled(id, enabled, device.id)
+            val (status, result) = if (state.getSchedule(id) != null) {
+                state.setScheduleEnabled(id, enabled, device.id)
+            } else {
+                state.dispatchMacScheduleControlIfOwned(
+                    requester = device,
+                    scheduleId = id,
+                    action = "set_enabled",
+                    enabled = enabled,
+                ) ?: (404 to "找不到这个定时任务")
+            }
             if (status >= 300) {
                 call.respondError(status, result.toString())
             } else {
@@ -407,10 +471,18 @@ fun Application.configureCloudGateway(
         post("/v1/amber/schedules/{id}/run") {
             val device = call.authenticate() ?: return@post
             val id = call.parameters["id"]?.let { URLDecoder.decode(it, StandardCharsets.UTF_8) }.orEmpty()
-            val (status, result) = if (agentApi != null) {
-                agentApi.kernel.scheduleRunner.triggerManual(id, device)
+            val (status, result) = if (state.getSchedule(id) != null) {
+                if (agentApi != null) {
+                    agentApi.kernel.scheduleRunner.triggerManual(id, device)
+                } else {
+                    state.triggerScheduleNow(id, device.id)
+                }
             } else {
-                state.triggerScheduleNow(id, device.id)
+                state.dispatchMacScheduleControlIfOwned(
+                    requester = device,
+                    scheduleId = id,
+                    action = "run",
+                ) ?: (404 to "找不到这个定时任务")
             }
             if (status >= 300) {
                 call.respondError(status, result.toString())
@@ -488,7 +560,11 @@ private fun buildPairingBootstrap(
     )
 }
 
-internal val UNTRUSTED_SURFACES = setOf(
+internal fun PairedDevice.isTrustedApprovalSurface(surface: String?): Boolean =
+    trustedApprovalSurface && platform.trim().lowercase() in CloudGatewayState.NATIVE_PLATFORMS &&
+        surface !in UNTRUSTED_SURFACES
+
+private val UNTRUSTED_SURFACES = setOf(
     "lockscreen",
     "notification",
     "banner",

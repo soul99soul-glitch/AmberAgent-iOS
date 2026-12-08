@@ -69,6 +69,7 @@ fun main(args: Array<String>) {
                 kernel.conversationTagger.closeAndJoin()
                 telegramChannel?.stop()
                 feishuChannel?.stop()
+                kernel.gatewayState.close()
             }
         }
     )

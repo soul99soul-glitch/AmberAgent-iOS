@@ -27,12 +27,12 @@ class CloudPolishGuardsTest {
             modelClientProvider = {
                 CloudModelClient { _, _ ->
                     calls += 1
-                    throw IllegalStateException("upstream failed for secret=sk-test-12345")
+                    throw IllegalStateException("upstream failed for 老板 secret=sk-test-12345")
                 }
             },
             memoryModeProvider = { ConversationMemoryMode.ENABLED },
             clockMs = { 1_700_000_000_000L },
-            onExtractionError = { convId, errorType -> errors += convId to errorType },
+            onDiagnosticError = { kind, detail -> errors += kind to detail },
         )
         try {
             assertTrue(extractor.enqueue("conv-1", "提醒我明天下午三点给老板发合同", "好的，我记下了"))
@@ -41,8 +41,8 @@ class CloudPolishGuardsTest {
 
             assertEquals(2, calls, "异常后消费者循环必须继续处理后续消息")
             assertEquals(2, errors.size)
-            assertEquals("conv-1" to "IllegalStateException", errors[0])
-            assertEquals("conv-2" to "IllegalStateException", errors[1])
+            assertEquals("commitment_extractor_error" to "conv=conv-1, error=IllegalStateException", errors[0])
+            assertEquals("commitment_extractor_error" to "conv=conv-2, error=IllegalStateException", errors[1])
             assertFalse(errors.any { it.second.contains("sk-test-12345") || it.second.contains("老板") })
         } finally {
             extractor.close()

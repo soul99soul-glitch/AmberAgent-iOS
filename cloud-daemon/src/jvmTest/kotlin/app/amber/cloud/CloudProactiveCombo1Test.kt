@@ -843,6 +843,7 @@ class CloudProactiveCombo1Test {
         try {
             val ios = pairIosWithPush(kernel1)
             val device = kernel1.gatewayState.findDeviceById(ios.deviceId)!!
+            kernel1.memoryStore.upsertMemory("Q2/Q5 背屏专项：会前确认 AI应用卡日会接口联调结论")
             // Two duplicate calendar copies for the same meeting start (different spacing & slightly different endMs)
             val snapshotJson = """
                 {
@@ -884,6 +885,427 @@ class CloudProactiveCombo1Test {
             assertEquals(1, proactiveEvents.size, "即使 L1 缓存重建，同一场会议也只应保留一张会前准备卡")
         } finally {
             closeKernel(kernel2)
+        }
+    }
+
+    @Test
+    fun `P0-C routine skipped empty memory dropped short token ai filtered expiry propagated and stale calendar skipped`() = runBlocking {
+        val dir = Files.createTempDirectory("proactive-p0c-acceptance").toFile()
+        val l2CallCount = AtomicInteger(0)
+        val seenL2SystemPrompts = CopyOnWriteArrayList<String>()
+        val model = CloudModelClient { messages, _ ->
+            if (messages.any { it.toText().contains("<untrusted_signal>") }) {
+                l2CallCount.incrementAndGet()
+                seenL2SystemPrompts.add(messages.first().toText())
+            }
+            UIMessage.assistant(
+                """{"noteworthy":true,"urgency":4,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"1. 核对 VENICE 终版签署清单与上线时间"}"""
+            )
+        }
+        val nowMs = epochMsAt(2026, 12, 5, 14, 0)
+        val startMs = nowMs + 20 * 60_000L
+        val endMs = startMs + 60 * 60_000L
+        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "p0c-acceptance")
+        try {
+            val ios = pairIosWithPush(kernel)
+            val device = kernel.gatewayState.findDeviceById(ios.deviceId)!!
+
+            // ① routine=true inside 15-30m window -> 0 signals, 0 L2 calls
+            val routineSnapshot = """
+                {
+                  "capturedAtEpochMs": ${nowMs - 60_000L},
+                  "ttlSeconds": 86400,
+                  "domains": {
+                    "calendarUpcoming": {
+                      "items": [
+                        {"title": "Q2/Q5 背屏 AI 应用卡日会", "startMs": $startMs, "endMs": $endMs, "allDay": false, "routine": true}
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+            assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                kernel.gatewayState.deviceContextStore.putRawJson(device, routineSnapshot.toByteArray(), nowMs)
+            )
+            assertTrue(kernel.deviceContextPrepTriggerSource.pollAll(nowMs).isEmpty())
+            assertTrue(kernel.runProactiveCycle(nowOverrideMs = nowMs).isEmpty())
+            assertEquals(0, l2CallCount.get())
+
+            // ② non-routine event without relevant memory -> Track 1 single-line deterministic reminder (skipL2=true, 0 L2 calls, active)
+            val noMemSnapshot = """
+                {
+                  "capturedAtEpochMs": ${nowMs - 30_000L},
+                  "ttlSeconds": 86400,
+                  "domains": {
+                    "calendarUpcoming": {
+                      "items": [
+                        {"title": "临时架构评审会", "startMs": $startMs, "endMs": $endMs, "allDay": false, "routine": false}
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+            assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                kernel.gatewayState.deviceContextStore.putRawJson(device, noMemSnapshot.toByteArray(), nowMs)
+            )
+            val noMemSignals = kernel.deviceContextPrepTriggerSource.pollAll(nowMs)
+            assertEquals(1, noMemSignals.size)
+            val noMemSignal = assertIs<ProactiveTriggerSignal.UpcomingEventPrepSignal>(noMemSignals.single())
+            assertTrue(noMemSignal.recalledMemories.isEmpty())
+            val noMemCycle = kernel.runProactiveCycle(nowOverrideMs = nowMs)
+            assertEquals(1, noMemCycle.size)
+            val noMemPushed = assertIs<ProactiveRunResult.PushedAtL3>(noMemCycle.single())
+            assertTrue(noMemPushed.l1Delta.skipL2)
+            assertFalse(noMemPushed.restraintVerdict.silentDelivery, "非例会无记忆轻提醒应走轨道一 active 推送")
+            assertEquals(0, l2CallCount.get(), "无记忆轻提醒严禁调用 L2 编造模板")
+
+            // ③ Title "Q2/Q5 背屏 AI 应用卡日会" with memory matching only 2-char token "ai" -> treated as no memory (0 L2 calls)
+            kernel.memoryStore.upsertMemory("我平时习惯用 AI 工具整理读书笔记", pinned = true)
+            val shortAiSnapshot = """
+                {
+                  "capturedAtEpochMs": ${nowMs - 20_000L},
+                  "ttlSeconds": 86400,
+                  "domains": {
+                    "calendarUpcoming": {
+                      "items": [
+                        {"title": "Q2/Q5 背屏 AI 应用卡日会", "startMs": $startMs, "endMs": $endMs, "allDay": false, "routine": false}
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+            assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                kernel.gatewayState.deviceContextStore.putRawJson(device, shortAiSnapshot.toByteArray(), nowMs)
+            )
+            val shortAiSignals = kernel.deviceContextPrepTriggerSource.pollAll(nowMs)
+            assertEquals(1, shortAiSignals.size)
+            val shortAiSignal = assertIs<ProactiveTriggerSignal.UpcomingEventPrepSignal>(shortAiSignals.single())
+            assertTrue(shortAiSignal.recalledMemories.isEmpty(), "仅命中 2 字词 ai 时必须按没有记忆处理")
+            val shortAiCycle = kernel.runProactiveCycle(nowOverrideMs = nowMs)
+            val shortAiPushed = assertIs<ProactiveRunResult.PushedAtL3>(shortAiCycle.single())
+            assertTrue(shortAiPushed.l1Delta.skipL2)
+            assertEquals(0, l2CallCount.get())
+
+            // ④ Non-routine event WITH relevant memory -> pushed, proactive.expiresAtMs == endMs + 30min, L2 prompt has no hardcoded 4/4
+            // Reset daily prep category budget by testing on next day or fresh gate so ④ isn't capped by ②+③
+            val nextDayNow = nowMs + 86_400_000L
+            val nextDayStart = nextDayNow + 20 * 60_000L
+            val nextDayEnd = nextDayStart + 60 * 60_000L
+            kernel.memoryStore.upsertMemory("VENICE 终版确认需要核对签署清单与上线时间")
+            val relevantSnapshot = """
+                {
+                  "capturedAtEpochMs": ${nextDayNow - 10_000L},
+                  "ttlSeconds": 86400,
+                  "domains": {
+                    "calendarUpcoming": {
+                      "items": [
+                        {"title": "VENICE 终版确认", "startMs": $nextDayStart, "endMs": $nextDayEnd, "allDay": false, "routine": false}
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+            assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                kernel.gatewayState.deviceContextStore.putRawJson(device, relevantSnapshot.toByteArray(), nextDayNow)
+            )
+            val relevantCycle = kernel.runProactiveCycle(nowOverrideMs = nextDayNow)
+            val pushed = assertIs<ProactiveRunResult.PushedAtL3>(relevantCycle.single())
+            assertEquals(nextDayEnd + 30 * 60_000L, pushed.l1Delta.expiresAtEpochMs)
+            assertEquals(1, l2CallCount.get())
+            val l2SystemPrompt = seenL2SystemPrompts.single()
+            assertFalse(l2SystemPrompt.contains("urgency = 4"), "会前 L2 提示词不得写死 urgency = 4")
+            assertFalse(l2SystemPrompt.contains("importance = 4"), "会前 L2 提示词不得写死 importance = 4")
+            assertTrue(l2SystemPrompt.contains("noteworthy=false"))
+            val storedEvent = kernel.orchestrationStore.dialogue.findEvent("proactive:${pushed.l1Delta.signalId}")
+            assertNotNull(storedEvent)
+            assertEquals(nextDayEnd + 30 * 60_000L, storedEvent.proactive?.expiresAtMs)
+
+            // Morning briefing sets proactive.expiresAtMs to same-day 22:00 in zoneId
+            val briefTimeMs = epochMsAt(2026, 12, 6, 8, 30)
+            val briefSignal = ProactiveTriggerSignal.ClockCronSignal(
+                signalId = "brief_2026-12-06",
+                scheduleName = "morning_briefing",
+                dateString = "2026-12-06",
+                timestampEpochMs = briefTimeMs,
+            )
+            val briefRes = assertIs<ProactiveRunResult.PushedAtL3>(
+                kernel.triggerProactiveSignal(briefSignal, nowOverrideMs = briefTimeMs)
+            )
+            val expectedBriefExpiry = epochMsAt(2026, 12, 6, 22, 0)
+            assertEquals(expectedBriefExpiry, briefRes.l1Delta.expiresAtEpochMs)
+            val storedBrief = kernel.orchestrationStore.dialogue.findEvent("proactive:${briefSignal.signalId}")
+            assertEquals(expectedBriefExpiry, storedBrief?.proactive?.expiresAtMs)
+
+            // ⑤ Last calendar upload was 25h ago, followed only by heartbeats -> snapshot active, calendar prep signals == 0
+            val futureCheckAt = epochMsAt(2026, 12, 8, 8, 45)
+            val calUploadAt = futureCheckAt - 25 * 3_600_000L
+            val futureStartMs = futureCheckAt + 20 * 60_000L
+            val futureEndMs = futureStartMs + 60 * 60_000L
+            val initialCalPayload = """
+                {
+                  "capturedAtEpochMs": $calUploadAt,
+                  "ttlSeconds": 86400,
+                  "domains": {
+                    "calendarUpcoming": {
+                      "items": [
+                        {"title": "VENICE 终版确认", "startMs": $futureStartMs, "endMs": $futureEndMs, "allDay": false}
+                      ]
+                    }
+                  }
+                }
+            """.trimIndent()
+            assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                kernel.gatewayState.deviceContextStore.putRawJson(device, initialCalPayload.toByteArray(), calUploadAt)
+            )
+            // Heartbeat at +10h and +20h keeps snapshot alive past 24h without refreshing calendarUpcoming.capturedAtEpochMs
+            for (offsetHours in listOf(10L, 20L)) {
+                val hbAt = calUploadAt + offsetHours * 3_600_000L
+                val hbPayload = """{"capturedAtEpochMs":$hbAt,"ttlSeconds":86400,"foregroundState":"active"}"""
+                val hbRes = assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                    kernel.gatewayState.deviceContextStore.putRawJson(device, hbPayload.toByteArray(), hbAt)
+                )
+                assertEquals(calUploadAt, hbRes.snapshot.domains.calendarUpcoming?.capturedAtEpochMs)
+            }
+            assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.ReadResult.Active>(
+                kernel.gatewayState.deviceContextStore.read(ios.deviceId, futureCheckAt)
+            )
+            val stalePrepSignals = kernel.deviceContextPrepTriggerSource.pollAll(futureCheckAt)
+                .filterIsInstance<ProactiveTriggerSignal.UpcomingEventPrepSignal>()
+            assertTrue(stalePrepSignals.isEmpty(), "日历域超过 24 小时未重新上传时，心跳续命不得产出新的会前信号")
+            assertTrue(kernel.dailyPulseTriggerSource.pollAll(futureCheckAt).isEmpty(), "晨报也不得由过期日历触发")
+            val refreshedCalPayload = initialCalPayload.replace("\"capturedAtEpochMs\": $calUploadAt", "\"capturedAtEpochMs\": $futureCheckAt")
+            assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                kernel.gatewayState.deviceContextStore.putRawJson(device, refreshedCalPayload.toByteArray(), futureCheckAt)
+            )
+            val refreshedPulse = assertIs<ProactiveTriggerSignal.ClockCronSignal>(
+                kernel.dailyPulseTriggerSource.pollAll(futureCheckAt).single()
+            )
+            assertEquals("VENICE 终版确认", refreshedPulse.calendarEvents.single().summary)
+
+            // ⑦ Legacy ProactiveEventMeta JSON without expiresAtMs deserializes cleanly
+            val legacyMeta = json.decodeFromString<app.amber.cloud.orchestration.ProactiveEventMeta>(
+                """{"signalId":"sig-old","topicKey":"prep:event:old","category":"EXTERNAL_SENSOR","title":"旧会前卡"}"""
+            )
+            assertEquals("sig-old", legacyMeta.signalId)
+            assertEquals(null, legacyMeta.expiresAtMs)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `P1-C3 series topicKey important routine override per-occurrence triggers and series mute`(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("proactive-p1c3-series").toFile()
+        val model = CloudModelClient { _, _ ->
+            UIMessage.assistant(
+                """{"noteworthy":true,"urgency":4,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"1. 核对本周架构评审待决项"}"""
+            )
+        }
+        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "p1c3-series-secret")
+        try {
+            val ios = pairIosWithPush(kernel)
+            val device = kernel.gatewayState.findDeviceById(ios.deviceId)!!
+            kernel.memoryStore.upsertMemory("架构评审例会待决项：确认网关重试策略与限流阈值")
+
+            val day1Now = epochMsAt(2026, 12, 5, 14, 0)
+            val day1Start = day1Now + 20 * 60_000L
+            val day1End = day1Start + 60 * 60_000L
+            val day2Now = epochMsAt(2026, 12, 6, 14, 0)
+            val day2Start = day2Now + 20 * 60_000L
+            val day2End = day2Start + 60 * 60_000L
+            val seriesKey = "a1b2c3d4e5f60718"
+
+            fun uploadCalendar(capturedAt: Long, itemsJson: String) {
+                val payload = """
+                    {
+                      "capturedAtEpochMs": $capturedAt,
+                      "ttlSeconds": 86400,
+                      "domains": {
+                        "calendarUpcoming": {
+                          "items": [$itemsJson]
+                        }
+                      }
+                    }
+                """.trimIndent()
+                assertIs<app.amber.cloud.gateway.DeviceContextSnapshotStore.PutResult.Stored>(
+                    kernel.gatewayState.deviceContextStore.putRawJson(device, payload.toByteArray(), capturedAt)
+                )
+            }
+
+            // ④ routine without important -> 0 signals
+            uploadCalendar(
+                day1Now,
+                """{"title":"架构评审例会","startMs":$day1Start,"endMs":$day1End,"allDay":false,"routine":true,"seriesKey":"$seriesKey"}""",
+            )
+            assertTrue(kernel.deviceContextPrepTriggerSource.pollAll(day1Now).isEmpty())
+
+            // ② routine + important with relevant memory -> 1 signal with topicKey = prep:event:s:<seriesKey>
+            // ⑤ one-off meeting without seriesKey -> topicKey = prep:event:<sig>
+            uploadCalendar(
+                day1Now,
+                """
+                {"title":"架构评审例会","startMs":$day1Start,"endMs":$day1End,"allDay":false,"routine":true,"seriesKey":"$seriesKey","important":true},
+                {"title":"架构评审一次性加场","startMs":$day1Start,"endMs":$day1End,"allDay":false,"routine":false}
+                """.trimIndent(),
+            )
+            val day1Signals = kernel.deviceContextPrepTriggerSource.pollAll(day1Now)
+                .filterIsInstance<ProactiveTriggerSignal.UpcomingEventPrepSignal>()
+            assertEquals(2, day1Signals.size)
+            val seriesSigDay1 = day1Signals.single { it.eventTitle == "架构评审例会" }
+            val oneOffSig = day1Signals.single { it.eventTitle == "架构评审一次性加场" }
+            assertEquals("prep:event:s:$seriesKey", seriesSigDay1.topicKey)
+            assertEquals("prep:event:${oneOffSig.eventSignature}", oneOffSig.topicKey)
+
+            // ⑥ Same series triggers once per occurrence (Day 1 pushes, Day 2 also pushes when not muted)
+            uploadCalendar(
+                day1Now,
+                """{"title":"架构评审例会","startMs":$day1Start,"endMs":$day1End,"allDay":false,"routine":true,"seriesKey":"$seriesKey","important":true}""",
+            )
+            val day1Cycle = kernel.runProactiveCycle(nowOverrideMs = day1Now)
+            val day1Pushed = assertIs<ProactiveRunResult.PushedAtL3>(day1Cycle.single())
+            assertEquals("prep:event:s:$seriesKey", day1Pushed.l1Delta.topicKey)
+
+            uploadCalendar(
+                day2Now,
+                """{"title":"架构评审例会","startMs":$day2Start,"endMs":$day2End,"allDay":false,"routine":true,"seriesKey":"$seriesKey","important":true}""",
+            )
+            val seriesSigDay2 = kernel.deviceContextPrepTriggerSource.pollAll(day2Now)
+                .filterIsInstance<ProactiveTriggerSignal.UpcomingEventPrepSignal>().single()
+            assertEquals("prep:event:s:$seriesKey", seriesSigDay2.topicKey)
+            assertTrue(seriesSigDay2.signalId != seriesSigDay1.signalId, "同一系列不同场次 signalId 必须不同")
+            val day2Cycle = kernel.runProactiveCycle(nowOverrideMs = day2Now)
+            assertIs<ProactiveRunResult.PushedAtL3>(day2Cycle.single())
+
+            // ③ After mute_topic on the series topicKey, Day 3 is blocked at restraint gate (DeferredByBudget)
+            val day3Now = epochMsAt(2026, 12, 7, 14, 0)
+            val day3Start = day3Now + 20 * 60_000L
+            val day3End = day3Start + 60 * 60_000L
+            kernel.proactiveEngine.restraintGate.applyFeedback(
+                signalId = seriesSigDay2.signalId,
+                topicKey = seriesSigDay2.topicKey,
+                action = app.amber.cloud.proactive.ProactiveFeedbackAction.MUTE_TOPIC,
+                nowEpochMs = day2Now + 60_000L,
+            )
+            uploadCalendar(
+                day3Now,
+                """{"title":"架构评审例会","startMs":$day3Start,"endMs":$day3End,"allDay":false,"routine":true,"seriesKey":"$seriesKey","important":true}""",
+            )
+            val day3Cycle = kernel.runProactiveCycle(nowOverrideMs = day3Now)
+            val suppressed = assertIs<ProactiveRunResult.SuppressedAtGate>(day3Cycle.single())
+            assertIs<RestraintVerdict.DeferredByBudget>(suppressed.restraintVerdict)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `P1-C5 three prep signals cap at two and PATCH dailyMaxNotifications validates bounds and silences at zero`(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("proactive-p1c5-combo").toFile()
+        val model = CloudModelClient { _, _ ->
+            UIMessage.assistant(
+                """{"noteworthy":true,"urgency":5,"importance":5,"actionable":true,"recommended_channel":"im_direct","summary":"1. 核对关键评审事项"}"""
+            )
+        }
+        val nowMs = epochMsAt(2026, 12, 5, 14, 0)
+        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "p1c5-combo-secret", clockMs = { nowMs })
+        try {
+            val ios = pairIosWithPush(kernel)
+            val device = kernel.gatewayState.findDeviceById(ios.deviceId)!!
+            kernel.memoryStore.upsertMemory("核心评审会议需要核对上线指标与风险清单")
+
+            val start1 = nowMs + 20 * 60_000L
+            val end1 = start1 + 30 * 60_000L
+            val start2 = nowMs + 22 * 60_000L
+            val end2 = start2 + 30 * 60_000L
+            val start3 = nowMs + 24 * 60_000L
+            val end3 = start3 + 30 * 60_000L
+
+            // ① Same day 3 memory-backed prep signals -> first 2 push, 3rd DeferredByBudget
+            val prep1 = ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                signalId = "prep_ev_c5_1",
+                eventSignature = "sig_c5_1",
+                eventTitle = "核心评审会议 A",
+                startMs = start1,
+                endMs = end1,
+                minutesUntilStart = 20,
+                recalledMemories = listOf("核心评审会议需要核对上线指标与风险清单"),
+                timestampEpochMs = nowMs,
+            )
+            val prep2 = ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                signalId = "prep_ev_c5_2",
+                eventSignature = "sig_c5_2",
+                eventTitle = "核心评审会议 B",
+                startMs = start2,
+                endMs = end2,
+                minutesUntilStart = 22,
+                recalledMemories = listOf("核心评审会议需要核对上线指标与风险清单"),
+                timestampEpochMs = nowMs + 1_000L,
+            )
+            val prep3 = ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                signalId = "prep_ev_c5_3",
+                eventSignature = "sig_c5_3",
+                eventTitle = "核心评审会议 C",
+                startMs = start3,
+                endMs = end3,
+                minutesUntilStart = 24,
+                recalledMemories = listOf("核心评审会议需要核对上线指标与风险清单"),
+                timestampEpochMs = nowMs + 2_000L,
+            )
+            assertIs<ProactiveRunResult.PushedAtL3>(kernel.triggerProactiveSignal(prep1, nowOverrideMs = nowMs))
+            assertIs<ProactiveRunResult.PushedAtL3>(kernel.triggerProactiveSignal(prep2, nowOverrideMs = nowMs + 1_000L))
+            val third = assertIs<ProactiveRunResult.SuppressedAtGate>(kernel.triggerProactiveSignal(prep3, nowOverrideMs = nowMs + 2_000L))
+            assertIs<RestraintVerdict.DeferredByBudget>(third.restraintVerdict)
+
+            // ⑤ PATCH /v2/proactive/restraint validates dailyMaxNotifications bounds (-1 and 21 -> 400; 0 -> silences all)
+            testApplication {
+                application { configureCloudGateway(kernel.gatewayState, agentApi = AgentCentricApi(kernel)) }
+
+                val summary0 = json.parseToJsonElement(
+                    client.get("/v2/proactive/summary") { bearerAuth(ios.token) }.bodyAsText()
+                ).jsonObject["restraint"]!!.jsonObject
+                assertEquals(3, summary0["dailyMaxNotifications"]!!.jsonPrimitive.int)
+                assertEquals(2, summary0["notificationsToday"]!!.jsonPrimitive.int)
+
+                for (bad in listOf("""{"dailyMaxNotifications":-1}""", """{"dailyMaxNotifications":21}""", """{"dailyMaxNotifications":"0"}""")) {
+                    assertEquals(
+                        400,
+                        client.patch("/v2/proactive/restraint") {
+                            bearerAuth(ios.token)
+                            contentType(ContentType.Application.Json)
+                            setBody(bad)
+                        }.status.value,
+                        "Expected 400 for $bad",
+                    )
+                }
+
+                val patchZero = client.patch("/v2/proactive/restraint") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"dailyMaxNotifications":0}""")
+                }
+                assertEquals(200, patchZero.status.value)
+                val updatedRestraint = json.parseToJsonElement(patchZero.bodyAsText()).jsonObject["restraint"]!!.jsonObject
+                assertEquals(0, updatedRestraint["dailyMaxNotifications"]!!.jsonPrimitive.int)
+            }
+
+            // With dailyMaxNotifications = 0, a tier-3 signal still pushes silently
+            val tier3Signal = ProactiveTriggerSignal.EdgeNodeSensorSignal(
+                signalId = "edge_c5_silent",
+                nodeId = device.id,
+                eventKind = "agent_session_ended",
+                deduplicationKey = "edge_c5_silent_key",
+                summaryText = "构建完成",
+                timestampEpochMs = nowMs + 5_000L,
+            )
+            val pushedSilent = assertIs<ProactiveRunResult.PushedAtL3>(
+                kernel.triggerProactiveSignal(tier3Signal, nowOverrideMs = nowMs + 5_000L)
+            )
+            assertTrue(pushedSilent.restraintVerdict.silentDelivery, "dailyMaxNotifications=0 时 tier-3 必须静默贴墙")
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
         }
     }
 }

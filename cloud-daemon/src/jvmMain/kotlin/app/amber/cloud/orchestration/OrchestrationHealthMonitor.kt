@@ -145,6 +145,7 @@ internal class OrchestrationHealthMonitor(
             }
 
             if (item.state == WorkItemState.WORKING) {
+                if (kernel.gatewayState?.deviceToolMailbox?.isWorkerAwaitingMacTask(item.workItemId) == true) continue
                 if (kernel.config.isExemptLongRunningTool(item.activeToolName)) {
                     val toolElapsed = nowEpochMs - (item.activeToolStartedAtMs ?: item.lastActivityAtMs)
                     if (toolElapsed < kernel.config.longToolExemptionMs) {

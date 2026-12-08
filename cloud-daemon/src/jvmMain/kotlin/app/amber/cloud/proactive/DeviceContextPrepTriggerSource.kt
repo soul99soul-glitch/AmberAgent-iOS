@@ -17,6 +17,7 @@ class DeviceContextPrepTriggerSource(
     private val deviceContextStore: DeviceContextSnapshotStore,
     private val memoryStore: CloudMemoryStore,
     private val pairedDevicesProvider: () -> List<PairedDevice>,
+    private val l1Filter: L1DeterministicFilter,
     private val zoneIdProvider: () -> ZoneId = { ZoneId.of("Asia/Shanghai") },
 ) : TriggerSource {
 
@@ -39,36 +40,77 @@ class DeviceContextPrepTriggerSource(
 
         for (snap in snapshots) {
             val deviceLabel = snap.deviceName.ifBlank { snap.deviceId }
+            val freshItems = snap.freshCalendarItems(nowEpochMs)
+            val nonAllDayItems = freshItems.filter { !it.allDay }
 
-            // 1. 会前 15–30 分钟临近日程（非全天）
-            val calendarItems = snap.domains.calendarUpcoming?.items.orEmpty()
-            for (item in calendarItems) {
-                if (item.allDay) continue
+            // 1. 会前 15–30 分钟临近日程（非全天、非无实质变更的常规周期例会、日历域 24h 内新鲜）
+            for (item in nonAllDayItems) {
                 val deltaMs = item.startMs - nowEpochMs
                 if (deltaMs < UPCOMING_WINDOW_MIN_MS || deltaMs > UPCOMING_WINDOW_MAX_MS) continue
+                val conflictPeers = nonAllDayItems.filter { other ->
+                    other !== item &&
+                        !(item.routine && other.routine) &&
+                        item.startMs < other.endMs &&
+                        other.startMs < item.endMs
+                }
+                val conflictSig = conflictPeers
+                    .map { "${it.title.trim().lowercase()}@${it.startMs}-${it.endMs}" }
+                    .sorted()
+                    .takeIf { it.isNotEmpty() }
+                    ?.joinToString(";")
                 val normalizedTitle = item.title.trim().replace(WHITESPACE_REGEX, " ").lowercase()
                 val sig = L1DeterministicFilter.sha256Hex(
                     "$normalizedTitle|${item.startMs}"
                 ).take(24)
                 if (!seenEventSignatures.add(sig)) continue
 
-                val recalled = memoryStore.recallForPrompt(query = item.title, limit = 5, requireMatch = true)
-                    .map { it.content }
-                    .distinct()
-                val minutesUntil = (deltaMs.toDouble() / 60_000.0).roundToInt().coerceIn(15, 30)
-                signals.add(
-                    ProactiveTriggerSignal.UpcomingEventPrepSignal(
-                        signalId = "prep_ev_$sig",
-                        eventSignature = sig,
-                        eventTitle = item.title,
-                        startMs = item.startMs,
-                        endMs = item.endMs,
-                        minutesUntilStart = minutesUntil,
-                        deviceName = deviceLabel,
-                        recalledMemories = recalled,
-                        timestampEpochMs = nowEpochMs,
-                    )
+                val queryTerms = tokenizeQueryTerms(
+                    listOfNotNull(item.title, item.notesSummary).joinToString(" ")
                 )
+                val matchedRecords = if (queryTerms.isEmpty()) {
+                    emptyList()
+                } else {
+                    memoryStore.listMemories()
+                        .asSequence()
+                        .filter { isRelevantMemory(it.content, queryTerms) }
+                        .sortedWith(
+                            compareByDescending<app.amber.core.memory.model.MemoryRecord> { it.pinned }
+                                .thenByDescending { record -> queryTerms.count { term -> record.content.lowercase().contains(term) } }
+                                .thenByDescending { it.updatedAt }
+                        )
+                        .distinctBy { it.content }
+                        .take(5)
+                        .toList()
+                }
+                val recalled = matchedRecords.map { it.content }
+                val memoryMaterialSig = matchedRecords
+                    .sortedBy { it.id }
+                    .joinToString(",") { "${it.id}:${it.updatedAt}" }
+                val minutesUntil = (deltaMs.toDouble() / 60_000.0).roundToInt().coerceIn(15, 30)
+                val seriesKey = item.seriesKey ?: if (item.routine) {
+                    L1DeterministicFilter.sha256Hex(normalizedTitle).take(24)
+                } else null
+                val topicKey = seriesKey?.let { "prep:event:s:$it" } ?: "prep:event:$sig"
+                val signal = ProactiveTriggerSignal.UpcomingEventPrepSignal(
+                    signalId = "prep_ev_$sig",
+                    eventSignature = sig,
+                    eventTitle = item.title,
+                    startMs = item.startMs,
+                    endMs = item.endMs,
+                    minutesUntilStart = minutesUntil,
+                    deviceName = deviceLabel,
+                    recalledMemories = recalled,
+                    topicKey = topicKey,
+                    timestampEpochMs = nowEpochMs,
+                    seriesKey = seriesKey,
+                    isRoutine = item.routine,
+                    isImportant = item.important,
+                    location = item.location,
+                    notesSummary = item.notesSummary,
+                    memoryMaterialSignature = memoryMaterialSig,
+                    conflictSignature = conflictSig,
+                )
+                if (l1Filter.shouldPrepareRoutineEvent(signal, zoneIdProvider())) signals.add(signal)
             }
 
             // 2. 延期超过 24 小时的待办提醒
@@ -112,5 +154,53 @@ class DeviceContextPrepTriggerSource(
         const val UPCOMING_WINDOW_MAX_MS = 30 * 60_000L
         const val OVERDUE_THRESHOLD_MS = 24 * 60 * 60 * 1000L
         private val WHITESPACE_REGEX = Regex("\\s+")
+        private val ASCII_TOKEN_REGEX = Regex("[a-z0-9]+(?:[._-][a-z0-9]+)*")
+        private val CJK_RUN_REGEX = Regex("[\\u4E00-\\u9FFF\\u3400-\\u4DBF]+")
+        private val GENERIC_MEETING_BIGRAMS = setOf(
+            "会议", "例会", "周会", "日会", "站会", "讨论", "同步", "日程", "提醒",
+            "安排", "预占", "内容", "专项", "准备", "时间", "沟通", "每周", "每日",
+        )
+
+        /**
+         * 中英文混合分词：ASCII 词元（len ≥ 2）+ CJK 连续汉字 2-gram（剔除纯例会泛词）。
+         */
+        internal fun tokenizeQueryTerms(query: String): List<String> {
+            val lowered = query.lowercase()
+            val out = LinkedHashSet<String>()
+            for (match in ASCII_TOKEN_REGEX.findAll(lowered)) {
+                val token = match.value
+                if (token.length >= 2) {
+                    out.add(token)
+                }
+            }
+            for (match in CJK_RUN_REGEX.findAll(lowered)) {
+                val run = match.value
+                if (run.length < 2) continue
+                for (i in 0 until run.length - 1) {
+                    val bigram = run.substring(i, i + 2)
+                    if (bigram !in GENERIC_MEETING_BIGRAMS) {
+                        out.add(bigram)
+                    }
+                }
+            }
+            return out.toList()
+        }
+
+        private fun isCjkToken(term: String): Boolean =
+            term.isNotEmpty() && term.all { ch -> ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF' }
+
+        internal fun isRelevantMemory(content: String, queryTerms: List<String>): Boolean {
+            if (queryTerms.isEmpty()) return false
+            val lowered = content.lowercase()
+            var matchedDistinct = 0
+            for (term in queryTerms) {
+                if (lowered.contains(term)) {
+                    if (!isCjkToken(term) && term.length >= 3) return true
+                    matchedDistinct++
+                    if (matchedDistinct >= 2) return true
+                }
+            }
+            return matchedDistinct == 1 && queryTerms.size == 1 && isCjkToken(queryTerms[0])
+        }
     }
 }

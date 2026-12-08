@@ -183,7 +183,9 @@ internal class OrchestrationSessionInspector(
                     if (toolElapsed >= kernel.config.longToolExemptionMs) {
                         findings.add("tool_overtime")
                     }
-                } else if (nowEpochMs - workItem.lastActivityAtMs >= kernel.config.runningQuietNudgeMs) {
+                } else if (nowEpochMs - workItem.lastActivityAtMs >= kernel.config.runningQuietNudgeMs &&
+                    kernel.gatewayState?.deviceToolMailbox?.isWorkerAwaitingMacTask(workItem.workItemId) != true
+                ) {
                     findings.add("running_quiet")
                 }
             }

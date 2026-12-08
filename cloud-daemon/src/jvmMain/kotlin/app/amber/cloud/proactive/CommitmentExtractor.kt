@@ -50,7 +50,7 @@ class CommitmentExtractor(
     queueCapacity: Int = DEFAULT_QUEUE_CAPACITY,
     private val onOptionalReaction: (suspend (conversationId: String, anchorEventId: String, userText: String, assistantText: String, emoji: String) -> Unit)? = null,
     private val openLoopScorer: OpenLoopScorer? = null,
-    private val onExtractionError: ((conversationId: String, errorType: String) -> Unit)? = null,
+    private val onDiagnosticError: (kind: String, detail: String) -> Unit = { _, _ -> },
 ) : Closeable {
 
     private sealed interface QueueCommand {
@@ -106,9 +106,14 @@ class CommitmentExtractor(
                         processTurn(cmd)
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (e: Exception) {
-                        // 后台异步抽取异常不得影响主对话或中断消费循环，但保留脱敏错误类型回调以便诊断
-                        runCatching { onExtractionError?.invoke(cmd.conversationId, e::class.simpleName ?: "Exception") }
+                    } catch (t: Throwable) {
+                        // 后台异步抽取异常不得影响主对话或中断消费循环，但需落盘诊断事件
+                        runCatching {
+                            onDiagnosticError(
+                                "commitment_extractor_error",
+                                "conv=${cmd.conversationId}, error=${t::class.simpleName ?: "Exception"}",
+                            )
+                        }
                     } finally {
                         if (cmd.scoreOnly) scoreOnlyPending.set(false)
                     }
@@ -295,11 +300,11 @@ class CommitmentExtractor(
                 )
             }
         }
-        if (allowScore) {
+        if (allowScore && prepared != null) {
             val score = parsed.openLoop?.let {
                 runCatching { json.decodeFromJsonElement(OpenLoopScoreDto.serializer(), it) }.getOrNull()
             }
-            if (score != null) openLoopScorer.apply(prepared, score, turn.userText, turn.assistantText, turn.conversationId)
+            if (score != null) openLoopScorer?.apply(prepared, score, turn.userText, turn.assistantText, turn.conversationId)
         }
     }
 
@@ -342,7 +347,7 @@ class CommitmentExtractor(
         private const val MAX_INPUT_ASSISTANT_CHARS = 1_500
 
         private val DIRECT_REMINDER_OR_FOLLOWUP_REGEX = Regex(
-            pattern = """(提醒我|叫我|通知我|喊我|别忘了|不要忘|记得|待办|跟进|回访|确认一下|问一下|催一下|截止|交稿|汇报|复查|续费|到期|缴费|还款|打卡|\b(?:remind(?:\s+me)?|follow\s*up|check\s+back|don['’]t\s+forget|remember\s+to|deadline|due\s+(?:by|on|at|in|tomorrow|next)|todo|to-do|ping\s+me|notify\s+me)\b)""",
+            pattern = """(提醒我|叫我|通知我|喊我|别忘了|不要忘|(?<!不)记得|待办|跟进|回访|确认一下|问一下|催一下|截止|交稿|汇报|复查|续费|到期|缴费|还款|打卡|\b(?:remind(?:\s+me)?|follow\s*up|check\s+back|don['’]t\s+forget|remember\s+to|deadline|due\s+(?:by|on|at|in|tomorrow|next)|todo|to-do|ping\s+me|notify\s+me)\b)""",
             option = RegexOption.IGNORE_CASE,
         )
 

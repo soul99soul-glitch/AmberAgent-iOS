@@ -34,6 +34,7 @@ sealed class ProactiveRunResult {
         val restraintVerdict: RestraintVerdict.AllowedToPush,
         val card: OutboundCard,
         val receipt: OutboundReceipt?,
+        val durablyRecorded: Boolean? = null,
     ) : ProactiveRunResult()
 }
 
@@ -103,18 +104,29 @@ class ProactiveEngine(
         val nowMs = nowOverrideMs ?: clockMs()
         val results = mutableListOf<ProactiveRunResult>()
         for (source in registeredSources.toList()) {
-            val signals = source.pollAll(nowMs)
-            for (signal in signals) {
-                val result = source.processIfCurrent(signal) {
-                    val evaluated = processSignal(signal, targetChatId, channel, nowOverrideMs)
-                    val completed = completeResult(signal, evaluated)
-                    source.onResult(signal, completed, nowMs)
-                    completed
-                }
-                if (result != null) results.add(result)
-            }
+            results += pollSource(source, targetChatId, channel, nowMs, completeResult = completeResult)
         }
         return results
+    }
+
+    suspend fun pollSource(
+        source: TriggerSource,
+        targetChatId: String,
+        channel: ChannelConnector?,
+        nowMs: Long,
+        evaluationClock: () -> Long = { nowMs },
+        completeResult: suspend (ProactiveTriggerSignal, ProactiveRunResult) -> ProactiveRunResult,
+    ): List<ProactiveRunResult> = source.pollAll(nowMs).mapNotNull { signal ->
+        source.processIfCurrent(signal) {
+            val evaluatedAt = evaluationClock()
+            val evaluated = processSignal(signal, targetChatId, channel, evaluatedAt)
+            val completed = completeResult(signal, evaluated)
+            if (completed is ProactiveRunResult.PushedAtL3 && completed.durablyRecorded == false) {
+                completed.l1Delta.retryableDedupKey?.let(l1Filter::releaseRetryableDedupKey)
+            }
+            source.onResult(signal, completed, evaluatedAt)
+            completed
+        }
     }
 
     /**
@@ -134,7 +146,7 @@ class ProactiveEngine(
         }
 
         // Stage L1: 确定性零成本预筛
-        when (val outcome = l1Filter.evaluate(signal)) {
+        when (val outcome = l1Filter.evaluate(signal, zoneId = restraintGate.budgetConfig.zoneId)) {
             is L1Outcome.DroppedUnchanged -> {
                 l1Dropped.incrementAndGet()
                 return ProactiveRunResult.DroppedAtL1(outcome)
@@ -183,14 +195,18 @@ class ProactiveEngine(
                     urgency = l1.urgency,
                     userRequested = l1.userRequested,
                     signalId = l1.signalId,
+                    allowMorningBuffer = l1.retryableDedupKey == null,
+                    preferActiveDelivery = l1.preferActiveDelivery,
                 )
 
                 return when (verdict) {
                     is RestraintVerdict.SuppressedQuietHours -> {
+                        l1.retryableDedupKey?.let(l1Filter::releaseRetryableDedupKey)
                         suppressedQuiet.incrementAndGet()
                         ProactiveRunResult.SuppressedAtGate(l1, l2Score, verdict)
                     }
                     is RestraintVerdict.DeferredByBudget -> {
+                        l1.retryableDedupKey?.let(l1Filter::releaseRetryableDedupKey)
                         deferredBudget.incrementAndGet()
                         ProactiveRunResult.SuppressedAtGate(l1, l2Score, verdict)
                     }

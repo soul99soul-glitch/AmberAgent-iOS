@@ -118,7 +118,7 @@ class ProactiveRunHistoryStore(
                     category = result.l1Delta.category,
                     topicKey = result.l1Delta.topicKey,
                     title = result.card.title,
-                    outcome = "pushed",
+                    outcome = if (result.durablyRecorded == false) "delivery_write_failed" else "pushed",
                     summary = result.l2Score?.summary ?: result.card.title,
                     timestampEpochMs = timestampEpochMs,
                 )

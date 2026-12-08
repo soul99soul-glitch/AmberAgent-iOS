@@ -82,7 +82,8 @@ class ApnsPushSender(
         val nowSec = nowMs / 1000L
         val interruptionLevel = resolveInterruptionLevel(payload)
         val isPassive = interruptionLevel == "passive"
-        val isBackground = payload.category == HANDOFF_WAKEUP_CATEGORY
+        val isBackground = payload.category == HANDOFF_WAKEUP_CATEGORY ||
+            payload.category == DEVICE_CALL_WAKEUP_CATEGORY
         val collapseId = resolveCollapseId(payload)
         val bodyJson = buildApnsPayloadJson(payload, interruptionLevel)
 
@@ -229,7 +230,11 @@ class ApnsPushSender(
     }
 
     private fun resolveCollapseId(payload: PushMessagePayload): String? {
-        val raw = payload.signalId?.trim()?.takeIf { it.isNotEmpty() }
+        val raw = payload.tag?.trim()?.takeIf { it.isNotEmpty() }
+            ?: payload.signalId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: payload.approvalId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: payload.handoffId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: payload.relayId?.trim()?.takeIf { it.isNotEmpty() }
             ?: payload.toolCallId?.trim()?.takeIf { it.isNotEmpty() }
             ?: return null
         return truncateUtf8Bytes(raw, MAX_COLLAPSE_ID_BYTES).takeIf { it.isNotEmpty() }
@@ -240,19 +245,31 @@ class ApnsPushSender(
             return compactJson.encodeToString(JsonObject.serializer(), buildJsonObject {
                 putJsonObject("aps") { put("content-available", 1) }
                 put("type", "handoff")
+                payload.roundtripId?.takeIf { it.isNotBlank() }?.let { put("roundtripId", it) }
+            })
+        }
+        if (payload.category == DEVICE_CALL_WAKEUP_CATEGORY) {
+            return compactJson.encodeToString(JsonObject.serializer(), buildJsonObject {
+                putJsonObject("aps") { put("content-available", 1) }
+                put("type", "device_call_wakeup")
+                payload.toolName?.takeIf { it.isNotBlank() }?.let { put("tool", it) }
+                payload.toolCallId?.takeIf { it.isNotBlank() }?.let { put("callId", it) }
             })
         }
         val isPassive = interruptionLevel == "passive"
+        val blockLockscreenAction = payload.highRisk && payload.type == "approval"
         val root = buildJsonObject {
             putJsonObject("aps") {
                 putJsonObject("alert") {
                     put("title", payload.title)
                     put("body", payload.body)
                 }
-                payload.category?.takeIf { it.isNotBlank() }?.let { cat ->
-                    put("category", cat)
-                    if (cat == PROACTIVE_CATEGORY) {
-                        put("thread-id", PROACTIVE_THREAD_ID)
+                if (!blockLockscreenAction) {
+                    payload.category?.takeIf { it.isNotBlank() }?.let { cat ->
+                        put("category", cat)
+                        if (cat == PROACTIVE_CATEGORY) {
+                            put("thread-id", PROACTIVE_THREAD_ID)
+                        }
                     }
                 }
                 put("interruption-level", interruptionLevel)
@@ -263,8 +280,16 @@ class ApnsPushSender(
             payload.deepLink?.takeIf { it.isNotBlank() }?.let { put("deepLink", it) }
             payload.signalId?.takeIf { it.isNotBlank() }?.let { put("signalId", it) }
             payload.sessionKey?.takeIf { it.isNotBlank() }?.let { put("sessionKey", it) }
-            payload.toolCallId?.takeIf { it.isNotBlank() }?.let { put("toolCallId", it) }
+            if (!blockLockscreenAction) {
+                payload.toolCallId?.takeIf { it.isNotBlank() }?.let { put("toolCallId", it) }
+            }
             payload.workItemId?.takeIf { it.isNotBlank() }?.let { put("workItemId", it) }
+            payload.approvalId?.takeIf { it.isNotBlank() }?.let { put("approvalId", it) }
+            payload.handoffId?.takeIf { it.isNotBlank() }?.let { put("handoffId", it) }
+            payload.handoffKind?.takeIf { it.isNotBlank() }?.let { put("handoffKind", it) }
+            payload.roundtripId?.takeIf { it.isNotBlank() }?.let { put("roundtripId", it) }
+            payload.relayId?.takeIf { it.isNotBlank() }?.let { put("relayId", it) }
+            payload.conversationId?.takeIf { it.isNotBlank() }?.let { put("conversationId", it) }
             if (payload.highRisk) {
                 put("highRisk", true)
             }
@@ -280,6 +305,7 @@ class ApnsPushSender(
         const val PRODUCTION_BASE_URL = "https://api.push.apple.com"
         const val PROACTIVE_CATEGORY = "amber.proactive.card"
         const val HANDOFF_WAKEUP_CATEGORY = "amber.handoff.wakeup"
+        const val DEVICE_CALL_WAKEUP_CATEGORY = "amber.device.call.wakeup"
         const val PROACTIVE_THREAD_ID = "amber.proactive"
         const val TOKEN_CACHE_TTL_MS = 50 * 60_000L
         const val REQUEST_TIMEOUT_MS = 8_000L

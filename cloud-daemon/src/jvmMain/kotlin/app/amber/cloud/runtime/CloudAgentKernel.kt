@@ -60,6 +60,8 @@ import app.amber.cloud.proactive.OpenLoopTurnAnchor
 import app.amber.cloud.proactive.ProactiveEngine
 import app.amber.cloud.proactive.ProactiveFeedbackAction
 import app.amber.cloud.proactive.ProactiveFilePersistence
+import app.amber.cloud.proactive.ProactiveFollowupStore
+import app.amber.cloud.proactive.ProactiveInsightCheckinSource
 import app.amber.cloud.proactive.ProactiveMonitorStore
 import app.amber.cloud.proactive.ProactiveRestraintGate
 import app.amber.cloud.proactive.ProactiveRunHistoryStore
@@ -71,8 +73,10 @@ import app.amber.cloud.proactive.ProactiveWakeupStore
 import app.amber.cloud.proactive.ProactiveWebhookStore
 import app.amber.cloud.proactive.QuietHoursConfig
 import app.amber.cloud.proactive.SelfWakeupTriggerSource
+import app.amber.cloud.proactive.TodoDeadlineTriggerSource
 import app.amber.cloud.proactive.TriggerCategory
 import app.amber.cloud.proactive.WatchtowerMonitorTriggerSource
+import org.slf4j.LoggerFactory
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.security.EnvelopeCredentialVault
 import app.amber.cloud.security.PlaceholderCredentialException
@@ -192,9 +196,15 @@ class CloudAgentKernel(
     proactiveDnsResolver: (String) -> List<java.net.InetAddress> = { java.net.InetAddress.getAllByName(it).toList() },
     val timezone: java.time.ZoneId = proactiveEngine.restraintGate.budgetConfig.zoneId,
     val clockMs: () -> Long = System::currentTimeMillis,
-    val publicL2ModelClient: CloudModelClient? = null,
+    publicL2ModelClient: CloudModelClient? = null,
+    publicDigUseMainModel: Boolean = true,
 ) : ChannelIngress {
 
+    private val explicitPublicL2ModelClient: CloudModelClient? = publicL2ModelClient
+    val publicL2ModelClient: CloudModelClient?
+        get() = explicitPublicL2ModelClient ?: configurationManager?.snapshot()?.proactiveL2Model
+
+    private val logger = LoggerFactory.getLogger(CloudAgentKernel::class.java)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     val conversationsDir = File(dataDir, "conversations").also { it.mkdirs() }
@@ -215,6 +225,7 @@ class CloudAgentKernel(
         proactiveDir = proactiveDir,
         zoneIdProvider = { proactiveEngine.restraintGate.budgetConfig.zoneId },
     )
+    val proactiveFollowupStore = ProactiveFollowupStore(proactiveDir = proactiveDir)
     val memoryStore = CloudMemoryStore(memoryDir)
     val proceduralRuleStore = app.amber.cloud.rules.ProceduralRuleStore(dataDir)
     val soulStore = app.amber.cloud.soul.CloudSoulStore(dataDir = dataDir, memoryDir = memoryDir, workspaceDir = workspaceDir).also { s ->
@@ -241,10 +252,25 @@ class CloudAgentKernel(
     internal val dialogueAttachmentContent = DialogueAttachmentContent(gatewayState.relayStore, taskWorkspace)
     val deviceToolExecutor = DeviceToolInvokeExecutor(gatewayState = gatewayState, memoryStore = memoryStore, clockMs = clockMs)
     private val approvalHelper = ToolApprovalHelper(vault, gatewayState, conversationStorage)
-    val orchestrationStore = CloudOrchestrationStore(dataDir)
+    val orchestrationStore = CloudOrchestrationStore(dataDir).also { store ->
+        gatewayState.dialogueEventById = store.dialogue::findEvent
+        store.dialogue.onEventAppended = { event ->
+            val targetId = if (event.privateAudienceOnly) event.audienceOwnerId else null
+            if (!event.privateAudienceOnly || targetId != null) {
+                gatewayState.eventBus.publish(
+                    type = app.amber.cloud.gateway.CrossDeviceEventBus.EVENT_DIALOGUE_EVENT,
+                    payload = buildJsonObject { put("dialogueEventId", event.id) },
+                    targetDeviceId = targetId,
+                    conversationId = event.conversationId,
+                    eventId = "dialogue_event:${event.id}:${event.seq}",
+                )
+            }
+        }
+    }
     val agentRegistry = AgentRegistry(dataDir, orchestrationStore,
         ownerGrantedTools = {
-            val enabled = toolRegistry.availableDefinitions(ExecutionScope.MAIN_AGENT).map { it.name }.toSet()
+            val enabled = toolRegistry.availableDefinitions(ExecutionScope.MAIN_AGENT).map { it.name }.toSet() +
+                toolRegistry.workerDelegatedToolNames()
             ownerToolScope?.intersect(enabled) ?: enabled
         },
         modelPreferences = { modelClients.keys },
@@ -319,6 +345,7 @@ class CloudAgentKernel(
     val deviceContextPrepTriggerSource: DeviceContextPrepTriggerSource = DeviceContextPrepTriggerSource(
         deviceContextStore = gatewayState.deviceContextStore,
         memoryStore = memoryStore,
+        l1Filter = proactiveEngine.l1Filter,
         pairedDevicesProvider = gatewayState::loadDevicesStrict,
         zoneIdProvider = { proactiveEngine.restraintGate.budgetConfig.zoneId },
     )
@@ -348,6 +375,31 @@ class CloudAgentKernel(
         deviceContextStore = gatewayState.deviceContextStore,
         pairedDevicesProvider = gatewayState::loadDevicesStrict,
     )
+    val calendarConflictTriggerSource: app.amber.cloud.proactive.CalendarConflictTriggerSource =
+        app.amber.cloud.proactive.CalendarConflictTriggerSource(
+            restraintGate = proactiveEngine.restraintGate,
+            l1Filter = proactiveEngine.l1Filter,
+            deviceContextStore = gatewayState.deviceContextStore,
+            pairedDevicesProvider = gatewayState::loadDevicesStrict,
+        )
+    val todoDeadlineTriggerSource: TodoDeadlineTriggerSource = TodoDeadlineTriggerSource(
+        todoSyncStore = gatewayState.todoSyncStore,
+        restraintGate = proactiveEngine.restraintGate,
+        zoneIdProvider = { proactiveEngine.restraintGate.budgetConfig.zoneId },
+    )
+    val proactiveInsightCheckinSource: ProactiveInsightCheckinSource = ProactiveInsightCheckinSource(
+        proactiveDir = proactiveDir,
+        followupStore = proactiveFollowupStore,
+        memoryStore = memoryStore,
+        todoSyncStore = gatewayState.todoSyncStore,
+        deviceContextStore = gatewayState.deviceContextStore,
+        pairedDevicesProvider = { runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList()) },
+        soulStore = soulStore,
+        restraintGate = proactiveEngine.restraintGate,
+        modelClientProvider = { configurationManager?.snapshot()?.model ?: modelClient },
+        zoneIdProvider = { proactiveEngine.restraintGate.budgetConfig.zoneId },
+        onDiagnosticError = ::recordProactiveDiagnosticError,
+    )
     val agentReactionService: app.amber.cloud.proactive.CloudAgentReactionService =
         app.amber.cloud.proactive.CloudAgentReactionService(
             dialogueStore = orchestrationStore.dialogue,
@@ -371,6 +423,7 @@ class CloudAgentKernel(
         persistenceFile = File(proactiveDir, "commitment-extractor.json"),
         openLoopScorer = openLoopScorer,
         clockMs = clockMs,
+        onDiagnosticError = ::recordProactiveDiagnosticError,
         onOptionalReaction = { convId, anchorId, userText, assistantText, emoji ->
             val dialogueInput = orchestrationStore.dialogue.findById(anchorId)
             if (dialogueInput != null) {
@@ -391,17 +444,6 @@ class CloudAgentKernel(
                 )
             }
         },
-        onExtractionError = { convId, errorType ->
-            runCatching {
-                orchestrationStore.appendDiagnosticEvent(
-                    sessionId = convId,
-                    workItemId = null,
-                    kind = "commitment_extraction_error",
-                    detail = "隐式承诺抽取异常：$errorType",
-                    nowMs = clockMs(),
-                )
-            }
-        },
     )
     val heartbeatDigOrchestrator: HeartbeatDigOrchestrator by lazy {
         HeartbeatDigOrchestrator(
@@ -410,8 +452,11 @@ class CloudAgentKernel(
             runHistoryStore = proactiveRunHistoryStore,
             deviceToolMailbox = gatewayState.deviceToolMailbox,
             pairedDevicesProvider = { runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList()) },
-            mainModelProvider = { configurationManager?.snapshot()?.model ?: modelClient },
-            publicJudgeModelProvider = { publicL2ModelClient },
+            judgeModelsProvider = {
+                val snapshot = configurationManager?.snapshot()
+                (explicitPublicL2ModelClient ?: snapshot?.proactiveL2Model) to (snapshot?.model ?: modelClient)
+            },
+            useMainModelForPublicDig = publicDigUseMainModel,
             searchProvider = { configurationManager?.snapshot()?.search ?: search },
             publicHttp = publicHttp,
             memoryModeProvider = ::logicalConversationMemoryMode,
@@ -421,22 +466,22 @@ class CloudAgentKernel(
             },
             onPublicHighTierNotify = { _, signalId, title, text, tier, silent ->
                 if (tier >= 3 && !silent) {
-                    val card = app.amber.cloud.channel.OutboundCard(
-                        title = title,
-                        markdownBody = text,
-                    )
+                    val hidePreview = proactiveEngine.restraintGate.statusSnapshot(clockMs()).pushHidePreview
                     gatewayState.sendToPairedAppleDevices("proactive-push-failed", urgent = false) { device ->
                         gatewayState.buildProactivePushPayload(
                             device = device,
-                            card = card,
                             signalId = signalId,
                             silentDelivery = false,
                             urgency = ProactiveUrgency.NORMAL,
+                            cardTitle = title,
+                            cardBody = text,
+                            hidePreview = hidePreview,
                         )
                     }
                 }
             },
             clockMs = clockMs,
+            onDiagnosticError = ::recordProactiveDiagnosticError,
         )
     }
 
@@ -445,6 +490,7 @@ class CloudAgentKernel(
     private val proactiveScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var proactiveJob: Job? = null
     @Volatile private var activeHeartbeatDigJob: Job? = null
+    private var activeInsightJob: Job? = null
 
     suspend fun awaitOpenLoopScoringIdle() {
         commitmentExtractor.awaitIdle()
@@ -466,6 +512,8 @@ class CloudAgentKernel(
         proactiveEngine.registerTriggerSource(deviceContextPrepTriggerSource)
         proactiveEngine.registerTriggerSource(selfWakeupTriggerSource)
         proactiveEngine.registerTriggerSource(dailyPulseTriggerSource)
+        proactiveEngine.registerTriggerSource(calendarConflictTriggerSource)
+        proactiveEngine.registerTriggerSource(todoDeadlineTriggerSource)
         app.amber.cloud.tasks.TaskExecutionTools(taskWorkspace, taskProcesses).register(toolRegistry)
         app.amber.cloud.tasks.TaskNetworkTools(publicHttp, taskWorkspace).register(toolRegistry)
         search.register(toolRegistry) {
@@ -479,6 +527,20 @@ class CloudAgentKernel(
         orchestrationKernel.settlementListener = { item, report ->
             nativeDialogue.settlement(item, report)
             scheduleRunner.onWorkItemSettled(item, report)
+            val finishedCard = gatewayState.orchestrationTracker.finishWorkItem(
+                workItemId = item.workItemId,
+                outcome = report.outcome,
+                summary = report.summary,
+            )
+            if (finishedCard != null) {
+                val (convId, card) = finishedCard
+                val targetDeviceId = card.sourceDeviceId.takeIf { gatewayState.findDeviceById(it) != null }
+                gatewayState.publishOrchestrationStepUpdated(
+                    card = card,
+                    conversationId = convId ?: item.conversationId,
+                    targetDeviceId = targetDeviceId,
+                )
+            }
         }
         orchestrationKernel.workerCommentary = { item, text -> nativeDialogue.commentary(item, text) }
         taskProcesses.inputPending = {orchestrationKernel.workerEvents.pending(it).isNotEmpty()}
@@ -562,8 +624,13 @@ class CloudAgentKernel(
             onReply = { conversationId, text -> routerIngress.recordReply(conversationId, text) },
             onEventsHandled = { events, replies -> nativeDialogue.handled(events, replies) },
             onEventsHandledWithPrivacy = { events, replies, decision ->
-                nativeDialogue.handled(events, replies, containsPrivateDeviceData = decision.containsPrivateDeviceData,
-                    mailConsentReceipt = decision.mailConsentReceipt, historyDeviceId = decision.historyDeviceId)
+                nativeDialogue.handled(
+                    events,
+                    replies,
+                    containsPrivateDeviceData = decision.containsPrivateDeviceData,
+                    mailConsentReceipt = decision.mailConsentReceipt,
+                    historyDeviceId = decision.historyDeviceId,
+                )
             },
             agentCoordinator = AgentRouterCoordinator(orchestrationKernel, agentRegistry, agentRouting) { text, conversationId, agentId ->
                 if (conversationStorage.loadConversation(Uuid.parse(conversationId))?.memoryMode == ConversationMemoryMode.ENABLED) {
@@ -734,6 +801,20 @@ class CloudAgentKernel(
         connectors[connector.kind] = connector
     }
 
+    private fun recordProactiveDiagnosticError(kind: String, detail: String) {
+        val safeDetail = CredentialRedactor.redact(detail).take(300)
+        logger.warn("Proactive diagnostic [{}]: {}", kind, safeDetail)
+        runCatching {
+            orchestrationStore.appendDiagnosticEvent(
+                sessionId = PRIMARY_CONVERSATION_ID.toString(),
+                workItemId = null,
+                kind = kind,
+                detail = safeDetail,
+                nowMs = clockMs(),
+            )
+        }
+    }
+
     /**
      * Starts the resident proactive intelligence engine background loop inside `amberd`.
      */
@@ -743,19 +824,29 @@ class CloudAgentKernel(
         proactiveJob = proactiveScope.launch {
             while (isActive) {
                 try {
-                    runProactiveCycle()
+                    gatewayState.eventBus.pruneNow()
+                    gatewayState.deviceToolMailbox.expireStaleCalls()
+                    val nowMs = clockMs()
+                    runRegularProactiveCycle(nowMs)
+                    if (activeInsightJob?.isActive != true) {
+                        activeInsightJob = launch {
+                            try {
+                                pollProactiveInsight(nowMs, clockMs)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                recordProactiveDiagnosticError("proactive_insight_check_error", "${e::class.simpleName ?: "Exception"}")
+                            }
+                        }
+                    }
                 } catch (ce: CancellationException) {
                     throw ce
-                } catch (e: Exception) {
-                    runCatching {
-                        orchestrationStore.appendDiagnosticEvent(
-                            sessionId = "proactive",
-                            workItemId = null,
-                            kind = "proactive_cycle_error",
-                            detail = "主动巡检周期异常：${e::class.simpleName ?: "Exception"}",
-                            nowMs = clockMs(),
-                        )
-                    }
+                } catch (t: Throwable) {
+                    // Keep resident loop alive on transient sensor errors while recording diagnostics
+                    recordProactiveDiagnosticError(
+                        "proactive_loop_error",
+                        "${t::class.simpleName ?: "Exception"}",
+                    )
                 }
                 delay(pollIntervalMs)
             }
@@ -782,16 +873,12 @@ class CloudAgentKernel(
                 heartbeatDigOrchestrator.runTick(nowOverrideMs)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
-                runCatching {
-                    orchestrationStore.appendDiagnosticEvent(
-                        sessionId = "proactive",
-                        workItemId = null,
-                        kind = "heartbeat_dig_error",
-                        detail = "心跳补挖执行异常：${e::class.simpleName ?: "Exception"}",
-                        nowMs = clockMs(),
-                    )
-                }
+            } catch (t: Throwable) {
+                // Keep daemon loop alive on transient fetch/judge errors while recording diagnostics
+                recordProactiveDiagnosticError(
+                    "heartbeat_dig_error",
+                    "${t::class.simpleName ?: "Exception"}",
+                )
             }
         }
         return true
@@ -812,6 +899,12 @@ class CloudAgentKernel(
      */
     suspend fun runProactiveCycle(nowOverrideMs: Long? = null): List<ProactiveRunResult> {
         val nowMs = nowOverrideMs ?: clockMs()
+        val results = runRegularProactiveCycle(nowMs)
+        val evaluationClock = if (nowOverrideMs != null) ({ nowOverrideMs }) else clockMs
+        return results + pollProactiveInsight(nowMs, evaluationClock)
+    }
+
+    private suspend fun runRegularProactiveCycle(nowMs: Long): List<ProactiveRunResult> {
         supertagMaintenance.runDue(nowMs)
         scheduleRunner.runDue(nowMs)
         launchBoundedHeartbeatDigIfIdle(nowMs)
@@ -830,11 +923,18 @@ class CloudAgentKernel(
             targetChatId = "",
             channel = null,
             nowOverrideMs = nowMs,
-        ) { signal, result ->
-            val delivered = if (result is ProactiveRunResult.PushedAtL3) deliverProactiveCardToOwner(result) else result
-            proactiveRunHistoryStore.recordFromResult(delivered, fallbackSignal = signal, timestampEpochMs = nowMs)
-            delivered
+        ) { signal, result -> completeProactiveResult(signal, result, nowMs) }
+    }
+
+    private suspend fun pollProactiveInsight(nowMs: Long, evaluationClock: () -> Long): List<ProactiveRunResult> =
+        proactiveEngine.pollSource(proactiveInsightCheckinSource, "", null, nowMs, evaluationClock) { signal, result ->
+            completeProactiveResult(signal, result, evaluationClock())
         }
+
+    private suspend fun completeProactiveResult(signal: ProactiveTriggerSignal, result: ProactiveRunResult, nowMs: Long): ProactiveRunResult {
+        val delivered = if (result is ProactiveRunResult.PushedAtL3) deliverProactiveCardToOwner(result) else result
+        proactiveRunHistoryStore.recordFromResult(delivered, fallbackSignal = signal, timestampEpochMs = nowMs)
+        return delivered
     }
 
     /**
@@ -1003,7 +1103,8 @@ class CloudAgentKernel(
         delta.topicKey.startsWith("watchtower:") -> "网页监控"
         delta.topicKey.startsWith("webhook:") -> "Webhook"
         delta.topicKey.startsWith("calendar:") || delta.topicKey.startsWith("prep:event:") -> "日程"
-        delta.topicKey.startsWith("prep:overdue_reminders:") -> "待办"
+        delta.topicKey.startsWith("prep:overdue_reminders:") || delta.topicKey.startsWith("todo:due:") -> "待办"
+        delta.topicKey.startsWith("insight:") -> "洞察留言"
         delta.category == TriggerCategory.MEMORY_COMMITMENT -> "承诺提醒"
         delta.category == TriggerCategory.TASK_LIFECYCLE -> "任务更新"
         delta.category == TriggerCategory.EDGE_NODE_EVENT -> "设备事件"
@@ -1019,7 +1120,7 @@ class CloudAgentKernel(
         val signalId = delta.signalId
         var firstReceipt: OutboundReceipt? = pushed.receipt
 
-        // 1. Write proactive_message DialogueEvent (idempotent by id="proactive:{signalId}"; failures must not block delivery)
+        // 1. Persist the card before notifying; the event ID also protects delivery on replay.
         val safeTopicKey = CredentialRedactor.redact(delta.topicKey).take(160)
         val safeCheckPrompt = delta.checkPrompt?.trim()?.takeIf { it.isNotEmpty() }
             ?.let { CredentialRedactor.redact(it).take(2_000) }
@@ -1050,6 +1151,7 @@ class CloudAgentKernel(
                 checkPrompt = safeCheckPrompt,
                 wakeupId = delta.wakeupId,
                 originSignalId = delta.originSignalId,
+                expiresAtMs = delta.expiresAtEpochMs,
             ),
         )
         try {
@@ -1067,7 +1169,7 @@ class CloudAgentKernel(
                 )
             }
             // Fail closed: never deliver externally when durable event persistence fails.
-            return pushed
+            return pushed.copy(durablyRecorded = false)
         }
 
         // 1b. Publish real-time proactive.whisper event for paired devices on `/v2/devices/self/events`
@@ -1130,20 +1232,23 @@ class CloudAgentKernel(
             }
         }
 
+        val hidePreview = proactiveEngine.restraintGate.statusSnapshot(clockMs()).pushHidePreview
         gatewayState.sendToPairedAppleDevices(
             "proactive-push-failed",
             urgent = pushed.restraintVerdict.urgency == ProactiveUrgency.URGENT,
         ) { device ->
             gatewayState.buildProactivePushPayload(
                 device = device,
-                card = card,
                 signalId = signalId,
                 silentDelivery = pushed.restraintVerdict.silentDelivery,
                 urgency = pushed.restraintVerdict.urgency,
+                cardTitle = card.title,
+                cardBody = card.markdownBody,
+                hidePreview = hidePreview,
             )
         }
 
-        return pushed.copy(card = card, receipt = firstReceipt)
+        return pushed.copy(card = card, receipt = firstReceipt, durablyRecorded = true)
     }
 
     // Retained synchronous entry for existing direct callers and the P1 approval lifecycle.

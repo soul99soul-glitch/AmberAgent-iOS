@@ -224,6 +224,11 @@ class RelayStore(
 
     fun get(id: String, device: PairedDevice): RelayItemFull? = read(id, device)
 
+    internal fun getMetadata(id: String, device: PairedDevice): RelayItemMetadata? = synchronized(lock) {
+        pruneExpiredLocked(clockMs())
+        items[id]?.metadata?.takeIf { it.canAccess(device) }
+    }
+
     /** Input admission has already authorized the paired sender for this reference. */
     internal fun getAcceptedAttachment(id: String): RelayItemFull? = read(id, null)
 
@@ -252,13 +257,15 @@ class RelayStore(
         )
     }
 
-    fun delete(id: String, device: PairedDevice): Boolean = synchronized(lock) {
+    fun delete(id: String, device: PairedDevice): Boolean = deleteAndReturn(id, device) != null
+
+    fun deleteAndReturn(id: String, device: PairedDevice): RelayItemMetadata? = synchronized(lock) {
         val now = clockMs()
         pruneExpiredLocked(now)
-        val removed = items[id.trim()]?.takeIf { it.metadata.canAccess(device) } ?: return@synchronized false
+        val removed = items[id.trim()]?.takeIf { it.metadata.canAccess(device) } ?: return@synchronized null
         items.remove(removed.metadata.id)
         totalBytes = (totalBytes - removed.metadata.byteSize).coerceAtLeast(0L)
-        true
+        removed.metadata
     }
 
     private fun RelayItemMetadata.isTarget(device: PairedDevice): Boolean = when {
@@ -296,7 +303,7 @@ class RelayStore(
         const val DEFAULT_TTL_SECONDS: Int = 900
         const val MAX_TTL_SECONDS: Int = 3600
 
-        val ALLOWED_KINDS = setOf("clipboard", "image", "file")
+        val ALLOWED_KINDS = setOf("clipboard", "image", "file", "video")
         private val MIME_TYPE = Regex("[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+")
 
         internal fun isValidMimeType(value: String): Boolean =

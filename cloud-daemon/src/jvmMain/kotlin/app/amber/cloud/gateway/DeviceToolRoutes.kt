@@ -11,22 +11,36 @@ import io.ktor.server.request.receiveChannel
 import kotlinx.coroutines.CancellationException
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
+import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
+@Serializable
+private data class DeviceRenameRequest(
+    val name: String? = null,
+)
+
 /**
- * P3 device self-service endpoints:
+ * P3 device self-service & cross-device call endpoints:
+ * - `GET /v2/devices/capabilities`
  * - `PUT /v2/devices/self/capabilities`
+ * - `PATCH /v2/devices/{deviceId}`
  * - `GET /v2/devices/self/calls?wait=0..25`
  * - `POST /v2/devices/self/calls/{callId}/result`
+ * - `POST /v2/devices/{targetDeviceId}/calls`
+ * - `GET /v2/devices/calls/{callId}`
+ * - `POST /v2/devices/screen-peek`
  *
  * Device identity is derived exclusively from the Bearer token.
  */
@@ -35,17 +49,57 @@ internal fun Application.configureDeviceToolRoutes(
     mailbox: DeviceToolMailbox,
     onCapabilitiesAccepted: (DeviceCapabilitiesSnapshot) -> Unit = {},
 ) {
-    val json = gatewayJson
-    suspend fun ApplicationCall.respondError(code: Int, error: String) = respondGatewayError(code, error)
-    suspend fun ApplicationCall.authenticateDevice(): PairedDevice? = authenticateGatewayDevice(state)
+    val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+    val clientCallJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = true
+    }
+
+    suspend fun ApplicationCall.respondError(code: Int, error: String) {
+        respondText(
+            json.encodeToString(buildJsonObject { put("error", error) }),
+            ContentType.Application.Json,
+            HttpStatusCode.fromValue(code),
+        )
+    }
+
+    suspend fun ApplicationCall.authenticateDevice(): PairedDevice? {
+        val token = request.header(HttpHeaders.Authorization)
+            ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
+            ?.substringAfter(' ')
+            ?.trim()
+        return when (val auth = state.authenticateBearer(token)) {
+            is CloudGatewayState.AuthResult.Authenticated -> auth.device
+            is CloudGatewayState.AuthResult.Unauthorized -> {
+                respondError(401, "unauthorized")
+                null
+            }
+            is CloudGatewayState.AuthResult.CorruptedStore -> {
+                respondError(500, auth.error)
+                null
+            }
+        }
+    }
 
     routing {
         get("/v2/devices/capabilities") {
             call.authenticateDevice() ?: return@get
-            val pairedIds = runCatching { state.loadDevicesStrict().map { it.id }.toSet() }
+            val pairedById = runCatching { state.loadDevicesStrict().associateBy { it.id } }
                 .getOrElse { return@get call.respondError(500, "device_store_unavailable") }
-            val snapshots = mailbox.listCapabilities().filter { it.deviceId in pairedIds }.map {
-                it.copy(accountBinding = null, mailModelDestination = null, lastReadAtMs = null, lastErrorCategory = null)
+            val snapshots = mailbox.listCapabilities().mapNotNull { snap ->
+                val paired = pairedById[snap.deviceId] ?: return@mapNotNull null
+                snap.copy(
+                    accountBinding = null,
+                    mailModelDestination = null,
+                    lastReadAtMs = null,
+                    lastErrorCategory = null,
+                    pushReachable = state.isDevicePushReachable(paired),
+                )
             }
             call.respondText(
                 json.encodeToString(snapshots),
@@ -57,7 +111,7 @@ internal fun Application.configureDeviceToolRoutes(
         put("/v2/devices/self/capabilities") {
             val device = call.authenticateDevice() ?: return@put
             val raw = try {
-                call.receiveChannel().readBoundedBody(16_384)?.decodeToString()
+                call.receiveChannel().readBoundedBody(32_768)?.decodeToString()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -66,10 +120,11 @@ internal fun Application.configureDeviceToolRoutes(
             val request = runCatching { json.decodeFromString<DeviceCapabilitiesRequest>(raw) }.getOrElse {
                 return@put call.respondError(400, "invalid_capabilities_payload")
             }
-            val result = mailbox.updateCapabilities(device, request)
-            result.fold(
-                onSuccess = { snapshot ->
+            when (val outcome = state.applyDeviceCapabilities(device, request, mailbox)) {
+                is CloudGatewayState.CapabilitiesApplyOutcome.Accepted -> {
+                    val snapshot = outcome.snapshot
                     onCapabilitiesAccepted(snapshot)
+                    state.publishDevicePresence(snapshot)
                     state.recordAudit(
                         "device-capabilities-put",
                         mapOf(
@@ -83,11 +138,62 @@ internal fun Application.configureDeviceToolRoutes(
                         ContentType.Application.Json,
                         HttpStatusCode.OK,
                     )
-                },
-                onFailure = { err ->
-                    call.respondError(400, err.message ?: "invalid_capabilities_payload")
-                },
-            )
+                }
+                is CloudGatewayState.CapabilitiesApplyOutcome.Invalid -> {
+                    call.respondError(400, outcome.error)
+                }
+                CloudGatewayState.CapabilitiesApplyOutcome.Unauthorized -> {
+                    call.respondError(401, "unauthorized")
+                }
+                CloudGatewayState.CapabilitiesApplyOutcome.StoreUnavailable -> {
+                    call.respondError(500, "device_store_unavailable")
+                }
+            }
+        }
+
+        patch("/v2/devices/{deviceId}") {
+            val actor = call.authenticateDevice() ?: return@patch
+            val targetDeviceId = call.parameters["deviceId"].orEmpty().trim()
+            val raw = try {
+                call.receiveChannel().readBoundedBody(4_096)?.decodeToString()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@patch call.respondError(400, "invalid_device_name")
+            } ?: return@patch call.respondError(400, "invalid_device_name")
+            val request = runCatching { json.decodeFromString<DeviceRenameRequest>(raw) }.getOrElse {
+                return@patch call.respondError(400, "invalid_device_name")
+            }
+            when (val outcome = state.renameDevice(actor, targetDeviceId, request.name, mailbox)) {
+                is CloudGatewayState.RenameDeviceOutcome.Renamed -> {
+                    outcome.snapshot?.let { snapshot ->
+                        state.publishDevicePresence(snapshot)
+                    }
+                    call.respondText(
+                        json.encodeToString(
+                            buildJsonObject {
+                                put("ok", true)
+                                put("deviceId", outcome.device.id)
+                                put("name", outcome.device.name)
+                            },
+                        ),
+                        ContentType.Application.Json,
+                        HttpStatusCode.OK,
+                    )
+                }
+                CloudGatewayState.RenameDeviceOutcome.InvalidName -> {
+                    call.respondError(400, "invalid_device_name")
+                }
+                CloudGatewayState.RenameDeviceOutcome.Unauthorized -> {
+                    call.respondError(401, "unauthorized")
+                }
+                CloudGatewayState.RenameDeviceOutcome.NotFound -> {
+                    call.respondError(404, "device_not_found")
+                }
+                CloudGatewayState.RenameDeviceOutcome.StoreUnavailable -> {
+                    call.respondError(500, "device_store_unavailable")
+                }
+            }
         }
 
         get("/v2/devices/self/calls") {
@@ -150,7 +256,104 @@ internal fun Application.configureDeviceToolRoutes(
             }
         }
 
-        // #7 Remote Screen Peek: invoke Wave 1 `android_virtual_screen_screenshot` on a live paired Android device.
+        // §2.1 Client-initiated cross-device tool call.
+        post("/v2/devices/{targetDeviceId}/calls") {
+            val requester = call.authenticateDevice() ?: return@post
+            val targetDeviceId = call.parameters["targetDeviceId"].orEmpty().trim()
+            if (targetDeviceId.isEmpty() || targetDeviceId.length > 128 || targetDeviceId.any(Char::isISOControl)) {
+                return@post call.respondError(400, "invalid_device_id")
+            }
+            val raw = try {
+                call.receiveChannel().readBoundedBody(DeviceToolMailbox.MAX_CLIENT_CALL_BODY_BYTES)
+                    ?.decodeToString(throwOnInvalidSequence = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@post call.respondError(400, "invalid_call_request")
+            } ?: return@post call.respondError(413, "call_payload_too_large")
+
+            val body = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                ?: return@post call.respondError(400, "invalid_call_request")
+
+            val tool = (body["tool"] as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.content
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it.length <= 128 && it.none(Char::isISOControl) }
+                ?: return@post call.respondError(400, "invalid_tool")
+
+            val arguments = when (val argEl = body["arguments"]) {
+                null, JsonNull -> JsonObject(emptyMap())
+                is JsonObject -> argEl
+                else -> return@post call.respondError(400, "invalid_arguments")
+            }
+
+            val waitSeconds = when (val waitEl = body["waitSeconds"]) {
+                null, JsonNull -> 0
+                is JsonPrimitive -> waitEl.takeUnless { it.isString }?.intOrNull
+                    ?.takeIf { it in 0..DeviceToolMailbox.MAX_LONG_POLL_SECONDS }
+                    ?: return@post call.respondError(400, "invalid_wait_seconds")
+                else -> return@post call.respondError(400, "invalid_wait_seconds")
+            }
+
+            val conversationId = when (val convEl = body["conversationId"]) {
+                null, JsonNull -> null
+                is JsonPrimitive -> {
+                    val id = convEl.takeIf { it.isString }?.content?.trim()
+                        ?: return@post call.respondError(400, "invalid_conversation_id")
+                    if (id.length > 128 || id.any(Char::isISOControl)) {
+                        return@post call.respondError(400, "invalid_conversation_id")
+                    }
+                    id.takeIf { it.isNotEmpty() }
+                }
+                else -> return@post call.respondError(400, "invalid_conversation_id")
+            }
+
+            val pairedDevices = runCatching { state.loadDevicesStrict() }
+                .getOrElse { return@post call.respondError(500, "device_store_unavailable") }
+
+            val response = mailbox.invokeFromClient(
+                requester = requester,
+                targetDeviceId = targetDeviceId,
+                tool = tool,
+                arguments = arguments,
+                waitSeconds = waitSeconds,
+                conversationId = conversationId,
+                pairedDevices = pairedDevices,
+            )
+            if (response.callId.isNotEmpty()) {
+                state.recordAudit(
+                    "device-client-call",
+                    mapOf(
+                        "requester" to requester.id,
+                        "target" to targetDeviceId,
+                        "tool" to tool,
+                        "callId" to response.callId,
+                        "status" to response.status,
+                    ),
+                )
+            }
+            call.respondText(
+                clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
+                ContentType.Application.Json,
+                HttpStatusCode.OK,
+            )
+        }
+
+        // §2.1 Initiator-only poll for a previously started client device call.
+        get("/v2/devices/calls/{callId}") {
+            val requester = call.authenticateDevice() ?: return@get
+            val callId = call.parameters["callId"].orEmpty().trim()
+            val response = mailbox.getClientCall(requester, callId)
+                ?: return@get call.respondError(404, "call_not_found")
+            call.respondText(
+                clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
+                ContentType.Application.Json,
+                HttpStatusCode.OK,
+            )
+        }
+
+        // §2.2 Remote Screen Peek: invoke `screen.snapshot` (or legacy Android virtual screen) on any live capable device.
         post("/v2/devices/screen-peek") {
             val requester = call.authenticateDevice() ?: return@post
             val raw = try {
@@ -163,7 +366,7 @@ internal fun Application.configureDeviceToolRoutes(
             val body = if (raw.isEmpty()) JsonObject(emptyMap()) else
                 runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
                     ?: return@post call.respondError(400, "invalid_screen_peek_request")
-            if (body.keys.any { it != "deviceId" && it != "maxEdgePx" }) {
+            if (body.keys.any { it != "deviceId" && it != "maxEdgePx" && it != "uploadToRelay" }) {
                 return@post call.respondError(400, "invalid_screen_peek_request")
             }
             val requestedDeviceId = body["deviceId"]?.let {
@@ -175,20 +378,56 @@ internal fun Application.configureDeviceToolRoutes(
                 (it as? JsonPrimitive)?.takeUnless { value -> value.isString }?.intOrNull?.takeIf { edge -> edge in 256..2048 }
                     ?: return@post call.respondError(400, "invalid_max_edge_px")
             } ?: 1280
+            val uploadToRelay = body["uploadToRelay"]?.let {
+                (it as? JsonPrimitive)?.takeUnless { value -> value.isString }?.booleanOrNull
+                    ?: return@post call.respondError(400, "invalid_upload_to_relay")
+            } ?: false
 
             val paired = runCatching { state.loadDevicesStrict().associateBy { it.id } }
                 .getOrElse { return@post call.respondError(500, "device_store_unavailable") }
-            val target = mailbox.listCapabilities()
-                .filter { it.deviceId in paired && it.platform == "android" && it.live }
-                .filter { "android_virtual_screen_screenshot" in it.tools && it.consent["virtualScreen"] == true }
-                .firstOrNull { requestedDeviceId == null || it.deviceId == requestedDeviceId }
+            val legacyTool = DeviceToolMailbox.LEGACY_SCREEN_SNAPSHOT_TOOL
+            val screenTool = DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL
+            val candidates = mailbox.listCapabilities()
+                .filter { it.deviceId in paired && it.live && (requestedDeviceId == null || it.deviceId == requestedDeviceId) }
+            val legacyTarget = candidates.firstOrNull {
+                it.platform == "android" && legacyTool in it.tools && it.consent["virtualScreen"] == true &&
+                    ("uploadToRelay" !in body || screenTool !in it.tools)
+            }
+            val screenTargets = candidates.filter {
+                screenTool in it.tools && DeviceToolMailbox.isToolConsentSatisfied(screenTool, it.consent)
+            }
+            val screenTarget = screenTargets.firstOrNull { it.deviceId != requester.id } ?: screenTargets.firstOrNull()
+            // Existing clients omitted the flag and selected the first authorized Android virtual screen.
+            val useLegacyTool = legacyTarget != null && ("uploadToRelay" !in body || screenTarget == null)
+            val target = if (useLegacyTool) legacyTarget else screenTarget
 
             if (target == null) {
+                val deniedCandidates = candidates.filter {
+                    (screenTool in it.tools && !DeviceToolMailbox.isToolConsentSatisfied(screenTool, it.consent)) ||
+                        (it.platform == "android" && legacyTool in it.tools && it.consent["virtualScreen"] != true)
+                }
+                val deniedTarget = deniedCandidates.firstOrNull { it.deviceId != requester.id } ?: deniedCandidates.firstOrNull()
+                if (deniedTarget != null) {
+                    call.respondText(
+                        json.encodeToString(
+                            buildJsonObject {
+                                put("status", "device_denied")
+                                put("code", "device_denied")
+                                put("deviceId", deniedTarget.deviceId)
+                                put("deviceName", deniedTarget.deviceName)
+                                put("message", "目标设备未开启看屏授权开关")
+                            },
+                        ),
+                        ContentType.Application.Json,
+                        HttpStatusCode.OK,
+                    )
+                    return@post
+                }
                 call.respondText(
                     json.encodeToString(
                         buildJsonObject {
                             put("status", "offline")
-                            put("message", "当前没有在线且已授权虚拟屏截图的 Android 设备")
+                            put("message", "当前没有在线且支持看屏的设备")
                         },
                     ),
                     ContentType.Application.Json,
@@ -197,18 +436,23 @@ internal fun Application.configureDeviceToolRoutes(
                 return@post
             }
 
+            val invokeTool = if (useLegacyTool) legacyTool else screenTool
+            // Legacy Android uploads to a broadcast relay. Keep that executor on the private inline path.
+            val uploadOnTarget = uploadToRelay && !useLegacyTool
             val invokeArgs = buildJsonObject {
-                // Android's legacy uploader broadcasts. The server publishes the bounded inline image to this requester.
-                put("uploadToRelay", false)
+                put("uploadToRelay", uploadOnTarget)
                 put("maxEdgePx", maxEdgePx)
+                if (uploadOnTarget) {
+                    put("targetDeviceId", requester.id)
+                }
             }
-            when (val outcome = mailbox.invoke(deviceId = target.deviceId, tool = "android_virtual_screen_screenshot", args = invokeArgs, timeoutMs = 20_000L)) {
+            when (val outcome = mailbox.invoke(deviceId = target.deviceId, tool = invokeTool, args = invokeArgs, timeoutMs = 20_000L)) {
                 is DeviceInvokeOutcome.Completed -> {
                     state.recordAudit("remote-screen-peek", mapOf("requester" to requester.id, "target" to target.deviceId, "status" to outcome.status))
                     val resultObj = outcome.result as? JsonObject
                     if (outcome.status != "ok") {
-                        val errMsg = (resultObj?.get("message") as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
-                            ?: (resultObj?.get("error") as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+                        val errMsg = (resultObj?.get("message") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                            ?: (resultObj?.get("error") as? JsonPrimitive)?.takeIf { it.isString }?.content
                             ?: "远端截图未成功"
                         call.respondText(
                             json.encodeToString(
@@ -224,8 +468,33 @@ internal fun Application.configureDeviceToolRoutes(
                         )
                         return@post
                     }
+                    val returnedRelayId = (resultObj?.get("relayId") as? JsonPrimitive)
+                        ?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 }
+                    val allowedImageMimes = setOf("image/jpeg", "image/png", "image/webp")
+                    val existingRelay = returnedRelayId?.let { state.relayStore.getMetadata(it, requester) }
+                        ?.takeIf {
+                            it.sourceDeviceId == target.deviceId && it.targetDeviceId == requester.id &&
+                                it.kind == "image" && it.mimeType in allowedImageMimes
+                        }
+                    if (existingRelay != null) {
+                        call.respondText(
+                            json.encodeToString(
+                                buildJsonObject {
+                                    put("status", "ok")
+                                    put("deviceId", target.deviceId)
+                                    put("deviceName", target.deviceName)
+                                    put("mimeType", existingRelay.mimeType)
+                                    put("relayId", existingRelay.id)
+                                },
+                            ),
+                            ContentType.Application.Json,
+                            HttpStatusCode.OK,
+                        )
+                        return@post
+                    }
+
                     val mimeType = (resultObj?.get("mimeType") as? JsonPrimitive)
-                        ?.takeIf { it.isString && it.content in setOf("image/jpeg", "image/png", "image/webp") }?.content
+                        ?.takeIf { it.isString && it.content in allowedImageMimes }?.content
                     val dataBase64 = (resultObj?.get("dataBase64") as? JsonPrimitive)
                         ?.takeIf { it.isString }?.content
                     val sender = state.findDeviceById(target.deviceId)
@@ -252,7 +521,11 @@ internal fun Application.configureDeviceToolRoutes(
                     )
                 }
                 is DeviceInvokeOutcome.Error -> {
-                    val status = if (outcome.code == "device_offline") "offline" else "error"
+                    val status = when (outcome.code) {
+                        "device_offline" -> "offline"
+                        "device_denied" -> "device_denied"
+                        else -> "error"
+                    }
                     call.respondText(
                         json.encodeToString(
                             buildJsonObject {

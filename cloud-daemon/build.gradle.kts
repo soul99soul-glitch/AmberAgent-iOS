@@ -1,4 +1,5 @@
 import org.gradle.api.tasks.JavaExec
+import org.gradle.api.tasks.testing.Test
 import org.gradle.jvm.tasks.Jar
 
 plugins {
@@ -38,6 +39,7 @@ kotlin {
                 implementation("com.google.zxing:core:3.5.4")
                 implementation("org.jsoup:jsoup:1.23.2")
                 implementation("com.nimbusds:nimbus-jose-jwt:10.10")
+                implementation("org.slf4j:slf4j-simple:2.0.17")
                 implementation(libs.ktor.client.content.negotiation)
                 implementation(libs.ktor.serialization.kotlinx.json)
                 implementation("io.ktor:ktor-server-core-jvm:${libs.versions.ktor.get()}")
@@ -92,4 +94,19 @@ tasks.register<Jar>("fatJar") {
             .filter { it.name.endsWith(".jar") }
             .map { zipTree(it) }
     })
+}
+
+tasks.register<Test>("crossDeviceRegressionTest") {
+    group = "verification"
+    description = "Runs the cross-device protocol E2E and P0/Wave1/Wave2 regression test suites"
+    val jvmTestCompilation = kotlin.jvm().compilations.getByName("test")
+    testClassesDirs = jvmTestCompilation.output.classesDirs
+    classpath = jvmTestCompilation.output.allOutputs + jvmTestCompilation.runtimeDependencyFiles
+    filter {
+        includeTestsMatching("app.amber.cloud.CrossDeviceProtocolE2ERegressionTest")
+        includeTestsMatching("app.amber.cloud.CrossDeviceContractP0Test")
+        includeTestsMatching("app.amber.cloud.DeviceToolMailboxAndPrivacyTest")
+        includeTestsMatching("app.amber.cloud.Wave1CrossDeviceMailboxRelayTest")
+        includeTestsMatching("app.amber.cloud.Wave2CrossDeviceTest")
+    }
 }

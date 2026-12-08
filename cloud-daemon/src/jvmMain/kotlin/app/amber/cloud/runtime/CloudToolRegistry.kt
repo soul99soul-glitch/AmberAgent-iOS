@@ -46,6 +46,7 @@ data class CloudToolDefinition(
     val parameters: InputSchema? = null,
     val taskHandler: (suspend (JsonObject, TaskCallContext) -> JsonElement)? = null,
     val ownerOnly: Boolean = false,
+    val allowWorkerOwnerDelegated: Boolean = false,
     val handler: suspend (JsonObject) -> JsonElement = { throw IllegalArgumentException("工具需要已认证任务身份") },
 )
 
@@ -106,6 +107,12 @@ class CloudToolRegistry(
 
     @Synchronized
     fun registeredToolNames(): Set<String> = tools.keys.toSet()
+
+    @Synchronized
+    fun workerDelegatedToolNames(): Set<String> = tools.values
+        .filter { it.allowWorkerOwnerDelegated && capabilities.isEnabled(it.requiredCapability) }
+        .map { it.name }
+        .toSet()
 
     @Synchronized
     fun isHighRisk(toolName: String): Boolean = riskLevel(toolName) == ToolRiskLevel.L3
@@ -170,7 +177,7 @@ class CloudToolRegistry(
     ): List<CloudToolDefinition> {
         return tools.values.filter { def ->
             if (!capabilities.isEnabled(def.requiredCapability)) return@filter false
-            if (def.ownerOnly && !isOwnerAuthorized(scope, principal)) return@filter false
+            if (def.ownerOnly && !isOwnerAuthorized(def, scope, principal)) return@filter false
             when (scope) {
                 ExecutionScope.SUBAGENT -> {
                     (!def.highRisk && def.effect != ToolEffect.SIDE_EFFECT) ||
@@ -186,8 +193,19 @@ class CloudToolRegistry(
         }.sortedBy { it.name }
     }
 
-    private fun isOwnerAuthorized(scope: ExecutionScope, principal: CloudPrincipal?, recipeDepth: Int = 0): Boolean {
-        return recipeDepth == 0 && scope == ExecutionScope.MAIN_AGENT && principal is CloudPrincipal.OwnerUser
+    private fun isOwnerAuthorized(
+        def: CloudToolDefinition,
+        scope: ExecutionScope,
+        principal: CloudPrincipal?,
+        recipeDepth: Int = 0,
+    ): Boolean {
+        if (recipeDepth != 0) return false
+        if (scope == ExecutionScope.MAIN_AGENT && principal is CloudPrincipal.OwnerUser) return true
+        // Phase 2 §4.2 (D7): allow cloud Workers to invoke explicitly delegated cross-device tools (e.g. device_call).
+        if (def.allowWorkerOwnerDelegated && scope == ExecutionScope.SUBAGENT && principal is CloudPrincipal.Worker) {
+            return true
+        }
+        return false
     }
 
     data class ApprovalGrant(
@@ -227,12 +245,12 @@ class CloudToolRegistry(
             }
         }
 
-        if (def.ownerOnly && !isOwnerAuthorized(scope, principal, recipeDepth)) {
+        if (def.ownerOnly && !isOwnerAuthorized(def, scope, principal, recipeDepth)) {
             return buildJsonObject {
                 put("ok", false)
-                if (toolName == "device_tool_invoke") {
+                if (toolName == "device_tool_invoke" || toolName == "device_call" || toolName == "device_list") {
                     put("error", "device_tool_forbidden")
-                    put("message", "工具 $toolName 仅限主人 OwnerUser 上下文执行 ($scope)")
+                    put("message", "工具 $toolName 仅限主人授权上下文执行 ($scope)")
                 } else {
                     put("error", "工具 $toolName 仅限主人 OwnerUser 上下文执行 ($scope)")
                 }

@@ -530,6 +530,7 @@ class DefaultCloudOrchestrationKernel(
         val rawAllowed = if (registry == null) {
             toolRegistry.availableDefinitions(
                 scope = ExecutionScope.SUBAGENT,
+                principal = principal,
                 includeWorkerApprovalTools = config.workerApprovals,
             ).map { it.name }.toSet()
         } else {
@@ -539,14 +540,31 @@ class DefaultCloudOrchestrationKernel(
         val allowed = (if (config.workerApprovals) rawAllowed else rawAllowed.filterNot { toolRegistry.isWorkerApprovalTool(it) }.toSet()) + "task_finish"
         if (toolName !in allowed) throw PrincipalPermissionException("Agent 未获授该工具")
         val context = TaskCallContext(item.workItemId, item.agentId, item.workerSessionId!!, allowed)
-        // The gate owns nested recipes and history scoping too; no second, weaker execution path.
-        val result = toolRegistry.executeGate(
-            toolName = toolName,
-            args = args,
-            scope = ExecutionScope.SUBAGENT,
-            context = context,
-            approvalGrant = approvalGrant,
+        val ownerAuthorized = item.sourceProvenance.any { it.canAuthorizeNewWork }
+        val sourceDeviceId = item.sourceProvenance
+            .firstOrNull { it.canAuthorizeNewWork && it.channelId == "app" }
+            ?.senderId
+            ?.takeIf { id -> gatewayState?.findDeviceById(id) != null }
+        val sourceDeviceName = sourceDeviceId?.let { gatewayState?.findDeviceById(it)?.name }
+        val workerDeviceContext = app.amber.cloud.gateway.WorkerDeviceCallAuthContext(
+            workItemId = item.workItemId,
+            ownerAuthorized = ownerAuthorized,
+            conversationId = item.conversationId,
+            sourceDeviceId = sourceDeviceId,
+            sourceDeviceName = sourceDeviceName,
+            taskTitle = item.title.ifBlank { item.brief.take(80) },
         )
+        // The gate owns nested recipes and history scoping too; no second, weaker execution path.
+        val result = kotlinx.coroutines.withContext(workerDeviceContext) {
+            toolRegistry.executeGate(
+                toolName = toolName,
+                args = args,
+                scope = ExecutionScope.SUBAGENT,
+                context = context,
+                principal = principal,
+                approvalGrant = approvalGrant,
+            )
+        }
         recordWorkspaceSources(item.workItemId, toolName, args, result)
         return result
     }

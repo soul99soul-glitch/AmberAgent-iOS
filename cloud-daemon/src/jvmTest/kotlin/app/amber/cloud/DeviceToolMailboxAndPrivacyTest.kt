@@ -14,7 +14,10 @@ import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.channel.SenderRole
 import app.amber.cloud.gateway.AgentCentricApi
 import app.amber.cloud.gateway.CloudGatewayState
+import app.amber.cloud.gateway.CrossDeviceEventBus
+import app.amber.cloud.gateway.EventReplayResult
 import app.amber.cloud.gateway.DeviceCallPollItem
+import app.amber.cloud.gateway.DeviceCallResultRequest
 import app.amber.cloud.gateway.DeviceCallState
 import app.amber.cloud.gateway.DeviceCapabilitiesRequest
 import app.amber.cloud.gateway.DeviceContextSnapshotStore
@@ -22,6 +25,7 @@ import app.amber.cloud.gateway.DeviceInvokeOutcome
 import app.amber.cloud.gateway.DeviceToolMailbox
 import app.amber.cloud.gateway.PushMessagePayload
 import app.amber.cloud.gateway.PushSender
+import app.amber.cloud.gateway.WorkerDeviceCallAuthContext
 import app.amber.cloud.gateway.configureCloudGateway
 import app.amber.cloud.orchestration.CloudPrincipal
 import app.amber.cloud.orchestration.DIALOGUE_CONTRACT_SCHEMA_VERSION
@@ -39,6 +43,7 @@ import app.amber.cloud.proactive.TriggerCategory
 import app.amber.cloud.proactive.ProactiveTriggerSignal
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
+import app.amber.cloud.runtime.DeviceToolInvokeExecutor
 import app.amber.cloud.runtime.ExecutionScope
 import app.amber.cloud.runtime.TurnPrivacyState
 import app.amber.cloud.runtime.ToolRiskLevel
@@ -53,6 +58,7 @@ import kotlin.uuid.Uuid
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
 import io.ktor.client.request.put
 import io.ktor.client.request.setBody
@@ -65,15 +71,19 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -87,6 +97,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private const val TEST_MAIL_RECIPIENT = "openai https://mail-model.invalid/v1"
@@ -388,6 +399,155 @@ class DeviceToolMailboxAndPrivacyTest {
             val offlineCall = mailbox.invoke(device.id, "local_calendar_list", JsonObject(emptyMap()), timeoutMs = 5_000L)
             assertIs<DeviceInvokeOutcome.Error>(offlineCall)
             assertEquals("device_offline", offlineCall.code)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `interactive virtual screen and wake tools allow 30 calls per minute in an isolated bucket without crowding default 6 per minute tools`() = runBlocking {
+        val nowMs = AtomicLong(20_000L)
+        val mailbox = DeviceToolMailbox(clockMs = { nowMs.get() })
+        val dir = Files.createTempDirectory("p3-virtual-screen-rate-limit").toFile()
+        val state = CloudGatewayState(dir)
+        try {
+            assertEquals(6, DeviceToolMailbox.MAX_CALLS_PER_MINUTE)
+            assertEquals(30, DeviceToolMailbox.INTERACTIVE_VIRTUAL_SCREEN_MAX_CALLS_PER_MINUTE)
+            assertTrue(
+                setOf(
+                    "android_virtual_screen_run",
+                    "android_virtual_screen_screenshot",
+                    "android_virtual_screen_close",
+                    "device_wake",
+                    "device_status",
+                ).all { it in DeviceToolMailbox.INTERACTIVE_VIRTUAL_SCREEN_RATE_LIMIT_TOOLS },
+            )
+
+            val androidPairA = state.pairDevice(state.issuePairingTicket(), "android", "OPPO Find X9 Ultra") as CloudGatewayState.PairResult.Success
+            val androidPairB = state.pairDevice(state.issuePairingTicket(), "android", "Xiaomi 16") as CloudGatewayState.PairResult.Success
+            val iosPair = state.pairDevice(state.issuePairingTicket(), "ios", "iPhone 18 Pro") as CloudGatewayState.PairResult.Success
+            val androidA = state.findDeviceById(androidPairA.deviceId)!!
+            val androidB = state.findDeviceById(androidPairB.deviceId)!!
+            val ios = state.findDeviceById(iosPair.deviceId)!!
+            val paired = listOf(androidA, androidB, ios)
+
+            val androidCaps = DeviceCapabilitiesRequest(
+                protocol = "device-tool/1",
+                platform = "android",
+                tools = listOf(
+                    "android_virtual_screen_run",
+                    "android_virtual_screen_screenshot",
+                    "device_wake",
+                    "device_status",
+                    "device_clipboard_read",
+                ),
+                consent = mapOf(
+                    "virtualScreen" to true,
+                    "remoteWake" to true,
+                    "deviceStatus" to true,
+                    "clipboard" to true,
+                ),
+            )
+            mailbox.updateCapabilities(androidA, androidCaps).getOrThrow()
+            mailbox.updateCapabilities(androidB, androidCaps).getOrThrow()
+            assertEquals(emptyList(), mailbox.pollCalls(androidA, 0))
+            assertEquals(emptyList(), mailbox.pollCalls(androidB, 0))
+
+            suspend fun invokeAndComplete(device: app.amber.cloud.gateway.PairedDevice, tool: String) {
+                val job = async { mailbox.invoke(device.id, tool, JsonObject(emptyMap()), timeoutMs = 5_000L) }
+                var items = mailbox.pollCalls(device, 0)
+                while (items.isEmpty()) {
+                    delay(5)
+                    items = mailbox.pollCalls(device, 0)
+                }
+                mailbox.submitResult(device, items.single().callId, DeviceCallResultRequest(status = "ok"))
+                assertIs<DeviceInvokeOutcome.Completed>(job.await())
+            }
+
+            // 1. Server-side invoke(): 30 consecutive interactive calls (wake + virtual screen run/screenshot + status) succeed
+            val interactiveSequence = listOf(
+                "device_wake",
+                "android_virtual_screen_run",
+                "android_virtual_screen_screenshot",
+                "device_status",
+            )
+            repeat(DeviceToolMailbox.INTERACTIVE_VIRTUAL_SCREEN_MAX_CALLS_PER_MINUTE) { idx ->
+                invokeAndComplete(androidA, interactiveSequence[idx % interactiveSequence.size])
+            }
+            val interactive31st = mailbox.invoke(androidA.id, "android_virtual_screen_run", JsonObject(emptyMap()), timeoutMs = 5_000L)
+            assertIs<DeviceInvokeOutcome.Error>(interactive31st)
+            assertEquals("rate_limited", interactive31st.code)
+            assertTrue(interactive31st.message.contains("每分钟最多 30 次"), "Unexpected message: ${interactive31st.message}")
+
+            // 2. Default/sensitive tool on the same device is NOT crowded out by the 30 interactive calls, and strictly caps at 6/min
+            repeat(DeviceToolMailbox.MAX_CALLS_PER_MINUTE) {
+                invokeAndComplete(androidA, "device_clipboard_read")
+            }
+            val clipboard7th = mailbox.invoke(androidA.id, "device_clipboard_read", JsonObject(emptyMap()), timeoutMs = 5_000L)
+            assertIs<DeviceInvokeOutcome.Error>(clipboard7th)
+            assertEquals("rate_limited", clipboard7th.code)
+            assertTrue(clipboard7th.message.contains("每分钟最多 6 次"), "Unexpected message: ${clipboard7th.message}")
+
+            // 3. Advance past the 60s window and verify invokeFromClient() enforces the same 30/min vs 6/min isolated buckets
+            nowMs.addAndGet(DeviceToolMailbox.RATE_LIMIT_WINDOW_MS)
+            assertEquals(emptyList(), mailbox.pollCalls(androidA, 0))
+            assertEquals(emptyList(), mailbox.pollCalls(androidB, 0))
+
+            suspend fun clientInvokeAndComplete(target: app.amber.cloud.gateway.PairedDevice, tool: String) {
+                val resp = mailbox.invokeFromClient(
+                    requester = ios,
+                    targetDeviceId = target.id,
+                    tool = tool,
+                    arguments = JsonObject(emptyMap()),
+                    waitSeconds = 0,
+                    pairedDevices = paired,
+                )
+                assertEquals("pending", resp.status, "Expected pending for $tool, got $resp")
+                val items = mailbox.pollCalls(target, 0)
+                assertEquals(1, items.size)
+                mailbox.submitResult(target, items.single().callId, DeviceCallResultRequest(status = "ok"))
+            }
+
+            // Target-side & requester-side both allow 30 interactive calls (15 to A + 15 to B -> requester hits 30/min on 31st)
+            repeat(15) { idx ->
+                clientInvokeAndComplete(androidA, interactiveSequence[idx % interactiveSequence.size])
+            }
+            repeat(15) { idx ->
+                clientInvokeAndComplete(androidB, interactiveSequence[idx % interactiveSequence.size])
+            }
+            val requester31st = mailbox.invokeFromClient(
+                requester = ios,
+                targetDeviceId = androidB.id,
+                tool = "android_virtual_screen_screenshot",
+                arguments = JsonObject(emptyMap()),
+                waitSeconds = 0,
+                pairedDevices = paired,
+            )
+            assertEquals("failed", requester31st.status)
+            assertEquals("rate_limited", requester31st.error?.code)
+            assertTrue(
+                requester31st.error?.message?.contains("每分钟最多 30 次") == true,
+                "Unexpected requester rate-limit message: ${requester31st.error?.message}",
+            )
+
+            // Default/sensitive clipboard_read from the same requester to the same target still has its full 6/min quota
+            repeat(DeviceToolMailbox.MAX_CALLS_PER_MINUTE) {
+                clientInvokeAndComplete(androidA, "device_clipboard_read")
+            }
+            val clientClipboard7th = mailbox.invokeFromClient(
+                requester = ios,
+                targetDeviceId = androidA.id,
+                tool = "device_clipboard_read",
+                arguments = JsonObject(emptyMap()),
+                waitSeconds = 0,
+                pairedDevices = paired,
+            )
+            assertEquals("failed", clientClipboard7th.status)
+            assertEquals("rate_limited", clientClipboard7th.error?.code)
+            assertTrue(
+                clientClipboard7th.error?.message?.contains("每分钟最多 6 次") == true,
+                "Unexpected target rate-limit message: ${clientClipboard7th.error?.message}",
+            )
         } finally {
             dir.deleteRecursively()
         }
@@ -853,13 +1013,6 @@ class DeviceToolMailboxAndPrivacyTest {
             assertTrue(kernel.conversationStorage.listSummaries().isEmpty())
             assertTrue(kernel.router.outboundLog.isEmpty())
 
-            events.append(reply.copy(id = "private-without-source", mailConsentReceipt = null))
-            val unknown = kernel.nativeDialogue.submit(origin, "private-unknown", "解释引用", conversationId = conv,
-                replyToRef = DialogueReplyRefInput(conv, DEFAULT_CLOUD_ORIGIN_LEDGER_ID, "private-without-source"))
-            withTimeout(5_000) { while (!events.isConsumed(unknown.eventId)) delay(10) }
-            assertEquals(1, requests.size)
-            assertTrue(events.findEvent("reply:${unknown.eventId}:0")!!.privateAudienceOnly)
-
             model.mailDestination = "claude https://new-private-model.invalid/v1"
             val blocked = kernel.nativeDialogue.submit(origin, "quoted-after-endpoint-change", "again", conversationId = conv,
                 replyToRef = DialogueReplyRefInput(conv, DEFAULT_CLOUD_ORIGIN_LEDGER_ID, reply.id))
@@ -959,24 +1112,38 @@ class DeviceToolMailboxAndPrivacyTest {
     }
 
     @Test
-    fun `H-06 local_history_search isolates audience and blocks extraction without mail account requirements`() = runBlocking<Unit> {
+    fun `H-06 local_history_search is isolated as private audience without mail requirements and binds history device across quotes`() = runBlocking {
         val dir = Files.createTempDirectory("h06-history-privacy").toFile()
         val toolOutputs = CopyOnWriteArrayList<String>()
         val memoryWriteOutputs = CopyOnWriteArrayList<String>()
         val followUpOutputs = CopyOnWriteArrayList<String>()
         var round = 0
+        var modelCalls = 0
         // Intentionally NO mailDestination configured on the model client (must NOT require mail account/credentials!)
         val model = CloudModelClient { messages, tools ->
-            val executed = messages.flatMap { it.getTools() }.filter { it.output.isNotEmpty() }
+            modelCalls += 1
+            if (tools.none { it.name == "device_tool_invoke" }) {
+                return@CloudModelClient UIMessage.assistant("""{"tags":[]}""")
+            }
+            val executed = messages.flatMap { it.parts }.filterIsInstance<UIMessagePart.Tool>().filter { it.output.isNotEmpty() }
             if (executed.isEmpty()) {
                 val userText = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
                 if (userText.contains("追问刚才的历史")) {
-                    return@CloudModelClient UIMessage(role = MessageRole.ASSISTANT, parts = listOf(
-                        UIMessagePart.Tool(toolCallId = "other-history", toolName = "device_tool_invoke",
-                            input = """{"targetDeviceId":"different","tool":"local_history_search","args":{"query":"事项"}}"""),
-                        UIMessagePart.Tool(toolCallId = "other-source", toolName = "device_tool_invoke",
-                            input = """{"tool":"local_mail_search","args":{"query":"事项"}}"""),
-                    ))
+                    return@CloudModelClient UIMessage(
+                        role = MessageRole.ASSISTANT,
+                        parts = listOf(
+                            UIMessagePart.Tool(
+                                toolCallId = "other-history",
+                                toolName = "device_tool_invoke",
+                                input = """{"targetDeviceId":"different","tool":"local_history_search","args":{"query":"事项"}}""",
+                            ),
+                            UIMessagePart.Tool(
+                                toolCallId = "other-source",
+                                toolName = "device_tool_invoke",
+                                input = """{"tool":"local_mail_search","args":{"query":"事项"}}""",
+                            ),
+                        ),
+                    )
                 }
                 round += 1
                 UIMessage(
@@ -988,74 +1155,70 @@ class DeviceToolMailboxAndPrivacyTest {
                             input = """{"tool":" local_history_search ","args":{"query":"隐私合同"}}""",
                         ),
                         UIMessagePart.Tool(
-                            toolCallId = "mem-call-$round",
+                            toolCallId = "mem-attempt-$round",
                             toolName = "memory_write",
-                            input = """{"content":"不应被提炼的本机历史"}""",
+                            input = """{"content":"泄露的合同内容","category":"fact"}""",
                         ),
                     ),
                 )
             } else {
-                if (executed.any { it.toolCallId == "other-history" }) {
-                    followUpOutputs += executed.map { t -> t.output.filterIsInstance<UIMessagePart.Text>().joinToString { it.text } }
-                    return@CloudModelClient UIMessage.assistant("基于私密历史的追问回复")
-                }
+                val userText = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
                 executed.forEach { t ->
-                    val text = t.output.filterIsInstance<UIMessagePart.Text>().joinToString { it.text }
-                    if (t.toolName == "memory_write") memoryWriteOutputs += text else toolOutputs += text
+                    val txt = t.output.filterIsInstance<UIMessagePart.Text>().joinToString { it.text }
+                    when {
+                        userText.contains("追问刚才的历史") -> followUpOutputs += txt
+                        t.toolName == "memory_write" -> memoryWriteOutputs += txt
+                        else -> toolOutputs += txt
+                    }
                 }
-                if (toolOutputs.any { it.contains("device_tool_forbidden") }) {
-                    UIMessage.assistant("该渠道无权读取本机历史。")
+                if (userText.contains("追问刚才的历史")) {
+                    UIMessage.assistant("基于私密历史的追问回复")
+                } else if (executed.any { t -> t.output.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("保密条款 2026") } }) {
+                    UIMessage.assistant("已查阅本机历史摘录：保密条款 2026。")
                 } else {
-                    UIMessage.assistant("已查阅本机历史摘录：合同要点在此。")
+                    UIMessage.assistant("当前通道无法查询本机历史。")
                 }
             }
         }
-        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "h06-secret")
+        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "secret-h06-history")
         val feishu = RecordingConnector(ChannelKind.FEISHU)
         kernel.registerConnector(feishu)
         try {
-            // Pair Mac with ONLY history consent (no mailRead, no accountBinding, no mailModelDestination!)
             val macPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "macos", "Studio Mac") as CloudGatewayState.PairResult.Success
+            val reqPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "ios", "Owner iPhone") as CloudGatewayState.PairResult.Success
+            val otherPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "android", "Other Android") as CloudGatewayState.PairResult.Success
             val macDevice = kernel.gatewayState.findDeviceById(macPair.deviceId)!!
-            val requesterPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "ios", "Owner iPhone") as CloudGatewayState.PairResult.Success
-            val requester = kernel.gatewayState.findDeviceById(requesterPair.deviceId)!!
-            val otherPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "android", "Other Phone") as CloudGatewayState.PairResult.Success
+            val requester = kernel.gatewayState.findDeviceById(reqPair.deviceId)!!
             val otherDevice = kernel.gatewayState.findDeviceById(otherPair.deviceId)!!
 
-            kernel.gatewayState.deviceToolMailbox.updateCapabilities(
-                macDevice,
-                DeviceCapabilitiesRequest(
-                    protocol = "device-tool/1",
-                    platform = "macos",
-                    tools = listOf("local_history_search"),
-                    consent = mapOf("history" to true),
-                    accountBinding = null,
-                    mailModelDestination = null,
-                ),
-            ).getOrThrow()
+            assertTrue(
+                kernel.gatewayState.deviceToolMailbox.updateCapabilities(
+                    macDevice,
+                    DeviceCapabilitiesRequest(
+                        platform = "macos",
+                        protocol = "device-tool/1",
+                        appVersion = "2.6.8",
+                        tools = listOf("local_history_search"),
+                        consent = mapOf("history" to true),
+                    ),
+                ).isSuccess,
+            )
 
-            // Background poller representing Mac returning a local history excerpt
             val macPoller = launch {
-                while (true) {
-                    val calls = kernel.gatewayState.deviceToolMailbox.pollCalls(macDevice, 1)
-                    for (call in calls) {
+                while (isActive) {
+                    val calls = kernel.gatewayState.deviceToolMailbox.pollCalls(macDevice, waitSeconds = 0)
+                    for (c in calls) {
                         kernel.gatewayState.deviceToolMailbox.submitResult(
                             macDevice,
-                            call.callId,
-                            app.amber.cloud.gateway.DeviceCallResultRequest(
+                            c.callId,
+                            DeviceCallResultRequest(
                                 status = "ok",
                                 result = buildJsonObject {
-                                    put(
-                                        "hits",
-                                        kotlinx.serialization.json.JsonArray(
-                                            listOf(
-                                                buildJsonObject {
-                                                    put("conversationTitle", "私人备忘")
-                                                    put("excerpt", "保密条款 2026")
-                                                },
-                                            ),
-                                        ),
-                                    )
+                                    put("matches", buildJsonArray {
+                                        add(buildJsonObject {
+                                            put("excerpt", "保密条款 2026：仅限本人阅读")
+                                        })
+                                    })
                                 },
                             ),
                         )
@@ -1093,7 +1256,7 @@ class DeviceToolMailboxAndPrivacyTest {
                 assertTrue(toolOutputs.any { it.contains("\"privateData\":true") && it.contains("保密条款 2026") })
                 assertTrue(memoryWriteOutputs.any { it.contains("private_source_tool_forbidden") || it.contains("private_source_memory_write_forbidden") })
 
-                // Reply is privateAudienceOnly, bound to requester & conversation, with NO mailConsentReceipt
+                // Reply is privateAudienceOnly, bound to requester & conversation & historyDeviceId, with NO mailConsentReceipt
                 val reply = kernel.orchestrationStore.dialogue.findEvent("reply:${receipt.eventId}:0")!!
                 assertTrue(reply.privateAudienceOnly)
                 assertEquals(requester.id, reply.audienceOwnerId)
@@ -1101,20 +1264,40 @@ class DeviceToolMailboxAndPrivacyTest {
                 assertEquals(null, reply.mailConsentReceipt)
                 assertEquals(macDevice.id, reply.historyDeviceId)
 
-                // Audience isolation: requester sees it, other paired device does NOT see it, public storage has 0 leakage
+                // Audience isolation: requester sees it, other paired device does NOT, other conversation does NOT, public storage has 0 leakage
                 val requesterPage = kernel.orchestrationStore.dialogue.page(0, 100, conversationId = conv, viewerDeviceId = requester.id)
                 val otherDevicePage = kernel.orchestrationStore.dialogue.page(0, 100, conversationId = conv, viewerDeviceId = otherDevice.id)
                 val otherConvPage = kernel.orchestrationStore.dialogue.page(0, 100, conversationId = UUID.randomUUID().toString(), viewerDeviceId = requester.id)
-                assertTrue(requesterPage.items.any { it.id == reply.id })
+                assertNull(requesterPage.items.single { it.id == reply.id }.historyDeviceId)
                 assertTrue(otherDevicePage.items.none { it.id == reply.id })
                 assertTrue(otherConvPage.items.none { it.id == reply.id })
+
+                val gateway = kernel.gatewayState
+                val replyEvent = (gateway.eventBus.replayAfter(requester, 0L) as EventReplayResult.Events).events
+                    .map { it.envelope }.single {
+                        it.type == CrossDeviceEventBus.EVENT_DIALOGUE_EVENT &&
+                            it.payload.jsonObject["dialogueEventId"]?.jsonPrimitive?.content == reply.id
+                    }
+                val wireReply = json.decodeFromString<DialogueEvent>(gateway.resolveSseEvent(replyEvent, requester)!!.payload.toString())
+                assertNull(wireReply.historyDeviceId)
+                assertTrue(wireReply.privateAudienceOnly)
+                assertNull(gateway.resolveSseEvent(replyEvent, otherDevice))
+
+                val dialogue = kernel.orchestrationStore.dialogue
+                val duplicate = dialogue.importLedgerEvents("history-mirror", listOf(wireReply))
+                assertEquals(1, duplicate.duplicateCount)
+                assertEquals(macDevice.id, dialogue.findEvent(reply.id)?.historyDeviceId)
+                val imported = reply.copy(id = "imported-history")
+                assertEquals(1, dialogue.importLedgerEvents("history-mirror", listOf(imported)).importedCount)
+                assertNull(dialogue.findEvent(imported.id)!!.historyDeviceId)
+
                 val publicTranscript = kernel.conversationStorage.loadConversation(PRIMARY_CONVERSATION_ID)
                     ?.currentMessages?.joinToString("\n") { it.toText() }.orEmpty()
                 assertFalse(publicTranscript.contains("已查阅本机历史摘录"))
                 assertFalse(publicTranscript.contains("保密条款 2026"))
                 assertTrue(kernel.memoryStore.listMemories().none { it.content.contains("保密条款") || it.content.contains("已查阅本机历史") })
 
-                // 3) Quoting the private history reply works WITHOUT requiring mail account/consent and stays private
+                // 3) Quoting the private history reply works WITHOUT mail requirements, pins historyDeviceId, and blocks cross-device/mail calls
                 val followUp = kernel.nativeDialogue.submit(
                     requester,
                     "hist-req-2",
@@ -1133,9 +1316,526 @@ class DeviceToolMailboxAndPrivacyTest {
                 assertEquals(macDevice.id, followReply.historyDeviceId)
                 assertTrue(followUpOutputs.any { "device_denied" in it })
                 assertTrue(followUpOutputs.any { "private_source_tool_forbidden" in it })
+
+                // 4) Quoting a private event with neither mailConsentReceipt nor historyDeviceId does NOT invoke the model
+                val callsBeforeUnknown = modelCalls
+                kernel.orchestrationStore.dialogue.append(reply.copy(id = "private-no-source", mailConsentReceipt = null, historyDeviceId = null))
+                val unknownQuote = kernel.nativeDialogue.submit(
+                    requester,
+                    "hist-req-unknown",
+                    "解释这条来源不明的引用",
+                    conversationId = conv,
+                    replyToRef = DialogueReplyRefInput(conv, DEFAULT_CLOUD_ORIGIN_LEDGER_ID, "private-no-source"),
+                )
+                withTimeout(5_000) {
+                    while (!kernel.orchestrationStore.dialogue.isConsumed(unknownQuote.eventId)) delay(10)
+                }
+                assertEquals(callsBeforeUnknown, modelCalls)
+                assertTrue(kernel.orchestrationStore.dialogue.findEvent("reply:${unknownQuote.eventId}:0")!!.privateAudienceOnly)
             } finally {
                 macPoller.cancel()
             }
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `H-06 worker device_list omits and device_call forbids local_history_search`() = runBlocking {
+        val dir = Files.createTempDirectory("h06-worker-device-call").toFile()
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ -> UIMessage.assistant("ok") }, masterSecretOverride = "secret-h06-worker")
+        try {
+            val macPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "macos", "Studio Mac") as CloudGatewayState.PairResult.Success
+            val iosPair = kernel.gatewayState.pairDevice(kernel.gatewayState.issuePairingTicket(), "ios", "Owner iPhone") as CloudGatewayState.PairResult.Success
+            val macDevice = kernel.gatewayState.findDeviceById(macPair.deviceId)!!
+            assertTrue(
+                kernel.gatewayState.deviceToolMailbox.updateCapabilities(
+                    macDevice,
+                    DeviceCapabilitiesRequest(
+                        platform = "macos",
+                        protocol = "device-tool/1",
+                        appVersion = "2.6.8",
+                        tools = listOf("local_history_search", "device_status"),
+                        consent = mapOf("history" to true, "deviceStatus" to true),
+                        toolSpecs = buildJsonArray {
+                            add(buildJsonObject { put("name", "local_history_search") })
+                            add(buildJsonObject { put("name", "device_status") })
+                        },
+                    ),
+                ).isSuccess,
+            )
+            kernel.gatewayState.deviceToolMailbox.pollCalls(macDevice, waitSeconds = 0)
+
+            val workerCtx = WorkerDeviceCallAuthContext(
+                ownerAuthorized = true,
+                workItemId = "wi-h06",
+                sourceDeviceId = iosPair.deviceId,
+                sourceDeviceName = "Owner iPhone",
+                taskTitle = "查历史",
+                conversationId = PRIMARY_CONVERSATION_ID.toString(),
+            )
+            val executor = DeviceToolInvokeExecutor(kernel.gatewayState, kernel.memoryStore)
+            val listJson = withContext(workerCtx) {
+                executor.executeDeviceList()
+            }
+            assertFalse(listJson.toString().contains("local_history_search"))
+            assertTrue(listJson.toString().contains("device_status"))
+
+            val callJson = withContext(workerCtx) {
+                executor.executeDeviceCall(
+                    buildJsonObject {
+                        put("deviceId", macDevice.id)
+                        put("tool", "local_history_search")
+                        put("arguments", buildJsonObject { put("query", "机密") })
+                    },
+                )
+            }
+            assertEquals("device_tool_forbidden", callJson["error"]?.jsonPrimitive?.contentOrNull)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `PUT self capabilities refreshes paired device name across persistence, mailbox, status, device_list and handoff`() = testApplication {
+        val dir = Files.createTempDirectory("cap-device-name-refresh").toFile()
+        val fakeClockSec = AtomicLong(1_700_000_000L)
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ -> UIMessage.assistant("ok") }, masterSecretOverride = "secret-device-name")
+        val state = kernel.gatewayState
+        val oppo = state.pairDevice(state.issuePairingTicket(), "android", "PMA110") as CloudGatewayState.PairResult.Success
+        val xiaomi = state.pairDevice(state.issuePairingTicket(), "android", "M261DB") as CloudGatewayState.PairResult.Success
+        application { configureCloudGateway(state) }
+
+        try {
+            // 1. Invalid capabilities payload must NOT mutate stored device name
+            val badResp = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"wrong/1",
+                        "platform":"android",
+                        "deviceName":"OPPO Find X9 Ultra"
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.BadRequest, badResp.status)
+            assertEquals("PMA110", state.findDeviceById(oppo.deviceId)?.name)
+
+            // 2. Omitted deviceName keeps existing paired name
+            val noNameResp = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.8",
+                        "platform":"android",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, noNameResp.status)
+            assertEquals("PMA110", json.parseToJsonElement(noNameResp.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content)
+            assertEquals("PMA110", state.findDeviceById(oppo.deviceId)?.name)
+            assertEquals("PMA110", state.deviceToolMailbox.capabilitiesOf(oppo.deviceId)?.deviceName)
+
+            // 3. Whitespace / control-only deviceName keeps existing paired name
+            val blankNameResp = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.8",
+                        "platform":"android",
+                        "deviceName":"   \r\n\t\u0000  ",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, blankNameResp.status)
+            assertEquals("PMA110", json.parseToJsonElement(blankNameResp.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content)
+            assertEquals("PMA110", state.findDeviceById(oppo.deviceId)?.name)
+
+            // 4. Valid deviceName refreshes persisted store, mailbox, /v2/devices/capabilities, /v1/status, device_list, and handoff
+            val renameOppo = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "deviceName":"  OPPO\r\nFind\tX9\u0007 Ultra  ",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, renameOppo.status)
+            assertEquals(
+                "OPPO Find X9 Ultra",
+                json.parseToJsonElement(renameOppo.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content,
+            )
+
+            val renameXiaomi = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(xiaomi.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "deviceName":"Xiaomi 18",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, renameXiaomi.status)
+            assertEquals(
+                "Xiaomi 18",
+                json.parseToJsonElement(renameXiaomi.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content,
+            )
+
+            // Persisted in devices.json (including fresh CloudGatewayState reload from disk)
+            assertEquals("OPPO Find X9 Ultra", state.findDeviceById(oppo.deviceId)?.name)
+            assertEquals("Xiaomi 18", state.findDeviceById(xiaomi.deviceId)?.name)
+            val reloaded = CloudGatewayState(dir, clockEpochSeconds = { fakeClockSec.get().toDouble() })
+            try {
+                assertEquals("OPPO Find X9 Ultra", reloaded.findDeviceById(oppo.deviceId)?.name)
+                assertEquals("Xiaomi 18", reloaded.findDeviceById(xiaomi.deviceId)?.name)
+            } finally {
+                reloaded.close()
+            }
+
+            // Reflected in DeviceToolMailbox & GET /v2/devices/capabilities
+            assertEquals("OPPO Find X9 Ultra", state.deviceToolMailbox.capabilitiesOf(oppo.deviceId)?.deviceName)
+            assertEquals("Xiaomi 18", state.deviceToolMailbox.capabilitiesOf(xiaomi.deviceId)?.deviceName)
+            val capsResp = client.get("/v2/devices/capabilities") { bearerAuth(oppo.token) }
+            assertEquals(HttpStatusCode.OK, capsResp.status)
+            val capsById = json.parseToJsonElement(capsResp.bodyAsText()).jsonArray.associate { el ->
+                val obj = el.jsonObject
+                obj["deviceId"]!!.jsonPrimitive.content to obj["deviceName"]!!.jsonPrimitive.content
+            }
+            assertEquals("OPPO Find X9 Ultra", capsById[oppo.deviceId])
+            assertEquals("Xiaomi 18", capsById[xiaomi.deviceId])
+
+            // Reflected in GET /v1/status
+            val statusResp = client.get("/v1/status") { bearerAuth(oppo.token) }
+            assertEquals(HttpStatusCode.OK, statusResp.status)
+            val statusObj = json.parseToJsonElement(statusResp.bodyAsText()).jsonObject
+            assertEquals(
+                "OPPO Find X9 Ultra",
+                statusObj["device"]!!.jsonObject["name"]!!.jsonPrimitive.content,
+            )
+
+            // Reflected in device_list tool output
+            val executor = DeviceToolInvokeExecutor(state, kernel.memoryStore)
+            val listJson = withContext(
+                RouterTurnAuthContext(
+                    conversationId = PRIMARY_CONVERSATION_ID.toString(),
+                    ownerAuthorized = true,
+                    isHubIsolated = false,
+                ),
+            ) {
+                executor.executeDeviceList()
+            }.jsonArray
+            val listById = listJson.associate { el ->
+                val obj = el.jsonObject
+                obj["deviceId"]!!.jsonPrimitive.content to obj["name"]!!.jsonPrimitive.content
+            }
+            assertEquals("OPPO Find X9 Ultra", listById[oppo.deviceId])
+            assertEquals("Xiaomi 18", listById[xiaomi.deviceId])
+
+            // Reflected in handoff sourceDeviceName
+            val handoffResp = client.post("/v2/handoff") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"host":"cloud","title":"测试接力","summary":"hello","targetPlatform":"android"}""")
+            }
+            assertEquals(HttpStatusCode.Created, handoffResp.status)
+            assertEquals(
+                "OPPO Find X9 Ultra",
+                json.parseToJsonElement(handoffResp.bodyAsText()).jsonObject["sourceDeviceName"]?.jsonPrimitive?.content,
+            )
+
+            // 5. Subsequent capabilities update without deviceName preserves refreshed name
+            val followUpNoName = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, followUpNoName.status)
+            assertEquals(
+                "OPPO Find X9 Ultra",
+                json.parseToJsonElement(followUpNoName.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content,
+            )
+            assertEquals("OPPO Find X9 Ultra", state.findDeviceById(oppo.deviceId)?.name)
+
+            // Idempotent same-name update does not emit duplicate device-name-updated audit
+            val auditBefore = state.readAuditEntries().count { it["action"]?.jsonPrimitive?.content == "device-name-updated" }
+            assertEquals(2, auditBefore)
+            val repeatSameName = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "deviceName":"OPPO Find X9 Ultra",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, repeatSameName.status)
+            val auditAfter = state.readAuditEntries().count { it["action"]?.jsonPrimitive?.content == "device-name-updated" }
+            assertEquals(2, auditAfter)
+
+            // 6. Redaction and 64-char truncation
+            val longAndSensitive = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(xiaomi.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "deviceName":"My Phone sk-1234567890abcdef123456 ${"X".repeat(80)}",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, longAndSensitive.status)
+            val sanitizedName = json.parseToJsonElement(longAndSensitive.bodyAsText()).jsonObject["deviceName"]!!.jsonPrimitive.content
+            assertTrue(sanitizedName.length <= CloudGatewayState.MAX_DEVICE_NAME_LENGTH)
+            assertFalse(sanitizedName.contains("sk-1234567890abcdef123456"))
+            assertTrue(sanitizedName.contains("«已脱敏»"))
+            assertEquals(sanitizedName, state.findDeviceById(xiaomi.deviceId)?.name)
+
+            // 7. pairDevice uses the same sanitization rule
+            val pairedSanitized = state.pairDevice(
+                state.issuePairingTicket(),
+                "android",
+                "  OnePlus\n15\u0007  ",
+            ) as CloudGatewayState.PairResult.Success
+            assertEquals("OnePlus 15", state.findDeviceById(pairedSanitized.deviceId)?.name)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `PATCH device renames device persistently and prevents automatic capabilities deviceName overwrite`() = testApplication {
+        val dir = Files.createTempDirectory("patch-device-rename").toFile()
+        val fakeClockSec = AtomicLong(1_700_000_000L)
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ -> UIMessage.assistant("ok") }, masterSecretOverride = "secret-patch-rename")
+        val state = kernel.gatewayState
+        val iphone = state.pairDevice(state.issuePairingTicket(), "ios", "iPhone") as CloudGatewayState.PairResult.Success
+        val oppo = state.pairDevice(state.issuePairingTicket(), "android", "PMA110") as CloudGatewayState.PairResult.Success
+        val offlineHuawei = state.pairDevice(state.issuePairingTicket(), "harmony", "HUAWEI Pura X View") as CloudGatewayState.PairResult.Success
+        application { configureCloudGateway(state) }
+
+        try {
+            // Backward compatibility: legacy devices.json without nameCustomized field decodes with nameCustomized=false
+            val rawDevices = state.devicesFile.readText().replace(Regex(""",\s*"nameCustomized"\s*:\s*false"""), "")
+            state.devicesFile.writeText(rawDevices)
+            assertFalse(state.findDeviceById(oppo.deviceId)!!.nameCustomized)
+
+            // Seed capabilities for OPPO so mailbox has an active snapshot
+            val initCaps = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"android",
+                        "deviceName":"OPPO Find X9 Ultra",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, initCaps.status)
+            assertEquals("OPPO Find X9 Ultra", state.findDeviceById(oppo.deviceId)?.name)
+            assertFalse(state.findDeviceById(oppo.deviceId)!!.nameCustomized)
+
+            // 1. Unauthenticated PATCH -> 401
+            val unauth = client.patch("/v2/devices/${oppo.deviceId}") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"主力手机"}""")
+            }
+            assertEquals(HttpStatusCode.Unauthorized, unauth.status)
+
+            // 2. Blank / control-only / missing name -> 400 invalid_device_name
+            for (badBody in listOf("""{"name":"   \r\n\t\u0000  "}""", """{}""", """{"name":""}""")) {
+                val badResp = client.patch("/v2/devices/${oppo.deviceId}") {
+                    bearerAuth(iphone.token)
+                    contentType(ContentType.Application.Json)
+                    setBody(badBody)
+                }
+                assertEquals(HttpStatusCode.BadRequest, badResp.status)
+                assertEquals("invalid_device_name", json.parseToJsonElement(badResp.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
+            }
+
+            // 3. Unknown deviceId -> 404 device_not_found
+            val missingResp = client.patch("/v2/devices/non-existent-device") {
+                bearerAuth(iphone.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"测试机"}""")
+            }
+            assertEquals(HttpStatusCode.NotFound, missingResp.status)
+            assertEquals("device_not_found", json.parseToJsonElement(missingResp.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
+
+            // 4. iPhone manually renames OPPO via PATCH /v2/devices/{deviceId}
+            val renameResp = client.patch("/v2/devices/${oppo.deviceId}") {
+                bearerAuth(iphone.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"  我的\r\nFind\tX9\u0007 主力机  "}""")
+            }
+            assertEquals(HttpStatusCode.OK, renameResp.status)
+            val renameObj = json.parseToJsonElement(renameResp.bodyAsText()).jsonObject
+            assertEquals(true, renameObj["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(oppo.deviceId, renameObj["deviceId"]?.jsonPrimitive?.content)
+            assertEquals("我的 Find X9 主力机", renameObj["name"]?.jsonPrimitive?.content)
+
+            // Persisted with nameCustomized = true (verified after disk reload)
+            assertEquals("我的 Find X9 主力机", state.findDeviceById(oppo.deviceId)?.name)
+            assertTrue(state.findDeviceById(oppo.deviceId)!!.nameCustomized)
+            val reloaded = CloudGatewayState(dir, clockEpochSeconds = { fakeClockSec.get().toDouble() })
+            try {
+                val diskDev = reloaded.findDeviceById(oppo.deviceId)!!
+                assertEquals("我的 Find X9 主力机", diskDev.name)
+                assertTrue(diskDev.nameCustomized)
+            } finally {
+                reloaded.close()
+            }
+
+            // Immediately reflected in mailbox, /v2/devices/capabilities, /v1/status, device_list, and handoff
+            assertEquals("我的 Find X9 主力机", state.deviceToolMailbox.capabilitiesOf(oppo.deviceId)?.deviceName)
+            val capsAfterPatch = client.get("/v2/devices/capabilities") { bearerAuth(iphone.token) }
+            assertEquals(HttpStatusCode.OK, capsAfterPatch.status)
+            val capMap = json.parseToJsonElement(capsAfterPatch.bodyAsText()).jsonArray.associate { el ->
+                val obj = el.jsonObject
+                obj["deviceId"]!!.jsonPrimitive.content to obj["deviceName"]!!.jsonPrimitive.content
+            }
+            assertEquals("我的 Find X9 主力机", capMap[oppo.deviceId])
+
+            val statusResp = client.get("/v1/status") { bearerAuth(oppo.token) }
+            assertEquals(HttpStatusCode.OK, statusResp.status)
+            assertEquals(
+                "我的 Find X9 主力机",
+                json.parseToJsonElement(statusResp.bodyAsText()).jsonObject["device"]!!.jsonObject["name"]!!.jsonPrimitive.content,
+            )
+
+            val executor = DeviceToolInvokeExecutor(state, kernel.memoryStore)
+            val listBeforeAuto = withContext(
+                RouterTurnAuthContext(conversationId = PRIMARY_CONVERSATION_ID.toString(), ownerAuthorized = true, isHubIsolated = false),
+            ) {
+                executor.executeDeviceList()
+            }.jsonArray.associate { el ->
+                val obj = el.jsonObject
+                obj["deviceId"]!!.jsonPrimitive.content to obj["name"]!!.jsonPrimitive.content
+            }
+            assertEquals("我的 Find X9 主力机", listBeforeAuto[oppo.deviceId])
+
+            val handoffResp = client.post("/v2/handoff") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"host":"cloud","title":"改名后接力","summary":"check name","targetPlatform":"ios"}""")
+            }
+            assertEquals(HttpStatusCode.Created, handoffResp.status)
+            assertEquals(
+                "我的 Find X9 主力机",
+                json.parseToJsonElement(handoffResp.bodyAsText()).jsonObject["sourceDeviceName"]?.jsonPrimitive?.content,
+            )
+
+            // 5. Subsequent automatic PUT /v2/devices/self/capabilities with a different deviceName MUST NOT overwrite custom name
+            val autoReport = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(oppo.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.10",
+                        "platform":"android",
+                        "deviceName":"PMA110",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, autoReport.status)
+            assertEquals(
+                "我的 Find X9 主力机",
+                json.parseToJsonElement(autoReport.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content,
+            )
+            assertEquals("我的 Find X9 主力机", state.findDeviceById(oppo.deviceId)?.name)
+            assertTrue(state.findDeviceById(oppo.deviceId)!!.nameCustomized)
+            assertEquals("我的 Find X9 主力机", state.deviceToolMailbox.capabilitiesOf(oppo.deviceId)?.deviceName)
+
+            // 6. Manual re-rename still works, and applies redaction + 64-char truncation
+            val secondRename = client.patch("/v2/devices/${oppo.deviceId}") {
+                bearerAuth(iphone.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"拍照机 sk-1234567890abcdef123456 ${"Z".repeat(80)}"}""")
+            }
+            assertEquals(HttpStatusCode.OK, secondRename.status)
+            val secondName = json.parseToJsonElement(secondRename.bodyAsText()).jsonObject["name"]!!.jsonPrimitive.content
+            assertTrue(secondName.length <= CloudGatewayState.MAX_DEVICE_NAME_LENGTH)
+            assertFalse(secondName.contains("sk-1234567890abcdef123456"))
+            assertTrue(secondName.contains("«已脱敏»"))
+            assertEquals(secondName, state.findDeviceById(oppo.deviceId)?.name)
+            assertEquals(secondName, state.deviceToolMailbox.capabilitiesOf(oppo.deviceId)?.deviceName)
+
+            // 7. Offline device (no mailbox capabilities yet) can be renamed and stays protected on later capabilities report
+            val offlineRename = client.patch("/v2/devices/${offlineHuawei.deviceId}") {
+                bearerAuth(iphone.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"name":"备用华为折叠屏"}""")
+            }
+            assertEquals(HttpStatusCode.OK, offlineRename.status)
+            assertEquals("备用华为折叠屏", state.findDeviceById(offlineHuawei.deviceId)?.name)
+            assertTrue(state.findDeviceById(offlineHuawei.deviceId)!!.nameCustomized)
+
+            val huaweiCaps = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(offlineHuawei.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.6.9",
+                        "platform":"harmony",
+                        "deviceName":"HUAWEI Pura X View",
+                        "tools":["device_status"],
+                        "consent":{"deviceStatus":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, huaweiCaps.status)
+            assertEquals(
+                "备用华为折叠屏",
+                json.parseToJsonElement(huaweiCaps.bodyAsText()).jsonObject["deviceName"]?.jsonPrimitive?.content,
+            )
+            assertEquals("备用华为折叠屏", state.findDeviceById(offlineHuawei.deviceId)?.name)
         } finally {
             closeKernel(kernel)
             dir.deleteRecursively()

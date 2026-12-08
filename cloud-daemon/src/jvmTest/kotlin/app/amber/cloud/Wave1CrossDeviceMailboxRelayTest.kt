@@ -4,8 +4,11 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.cloud.gateway.AgentCentricApi
 import app.amber.cloud.gateway.CloudGatewayState
+import app.amber.cloud.gateway.CompositePushSender
 import app.amber.cloud.gateway.DeviceCapabilitiesSnapshot
 import app.amber.cloud.gateway.DeviceToolMailbox
+import app.amber.cloud.gateway.PushMessagePayload
+import app.amber.cloud.gateway.PushSender
 import app.amber.cloud.gateway.RelayItemCreateRequest
 import app.amber.cloud.gateway.RelayItemFull
 import app.amber.cloud.gateway.RelayItemListResponse
@@ -17,6 +20,8 @@ import app.amber.cloud.orchestration.DialoguePage
 import app.amber.cloud.orchestration.RouterTurnAuthContext
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
+import app.amber.cloud.runtime.ToolRiskLevel
+import app.amber.cloud.runtime.ToolRiskPolicy
 import app.amber.cloud.runtime.TurnPrivacyState
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.delete
@@ -46,6 +51,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.nio.file.Files
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -403,6 +409,225 @@ class Wave1CrossDeviceMailboxRelayTest {
                 while (capturedImageParts.get() < 2 || !capturedFileContent.get()) delay(25)
             }
             assertTrue(capturedFileContent.get())
+        } finally {
+            runBlocking {
+                kernel.router.awaitIdle(includeWorkers = true)
+                kernel.nativeDialogue.closeAndJoin()
+                kernel.conversationTagger.closeAndJoin()
+                kernel.commitmentExtractor.closeAndJoin()
+                kernel.supertagStore.close()
+                kernel.agentRegistry.close()
+                kernel.orchestrationStore.close()
+            }
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `device_wake enforces android-only platform, remoteWake consent, bringToForeground forwarding, and standby FCM wakeup`() = testApplication {
+        val dir = Files.createTempDirectory("wave1-device-wake").toFile()
+        val fakeClockSec = AtomicLong(1_765_000_000L)
+        val kernel = CloudAgentKernel(
+            dataDir = dir,
+            modelClient = CloudModelClient { _, _ -> UIMessage.assistant("ok") },
+            clockMs = { fakeClockSec.get() * 1_000L },
+        )
+        val state = kernel.gatewayState
+        val sentFcmPushes = CopyOnWriteArrayList<PushMessagePayload>()
+        state.pushSender = CompositePushSender(
+            fcm = PushSender { payload ->
+                sentFcmPushes.add(payload)
+                Result.success(Unit)
+            },
+        )
+        val ios = state.pairDevice(state.issuePairingTicket(), "ios", "iPhone 18 Pro") as CloudGatewayState.PairResult.Success
+        val android = state.pairDevice(state.issuePairingTicket(), "android", "OPPO Find X9 Ultra") as CloudGatewayState.PairResult.Success
+
+        application { configureCloudGateway(state, agentApi = AgentCentricApi(kernel)) }
+
+        try {
+            // Policy & tool schema check
+            assertEquals(ToolRiskLevel.L1, ToolRiskPolicy.classifyDeviceTool("device_wake"))
+            assertTrue("device_wake" in ToolRiskPolicy.P3_CLIENT_CALLABLE_TOOLS)
+            assertEquals("remoteWake", DeviceToolMailbox.consentKeyForTool("device_wake"))
+            assertFalse(DeviceToolMailbox.isWakeupForbiddenTool("device_wake"))
+            val def = kernel.deviceToolExecutor.toolDefinition()
+            assertTrue(def.description.contains("device_wake") && def.description.contains("canRemoteWake"))
+            assertTrue(def.parameters.toString().contains("\"device_wake\""))
+
+            // 1. iOS announcing device_wake gets it stripped
+            val iosCapResp = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(ios.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.8.0",
+                        "platform":"ios",
+                        "tools":["device_status","device_wake"],
+                        "consent":{"deviceStatus":true,"remoteWake":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, iosCapResp.status)
+            val iosSnap = json.decodeFromString<DeviceCapabilitiesSnapshot>(iosCapResp.bodyAsText())
+            assertEquals(listOf("device_status"), iosSnap.tools)
+
+            // 2. Android announces device_wake with remoteWake=false -> denied and omitted from connected-devices tail
+            val androidDeniedResp = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(android.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.8.0",
+                        "platform":"android",
+                        "tools":["device_status","device_wake"],
+                        "consent":{"deviceStatus":true,"remoteWake":false}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, androidDeniedResp.status)
+            val androidDeniedSnap = json.decodeFromString<DeviceCapabilitiesSnapshot>(androidDeniedResp.bodyAsText())
+            assertEquals(listOf("device_status", "device_wake"), androidDeniedSnap.tools)
+            assertFalse(state.deviceToolMailbox.renderConnectedDevicesTail(state.loadDevicesStrict())!!.contains("remoteWake"))
+
+            val authCtx = RouterTurnAuthContext(
+                ownerAuthorized = true,
+                conversationId = "00000000-0000-4000-8000-000000000009",
+                isHubIsolated = false,
+                directPrivateOwnerTurn = true,
+                nativePrivateOwnerTurn = true,
+                turnPrivacyState = TurnPrivacyState(),
+            )
+            val deniedOut = withContext(authCtx) {
+                kernel.deviceToolExecutor.execute(
+                    buildJsonObject {
+                        put("tool", "device_wake")
+                        put("targetDeviceId", android.deviceId)
+                    }
+                )
+            }
+            assertFalse(deniedOut["ok"]!!.jsonPrimitive.boolean)
+            assertEquals("device_denied", deniedOut["error"]!!.jsonPrimitive.content)
+
+            // 3. Invalid args rejected
+            val badArgOut = withContext(authCtx) {
+                kernel.deviceToolExecutor.execute(
+                    buildJsonObject {
+                        put("tool", "device_wake")
+                        put("args", buildJsonObject { put("bringToForeground", "yes") })
+                    }
+                )
+            }
+            assertFalse(badArgOut["ok"]!!.jsonPrimitive.boolean)
+            assertEquals("invalid_args", badArgOut["error"]!!.jsonPrimitive.content)
+
+            // 4. Enable remoteWake=true and register FCM token on Android -> capability summary includes remoteWake
+            val androidEnabledResp = client.put("/v2/devices/self/capabilities") {
+                bearerAuth(android.token)
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{
+                        "protocol":"device-tool/1",
+                        "appVersion":"2.8.0",
+                        "platform":"android",
+                        "tools":["device_status","device_wake"],
+                        "consent":{"deviceStatus":true,"remoteWake":true}
+                    }"""
+                )
+            }
+            assertEquals(HttpStatusCode.OK, androidEnabledResp.status)
+            val tail = state.deviceToolMailbox.renderConnectedDevicesTail(state.loadDevicesStrict())!!
+            assertTrue(tail.contains("remoteWake"), "Expected remoteWake in tail: $tail")
+
+            val regFcm = client.post("/v1/push-token") {
+                bearerAuth(android.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"token":"fcm-x9u-wake-token","provider":"fcm"}""")
+            }
+            assertEquals(HttpStatusCode.OK, regFcm.status)
+            assertFalse(state.deviceToolMailbox.isLive(android.deviceId))
+
+            // 5. Standby Android with FCM token: device_wake triggers FCM wakeup push, waits for poll reconnect, defaults bringToForeground=true, and gets >=25s budget
+            coroutineScope {
+                val standbyInvoke = async {
+                    withContext(authCtx) {
+                        kernel.deviceToolExecutor.execute(
+                            buildJsonObject {
+                                put("tool", "device_wake")
+                            }
+                        )
+                    }
+                }
+                withTimeout(2_000) {
+                    while (sentFcmPushes.isEmpty()) delay(10)
+                }
+                assertEquals(1, sentFcmPushes.size)
+                assertEquals(CompositePushSender.PROVIDER_FCM, sentFcmPushes[0].pushProvider)
+                assertEquals("device_call_wakeup", sentFcmPushes[0].type)
+                assertEquals("device_wake", sentFcmPushes[0].toolName)
+
+                val wakePoll = client.get("/v2/devices/self/calls?wait=5") { bearerAuth(android.token) }
+                val polled = json.parseToJsonElement(wakePoll.bodyAsText()).jsonArray
+                assertEquals(1, polled.size)
+                val callObj = polled[0].jsonObject
+                assertEquals("device_wake", callObj["tool"]!!.jsonPrimitive.content)
+                assertTrue(callObj["args"]!!.jsonObject["bringToForeground"]!!.jsonPrimitive.boolean)
+                val budgetMs = callObj["deadlineAt"]!!.jsonPrimitive.content.toLong() - state.deviceToolMailbox.clockMs()
+                assertTrue(budgetMs >= 25_000L, "Expected >=25s budget for standby device_wake, got $budgetMs")
+                val callId = callObj["callId"]!!.jsonPrimitive.content
+                assertEquals(
+                    HttpStatusCode.OK,
+                    client.post("/v2/devices/self/calls/$callId/result") {
+                        bearerAuth(android.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"status":"ok","result":{"unlocked":true,"screenOn":true,"broughtToForeground":true},"durationMs":850}""")
+                    }.status,
+                )
+                val out = standbyInvoke.await()
+                assertTrue(out["ok"]!!.jsonPrimitive.boolean)
+                assertEquals(android.deviceId, out["deviceId"]!!.jsonPrimitive.content)
+            }
+
+            // 6. Live Android: device_wake forwards explicit bringToForeground=false with >=25s budget without re-sending FCM wakeup
+            coroutineScope {
+                val poll = async { client.get("/v2/devices/self/calls?wait=5") { bearerAuth(android.token) } }
+                withTimeout(2_000) {
+                    while (!state.deviceToolMailbox.isLive(android.deviceId)) delay(10)
+                }
+                val invokeJob = async {
+                    withContext(authCtx) {
+                        kernel.deviceToolExecutor.execute(
+                            buildJsonObject {
+                                put("tool", "device_wake")
+                                put("args", buildJsonObject { put("bringToForeground", false) })
+                            }
+                        )
+                    }
+                }
+                val polled = json.parseToJsonElement(poll.await().bodyAsText()).jsonArray
+                assertEquals(1, polled.size)
+                val callObj = polled[0].jsonObject
+                assertEquals("device_wake", callObj["tool"]!!.jsonPrimitive.content)
+                assertFalse(callObj["args"]!!.jsonObject["bringToForeground"]!!.jsonPrimitive.boolean)
+                val budgetMs = callObj["deadlineAt"]!!.jsonPrimitive.content.toLong() - state.deviceToolMailbox.clockMs()
+                assertTrue(budgetMs >= 25_000L, "Expected >=25s budget for live device_wake, got $budgetMs")
+                assertEquals(1, sentFcmPushes.size)
+
+                val callId = callObj["callId"]!!.jsonPrimitive.content
+                assertEquals(
+                    HttpStatusCode.OK,
+                    client.post("/v2/devices/self/calls/$callId/result") {
+                        bearerAuth(android.token)
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"status":"ok","result":{"unlocked":true,"screenOn":true,"broughtToForeground":false},"durationMs":420}""")
+                    }.status,
+                )
+                val out = invokeJob.await()
+                assertTrue(out["ok"]!!.jsonPrimitive.boolean)
+                assertEquals(android.deviceId, out["deviceId"]!!.jsonPrimitive.content)
+            }
         } finally {
             runBlocking {
                 kernel.router.awaitIdle(includeWorkers = true)

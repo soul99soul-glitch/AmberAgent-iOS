@@ -13,8 +13,11 @@ import app.amber.cloud.orchestration.MailWatchRecord
 import app.amber.cloud.orchestration.OpenLoopRecord
 import app.amber.cloud.orchestration.OpenLoopStore
 import app.amber.cloud.proactive.CreatedProactiveWebhook
+import app.amber.cloud.proactive.FollowupBatchUploadRequest
 import app.amber.cloud.proactive.L1DeterministicFilter
 import app.amber.cloud.proactive.ProactiveFeedbackAction
+import app.amber.cloud.proactive.ProactiveFollowupCandidate
+import app.amber.cloud.proactive.ProactiveFollowupStore
 import app.amber.cloud.proactive.ProactiveMonitorRecord
 import app.amber.cloud.proactive.ProactiveRunHistoryEntry
 import app.amber.cloud.proactive.ProactiveRunResult
@@ -388,6 +391,69 @@ internal fun Application.configureProactiveRoutes(
             }
         }
 
+        get("/v2/proactive/followups") {
+            call.authenticateOwnerDevice() ?: return@get
+            val active = kernel.proactiveFollowupStore.listActive(kernel.clockMs())
+            val resp = buildJsonObject {
+                put(
+                    "candidates",
+                    json.encodeToJsonElement(
+                        kotlinx.serialization.builtins.ListSerializer(ProactiveFollowupCandidate.serializer()),
+                        active,
+                    ),
+                )
+            }
+            call.respondJson(200, json.encodeToString(JsonObject.serializer(), resp))
+        }
+
+        post("/v2/proactive/followups") {
+            val device = call.authenticateOwnerDevice() ?: return@post
+            if ((call.request.header(HttpHeaders.ContentLength)?.toLongOrNull() ?: 0L) > ProactiveFollowupStore.MAX_BATCH_BYTES) {
+                call.respondError(413, "followup_payload_too_large")
+                return@post
+            }
+            val rawBytes = try {
+                call.receiveChannel().readBoundedBody(ProactiveFollowupStore.MAX_BATCH_BYTES)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                call.respondError(400, "invalid_request_body")
+                return@post
+            }
+            if (rawBytes == null) {
+                call.respondError(413, "followup_payload_too_large")
+                return@post
+            }
+            val req = runCatching {
+                json.decodeFromString(FollowupBatchUploadRequest.serializer(), String(rawBytes, StandardCharsets.UTF_8))
+            }.getOrElse {
+                call.respondError(400, "invalid_followup_payload")
+                return@post
+            }
+            val combined = if (req.candidates.isNotEmpty()) req.candidates else req.items
+            when (val outcome = kernel.proactiveFollowupStore.upsertBatch(device.id, combined, kernel.clockMs())) {
+                is ProactiveFollowupStore.UpsertResult.Invalid -> {
+                    call.respondError(outcome.status, outcome.error)
+                }
+                is ProactiveFollowupStore.UpsertResult.Accepted -> {
+                    state.recordAudit(
+                        "proactive-followups-upsert",
+                        mapOf(
+                            "device" to device.id,
+                            "accepted" to outcome.acceptedCount.toString(),
+                            "stored" to outcome.storedCount.toString(),
+                        ),
+                    )
+                    val resp = buildJsonObject {
+                        put("ok", true)
+                        put("accepted", outcome.acceptedCount)
+                        put("storedCount", outcome.storedCount)
+                    }
+                    call.respondJson(200, json.encodeToString(JsonObject.serializer(), resp))
+                }
+            }
+        }
+
         get("/v2/proactive/signals/{signalId}") {
             val device = call.authenticateOwnerDevice() ?: return@get
             val signalId = call.parameters["signalId"].orEmpty()
@@ -667,6 +733,7 @@ internal fun Application.configureProactiveRoutes(
                 val quietHoursStart = string("quietHoursStart", "quiet_hours_start")
                 val quietHoursEnd = string("quietHoursEnd", "quiet_hours_end")
                 val dailyMaxPushes = integer("dailyMaxPushes", "daily_max_pushes")
+                val dailyMaxNotifications = integer("dailyMaxNotifications", "daily_max_notifications")
                 val pulseEnabled = boolean("pulseEnabled", "pulse_enabled")
                 val commitmentExtractionEnabled = boolean("commitmentExtractionEnabled", "commitment_extraction_enabled")
                 val autoReactionsEnabled = boolean("autoReactionsEnabled", "auto_reactions_enabled")
@@ -674,6 +741,7 @@ internal fun Application.configureProactiveRoutes(
                 val heartbeatMaxDigsPerDay = integer("heartbeatMaxDigsPerDay", "heartbeat_max_digs_per_day")
                 val heartbeatMaxTokensPerDay = integer("heartbeatMaxTokensPerDay", "heartbeat_max_tokens_per_day")
                 val heartbeatMaxDeliveriesPerDay = integer("heartbeatMaxDeliveriesPerDay", "heartbeat_max_deliveries_per_day")
+                val pushHidePreview = boolean("pushHidePreview", "push_hide_preview")
                 require(remaining.isEmpty()) { "未知的 restraint 配置项" }
 
                 val updated = kernel.proactiveEngine.restraintGate.updateConfig(
@@ -681,6 +749,7 @@ internal fun Application.configureProactiveRoutes(
                     quietHoursStart = quietHoursStart,
                     quietHoursEnd = quietHoursEnd,
                     dailyMaxPushes = dailyMaxPushes,
+                    dailyMaxNotifications = dailyMaxNotifications,
                     pulseEnabled = pulseEnabled,
                     pulseTime = pulseTime,
                     commitmentExtractionEnabled = commitmentExtractionEnabled,
@@ -689,6 +758,7 @@ internal fun Application.configureProactiveRoutes(
                     heartbeatMaxDigsPerDay = heartbeatMaxDigsPerDay,
                     heartbeatMaxTokensPerDay = heartbeatMaxTokensPerDay,
                     heartbeatMaxDeliveriesPerDay = heartbeatMaxDeliveriesPerDay,
+                    pushHidePreview = pushHidePreview,
                     nowEpochMs = kernel.clockMs(),
                 )
                 state.recordAudit(
@@ -696,6 +766,7 @@ internal fun Application.configureProactiveRoutes(
                     mapOf(
                         "device" to device.id,
                         "dailyMaxPushes" to updated.dailyMaxPushes.toString(),
+                        "dailyMaxNotifications" to updated.dailyMaxNotifications.toString(),
                         "heartbeatIntervalMinutes" to updated.heartbeatIntervalMinutes.toString(),
                         "autoReactionsEnabled" to updated.autoReactionsEnabled.toString(),
                     ),

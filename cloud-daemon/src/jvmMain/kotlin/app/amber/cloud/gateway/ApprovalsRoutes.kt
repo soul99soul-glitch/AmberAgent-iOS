@@ -29,6 +29,7 @@ data class PendingApprovalItem(
     val id: String,
     val kind: String,
     val sessionId: String? = null,
+    val conversationId: String? = null,
     val workItemId: String? = null,
     val toolCallId: String,
     val toolName: String,
@@ -77,9 +78,37 @@ internal fun Application.configureApprovalsRoutes(
     state: CloudGatewayState,
     agentApi: AgentCentricApi? = null,
 ) {
-    val json = gatewayJson
-    suspend fun ApplicationCall.respondError(code: Int, error: String) = respondGatewayError(code, error)
-    suspend fun ApplicationCall.authenticateDevice(): PairedDevice? = authenticateGatewayDevice(state)
+    val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
+    suspend fun ApplicationCall.respondError(code: Int, error: String) {
+        respondText(
+            json.encodeToString(buildJsonObject { put("error", error) }),
+            ContentType.Application.Json,
+            HttpStatusCode.fromValue(code),
+        )
+    }
+
+    suspend fun ApplicationCall.authenticateDevice(): PairedDevice? {
+        val token = request.header(HttpHeaders.Authorization)
+            ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
+            ?.substringAfter(' ')
+            ?.trim()
+        return when (val auth = state.authenticateBearer(token)) {
+            is CloudGatewayState.AuthResult.Authenticated -> auth.device
+            is CloudGatewayState.AuthResult.Unauthorized -> {
+                respondError(401, "unauthorized")
+                null
+            }
+            is CloudGatewayState.AuthResult.CorruptedStore -> {
+                respondError(500, auth.error)
+                null
+            }
+        }
+    }
 
     routing {
         get("/v2/approvals/pending") {
@@ -119,9 +148,8 @@ internal fun Application.configureApprovalsRoutes(
             // device-key challenge-response attestation is added; local confirmation, L1/L2 native
             // approval, ask_user answers, and denials remain available.
             val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
-            val isUntrustedSurface = surfaceHeader in UNTRUSTED_SURFACES
+            val trustedNativeSurface = device.isTrustedApprovalSurface(surfaceHeader)
             val trustedForeground = false
-            val trustedNativeSurface = state.isTrustedNativeApprovalSurface(device) && !isUntrustedSurface
 
             val outcome = state.resolveUnifiedApproval(
                 id = id,
