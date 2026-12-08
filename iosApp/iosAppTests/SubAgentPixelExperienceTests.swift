@@ -303,5 +303,19 @@ final class SubAgentPixelExperienceTests: XCTestCase {
         let expandedSize = expandedHost.sizeThatFits(in: CGSize(width: 361, height: 10_000))
         XCTAssertGreaterThan(expandedSize.height, collapsedSize.height)
         XCTAssertLessThanOrEqual(expandedSize.width, 361 + 0.5)
+
+        let longReport = ChatSubAgentResultItem(
+            id: hero.id,
+            sender: hero.sender,
+            displayText: String(repeating: "一段需要超过预览区域高度的报告正文。\n\n", count: 30)
+        )
+        let longExpandedHost = UIHostingController(rootView: ChatSubAgentReturnStackCapsule(
+            items: [longReport, wizard, slime], initiallyExpanded: true
+        ))
+        XCTAssertEqual(
+            longExpandedHost.sizeThatFits(in: CGSize(width: 361, height: 10_000)).height,
+            expandedSize.height,
+            accuracy: 0.5
+        )
     }
 }

@@ -50,7 +50,8 @@ final class IOSMemoryExtractionCoordinatorTests: XCTestCase {
             }
             let coordinator = f.coordinator(
                 provider: provider,
-                environment: { (isForeground, false, false) }
+                environment: { (isForeground, false, false) },
+                shouldDeferForThermalOrPower: { true }
             )
 
             // Normal item queued first, explicit item second.
@@ -201,7 +202,8 @@ final class IOSMemoryExtractionCoordinatorTests: XCTestCase {
 
         func coordinator(
             provider: any IOSAgentTextProvider,
-            environment: @escaping () -> (foreground: Bool, idle: Bool, charging: Bool) = { (true, true, true) }
+            environment: @escaping () -> (foreground: Bool, idle: Bool, charging: Bool) = { (true, true, true) },
+            shouldDeferForThermalOrPower: @escaping () -> Bool = { false }
         ) -> IOSMemoryExtractionCoordinator {
             let coordinator = IOSMemoryExtractionCoordinator(
                 defaults: defaults,
@@ -209,6 +211,7 @@ final class IOSMemoryExtractionCoordinatorTests: XCTestCase {
                 audit: audit,
                 provider: provider,
                 environment: environment,
+                shouldDeferForThermalOrPower: shouldDeferForThermalOrPower,
                 now: { fixedNow }
             )
             coordinator.configure(settings: settings, conversations: store, writesEnabled: { true })

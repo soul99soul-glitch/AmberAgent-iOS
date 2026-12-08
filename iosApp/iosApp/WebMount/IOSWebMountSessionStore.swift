@@ -208,6 +208,7 @@ private struct IOSWebMountPersistedSession: Codable, Equatable {
 final class IOSWebMountSessionStore {
     static let ephemeralTTLMillis: Int64 = 15 * 60 * 1_000
     static let agentLeaseMillis: Int64 = 2 * 60 * 1_000
+    static let defaultIdleWebViewReclaimNanoseconds: UInt64 = 90_000_000_000
 
     let maxSessions: Int
 
@@ -216,6 +217,8 @@ final class IOSWebMountSessionStore {
     @ObservationIgnored private var runtimes: [String: IOSWebMountRuntimeServicing] = [:]
     @ObservationIgnored private var toolUseCounts: [String: Int] = [:]
     @ObservationIgnored private var metadata: [String: IOSWebMountSessionMetadata] = [:]
+    @ObservationIgnored private var idleWebViewReclaimTask: Task<Void, Never>?
+    @ObservationIgnored private let idleWebViewReclaimNanoseconds: UInt64
     @ObservationIgnored private let runtimeFactory: () -> IOSWebMountRuntimeServicing
     @ObservationIgnored private let restoredRuntimeFactory: ((String) -> IOSWebMountRuntimeServicing)?
     @ObservationIgnored private let remoteRuntimeFactory: ((String, IOSWebMountBackendKind) -> IOSWebMountRuntimeServicing)?
@@ -234,6 +237,7 @@ final class IOSWebMountSessionStore {
         remoteRuntimeFactory: ((String, IOSWebMountBackendKind) -> IOSWebMountRuntimeServicing)? = nil,
         userDefaults: UserDefaults? = nil,
         nowMillis: @escaping () -> Int64 = { IOSWebMountClock.nowMillis() },
+        idleWebViewReclaimNanoseconds: UInt64 = IOSWebMountSessionStore.defaultIdleWebViewReclaimNanoseconds,
         onSessionRemoved: ((String) -> Void)? = nil
     ) {
         self.maxSessions = max(1, maxSessions)
@@ -242,6 +246,7 @@ final class IOSWebMountSessionStore {
         self.remoteRuntimeFactory = remoteRuntimeFactory
         self.userDefaults = userDefaults
         self.nowMillis = nowMillis
+        self.idleWebViewReclaimNanoseconds = idleWebViewReclaimNanoseconds
         self.onSessionRemoved = onSessionRemoved
         self.currentSessionId = ""
 
@@ -607,6 +612,35 @@ final class IOSWebMountSessionStore {
         }
         if changed {
             persistSessions()
+            scheduleIdleWebViewReclaimIfNeeded()
+        }
+    }
+
+    private func scheduleIdleWebViewReclaimIfNeeded() {
+        idleWebViewReclaimTask?.cancel()
+        let now = nowMillis()
+        let hasActiveSession = metadata.values.contains { item in
+            effectiveControlOwner(item, now: now) != .none
+        }
+        guard !hasActiveSession, toolUseCounts.isEmpty else {
+            idleWebViewReclaimTask = nil
+            return
+        }
+        let delay = idleWebViewReclaimNanoseconds
+        idleWebViewReclaimTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delay)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            self.idleWebViewReclaimTask = nil
+            let currentNow = self.nowMillis()
+            let stillActive = self.metadata.values.contains { item in
+                self.effectiveControlOwner(item, now: currentNow) != .none
+            }
+            guard !stillActive, self.toolUseCounts.isEmpty else { return }
+            self.reclaimIdleWebViews()
         }
     }
 
@@ -625,12 +659,15 @@ final class IOSWebMountSessionStore {
     }
 
     func beginToolUse(sessionId: String) {
+        idleWebViewReclaimTask?.cancel()
+        idleWebViewReclaimTask = nil
         toolUseCounts[sessionId, default: 0] += 1
     }
 
     func endToolUse(sessionId: String) {
         guard let count = toolUseCounts[sessionId] else { return }
         toolUseCounts[sessionId] = count > 1 ? count - 1 : nil
+        if toolUseCounts.isEmpty { scheduleIdleWebViewReclaimIfNeeded() }
     }
 
     func reclaimIdleWebViews() {
@@ -819,6 +856,7 @@ final class IOSWebMountSessionStore {
         }
         if changed {
             persistSessions()
+            scheduleIdleWebViewReclaimIfNeeded()
         }
     }
 

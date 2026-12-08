@@ -1,4 +1,8 @@
+import JavaScriptCore
+@preconcurrency import Shared
+import UIKit
 import XCTest
+@testable import iosApp
 
 /// 锁住 2026-09-29 性能排查（见 `docs/reviews/2026-09-29-ios-performance-program.md`）修复的具体失效点，
 /// 防止 SwiftUI 失效放大、主线程阻塞类问题回归。沿用 `IOSSettingsWiringTests` 的读源码断言风格：
@@ -195,5 +199,217 @@ final class PerformanceHygieneTests: XCTestCase {
             layout.contains("func updateCache("),
             "AmberTableLayout 必须实现 updateCache，否则 SwiftUI 默认实现会在每次布局都重新调用 makeCache，导致历史区任意一行动画都触发所有表格整表重测。"
         )
+    }
+
+    // MARK: - Wave 1 / Wave 2 性能防回归红线
+
+    /// 1. 禁止在 iOS 26+ 分支中将 `.ultraThinMaterial` 与 `.glassEffect` 同处叠加（双 CABackdropLayer 采样）。
+    func testNoDoubleGlassMaterialWithGlassEffectOnIOS26() throws {
+        let glassFiles = [
+            "iosApp/ChatActivityIslandView.swift",
+            "iosApp/Navigation/AmberPersonaMedallionView.swift",
+            "iosApp/ComposerDockComponents.swift",
+            "iosApp/ChatArtifactShelfStrip.swift",
+            "iosApp/ChatComposerViews.swift",
+            "iosApp/Navigation/AmberDuetChrome.swift",
+        ]
+        for path in glassFiles {
+            let content = try source(path)
+            let segments = content.components(separatedBy: "if #available(iOS 26.0, *) {")
+            XCTAssertGreaterThan(segments.count, 1, "\(path) 应包含 iOS 26 玻璃分支")
+            for segment in segments.dropFirst() {
+                let ios26Branch = segment.components(separatedBy: "} else {").first ?? segment
+                let codeOnly = ios26Branch
+                    .components(separatedBy: "\n")
+                    .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                    .joined(separator: "\n")
+                if codeOnly.contains(".glassEffect(") {
+                    XCTAssertFalse(
+                        codeOnly.contains(".ultraThinMaterial"),
+                        "\(path) 的 iOS 26+ 分支不得同时叠加 .ultraThinMaterial 与 .glassEffect，避免双层 CABackdropLayer 实时采样。"
+                    )
+                }
+            }
+        }
+    }
+
+    /// 2. BackgroundGenerationKeepAlive 在前台活跃期间绝不启动静默音频保活。
+    @MainActor
+    func testBackgroundKeepAliveDoesNotStartAudioWhileForeground() {
+        final class ForegroundAudioSpy: BackgroundAudioKeepAliveControlling {
+            var isActive = false
+            var isStartingOrActive: Bool { isActive }
+            var startCount = 0
+            func start() {
+                startCount += 1
+                isActive = true
+            }
+            func stop() {
+                isActive = false
+            }
+        }
+        final class ForegroundLocationSpy: BackgroundLocationKeepAliveControlling {
+            var isActive = false
+            func setNeeded(_ needed: Bool) { isActive = needed }
+        }
+
+        let audio = ForegroundAudioSpy()
+        let location = ForegroundLocationSpy()
+        let keepAlive = BackgroundGenerationKeepAlive(
+            beginBackgroundTask: { _, _ in UIBackgroundTaskIdentifier(rawValue: 1) },
+            endBackgroundTask: { _ in },
+            submitTaskRequest: { _ in },
+            cancelTaskRequest: { _ in },
+            registerLaunchHandler: { _, _ in true },
+            isApplicationForeground: { true },
+            audioKeepAlive: audio,
+            locationKeepAlive: location,
+            isAudioKeepAliveEnabled: { true }
+        )
+        keepAlive.begin("fg-hygiene", title: "Amber", subtitle: "Running", submitSystemTask: false, allowsAudioLeg: true)
+        XCTAssertFalse(audio.isActive, "前台活跃期不得拉起 AVAudioEngine")
+        XCTAssertEqual(audio.startCount, 0)
+        keepAlive.end("fg-hygiene")
+    }
+
+    /// 3. ChatViewModel.currentConversationId 与 conversationTitleForIsland 只读细粒度属性，不订阅整份会话或 revision。
+    func testChatViewModelAndIslandReadNarrowConversationProperties() throws {
+        let vm = try source("iosApp/ChatViewModel.swift")
+        let idSlice = try slice(
+            of: vm,
+            from: "var currentConversationId: KotlinUuid?",
+            untilLineContaining: "var currentKernelRunId:"
+        )
+        XCTAssertTrue(idSlice.contains("conversationStore?.currentConversationID"))
+        XCTAssertFalse(idSlice.contains("currentConversation?.id"))
+
+        let signals = try source("iosApp/Chat/Presentation/ChatViewScreenSignals.swift")
+        let titleSlice = try slice(
+            of: signals,
+            from: "var conversationTitleForIsland: String",
+            untilLineContaining: "func compactIslandText("
+        )
+        XCTAssertFalse(titleSlice.contains("conversationStore.currentRevision"))
+        XCTAssertFalse(titleSlice.contains("conversationStore.currentConversation?.title"))
+        XCTAssertTrue(titleSlice.contains("conversationStore.currentTitle"))
+
+        let dock = try source("iosApp/Chat/Presentation/ChatView+TopBarDynamicDock.swift")
+        XCTAssertTrue(dock.contains("isUserTyping: viewModel.hasDraftText"))
+        XCTAssertFalse(dock.contains("isUserTyping: !viewModel.inputText.isEmpty"))
+    }
+
+    /// 4. IOSJsSandboxEngine 每次执行结束后 JSContext 与 JSVirtualMachine 弱引用均归零释放（无循环引用泄漏）。
+    func testJsSandboxEngineReleasesJSContextAndVirtualMachineAfterEvaluate() async {
+        final class WeakBox: @unchecked Sendable {
+            weak var context: JSContext?
+            weak var vm: JSVirtualMachine?
+        }
+        let weakBox = WeakBox()
+        IOSJsSandboxEngine.onContextCreatedForTesting = { context, vm in
+            weakBox.context = context
+            weakBox.vm = vm
+        }
+        defer { IOSJsSandboxEngine.onContextCreatedForTesting = nil }
+
+        let tools = IOSJsSandboxTools(
+            availableToolNames: ["echo"],
+            hostCall: { _, args in args }
+        )
+        let store = IOSJsSandboxStore(
+            load: { _ in nil },
+            store: { _, _ in nil }
+        )
+        let jev = IOSJsSandboxJev(askBatch: { _ in "[]" })
+
+        let engine = IOSJsSandboxEngine()
+        let result = await engine.evaluate(
+            code: "console.log('hi'); 40 + 2;",
+            timeoutMs: 2_000,
+            maxOutputChars: 1_024,
+            tools: tools,
+            store: store,
+            jev: jev
+        )
+        if case .success(let value, _) = result {
+            XCTAssertEqual(value, "42")
+        } else {
+            XCTFail("Expected successful JS evaluation, got \(result)")
+        }
+
+        // Allow the serial evaluation queue to unwind its autoreleasepool completely.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNil(weakBox.context, "JSContext 必须在 evaluate 结束后立即释放，禁止闭包强捕获循环引用")
+        XCTAssertNil(weakBox.vm, "JSVirtualMachine 必须在 evaluate 结束后立即释放")
+    }
+
+    /// 5. ChatPreparedMessageIdentityCache 与 chatToolOutputAnalysisCache 不强留过期尾消息且响应内存告警清空。
+    @MainActor
+    func testPreparedMessageIdentityCacheAndToolOutputCacheEvictAndClearOnMemoryPressure() throws {
+        // 源码锁：ChatMessageContentIdentity 必须弱引用 UIMessage（不能强钉过期流式快照），
+        // 且 ChatTimelineUpdates 必须在替换流式尾消息与切换会话时即时驱逐/清空缓存。
+        let hashCacheSource = try source("iosApp/Chat/Timeline/ChatRowContentHashCache.swift")
+        let identitySlice = try slice(
+            of: hashCacheSource,
+            from: "struct ChatMessageContentIdentity",
+            untilLineContaining: "final class ChatRowContentHashCache"
+        )
+        XCTAssertTrue(identitySlice.contains("weak var message: UIMessage?"))
+        XCTAssertFalse(identitySlice.contains("let message: UIMessage"))
+
+        let updatesSource = try source("iosApp/Chat/Timeline/ChatTimelineUpdates.swift")
+        XCTAssertTrue(updatesSource.contains("ChatPreparedMessageIdentityCache.shared.evict(objectID: previousTailIdentity.messageObjectID)"))
+        XCTAssertTrue(updatesSource.contains("ChatPreparedMessageIdentityCache.shared.removeAll()"))
+
+        // 运行时锁：驱逐旧尾消息与内存告警清空均立即生效。
+        ChatPreparedMessageIdentityCache.shared.removeAll()
+        let oldTail = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: .assistant,
+            parts: [UIMessagePart.Text(text: "streaming snapshot 1", metadata: nil)],
+            annotations: [],
+            createdAt: IOSAgentToolEngine.nowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let newTail = UIMessage(
+            id: oldTail.id,
+            role: .assistant,
+            parts: [UIMessagePart.Text(text: "streaming snapshot 2", metadata: nil)],
+            annotations: [],
+            createdAt: oldTail.createdAt,
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        ChatPreparedMessageIdentityCache.shared.store(ChatMessageContentIdentity(oldTail, index: 0))
+        XCTAssertEqual(ChatPreparedMessageIdentityCache.shared.countForTesting, 1)
+        ChatPreparedMessageIdentityCache.shared.evict(oldTail)
+        ChatPreparedMessageIdentityCache.shared.store(ChatMessageContentIdentity(newTail, index: 0))
+        XCTAssertNil(ChatPreparedMessageIdentityCache.shared.existingIdentity(for: oldTail))
+        XCTAssertNotNil(ChatPreparedMessageIdentityCache.shared.existingIdentity(for: newTail))
+        XCTAssertEqual(ChatPreparedMessageIdentityCache.shared.countForTesting, 1)
+        ChatPreparedMessageIdentityCache.shared.removeAll()
+        XCTAssertEqual(ChatPreparedMessageIdentityCache.shared.countForTesting, 0)
+
+        let tool = UIMessagePart.Tool(
+            toolCallId: "hygiene-tool-1",
+            toolName: "read_file",
+            input: "{}",
+            output: [UIMessagePart.Text(text: #"{"ok":true,"content":"sample"}"#, metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        _ = chatToolOutputAnalysisCache.analysis(for: tool)
+        XCTAssertGreaterThan(chatToolOutputAnalysisCache.toolEntryCountForTesting, 0)
+        chatToolOutputAnalysisCache.clearMemoryCache()
+        XCTAssertEqual(chatToolOutputAnalysisCache.toolEntryCountForTesting, 0)
+
+        let coordinator = try source("iosApp/Infrastructure/IOSMemoryPressureCoordinator.swift")
+        XCTAssertTrue(coordinator.contains("ChatPreparedMessageIdentityCache.shared.removeAll()"))
+        XCTAssertTrue(coordinator.contains("chatToolOutputAnalysisCache.clearMemoryCache()"))
     }
 }

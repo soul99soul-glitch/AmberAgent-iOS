@@ -105,17 +105,20 @@ final class ChatTimelineUpdates {
                     index: messages.count - 1,
                     bridgedParts: tailParts
                 )
+                ChatPreparedMessageIdentityCache.shared.evict(objectID: previousTailIdentity.messageObjectID)
                 ChatPreparedMessageIdentityCache.shared.store(nextTailIdentity)
                 // The identity check above also validates history and mutable metadata.
                 // Only this replaced tail needs new display facts before the live consumer runs.
-                projectionCache.prepareTailDisplayTexts(
-                    tail,
-                    replacing: previousTailIdentity.message,
-                    identity: nextTailIdentity
-                )
+                if let previousTailMessage = previousTailIdentity.message {
+                    projectionCache.prepareTailDisplayTexts(
+                        tail,
+                        replacing: previousTailMessage,
+                        identity: nextTailIdentity
+                    )
+                }
                 if consume?(tail, signal) == true {
                     trackedMessages[trackedMessages.count - 1] = tail
-                    loadedIdentitiesByObjectID.removeValue(forKey: ObjectIdentifier(previousTailIdentity.message))
+                    loadedIdentitiesByObjectID.removeValue(forKey: previousTailIdentity.messageObjectID)
                     loadedIdentitiesByObjectID[ObjectIdentifier(tail)] = nextTailIdentity
                     lastTailIdentity = nextTailIdentity
                     return false
@@ -135,6 +138,8 @@ final class ChatTimelineUpdates {
         switch signal.event {
         case .conversationLoaded, .conversationSwitched, .branchChanged:
             resetsWindow = true
+            ChatPreparedMessageIdentityCache.shared.removeAll()
+            IOSToolImageRequestBudget.clearMemoryCache()
             projectionCache.prepareDisplayTextsForWindowReset(
                 messages: messages,
                 windowSize: NativeChatTimelineView.initialViewportPageSize
@@ -221,7 +226,10 @@ final class ChatTimelineUpdates {
         previousTailIdentity: ChatMessageContentIdentity,
         replacedProvisionalTail: UIMessage?
     ) -> [UIMessagePart]? {
-        let previous = previousTailIdentity.message
+        guard let previous = previousTailIdentity.message else {
+            ChatRenderProbe.record("tail-fastpath:fail-released-prev")
+            return nil
+        }
         guard trackedMessages.count == messages.count else {
             ChatRenderProbe.record("tail-fastpath:fail-count")
             return nil

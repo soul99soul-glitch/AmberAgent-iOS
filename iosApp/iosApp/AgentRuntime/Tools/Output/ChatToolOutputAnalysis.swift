@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 @preconcurrency import Shared
 
@@ -175,7 +176,7 @@ final class ChatToolAnalysisMemo: @unchecked Sendable {
 final class ChatToolOutputAnalysisCache: @unchecked Sendable {
     private final class ToolEntry {
         weak var tool: UIMessagePart.Tool?
-        let analysis: ChatToolOutputAnalysis
+        weak var analysis: ChatToolOutputAnalysis?
 
         init(tool: UIMessagePart.Tool, analysis: ChatToolOutputAnalysis) {
             self.tool = tool
@@ -183,70 +184,85 @@ final class ChatToolOutputAnalysisCache: @unchecked Sendable {
         }
     }
 
-    private struct Key: Hashable {
-        let partKinds: [String]
-        let textParts: [String]
+    private struct KeyDescriptor {
+        let cacheKey: NSString
+        let estimatedCostBytes: Int
 
         init(output: [UIMessagePart]) {
-            var partKinds: [String] = []
-            var textParts: [String] = []
+            var hasher = SHA256()
+            var totalTextUTF8Bytes = 0
             for part in output {
-                if let text = part as? UIMessagePart.Text {
-                    partKinds.append("text")
-                    textParts.append(text.text)
+                if let text = (part as? UIMessagePart.Text)?.text {
+                    hasher.update(data: Data([0x54])) // 'T'
+                    let bytes = text.utf8
+                    let count = bytes.count
+                    var len = UInt64(count).littleEndian
+                    withUnsafeBytes(of: &len) { hasher.update(bufferPointer: $0) }
+                    totalTextUTF8Bytes += count
+                    if let fast = bytes.withContiguousStorageIfAvailable({ buf -> Bool in
+                        hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+                        return true
+                    }), fast {
+                        // hashed directly with zero allocation
+                    } else {
+                        hasher.update(data: Data(bytes))
+                    }
                 } else if part is UIMessagePart.Image {
-                    // Image URL changes do not affect this projection; the
-                    // count/type is all image failure rendering consumes.
-                    partKinds.append("image")
+                    hasher.update(data: Data([0x49])) // 'I'
                 } else {
-                    partKinds.append(String(reflecting: type(of: part)))
+                    hasher.update(data: Data([0x4F])) // 'O'
+                    let typeName = String(reflecting: type(of: part))
+                    hasher.update(data: Data(typeName.utf8))
                 }
             }
-            self.partKinds = partKinds
-            self.textParts = textParts
+            let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            self.cacheKey = "\(output.count)|\(totalTextUTF8Bytes)|\(digestHex)" as NSString
+            // Estimate textParts + parsed JSON tree + priorToolReceipt footprint (~3x raw UTF-8 + base overhead).
+            self.estimatedCostBytes = max(1_024, totalTextUTF8Bytes * 3 + 1_024)
         }
     }
 
     private let lock = NSLock()
-    private var values: [Key: ChatToolOutputAnalysis] = [:]
-    private var order: [Key] = []
+    private let cache: NSCache<NSString, ChatToolOutputAnalysis> = {
+        let cache = NSCache<NSString, ChatToolOutputAnalysis>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 12 * 1024 * 1024 // 12 MB ceiling
+        return cache
+    }()
     private var toolValues: [ObjectIdentifier: ToolEntry] = [:]
     private var toolOrder: [ObjectIdentifier] = []
-    // A single assistant message can legitimately contain dozens or hundreds
-    // of sequential SSH/job calls. Keep the common tool-row working set hot;
-    // the cache still has a hard bound and stores only parsed JSON projections.
-    private let maxEntries = 512
+    private let maxToolEntries = 256
+
+    var toolEntryCountForTesting: Int {
+        lock.withLock { toolValues.count }
+    }
+
+    func clearMemoryCache() {
+        cache.removeAllObjects()
+        lock.withLock {
+            toolValues.removeAll(keepingCapacity: false)
+            toolOrder.removeAll(keepingCapacity: false)
+        }
+    }
 
     func analysis(for output: [UIMessagePart]) -> ChatToolOutputAnalysis {
         guard !output.isEmpty else { return ChatToolOutputAnalysis(output: []) }
-        let key = Key(output: output)
-        lock.lock()
-        if let cached = values[key] {
-            lock.unlock()
+        let descriptor = KeyDescriptor(output: output)
+        if let cached = cache.object(forKey: descriptor.cacheKey) {
             return cached
         }
-        lock.unlock()
 
         let parsed = ChatToolOutputAnalysis(output: output)
-
-        lock.lock()
-        defer { lock.unlock() }
-        if let cached = values[key] { return cached }
-        values[key] = parsed
-        order.append(key)
-        if order.count > maxEntries {
-            let evicted = order.removeFirst()
-            values.removeValue(forKey: evicted)
-        }
+        cache.setObject(parsed, forKey: descriptor.cacheKey, cost: descriptor.estimatedCostBytes)
         return parsed
     }
 
     func analysis(for tool: UIMessagePart.Tool) -> ChatToolOutputAnalysis {
         let identifier = ObjectIdentifier(tool)
         lock.lock()
-        if let cached = toolValues[identifier], cached.tool === tool {
+        if let cached = toolValues[identifier], cached.tool === tool, let analysis = cached.analysis {
             lock.unlock()
-            return cached.analysis
+            return analysis
         }
         lock.unlock()
 
@@ -256,16 +272,34 @@ final class ChatToolOutputAnalysisCache: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
-        if let cached = toolValues[identifier], cached.tool === tool {
-            return cached.analysis
+        if let cached = toolValues[identifier], cached.tool === tool, let analysis = cached.analysis {
+            return analysis
+        }
+        if toolValues[identifier] == nil {
+            toolOrder.append(identifier)
         }
         toolValues[identifier] = ToolEntry(tool: tool, analysis: parsed)
-        toolOrder.append(identifier)
-        if toolOrder.count > maxEntries {
-            let evicted = toolOrder.removeFirst()
-            toolValues.removeValue(forKey: evicted)
+        if toolOrder.count > maxToolEntries {
+            compactDeadToolEntriesLocked()
+            while toolOrder.count > maxToolEntries {
+                let evicted = toolOrder.removeFirst()
+                toolValues.removeValue(forKey: evicted)
+            }
         }
         return parsed
+    }
+
+    private func compactDeadToolEntriesLocked() {
+        var alive: [ObjectIdentifier] = []
+        alive.reserveCapacity(toolOrder.count)
+        for key in toolOrder {
+            if let entry = toolValues[key], entry.tool != nil, entry.analysis != nil {
+                alive.append(key)
+            } else {
+                toolValues.removeValue(forKey: key)
+            }
+        }
+        toolOrder = alive
     }
 }
 

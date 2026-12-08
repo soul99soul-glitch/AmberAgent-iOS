@@ -201,12 +201,13 @@ extension MacGatewayStore {
             stopForegroundCrossDeviceEventStream()
             return
         }
-        // Always start the Plan A Phase 1 device-scoped real-time long-poll consumer (`/v2/devices/self/events`).
+        // Device-scoped checkpoints and whispers have their own event cursor.
         startForegroundDeviceEventsConsumer()
         guard cloudFeatureAvailability.eventStreamSupported else {
             crossDeviceEventStreamState = .fallbackPolling
             startForegroundCrossDeviceInboxPolling()
             startCloudDialoguePollingIfNeeded()
+            startCloudTaskPollingIfNeeded()
             deviceToolLoop.setLongPollPaused(false)
             return
         }
@@ -321,6 +322,7 @@ extension MacGatewayStore {
                 deviceToolLoop.setLongPollPaused(false)
                 startForegroundCrossDeviceInboxPolling()
                 startCloudDialoguePollingIfNeeded()
+                startCloudTaskPollingIfNeeded()
                 return
             } catch MacGatewayError.unauthorized {
                 guard crossDeviceEventStreamGeneration == generation, self.client === client else { return }
@@ -362,6 +364,7 @@ extension MacGatewayStore {
             self.deviceToolLoop.setLongPollPaused(false)
             self.startForegroundCrossDeviceInboxPolling()
             self.startCloudDialoguePollingIfNeeded()
+            self.startCloudTaskPollingIfNeeded()
         }
     }
 

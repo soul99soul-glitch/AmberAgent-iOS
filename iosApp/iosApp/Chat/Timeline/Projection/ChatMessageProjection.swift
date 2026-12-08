@@ -15,6 +15,8 @@ struct ChatMessageRowModel: Identifiable {
 
     var isAssistantContinuation: Bool = false
     var displayTexts: [Int: String] = [:]
+    var mailboxSender: String? = nil
+    var mailboxPixelNickname: String? = nil
     var voiceCallCard: VoiceCallSummaryCardModel?
     var crossDeviceCard: CrossDeviceCard? = nil
 
@@ -57,6 +59,8 @@ struct ChatTimelineMessageEntry: Equatable {
 
     var isAssistantContinuation: Bool = false
     var displayTexts: [Int: String] = [:]
+    var mailboxSender: String? = nil
+    var mailboxPixelNickname: String? = nil
     var voiceCallCard: VoiceCallSummaryCardModel?
     var crossDeviceCard: CrossDeviceCard? = nil
 

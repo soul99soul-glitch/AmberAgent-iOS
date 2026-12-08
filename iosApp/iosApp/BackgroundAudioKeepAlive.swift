@@ -14,8 +14,13 @@ protocol BackgroundAudioKeepAliveControlling: AnyObject {
     /// yet" as "definitely failed" (e.g. deciding whether to submit a system
     /// continued-processing task) should read this instead of `isActive`.
     var isStartingOrActive: Bool { get }
+    var hasPlaybackIntent: Bool { get }
     func start()
     func stop()
+}
+
+extension BackgroundAudioKeepAliveControlling {
+    var hasPlaybackIntent: Bool { isStartingOrActive }
 }
 
 protocol BackgroundAudioKeepAlivePlayer: AnyObject {
@@ -26,19 +31,23 @@ protocol BackgroundAudioKeepAlivePlayer: AnyObject {
 
 /// The engine renders a silent loop. Its actual engine/node state, rather than
 /// a cached intent flag, tells the assertion owner whether playback is alive.
+/// Uses an 8 kHz mono 4-second silent buffer to minimize Audio DSP wakeups.
 private final class BackgroundKeepAliveAudioEngine: BackgroundAudioKeepAlivePlayer {
+    static let silentSampleRate: Double = 8_000
+    static let silentBufferDurationSeconds: Int = 4
     private let engine = AVAudioEngine()
     private let node = AVAudioPlayerNode()
     private let buffer: AVAudioPCMBuffer
 
     init() throws {
-        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100),
+        let frameCount = AVAudioFrameCount(Int(Self.silentSampleRate) * Self.silentBufferDurationSeconds)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: Self.silentSampleRate, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
               let samples = buffer.floatChannelData?[0] else {
             throw CocoaError(.coderInvalidValue)
         }
         buffer.frameLength = buffer.frameCapacity
-        for index in 0..<Int(buffer.frameLength) { samples[index] = 0 }
+        memset(samples, 0, Int(buffer.frameLength) * MemoryLayout<Float>.size)
         self.buffer = buffer
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: format)
@@ -156,6 +165,7 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
 
     var isActive: Bool { wantsPlayback && player?.isPlaying == true }
     var isStartingOrActive: Bool { isStarting || isActive }
+    var hasPlaybackIntent: Bool { wantsPlayback }
 
     private var wantsPlayback = false
     private var interrupted = false
@@ -209,8 +219,11 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
         installObserversIfNeeded()
         if !wantsPlayback { recoveryAttempts = 0 }
         wantsPlayback = true
+        guard mayPlay, !isActive, !isStarting, retryTask == nil else {
+            if isActive { startHealthCheckIfNeeded() }
+            return
+        }
         startHealthCheckIfNeeded()
-        guard mayPlay, !isActive, !isStarting, retryTask == nil else { return }
         recoverPlayback()
     }
 
@@ -236,6 +249,7 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
         invalidateInFlightAttempt()
         retryTask?.cancel()
         retryTask = nil
+        stopHealthCheck()
         destroyPlayer()
         deactivateOwnedSession()
         IOSBackgroundLifecycleLog.record("audioKeepAliveMediaSuspended", detail: playbackDetail)
@@ -243,6 +257,7 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
 
     func resume(for owner: String) {
         guard mediaOwners.remove(owner) != nil, mediaOwners.isEmpty, wantsPlayback else { return }
+        startHealthCheckIfNeeded()
         scheduleRecovery(resetAttempts: true)
     }
 
@@ -307,6 +322,7 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
             }
             player = candidate
             recoveryAttempts = 0
+            startHealthCheckIfNeeded()
             IOSBackgroundLifecycleLog.record("audioKeepAliveStart", detail: playbackDetail)
             NotificationCenter.default.post(name: .amberBackgroundAudioKeepAliveChanged, object: self)
             // 启动在途时前后台已切换（applySessionForCurrentState 在途期间空转）：按当前状态重投类别。
@@ -369,17 +385,27 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
     }
 
     private func startHealthCheckIfNeeded() {
-        guard healthTimer == nil else { return }
+        guard mayPlay, healthTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(250))
         timer.setEventHandler { [weak self] in
             Task { @MainActor in
-                guard let self, self.mayPlay, !self.isActive, !self.isStarting, self.retryTask == nil else { return }
+                guard let self else { return }
+                guard self.mayPlay else {
+                    self.stopHealthCheck()
+                    return
+                }
+                guard !self.isActive, !self.isStarting, self.retryTask == nil else { return }
                 self.recoverPlayback()
             }
         }
         healthTimer = timer
         timer.resume()
+    }
+
+    private func stopHealthCheck() {
+        healthTimer?.cancel()
+        healthTimer = nil
     }
 
     private func installObserversIfNeeded() {

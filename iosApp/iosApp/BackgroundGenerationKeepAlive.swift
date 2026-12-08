@@ -782,8 +782,9 @@ final class BackgroundGenerationKeepAlive {
             lease.lastSystemTaskSubtitle = lease.subtitle
             leases[leaseId] = lease
         }
-        // 系统接管了，第一条腿就该还回去，不白占 30 秒配额。
+        // 系统接管了，第一条腿就该还回去，不白占 30 秒配额；同时停掉不再需要的音频保活。
         releaseUITask(leaseId)
+        syncAudioKeepAlive()
         IOSBackgroundLifecycleLog.record("keepAliveAdopted(\(leaseId))", detail: snapshotDetail)
 
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -815,7 +816,8 @@ final class BackgroundGenerationKeepAlive {
             )
             return
         }
-        if lease.audioLegEligible, isAudioKeepAliveEnabled(), !audioKeepAlive.isStartingOrActive {
+        if !isApplicationForeground(), lease.audioLegEligible,
+           isAudioKeepAliveEnabled(), !audioKeepAlive.isStartingOrActive {
             audioKeepAlive.start()
         }
         // `start()` no longer blocks until the engine is confirmed running, so
@@ -907,21 +909,47 @@ final class BackgroundGenerationKeepAlive {
         leases.values.contains { $0.audioLegEligible }
     }
 
-    private func syncAudioKeepAlive() {
-        if hasEligibleAudioLease {
+    /// 仅当存在允许音频腿、且尚未被系统 `BGContinuedProcessingTask` 接管的租约时才需要后台音频保活。
+    private var hasUnadoptedEligibleAudioLease: Bool {
+        leases.values.contains { $0.audioLegEligible && $0.systemTask == nil }
+    }
+
+    private func syncAudioKeepAlive(enteringForeground: Bool = false) {
+        if enteringForeground || isApplicationForeground() {
+            idleReleaseTask?.cancel()
+            idleReleaseTask = nil
+            if audioKeepAlive.hasPlaybackIntent {
+                audioKeepAlive.stop()
+            }
+            // Core Location prepares its session in the foreground and starts updates only in background.
+            locationKeepAlive.setNeeded(hasUnadoptedEligibleAudioLease)
+            return
+        }
+        if hasUnadoptedEligibleAudioLease {
             idleReleaseTask?.cancel()
             idleReleaseTask = nil
             locationKeepAlive.setNeeded(true)
             if isAudioKeepAliveEnabled() { audioKeepAlive.start() }
-            else { audioKeepAlive.stop() }
+            else if audioKeepAlive.hasPlaybackIntent { audioKeepAlive.stop() }
             markAudioHeldLeases()
             return
         }
-        guard !isApplicationForeground(),
-              audioKeepAlive.isActive || locationKeepAlive.isActive else {
+        // 所有允许音频腿的租约均已被 BGContinuedProcessingTask 接管时，立刻释放音频与定位腿。
+        if hasEligibleAudioLease {
             idleReleaseTask?.cancel()
             idleReleaseTask = nil
-            audioKeepAlive.stop()
+            if audioKeepAlive.hasPlaybackIntent {
+                audioKeepAlive.stop()
+            }
+            locationKeepAlive.setNeeded(false)
+            return
+        }
+        guard audioKeepAlive.isActive || locationKeepAlive.isActive else {
+            idleReleaseTask?.cancel()
+            idleReleaseTask = nil
+            if audioKeepAlive.hasPlaybackIntent {
+                audioKeepAlive.stop()
+            }
             locationKeepAlive.setNeeded(false)
             return
         }
@@ -932,7 +960,7 @@ final class BackgroundGenerationKeepAlive {
         let graceNanoseconds = idleReleaseGraceNanoseconds
         idleReleaseTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(nanoseconds: graceNanoseconds) } catch { return }
-            guard let self, !self.hasEligibleAudioLease else { return }
+            guard let self, !self.hasUnadoptedEligibleAudioLease else { return }
             self.idleReleaseTask = nil
             self.audioKeepAlive.stop()
             self.locationKeepAlive.setNeeded(false)
@@ -972,17 +1000,29 @@ final class BackgroundGenerationKeepAlive {
     private func installForegroundObserverIfNeeded() {
         guard !didInstallForegroundObserver else { return }
         didInstallForegroundObserver = true
-        let foregroundToken = NotificationCenter.default.addObserver(
-            forName: UIApplication.didBecomeActiveNotification,
+        for fgName in [UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] {
+            let foregroundToken = NotificationCenter.default.addObserver(
+                forName: fgName,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.syncAudioKeepAlive(enteringForeground: true)
+                    self?.resubmitSystemTasksAfterForeground()
+                }
+            }
+            notificationObservers.append(foregroundToken)
+        }
+        let bgToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.syncAudioKeepAlive()
-                self?.resubmitSystemTasksAfterForeground()
             }
         }
-        notificationObservers.append(foregroundToken)
+        notificationObservers.append(bgToken)
         for name in [Notification.Name.amberBackgroundAudioKeepAliveChanged,
                      .amberBackgroundLocationKeepAliveChanged] {
             let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in

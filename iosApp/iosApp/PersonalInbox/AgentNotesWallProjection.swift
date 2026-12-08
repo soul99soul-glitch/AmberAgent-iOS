@@ -307,13 +307,15 @@ enum AgentNotesWallBuilder {
             return lhs.id < rhs.id
         }
 
-        let focusIndex = sorted.firstIndex { $0.pinned || !$0.read }
-        let focusNote = focusIndex.map { sorted[$0] }
+        let deduplicated = collapseNearDuplicateInsights(sorted)
+
+        let focusIndex = deduplicated.firstIndex { $0.pinned || !$0.read }
+        let focusNote = focusIndex.map { deduplicated[$0] }
         let remainingNotes: [NotesWallEntry]
         if let focusIndex {
-            remainingNotes = sorted.enumerated().compactMap { $0.offset == focusIndex ? nil : $0.element }
+            remainingNotes = deduplicated.enumerated().compactMap { $0.offset == focusIndex ? nil : $0.element }
         } else {
-            remainingNotes = sorted
+            remainingNotes = deduplicated
         }
         let gridNotes = Array(remainingNotes.prefix(maxGridNotes))
         let displayedUnreadCount = (focusNote.map { $0.read ? 0 : 1 } ?? 0)
@@ -324,6 +326,43 @@ enum AgentNotesWallBuilder {
             gridNotes: gridNotes,
             unreadCount: displayedUnreadCount
         )
+    }
+
+    private nonisolated static func isInsightLikeEntry(_ entry: NotesWallEntry) -> Bool {
+        if entry.category == .insight { return true }
+        if isInsightCloudCard(entry.cloudEvent?.proactive) { return true }
+        let badge = entry.sourceBadgeLabel
+        return badge == "洞察留言" || badge == "主动关怀"
+    }
+
+    /// Collapses near-duplicate insight/care cards within the 72h retention window while preserving
+    /// the higher-priority winner (pinned > unread > newer) and never collapsing pinned cards or non-insight items.
+    private nonisolated static func collapseNearDuplicateInsights(_ sorted: [NotesWallEntry]) -> [NotesWallEntry] {
+        var kept: [NotesWallEntry] = []
+        kept.reserveCapacity(sorted.count)
+        for candidate in sorted {
+            guard !candidate.pinned, isInsightLikeEntry(candidate) else {
+                kept.append(candidate)
+                continue
+            }
+            let hasNewerOrHigherPriorityDuplicate = kept.contains { existing in
+                guard isInsightLikeEntry(existing) else { return false }
+                let timeDelta = abs(existing.createdAtMs - candidate.createdAtMs)
+                guard existing.createdAtMs == 0 || candidate.createdAtMs == 0 || timeDelta < insightCardRetentionMs else {
+                    return false
+                }
+                return AgentNotesStore.isNearDuplicateContent(
+                    lhsTitle: existing.title,
+                    lhsBody: existing.body,
+                    rhsTitle: candidate.title,
+                    rhsBody: candidate.body
+                )
+            }
+            if !hasNewerOrHigherPriorityDuplicate {
+                kept.append(candidate)
+            }
+        }
+        return kept
     }
 
     private nonisolated static var nullBot: SpecialistBot? { nil }

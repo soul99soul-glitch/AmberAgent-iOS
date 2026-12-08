@@ -28,6 +28,9 @@ struct NativeTimelineMessageFacts {
     let rawRole: MessageRole
     let isVisibleInTimeline: Bool
     let isSubAgentResult: Bool
+    let mailboxSender: String?
+    let mailboxPixelNickname: String?
+    let mailboxReportReference: IOSSubAgentOutputProjection.ReportReference?
     let voiceCallCard: VoiceCallSummaryCardModel?
     let crossDeviceCard: CrossDeviceCard?
     let executionCard: ChatExecutionCardPayload?
@@ -78,6 +81,15 @@ struct NativeTimelineMessageFacts {
 
         self.isVisibleInTimeline = visible
         self.isSubAgentResult = subAgentResult
+        if subAgentResult {
+            self.mailboxSender = IosMailboxMessageBridge.shared.sender(message: message)
+            self.mailboxPixelNickname = IOSSubAgentOutputProjection.mailboxPixelNickname(in: message)
+            self.mailboxReportReference = IOSSubAgentOutputProjection.mailboxReportReference(in: message)
+        } else {
+            self.mailboxSender = nil
+            self.mailboxPixelNickname = nil
+            self.mailboxReportReference = nil
+        }
         self.voiceCallCard = ChatVoiceCallMetadata.summaryCard(for: message)
         self.crossDeviceCard = ChatCrossDeviceCardMetadata.card(for: message)
         let decodedExecutionCard = rawRole == MessageRole.assistant
@@ -247,6 +259,9 @@ struct NativeTimelineEntry: Identifiable, Equatable {
     var contentObservesGenerationState: Bool? = nil
     var contentHasVisibleBodyText: Bool? = nil
     var displayTexts: [Int: String] = [:]
+    var mailboxSender: String? = nil
+    var mailboxPixelNickname: String? = nil
+    var mailboxReportReference: IOSSubAgentOutputProjection.ReportReference? = nil
     var voiceCallCard: VoiceCallSummaryCardModel?
     var crossDeviceCard: CrossDeviceCard? = nil
     var executionCard: ChatExecutionCardPayload? = nil
@@ -1638,6 +1653,9 @@ enum NativeTimelineProjector {
             contentObservesGenerationState: facts.contentObservesGenerationState,
             contentHasVisibleBodyText: facts.contentHasVisibleBodyText,
             displayTexts: facts.displayTexts,
+            mailboxSender: facts.mailboxSender,
+            mailboxPixelNickname: facts.mailboxPixelNickname,
+            mailboxReportReference: facts.mailboxReportReference,
             voiceCallCard: facts.voiceCallCard,
             crossDeviceCard: facts.crossDeviceCard,
             executionCard: facts.executionCard,

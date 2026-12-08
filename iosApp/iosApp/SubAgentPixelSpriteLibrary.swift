@@ -3,10 +3,20 @@ import SwiftUI
 /// A small, deterministic RPG sprite library for sub-agent avatars.
 /// The sprite art is code-native 16×16 data: @ ink, # body, + accent, * highlight.
 enum ChatSubAgentPixelSpriteLibrary {
-    struct Layer: Identifiable {
+    struct Layer: Identifiable, Shape {
         let id: Int
         let bits: [UInt16]
         let color: Color
+        let unitPath: Path
+
+        func path(in rect: CGRect) -> Path {
+            let side = min(rect.width, rect.height)
+            let scale = side / 16
+            return unitPath.applying(CGAffineTransform(
+                a: scale, b: 0, c: 0, d: scale,
+                tx: rect.midX - side / 2, ty: rect.midY - side / 2
+            ))
+        }
     }
 
     private struct Palette {
@@ -318,11 +328,7 @@ enum ChatSubAgentPixelSpriteLibrary {
     }
 
     static func layers(forSprite index: Int, identity: String) -> [Layer] {
-        let layerBits = masks[index]
-        let colors = colors(forSprite: index, identity: identity)
-        return layerBits.enumerated().map { index, bits in
-            Layer(id: index, bits: bits, color: colors[index])
-        }.filter { $0.bits.contains(where: { $0 != 0 }) }
+        coloredLayers(forSprite: index, identity: identity, frame: 0)
     }
 
     /// How many distinct steps a run cycle has (one pattern covers all sprites).
@@ -341,11 +347,23 @@ enum ChatSubAgentPixelSpriteLibrary {
     static func animatedLayers(forSprite index: Int, identity: String, step: Int) -> [Layer] {
         let sequence = stepSequence(forSprite: index)
         let frame = sequence[nonNegativeRemainder(step, sequence.count)]
-        let layerBits = motionGeometry[index][frame]
+        return coloredLayers(forSprite: index, identity: identity, frame: frame)
+    }
+
+    // Retain vector edges at fractional point sizes while reusing the per-frame geometry.
+    private static let motionPaths = motionGeometry.map { frames in
+        frames.map { layers in
+            layers.map { HomePixelSitShape(bits: $0).path(in: CGRect(x: 0, y: 0, width: 16, height: 16)) }
+        }
+    }
+
+    private static func coloredLayers(forSprite index: Int, identity: String, frame: Int) -> [Layer] {
         let colors = colors(forSprite: index, identity: identity)
-        return layerBits.enumerated().map { layerIndex, bits in
-            Layer(id: layerIndex, bits: bits, color: colors[layerIndex])
-        }.filter { $0.bits.contains(where: { $0 != 0 }) }
+        let paths = motionPaths[index][frame]
+        return motionGeometry[index][frame].enumerated().compactMap { layerIndex, bits in
+            guard !paths[layerIndex].isEmpty else { return nil }
+            return Layer(id: layerIndex, bits: bits, color: colors[layerIndex], unitPath: paths[layerIndex])
+        }
     }
 
     /// Per-frame cadence, varied per identity so a crowd of workers never bobs
@@ -394,8 +412,12 @@ enum ChatSubAgentPixelSpriteLibrary {
 
     /// Hue follows the character so names read at a glance; a small
     /// identity-derived drift keeps two agents sharing a sprite apart.
+    private static func hueDriftBucket(for identity: String) -> Int {
+        Int((seed(for: identity) >> 20) % 61) - 30
+    }
+
     private static func hueDrift(for identity: String) -> Double {
-        Double(Int((seed(for: identity) >> 20) % 61) - 30) / 1000
+        Double(hueDriftBucket(for: identity)) / 1000
     }
 
     private static func colors(forSprite index: Int, identity: String) -> [Color] {

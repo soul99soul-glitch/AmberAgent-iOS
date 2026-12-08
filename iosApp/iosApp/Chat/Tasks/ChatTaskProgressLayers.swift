@@ -126,6 +126,8 @@ final class ChatTaskShimmerLayerView: ChatTaskProgressLayerView {
 
 class ChatTaskProgressLayerView: UIView {
     private var animationPaused = false
+    private var externalPaused = false
+    private var isSceneBackgrounded = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -136,10 +138,61 @@ class ChatTaskProgressLayerView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        NotificationCenter.default.removeObserver(self, name: UIScene.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: UIScene.willEnterForegroundNotification, object: nil)
+        if let window {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleSceneDidEnterBackground(_:)),
+                name: UIScene.didEnterBackgroundNotification,
+                object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleSceneWillEnterForeground(_:)),
+                name: UIScene.willEnterForegroundNotification,
+                object: nil
+            )
+            isSceneBackgrounded = window.windowScene?.activationState == .background
+        }
+        syncEffectivePauseState()
+    }
+
+    @objc private func handleSceneDidEnterBackground(_ notification: Notification) {
+        guard matchesScene(notification) else { return }
+        isSceneBackgrounded = true
+        syncEffectivePauseState()
+    }
+
+    @objc private func handleSceneWillEnterForeground(_ notification: Notification) {
+        guard matchesScene(notification) else { return }
+        isSceneBackgrounded = false
+        syncEffectivePauseState()
+    }
+
+    private func matchesScene(_ notification: Notification) -> Bool {
+        guard let scene = notification.object as? UIScene, let myScene = window?.windowScene else {
+            return true
+        }
+        return scene === myScene
+    }
+
     func setAnimationPaused(_ paused: Bool) {
-        guard paused != animationPaused else { return }
-        animationPaused = paused
-        if paused {
+        externalPaused = paused
+        syncEffectivePauseState()
+    }
+
+    private func syncEffectivePauseState() {
+        let shouldPause = externalPaused || isSceneBackgrounded || window == nil
+        guard shouldPause != animationPaused else { return }
+        animationPaused = shouldPause
+        if shouldPause {
             let time = layer.convertTime(CACurrentMediaTime(), from: nil)
             layer.speed = 0
             layer.timeOffset = time

@@ -20,25 +20,43 @@ final class ChatPreparedMessageIdentityCache {
 
     private var entries: [ObjectIdentifier: Entry] = [:]
     private var order: [ObjectIdentifier] = []
-    private static let capacity = 320
+    private static let capacity = 96
+
+    var countForTesting: Int {
+        entries.count
+    }
 
     func store(_ identity: ChatMessageContentIdentity) {
-        let key = ObjectIdentifier(identity.message)
+        guard let message = identity.message else { return }
+        compactReleasedEntriesIfNeeded()
+        let key = identity.messageObjectID
         let epoch = ChatTimelineUpdates.partMetadataMutationEpoch
         if entries[key] == nil {
             order.append(key)
-            if order.count > Self.capacity {
+            while order.count > Self.capacity {
                 let evicted = order.removeFirst()
                 entries.removeValue(forKey: evicted)
             }
         }
-        entries[key] = Entry(message: identity.message, identity: identity, metadataEpoch: epoch)
+        entries[key] = Entry(message: message, identity: identity, metadataEpoch: epoch)
+    }
+
+    func evict(objectID: ObjectIdentifier) {
+        guard entries.removeValue(forKey: objectID) != nil else { return }
+        if let idx = order.firstIndex(of: objectID) {
+            order.remove(at: idx)
+        }
+    }
+
+    func evict(_ message: UIMessage) {
+        evict(objectID: ObjectIdentifier(message))
     }
 
     func existingIdentity(for message: UIMessage) -> ChatMessageContentIdentity? {
         let key = ObjectIdentifier(message)
-        guard let entry = entries[key],
-              entry.message === message else {
+        guard let entry = entries[key] else { return nil }
+        guard entry.message === message else {
+            evict(objectID: key)
             return nil
         }
         if entry.metadataEpoch == ChatTimelineUpdates.partMetadataMutationEpoch {
@@ -52,7 +70,7 @@ final class ChatPreparedMessageIdentityCache {
             )
             return entry.identity
         }
-        entries.removeValue(forKey: key)
+        evict(objectID: key)
         return nil
     }
 
@@ -66,8 +84,22 @@ final class ChatPreparedMessageIdentityCache {
     }
 
     func removeAll() {
-        entries.removeAll(keepingCapacity: true)
-        order.removeAll(keepingCapacity: true)
+        entries.removeAll(keepingCapacity: false)
+        order.removeAll(keepingCapacity: false)
+    }
+
+    private func compactReleasedEntriesIfNeeded() {
+        guard !entries.isEmpty else { return }
+        var compactedOrder: [ObjectIdentifier] = []
+        compactedOrder.reserveCapacity(order.count)
+        for key in order {
+            if let entry = entries[key], entry.message != nil {
+                compactedOrder.append(key)
+            } else {
+                entries.removeValue(forKey: key)
+            }
+        }
+        order = compactedOrder
     }
 }
 

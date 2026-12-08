@@ -281,6 +281,7 @@ struct ChatKoboyoSpinningIcon: UIViewRepresentable {
         animation.autoreverses = true
         animation.repeatCount = .infinity
         animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        animation.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
         layer.add(animation, forKey: Self.pulseKey)
     }
 }

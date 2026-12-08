@@ -702,6 +702,7 @@ final class AmberPersonaStore {
 
     func clearReferenceImageCache() {
         referenceImageCache.removeAll()
+        Task { await AmberPersonaMotionFrameCache.shared.clearAll() }
     }
 
     func loadReferenceImage(for item: AmberPersonaReferenceItem) -> UIImage? {

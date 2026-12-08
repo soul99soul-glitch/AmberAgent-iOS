@@ -678,6 +678,10 @@ final class ChatMessagePresentationTests: ChatMessageProjectionTestCase {
         XCTAssertEqual(long, short, accuracy: 0.5, "长结果到达时不得自动展开正文")
         XCTAssertEqual(ChatSubAgentResultCard.compactSummary("## 已收集网页内容\n\n详细报告"), "已收集网页内容")
         XCTAssertEqual(ChatSubAgentResultCard.compactSummary("执行失败"), "执行失败")
+        XCTAssertEqual(
+            ChatSubAgentResultCard.compactSummary("## Owen_2\n\n详细报告", excluding: "owen_2"),
+            ChatSubAgentResultCard.compactSummary("")
+        )
         for text in ["", "## 这是一段很长的任务结论不能全放在标题里", "**已完成任务**", "👨‍👩‍👧‍👦 已完成"] {
             XCTAssertLessThanOrEqual(ChatSubAgentResultCard.compactSummary(text).count, 7)
         }

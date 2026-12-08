@@ -42,24 +42,36 @@ struct ChatSubAgentResultCard: View {
         initiallyExpanded: Bool = false
     ) {
         // `displayText` is already projected; render-time initialization must not decode envelopes.
+        let identity = Self.resolveSenderIdentity(sender, nickname: nickname)
         self.sender = sender
-        self.resolvedIdentity = Self.resolveSenderIdentity(sender, nickname: nickname)
+        self.resolvedIdentity = identity
         self.displayText = displayText
         self.displaySetting = displaySetting
-        self.summary = Self.compactSummary(displayText)
+        self.summary = Self.compactSummary(displayText, excluding: identity.debugIdentifier)
         _isExpanded = State(initialValue: initiallyExpanded)
+    }
+
+    private var layoutFingerprint: Int {
+        var hasher = Hasher()
+        hasher.combine(isExpanded)
+        hasher.combine(sender)
+        hasher.combine(resolvedIdentity.displayName)
+        hasher.combine(displayText.count)
+        hasher.combine(displayText.hashValue)
+        hasher.combine(dynamicTypeSize)
+        return hasher.finalize()
     }
 
     var body: some View {
         let cardID = layoutInvalidationID ?? sender
-        let _ = ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+        let fingerprint = layoutFingerprint
         #if DEBUG
         let _ = ChatTimelineRowLayoutInvalidation.registerSubAgentCardToggle(id: cardID) {
             toggleExpansion()
         }
         #endif
-        ChatSubAgentResultCardLayout(isExpanded: isExpanded, cardID: cardID) {
-            ChatSubAgentResultStackLayout(isExpanded: isExpanded) {
+        ChatSubAgentResultCardLayout(isExpanded: isExpanded, cardID: cardID, contentFingerprint: fingerprint) {
+            ChatSubAgentResultStackLayout(isExpanded: isExpanded, contentFingerprint: fingerprint) {
                 header
 
                 if isExpanded {
@@ -74,6 +86,9 @@ struct ChatSubAgentResultCard: View {
             // Removed text can fade only inside the shrinking card bounds.
             .clipShape(resultShape)
             .resultCardSurface(shape: resultShape, reduceTransparency: reduceTransparency)
+        }
+        .onChange(of: displayText) { _, _ in
+            ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
         }
         .environment(\.openURL, ChatMarkdownOpenURLPolicy.openURLAction)
     }
@@ -186,10 +201,11 @@ struct ChatSubAgentResultCard: View {
 
     /// Keep an already-short result heading; never turn a long report into a
     /// clipped sentence or infer that a failed operation succeeded.
-    nonisolated static func compactSummary(_ text: String) -> String {
+    nonisolated static func compactSummary(_ text: String, excluding identifier: String? = nil) -> String {
         let firstLine = text.prefix(100).split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         let heading = firstLine.trimmingCharacters(in: CharacterSet(charactersIn: "#*` >-\t。.!！"))
-        if !heading.isEmpty, heading.count <= 7 {
+        let repeatsIdentifier = identifier.map { heading.caseInsensitiveCompare($0) == .orderedSame } ?? false
+        if !heading.isEmpty, heading.count <= 7, !repeatsIdentifier {
             return heading
         }
         return String(IOSAppLocalization.string("已返回结果", defaultValue: "已返回结果").prefix(7))
@@ -236,19 +252,23 @@ struct ChatSubAgentResultItem: Identifiable, Equatable {
     let sender: String
     let displayName: String
     let avatarIdentity: String
-    let rawIdentifier: String?
     let displayText: String
-    let summary: String
+    let reportReference: IOSSubAgentOutputProjection.ReportReference?
 
-    init(id: String, sender: String, nickname: String? = nil, displayText: String) {
+    init(
+        id: String,
+        sender: String,
+        nickname: String? = nil,
+        displayText: String,
+        reportReference: IOSSubAgentOutputProjection.ReportReference? = nil
+    ) {
         let resolved = ChatSubAgentResultCard.resolveSenderIdentity(sender, nickname: nickname)
         self.id = id
         self.sender = sender
         self.displayName = resolved.displayName
         self.avatarIdentity = resolved.avatarIdentity
-        self.rawIdentifier = resolved.debugIdentifier
         self.displayText = displayText
-        self.summary = ChatSubAgentResultCard.compactSummary(displayText)
+        self.reportReference = reportReference
     }
 }
 
@@ -316,8 +336,12 @@ struct ChatSubAgentReturnStackCapsule: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
+    @Environment(IOSConversationStore.self) private var conversationStore: IOSConversationStore?
     @State private var isExpanded: Bool
     @State private var selectedItemID: String?
+    @State private var fullReport: ChatSubAgentResultItem?
+    @State private var fullReportText: String?
+    @State private var fullReportUnavailable = false
 
     init(
         items: [ChatSubAgentResultItem],
@@ -341,11 +365,28 @@ struct ChatSubAgentReturnStackCapsule: View {
         ChatSubAgentResultShape(expansion: isExpanded ? 1 : 0)
     }
 
+    private var layoutFingerprint: Int {
+        var hasher = Hasher()
+        hasher.combine(isExpanded)
+        hasher.combine(selectedItemID)
+        hasher.combine(items.count)
+        for item in items {
+            hasher.combine(item.id)
+        }
+        hasher.combine(dynamicTypeSize)
+        return hasher.finalize()
+    }
+
     var body: some View {
         let cardID = layoutInvalidationID ?? (items.first?.id ?? "subagent-return-batch")
-        let _ = ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
-        ChatSubAgentResultCardLayout(isExpanded: isExpanded, cardID: cardID) {
-            ChatSubAgentResultStackLayout(isExpanded: isExpanded) {
+        let fingerprint = layoutFingerprint
+        #if DEBUG
+        let _ = ChatTimelineRowLayoutInvalidation.registerSubAgentCardToggle(id: cardID) {
+            toggleExpansion()
+        }
+        #endif
+        ChatSubAgentResultCardLayout(isExpanded: isExpanded, cardID: cardID, contentFingerprint: fingerprint) {
+            ChatSubAgentResultStackLayout(isExpanded: isExpanded, contentFingerprint: fingerprint) {
                 header
 
                 if isExpanded {
@@ -359,8 +400,63 @@ struct ChatSubAgentReturnStackCapsule: View {
             .clipShape(resultShape)
             .resultCardSurface(shape: resultShape, reduceTransparency: reduceTransparency)
         }
+        .onAppear {
+            ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+        }
+        .onChange(of: items.count) { _, _ in
+            ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+        }
         .environment(\.openURL, ChatMarkdownOpenURLPolicy.openURLAction)
         .accessibilityIdentifier("chat.subagentReturnStackCapsule")
+        .sheet(item: $fullReport) { item in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if fullReportUnavailable {
+                            Text("完整报告暂时无法读取，以下为已保存的预览。")
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.muted)
+                        } else if item.reportReference != nil, fullReportText == nil {
+                            ProgressView()
+                        }
+                        resultBody(fullReportText ?? item.displayText)
+                    }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 16)
+                }
+                .background(AmberTheme.background.ignoresSafeArea())
+                .navigationTitle(item.displayName)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(IOSAppLocalization.string("完成", defaultValue: "完成")) {
+                            fullReport = nil
+                        }
+                    }
+                }
+            }
+            .amberFloatingSheet()
+            .environment(\.openURL, ChatMarkdownOpenURLPolicy.openURLAction)
+            .environment(\.markdownLayoutInvalidationID, ChatTimelineRowLayoutInvalidation.graphHostContainedID)
+            .task(id: item.id) {
+                await loadFullReport(for: item)
+            }
+        }
+    }
+
+    private func loadFullReport(for item: ChatSubAgentResultItem) async {
+        guard let reference = item.reportReference else { return }
+        guard let conversationStore, let parentID = conversationStore.currentConversation?.id else {
+            fullReportUnavailable = true
+            return
+        }
+        let message = try? await conversationStore.loadSubAgentReportMessage(
+            reference: reference, parentID: parentID, authorPath: item.sender
+        )
+        guard !Task.isCancelled, fullReport?.id == item.id else { return }
+        let rawText = message?.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n")
+        fullReportText = rawText.flatMap(IOSSubAgentOutputProjection.extractUserFacingResult(from:))
+        fullReportUnavailable = fullReportText == nil
     }
 
     private func toggleExpansion() {
@@ -442,19 +538,22 @@ struct ChatSubAgentReturnStackCapsule: View {
 
     @ViewBuilder
     private var expandedBody: some View {
+        let selected = selectedItem
         VStack(alignment: .leading, spacing: 10) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(items) { item in
-                        let isSelected = item.id == selectedItem?.id
+                        let isSelected = item.id == selected?.id
                         Button {
-                            ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
-                            selectedItemID = item.id
+                            guard !isSelected else { return }
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                                selectedItemID = item.id
+                            }
                         } label: {
                             HStack(spacing: 5) {
                                 ChatSubAgentPixelAvatar(identity: item.avatarIdentity, size: 18)
                                 Text(item.displayName)
-                                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                                    .font(.caption.weight(.medium))
                                     .foregroundStyle(isSelected ? AmberTheme.accent : AmberTheme.foreground2)
                                     .lineLimit(1)
                             }
@@ -477,59 +576,108 @@ struct ChatSubAgentReturnStackCapsule: View {
                 }
             }
 
-            if let item = selectedItem {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Text(item.displayName)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AmberTheme.foreground)
-                        if let raw = item.rawIdentifier, !raw.isEmpty, raw != item.displayName {
-                            Text(raw)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(AmberTheme.muted2)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        Text(item.summary)
-                            .font(.caption2)
-                            .foregroundStyle(AmberTheme.muted)
-                            .lineLimit(1)
-                    }
-
-                    let trimmed = item.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty {
-                        Text(IOSAppLocalization.string("暂无结果", defaultValue: "暂无结果"))
-                            .font(.subheadline)
-                            .foregroundStyle(AmberTheme.muted)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        let deliverable = AmberUnifiedTaskBuilder.extractDeliverableSummary(from: trimmed)
-                        if deliverable.needsDecision, let prompt = deliverable.decisionPrompt, !prompt.isEmpty {
-                            HStack(alignment: .top, spacing: 8) {
-                                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                                    .fill(AmberTheme.accentAmber)
-                                    .frame(width: 2)
-                                    .padding(.vertical, 2)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(IOSAppLocalization.string("等我拍板", defaultValue: "等我拍板"))
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(AmberTheme.accentAmber)
-                                    Text(prompt)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(AmberTheme.foreground)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .padding(.bottom, 2)
-                        }
-
-                        AmberMarkdownView(markdown: item.displayText, displaySetting: displaySetting, style: .compact)
-                            .font(.subheadline)
-                            .foregroundStyle(AmberTheme.foreground)
-                    }
+            ZStack(alignment: .topLeading) {
+                if let item = selected {
+                    resultBody(ChatSubAgentReportPreview.truncatedPreviewMarkdown(item.displayText))
+                        .environment(\.markdownLayoutInvalidationID, ChatTimelineRowLayoutInvalidation.graphHostContainedID)
+                        .modifier(ChatSubAgentReportPreview())
+                        .id(item.id)
+                        .transition(reduceMotion ? .identity : .opacity)
                 }
-                .padding(.top, 2)
             }
+
+            if let item = selected {
+                Button(IOSAppLocalization.string("查看完整", defaultValue: "查看完整")) {
+                    fullReportText = nil
+                    fullReportUnavailable = false
+                    fullReport = item
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AmberTheme.accent)
+                .frame(minHeight: 44)
+                .padding(.horizontal, 4)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .accessibilityIdentifier("chat.subagentReturnStack.fullReport")
+            }
+        }
+    }
+
+    private func resultBody(_ markdown: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                Text(IOSAppLocalization.string("暂无结果", defaultValue: "暂无结果"))
+                    .font(.subheadline)
+                    .foregroundStyle(AmberTheme.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                let deliverable = AmberUnifiedTaskBuilder.extractDeliverableSummary(from: trimmed)
+                if deliverable.needsDecision, let prompt = deliverable.decisionPrompt, !prompt.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1, style: .continuous)
+                            .fill(AmberTheme.accentAmber)
+                            .frame(width: 2)
+                            .padding(.vertical, 2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(IOSAppLocalization.string("等我拍板", defaultValue: "等我拍板"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(AmberTheme.accentAmber)
+                            Text(prompt)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(AmberTheme.foreground)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.bottom, 2)
+                }
+
+                AmberMarkdownView(markdown: markdown, displaySetting: displaySetting, style: .compact)
+                    .font(.subheadline)
+                    .foregroundStyle(AmberTheme.foreground)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ChatSubAgentReportPreview: ViewModifier {
+    @State private var overflows = false
+
+    /// Bounds very long Markdown payloads in the 168pt collapsed preview card without affecting
+    /// the full report sheet. Closes an open code fence if truncation lands inside one.
+    static func truncatedPreviewMarkdown(_ raw: String, maxCharacters: Int = 1_400) -> String {
+        guard raw.count > maxCharacters else { return raw }
+        let cutoff = raw.index(raw.startIndex, offsetBy: maxCharacters)
+        let prefixSlice = raw[..<cutoff]
+        let cutIndex = prefixSlice.lastIndex(of: "\n") ?? cutoff
+        var truncated = String(raw[..<cutIndex])
+        let fenceCount = truncated.components(separatedBy: "```").count - 1
+        if fenceCount % 2 == 1 {
+            truncated.append("\n```")
+        }
+        return truncated
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let height: CGFloat = 168
+        let clipped = content
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: Bool.self) { $0.size.height > height + 0.5 } action: { overflows = $0 }
+            .frame(height: height, alignment: .topLeading)
+            .clipped()
+            .contentShape(Rectangle())
+        if overflows {
+            clipped.mask {
+                LinearGradient(
+                    stops: [.init(color: .black, location: 0.8), .init(color: .clear, location: 1)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        } else {
+            clipped
         }
     }
 }
@@ -541,32 +689,82 @@ struct ChatSubAgentReturnStackCapsule: View {
 /// body fades inside the shrinking card clip without holding the row height open.
 private struct ChatSubAgentResultStackLayout: Layout {
     let isExpanded: Bool
+    let contentFingerprint: Int
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let header = subviews.first else { return .zero }
-        let widthProposal = ProposedViewSize(width: proposal.width, height: nil)
-        let headerSize = header.sizeThatFits(widthProposal)
-        guard isExpanded, subviews.count > 1 else {
-            return headerSize
-        }
-        var totalHeight = headerSize.height
-        var maxWidth = headerSize.width
-        for bodySubview in subviews.dropFirst() {
-            let bodySize = bodySubview.sizeThatFits(widthProposal)
-            totalHeight += bodySize.height
-            maxWidth = max(maxWidth, bodySize.width)
-        }
-        return CGSize(width: maxWidth, height: totalHeight)
+    struct Cache {
+        var measuredWidth: CGFloat?
+        var isExpanded: Bool = false
+        var fingerprint: Int = 0
+        var subviewCount: Int = 0
+        var headerSize: CGSize = .zero
+        var bodySizes: [CGSize] = []
+        var totalSize: CGSize = .zero
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache = Cache()
+    }
+
+    private func ensureMeasured(
+        width: CGFloat?,
+        subviews: Subviews,
+        cache: inout Cache
+    ) {
+        if cache.measuredWidth == width,
+           cache.isExpanded == isExpanded,
+           cache.fingerprint == contentFingerprint,
+           cache.subviewCount == subviews.count,
+           cache.headerSize != .zero {
+            return
+        }
+        guard let header = subviews.first else {
+            cache = Cache(measuredWidth: width, isExpanded: isExpanded, fingerprint: contentFingerprint, subviewCount: 0)
+            return
+        }
+        let widthProposal = ProposedViewSize(width: width, height: nil)
+        let headerSize = header.sizeThatFits(widthProposal)
+        var bodySizes: [CGSize] = []
+        var totalHeight = headerSize.height
+        var maxWidth = headerSize.width
+        if isExpanded, subviews.count > 1 {
+            bodySizes.reserveCapacity(subviews.count - 1)
+            for bodySubview in subviews.dropFirst() {
+                let bodySize = bodySubview.sizeThatFits(widthProposal)
+                bodySizes.append(bodySize)
+                totalHeight += bodySize.height
+                maxWidth = max(maxWidth, bodySize.width)
+            }
+        }
+        cache.measuredWidth = width
+        cache.isExpanded = isExpanded
+        cache.fingerprint = contentFingerprint
+        cache.subviewCount = subviews.count
+        cache.headerSize = headerSize
+        cache.bodySizes = bodySizes
+        cache.totalSize = isExpanded && subviews.count > 1
+            ? CGSize(width: maxWidth, height: totalHeight)
+            : headerSize
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        ensureMeasured(width: proposal.width, subviews: subviews, cache: &cache)
+        return cache.totalSize
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         guard let header = subviews.first else { return }
+        ensureMeasured(width: bounds.width, subviews: subviews, cache: &cache)
         let rowProposal = ProposedViewSize(width: bounds.width, height: nil)
-        let headerSize = header.sizeThatFits(rowProposal)
         header.place(at: bounds.origin, anchor: .topLeading, proposal: rowProposal)
-        var y = bounds.minY + headerSize.height
-        for bodySubview in subviews.dropFirst() {
-            let bodySize = bodySubview.sizeThatFits(rowProposal)
+        var y = bounds.minY + cache.headerSize.height
+        for (offset, bodySubview) in subviews.dropFirst().enumerated() {
+            let bodySize = offset < cache.bodySizes.count
+                ? cache.bodySizes[offset]
+                : bodySubview.sizeThatFits(rowProposal)
             bodySubview.place(
                 at: CGPoint(x: bounds.minX, y: y),
                 anchor: .topLeading,
@@ -580,21 +778,52 @@ private struct ChatSubAgentResultStackLayout: Layout {
 private struct ChatSubAgentResultCardLayout: Layout {
     let isExpanded: Bool
     var cardID: String = ""
+    let contentFingerprint: Int
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let content = subviews.first else { return .zero }
-        let available = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 340
-        if isExpanded {
-            return content.sizeThatFits(
-                ProposedViewSize(width: max(0, available), height: nil)
-            )
-        }
-        let limit = min(300, max(0, available * 0.88))
-        let width = min(limit, content.sizeThatFits(.unspecified).width)
-        return content.sizeThatFits(ProposedViewSize(width: width, height: nil))
+    struct Cache {
+        var availableWidth: CGFloat?
+        var isExpanded: Bool = false
+        var fingerprint: Int = 0
+        var subviewCount: Int = 0
+        var fittingSize: CGSize = .zero
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache = Cache()
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let available = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 340
+        if cache.availableWidth == available,
+           cache.isExpanded == isExpanded,
+           cache.fingerprint == contentFingerprint,
+           cache.subviewCount == subviews.count {
+            return cache.fittingSize
+        }
+        let measured: CGSize
+        if isExpanded {
+            measured = content.sizeThatFits(
+                ProposedViewSize(width: max(0, available), height: nil)
+            )
+        } else {
+            let limit = min(300, max(0, available * 0.88))
+            let width = min(limit, content.sizeThatFits(.unspecified).width)
+            measured = content.sizeThatFits(ProposedViewSize(width: width, height: nil))
+        }
+        cache.availableWidth = available
+        cache.isExpanded = isExpanded
+        cache.fingerprint = contentFingerprint
+        cache.subviewCount = subviews.count
+        cache.fittingSize = measured
+        return measured
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         let contentProposal = ProposedViewSize(width: bounds.width, height: nil)
         #if DEBUG
         if !cardID.isEmpty, let content = subviews.first {

@@ -85,6 +85,10 @@ final class IOSContextCompactionCoordinator {
         self.textProvider = textProvider
     }
 
+    func clearMemoryCache() {
+        store.clearMemoryCache()
+    }
+
     /// Deleting a conversation deletes its summaries too; an in-flight pass is cancelled
     /// so it cannot recreate the file afterwards.
     func removeCompacts(conversationIds: [String]) throws {
@@ -699,10 +703,12 @@ extension IOSCompactPolicy {
 }
 
 private final class IOSConversationCompactStore {
+    private static let maxCachedConversations = 5
     private let directory: URL
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private var cache: [String: [IOSConversationCompact]] = [:]
+    private var lruOrder: [String] = []
 
     init() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -711,8 +717,25 @@ private final class IOSConversationCompactStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
     }
 
+    func clearMemoryCache() {
+        cache.removeAll(keepingCapacity: false)
+        lruOrder.removeAll(keepingCapacity: false)
+    }
+
+    private func touchLRU(_ conversationId: String) {
+        if let idx = lruOrder.firstIndex(of: conversationId) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(conversationId)
+        while lruOrder.count > Self.maxCachedConversations {
+            let evicted = lruOrder.removeFirst()
+            cache.removeValue(forKey: evicted)
+        }
+    }
+
     func load(conversationId: String) -> [IOSConversationCompact] {
         if let cached = cache[conversationId] {
+            touchLRU(conversationId)
             return cached
         }
 
@@ -729,11 +752,13 @@ private final class IOSConversationCompactStore {
             }
         }
         cache[conversationId] = compacts
+        touchLRU(conversationId)
         return compacts
     }
 
     func remove(conversationId: String) throws {
         cache[conversationId] = nil
+        lruOrder.removeAll { $0 == conversationId }
         let url = fileURL(conversationId: conversationId)
         // Includes files moved aside by `load` as unreadable: they hold the same summaries.
         let asidePrefix = url.deletingPathExtension().lastPathComponent + ".corrupt-"

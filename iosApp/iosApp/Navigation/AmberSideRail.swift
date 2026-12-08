@@ -6,6 +6,7 @@ struct AmberSideRailItem: Identifiable {
     let systemImage: String
     let accessibilityLabel: String
     var prominent = false
+    var tint: Color = AmberTheme.foreground
     let action: () -> Void
 }
 
@@ -107,6 +108,7 @@ private struct AmberSideRailModifier: ViewModifier {
                         systemImage: item.systemImage,
                         accessibilityLabel: item.accessibilityLabel,
                         size: Self.buttonDiameter, symbolSize: 18,
+                        tint: item.tint,
                         action: item.action
                     )
                 }

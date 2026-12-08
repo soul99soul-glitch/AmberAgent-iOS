@@ -608,13 +608,7 @@ struct DuetBottomCapsuleGlass: ViewModifier {
         let shape = Capsule(style: .continuous)
         if #available(iOS 26.0, *) {
             content
-                .background {
-                    shape
-                        .fill(.ultraThinMaterial)
-                        .overlay {
-                            shape.fill(AmberTheme.glass.opacity(0.16))
-                        }
-                }
+                .background(AmberTheme.glass.opacity(0.16), in: shape)
                 .glassEffect(.regular.interactive(), in: shape)
                 .overlay {
                     shape

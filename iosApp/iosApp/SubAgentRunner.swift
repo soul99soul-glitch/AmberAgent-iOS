@@ -608,9 +608,10 @@ final class SubAgentRunner {
         } else {
             // No structured report captured — fall back to the visible transcript
             // (Android resultOrFallback behavior).
-            summary = displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let cleaned = IOSSubAgentOutputProjection.restoringDSMLReportText(displayText)
+            summary = cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "SubAgent completed without a report or visible output."
-                : String(displayText.prefix(role.outputBudgetChars))
+                : String(cleaned.prefix(role.outputBudgetChars))
         }
 
         let executionFinishedAt = Date()

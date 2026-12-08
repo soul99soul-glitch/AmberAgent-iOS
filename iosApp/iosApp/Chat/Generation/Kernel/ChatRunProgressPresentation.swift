@@ -4,10 +4,24 @@ import Foundation
 /// Tracks run-local Jev and phone progress without deciding run ownership.
 @MainActor
 final class ChatRunProgressPresentation {
-    private enum PhoneProgressContent: Equatable {
-        case text(String)
-        case reasoning(String)
-        case tool(String, String)
+    private struct PhoneProgressPartSignature: Equatable {
+        let kind: UInt8
+        let toolCallId: String?
+        let utf8Count: Int
+        let tailHash: Int
+
+        static func tailDigest(of string: String) -> Int {
+            let utf8 = string.utf8
+            let count = utf8.count
+            guard count > 0 else { return 0 }
+            var hasher = Hasher()
+            let sampleLen = min(count, 64)
+            let startIdx = utf8.index(utf8.endIndex, offsetBy: -sampleLen)
+            for byte in utf8[startIdx...] {
+                hasher.combine(byte)
+            }
+            return hasher.finalize()
+        }
     }
 
     let runId: String
@@ -22,7 +36,7 @@ final class ChatRunProgressPresentation {
     private var didRecordJevFirstDelta = false
     private var jevModelStepCount = 0
     private var lastJevToolOutcomeAssistantMessageId: String?
-    private var lastPhoneProgressContent: [PhoneProgressContent] = []
+    private var lastPhoneProgressSignature: [PhoneProgressPartSignature] = []
     private var reportedPhoneToolResults: Set<String>
 
     init(
@@ -56,7 +70,7 @@ final class ChatRunProgressPresentation {
 
     func recordModelStep() { jevModelStepCount += 1 }
     func beginModelRound() {
-        lastPhoneProgressContent = []
+        lastPhoneProgressSignature = []
         didReportFirstDeltaThisRound = false
     }
     func claimFirstJevDelta() -> Bool {
@@ -187,21 +201,35 @@ final class ChatRunProgressPresentation {
     }
 
     func recordPhoneModelProgress(_ message: UIMessage) {
-        let content: [PhoneProgressContent] = message.parts.compactMap { part in
+        var signature: [PhoneProgressPartSignature] = []
+        signature.reserveCapacity(message.parts.count)
+        for part in message.parts {
             if let text = part as? UIMessagePart.Text, !text.text.isEmpty {
-                return .text(text.text)
+                signature.append(PhoneProgressPartSignature(
+                    kind: 1,
+                    toolCallId: nil,
+                    utf8Count: text.text.utf8.count,
+                    tailHash: PhoneProgressPartSignature.tailDigest(of: text.text)
+                ))
+            } else if let reasoning = part as? UIMessagePart.Reasoning, !reasoning.reasoning.isEmpty {
+                signature.append(PhoneProgressPartSignature(
+                    kind: 2,
+                    toolCallId: nil,
+                    utf8Count: reasoning.reasoning.utf8.count,
+                    tailHash: PhoneProgressPartSignature.tailDigest(of: reasoning.reasoning)
+                ))
+            } else if let tool = part as? UIMessagePart.Tool, !tool.input.isEmpty {
+                signature.append(PhoneProgressPartSignature(
+                    kind: 3,
+                    toolCallId: tool.toolCallId,
+                    utf8Count: tool.input.utf8.count,
+                    tailHash: PhoneProgressPartSignature.tailDigest(of: tool.input)
+                ))
             }
-            if let reasoning = part as? UIMessagePart.Reasoning, !reasoning.reasoning.isEmpty {
-                return .reasoning(reasoning.reasoning)
-            }
-            if let tool = part as? UIMessagePart.Tool, !tool.input.isEmpty {
-                return .tool(tool.toolCallId, tool.input)
-            }
-            return nil
         }
         // A replayed snapshot or a metadata-only chunk is not additional work.
-        guard !content.isEmpty, content != lastPhoneProgressContent else { return }
-        lastPhoneProgressContent = content
+        guard !signature.isEmpty, signature != lastPhoneProgressSignature else { return }
+        lastPhoneProgressSignature = signature
         backgroundExecution.advanceProgress(runId)
     }
 

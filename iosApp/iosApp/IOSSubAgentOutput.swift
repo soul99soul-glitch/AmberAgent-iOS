@@ -85,6 +85,11 @@ struct IOSSubAgentStructuredDigest: Codable, Equatable, Sendable {
 }
 
 enum IOSSubAgentOutputProjection {
+    struct ReportReference: Equatable {
+        let conversationID: UUID
+        let messageID: UUID
+    }
+
     static let progressReportingInstruction = "When the task permits progress updates, publish one or two concise sentences of verified work and useful findings in ordinary assistant text at meaningful checkpoints. Report completed work or a concrete blocker; do not expose private reasoning, invent progress, or narrate every tool call."
     static let maxSummaryLength = 1_000
     static let maxStepDetailLength = 100
@@ -141,6 +146,98 @@ enum IOSSubAgentOutputProjection {
     static let childRunEndedMarker = "[Amber host: child run ended]"
     static let emptyRunPlaceholder = "[run ended without assistant output]"
 
+    private static let dsmlTag = try! NSRegularExpression(
+        pattern: #"<(/?)(?:[|｜]DSML[|｜]([A-Za-z_][A-Za-z_0-9-]*)|(calls|tool_calls|function_calls|invoke|parameter)\b)([^<>]*)(?:>|\z)|</?[|｜]DSML[|｜]?(?:>|\z)"#
+    )
+    private static let dsmlName = try! NSRegularExpression(pattern: #"\bname\s*=\s*["']([^"']+)["']"#)
+    private static let jsonString = try! NSRegularExpression(pattern: #""(?:[^"\\]|\\.)*""#)
+
+    /// Recover the public text from literal DeepSeek tags, even when the response ends mid-block.
+    static func restoringDSMLReportText(_ raw: String) -> String {
+        guard raw.contains("DSML") else { return raw }
+        let text = raw.replacingOccurrences(
+            of: #"<(/?)[|｜]DSML[|｜]>\s*<(/?)(?=[A-Za-z_])"#,
+            with: "<$1$2|DSML|",
+            options: .regularExpression
+        ) as NSString
+        let tags = dsmlTag.matches(in: text as String, range: NSRange(location: 0, length: text.length))
+        guard tags.contains(where: { text.substring(with: $0.range).contains("DSML") }) else { return raw }
+        var output = ""
+        var cursor = 0
+        var invocation: String?
+        var parameter: String?
+        var fields: [String: String] = [:]
+
+        func consumeText(until end: Int) {
+            let fragment = text.substring(with: NSRange(location: cursor, length: end - cursor))
+            if invocation == nil {
+                output += fragment
+            } else if invocation == "subagent_report", let parameter {
+                fields[parameter, default: ""] += fragment
+            }
+        }
+
+        func finishInvocation() {
+            if invocation == "subagent_report" {
+                let summary = (fields["summary"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let findings = dsmlFindings(fields["findings"] ?? "")
+                let bullets = findings.map { "- \($0)" }.joined(separator: "\n")
+                let report = [summary, bullets].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                if !report.isEmpty { output += "\n\n" + report + "\n\n" }
+            }
+            invocation = nil
+            parameter = nil
+            fields.removeAll(keepingCapacity: true)
+        }
+
+        for match in tags {
+            consumeText(until: match.range.location)
+            cursor = NSMaxRange(match.range)
+            let prefixedName = match.range(at: 2)
+            let nameRange = prefixedName.location != NSNotFound ? prefixedName : match.range(at: 3)
+            guard nameRange.location != NSNotFound else { continue }
+            let closing = match.range(at: 1).length != 0
+            switch text.substring(with: nameRange) {
+            case "invoke":
+                finishInvocation()
+                if !closing { invocation = dsmlAttributeName(in: text, range: match.range(at: 4)) ?? "" }
+            case "parameter":
+                let name = closing ? nil : dsmlAttributeName(in: text, range: match.range(at: 4))
+                parameter = (name == "summary" || name == "findings") ? name : nil
+            case "calls", "tool_calls", "function_calls":
+                if closing { finishInvocation() }
+            default:
+                break
+            }
+        }
+        consumeText(until: text.length)
+        finishInvocation()
+        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func dsmlAttributeName(in text: NSString, range: NSRange) -> String? {
+        guard let attribute = dsmlName.firstMatch(in: text as String, range: range) else { return nil }
+        return text.substring(with: attribute.range(at: 1))
+    }
+
+    private static func dsmlFindings(_ raw: String) -> [String] {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let decoder = JSONDecoder()
+        let decoded = (try? decoder.decode(String.self, from: Data(value.utf8))) ?? value
+        let findings: [String]
+        if let items = try? decoder.decode([String].self, from: Data(decoded.utf8)) {
+            findings = items
+        } else if decoded.hasPrefix("[") {
+            // A truncated array can still contain complete JSON string elements.
+            let text = decoded as NSString
+            findings = jsonString.matches(in: decoded, range: NSRange(location: 0, length: text.length))
+                .compactMap { try? decoder.decode(String.self, from: Data(text.substring(with: $0.range).utf8)) }
+        } else {
+            findings = decoded.components(separatedBy: .newlines)
+        }
+        return findings.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
     /// Extracts user-facing readable Markdown/summary at the subagent result protocol boundary.
     /// Keeps internal host envelopes (`[Amber host: child result excerpt]`, `[Amber host: child run ended]`,
     /// `session_read` UUIDs/offsets, `run_ended` flags, and raw JSON) out of user-visible chat text,
@@ -190,6 +287,8 @@ enum IOSSubAgentOutputProjection {
             }
             return nil
         }
+
+        working = restoringDSMLReportText(working)
 
         // 5. If `working` is empty (e.g. payload was only `[Amber host: child result excerpt]\n{...}`),
         // extract from the parsed trailer dictionary.
@@ -301,6 +400,21 @@ enum IOSSubAgentOutputProjection {
                ChatSubAgentPixelSpriteLibrary.spriteIndex(forName: name) != nil {
                 return name
             }
+        }
+        return nil
+    }
+
+    static func mailboxReportReference(in message: UIMessage) -> ReportReference? {
+        guard IosMailboxMessageBridge.shared.kind(message: message) == "FINAL_ANSWER" else { return nil }
+        for case let part as UIMessagePart.Text in message.parts {
+            guard let split = splitHostMarker(in: part.text),
+                  split.marker == childResultExcerptMarker,
+                  let trailer = parseHostTrailerJSON(from: split.trailerBody),
+                  trailer["truncated"] as? Bool == true,
+                  let source = trailer["session_read"] as? [String: Any],
+                  let conversationID = (source["conversation_id"] as? String).flatMap(UUID.init(uuidString:)),
+                  let messageID = (source["message_id"] as? String).flatMap(UUID.init(uuidString:)) else { continue }
+            return ReportReference(conversationID: conversationID, messageID: messageID)
         }
         return nil
     }
@@ -473,7 +587,8 @@ enum IOSSubAgentOutputProjection {
 
         if let formatted = (object["formatted_summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !formatted.isEmpty {
-            return normalizeLiteralNewlines(formatted)
+            let cleaned = restoringDSMLReportText(normalizeLiteralNewlines(formatted))
+            if !cleaned.isEmpty { return cleaned }
         }
 
         let primaryCandidateKeys = ["conclusion", "summary", "result", "markdown", "content", "text"]
@@ -540,7 +655,8 @@ enum IOSSubAgentOutputProjection {
             }
         }
 
-        let joined = sections.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let joined = restoringDSMLReportText(sections.joined(separator: "\n"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return joined.isEmpty ? nil : joined
     }
 

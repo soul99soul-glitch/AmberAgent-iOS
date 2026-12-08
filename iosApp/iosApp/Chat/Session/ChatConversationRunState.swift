@@ -112,7 +112,17 @@ final class ChatConversationRunState {
     var isOrchestratedChild = false
     var hasOrchestrationLinks = false
     var toolExposureBridge: IosToolExposureBridge?
-    var inputText = ""
+    var inputText = "" {
+        didSet {
+            let nextHasDraft = !inputText.isEmpty
+            if nextHasDraft != hasDraftText {
+                hasDraftText = nextHasDraft
+            }
+        }
+    }
+    /// Narrow boolean signal that only notifies observers on empty <-> non-empty transitions,
+    /// avoiding per-keystroke invalidations in views that only care whether a draft exists.
+    private(set) var hasDraftText = false
     var generationConfiguration: (provider: ProviderSetting, params: TextGenerationParams, dynamicSnapshot: IOSDynamicToolCatalogSnapshot?)?
     @ObservationIgnored private var lastMemoryUsageRunId: String?
     @ObservationIgnored private var lastMarkedMemoryIds: Set<Int32> = []

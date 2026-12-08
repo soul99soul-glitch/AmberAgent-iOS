@@ -418,7 +418,17 @@ struct ChatActivityIslandView: View {
 
             // Layer 1 (Foreground): Fixed Top Avatar Anchor — rendered in front of the status capsule with
             // an 8pt bottom intrusion, locked to top-center of `maxWidth` so it never shifts on width changes.
+            // Shadow is cast by an explicit static circular shadowPath layer behind the medallion so animated
+            // avatar frames never recompute an offscreen alpha-mask shadow every tick.
             avatarMedallionView
+                .background {
+                    StaticCircularShadowLayerView(
+                        color: UIColor.black.withAlphaComponent(0.10),
+                        radius: 3.5,
+                        offset: CGSize(width: 0, height: 1.5)
+                    )
+                    .allowsHitTesting(false)
+                }
                 .background {
                     #if DEBUG
                     if ChatTopBarLayout.onAvatarFrameForTesting != nil {
@@ -429,7 +439,6 @@ struct ChatActivityIslandView: View {
                     #endif
                 }
                 .frame(width: ChatTopBarLayout.avatarDiameter, height: ChatTopBarLayout.avatarDiameter)
-                .shadow(color: .black.opacity(0.10), radius: 3.5, x: 0, y: 1.5)
                 .background {
                     if let onAvatarFrameChange {
                         Color.clear
@@ -613,16 +622,57 @@ struct ChatActivityIslandView: View {
     }
 }
 
-// MARK: - Glass（两行签名被 IOSSettingsWiringTests 源断言锁定，勿改写法）
+private struct StaticCircularShadowLayerView: UIViewRepresentable {
+    let color: UIColor
+    let radius: CGFloat
+    let offset: CGSize
+
+    func makeUIView(context: Context) -> StaticCircularShadowUIView {
+        StaticCircularShadowUIView()
+    }
+
+    func updateUIView(_ view: StaticCircularShadowUIView, context: Context) {
+        view.configure(color: color, radius: radius, offset: offset)
+    }
+}
+
+private final class StaticCircularShadowUIView: UIView {
+    private var lastBounds: CGRect = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        layer.masksToBounds = false
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func configure(color: UIColor, radius: CGFloat, offset: CGSize) {
+        layer.shadowColor = color.cgColor
+        layer.shadowOpacity = 1
+        layer.shadowRadius = radius
+        layer.shadowOffset = offset
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds != lastBounds else { return }
+        lastBounds = bounds
+        layer.shadowPath = CGPath(ellipseIn: bounds, transform: nil)
+    }
+}
+
+// MARK: - Glass
 
 private struct ChatActivityIslandGlass: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            // Light glass pad (same recipe as toolbar chips) — full AmberTheme.glass
-            // is warm paper at high alpha and reads yellow on cream pages.
+            // Single-layer Liquid Glass with a light tint pad (no stacked .ultraThinMaterial backdrop).
             content
-                .background(.ultraThinMaterial, in: Capsule())
                 .background(AmberTheme.glass.opacity(0.16), in: Capsule())
                 .glassEffect(.regular, in: Capsule())
                 .overlay {

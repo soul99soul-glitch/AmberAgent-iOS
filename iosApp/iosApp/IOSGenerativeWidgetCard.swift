@@ -918,6 +918,13 @@ final class IOSGenerativeSandboxHTMLCache: @unchecked Sendable {
         self.loader = loader
     }
 
+    func clearMemoryCache() {
+        lock.withLock {
+            cachedVChartJS = nil
+            cachedSandboxHTML.removeAll(keepingCapacity: false)
+        }
+    }
+
     func sandboxHTML(for renderer: String) -> String? {
         let isSlides = renderer == "slides"
         let inlinesVChartJS = renderer == "vchart"

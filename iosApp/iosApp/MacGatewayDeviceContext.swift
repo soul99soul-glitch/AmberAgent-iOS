@@ -508,6 +508,9 @@ extension MacGatewayStore {
               isApplicationForeground() else {
             return false
         }
+        if trigger != .manual, IOSThermalPowerPolicy.shared.shouldDeferBackgroundWork {
+            return false
+        }
         guard trigger != .calendarChanged || shareCalendarUpcomingEnabled else { return false }
         guard Self.shouldAllowDeviceContextSync(trigger: trigger, lastPushAt: lastDeviceContextPushAt, now: now) else {
             return false
@@ -518,12 +521,16 @@ extension MacGatewayStore {
         defer { isSyncingDeviceContext = false }
 
         let importantKeys = importantCalendarSeriesKeys
-        let fetched = await Self.fetchAuthorizedEventKitItems(
-            includeCalendar: shareCalendarUpcomingEnabled && calendarOverride == nil,
-            includeReminders: shareRemindersDueEnabled && remindersOverride == nil,
-            importantSeriesKeys: importantKeys,
-            now: now
-        )
+        let includeCalendar = shareCalendarUpcomingEnabled && calendarOverride == nil
+        let includeReminders = shareRemindersDueEnabled && remindersOverride == nil
+        let fetched = await Task.detached(priority: .utility) {
+            await Self.fetchAuthorizedEventKitItems(
+                includeCalendar: includeCalendar,
+                includeReminders: includeReminders,
+                importantSeriesKeys: importantKeys,
+                now: now
+            )
+        }.value
         guard isApplicationForeground(), self.client === client else { return false }
         let calendarItems = shareCalendarUpcomingEnabled ? (calendarOverride ?? fetched.calendar) : nil
         let reminderItems = shareRemindersDueEnabled ? (remindersOverride ?? fetched.reminders) : nil
@@ -681,7 +688,7 @@ extension MacGatewayStore {
         return (include: true, routine: routine)
     }
 
-    private static func fetchAuthorizedEventKitItems(
+    nonisolated private static func fetchAuthorizedEventKitItems(
         includeCalendar: Bool,
         includeReminders: Bool,
         importantSeriesKeys: Set<String> = [],

@@ -9,7 +9,7 @@ final class ChatTimelineGrowth: ObservableObject, Equatable {
     nonisolated static func == (lhs: ChatTimelineGrowth, rhs: ChatTimelineGrowth) -> Bool {
         lhs === rhs
     }
-    @Published private(set) var totalGrowth: CGFloat = 0
+    private(set) var totalGrowth: CGFloat = 0
     var onContentGrew: ((CGFloat) -> Void)?
     private var enabled = false
     private weak var presentationLayer: CALayer?
@@ -26,9 +26,7 @@ final class ChatTimelineGrowth: ObservableObject, Equatable {
         enabled = false
         presentationLayer?.removeAnimation(forKey: Self.animationKey)
         guard totalGrowth != 0 else { return }
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { totalGrowth = 0 }
+        totalGrowth = 0
     }
 
     func contentGrew(by delta: CGFloat) {

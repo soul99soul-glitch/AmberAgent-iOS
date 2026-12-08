@@ -81,12 +81,20 @@ final class IOSSubAgentActivityStore {
     @ObservationIgnored private var latestExecutions: [String: IOSSubAgentActivity] = [:]
     @ObservationIgnored private var subscriptions: Set<AnyCancellable> = []
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var taskChangeDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSubAgentTasksDigest: Int?
+    @ObservationIgnored private var lastPersistedState: DisplayState?
     @ObservationIgnored private var needsRefresh = false
     @ObservationIgnored private var started = false
+    private static let persistQueue = DispatchQueue(label: "app.amber.ios.subagent-activity-persist", qos: .utility)
     @ObservationIgnored private var autoDismissTask: Task<Void, Never>?
     @ObservationIgnored private var viewingCounts: [String: Int] = [:]
 
-    private struct DisplayState: Codable {
+    private struct UncheckedUserDefaultsBox: @unchecked Sendable {
+        let defaults: UserDefaults
+    }
+
+    private struct DisplayState: Codable, Equatable, Sendable {
         var retained: [IOSSubAgentActivity]
         var dismissed: Set<String>
     }
@@ -108,9 +116,11 @@ final class IOSSubAgentActivityStore {
         isEnabled = defaults.object(forKey: storageKey + ".enabled") as? Bool ?? true
         autoDismissDelay = (defaults.object(forKey: storageKey + ".autoDismissSeconds") as? Int)
             .flatMap(IOSSubAgentAutoDismissDelay.init(rawValue:)) ?? .after30Seconds
+        Self.persistQueue.sync {}
         let saved = defaults.data(forKey: storageKey).flatMap {
             try? JSONDecoder().decode(DisplayState.self, from: $0)
         }
+        lastPersistedState = saved
         retained = Dictionary((saved?.retained ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         dismissed = saved?.dismissed ?? []
         // Retained terminals are intentional. Cached active rows must wait for
@@ -140,15 +150,50 @@ final class IOSSubAgentActivityStore {
     }
 
     private func observeTasks() {
+        let initialDigest = Self.subAgentTasksDigest(tasks.tasks)
+        if lastSubAgentTasksDigest == nil {
+            lastSubAgentTasksDigest = initialDigest
+        }
         withObservationTracking {
             _ = tasks.tasks
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let nextDigest = Self.subAgentTasksDigest(self.tasks.tasks)
                 self.observeTasks()
-                self.requestRefresh()
+                guard nextDigest != self.lastSubAgentTasksDigest else { return }
+                self.lastSubAgentTasksDigest = nextDigest
+                self.scheduleDebouncedTaskRefresh()
             }
         }
+    }
+
+    private func scheduleDebouncedTaskRefresh() {
+        taskChangeDebounceTask?.cancel()
+        taskChangeDebounceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 150_000_000)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            self.taskChangeDebounceTask = nil
+            self.requestRefresh()
+        }
+    }
+
+    private static func subAgentTasksDigest(_ records: [IOSAdvancedTaskRecord]) -> Int {
+        var hasher = Hasher()
+        for task in records where task.kind == .subAgent {
+            hasher.combine(task.id)
+            hasher.combine(task.status)
+            hasher.combine(task.updatedAt.timeIntervalSince1970)
+            hasher.combine(task.resultSummary)
+            hasher.combine(task.error)
+            hasher.combine(task.metadata["execution_id"])
+            hasher.combine(task.metadata["status_detail"])
+        }
+        return hasher.finalize()
     }
 
     func requestRefresh() {
@@ -277,7 +322,7 @@ final class IOSSubAgentActivityStore {
             $0.canDismiss || verifiedLiveIDs.contains($0.id)
         })
         if items != next { items = next }
-        persist()
+        persistIfChanged()
         rescheduleAutoDismiss()
     }
 
@@ -292,10 +337,40 @@ final class IOSSubAgentActivityStore {
         }
     }
 
+    private func persistIfChanged() {
+        let value = DisplayState(
+            retained: Self.sorted(retained.values),
+            dismissed: dismissed
+        )
+        guard value != lastPersistedState else { return }
+        let previousTerminalIDs = Set((lastPersistedState?.retained ?? []).filter(\.canDismiss).map(\.id))
+        let hasNewTerminal = value.retained.contains { $0.canDismiss && !previousTerminalIDs.contains($0.id) }
+        lastPersistedState = value
+        persistState(value, immediately: hasNewTerminal)
+    }
+
     private func persist() {
-        let value = DisplayState(retained: Array(retained.values), dismissed: dismissed)
-        if let data = try? JSONEncoder().encode(value), defaults.data(forKey: storageKey) != data {
-            defaults.set(data, forKey: storageKey)
+        let value = DisplayState(
+            retained: Self.sorted(retained.values),
+            dismissed: dismissed
+        )
+        lastPersistedState = value
+        persistState(value, immediately: true)
+    }
+
+    private func persistState(_ value: DisplayState, immediately: Bool) {
+        let storageKey = self.storageKey
+        let defaultsBox = UncheckedUserDefaultsBox(defaults: self.defaults)
+        let write: @Sendable () -> Void = {
+            if let data = try? JSONEncoder().encode(value),
+               defaultsBox.defaults.data(forKey: storageKey) != data {
+                defaultsBox.defaults.set(data, forKey: storageKey)
+            }
+        }
+        if immediately {
+            Self.persistQueue.sync(execute: write)
+        } else {
+            Self.persistQueue.async(execute: write)
         }
     }
 

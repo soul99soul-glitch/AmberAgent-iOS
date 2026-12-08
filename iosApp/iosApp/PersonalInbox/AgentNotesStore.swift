@@ -308,13 +308,19 @@ final class AgentNotesStore {
             throw AgentNotesStoreError.duplicateNote(existingId: existing.id, reason: "dedup_key")
         }
 
-        // Guardrail 2: Normalized title similarity deduplication within 72h for automated notes.
+        // Guardrail 2: Normalized title & content similarity deduplication within 72h for automated notes.
         if !isUserRequested && explicitId == nil,
            let existing = state.notes.first(where: { note in
                Self.isWithinWindow(createdAtMs: note.createdAtMs, nowMs: now, windowMs: Self.dedupWindowMs)
-                   && Self.isSimilarTitle(cleanTitle, note.title)
+                   && Self.isNearDuplicateContent(
+                       lhsTitle: cleanTitle,
+                       lhsBody: cleanBody,
+                       rhsTitle: note.title,
+                       rhsBody: note.body
+                   )
            }) {
-            throw AgentNotesStoreError.duplicateNote(existingId: existing.id, reason: "similar_title")
+            let reason = Self.isSimilarTitle(cleanTitle, existing.title) ? "similar_title" : "similar_content"
+            throw AgentNotesStoreError.duplicateNote(existingId: existing.id, reason: reason)
         }
 
         // Guardrail 3: Daily auto-note quota (<= 3/day, explicit user requests and explicit-ID system writes excluded).
@@ -545,6 +551,91 @@ final class AgentNotesStore {
 
     nonisolated static func isSimilarTitle(_ lhs: String, _ rhs: String) -> Bool {
         titleSimilarity(lhs, rhs) >= titleSimilarityThreshold
+    }
+
+    /// Detects paraphrased duplicate insight notes across title + body (shared topic prefix,
+    /// salient bigram overlap after stripping conversational filler, or shared day/entity anchors).
+    nonisolated static func isNearDuplicateContent(
+        lhsTitle: String,
+        lhsBody: String,
+        rhsTitle: String,
+        rhsBody: String
+    ) -> Bool {
+        if isSimilarTitle(lhsTitle, rhsTitle) {
+            return true
+        }
+        let normTitleA = normalizedTitleForDedup(lhsTitle)
+        let normTitleB = normalizedTitleForDedup(rhsTitle)
+        let prefixLen = commonPrefixLength(normTitleA, normTitleB)
+
+        let combinedA = stripConversationalFiller("\(lhsTitle) \(lhsBody)")
+        let combinedB = stripConversationalFiller("\(rhsTitle) \(rhsBody)")
+        let tokensA = similarityTokens(combinedA)
+        let tokensB = similarityTokens(combinedB)
+        guard !tokensA.isEmpty, !tokensB.isEmpty else { return false }
+
+        let intersection = tokensA.intersection(tokensB).count
+        let dice = (2.0 * Double(intersection)) / Double(tokensA.count + tokensB.count)
+        let minTokens = min(tokensA.count, tokensB.count)
+        let overlap = Double(intersection) / Double(minTokens)
+
+        if prefixLen >= 4 && (dice >= 0.20 || overlap >= 0.26) {
+            return true
+        }
+        if dice >= 0.36 {
+            return true
+        }
+        if minTokens >= 8 && overlap >= 0.44 {
+            return true
+        }
+
+        // Check shared explicit day anchors (e.g. "13号") combined with shared salient topic bigrams.
+        let anchorsA = extractDayAnchors("\(lhsTitle) \(lhsBody)")
+        let anchorsB = extractDayAnchors("\(rhsTitle) \(rhsBody)")
+        if !anchorsA.isDisjoint(with: anchorsB) && (dice >= 0.22 || overlap >= 0.28) {
+            return true
+        }
+        return false
+    }
+
+    private nonisolated static let conversationalFillers: [String] = [
+        "宝宝", "今黑儿", "今晚", "明晚", "明早", "今早", "这周", "本周", "周日", "周六",
+        "周一", "周二", "周三", "周四", "周五", "可甭忘了", "可别忘了", "别忘了", "甭忘了",
+        "还得", "再来一遍", "省着点用", "别硬扛", "甭硬扛", "咧", "啦", "呢", "呀", "吧"
+    ]
+
+    private nonisolated static func stripConversationalFiller(_ raw: String) -> String {
+        var text = AgentNoteMarkdownFormatter.stripMarkdownSyntax(raw).lowercased()
+        for filler in conversationalFillers {
+            text = text.replacingOccurrences(of: filler, with: " ")
+        }
+        return text
+    }
+
+    private nonisolated static func commonPrefixLength(_ lhs: String, _ rhs: String) -> Int {
+        var count = 0
+        for (a, b) in zip(lhs, rhs) {
+            if a != b { break }
+            count += 1
+        }
+        return count
+    }
+
+    private nonisolated static func extractDayAnchors(_ raw: String) -> Set<String> {
+        let pattern = #"(?:\d{1,2}\s*月\s*)?\d{1,2}\s*[日号]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let nsRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        var anchors = Set<String>()
+        for match in regex.matches(in: raw, range: nsRange) {
+            guard let range = Range(match.range, in: raw) else { continue }
+            let normalized = raw[range]
+                .replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: "日", with: "号")
+            if !normalized.isEmpty {
+                anchors.insert(normalized)
+            }
+        }
+        return anchors
     }
 
     private nonisolated static func isCJKScalar(_ scalar: Unicode.Scalar) -> Bool {

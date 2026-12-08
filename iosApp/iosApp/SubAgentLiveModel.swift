@@ -131,7 +131,7 @@ final class SubAgentLiveRegistry {
     private var models: [String: SubAgentLiveModel] = [:]
     // Insertion order, for bounded FIFO eviction.
     private var order: [String] = []
-    private let capacity = 64
+    private let maxFinishedCapacity = 12
 
     func register(toolCallId: String, _ model: SubAgentLiveModel) {
         guard !toolCallId.isEmpty else { return }
@@ -139,13 +139,30 @@ final class SubAgentLiveRegistry {
             order.append(toolCallId)
         }
         models[toolCallId] = model
-        // Evict only the OLDEST entries past the cap. The previous blunt
-        // `removeAll()` wiped every live model — including the one currently
-        // streaming — so a capsule opened mid-run lost its live text. FIFO
-        // eviction keeps recent/active streams intact.
-        while order.count > capacity {
-            let oldest = order.removeFirst()
+        // Evict only the oldest finished entries past the cap, preserving active streams.
+        evictFinishedOverflow()
+    }
+
+    func handleMemoryWarning() {
+        let finishedIDs = order.filter { id in
+            guard let model = models[id] else { return true }
+            return !model.isRunning
+        }
+        for id in finishedIDs {
+            models.removeValue(forKey: id)
+            order.removeAll { $0 == id }
+        }
+    }
+
+    private func evictFinishedOverflow() {
+        var finishedIDs = order.filter { id in
+            guard let model = models[id] else { return false }
+            return !model.isRunning
+        }
+        while finishedIDs.count > maxFinishedCapacity {
+            let oldest = finishedIDs.removeFirst()
             models.removeValue(forKey: oldest)
+            order.removeAll { $0 == oldest }
         }
     }
 

@@ -60,7 +60,6 @@ private struct ChatArtifactShelfStripGlass: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .background(.ultraThinMaterial, in: Capsule())
                 .background(AmberTheme.glass.opacity(0.18), in: Capsule())
                 .glassEffect(.regular, in: Capsule())
                 .overlay {

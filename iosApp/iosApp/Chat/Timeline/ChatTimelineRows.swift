@@ -22,6 +22,8 @@ struct ChatSwiftUIMessageBubble: View, @MainActor Equatable {
         MessageBubbleView(
             message: row.message,
             displayTexts: row.displayTexts,
+            mailboxSender: row.mailboxSender,
+            mailboxPixelNickname: row.mailboxPixelNickname,
             voiceCallCard: row.voiceCallCard,
             crossDeviceCard: row.crossDeviceCard,
             messageIndex: row.index,
@@ -274,6 +276,8 @@ private struct ChatMessageHostedBubble: View {
         MessageBubbleView(
             message: message,
             displayTexts: displayTexts ?? model.row.displayTexts,
+            mailboxSender: model.row.mailboxSender,
+            mailboxPixelNickname: model.row.mailboxPixelNickname,
             voiceCallCard: model.row.voiceCallCard,
             crossDeviceCard: model.row.crossDeviceCard,
             messageIndex: model.row.index,

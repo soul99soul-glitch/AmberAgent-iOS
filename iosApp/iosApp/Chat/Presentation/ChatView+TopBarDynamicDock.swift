@@ -59,7 +59,10 @@ extension ChatView {
             dismissedIDs: dismissed
         )
 
-        // L3-7: Offscreen High-Value Artifact from the current local turn
+        // L2-7: Conversation Afterglow
+        let afterglowCandidate = isLocalTimelineActive ? signalsController.activeAfterglow : nil
+
+        // L3-8: Offscreen High-Value Artifact from the current local turn
         let offscreenArtifact = (isLocalTimelineActive && signalsController.isLatestTurnArtifactOffscreen)
             ? signalsController.latestTurnArtifact
             : nil
@@ -76,8 +79,9 @@ extension ChatView {
             hasRetriedFailure: hasRetried,
             continuityCandidate: continuityCandidate,
             dewdrop: signalsController.activeDewdrop,
-            isUserTyping: !viewModel.inputText.isEmpty,
+            isUserTyping: viewModel.hasDraftText,
             whisperCandidate: whisperCandidate,
+            afterglowCandidate: afterglowCandidate,
             offscreenArtifact: offscreenArtifact
         )
     }
@@ -149,6 +153,15 @@ extension ChatView {
             index: artifactShelf.index
         )
         topBarDynamicSignals.recordLatestTurnArtifact(artifact)
+    }
+
+    func updateAfterglowForDynamicDock() {
+        guard scenePhase == .active, !isCloudHostActive, viewModel.inputText.isEmpty,
+              let candidate = ChatTopBarDynamicSignalController.makeAfterglowCandidate(from: viewModel.messages) else {
+            topBarDynamicSignals.clearAfterglow()
+            return
+        }
+        topBarDynamicSignals.scheduleAfterglow(candidate)
     }
 
     func handleTopBarEmergencyStop() {
@@ -238,44 +251,57 @@ extension ChatView {
 
     func handleTopBarImportScreenshotDewdrop() {
         topBarDynamicSignals.clearDewdrop()
-        Task { @MainActor in
-            if let captured = await ChatTopBarDynamicSignalController.fetchLatestScreenshotImageIfAuthorized() {
-                if viewModel.pendingImages.count < ChatViewModel.maxImagesPerMessage {
-                    viewModel.pendingImages.append(
-                        ChatViewModel.PendingChatImage(dataUrl: captured.dataUrl, previewData: captured.previewData)
-                    )
-                }
-                composerState.isInputFocused = true
-                AmberHaptics.trigger(.selection)
-            } else {
-                presentPhotosPicker()
-            }
-        }
+        presentPhotosPicker()
     }
 
-    func handleTopBarPasteClipboardDewdrop(_ strings: [String]) {
-        topBarDynamicSignals.clearDewdrop()
-        let pasted = strings
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
-        guard !pasted.isEmpty else { return }
-        if viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            viewModel.inputText = pasted
-        } else {
-            viewModel.inputText += "\n\(pasted)"
+    func handleTopBarApplyDewdropAction(_ card: ChatTopBarDewdropCardContent, primary: Bool) {
+        guard topBarDynamicSignals.activeDewdrop?.dismissID == card.dismissID else { return }
+        topBarDynamicSignals.dismiss(id: card.dismissID)
+        if let dataUrl = card.screenshotDataUrl,
+           let previewData = card.screenshotPreviewData {
+            let previousCount = viewModel.pendingImages.count
+            viewModel.addPendingImage(dataUrl: dataUrl, previewData: previewData)
+            guard viewModel.pendingImages.count > previousCount else { return }
+        }
+        if let prefill = card.intent.prefillText(rawText: card.rawText, primary: primary),
+           !prefill.isEmpty {
+            prefillComposerDraft(prefill)
         }
         composerState.isInputFocused = true
         AmberHaptics.trigger(.selection)
     }
 
+    func handleTopBarAfterglowExtractTodos(_ candidate: ChatTopBarAfterglowCandidate) {
+        guard topBarDynamicSignals.activeAfterglow?.id == candidate.id else { return }
+        topBarDynamicSignals.dismiss(id: candidate.id)
+        prefillComposerDraft("把刚才这段内容里要做的事提炼成几条简短待办")
+        composerState.isInputFocused = true
+        AmberHaptics.trigger(.selection)
+    }
+
+    func handleTopBarAfterglowSaveMemory(_ candidate: ChatTopBarAfterglowCandidate) {
+        guard topBarDynamicSignals.activeAfterglow?.id == candidate.id else { return }
+        topBarDynamicSignals.dismiss(id: candidate.id)
+        prefillComposerDraft("把刚才的关键结论和偏好帮我记进记忆里")
+        composerState.isInputFocused = true
+        AmberHaptics.trigger(.selection)
+    }
+
+    private func prefillComposerDraft(_ text: String) {
+        if viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            viewModel.inputText = text
+        } else {
+            viewModel.inputText += "\n\(text)"
+        }
+    }
+
     func handleTopBarExpandWhisper(_ candidate: ChatTopBarWhisperCandidate) {
         handleTopBarDismissWhisper(candidate)
         switch candidate.source {
-        case .proactive(let event):
-            let body = (event.markdownBody ?? event.summary).trimmingCharacters(in: .whitespacesAndNewlines)
-            viewModel.inputText = "聊聊刚才的提醒「\(event.title)」：\(String(body.prefix(240)))"
+        case .proactive:
+            prefillComposerDraft(ChatTopBarDynamicSignalController.whisperContinuationPrefill(for: candidate))
             composerState.isInputFocused = true
+            AmberHaptics.trigger(.selection)
         case .backgroundNotice(let notice):
             Task { @MainActor in
                 _ = await openActivityConversation(notice.conversationId)
@@ -285,9 +311,9 @@ extension ChatView {
                 if let conversationID, conversationID != currentConversationIdString {
                     guard await openActivityConversation(conversationID) else { return }
                 }
-                let prefix = viewModel.inputText.isEmpty ? "" : "\n"
-                viewModel.inputText += "\(prefix)帮我把刚才那通语音通话的重点整理成简短纪要和待办事项。"
+                prefillComposerDraft(ChatTopBarDynamicSignalController.whisperContinuationPrefill(for: candidate))
                 composerState.isInputFocused = true
+                AmberHaptics.trigger(.selection)
             }
         }
     }

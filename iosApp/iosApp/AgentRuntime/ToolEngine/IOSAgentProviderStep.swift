@@ -452,6 +452,10 @@ struct IOSAgentProviderStep: Sendable {
         }
     }
 
+    private struct UncheckedMessageChunkBox: @unchecked Sendable {
+        let value: MessageChunk
+    }
+
     private func streamNativeStep(
         params: TextGenerationParams,
         messages: [UIMessage],
@@ -464,31 +468,41 @@ struct IOSAgentProviderStep: Sendable {
     ) async throws -> MessageChunk {
         let state = Self.makeStepState()
         let boxed = UncheckedUIMessageBox(messages)
+        // Offload per-chunk KMP accumulation & citation stripping off @MainActor while preserving strict FIFO order.
+        let chunkQueue = DispatchQueue(label: "app.amber.ios.native-stream-step", qos: .userInitiated)
         let task = Task { @MainActor in
             try await run(boxed.value, params) { chunk in
-                Self.processStreamChunk(
-                    chunk,
-                    state: state,
-                    citationTracker: citationTracker,
-                    onAssistantStage: onAssistantStage,
-                    onAssistantText: onAssistantText,
-                    onAssistantReasoning: onAssistantReasoning,
-                    onAssistantMessageSnapshot: onAssistantMessageSnapshot
-                )
+                let chunkBox = UncheckedMessageChunkBox(value: chunk)
+                chunkQueue.async {
+                    Self.processStreamChunk(
+                        chunkBox.value,
+                        state: state,
+                        citationTracker: citationTracker,
+                        onAssistantStage: onAssistantStage,
+                        onAssistantText: onAssistantText,
+                        onAssistantReasoning: onAssistantReasoning,
+                        onAssistantMessageSnapshot: onAssistantMessageSnapshot
+                    )
+                }
             }
         }
-        do {
-            try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                state.cancel()
-                task.cancel()
-            }
-        } catch {
-            state.cancel()
-            throw StreamStepFailure(underlying: error, assistant: state.assistantSnapshot())
+        let completion = await withTaskCancellationHandler {
+            await task.result
+        } onCancel: {
+            chunkQueue.async { state.cancel() }
+            task.cancel()
+        }
+        // The provider may fail immediately after handing over its final partial chunk.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            chunkQueue.async { continuation.resume() }
         }
         state.finishWithoutContinuation()
+        if Task.isCancelled {
+            throw StreamStepFailure(underlying: CancellationError(), assistant: state.assistantSnapshot())
+        }
+        if case .failure(let error) = completion {
+            throw StreamStepFailure(underlying: error, assistant: state.assistantSnapshot())
+        }
         return Self.makeTerminalChunk(state: state, model: params.model.modelId)
     }
 

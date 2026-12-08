@@ -15,16 +15,25 @@ protocol IOSWidgetPreviewClient: AnyObject {
 final class IOSWidgetPreviewPool {
     static let shared = IOSWidgetPreviewPool()
     static let maxLiveWebViews = 4
+    static let defaultOffscreenGraceNanoseconds: UInt64 = 2_000_000_000
+
+    private let offscreenGraceNanoseconds: UInt64
 
     // Oldest interaction first. A snapshot in flight still occupies its slot.
     private var residents: [any IOSWidgetPreviewClient] = []
     private var waiting: [any IOSWidgetPreviewClient] = []
     private var pressureTargets: Set<ObjectIdentifier> = []
     private var failedSnapshots: Set<ObjectIdentifier> = []
+    private var offscreenGraceTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var capturing: (any IOSWidgetPreviewClient)?
+
+    init(offscreenGraceNanoseconds: UInt64 = IOSWidgetPreviewPool.defaultOffscreenGraceNanoseconds) {
+        self.offscreenGraceNanoseconds = offscreenGraceNanoseconds
+    }
 
     func request(_ client: any IOSWidgetPreviewClient) {
         let id = ObjectIdentifier(client)
+        cancelOffscreenGrace(for: id)
         pressureTargets.remove(id)
         failedSnapshots.removeAll()
         if let index = residents.firstIndex(where: { $0 === client }) {
@@ -36,10 +45,12 @@ final class IOSWidgetPreviewPool {
     }
 
     func remove(_ client: any IOSWidgetPreviewClient) {
+        let id = ObjectIdentifier(client)
+        cancelOffscreenGrace(for: id)
         residents.removeAll { $0 === client }
         waiting.removeAll { $0 === client }
-        pressureTargets.remove(ObjectIdentifier(client))
-        failedSnapshots.remove(ObjectIdentifier(client))
+        pressureTargets.remove(id)
+        failedSnapshots.remove(id)
         if capturing === client { capturing = nil }
         reconcile()
     }
@@ -63,6 +74,7 @@ final class IOSWidgetPreviewPool {
             residents.append(next)
             next.mount()
         }
+        syncOffscreenGraceTimers()
         guard capturing == nil, let victim = nextVictim else { return }
         capturing = victim
         victim.captureSnapshot { [weak self, weak victim] image in
@@ -75,12 +87,56 @@ final class IOSWidgetPreviewPool {
                     victim.suspend(with: image)
                     residents.removeAll { $0 === victim }
                     pressureTargets.remove(id)
+                    cancelOffscreenGrace(for: id)
                 } else {
                     failedSnapshots.insert(id)
+                    cancelOffscreenGrace(for: id)
                 }
             }
             reconcile()
         }
+    }
+
+    private func syncOffscreenGraceTimers() {
+        let activeResidentIDs = Set(residents.map(ObjectIdentifier.init))
+        for id in Array(offscreenGraceTasks.keys) where !activeResidentIDs.contains(id) {
+            cancelOffscreenGrace(for: id)
+        }
+        for client in residents {
+            let id = ObjectIdentifier(client)
+            let eligibleForOffscreenFreeze = !client.isActive
+                && !client.isVisible
+                && client.canSnapshot
+                && !pressureTargets.contains(id)
+                && !failedSnapshots.contains(id)
+            if !eligibleForOffscreenFreeze {
+                cancelOffscreenGrace(for: id)
+                continue
+            }
+            guard offscreenGraceTasks[id] == nil else { continue }
+            let delay = offscreenGraceNanoseconds
+            offscreenGraceTasks[id] = Task { @MainActor [weak self, weak client] in
+                do {
+                    try await Task.sleep(nanoseconds: delay)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self, let client else { return }
+                let cid = ObjectIdentifier(client)
+                self.offscreenGraceTasks.removeValue(forKey: cid)
+                guard self.residents.contains(where: { $0 === client }),
+                      !client.isActive,
+                      !client.isVisible,
+                      client.canSnapshot,
+                      !self.failedSnapshots.contains(cid) else { return }
+                self.pressureTargets.insert(cid)
+                self.reconcile()
+            }
+        }
+    }
+
+    private func cancelOffscreenGrace(for id: ObjectIdentifier) {
+        offscreenGraceTasks.removeValue(forKey: id)?.cancel()
     }
 
     private var nextRequest: (any IOSWidgetPreviewClient)? {

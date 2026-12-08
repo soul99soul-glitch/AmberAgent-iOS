@@ -95,6 +95,8 @@ struct MessageBubbleView: View {
 
     let message: UIMessage
     var displayTexts: [Int: String] = [:]
+    var mailboxSender: String? = nil
+    var mailboxPixelNickname: String? = nil
     var voiceCallCard: VoiceCallSummaryCardModel?
     var crossDeviceCard: CrossDeviceCard? = nil
     var messageIndex: Int = 0
@@ -182,6 +184,8 @@ struct MessageBubbleView: View {
         MessageBubbleEquatableContent(
             message: message,
             displayTexts: displayTexts,
+            mailboxSender: mailboxSender,
+            mailboxPixelNickname: mailboxPixelNickname,
             voiceCallCard: voiceCallCard,
             crossDeviceCard: crossDeviceCard,
             contentIdentity: resolvedIdentity,
@@ -300,6 +304,8 @@ struct MessageBubbleView: View {
 private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
     let message: UIMessage
     let displayTexts: [Int: String]
+    let mailboxSender: String?
+    let mailboxPixelNickname: String?
     let voiceCallCard: VoiceCallSummaryCardModel?
     let crossDeviceCard: CrossDeviceCard?
     let contentIdentity: ChatMessageContentIdentity
@@ -343,6 +349,8 @@ private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
         // must never re-evaluate body text or Markdown subtrees.
         lhs.message === rhs.message &&
             lhs.displayTexts == rhs.displayTexts &&
+            lhs.mailboxSender == rhs.mailboxSender &&
+            lhs.mailboxPixelNickname == rhs.mailboxPixelNickname &&
             lhs.crossDeviceCard == rhs.crossDeviceCard &&
             lhs.contentIdentity.matches(rhs.message) &&
             lhs.isAssistantContinuation == rhs.isAssistantContinuation &&
@@ -375,6 +383,8 @@ private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
         MessageBubbleStatefulContent(
             message: message,
             displayTexts: displayTexts,
+            mailboxSender: mailboxSender,
+            mailboxPixelNickname: mailboxPixelNickname,
             voiceCallCard: voiceCallCard,
             crossDeviceCard: crossDeviceCard,
             contentIdentity: contentIdentity,
@@ -520,6 +530,8 @@ private final class MessageBubbleOuterLayoutTracker {
 private struct MessageBubbleStatefulContent: View {
     let message: UIMessage
     let displayTexts: [Int: String]
+    let mailboxSender: String?
+    let mailboxPixelNickname: String?
     let voiceCallCard: VoiceCallSummaryCardModel?
     let crossDeviceCard: CrossDeviceCard?
     let contentIdentity: ChatMessageContentIdentity
@@ -712,8 +724,8 @@ private struct MessageBubbleStatefulContent: View {
         Group {
             if isSubAgentResult {
                 ChatSubAgentResultCard(
-                    sender: IosMailboxMessageBridge.shared.sender(message: message) ?? "subagent",
-                    nickname: IOSSubAgentOutputProjection.mailboxPixelNickname(in: message),
+                    sender: mailboxSender ?? IosMailboxMessageBridge.shared.sender(message: message) ?? "subagent",
+                    nickname: mailboxPixelNickname,
                     displayText: stripAssistantBubbleSplitMarkers(
                         text: cachedParts.enumerated().compactMap { index, part in
                             guard let text = part as? UIMessagePart.Text else { return nil }

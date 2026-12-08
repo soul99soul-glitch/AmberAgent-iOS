@@ -98,6 +98,10 @@ actor ChatVideoPosterLoader {
         cache.totalCostLimit = 16 * 1024 * 1024
     }
 
+    func clearMemoryCache() {
+        cache.removeAllObjects()
+    }
+
     func image(video: ChatVideoDescriptor, pixelLimit: Int = 1000) async throws -> UIImage {
         try Task.checkCancellation()
         let key = "video:\(video.url):poster:\(video.posterURL ?? ""):\(pixelLimit)"

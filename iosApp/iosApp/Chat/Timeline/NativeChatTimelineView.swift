@@ -1643,6 +1643,8 @@ struct NativeChatTimelineView: View {
                 canAnimateInsertion: entry.canAnimateInsertion,
                 isAssistantContinuation: entry.isAssistantContinuation,
                 displayTexts: entry.displayTexts,
+                mailboxSender: entry.mailboxSender,
+                mailboxPixelNickname: entry.mailboxPixelNickname,
                 voiceCallCard: entry.voiceCallCard,
                 crossDeviceCard: entry.crossDeviceCard
             )

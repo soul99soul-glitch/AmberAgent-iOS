@@ -19,8 +19,64 @@ private enum AssistantBubbleSplitMatcher {
     static let splitTagLower = "<amber-split/>"
     static let splitTagAltLower = "<amber-split>"
 
+    static func mightContainSplitTag(
+        in text: String,
+        allowIncompleteStreamingTail: Bool
+    ) -> Bool {
+        let utf8 = text.utf8
+        if let fast = utf8.withContiguousStorageIfAvailable({ buffer in
+            scanUTF8ForSplitTagCandidate(buffer, allowIncompleteTail: allowIncompleteStreamingTail)
+        }) {
+            return fast
+        }
+        let bytes = Array(utf8)
+        return bytes.withUnsafeBufferPointer { buffer in
+            scanUTF8ForSplitTagCandidate(buffer, allowIncompleteTail: allowIncompleteStreamingTail)
+        }
+    }
+
+    /// Zero-allocation UTF-8 scan: returns `true` only when case-insensitive `<amber-split`
+    /// appears anywhere in the buffer, or (in streaming mode) `<` starts a trailing prefix
+    /// of `<amber-split/>` within the final 13 bytes.
+    private static func scanUTF8ForSplitTagCandidate(
+        _ buffer: UnsafeBufferPointer<UInt8>,
+        allowIncompleteTail: Bool
+    ) -> Bool {
+        let count = buffer.count
+        guard count > 0 else { return false }
+        // `<amber-split` = 12 ASCII bytes:
+        // 0x3C '<', 0x61 'a', 0x6D 'm', 0x62 'b', 0x65 'e', 0x72 'r',
+        // 0x2D '-', 0x73 's', 0x70 'p', 0x6C 'l', 0x69 'i', 0x74 't'
+        var i = 0
+        while i < count {
+            if buffer[i] == 0x3C {
+                let remaining = count - i
+                if remaining >= 12 {
+                    if (buffer[i + 1] | 0x20) == 0x61 &&
+                        (buffer[i + 2] | 0x20) == 0x6D &&
+                        (buffer[i + 3] | 0x20) == 0x62 &&
+                        (buffer[i + 4] | 0x20) == 0x65 &&
+                        (buffer[i + 5] | 0x20) == 0x72 &&
+                        buffer[i + 6] == 0x2D &&
+                        (buffer[i + 7] | 0x20) == 0x73 &&
+                        (buffer[i + 8] | 0x20) == 0x70 &&
+                        (buffer[i + 9] | 0x20) == 0x6C &&
+                        (buffer[i + 10] | 0x20) == 0x69 &&
+                        (buffer[i + 11] | 0x20) == 0x74 {
+                        return true
+                    }
+                }
+                if allowIncompleteTail && remaining <= 13 {
+                    return true
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
     static func containsSplitTag(_ text: String) -> Bool {
-        guard text.utf8.contains(0x3C) else { return false }
+        guard mightContainSplitTag(in: text, allowIncompleteStreamingTail: false) else { return false }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return splitTagRegex.firstMatch(in: text, range: range) != nil
     }
@@ -63,7 +119,11 @@ func splitExplicitAssistantBubbles(
     stripIncompleteStreamingTail: Bool = false
 ) -> [String] {
     if isBlank(text) { return [] }
-    if !text.utf8.contains(0x3C) && !text.utf8.contains(0x0D) {
+    if !text.utf8.contains(0x0D) &&
+        !AssistantBubbleSplitMatcher.mightContainSplitTag(
+            in: text,
+            allowIncompleteStreamingTail: stripIncompleteStreamingTail
+        ) {
         return [text.trimmingCharacters(in: .whitespacesAndNewlines)]
     }
     let rawSegments = scanExplicitSegments(
@@ -114,7 +174,12 @@ func stripAssistantBubbleSplitMarkers(
     stripIncompleteStreamingTail: Bool = false
 ) -> String {
     if text.isEmpty { return text }
-    if !text.utf8.contains(0x3C) { return text }
+    if !AssistantBubbleSplitMatcher.mightContainSplitTag(
+        in: text,
+        allowIncompleteStreamingTail: stripIncompleteStreamingTail
+    ) {
+        return text
+    }
     let segments = scanExplicitSegments(
         text: text,
         stripIncompleteStreamingTail: stripIncompleteStreamingTail,

@@ -457,7 +457,10 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
 
     func testTransferKeepsAudioAliveUntilDedicatedLeaseBegins() {
         let spy = SystemSpy()
-        let keepAlive = spy.makeKeepAlive(isAudioKeepAliveEnabled: { true })
+        let keepAlive = spy.makeKeepAlive(
+            isApplicationForeground: { false },
+            isAudioKeepAliveEnabled: { true }
+        )
         keepAlive.begin("run-1", title: "t", subtitle: "s", allowsAudioLeg: true)
         XCTAssertTrue(spy.audio.isActive)
 
@@ -665,11 +668,16 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
 
     func testSnapshotDetailReportsLeaseCounts() {
         let spy = SystemSpy()
-        let keepAlive = spy.makeKeepAlive(isAudioKeepAliveEnabled: { true })
+        var isForeground = false
+        let keepAlive = spy.makeKeepAlive(
+            isApplicationForeground: { isForeground },
+            isAudioKeepAliveEnabled: { true }
+        )
 
         XCTAssertEqual(keepAlive.snapshotDetail, "keepAlive=0 adopted=0 audio=0 location=0")
         keepAlive.begin("run-1", title: "t", subtitle: "s", allowsAudioLeg: true)
         XCTAssertEqual(keepAlive.snapshotDetail, "keepAlive=1 adopted=0 audio=1 location=0")
+        isForeground = true
         keepAlive.end("run-1")
         XCTAssertEqual(keepAlive.snapshotDetail, "keepAlive=0 adopted=0 audio=0 location=0")
     }
@@ -678,15 +686,25 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
 
     func testBeginStartsAudioAndEndStopsIt() {
         let spy = SystemSpy()
-        let keepAlive = spy.makeKeepAlive(isAudioKeepAliveEnabled: { true })
+        var isForeground = true
+        let keepAlive = spy.makeKeepAlive(
+            isApplicationForeground: { isForeground },
+            isAudioKeepAliveEnabled: { true }
+        )
 
         keepAlive.begin("run-1", title: "t", subtitle: "s", allowsAudioLeg: true)
-        XCTAssertTrue(spy.audio.isActive)
-        XCTAssertEqual(spy.audio.startCount, 1)
+        XCTAssertFalse(spy.audio.isActive, "前台不应提前拉起静默音频引擎")
+        XCTAssertEqual(spy.audio.startCount, 0)
         // 音频会被其他 App 打断，系统任务与它并存，不再让位。
         XCTAssertEqual(spy.submittedRequests.count, 1)
         XCTAssertEqual(keepAlive.executionAssertion(for: "run-1"), .submitted)
 
+        isForeground = false
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertTrue(spy.audio.isActive)
+        XCTAssertEqual(spy.audio.startCount, 1)
+
+        isForeground = true
         keepAlive.end("run-1")
         XCTAssertFalse(spy.audio.isActive)
         XCTAssertEqual(spy.audio.stopCount, 1)
@@ -694,7 +712,11 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
 
     func testSecondLeaseKeepsAudioUntilLastEnd() {
         let spy = SystemSpy()
-        let keepAlive = spy.makeKeepAlive(isAudioKeepAliveEnabled: { true })
+        var isForeground = false
+        let keepAlive = spy.makeKeepAlive(
+            isApplicationForeground: { isForeground },
+            isAudioKeepAliveEnabled: { true }
+        )
 
         keepAlive.begin("run-1", title: "t", subtitle: "s", allowsAudioLeg: true)
         keepAlive.begin("run-2", title: "t", subtitle: "s", allowsAudioLeg: true)
@@ -703,6 +725,7 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
         XCTAssertTrue(spy.audio.isActive)
         XCTAssertTrue(keepAlive.holdsLease("run-2"))
 
+        isForeground = true
         keepAlive.end("run-2")
         XCTAssertFalse(spy.audio.isActive)
     }
@@ -721,9 +744,15 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
     func testAudioStartFailureFallsBackToQueuedSystemTask() {
         let spy = SystemSpy()
         spy.audio.startSucceeds = false
-        let keepAlive = spy.makeKeepAlive(isAudioKeepAliveEnabled: { true })
+        var isForeground = true
+        let keepAlive = spy.makeKeepAlive(
+            isApplicationForeground: { isForeground },
+            isAudioKeepAliveEnabled: { true }
+        )
 
         keepAlive.begin("run-1", title: "t", subtitle: "s", allowsAudioLeg: true)
+        isForeground = false
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
 
         XCTAssertEqual(spy.audio.startCount, 1)
         XCTAssertFalse(spy.audio.isActive)
@@ -734,7 +763,10 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
     func testUITaskExpirationRearmsStoppedAudioInsteadOfKillingRun() {
         let spy = SystemSpy()
         spy.submitError = SubmitFailure()
-        let keepAlive = spy.makeKeepAlive(isAudioKeepAliveEnabled: { true })
+        let keepAlive = spy.makeKeepAlive(
+            isApplicationForeground: { false },
+            isAudioKeepAliveEnabled: { true }
+        )
         var expired = 0
 
         keepAlive.begin("run-1", title: "t", subtitle: "s", onExpire: { expired += 1 }, allowsAudioLeg: true)
@@ -772,10 +804,15 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
         let spy = SystemSpy()
         spy.submitError = SubmitFailure()
         var audioEnabled = true
-        let keepAlive = spy.makeKeepAlive(isAudioKeepAliveEnabled: { audioEnabled })
+        var isForeground = true
+        let keepAlive = spy.makeKeepAlive(
+            isApplicationForeground: { isForeground },
+            isAudioKeepAliveEnabled: { audioEnabled }
+        )
         var expired = 0
 
         keepAlive.begin("run-1", title: "t", subtitle: "s", onExpire: { expired += 1 }, allowsAudioLeg: true)
+        isForeground = false
         spy.expirationHandlers.first?()
         XCTAssertEqual(keepAlive.executionAssertion(for: "run-1"), .audio)
 
@@ -792,9 +829,15 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
     func testBeginSubmitsSystemTaskWhileAudioIsStarting() {
         let spy = SystemSpy()
         spy.audio.startsSynchronously = false
-        let keepAlive = spy.makeKeepAlive(isAudioKeepAliveEnabled: { true })
+        var isForeground = true
+        let keepAlive = spy.makeKeepAlive(
+            isApplicationForeground: { isForeground },
+            isAudioKeepAliveEnabled: { true }
+        )
 
         keepAlive.begin("run-1", title: "t", subtitle: "s", allowsAudioLeg: true)
+        isForeground = false
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
 
         XCTAssertTrue(spy.audio.isStarting)
         XCTAssertEqual(spy.submittedRequests.count, 1)
@@ -922,7 +965,10 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
         let enabledSpy = SystemSpy()
         enabledSpy.submitError = SubmitFailure()
         var audioEnabled = true
-        let enabledKeepAlive = enabledSpy.makeKeepAlive(isAudioKeepAliveEnabled: { audioEnabled })
+        let enabledKeepAlive = enabledSpy.makeKeepAlive(
+            isApplicationForeground: { false },
+            isAudioKeepAliveEnabled: { audioEnabled }
+        )
         var eligibleExpired = 0
         var ineligibleExpired = 0
 
@@ -970,7 +1016,11 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
 
     func testHasValidExecutionAssertionExcludesSubmittedAndNoneZombieLeases() {
         let spy = SystemSpy()
-        let keepAlive = spy.makeKeepAlive(isAudioKeepAliveEnabled: { true })
+        var isForeground = true
+        let keepAlive = spy.makeKeepAlive(
+            isApplicationForeground: { isForeground },
+            isAudioKeepAliveEnabled: { true }
+        )
 
         XCTAssertFalse(keepAlive.hasValidExecutionAssertion)
 
@@ -996,10 +1046,13 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
         XCTAssertFalse(invalidUISpy.activeLeaseIds.isEmpty)
         XCTAssertFalse(invalidUISpy.hasValidExecutionAssertion)
 
-        // 3. 正常无横幅聊天租约（submitSystemTask: false + allowsAudioLeg: true）：UIKit 短窗与音频腿均为有效断言
+        // 3. 正常无横幅聊天租约（submitSystemTask: false + allowsAudioLeg: true）：前台不启音频，退后台后 UIKit 短窗与音频腿均为有效断言
         let submittedBeforeSilentChat = spy.submittedRequests.count
         keepAlive.begin("silent-chat", title: "Amber", subtitle: "GPT", submitSystemTask: false, allowsAudioLeg: true)
         XCTAssertEqual(spy.submittedRequests.count, submittedBeforeSilentChat)
+        XCTAssertFalse(spy.audio.isActive)
+        isForeground = false
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         XCTAssertTrue(spy.audio.isActive)
         XCTAssertEqual(keepAlive.executionAssertion(for: "silent-chat"), .uiOnly)
         XCTAssertTrue(keepAlive.hasValidExecutionAssertion)

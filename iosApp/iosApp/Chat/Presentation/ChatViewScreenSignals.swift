@@ -298,9 +298,8 @@ extension ChatView {
         if MacGatewayStore.shared.connection != nil && MacGatewayStore.shared.isCloudMainDialogueSelected {
             return "\(resolvedSoulName) · 云端"
         }
-        _ = conversationStore.currentRevision
         if !chatListSummary.isAtEmptyEpisodeBoundary {
-            let storedTitle = conversationStore.currentConversation?.title
+            let storedTitle = conversationStore.currentTitle?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !storedTitle.isEmpty {
                 return storedTitle.replacingOccurrences(of: "\n", with: " ")

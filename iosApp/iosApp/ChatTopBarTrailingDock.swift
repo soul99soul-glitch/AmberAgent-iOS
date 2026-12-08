@@ -8,6 +8,7 @@ enum ChatTopBarDockState: Equatable {
     case crossDeviceContinuity(ChatTopBarContinuityCandidate)
     case dewdrop(ChatTopBarDewdropKind)
     case whisper(ChatTopBarWhisperCandidate)
+    case afterglow(ChatTopBarAfterglowCandidate)
     case offscreenArtifact(ChatTopBarOffscreenArtifact)
 
     var dismissID: String? {
@@ -26,6 +27,8 @@ enum ChatTopBarDockState: Equatable {
             return kind.dismissID
         case .whisper(let candidate):
             return candidate.id
+        case .afterglow(let candidate):
+            return candidate.id
         case .offscreenArtifact(let artifact):
             return artifact.id
         }
@@ -36,11 +39,13 @@ enum ChatTopBarDockState: Equatable {
         return false
     }
 
-    /// 7-state pure boolean priority state machine (zero LLM judgment, at most 1 active button).
+    /// 8-state pure boolean priority state machine (zero LLM judgment, at most 1 active button).
+    /// Priority: L1 (`approval` > `emergencyStop` > `retry`) > L2 (`continuity` > `dewdrop` > `whisper` > `afterglow`) > L3 (`offscreenArtifact`).
     /// Idle returns `.hidden` (0px completely empty).
     static func resolve(
         signals: ChatTopBarDockSignals,
-        dismissedIDs: Set<String> = []
+        dismissedIDs: Set<String> = [],
+        suppressAfterglow: Bool = false
     ) -> Self {
         // L1-1: Approval (cross-device pending approval, offscreen local ask_user, or awaitingUser notice)
         if let approval = signals.pendingCrossDeviceApproval {
@@ -114,7 +119,14 @@ enum ChatTopBarDockState: Equatable {
             return .whisper(whisper)
         }
 
-        // L3-7: Offscreen High-Value Artifact from the current turn
+        // L2-7: Conversation Afterglow (appears 1.2s after high-info reply; auto-hides while typing)
+        if !suppressAfterglow, !signals.isUserTyping,
+           let afterglow = signals.afterglowCandidate,
+           !dismissedIDs.contains(afterglow.id) {
+            return .afterglow(afterglow)
+        }
+
+        // L3-8: Offscreen High-Value Artifact from the current turn
         if let artifact = signals.offscreenArtifact, !dismissedIDs.contains(artifact.id) {
             return .offscreenArtifact(artifact)
         }
@@ -124,7 +136,63 @@ enum ChatTopBarDockState: Equatable {
 }
 
 struct ChatTopBarTrailingDock: View {
+    struct SwipeDismissMetrics: Equatable, Sendable {
+        let offsetY: CGFloat
+        let scale: CGFloat
+        let opacity: Double
+        let crossedThreshold: Bool
+
+        static let identity = SwipeDismissMetrics(offsetY: 0, scale: 1.0, opacity: 1.0, crossedThreshold: false)
+    }
+
+    static let swipeDismissThreshold: CGFloat = 24
+    static let swipeDismissDampingFactor: CGFloat = 0.35
+
+    static func swipeDismissMetrics(
+        translation: CGSize,
+        reduceMotion: Bool
+    ) -> SwipeDismissMetrics {
+        let isUpwardDominant = translation.height < 0
+            && abs(translation.height) > abs(translation.width) * 1.2
+        guard isUpwardDominant else {
+            return .identity
+        }
+        let upwardDistance = -translation.height
+        let progress = min(1.0, max(0.0, upwardDistance / swipeDismissThreshold))
+        let crossed = upwardDistance >= swipeDismissThreshold
+        let dampedOpacity = max(0.45, 1.0 - 0.55 * progress)
+        if reduceMotion {
+            return SwipeDismissMetrics(
+                offsetY: 0,
+                scale: 1.0,
+                opacity: dampedOpacity,
+                crossedThreshold: crossed
+            )
+        }
+        let dampedOffset = -min(swipeDismissThreshold, upwardDistance * swipeDismissDampingFactor)
+        let dampedScale = 1.0 - (0.16 * progress)
+        return SwipeDismissMetrics(
+            offsetY: dampedOffset,
+            scale: dampedScale,
+            opacity: dampedOpacity,
+            crossedThreshold: crossed
+        )
+    }
+
+    /// Computes clean wait duration (13s) and evaporating arc duration (5s) for the 18s dewdrop window.
+    static func dewdropCountdownArcSchedule(
+        remainingSeconds: TimeInterval,
+        arcLeadSeconds: TimeInterval = ChatTopBarDynamicSignalController.dewdropCountdownArcLeadSeconds
+    ) -> (cleanDelay: TimeInterval, arcDuration: TimeInterval) {
+        let remaining = max(0, remainingSeconds)
+        let lead = max(0, arcLeadSeconds)
+        let cleanDelay = max(0, remaining - lead)
+        let arcDuration = min(remaining, lead)
+        return (cleanDelay, arcDuration)
+    }
+
     let state: ChatTopBarDockState
+    var dewdropExpiresAt: Date? = nil
     let onTap: () -> Void
     let onDismiss: (String) -> Void
     let onNewConversation: () -> Void
@@ -132,15 +200,24 @@ struct ChatTopBarTrailingDock: View {
     var previewRevision: (String) -> String? = { _ in nil }
     var onOpenShelf: () -> Void = {}
     var onExportConversation: (IOSConversationExportFormat) -> Void = { _ in }
-    var onPasteClipboard: ([String]) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var loadedPreview: String?
+    @State private var whisperRotation: Double = 0
+    @State private var microScale: CGFloat = 1.0
+    @State private var microOffsetY: CGFloat = 0
+    @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.18)))
+    private var swipeTranslation: CGSize = .zero
 
     private struct PreviewRequest: Hashable {
         let conversationId: String
         let occurredAt: Date
         let revision: String?
+    }
+
+    private struct DewdropArcKey: Hashable {
+        let dismissID: String
+        let expiresAt: Date
     }
 
     private var approvalNotice: ConversationActivityNotice? {
@@ -158,9 +235,18 @@ struct ChatTopBarTrailingDock: View {
         }
     }
 
+    private var dewdropArcKey: DewdropArcKey? {
+        guard case let .dewdrop(kind) = state, let dewdropExpiresAt else { return nil }
+        return DewdropArcKey(dismissID: kind.dismissID, expiresAt: dewdropExpiresAt)
+    }
+
+    private var swipeMetrics: SwipeDismissMetrics {
+        Self.swipeDismissMetrics(translation: swipeTranslation, reduceMotion: reduceMotion)
+    }
+
     var body: some View {
         dockContainer
-            .animation(dockAnimation, value: state)
+            .animation(.easeOut(duration: reduceMotion ? 0.16 : 0.27), value: state.dismissID)
             .task(id: previewRequest) {
                 guard let previewRequest else {
                     loadedPreview = nil
@@ -171,6 +257,49 @@ struct ChatTopBarTrailingDock: View {
                 guard !Task.isCancelled else { return }
                 loadedPreview = preview
             }
+            .task(id: state.dismissID) {
+                await runSignatureMicroMotion()
+            }
+            .onChange(of: reduceMotion) { _, reduced in
+                if reduced { resetSignatureMotion() }
+            }
+    }
+
+    private func resetSignatureMotion() {
+        whisperRotation = 0
+        microScale = 1.0
+        microOffsetY = 0
+    }
+
+    @MainActor
+    private func runSignatureMicroMotion() async {
+        guard !Task.isCancelled else { return }
+        resetSignatureMotion()
+        guard !reduceMotion else { return }
+
+        switch state {
+        case .whisper:
+            AmberHaptics.trigger(.selection)
+            withAnimation(.easeOut(duration: 0.16)) {
+                microScale = 1.11
+                whisperRotation = 12
+            }
+        case .dewdrop:
+            withAnimation(.easeIn(duration: 0.16)) {
+                microOffsetY = 3
+                microScale = 0.93
+            }
+        case .afterglow:
+            AmberHaptics.trigger(.selection)
+            withAnimation(.easeOut(duration: 0.16)) {
+                microScale = 0.88
+            }
+        case .hidden, .approval, .emergencyStop, .retry, .crossDeviceContinuity, .offscreenArtifact:
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(160))
+        guard !Task.isCancelled else { return }
+        withAnimation(.easeOut(duration: 0.24)) { resetSignatureMotion() }
     }
 
     @ViewBuilder
@@ -197,8 +326,8 @@ struct ChatTopBarTrailingDock: View {
             return .opacity
         }
         return .asymmetric(
-            insertion: .offset(x: -24).combined(with: .scale(scale: 0.68)).combined(with: .opacity),
-            removal: .offset(x: -24).combined(with: .scale(scale: 0.68)).combined(with: .opacity)
+            insertion: .offset(x: -26).combined(with: .scale(scale: 0.72)).combined(with: .opacity),
+            removal: .offset(x: -18).combined(with: .scale(scale: 0.78)).combined(with: .opacity)
         )
     }
 
@@ -249,73 +378,50 @@ struct ChatTopBarTrailingDock: View {
     @ViewBuilder
     private var dockButtonContent: some View {
         let diameter = ChatTopBarLayout.toolbarButtonDiameter
-        if case .dewdrop(.clipboard) = state {
-            clipboardButton
-            .frame(width: diameter, height: diameter)
-            .clipShape(Circle())
-            .modifier(ChatTopBarDockGlass(tint: dockTint, diameter: diameter))
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Circle())
-            .accessibilityLabel(accessibilityLabel)
-            .accessibilityHint(accessibilityHint)
-            .accessibilityIdentifier("topbar-dock")
-        } else {
-            Button(action: onTap) {
-                Image(systemName: symbolName)
-                    .symbolRenderingMode(.monochrome)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(symbolTint)
-                    .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
-                    .frame(width: diameter, height: diameter)
-                    .modifier(ChatTopBarDockGlass(tint: dockTint, diameter: diameter))
-                    .overlay {
-                        if isApprovalPulseActive {
-                            Circle()
-                                .stroke(AmberTheme.accent.opacity(0.52), lineWidth: 1.5)
-                                .frame(width: diameter, height: diameter)
-                                .phaseAnimator([false, true]) { content, phase in
-                                    content
-                                        .scaleEffect(phase ? 1.12 : 0.92)
-                                        .opacity(phase ? 0.18 : 0.72)
-                                } animation: { _ in
-                                    .easeInOut(duration: 1.15)
-                                }
-                                .allowsHitTesting(false)
-                        } else if isRemoteRunningArcActive {
-                            Circle()
-                                .trim(from: 0.0, to: 0.34)
-                                .stroke(AmberTheme.accent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
-                                .padding(1.5)
-                                .frame(width: diameter, height: diameter)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.9, haptic: .lightImpact))
-            .accessibilityLabel(accessibilityLabel)
-            .accessibilityHint(accessibilityHint)
-            .accessibilityIdentifier("topbar-dock")
-        }
-    }
-
-    @ViewBuilder
-    private var clipboardButton: some View {
-        let button = PasteButton(payloadType: String.self) { strings in
-            onPasteClipboard(strings)
-        }
-        .labelStyle(.iconOnly)
-        .buttonBorderShape(.circle)
-        if #available(iOS 26.0, *) {
-            button
-                .buttonStyle(.plain)
-                .tint(.clear)
+        Button(action: onTap) {
+            Image(systemName: symbolName)
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(symbolTint)
-        } else {
-            button.tint(symbolTint)
+                .contentTransition(.opacity)
+                .rotationEffect(.degrees(reduceMotion ? 0 : whisperRotation))
+                .scaleEffect(reduceMotion ? 1.0 : microScale)
+                .offset(y: reduceMotion ? 0 : microOffsetY)
+                .frame(width: diameter, height: diameter)
+                .modifier(ChatToolbarCircleGlass())
+                .overlay {
+                    if case .approval = state {
+                        Circle()
+                            .strokeBorder(AmberTheme.accent.opacity(0.45), lineWidth: 1.5)
+                            .frame(width: diameter, height: diameter)
+                            .allowsHitTesting(false)
+                    } else if isRemoteRunningArcActive {
+                        Circle()
+                            .trim(from: 0.0, to: 0.34)
+                            .stroke(AmberTheme.accent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .padding(1.5)
+                            .frame(width: diameter, height: diameter)
+                            .allowsHitTesting(false)
+                    } else if !reduceMotion, let dewdropArcKey {
+                        DewdropCountdownArc(expiresAt: dewdropArcKey.expiresAt)
+                            .frame(width: diameter, height: diameter)
+                            .id(dewdropArcKey)
+                    }
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Circle())
         }
+        .buttonStyle(AmberPressFeedbackStyle(pressedScale: reduceMotion ? 1 : 0.9, haptic: .lightImpact))
+        .offset(y: swipeMetrics.offsetY)
+        .scaleEffect(swipeMetrics.scale)
+        .opacity(swipeMetrics.opacity)
+        .onChange(of: swipeMetrics.crossedThreshold) { _, crossed in
+            if crossed { AmberHaptics.trigger(.rigidImpact) }
+        }
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityHint(accessibilityHint)
+        .accessibilityIdentifier("topbar-dock")
     }
 
     private func noticePreview(_ notice: ConversationActivityNotice) -> some View {
@@ -331,11 +437,6 @@ struct ChatTopBarTrailingDock: View {
         }
         .padding(16)
         .frame(maxHeight: 300, alignment: .topLeading)
-    }
-
-    private var isApprovalPulseActive: Bool {
-        if case .approval = state, !reduceMotion { return true }
-        return false
     }
 
     private var isRemoteRunningArcActive: Bool {
@@ -361,16 +462,14 @@ struct ChatTopBarTrailingDock: View {
             return kind.symbolName
         case .whisper:
             return "sparkle"
+        case .afterglow:
+            return "bookmark"
         case .offscreenArtifact:
             return "square.stack.3d.up"
         }
     }
 
-    /// Strict 3-tier color system:
-    /// - Neutral (`nil` tint + `AmberTheme.foreground`): continuity, dewdrop, offscreen artifact
-    /// - Theme Accent (`AmberTheme.accent`): L1 approval, L2 Amber whisper
-    /// - Status: L1 emergency stop (red), L1 retry (warm orange)
-    private var dockTint: Color? {
+    private var symbolTint: Color {
         switch state {
         case .approval, .whisper:
             return AmberTheme.accent
@@ -378,13 +477,9 @@ struct ChatTopBarTrailingDock: View {
             return AmberTheme.accentRed
         case .retry:
             return AmberTheme.accentAmber
-        case .hidden, .crossDeviceContinuity, .dewdrop, .offscreenArtifact:
-            return nil
+        case .hidden, .crossDeviceContinuity, .dewdrop, .afterglow, .offscreenArtifact:
+            return AmberTheme.foreground
         }
-    }
-
-    private var symbolTint: Color {
-        dockTint ?? AmberTheme.foreground
     }
 
     private var accessibilityLabel: String {
@@ -400,11 +495,13 @@ struct ChatTopBarTrailingDock: View {
         case .crossDeviceContinuity(let candidate):
             return "来自 \(candidate.sourceDeviceName) 的跨端接力：\(candidate.title)"
         case .dewdrop(.screenshot):
-            return "添加刚刚截取的屏幕截图"
+            return "刚刚截取的屏幕截图"
         case .dewdrop(.clipboard(_, let isURL)):
-            return isURL ? "粘贴刚刚复制的链接" : "粘贴刚刚复制的内容"
+            return isURL ? "刚刚复制的链接" : "刚刚复制的剪贴板内容"
         case .whisper(let candidate):
             return "Amber 悄悄话：\(candidate.title)"
+        case .afterglow:
+            return "顺手收下刚才的对话要点"
         case .offscreenArtifact(let artifact):
             return "查看成品：\(artifact.title)"
         }
@@ -423,68 +520,60 @@ struct ChatTopBarTrailingDock: View {
         case .crossDeviceContinuity:
             return "轻点展开跨端接力预览卡，上滑可收起，长按可打开产物架或开启新话题"
         case .dewdrop:
-            return "轻点一步添加到输入区，上滑可收起"
+            return "轻点展开快捷意图选项，上滑可收起"
         case .whisper:
-            return "轻点展开 Amber 悄悄话浮卡，上滑可收起"
+            return "轻点展开小纸条，上滑可收起"
+        case .afterglow:
+            return "轻点可提炼待办或记入记忆，上滑可收起"
         case .offscreenArtifact:
             return "轻点查看本轮刚生成的成品，上滑可收起"
         }
     }
 
     private var dismissGesture: some Gesture {
-        DragGesture(minimumDistance: 16)
-            .onEnded { value in
-                guard value.translation.height < -24,
-                      abs(value.translation.height) > abs(value.translation.width) * 1.2,
-                      let dismissID = state.dismissID else { return }
-                onDismiss(dismissID)
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .updating($swipeTranslation) { value, translation, _ in
+                translation = value.translation
             }
-    }
-
-    private var dockAnimation: Animation? {
-        reduceMotion ? .easeInOut(duration: 0.16) : .spring(response: 0.30, dampingFraction: 0.78)
+            .onEnded { value in
+                let metrics = Self.swipeDismissMetrics(
+                    translation: value.translation,
+                    reduceMotion: reduceMotion
+                )
+                if metrics.crossedThreshold, let dismissID = state.dismissID {
+                    onDismiss(dismissID)
+                }
+            }
     }
 }
 
-private struct ChatTopBarDockGlass: ViewModifier {
-    var tint: Color? = nil
-    var diameter: CGFloat = ChatTopBarLayout.toolbarButtonDiameter
+private struct DewdropCountdownArc: View {
+    let expiresAt: Date
+    @State private var remainingFraction: CGFloat = 0
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-                .frame(width: diameter, height: diameter)
-                .background {
-                    if tint == nil {
-                        Circle()
-                            .fill(.ultraThinMaterial)
-                            .overlay {
-                                Circle().fill(AmberTheme.surface.opacity(0.36))
-                            }
-                    }
+    var body: some View {
+        Circle()
+            .trim(from: 1 - remainingFraction, to: 1)
+            .stroke(AmberTheme.foreground.opacity(0.18), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            .rotationEffect(.degrees(-90))
+            .padding(2)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task {
+                let lead = ChatTopBarDynamicSignalController.dewdropCountdownArcLeadSeconds
+                let schedule = ChatTopBarTrailingDock.dewdropCountdownArcSchedule(
+                    remainingSeconds: expiresAt.timeIntervalSinceNow, arcLeadSeconds: lead
+                )
+                try? await Task.sleep(for: .seconds(schedule.cleanDelay))
+                guard !Task.isCancelled else { return }
+                let remaining = min(lead, expiresAt.timeIntervalSinceNow)
+                guard remaining > 0 else { return }
+                remainingFraction = remaining / lead
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { return }
+                withAnimation(.linear(duration: max(0, expiresAt.timeIntervalSinceNow))) {
+                    remainingFraction = 0
                 }
-                .glassEffect(.clear.interactive(), in: Circle())
-                .overlay {
-                    if tint == nil {
-                        Circle()
-                            .strokeBorder(AmberTheme.border.opacity(0.32), lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                }
-        } else {
-            content
-                .frame(width: diameter, height: diameter)
-                .background(Circle().fill(.ultraThinMaterial))
-                .overlay {
-                    if let tint {
-                        Circle().fill(tint.opacity(0.12))
-                    } else {
-                        Circle().fill(AmberTheme.surface.opacity(0.36))
-                    }
-                }
-                .overlay(Circle().stroke((tint ?? AmberTheme.border).opacity(0.32), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.06), radius: 12, y: 4)
-        }
+            }
     }
 }

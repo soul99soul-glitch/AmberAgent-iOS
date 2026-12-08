@@ -252,18 +252,25 @@ struct ChatGeneratedImageDotPlaceholder: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @Environment(\.scenePhase) private var scenePhase
     private let period: TimeInterval = 2.2
 
+    private var isPaused: Bool {
+        reduceMotion || !isAnimating || scenePhase == .background
+    }
+
     var body: some View {
+        let accentColor = AmberTheme.accent
+        let mutedColor = AmberTheme.muted
         Group {
-            if reduceMotion || !isAnimating {
+            if isPaused {
                 Canvas { context, size in
-                    drawDots(context: context, size: size, phase: 0.28)
+                    drawDots(context: context, size: size, phase: 0.28, accentColor: accentColor, mutedColor: mutedColor)
                 }
             } else {
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
                     Canvas { context, size in
-                        drawDots(context: context, size: size, phase: phase(at: timeline.date))
+                        drawDots(context: context, size: size, phase: phase(at: timeline.date), accentColor: accentColor, mutedColor: mutedColor)
                     }
                 }
             }
@@ -286,7 +293,13 @@ struct ChatGeneratedImageDotPlaceholder: View {
         CGFloat(date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period)
     }
 
-    private func drawDots(context: GraphicsContext, size: CGSize, phase: CGFloat) {
+    private func drawDots(
+        context: GraphicsContext,
+        size: CGSize,
+        phase: CGFloat,
+        accentColor: Color,
+        mutedColor: Color
+    ) {
         let padding: CGFloat = 20
         let spacing: CGFloat = 14
         let dotRadius: CGFloat = 1.6
@@ -298,30 +311,27 @@ struct ChatGeneratedImageDotPlaceholder: View {
         let yOffset = padding + (drawingHeight - CGFloat(rows - 1) * spacing) / 2
         let diagonalRange = max(CGFloat(columns + rows), 1)
 
-        for column in 0..<columns {
-            for row in 0..<rows {
-                let diagonal = CGFloat(column + row) / diagonalRange
-                let wavePhase = (phase + diagonal).truncatingRemainder(dividingBy: 1)
-                let distance = abs(wavePhase - 0.5) * 2
-                let energy = max(0, 1 - distance)
-                let alpha = min(max(0.10 + 0.40 * energy, 0.08), 0.54)
-                let radius = dotRadius + 0.7 * energy
-                let color = energy > 0.64
-                    ? AmberTheme.accent.opacity(0.18 + 0.18 * energy)
-                    : AmberTheme.muted.opacity(alpha)
+        // Dots on one diagonal share phase, radius and opacity.
+        for diagonal in 0..<(columns + rows - 1) {
+            let wavePhase = (phase + CGFloat(diagonal) / diagonalRange).truncatingRemainder(dividingBy: 1)
+            let energy = max(0, 1 - abs(wavePhase - 0.5) * 2)
+            let radius = dotRadius + 0.7 * energy
+            let color = energy > 0.64
+                ? accentColor.opacity(0.18 + 0.18 * energy)
+                : mutedColor.opacity(min(max(0.10 + 0.40 * energy, 0.08), 0.54))
+            var path = Path()
+            for column in max(0, diagonal - rows + 1)...min(diagonal, columns - 1) {
+                let row = diagonal - column
                 let x = xOffset + CGFloat(column) * spacing
                 let y = yOffset + CGFloat(row) * spacing
-                let rect = CGRect(
+                path.addEllipse(in: CGRect(
                     x: x - radius,
                     y: y - radius,
                     width: radius * 2,
                     height: radius * 2
-                )
-                context.fill(
-                    Path(ellipseIn: rect),
-                    with: .color(color)
-                )
+                ))
             }
+            context.fill(path, with: .color(color))
         }
     }
 }

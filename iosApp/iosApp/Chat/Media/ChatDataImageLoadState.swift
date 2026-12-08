@@ -298,7 +298,12 @@ actor ChatDataImageLoader {
     private func cancelWaiter(key: String, waiterID: UUID) {
         guard var entry = inFlight[key],
               let continuation = entry.waiters.removeValue(forKey: waiterID) else { return }
-        inFlight[key] = entry
+        if entry.waiters.isEmpty {
+            inFlight.removeValue(forKey: key)
+            entry.task.cancel()
+        } else {
+            inFlight[key] = entry
+        }
         continuation.resume(returning: nil)
     }
 

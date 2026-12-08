@@ -646,9 +646,10 @@ enum AmberAnimatedImageDecoder {
 actor AmberPersonaMotionFrameCache {
     static let shared = AmberPersonaMotionFrameCache()
 
-    static let maxSlotEntries = 4
+    static let maxSlotEntries = 2
     static let maxCachedFramesPerSlot = 96
     static let maxBytesPerSlot = 8 * 1024 * 1024
+    static let maxTotalBytes = 16 * 1024 * 1024
 
     private struct CacheKey: Hashable {
         let url: URL
@@ -783,14 +784,29 @@ actor AmberPersonaMotionFrameCache {
         }()
         if entry.frames.count < Self.maxCachedFramesPerSlot,
            entry.cachedBytes + frameBytes <= Self.maxBytesPerSlot {
-            entry.frames[index] = image
-            entry.cachedBytes += frameBytes
-            // Once all frames of a bounded GIF are cached, drop CGImageSource to save memory.
-            if entry.frames.count >= entry.metadata.frameCount {
-                entry.source = nil
+            evictForTotalBudget(additionalBytes: frameBytes, preserving: entry.key)
+            if totalCachedBytes() + frameBytes <= Self.maxTotalBytes {
+                entry.frames[index] = image
+                entry.cachedBytes += frameBytes
+                // Once all frames of a bounded GIF are cached, drop CGImageSource to save memory.
+                if entry.frames.count >= entry.metadata.frameCount {
+                    entry.source = nil
+                }
             }
         }
         return image
+    }
+
+    private func totalCachedBytes() -> Int {
+        entries.values.reduce(0) { $0 + $1.cachedBytes }
+    }
+
+    private func evictForTotalBudget(additionalBytes: Int, preserving activeKey: CacheKey) {
+        while totalCachedBytes() + additionalBytes > Self.maxTotalBytes {
+            guard let victimKey = lruOrder.first(where: { $0 != activeKey }) else { break }
+            lruOrder.removeAll { $0 == victimKey }
+            entries.removeValue(forKey: victimKey)
+        }
     }
 
     private func touchLRU(_ key: CacheKey) {
@@ -833,7 +849,7 @@ struct AmberPersonaMotionAvatarView: View {
     }
 
     static func targetPixelSize(diameter: CGFloat, displayScale: CGFloat) -> Int {
-        max(96, min(Int(ceil(diameter * displayScale)), 240))
+        max(64, min(Int(ceil(diameter * max(displayScale, 1))), 240))
     }
 
     var body: some View {

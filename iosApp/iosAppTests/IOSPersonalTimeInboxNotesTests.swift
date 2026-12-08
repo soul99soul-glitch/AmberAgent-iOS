@@ -1526,4 +1526,115 @@ final class IOSPersonalTimeInboxNotesTests: XCTestCase {
         let localEntry = try XCTUnwrap(projection.findById("note:local-ins-1"))
         XCTAssertEqual(localEntry.sourceBadgeLabel, "洞察留言")
     }
+
+    func testAgentNotesWallCollapsesNearDuplicateInsightsAndKeepsDistinctCards() throws {
+        let nowMs: Int64 = 1_796_721_100_000
+        let hourMs: Int64 = 3_600_000
+
+        let conflictCard = MacGatewayCloudDialogueEvent(
+            seq: 60,
+            id: "proactive:conflict-1",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "发现 2026-12-09 共有 1 处日程重叠冲突：「12月发布会 关键一夜」与「VENICE项目口碑运营会KO」。",
+            topicId: "conflict:2026-12-09",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "conflict-1",
+                topicKey: "conflict:2026-12-09",
+                category: "CALENDAR_CONFLICT",
+                title: "明天 有 1 处日程重叠",
+                sourceLabel: "日程冲突",
+                expiresAtMs: nowMs + 24 * hourMs
+            ),
+            createdAtMs: nowMs - 24 * 60_000
+        )
+        let newerInsight = MacGatewayCloudDialogueEvent(
+            seq: 59,
+            id: "proactive:ins-rehearsal-new",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "宝宝，今晚内容彩排、明早关键一夜、明晚全流程，三场连轴转。嗓子腿都省着点用，别硬扛。13号还得空腹体检。",
+            topicId: "insight:rehearsal-new",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "ins-rehearsal-new",
+                topicKey: "insight:rehearsal-new",
+                category: "PROACTIVE_INSIGHT",
+                title: "彩排连轴，甭硬扛",
+                sourceLabel: "洞察留言",
+                expiresAtMs: nil
+            ),
+            createdAtMs: nowMs - hourMs
+        )
+        let olderDuplicateInsight = MacGatewayCloudDialogueEvent(
+            seq: 58,
+            id: "proactive:ins-rehearsal-old",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "宝宝，今黑儿18点内容彩排，明晚全流程再来一遍，这周是连轴转咧。可甭忘了周日13号京东门诊体检。",
+            topicId: "insight:rehearsal-old",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "ins-rehearsal-old",
+                topicKey: "insight:rehearsal-old",
+                category: "PROACTIVE_INSIGHT",
+                title: "彩排连轴，周日还得体检",
+                sourceLabel: "洞察留言",
+                expiresAtMs: nil
+            ),
+            createdAtMs: nowMs - 4 * hourMs
+        )
+        let distinctInsight = MacGatewayCloudDialogueEvent(
+            seq: 57,
+            id: "proactive:ins-flight",
+            kind: .proactiveMessage,
+            role: "assistant",
+            text: "下周二早班机时间还没落定，趁今天有空顺手确认下舱位。",
+            topicId: "insight:flight-check",
+            proactive: MacGatewayCloudProactiveMeta(
+                signalId: "ins-flight",
+                topicKey: "insight:flight-check",
+                category: "PROACTIVE_INSIGHT",
+                title: "周二航班早点定",
+                sourceLabel: "洞察留言",
+                expiresAtMs: nil
+            ),
+            createdAtMs: nowMs - 5 * hourMs
+        )
+
+        let projection = AgentNotesWallBuilder.buildProjection(
+            notesState: AgentNotesState(),
+            cloudProactiveEvents: [conflictCard, newerInsight, olderDuplicateInsight, distinctInsight],
+            nowMs: nowMs
+        )
+
+        XCTAssertNotNil(projection.findById("cloud:conflict-1"))
+        XCTAssertNotNil(projection.findById("cloud:ins-rehearsal-new"), "Must keep newer insight card")
+        XCTAssertNil(projection.findById("cloud:ins-rehearsal-old"), "Must collapse older paraphrased duplicate insight card")
+        XCTAssertNotNil(projection.findById("cloud:ins-flight"), "Must keep unrelated insight card")
+        XCTAssertEqual(projection.unreadCount, 3, "Unread count must not count collapsed duplicate cards")
+
+        // Local AgentNotesStore also rejects paraphrased duplicates within 72h with reason "similar_content"
+        let store = AgentNotesStore(storageFileURL: nil, clock: { nowMs })
+        _ = try store.add(
+            title: "彩排连轴，周日还得体检",
+            body: "宝宝，今黑儿18点内容彩排，明晚全流程再来一遍，这周是连轴转咧。可甭忘了周日13号京东门诊体检。",
+            authorName: "赵匡胤",
+            sourceKind: .botNote,
+            category: .insight
+        )
+        XCTAssertThrowsError(
+            try store.add(
+                title: "彩排连轴，甭硬扛",
+                body: "宝宝，今晚内容彩排、明早关键一夜、明晚全流程，三场连轴转。嗓子腿都省着点用，别硬扛。13号还得空腹体检。",
+                authorName: "赵匡胤",
+                sourceKind: .botNote,
+                category: .insight
+            )
+        ) { error in
+            guard case let AgentNotesStoreError.duplicateNote(_, reason) = error else {
+                XCTFail("Expected duplicateNote, got \(error)")
+                return
+            }
+            XCTAssertEqual(reason, "similar_content")
+        }
+    }
 }

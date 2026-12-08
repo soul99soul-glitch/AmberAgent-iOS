@@ -24,21 +24,16 @@ extension View {
         let borderWidth = max(0.5, AmberTheme.designBorderWidth)
         if #available(iOS 26.0, *) {
             // 输入框胶囊不启用 `.interactive()`，避免长按输入框时产生轻微放大形变并被父级边界裁切。
-            background {
-                shape
-                    .fill(.ultraThinMaterial)
-                    .overlay {
-                        shape.fill(AmberTheme.homeGlassTop.opacity(pad))
-                    }
-            }
-            .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
-            .overlay {
-                shape
-                    .strokeBorder(AmberTheme.border.opacity(0.38), lineWidth: borderWidth)
-                    .allowsHitTesting(false)
-            }
+            // 单层 Liquid Glass + 轻色垫底，避免叠加 .ultraThinMaterial 导致双 CABackdropLayer 实时采样。
+            background(AmberTheme.homeGlassTop.opacity(pad), in: shape)
+                .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+                .overlay {
+                    shape
+                        .strokeBorder(AmberTheme.border.opacity(0.38), lineWidth: borderWidth)
+                        .allowsHitTesting(false)
+                }
         } else {
-            background(.thinMaterial, in: shape)
+            background(.ultraThinMaterial, in: shape)
                 .overlay {
                     shape.stroke(AmberTheme.border.opacity(0.42), lineWidth: 0.5)
                 }
@@ -58,7 +53,7 @@ struct ChatScrollToBottomButton: View {
                 .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(AmberTheme.foreground2)
                 .frame(width: 38, height: 38)
-                .modifier(ComposerDockCircleGlass(tint: nil))
+                .modifier(ComposerDockCircleGlass())
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Circle())
         }
@@ -68,7 +63,7 @@ struct ChatScrollToBottomButton: View {
 }
 
 /// Apple Music dock 风格的独立圆形发送/停止键 —— 与输入胶囊分离的原生 Liquid Glass。
-/// 启用时给玻璃染上 accent 色调,触控时由 `.interactive()` 产生 HDR 透镜高光。
+/// 发送与停止状态由图标表达，圆形玻璃保留半透底色。
 /// 内部可见(非 private),以便模型议会等其他页面复用同一颗原生发送键。
 struct ComposerDockSendButton: View {
     var isLoading: Bool
@@ -100,7 +95,7 @@ struct ComposerDockSendButton: View {
             }
             .frame(width: diameter, height: diameter)
             .contentShape(Circle())
-            .modifier(ComposerDockCircleGlass(tint: glassTint, interactive: false))
+            .modifier(ComposerDockCircleGlass(interactive: false))
         }
         .buttonStyle(.plain)
         .disabled(!isActionable)
@@ -109,15 +104,8 @@ struct ComposerDockSendButton: View {
     }
 
     private var iconColor: Color {
-        if isLoading { return .white }
-        // 启用时白色箭头叠在 accent 玻璃上;禁用时用 muted(与左侧「+」同档),
-        // 比更淡的 muted2 在深色玻璃上更清晰,不再暗淡。
-        return sendEnabled ? .white : AmberTheme.muted
-    }
-
-    private var glassTint: Color? {
         if isLoading { return AmberTheme.accentRed }
-        return sendEnabled ? AmberTheme.accent : nil
+        return sendEnabled ? AmberTheme.foreground : AmberTheme.muted
     }
 }
 
@@ -347,41 +335,22 @@ struct ComposerInputTextView: UIViewRepresentable {
 }
 
 struct ComposerDockCircleGlass: ViewModifier {
-    var tint: Color?
     var interactive: Bool = true
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            // 非交互发送/停止键保持 `.regular` 常量玻璃参数（与左侧输入胶囊一致），避免发送同帧
-            // `Glass.tint` 动态切换触发系统独立材质 morph 滞后；发送色/停止红色由底层填充与细边表达。
-            let effect: Glass = interactive
-                ? .regular.tint(tint).interactive()
-                : .regular
             content
-                .background {
-                    Circle()
-                        .fill(tint.map { AnyShapeStyle($0.opacity(0.86)) } ?? AnyShapeStyle(.ultraThinMaterial))
-                        .overlay {
-                            if tint == nil {
-                                Circle().fill(AmberTheme.glass.opacity(0.16))
-                            }
-                        }
-                }
-                .glassEffect(effect, in: Circle())
+                .background(AmberTheme.glass.opacity(0.16), in: Circle())
+                .glassEffect(.regular.interactive(interactive), in: Circle())
                 .overlay {
                     Circle()
-                        .strokeBorder(
-                            (tint ?? AmberTheme.border).opacity(tint == nil ? 0.36 : 0.48),
-                            lineWidth: 0.5
-                        )
+                        .strokeBorder(AmberTheme.border.opacity(0.36), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 }
         } else {
             content
-                .background {
-                    Circle().fill(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.thinMaterial))
-                }
+                .background(.ultraThinMaterial, in: Circle())
                 .overlay {
                     Circle().stroke(AmberTheme.border.opacity(0.42), lineWidth: 0.5)
                 }
@@ -437,7 +406,7 @@ struct ContextRingButton: View {
                 reduceMotion ? nil : .linear(duration: 1.0).repeatForever(autoreverses: false),
                 value: rotates
             )
-            .modifier(ComposerDockCircleGlass(tint: nil))
+            .modifier(ComposerDockCircleGlass())
             .frame(width: 44, height: 44)
             .contentShape(Circle())
         }

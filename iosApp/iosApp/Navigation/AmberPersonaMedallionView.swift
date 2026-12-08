@@ -284,11 +284,16 @@ struct AmberAgentPersonaMedallionView: View {
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
+    @Environment(\.scenePhase) private var scenePhase
 
     private var store: AmberPersonaStore { storeOverride ?? AmberPersonaStore.shared }
 
     private var effectiveReduceMotion: Bool {
         (reduceMotionOverride ?? systemReduceMotion) || isUnderlyingSheetPresented
+    }
+
+    private var isAnimationPaused: Bool {
+        effectiveReduceMotion || scenePhase == .background
     }
 
     private var activePreset: AmberPersonaPreset {
@@ -374,14 +379,14 @@ struct AmberAgentPersonaMedallionView: View {
                     firstFrame: resolvedMotion.thumbnail,
                     resolvedSlot: resolvedMotion.slot,
                     diameter: diameter,
-                    isPaused: effectiveReduceMotion,
+                    isPaused: isAnimationPaused,
                     isScrollPaused: isScrollPaused,
                     immediateIdlePreviewToken: immediateIdlePreviewToken
                 )
             } else {
                 let frames = activeAnimationFrames
                 if frames.count > 1 {
-                    if effectiveReduceMotion {
+                    if isAnimationPaused {
                         portraitImageCircle(frames[0])
                     } else {
                         TimelineView(.periodic(from: .now, by: frameInterval)) { context in
@@ -407,8 +412,7 @@ struct AmberAgentPersonaMedallionView: View {
 
     @ViewBuilder
     private var builtInCanvas: some View {
-        // Built-in presets perform the same four keyframes per state; Reduce Motion pins frame 1.
-        if effectiveReduceMotion {
+        if isAnimationPaused {
             canvas(frame: 0)
         } else {
             TimelineView(.periodic(from: .now, by: frameInterval)) { context in
@@ -449,12 +453,9 @@ private struct PersonaMedallionBackdropGlass: ViewModifier {
     let mood: AmberAgentPersonaMood
     let accentColor: Color
 
-    private var baseBackdrop: some View {
+    private var tintOverlay: some View {
         Circle()
-            .fill(.ultraThinMaterial)
-            .overlay {
-                Circle().fill(AmberTheme.glass.opacity(0.18))
-            }
+            .fill(AmberTheme.glass.opacity(0.18))
             .overlay {
                 RadialGradient(
                     colors: [
@@ -467,6 +468,12 @@ private struct PersonaMedallionBackdropGlass: ViewModifier {
                 )
                 .clipShape(Circle())
             }
+    }
+
+    private var legacyBaseBackdrop: some View {
+        Circle()
+            .fill(.ultraThinMaterial)
+            .overlay { tintOverlay }
     }
 
     private var borderOverlay: some View {
@@ -482,12 +489,12 @@ private struct PersonaMedallionBackdropGlass: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .background { baseBackdrop }
+                .background { tintOverlay }
                 .glassEffect(.regular, in: Circle())
                 .overlay { borderOverlay }
         } else {
             content
-                .background { baseBackdrop }
+                .background { legacyBaseBackdrop }
                 .overlay { borderOverlay }
                 .shadow(color: .black.opacity(0.06), radius: 8, x: 0, y: 3)
         }

@@ -773,7 +773,8 @@ struct ChatView: View {
         .onChange(of: sharedSettings.revision) { _, _ in
             handleSharedSettingsRevisionChange()
         }
-        .onChange(of: viewModel.isGenerationActive) { _, _ in
+        .onChange(of: viewModel.isGenerationActive) { _, generating in
+            if generating { topBarDynamicSignals.clearAfterglow() }
             refreshChatListSummary()
             syncIslandPresentation()
         }
@@ -1072,8 +1073,12 @@ struct ChatView: View {
             handleBackgroundContentLanded()
         case .generationCompleted:
             failureMessageID = nil
+            let completedRevision = viewModel.messageUpdateSignal.revision
             handleBackgroundContentLanded()
             updateLatestTurnArtifactForDynamicDock()
+            if viewModel.messageUpdateSignal.revision == completedRevision {
+                updateAfterglowForDynamicDock()
+            }
         case .generationCancelled:
             handleBackgroundContentLanded()
         case .conversationLoaded, .conversationSwitched, .branchChanged, .userMessageAppended:
@@ -1083,6 +1088,8 @@ struct ChatView: View {
             if signal.event == .userMessageAppended {
                 topBarDynamicSignals.noteUserSentMessage()
             } else {
+                topBarDynamicSignals.clearDewdrop()
+                topBarDynamicSignals.clearAfterglow()
                 topBarDynamicSignals.recordLatestTurnArtifact(nil)
             }
         default:
@@ -1230,7 +1237,7 @@ struct ChatView: View {
     private var sideRailBottomItems: [AmberSideRailItem] {
         if viewModel.isGenerationActive {
             return [AmberSideRailItem(id: "stop", systemImage: "stop.fill", accessibilityLabel: "停止生成",
-                                      prominent: true) { viewModel.cancelGeneration() }]
+                                      tint: AmberTheme.accentRed) { viewModel.cancelGeneration() }]
         }
         guard sideRailActive, scrollToBottomState.isVisible, chatListSummary.hasMessages else { return [] }
         return [AmberSideRailItem(id: "scroll-bottom", systemImage: "arrow.down", accessibilityLabel: "回到最新") {
@@ -1418,7 +1425,10 @@ struct ChatView: View {
                 isPresentingRemoteScreenPeek = true
             },
             onImportScreenshotDewdrop: handleTopBarImportScreenshotDewdrop,
-            onPasteClipboardDewdrop: handleTopBarPasteClipboardDewdrop,
+            onApplyDewdropAction: handleTopBarApplyDewdropAction,
+            onDewdropUnavailable: { viewModel.selectedFileContextError = $0 },
+            onAfterglowExtractTodos: handleTopBarAfterglowExtractTodos,
+            onAfterglowSaveMemory: handleTopBarAfterglowSaveMemory,
             onExpandWhisperToChat: handleTopBarExpandWhisper,
             onAddWhisperToTodo: handleTopBarAddWhisperToTodo,
             onDismissWhisper: handleTopBarDismissWhisper,

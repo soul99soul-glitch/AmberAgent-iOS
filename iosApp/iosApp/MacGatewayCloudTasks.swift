@@ -869,16 +869,35 @@ extension MacGatewayStore {
         }
     }
 
-    /// Polls `GET /v2/work-items/{id}` roughly once per second while any accepted cloud task is non-terminal.
+    /// Poll accepted work items in the foreground with 2s -> 5s -> 10s backoff.
+    /// The dialogue SSE stream does not reconcile these task records.
     func startCloudTaskPollingIfNeeded() {
-        guard cloudPollTask == nil, hasActiveCloudTasks, client != nil else { return }
+        guard cloudPollTask == nil,
+              hasActiveCloudTasks,
+              client != nil else { return }
         cloudPollTask = Task { @MainActor [weak self] in
             defer { if !Task.isCancelled { self?.cloudPollTask = nil } }
+            let backoffSeconds: [Int] = [2, 5, 10]
+            var backoffIndex = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard let self, !Task.isCancelled, self.client != nil, self.hasActiveCloudTasks else { break }
+                let delaySeconds = backoffSeconds[min(backoffIndex, backoffSeconds.count - 1)]
+                try? await Task.sleep(for: .seconds(delaySeconds))
+                guard let self,
+                      !Task.isCancelled,
+                      self.client != nil,
+                      self.hasActiveCloudTasks else { break }
+                guard self.isApplicationForeground() else {
+                    backoffIndex = backoffSeconds.count - 1
+                    continue
+                }
+                let previousTasks = self.cloudTasks
                 await self.refreshActiveCloudTasks()
                 if !self.hasActiveCloudTasks { break }
+                if self.cloudTasks != previousTasks {
+                    backoffIndex = 0
+                } else {
+                    backoffIndex = min(backoffIndex + 1, backoffSeconds.count - 1)
+                }
             }
         }
     }

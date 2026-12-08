@@ -1409,6 +1409,28 @@ final class IOSConversationStore {
         return conversation
     }
 
+    /// Resolve a saved return excerpt against its durable source without loading the whole thread.
+    func loadSubAgentReportMessage(
+        reference: IOSSubAgentOutputProjection.ReportReference,
+        parentID: KotlinUuid,
+        authorPath: String
+    ) async throws -> UIMessage? {
+        let epoch = importEpoch
+        let childHex = reference.conversationID.uuidString.lowercased()
+        let childID = KotlinUuid.companion.parse(uuidString: childHex)
+        guard acceptsImportEpoch(epoch), !isDeletedConversation(childID),
+              let dao = threadEdgeDaoProvider?(),
+              let edge = try await dao.edgeFor(childThreadId: childHex),
+              edge.parentThreadId == parentID.toHexDashString(),
+              edge.agentPath == authorPath else { return nil }
+        let messageID = reference.messageID.uuidString.lowercased()
+        let nodes = try await storage.fetchNodesByMessageId(id: childID, messageIds: [messageID])
+        guard acceptsImportEpoch(epoch), !isDeletedConversation(childID) else { return nil }
+        return nodes.compactMap(\.second).flatMap(\.messages).first {
+            $0.role == .assistant && $0.id.toHexDashString().lowercased() == messageID
+        }
+    }
+
     // MARK: - P2-a 会话记忆污染（memoryMode）
 
     /// harness 置位：ENABLED→POLLUTED（KMP 层原子 RMW，幂等只升不降，不会被

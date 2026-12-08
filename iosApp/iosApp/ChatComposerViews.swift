@@ -14,7 +14,6 @@ struct ComposerIconButton: View {
     var size: CGFloat = 34
     var symbolSize: CGFloat = 15
     var tint: Color = AmberTheme.foreground2
-    var prominent = false
     let action: () -> Void
 
     init(
@@ -23,7 +22,6 @@ struct ComposerIconButton: View {
         size: CGFloat = 34,
         symbolSize: CGFloat = 15,
         tint: Color = AmberTheme.foreground2,
-        prominent: Bool = false,
         action: @escaping () -> Void
     ) {
         self.glyph = .system(systemImage)
@@ -31,7 +29,6 @@ struct ComposerIconButton: View {
         self.size = size
         self.symbolSize = symbolSize
         self.tint = tint
-        self.prominent = prominent
         self.action = action
     }
 
@@ -41,7 +38,6 @@ struct ComposerIconButton: View {
         size: CGFloat = 34,
         symbolSize: CGFloat = 15,
         tint: Color = AmberTheme.foreground2,
-        prominent: Bool = false,
         action: @escaping () -> Void
     ) {
         self.glyph = .koboyo(koboyo)
@@ -49,7 +45,6 @@ struct ComposerIconButton: View {
         self.size = size
         self.symbolSize = symbolSize
         self.tint = tint
-        self.prominent = prominent
         self.action = action
     }
 
@@ -64,10 +59,9 @@ struct ComposerIconButton: View {
                     ChatKoboyoIcon(mark, size: symbolSize)
                 }
             }
-            .foregroundStyle(prominent ? Color.white : tint)
+            .foregroundStyle(tint)
             .frame(width: size, height: size)
-            // 与输入条/发送键统一为原生 Liquid Glass:中性按钮用无色调玻璃,prominent 时染 tint。
-            .modifier(ComposerDockCircleGlass(tint: prominent ? tint : nil))
+            .modifier(ComposerDockCircleGlass())
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Circle())
         }
@@ -133,12 +127,11 @@ struct ChatToolbarIconButton: View {
     }
 }
 
-private struct ChatToolbarCircleGlass: ViewModifier {
+struct ChatToolbarCircleGlass: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .background(.ultraThinMaterial, in: Circle())
                 .background(AmberTheme.glass.opacity(0.16), in: Circle())
                 .glassEffect(.regular.interactive(), in: Circle())
                 .overlay {
@@ -375,15 +368,11 @@ struct ComposerPendingImageStrip: View {
 private struct ComposerPendingImageThumbnail: View {
     let item: ComposerPendingImageStrip.Item
     let onRemove: (UUID) -> Void
-    @StateObject private var preview: ComposerPendingImagePreview
-
-    init(item: ComposerPendingImageStrip.Item, onRemove: @escaping (UUID) -> Void) {
-        self.item = item
-        self.onRemove = onRemove
-        _preview = StateObject(wrappedValue: ComposerPendingImagePreview(data: item.previewData))
-    }
+    @Environment(\.displayScale) private var displayScale
+    @StateObject private var preview = ComposerPendingImagePreview()
 
     var body: some View {
+        let maxPixels = max(64, Int(ceil(56 * max(displayScale, 1))))
         ZStack(alignment: .topTrailing) {
             if let ui = preview.image {
                 Image(uiImage: ui)
@@ -391,6 +380,10 @@ private struct ComposerPendingImageThumbnail: View {
                     .scaledToFill()
                     .frame(width: 56, height: 56)
                     .clipShape(RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous))
+            } else {
+                RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous)
+                    .fill(AmberTheme.surface2)
+                    .frame(width: 56, height: 56)
             }
             Button {
                 onRemove(item.id)
@@ -405,14 +398,27 @@ private struct ComposerPendingImageThumbnail: View {
             .buttonStyle(.plain)
             .accessibilityLabel("移除图片")
         }
+        .task(id: "\(item.id.uuidString)|\(maxPixels)") {
+            await preview.loadIfNeeded(id: item.id, data: item.previewData, maxPixelSize: maxPixels)
+        }
     }
 }
 
+@MainActor
 private final class ComposerPendingImagePreview: ObservableObject {
-    let image: UIImage?
+    @Published private(set) var image: UIImage?
+    private var loadedKey: String?
 
-    init(data: Data) {
-        image = UIImage(data: data)
+    func loadIfNeeded(id: UUID, data: Data, maxPixelSize: Int) async {
+        let key = "\(id.uuidString)|\(maxPixelSize)"
+        guard loadedKey != key else { return }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            ChatImageEncoder.downsampledImage(from: data, maxPixelSize: maxPixelSize)
+                ?? UIImage(data: data)
+        }.value
+        guard !Task.isCancelled else { return }
+        loadedKey = key
+        image = decoded
     }
 }
 

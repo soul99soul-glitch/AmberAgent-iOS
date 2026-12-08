@@ -64,6 +64,7 @@ final class IOSMemoryExtractionCoordinator {
     private let audit: IOSMemoryWriteAuditStore
     private let provider: any IOSAgentTextProvider
     private let environment: () -> (foreground: Bool, idle: Bool, charging: Bool)
+    private let shouldDeferForThermalOrPower: () -> Bool
     private let now: () -> Date
     private var pending: [String: [String]]
     private var explicitPending: [String: [String]]
@@ -97,6 +98,9 @@ final class IOSMemoryExtractionCoordinator {
              BackgroundGenerationKeepAlive.shared.activeLeaseIds.isEmpty,
              UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full)
         },
+        shouldDeferForThermalOrPower: @escaping () -> Bool = {
+            IOSThermalPowerPolicy.shared.shouldDeferBackgroundWork
+        },
         now: @escaping () -> Date = Date.init
     ) {
         self.defaults = defaults
@@ -104,6 +108,7 @@ final class IOSMemoryExtractionCoordinator {
         self.audit = audit
         self.provider = provider
         self.environment = environment
+        self.shouldDeferForThermalOrPower = shouldDeferForThermalOrPower
         self.now = now
         experienceWrites = defaults.data(forKey: Self.experienceWritesKey)
             .flatMap { try? JSONDecoder().decode([String: ExperienceWrite].self, from: $0) } ?? [:]
@@ -313,6 +318,10 @@ final class IOSMemoryExtractionCoordinator {
                 explicitRuns: explicitRuns,
                 failedThisPass: failedThisPass
             ) else {
+                return
+            }
+            guard selection.isFastTrack || !shouldDeferForThermalOrPower() else {
+                report("设备偏热或处于低电量模式，稍后自动提炼记忆。")
                 return
             }
 

@@ -69,12 +69,12 @@ struct ChatToolTimeline: View {
         .task(id: subAgentStatusTaskID) {
             await refreshSubAgentRunStatuses(for: subAgentThreadIDs)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .amberChatBackgroundJobStateDidChange)) { notification in
-            refreshSubAgentStatusesIfNeeded(for: notification)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .amberChatBackgroundJobDidTerminate)) { notification in
-            refreshSubAgentStatusesIfNeeded(for: notification)
-        }
+        .modifier(
+            SubAgentBackgroundJobObserverModifier(
+                enabled: !subAgentThreadIDs.isEmpty,
+                onNotification: { refreshSubAgentStatusesIfNeeded(for: $0) }
+            )
+        )
     }
 
     @MainActor
@@ -95,17 +95,16 @@ struct ChatToolTimeline: View {
             subAgentRunStatuses = [:]
             return
         }
-        // Fail closed while the batch read is in flight. A reused timeline
-        // view can otherwise briefly show the previous child run's terminal
-        // check for a newly dispatched run with the same thread id.
         guard !Task.isCancelled else { return }
-        subAgentRunStatuses = [:]
         let statuses = await subAgentRunStatusLoader(threadIDs)
         guard !Task.isCancelled else { return }
-        subAgentRunStatuses = statuses.reduce(into: [:]) { result, entry in
+        let normalizedStatuses: [String: String] = statuses.reduce(into: [:]) { result, entry in
             let key = entry.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !key.isEmpty else { return }
             result[key] = entry.value
+        }
+        if subAgentRunStatuses != normalizedStatuses {
+            subAgentRunStatuses = normalizedStatuses
         }
     }
 
@@ -313,5 +312,25 @@ struct ChatToolTimeline: View {
         // 状态指示器固定占位（转圈/对勾/叹号同槽居中）：胶囊宽度在
         // toolCallStarted → toolResultAppended 生命周期内不随状态图标尺寸变化。
         .frame(width: 18, height: 18)
+    }
+}
+
+private struct SubAgentBackgroundJobObserverModifier: ViewModifier {
+    let enabled: Bool
+    let onNotification: (Notification) -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .onReceive(NotificationCenter.default.publisher(for: .amberChatBackgroundJobStateDidChange)) { notification in
+                    onNotification(notification)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .amberChatBackgroundJobDidTerminate)) { notification in
+                    onNotification(notification)
+                }
+        } else {
+            content
+        }
     }
 }

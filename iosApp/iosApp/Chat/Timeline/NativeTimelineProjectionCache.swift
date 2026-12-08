@@ -862,7 +862,7 @@ final class NativeTimelineProjectionCache {
                    return true
                }
                guard let old, let new else { return false }
-               return old.identity.message === new.identity.message ||
+               return (old.identity.message != nil && old.identity.message === new.identity.message) ||
                    (old.messageId == new.messageId &&
                     old.rawRole == MessageRole.assistant &&
                     new.rawRole == old.rawRole)

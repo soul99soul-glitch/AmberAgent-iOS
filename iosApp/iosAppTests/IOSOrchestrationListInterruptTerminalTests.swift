@@ -289,6 +289,12 @@ final class IOSOrchestrationListInterruptTerminalTests: IOSOrchestrationToolTest
         XCTAssertEqual(uploadUserTexts, [
             "[mailbox FINAL_ANSWER from /root/sub]\n\(payload)",
         ])
+        let returned = try XCTUnwrap(upload.first { $0.role == .user })
+        let reportReference = try XCTUnwrap(IOSSubAgentOutputProjection.mailboxReportReference(in: returned))
+        let originalReport = try await store.loadSubAgentReportMessage(
+            reference: reportReference, parentID: parentId, authorPath: "/root/sub"
+        )
+        XCTAssertEqual(originalReport?.toText(), finalText)
 
         var affectedIDs: [KotlinUuid] = []
         let deleted = await store.deleteConversation(id: parentId) { affectedIDs = $0 }

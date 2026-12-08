@@ -23,6 +23,7 @@ final class IOSMemoryConsolidationCoordinator {
     private let audit: IOSMemoryWriteAuditStore
     private let provider: any IOSAgentTextProvider
     private let environment: () -> (foreground: Bool, idle: Bool, charging: Bool)
+    private let shouldDeferForThermalOrPower: () -> Bool
     private let now: () -> Date
     private weak var settings: IOSSharedSettingsStore?
     private weak var conversations: IOSConversationStore?
@@ -72,6 +73,9 @@ final class IOSMemoryConsolidationCoordinator {
              BackgroundGenerationKeepAlive.shared.activeLeaseIds.isEmpty,
              UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full)
         },
+        shouldDeferForThermalOrPower: @escaping () -> Bool = {
+            IOSThermalPowerPolicy.shared.shouldDeferBackgroundWork
+        },
         now: @escaping () -> Date = Date.init
     ) {
         self.defaults = defaults
@@ -79,6 +83,7 @@ final class IOSMemoryConsolidationCoordinator {
         self.audit = audit
         self.provider = provider
         self.environment = environment
+        self.shouldDeferForThermalOrPower = shouldDeferForThermalOrPower
         self.now = now
         statusMessage = defaults.string(forKey: Self.statusKey) ?? "定期合并重复、归档过期并整理主题。"
     }
@@ -110,6 +115,7 @@ final class IOSMemoryConsolidationCoordinator {
         guard MemoryWorkerDreamGate.shared.isAnyDreamEnabled(worker: worker) else { return }
         let state = environment()
         guard state.foreground else { return }
+        guard !shouldDeferForThermalOrPower() else { return }
         guard !worker.runOnlyOnIdle || state.idle else { return }
         guard !worker.runOnlyOnCharging || state.charging else { return }
         guard persistence.loadState == .loaded || persistence.loadState == .missing else { return }

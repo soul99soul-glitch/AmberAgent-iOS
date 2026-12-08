@@ -97,6 +97,30 @@ final class IOSSubAgentOutputTests: XCTestCase {
         XCTAssertNil(IOSSubAgentOutputProjection.summaryFromStoredResult(#"{"reasoning":"PRIVATE"}"#))
     }
 
+    func testDSMLReportRestoresHistoryWithBothMarkerForms() throws {
+        let raw = """
+        <｜DSML｜calls><|DSML|><invoke name="subagent_report"><｜DSML｜parameter name="summary" string="true">已核查发布计划</｜DSML｜parameter><parameter name="findings">["版本正确","变更已记录"]</parameter></invoke></｜DSML｜calls>
+        <|DSML|invoke name="search"><|DSML|parameter name="query">内部参数</|DSML|parameter></|DSML|invoke>
+        """
+        let expected = "已核查发布计划\n\n- 版本正确\n- 变更已记录"
+        XCTAssertEqual(IOSSubAgentOutputProjection.restoringDSMLReportText(raw), expected)
+        let mailbox = IosMailboxMessageBridge.shared.makeMessage(
+            authorThreadId: "/test/reviewer", type: "FINAL_ANSWER", payload: raw
+        )
+        let part = try XCTUnwrap(mailbox.parts.first as? UIMessagePart.Text)
+        XCTAssertEqual(IOSSubAgentOutputProjection.userFacingMailboxDisplayText(part: part), expected)
+    }
+
+    func testTruncatedDSMLReportKeepsCompletedFindingsAndReadableSummary() {
+        let raw = #"<|DSML|invoke name="subagent_report"><|DSML|parameter name="summary">已经核查</|DSML|parameter><|DSML|parameter name="findings">["第一项","残缺"#
+        XCTAssertEqual(
+            IOSSubAgentOutputProjection.summaryFromStoredResult(raw),
+            "已经核查\n\n- 第一项"
+        )
+        let unclosedSummary = #"<｜DSML｜invoke name="subagent_report"><｜DSML｜parameter name="summary">可读结论"#
+        XCTAssertEqual(IOSSubAgentOutputProjection.extractUserFacingResult(from: unclosedSummary), "可读结论")
+    }
+
     func testJSONLookingMarkdownLinksRemainReadableAtEveryDisplayBoundary() throws {
         let markdown = #"[{"run_ended":true}](https://example.com/report)"#
         XCTAssertFalse(IOSSubAgentOutputProjection.isKnownSubAgentResultEnvelope(markdown))

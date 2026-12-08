@@ -134,6 +134,9 @@ final class ChatViewModel {
             suggestionDraftChanged(newValue)
         }
     }
+    var hasDraftText: Bool {
+        currentRun.state.hasDraftText
+    }
     var isLoading: Bool {
         get { currentRun.state.isLoading }
         set { currentRun.state.isLoading = newValue }
@@ -367,10 +370,9 @@ final class ChatViewModel {
         return host
     }
 
-    /// 当前会话 id，与 conversationStore.currentConversation.id 同步。
-    /// 留作快速访问；切换会话后由 reloadFromStore() 刷新。
+    /// 当前会话 id，与 conversationStore.currentConversationID 同步（细粒度观察，避免订阅整份 Conversation 变更）。
     var currentConversationId: KotlinUuid? {
-        conversationStore?.currentConversation?.id
+        conversationStore?.currentConversationID
     }
 
     /// Run owner identity used by the Watch cold-start handoff. The headless

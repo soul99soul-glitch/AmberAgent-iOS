@@ -211,8 +211,8 @@ final class AgentEmbodimentSinglePanelAvatarTests: XCTestCase {
         let trailingDock = try sourceText("ChatTopBarTrailingDock.swift")
         let dockButtonSlice = slice(trailingDock, from: "private var dockButtonContent: some View", to: "private func noticePreview")
         XCTAssertTrue(
-            dockButtonSlice.contains(".modifier(ChatTopBarDockGlass(tint: dockTint))"),
-            "ChatTopBarTrailingDock 必须将前景图标作为 ChatTopBarDockGlass 主体，并将 badge 置于玻璃层之后的 .overlay。"
+            dockButtonSlice.contains(".modifier(ChatToolbarCircleGlass())"),
+            "顶栏左右按钮必须共享圆形玻璃，提示效果置于玻璃层之后的 .overlay。"
         )
         XCTAssertFalse(
             dockButtonSlice.contains("ZStack"),

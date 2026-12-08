@@ -259,7 +259,7 @@ final class ChatTimelineRowLayoutTests: ChatNativeTimelineReplayTestCase {
         }
     }
 
-    func testSubAgentResultCardExpandCollapseAndConsecutiveArrivalMaintainNonOverlappingLayoutAndBottomScrollReachability() throws {
+    func testSubAgentResultCardAndConsecutiveReturnStackExpandWithoutBottomClipping() throws {
         ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
         defer { ChatTimelineRowLayoutInvalidation.resetDebugGeometry() }
 
@@ -298,7 +298,7 @@ final class ChatTimelineRowLayoutTests: ChatNativeTimelineReplayTestCase {
 
         已完成第二组编排与存储机制对比，关键差异如下：
         """ + "\n\n" + (1...10).map { idx in
-            "- **对比项 B\(idx)**：记录第二张子代理结果卡的合成脱敏段落 \(idx)，用于验证连续两张结果卡先后到达、分别展开与收起时的行高与滚动范围。"
+            "- **对比项 B\(idx)**：记录第二张子代理结果卡的合成脱敏段落 \(idx)，用于验证连续结果合并为归队卡后，展开与收起时的行高及滚动范围。"
         }.joined(separator: "\n")
 
         let userMsg = makeUserMessage("请对比几类多智能体开发环境的定位与取舍")
@@ -418,97 +418,47 @@ final class ChatTimelineRowLayoutTests: ChatNativeTimelineReplayTestCase {
             "最后一张展开的结果卡底部必须能够滚到输入栏 (safeAreaInset.bottom) 之上，不得被遮挡"
         )
 
-        // 2. Late arrival of Card 2 while Card 1 is already expanded (Symptom 2: Card 2 overlaps Card 1 body).
+        // Consecutive returns now share the first result's row.
         model.messages.append(card2Msg)
         model.send(.toolResultAppended)
         pump(seconds: 0.45)
         host.view.layoutIfNeeded()
         scrollView.layoutIfNeeded()
 
-        let afterArrivalCard1Row = try rowAllocatedFrame(for: card1ID)
-        let afterArrivalCard1Rendered = try cardRenderedFrame(for: card1ID)
-        let collapsedCard2Row = try rowAllocatedFrame(for: card2ID)
-        let collapsedCard2Rendered = try cardRenderedFrame(for: card2ID)
-        let twoCardsOneExpandedContentHeight = scrollView.contentSize.height
-
-        XCTAssertEqual(afterArrivalCard1Row.height, afterArrivalCard1Rendered.height, accuracy: 1.0)
-        XCTAssertEqual(collapsedCard2Rendered.height, 44, accuracy: 1.0)
-        XCTAssertEqual(collapsedCard2Row.height, collapsedCard2Rendered.height, accuracy: 1.0)
-        XCTAssertGreaterThanOrEqual(
-            collapsedCard2Rendered.minY,
-            afterArrivalCard1Rendered.maxY + 13.5,
-            "后到达的第二张结果卡必须排布在第一张已展开结果卡底部之下，绝不能重叠压在第一张正文上"
-        )
-
-        // 3. Consecutive expand: expand Card 2 as well, scroll up, then scroll to bottom.
-        XCTAssertTrue(ChatTimelineRowLayoutInvalidation.toggleSubAgentCard(card2ID))
-        pump(seconds: 0.45)
-        host.view.layoutIfNeeded()
-        scrollView.layoutIfNeeded()
-
-        let bothExpandedCard1Rendered = try cardRenderedFrame(for: card1ID)
-        let expandedCard2Row = try rowAllocatedFrame(for: card2ID)
-        let expandedCard2Rendered = try cardRenderedFrame(for: card2ID)
-        XCTAssertGreaterThan(expandedCard2Rendered.height, 280)
-        XCTAssertEqual(
-            expandedCard2Row.height,
-            expandedCard2Rendered.height,
-            accuracy: 1.0,
-            "第二张结果卡展开后行高必须与卡片实际展开高度一致"
-        )
-        XCTAssertGreaterThanOrEqual(
-            expandedCard2Rendered.minY,
-            bothExpandedCard1Rendered.maxY + 13.5,
-            "连续两张展开的结果卡之间不得发生任何 frame 重叠"
-        )
-
-        // Scroll up to top, then scroll to bottom and verify the bottom of Card 2 clears the composer.
-        scrollView.setContentOffset(CGPoint(x: 0, y: -scrollView.adjustedContentInset.top), animated: false)
-        scrollView.layoutIfNeeded()
+        // The stack bypasses the single-card row layout and may only get
+        // placed once it is visible after the list shrinks.
         scrollToMaximumBottomAndLayout()
-        XCTAssertLessThanOrEqual(
-            expandedCard2Rendered.maxY,
-            visibleBottomAboveComposer() + 0.5,
-            "上滑后再滚到底部时，连续展开的最后一张结果卡底部必须能够滚出输入栏遮挡区"
-        )
+        XCTAssertTrue(pumpUntil(timeout: 2.0) {
+            abs((ChatTimelineRowLayoutInvalidation.placedSubAgentCardSizes[card1ID]?.height ?? 0) - 44) <= 1
+        })
+        let collapsedStack = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedSubAgentCardSizes[card1ID])
+        let collapsedContentHeight = scrollView.contentSize.height
+        XCTAssertNil(ChatTimelineRowLayoutInvalidation.placedRowBounds[card2ID])
 
-        // 4. Collapse Card 1, then collapse Card 2, verifying row height and contentSize shrink back accurately.
         XCTAssertTrue(ChatTimelineRowLayoutInvalidation.toggleSubAgentCard(card1ID))
         pump(seconds: 0.45)
         host.view.layoutIfNeeded()
         scrollView.layoutIfNeeded()
 
-        let recollapsedCard1Row = try rowAllocatedFrame(for: card1ID)
-        let recollapsedCard1Rendered = try cardRenderedFrame(for: card1ID)
-        let shiftedCard2Rendered = try cardRenderedFrame(for: card2ID)
-        XCTAssertEqual(recollapsedCard1Rendered.height, 44, accuracy: 1.0)
+        let expandedStack = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedSubAgentCardSizes[card1ID])
+        XCTAssertGreaterThan(expandedStack.height, 280)
         XCTAssertEqual(
-            recollapsedCard1Row.height,
-            recollapsedCard1Rendered.height,
-            accuracy: 1.0,
-            "收起第一张结果卡后 ChatTimelineRowLayout 行高必须回落到 44pt"
-        )
-        XCTAssertEqual(
-            shiftedCard2Rendered.minY - recollapsedCard1Rendered.maxY,
-            14.0,
-            accuracy: 1.5,
-            "第一张结果卡收起后，第二张结果卡必须紧随其折叠底部上移，无重叠也无残留空白"
+            scrollView.contentSize.height - collapsedContentHeight,
+            expandedStack.height - collapsedStack.height,
+            accuracy: 2.0
         )
 
-        XCTAssertTrue(ChatTimelineRowLayoutInvalidation.toggleSubAgentCard(card2ID))
+        scrollView.setContentOffset(CGPoint(x: 0, y: -scrollView.adjustedContentInset.top), animated: false)
+        scrollView.layoutIfNeeded()
+        scrollToMaximumBottomAndLayout()
+        XCTAssertGreaterThanOrEqual(visibleBottomAboveComposer(), scrollView.contentSize.height - 0.5)
+
+        XCTAssertTrue(ChatTimelineRowLayoutInvalidation.toggleSubAgentCard(card1ID))
         pump(seconds: 0.45)
         host.view.layoutIfNeeded()
         scrollView.layoutIfNeeded()
-
-        let recollapsedCard2Row = try rowAllocatedFrame(for: card2ID)
-        let recollapsedCard2Rendered = try cardRenderedFrame(for: card2ID)
-        XCTAssertEqual(recollapsedCard2Rendered.height, 44, accuracy: 1.0)
-        XCTAssertEqual(recollapsedCard2Row.height, recollapsedCard2Rendered.height, accuracy: 1.0)
-        XCTAssertEqual(
-            scrollView.contentSize.height,
-            twoCardsOneExpandedContentHeight - expectedCard1Growth,
-            accuracy: 2.0,
-            "两张结果卡全部收起后 UIScrollView.contentSize.height 必须回到双折叠基线高度"
-        )
+        let recollapsedStack = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedSubAgentCardSizes[card1ID])
+        XCTAssertEqual(recollapsedStack.height, 44, accuracy: 1.0)
+        XCTAssertEqual(scrollView.contentSize.height, collapsedContentHeight, accuracy: 2.0)
     }
 }

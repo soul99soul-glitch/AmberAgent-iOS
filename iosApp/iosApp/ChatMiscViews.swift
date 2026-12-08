@@ -88,6 +88,8 @@ struct ChatReasoningCard: View {
     @State private var bodyIsClipped = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
 
     /// 正文可见 = 已展开，或终态软收起进行中（高度已 ramp 到 0 但尚未卸载）。
     private var bodyPresent: Bool { showsBody || isCollapsingAtTerminal }
@@ -150,6 +152,7 @@ struct ChatReasoningCard: View {
 
     private func setExpanded(_ expanded: Bool, duration: Double) {
         guard isExpanded != expanded else { return }
+        ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
         if reduceMotion {
             isExpanded = expanded
         } else {
@@ -164,6 +167,7 @@ struct ChatReasoningCard: View {
     /// 上方内容平滑上移，替代旧方案单帧砍掉百余 pt 的跳变。ramp 结束后再真正
     /// 卸载正文（此刻高度已为 0，卸载不再产生任何尺寸变化）。
     private func collapseSoftlyAtTerminal() {
+        ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
         guard showsBody else {
             isExpanded = false
             return
@@ -263,11 +267,17 @@ struct ChatReasoningCard: View {
     @ViewBuilder
     private var titleLabel: some View {
         if isThinking, let startedAt {
-            // Live ticking elapsed counter while the model is thinking.
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                Text(titleText(elapsed: Int(max(0, context.date.timeIntervalSince(startedAt)))))
+            if isUnderlyingSheetPresented || scenePhase != .active {
+                Text(titleText(elapsed: Int(max(0, Date().timeIntervalSince(startedAt)))))
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(AmberTheme.foreground2)
+            } else {
+                // Live ticking elapsed counter while the model is thinking.
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(titleText(elapsed: Int(max(0, context.date.timeIntervalSince(startedAt)))))
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AmberTheme.foreground2)
+                }
             }
         } else {
             Text(titleText(elapsed: nil))
@@ -279,7 +289,6 @@ struct ChatReasoningCard: View {
     // Compact cream pill: thought-cloud + "思考中 N 秒 · Auto" (live) / "思考了 N 秒 · Auto" (done) +
     // chevron. Expands to a height-capped, auto-scrolling view of the streaming reasoning text.
     var body: some View {
-        let _ = ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 // 软收起进行中忽略点击（0.2s 窗口），避免与 ramp 互相打架。
@@ -358,10 +367,22 @@ struct ChatReasoningCard: View {
             value: showsBody
         )
         .onChange(of: hasBodyText) { _, newValue in
+            ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
             guard effectiveAutoExpandThinking, isThinking, !userToggled else { return }
             if newValue {
                 setExpanded(true, duration: 0.28)
             }
+        }
+        .onChange(of: bodyText.count) { _, _ in
+            if bodyPresent {
+                ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+            }
+        }
+        .onChange(of: showsBody) { _, _ in
+            ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+        }
+        .onChange(of: isCollapsingAtTerminal) { _, _ in
+            ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
         }
         .onChange(of: isThinking) { _, nowThinking in
             guard !userToggled else { return }
@@ -899,7 +920,6 @@ private final class ChatReasoningTextView: UITextView, UITextViewDelegate {
     private func startDisplayLink() {
         guard displayLink == nil else { return }
         let displayLink = CADisplayLink(target: self, selector: #selector(displayLinkTick(_:)))
-        // 只驱动淡入透明度。保持 120Hz：它常是屏幕上唯一的动画源，降频会把整屏刷新拉到 40Hz。
         displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         displayLink.add(to: .main, forMode: .common)
         self.displayLink = displayLink
@@ -966,64 +986,202 @@ private struct AmberEmptyStateMark: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var isOrbitPaused: Bool {
+        reduceMotion || isUnderlyingSheetPresented || scenePhase != .active
+    }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || isUnderlyingSheetPresented)) { timeline in
-            let progress = (reduceMotion || isUnderlyingSheetPresented) ? 0 : orbitProgress(at: timeline.date)
-            ZStack {
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                AmberTheme.surface.opacity(0.94),
-                                AmberTheme.accent.opacity(0.08)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
+        ZStack {
+            Circle()
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            AmberTheme.surface.opacity(0.94),
+                            AmberTheme.accent.opacity(0.08)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
-                    .frame(width: Self.markDiameter, height: Self.markDiameter)
-                    .overlay {
-                        Circle()
-                            .stroke(AmberTheme.borderSoft.opacity(0.9), lineWidth: 0.7)
-                    }
-                    .shadow(color: AmberTheme.accent.opacity(0.10), radius: 9, x: 0, y: 5)
+                )
+                .frame(width: Self.markDiameter, height: Self.markDiameter)
+                .overlay {
+                    Circle()
+                        .stroke(AmberTheme.borderSoft.opacity(0.9), lineWidth: 0.7)
+                }
+                .shadow(color: AmberTheme.accent.opacity(0.10), radius: 9, x: 0, y: 5)
 
-                Circle()
-                    .stroke(AmberTheme.accent.opacity(0.22), lineWidth: Self.orbitLineWidth)
-                    .frame(width: Self.orbitDiameter, height: Self.orbitDiameter)
-                    .opacity(reduceMotion ? 0.12 : 1)
+            Circle()
+                .stroke(AmberTheme.accent.opacity(0.22), lineWidth: Self.orbitLineWidth)
+                .frame(width: Self.orbitDiameter, height: Self.orbitDiameter)
+                .opacity(reduceMotion ? 0.12 : 1)
 
-                Text("A")
-                    .font(.system(size: 30, weight: .semibold, design: .serif))
-                    .foregroundStyle(AmberTheme.foreground)
-                    .offset(y: -1)
+            Text("A")
+                .font(.system(size: 30, weight: .semibold, design: .serif))
+                .foregroundStyle(AmberTheme.foreground)
+                .offset(y: -1)
 
-                orbitDot(progress: progress)
-            }
+            AmberEmptyStateOrbitDotView(
+                orbitDiameter: Self.orbitDiameter,
+                dotDiameter: Self.dotDiameter,
+                accentColor: AmberTheme.accent,
+                paused: isOrbitPaused
+            )
             .frame(width: 76, height: 76)
+            .allowsHitTesting(false)
         }
+        .frame(width: 76, height: 76)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("chat-empty-state-mark")
     }
+}
 
-    private func orbitDot(progress: Double) -> some View {
-        let angle = progress * 2 * .pi - .pi / 2
-        let radius = Self.orbitDiameter / 2
-        let x = CGFloat(cos(angle)) * radius
-        let y = CGFloat(sin(angle)) * radius
+/// CoreAnimation-driven 5pt orbit dot capped at 24-30Hz so the static mark and "A" glyph never rebuild on SwiftUI ticks.
+private struct AmberEmptyStateOrbitDotView: UIViewRepresentable {
+    let orbitDiameter: CGFloat
+    let dotDiameter: CGFloat
+    let accentColor: Color
+    let paused: Bool
 
-        return Circle()
-            .fill(AmberTheme.accent)
-            .frame(width: Self.dotDiameter, height: Self.dotDiameter)
-            .offset(x: x, y: y)
-            .shadow(color: AmberTheme.accent.opacity(0.45), radius: 5, x: 0, y: 0)
-            .opacity(0.9)
+    func makeUIView(context: Context) -> AmberEmptyStateOrbitDotLayerView {
+        AmberEmptyStateOrbitDotLayerView()
     }
 
-    private func orbitProgress(at date: Date) -> Double {
-        let cycle = 7.2
-        return date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: cycle) / cycle
+    func updateUIView(_ view: AmberEmptyStateOrbitDotLayerView, context: Context) {
+        view.configure(
+            orbitDiameter: orbitDiameter,
+            dotDiameter: dotDiameter,
+            accentColor: UIColor(accentColor),
+            paused: paused
+        )
+    }
+}
+
+private final class AmberEmptyStateOrbitDotLayerView: UIView {
+    private static let orbitKey = "amberEmptyStateOrbit"
+    private let rotatorLayer = CALayer()
+    private let dotLayer = CAShapeLayer()
+    private var orbitDiameter: CGFloat = 62
+    private var dotDiameter: CGFloat = 5
+    private var accentUIColor: UIColor = .systemOrange
+    private var externalPaused = false
+    private var isSceneBackgrounded = false
+    private var animationPaused = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        layer.addSublayer(rotatorLayer)
+        rotatorLayer.addSublayer(dotLayer)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    func configure(orbitDiameter: CGFloat, dotDiameter: CGFloat, accentColor: UIColor, paused: Bool) {
+        self.orbitDiameter = orbitDiameter
+        self.dotDiameter = dotDiameter
+        self.accentUIColor = accentColor
+        self.externalPaused = paused
+        applyDotAppearance()
+        ensureOrbitAnimation()
+        syncEffectivePauseState()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rotatorLayer.bounds = bounds
+        rotatorLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        dotLayer.bounds = CGRect(x: 0, y: 0, width: dotDiameter, height: dotDiameter)
+        dotLayer.path = CGPath(ellipseIn: dotLayer.bounds, transform: nil)
+        dotLayer.contentsScale = traitCollection.displayScale
+        dotLayer.position = CGPoint(x: bounds.midX, y: bounds.midY - orbitDiameter / 2)
+        applyDotAppearance()
+        CATransaction.commit()
+        ensureOrbitAnimation()
+        syncEffectivePauseState()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        NotificationCenter.default.removeObserver(self, name: UIScene.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: UIScene.willEnterForegroundNotification, object: nil)
+        if let window {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleSceneDidEnterBackground(_:)),
+                name: UIScene.didEnterBackgroundNotification,
+                object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleSceneWillEnterForeground(_:)),
+                name: UIScene.willEnterForegroundNotification,
+                object: nil
+            )
+            isSceneBackgrounded = window.windowScene?.activationState == .background
+        }
+        syncEffectivePauseState()
+    }
+
+    @objc private func handleSceneDidEnterBackground(_ notification: Notification) {
+        isSceneBackgrounded = true
+        syncEffectivePauseState()
+    }
+
+    @objc private func handleSceneWillEnterForeground(_ notification: Notification) {
+        isSceneBackgrounded = false
+        syncEffectivePauseState()
+    }
+
+    private func applyDotAppearance() {
+        let resolved = accentUIColor.resolvedColor(with: traitCollection)
+        dotLayer.fillColor = resolved.cgColor
+        dotLayer.opacity = 0.9
+        dotLayer.shadowColor = resolved.withAlphaComponent(0.45).cgColor
+        dotLayer.shadowOpacity = 1
+        dotLayer.shadowRadius = 5
+        dotLayer.shadowOffset = .zero
+        dotLayer.shadowPath = dotLayer.path
+    }
+
+    private func ensureOrbitAnimation() {
+        guard rotatorLayer.animation(forKey: Self.orbitKey) == nil else { return }
+        let animation = CABasicAnimation(keyPath: "transform.rotation.z")
+        animation.fromValue = 0.0
+        animation.toValue = Double.pi * 2.0
+        animation.duration = 7.2
+        animation.repeatCount = .infinity
+        animation.timingFunction = CAMediaTimingFunction(name: .linear)
+        animation.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+        animation.isRemovedOnCompletion = false
+        rotatorLayer.add(animation, forKey: Self.orbitKey)
+    }
+
+    private func syncEffectivePauseState() {
+        let shouldPause = externalPaused || isSceneBackgrounded || window == nil
+        guard shouldPause != animationPaused else { return }
+        animationPaused = shouldPause
+        if shouldPause {
+            let time = rotatorLayer.convertTime(CACurrentMediaTime(), from: nil)
+            rotatorLayer.speed = 0
+            rotatorLayer.timeOffset = time
+        } else {
+            let time = rotatorLayer.timeOffset
+            rotatorLayer.speed = 1
+            rotatorLayer.timeOffset = 0
+            rotatorLayer.beginTime = 0
+            rotatorLayer.beginTime = rotatorLayer.convertTime(CACurrentMediaTime(), from: nil) - time
+        }
     }
 }
 

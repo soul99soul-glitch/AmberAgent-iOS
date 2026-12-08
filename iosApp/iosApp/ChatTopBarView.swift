@@ -2,16 +2,39 @@ import SwiftUI
 import UIKit
 @preconcurrency import Shared
 
-enum ChatTopBarPanel: Hashable, Identifiable {
+enum ChatTopBarPanel: Equatable {
     case shelf
     case shelfCollapsed
     case notices
     case recap
-    case approval
-    case continuity
-    case whisper
+    case approval(id: String)
+    case continuity(ChatTopBarContinuityCandidate)
+    case whisper(ChatTopBarWhisperCandidate)
+    case dewdrop(ChatTopBarDewdropCardContent)
+    case afterglow(ChatTopBarAfterglowCandidate)
 
-    var id: Self { self }
+    var dockSignalID: String? {
+        switch self {
+        case .approval(let id): id
+        case .continuity(let candidate): candidate.id
+        case .whisper(let candidate): candidate.id
+        case .dewdrop(let card): card.dismissID
+        case .afterglow(let candidate): candidate.id
+        case .shelf, .shelfCollapsed, .notices, .recap: nil
+        }
+    }
+
+    var transientSignalID: String? {
+        switch self {
+        case .dewdrop, .afterglow: dockSignalID
+        default: nil
+        }
+    }
+
+    var blocksAfterglowCue: Bool {
+        if case .afterglow = self { return false }
+        return true
+    }
 }
 
 struct ChatTopBarView: View {
@@ -87,7 +110,10 @@ struct ChatTopBarView: View {
     var onAcceptContinuity: (ChatTopBarContinuityCandidate) -> Void = { _ in }
     var onOpenRemoteScreenPeek: (String?) -> Void = { _ in }
     var onImportScreenshotDewdrop: () -> Void = {}
-    var onPasteClipboardDewdrop: ([String]) -> Void = { _ in }
+    var onApplyDewdropAction: (ChatTopBarDewdropCardContent, Bool) -> Void = { _, _ in }
+    var onDewdropUnavailable: (String) -> Void = { _ in }
+    var onAfterglowExtractTodos: (ChatTopBarAfterglowCandidate) -> Void = { _ in }
+    var onAfterglowSaveMemory: (ChatTopBarAfterglowCandidate) -> Void = { _ in }
     var onExpandWhisperToChat: (ChatTopBarWhisperCandidate) -> Void = { _ in }
     var onAddWhisperToTodo: (ChatTopBarWhisperCandidate) -> Void = { _ in }
     var onDismissWhisper: (ChatTopBarWhisperCandidate) -> Void = { _ in }
@@ -99,6 +125,7 @@ struct ChatTopBarView: View {
     @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
     @State private var pressedPresentation: ChatIslandPresentation?
     @State var panel: ChatTopBarPanel? = nil
+    @State private var requestedDewdrop: ChatTopBarDewdropKind?
     @State var arrivalState = ChatTopBarArrivalState()
     @State private var pressedAnnouncementID: String?
     @State private var islandScale: CGFloat = 1
@@ -145,7 +172,11 @@ struct ChatTopBarView: View {
 
     private var dockState: ChatTopBarDockState {
         let dismissed = dynamicDockContext?.topBarDynamicSignals.dismissedIDs ?? dismissedDockIDs
-        return .resolve(signals: resolvedDockSignals, dismissedIDs: dismissed)
+        return .resolve(
+            signals: resolvedDockSignals,
+            dismissedIDs: dismissed,
+            suppressAfterglow: panel?.blocksAfterglowCue == true
+        )
     }
 
     var body: some View {
@@ -166,12 +197,24 @@ struct ChatTopBarView: View {
                 chrome(includesToolbar: true)
             }
         }
-        .onChange(of: panel, initial: true) { _, panel in
+        .onChange(of: panel, initial: true) { oldPanel, panel in
             tapRegions.isPanelOpen = panel != nil
             if !tapRegions.isPanelOpen { tapRegions.panel = .null }
+            if panel != nil { requestedDewdrop = nil }
+            if oldPanel?.transientSignalID != panel?.transientSignalID {
+                if let closedID = oldPanel?.transientSignalID { onDismissDynamicDock(closedID) }
+                if let openedID = panel?.transientSignalID {
+                    dynamicDockContext?.topBarDynamicSignals.keepOpenedCardVisible(id: openedID)
+                }
+            }
+        }
+        .task(id: requestedDewdrop) {
+            guard let requestedDewdrop else { return }
+            await openDewdropCard(requestedDewdrop)
         }
         .onChange(of: arrivalInput, initial: true) { old, input in
             if old.conversationID != input.conversationID {
+                requestedDewdrop = nil
                 panel = nil
                 resetArrivalMotion()
                 pressedPresentation = nil
@@ -237,6 +280,8 @@ struct ChatTopBarView: View {
             panel = nil
         }
         .onDisappear {
+            requestedDewdrop = nil
+            if panel?.dockSignalID != nil { panel = nil }
             resetArrivalMotion()
             arrivalState.arrival = nil
             arrivalState.announcement = nil
@@ -255,10 +300,7 @@ struct ChatTopBarView: View {
         }
         .onChange(of: dynamicDockContext == nil ? dockState.dismissID : nil) { _, newID in
             guard dynamicDockContext == nil else { return }
-            if newID == nil { tapRegions.dock = .null }
-            if panel == .approval || panel == .continuity || panel == .whisper {
-                panel = nil
-            }
+            handleDockSignalChange(newID)
         }
     }
 
@@ -294,12 +336,12 @@ struct ChatTopBarView: View {
                     isModalSheetPresented: isUnderlyingSheetPresented || isModalSheetPresented,
                     onTapState: tapDock(state:),
                     onDismissState: handleDismissDock(dismissID:state:),
+                    onSignalChange: handleDockSignalChange,
                     onNewConversation: onNewConversation,
                     loadPreview: loadPreview,
                     previewRevision: previewRevision,
                     onOpenShelf: { panel = .shelf },
-                    onExportConversation: onExportConversation,
-                    onPasteClipboard: onPasteClipboardDewdrop
+                    onExportConversation: onExportConversation
                 )
             } else {
                 ChatTopBarTrailingDock(
@@ -310,8 +352,7 @@ struct ChatTopBarView: View {
                     loadPreview: loadPreview,
                     previewRevision: previewRevision,
                     onOpenShelf: { panel = .shelf },
-                    onExportConversation: onExportConversation,
-                    onPasteClipboard: onPasteClipboardDewdrop
+                    onExportConversation: onExportConversation
                 )
                 .onGeometryChange(for: CGRect.self) {
                     ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
@@ -357,9 +398,10 @@ struct ChatTopBarView: View {
                         .padding(.trailing, (44 - ChatTopBarLayout.toolbarButtonDiameter) / 2)
                         .padding(.top, ChatTopBarLayout.controlsHeight + 8)
                         .transition(panelTransition(anchor: .topTrailing))
-                } else if panel == .approval || panel == .continuity || panel == .whisper {
+                } else if let panel, panel.dockSignalID != nil {
+                    let maxCardWidth: CGFloat = if case .approval = panel { 344 } else { 316 }
                     panelChrome(contextualFloatingPanel)
-                        .frame(width: min(344, width - (44 - ChatTopBarLayout.toolbarButtonDiameter)))
+                        .frame(width: min(maxCardWidth, width - (44 - ChatTopBarLayout.toolbarButtonDiameter)))
                         .padding(.trailing, (44 - ChatTopBarLayout.toolbarButtonDiameter) / 2)
                         .padding(.top, ChatTopBarLayout.controlsHeight + 8)
                         .transition(panelTransition(anchor: .topTrailing))
@@ -651,18 +693,14 @@ struct ChatTopBarView: View {
         switch panel {
         case .approval:
             inPlaceApprovalFloatingCard
-        case .continuity:
-            if case let .crossDeviceContinuity(candidate) = dockState {
-                continuityPreviewFloatingCard(candidate)
-            } else {
-                EmptyView()
-            }
-        case .whisper:
-            if case let .whisper(candidate) = dockState {
-                whisperFloatingCard(candidate)
-            } else {
-                EmptyView()
-            }
+        case .continuity(let candidate):
+            continuityPreviewFloatingCard(candidate)
+        case .whisper(let candidate):
+            whisperFloatingCard(candidate)
+        case .dewdrop(let card):
+            dewdropFloatingCard(card)
+        case .afterglow(let candidate):
+            afterglowFloatingCard(candidate)
         default:
             EmptyView()
         }
@@ -693,21 +731,16 @@ struct ChatTopBarView: View {
         .accessibilityIdentifier("topbar-approval-floating-card")
     }
 
-    private func continuityPreviewFloatingCard(_ candidate: ChatTopBarContinuityCandidate) -> some View {
+    private func dewdropFloatingCard(_ card: ChatTopBarDewdropCardContent) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: candidate.deviceSymbolName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AmberTheme.foreground)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(candidate.sourceDeviceName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(AmberTheme.muted)
-                    Text(candidate.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(AmberTheme.foreground)
-                        .lineLimit(1)
-                }
+                Image(systemName: card.intent.symbolName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AmberTheme.muted)
+                Text(card.intent.categoryLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AmberTheme.muted)
+                    .lineLimit(1)
                 Spacer(minLength: 4)
                 Button {
                     panel = nil
@@ -718,29 +751,136 @@ struct ChatTopBarView: View {
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
             }
-            Text(candidate.whatJustHappened)
+
+            HStack(alignment: .center, spacing: 10) {
+                if let data = card.screenshotPreviewData {
+                    DewdropDownsampledThumbnail(data: data, pointSize: 44)
+                }
+                Text(card.previewText)
+                    .font(.footnote)
+                    .foregroundStyle(AmberTheme.foreground.opacity(0.9))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                Button(card.intent.primaryActionTitle) {
+                    panel = nil
+                    onApplyDewdropAction(card, true)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(AmberTheme.accent)
+                .controlSize(.small)
+
+                Button(card.intent.secondaryActionTitle) {
+                    panel = nil
+                    onApplyDewdropAction(card, false)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(14)
+        .accessibilityIdentifier("topbar-dewdrop-floating-card")
+    }
+
+    private func afterglowFloatingCard(_ candidate: ChatTopBarAfterglowCandidate) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "bookmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AmberTheme.muted)
+                Text(candidate.isSubAgentReport ? "刚收到归队报告" : "顺手收下刚才的要点")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AmberTheme.muted)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    panel = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AmberTheme.muted)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+
+            Text(candidate.previewSummary)
                 .font(.footnote)
                 .foregroundStyle(AmberTheme.foreground.opacity(0.88))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button("提炼待办") {
+                    panel = nil
+                    onAfterglowExtractTodos(candidate)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(AmberTheme.accent)
+                .controlSize(.small)
+
+                Button("记入记忆") {
+                    panel = nil
+                    onAfterglowSaveMemory(candidate)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(14)
+        .accessibilityIdentifier("topbar-afterglow-floating-card")
+    }
+
+    private func continuityPreviewFloatingCard(_ candidate: ChatTopBarContinuityCandidate) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: candidate.deviceSymbolName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AmberTheme.muted)
+                Text(candidate.sourceDeviceName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AmberTheme.muted)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    panel = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AmberTheme.muted)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+            }
+
+            Text(ChatTopBarDynamicSignalController.continuityHumanSentence(for: candidate))
+                .font(.subheadline)
+                .foregroundStyle(AmberTheme.foreground.opacity(0.92))
+                .lineSpacing(2)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
-            let metaTags: [String] = [
-                candidate.artifactCount > 0 ? "\(candidate.artifactCount) 份产物" : nil,
-                candidate.memoryCount > 0 ? "\(candidate.memoryCount) 条记忆" : nil,
-                candidate.toolCount > 0 ? "\(candidate.toolCount) 条工具记录" : nil,
-                candidate.isRemoteRunning ? "他端执行中" : nil
-            ].compactMap { $0 }
-            if !metaTags.isEmpty {
-                Text(metaTags.joined(separator: " · "))
-                    .font(.caption2)
-                    .foregroundStyle(AmberTheme.muted)
-            }
+
             HStack(spacing: 8) {
-                Button("一键接续") {
+                Button("接着聊") {
                     panel = nil
                     onAcceptContinuity(candidate)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
                 .tint(AmberTheme.accent)
                 .controlSize(.small)
 
@@ -750,9 +890,10 @@ struct ChatTopBarView: View {
                         onOpenRemoteScreenPeek(candidate.sourceDeviceId)
                     }
                     .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
                     .controlSize(.small)
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
         }
         .padding(14)
@@ -760,15 +901,19 @@ struct ChatTopBarView: View {
     }
 
     private func whisperFloatingCard(_ candidate: ChatTopBarWhisperCandidate) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let agentName = AgentSoulStore.shared.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = agentName.isEmpty ? "Amber" : agentName
+        let sourceNote = candidate.sourceLabel.contains(resolvedName)
+            ? candidate.sourceLabel
+            : "\(resolvedName) · \(candidate.sourceLabel)"
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: "sparkle")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AmberTheme.accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(candidate.sourceLabel)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(AmberTheme.accent)
+                WhisperPersonaAvatarBadge(size: 24)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(sourceNote)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(AmberTheme.muted)
+                        .lineLimit(1)
                     Text(candidate.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(AmberTheme.foreground)
@@ -784,18 +929,21 @@ struct ChatTopBarView: View {
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
             }
             Text(candidate.summary)
                 .font(.footnote)
-                .foregroundStyle(AmberTheme.foreground.opacity(0.88))
+                .foregroundStyle(AmberTheme.foreground.opacity(0.9))
+                .lineSpacing(2)
                 .lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Button("展开聊") {
+                Button("顺嘴接一句") {
                     panel = nil
                     onExpandWhisperToChat(candidate)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
                 .tint(AmberTheme.accent)
                 .controlSize(.small)
 
@@ -804,6 +952,7 @@ struct ChatTopBarView: View {
                     onAddWhisperToTodo(candidate)
                 }
                 .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
                 .controlSize(.small)
 
                 Button("知道了") {
@@ -813,7 +962,7 @@ struct ChatTopBarView: View {
                 .buttonStyle(.plain)
                 .font(.footnote)
                 .foregroundStyle(AmberTheme.muted)
-                Spacer()
+                Spacer(minLength: 0)
             }
         }
         .padding(14)
@@ -880,7 +1029,17 @@ struct ChatTopBarView: View {
             onDismissWhisper(candidate)
         }
         onDismissDynamicDock(dismissID)
-        if panel == .approval || panel == .continuity || panel == .whisper || panel == .notices {
+        if panel?.dockSignalID == dismissID || panel == .notices {
+            panel = nil
+        }
+    }
+
+    private func handleDockSignalChange(_ newID: String?) {
+        if newID == nil { tapRegions.dock = .null }
+        if let requestedDewdrop, requestedDewdrop.dismissID != newID {
+            self.requestedDewdrop = nil
+        }
+        if let openedID = panel?.dockSignalID, openedID != newID {
             panel = nil
         }
     }
@@ -889,9 +1048,9 @@ struct ChatTopBarView: View {
         switch state {
         case .hidden:
             panel = nil
-        case .approval(_, _, let isCrossDevice, let notice):
+        case .approval(let id, _, let isCrossDevice, let notice):
             if isCrossDevice {
-                panel = (panel == .approval) ? nil : .approval
+                panel = panel?.dockSignalID == id ? nil : .approval(id: id)
             } else if notice != nil {
                 panel = (panel == .notices) ? nil : .notices
             } else {
@@ -904,19 +1063,67 @@ struct ChatTopBarView: View {
         case .retry:
             panel = nil
             onTriggerFallbackRetry()
-        case .crossDeviceContinuity:
-            panel = (panel == .continuity) ? nil : .continuity
-        case .dewdrop(.screenshot):
-            panel = nil
-            onImportScreenshotDewdrop()
-        case .dewdrop(.clipboard):
-            // Handled directly by native no-prompt PasteButton
-            break
-        case .whisper:
-            panel = (panel == .whisper) ? nil : .whisper
+        case .crossDeviceContinuity(let candidate):
+            panel = panel?.dockSignalID == candidate.id ? nil : .continuity(candidate)
+        case .dewdrop(let kind):
+            if panel?.dockSignalID == kind.dismissID {
+                panel = nil
+            } else {
+                panel = nil
+                requestedDewdrop = kind
+            }
+        case .whisper(let candidate):
+            panel = panel?.dockSignalID == candidate.id ? nil : .whisper(candidate)
+        case .afterglow(let candidate):
+            panel = panel?.dockSignalID == candidate.id ? nil : .afterglow(candidate)
         case .offscreenArtifact(let artifact):
             panel = nil
             onOpenOffscreenArtifact(artifact)
+        }
+    }
+
+    private func canOpenDewdrop(_ kind: ChatTopBarDewdropKind) -> Bool {
+        !Task.isCancelled && requestedDewdrop == kind && panel == nil
+            && UIApplication.shared.applicationState == .active && dockState == .dewdrop(kind)
+    }
+
+    private func openDewdropCard(_ kind: ChatTopBarDewdropKind) async {
+        defer {
+            if !Task.isCancelled, requestedDewdrop == kind { requestedDewdrop = nil }
+        }
+        guard canOpenDewdrop(kind) else { return }
+
+        switch kind {
+        case .screenshot:
+            let captured = await ChatTopBarDynamicSignalController.fetchLatestScreenshotImageIfAuthorized()
+            guard canOpenDewdrop(kind) else { return }
+            if let captured {
+                panel = .dewdrop(ChatTopBarDynamicSignalController.makeScreenshotDewdropCard(
+                    dismissID: kind.dismissID,
+                    dataUrl: captured.dataUrl,
+                    previewData: captured.previewData
+                ))
+            } else {
+                onImportScreenshotDewdrop()
+            }
+        case .clipboard(let changeCount, let isURL):
+            let pasteboard = UIPasteboard.general
+            guard pasteboard.changeCount == changeCount else {
+                onDismissDynamicDock(kind.dismissID)
+                onDewdropUnavailable("剪贴板内容已更新，可在输入框粘贴。")
+                return
+            }
+            let strings = isURL ? (pasteboard.urls ?? []).map(\.absoluteString) : pasteboard.strings ?? []
+            guard canOpenDewdrop(kind) else { return }
+            guard pasteboard.changeCount == changeCount,
+                  let card = ChatTopBarDynamicSignalController.makeClipboardDewdropCard(
+                    dismissID: kind.dismissID, strings: strings, hintedIsURL: isURL
+                  ) else {
+                onDismissDynamicDock(kind.dismissID)
+                onDewdropUnavailable("暂时读不到剪贴板，可在输入框粘贴。")
+                return
+            }
+            panel = .dewdrop(card)
         }
     }
 
@@ -1001,31 +1208,32 @@ private struct ChatTopBarTrailingDockLeaf: View {
     let isModalSheetPresented: Bool
     let onTapState: (ChatTopBarDockState) -> Void
     let onDismissState: (String, ChatTopBarDockState) -> Void
+    let onSignalChange: (String?) -> Void
     let onNewConversation: () -> Void
     let loadPreview: (String) async -> String?
     let previewRevision: (String) -> String?
     let onOpenShelf: () -> Void
     let onExportConversation: (IOSConversationExportFormat) -> Void
-    let onPasteClipboard: ([String]) -> Void
 
     var body: some View {
         let signals = ChatView.resolveTopBarDockSignals(context: context)
         let state = ChatTopBarDockState.resolve(
             signals: signals,
-            dismissedIDs: context.topBarDynamicSignals.dismissedIDs
+            dismissedIDs: context.topBarDynamicSignals.dismissedIDs,
+            suppressAfterglow: panel?.blocksAfterglowCue == true
         )
         let isInputEmpty = context.viewModel.inputText.isEmpty
 
         ChatTopBarTrailingDock(
             state: state,
+            dewdropExpiresAt: context.topBarDynamicSignals.activeDewdropExpiresAt,
             onTap: { onTapState(state) },
             onDismiss: { onDismissState($0, state) },
             onNewConversation: onNewConversation,
             loadPreview: loadPreview,
             previewRevision: previewRevision,
             onOpenShelf: onOpenShelf,
-            onExportConversation: onExportConversation,
-            onPasteClipboard: onPasteClipboard
+            onExportConversation: onExportConversation
         )
         .onGeometryChange(for: CGRect.self) {
             ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
@@ -1038,13 +1246,78 @@ private struct ChatTopBarTrailingDockLeaf: View {
             tapRegions.dock = rect
         }
         .onChange(of: state.dismissID) { _, newID in
-            if newID == nil { tapRegions.dock = .null }
-            if panel == .approval || panel == .continuity || panel == .whisper {
-                panel = nil
-            }
+            onSignalChange(newID)
         }
         .onChange(of: isInputEmpty) { _, isEmpty in
             context.topBarDynamicSignals.noteUserTypingChanged(isTyping: !isEmpty)
+        }
+    }
+}
+
+/// Lightweight static persona avatar badge for the "活人小纸条" whisper card (zero timers / animation overhead).
+private struct WhisperPersonaAvatarBadge: View {
+    var size: CGFloat = 24
+
+    var body: some View {
+        let store = AmberPersonaStore.shared
+        let customImage = store.resolvedMotionSlot(for: .idle)?.thumbnail
+            ?? store.customAvatarImage ?? store.frames(for: .idle).first
+        Group {
+            if store.preset == .customPortrait, let customImage {
+                Image(uiImage: customImage)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                AmberAgentPersonaCanvasView(
+                    preset: store.preset,
+                    mood: .idle,
+                    frame: 0,
+                    accentColor: AmberTheme.accent
+                )
+                .background(AmberTheme.surface2)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay {
+            Circle()
+                .strokeBorder(AmberTheme.border.opacity(0.45), lineWidth: 0.5)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct DewdropDownsampledThumbnail: View {
+    let data: Data
+    let pointSize: CGFloat
+
+    @Environment(\.displayScale) private var displayScale
+    @State private var image: UIImage?
+
+    var body: some View {
+        let maxPixels = max(64, Int(ceil(pointSize * max(displayScale, 1))))
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Color.clear
+            }
+        }
+        .frame(width: pointSize, height: pointSize)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(AmberTheme.border.opacity(0.4), lineWidth: 0.5)
+        }
+        .task(id: "\(data.count)|\(data.hashValue)|\(maxPixels)") {
+            let decoded = await Task.detached(priority: .userInitiated) {
+                ChatImageEncoder.downsampledImage(from: data, maxPixelSize: maxPixels)
+                    ?? UIImage(data: data)
+            }.value
+            guard !Task.isCancelled else { return }
+            image = decoded
         }
     }
 }

@@ -158,8 +158,12 @@ actor IOSJsCellRegistry {
     static let maxStoreValueBytes = 64 * 1024
     static let maxStoreTotalBytes = 1024 * 1024
 
+    static let maxCachedSessions = 5
+
     private let directory: URL
     private var sessions: [String: IOSJsSessionState] = [:]
+    private var sessionLRUOrder: [String] = []
+    private var unsavedSessions: Set<String> = []
     /// Waiters blocked on a Running cell, keyed by cellId. Resumed exactly
     /// once either by the cell's terminal transition or by their own timeout.
     private var waitersByCell: [String: [(UUID, CheckedContinuation<IOSJsCellWaitOutcome, Never>)]] = [:]
@@ -486,10 +490,46 @@ actor IOSJsCellRegistry {
     /// First touch of a session loads the sidecar and sweeps it (Running →
     /// interrupted). In-memory state is authoritative afterwards.
     private func sessionState(_ sessionKey: String) -> IOSJsSessionState {
-        if let state = sessions[sessionKey] { return state }
+        if let state = sessions[sessionKey] {
+            touchSessionLRU(sessionKey)
+            return state
+        }
         let loaded = loadFromDisk(sessionKey)
         sessions[sessionKey] = loaded
+        touchSessionLRU(sessionKey)
+        evictIdleSessionsIfNeeded(preserving: sessionKey)
         return loaded
+    }
+
+    func clearMemoryCache() {
+        let evictable = sessionLRUOrder.filter { key in
+            guard !unsavedSessions.contains(key) else { return false }
+            guard let state = sessions[key] else { return true }
+            return !state.cells.contains(where: { $0.status == .running })
+        }
+        for key in evictable {
+            sessions.removeValue(forKey: key)
+            sessionLRUOrder.removeAll { $0 == key }
+        }
+    }
+
+    private func touchSessionLRU(_ sessionKey: String) {
+        if let idx = sessionLRUOrder.firstIndex(of: sessionKey) {
+            sessionLRUOrder.remove(at: idx)
+        }
+        sessionLRUOrder.append(sessionKey)
+    }
+
+    private func evictIdleSessionsIfNeeded(preserving activeKey: String) {
+        while sessionLRUOrder.count > Self.maxCachedSessions {
+            guard let victimKey = sessionLRUOrder.first(where: { key in
+                guard key != activeKey, !unsavedSessions.contains(key) else { return false }
+                guard let state = sessions[key] else { return true }
+                return !state.cells.contains(where: { $0.status == .running })
+            }) else { break }
+            sessionLRUOrder.removeAll { $0 == victimKey }
+            sessions.removeValue(forKey: victimKey)
+        }
     }
 
     private func loadFromDisk(_ sessionKey: String) -> IOSJsSessionState {
@@ -517,18 +557,21 @@ actor IOSJsCellRegistry {
     /// the file (zero trace, mirroring the steer-queue sidecar precedent).
     private func persist(_ state: IOSJsSessionState, sessionKey: String) {
         let url = sessionFileURL(sessionKey)
-        if state.cells.isEmpty && state.storeVersions.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-            return
-        }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(state)
-            try data.write(to: url, options: .atomic)
+            if state.cells.isEmpty && state.storeVersions.isEmpty {
+                if FileManager.default.fileExists(atPath: url.path) {
+                    try FileManager.default.removeItem(at: url)
+                }
+            } else {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let data = try JSONEncoder().encode(state)
+                try data.write(to: url, options: .atomic)
+            }
+            unsavedSessions.remove(sessionKey)
         } catch {
             // Persistence failure must not corrupt the in-memory truth; the
-            // next mutation retries. A lost sidecar write only degrades
-            // cold-start fidelity (cells sweep as interrupted at worst).
+            // next mutation retries. Keep this session resident until then.
+            unsavedSessions.insert(sessionKey)
         }
     }
 }

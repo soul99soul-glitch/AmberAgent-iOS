@@ -159,18 +159,19 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
 
     private func makeSubAgentResultItem(from entry: NativeTimelineEntry) -> ChatSubAgentResultItem? {
         guard let message = entry.message else { return nil }
-        let sender = IosMailboxMessageBridge.shared.sender(message: message) ?? "subagent"
+        let sender = entry.mailboxSender ?? IosMailboxMessageBridge.shared.sender(message: message) ?? "subagent"
         let parts = Array(message.parts)
         let body = parts.enumerated().compactMap { partIndex, part -> String? in
             guard let textPart = part as? UIMessagePart.Text else { return nil }
-            let text = entry.displayTexts[partIndex] ?? textPart.text
+            let text = entry.displayTexts[partIndex] ?? IOSSubAgentOutputProjection.userFacingMailboxDisplayText(part: textPart)
             return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
         }.joined(separator: "\n\n")
         return ChatSubAgentResultItem(
             id: entry.id,
             sender: sender,
-            nickname: IOSSubAgentOutputProjection.mailboxPixelNickname(in: message),
-            displayText: body
+            nickname: entry.mailboxPixelNickname,
+            displayText: body,
+            reportReference: entry.mailboxReportReference
         )
     }
 

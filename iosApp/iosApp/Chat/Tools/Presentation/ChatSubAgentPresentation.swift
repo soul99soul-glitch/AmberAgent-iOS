@@ -5,7 +5,7 @@ import Shared
 struct ChatSubAgentResolvedIdentity: Equatable, Sendable {
     let displayName: String
     let avatarIdentity: String
-    /// Original English/slug identifier preserved only for detail-sheet diagnostics.
+    /// Original identifier retained separately from the user-facing name.
     let debugIdentifier: String?
 }
 
@@ -273,10 +273,15 @@ struct ChatSubAgentPixelAvatar: View {
     var isRunning: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var shouldAnimate: Bool {
+        isRunning && !reduceMotion && scenePhase != .background
+    }
 
     var body: some View {
         Group {
-            if isRunning, !reduceMotion {
+            if shouldAnimate {
                 TimelineView(.periodic(from: .now, by: frameInterval)) { context in
                     sprite(step: step(at: context.date))
                 }
@@ -302,16 +307,12 @@ struct ChatSubAgentPixelAvatar: View {
 
     @ViewBuilder
     private func sprite(step: Int) -> some View {
+        let spriteIndex = ChatSubAgentPixelSpriteLibrary.spriteIndex(for: identity)
         ZStack {
             RoundedRectangle(cornerRadius: max(4, size * 0.24), style: .continuous)
                 .fill(ChatSubAgentPixelSpriteLibrary.background(for: identity))
-            ForEach(ChatSubAgentPixelSpriteLibrary.animatedLayers(
-                forSprite: ChatSubAgentPixelSpriteLibrary.spriteIndex(for: identity),
-                identity: identity,
-                step: step
-            )) { layer in
-                HomePixelSitShape(bits: layer.bits)
-                    .fill(layer.color)
+            ForEach(ChatSubAgentPixelSpriteLibrary.animatedLayers(forSprite: spriteIndex, identity: identity, step: step)) { layer in
+                layer.fill(layer.color)
             }
             .padding(size * 0.10)
         }

@@ -514,12 +514,10 @@ final class ChatRunKernelAdapter {
                         await MainActor.run {
                             guard !self.isStoppedByHost,
                                   self.durabilityFailureMessage == nil,
-                                  seq >= self.lastAppliedSnapshotSeq else { return }
+                                  seq > self.lastAppliedSnapshotSeq else { return }
                             self.lastAppliedSnapshotSeq = seq
-                            if self.working != box.value {
-                                self.working = box.value
-                                self.callbacks.onMessagesUpdated(box.value)
-                            }
+                            self.working = box.value
+                            self.callbacks.onMessagesUpdated(box.value)
                         }
                     },
                     onMessagesUpdated: { [weak self] messages in

@@ -813,10 +813,16 @@ struct ContextCompactTimelineMarker: View {
 
 struct TypingDots: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
+
+    private var isPaused: Bool {
+        reduceMotion || scenePhase != .active || isUnderlyingSheetPresented
+    }
 
     var body: some View {
         Group {
-            if reduceMotion {
+            if isPaused {
                 dots(at: Date(timeIntervalSinceReferenceDate: 0))
             } else {
                 TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in

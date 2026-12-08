@@ -585,7 +585,7 @@ final class IOSOrchestrationControlCommands {
                 displayMessages: $0
             )
         } ?? finalMessages
-        let text = Self.lastAssistantText(runMessages)
+        let text = IOSSubAgentOutputProjection.restoringDSMLReportText(Self.lastAssistantText(runMessages))
         let configuration = IOSOrchestrationConfigurationCodec.orchestrationConfiguration(from: finalMessages)
             ?? displayBaseline.flatMap { IOSOrchestrationConfigurationCodec.orchestrationConfiguration(from: $0) }
         let deliverableHint = configuration?.deliverableHint

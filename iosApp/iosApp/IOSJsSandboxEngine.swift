@@ -229,7 +229,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
         case .timedOut(let ms):
             object = ["error": "exec timed out after \(ms) ms"]
         }
-        let payload = (try? JSONSerialization.data(withJSONObject: object))
+        let payload = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
             .map { String(data: $0, encoding: .utf8) ?? "" }
             ?? #"{"error":"exec payload serialization failed"}"#
         let limit = max(maxOutputChars, 1)
@@ -238,6 +238,53 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
     }
 
     // MARK: - Evaluation (runs on the evaluation's own serial queue)
+
+    #if DEBUG
+    /// Test hook invoked right after creating the per-evaluation `JSContext` and `JSVirtualMachine`
+    /// so regression tests can verify both objects deallocate cleanly after `evaluate` returns.
+    nonisolated(unsafe) static var onContextCreatedForTesting: ((JSContext, JSVirtualMachine) -> Void)?
+    #endif
+
+    /// Clearable host bridge holder so JS closures (including non-configurable `jev`) drop
+    /// every native host reference immediately when `runEvaluation` exits.
+    private final class EvaluationBridgeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _logs: IOSJsLogCollector?
+        private var _tools: IOSJsSandboxTools?
+        private var _store: IOSJsSandboxStore?
+        private var _jev: IOSJsSandboxJev?
+        private var _gate: IOSJsNestedToolsGate?
+
+        init(
+            logs: IOSJsLogCollector,
+            tools: IOSJsSandboxTools?,
+            store: IOSJsSandboxStore?,
+            jev: IOSJsSandboxJev?,
+            gate: IOSJsNestedToolsGate?
+        ) {
+            self._logs = logs
+            self._tools = tools
+            self._store = store
+            self._jev = jev
+            self._gate = gate
+        }
+
+        var logs: IOSJsLogCollector? { lock.withLock { _logs } }
+        var tools: IOSJsSandboxTools? { lock.withLock { _tools } }
+        var store: IOSJsSandboxStore? { lock.withLock { _store } }
+        var jev: IOSJsSandboxJev? { lock.withLock { _jev } }
+        var gate: IOSJsNestedToolsGate? { lock.withLock { _gate } }
+
+        func clear() {
+            lock.withLock {
+                _logs = nil
+                _tools = nil
+                _store = nil
+                _jev = nil
+                _gate = nil
+            }
+        }
+    }
 
     private static func runEvaluation(
         code: String,
@@ -248,90 +295,84 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
         restrictedPluginMode: Bool = false,
         gate: IOSJsNestedToolsGate? = nil
     ) -> IOSJsSandboxResult {
-        let virtualMachine = JSVirtualMachine()
-        let context = JSContext(virtualMachine: virtualMachine)
-        guard let context else {
-            return .failure(message: "could not create JavaScriptCore context")
-        }
-
-        let logs = IOSJsLogCollector(maxCharacters: max(maxOutputChars, 1))
-
-        // Native sink for the JS console shim: `__amberConsoleSink(level, text)`.
-        // Runs synchronously on this queue while evaluateScript executes.
-        let sink: @convention(block) (JSValue, JSValue) -> Void = { levelValue, textValue in
-            let level = levelValue.toString() ?? "LOG"
-            let text = textValue.toString() ?? ""
-            logs.append("[\(level)] \(text)")
-        }
-        context.setObject(sink, forKeyedSubscript: "__amberConsoleSink" as NSString)
-
-        // Install a minimal console (log/info/warn/error) as a JS shim so
-        // multi-argument calls join like Android's QuickJS console. The sink is
-        // captured into the shim's closure before the global is removed. The
-        // pristine JSON.stringify is captured too — user code that overwrites
-        // the global later must not tamper with console formatting or the
-        // result serialization below.
-        context.evaluateScript("""
-        (function () {
-          const sink = globalThis.__amberConsoleSink;
-          const stringify = JSON.stringify;
-          const join = (args) => Array.from(args)
-            .map((a) => (a !== null && typeof a === 'object') ? stringify(a) : String(a))
-            .join(' ');
-          const make = (level) => function () { sink(level, join(arguments)); };
-          globalThis.console = { log: make('LOG'), info: make('INFO'), warn: make('WARN'), error: make('ERROR') };
-        })();
-        delete globalThis.__amberConsoleSink;
-        """)
-
-        // P3-b: nested tools bridge. Injected after the console shim (both use
-        // the same pristine-stringify discipline) and before the user script.
-        // The whitelist is a plain JS array; only whitelisted names get a
-        // function on `tools`. Each function serializes its argument with the
-        // pristine stringify, calls the native sync bridge, and hands the host
-        // output text back to JS as a parsed object when it is valid JSON and
-        // as a plain string otherwise. The per-evaluation gate closes on
-        // abandon (P3-c): post-yield nested calls fail honestly.
-        if let tools {
-            installNestedTools(tools, gate: gate, into: context)
-            // `parallel()` is an interactive-exec convenience; installed plugin
-            // scripts keep their reviewed sequential host-call contract.
-            if !restrictedPluginMode {
-                installParallel(tools, gate: gate, into: context)
+        autoreleasepool {
+            guard let virtualMachine = JSVirtualMachine(),
+                  let context = JSContext(virtualMachine: virtualMachine) else {
+                return .failure(message: "could not create JavaScriptCore context")
             }
-        }
+            #if DEBUG
+            onContextCreatedForTesting?(context, virtualMachine)
+            #endif
 
-        if let jev {
-            installJev(jev, gate: gate, into: context)
-        }
+            let logs = IOSJsLogCollector(maxCharacters: max(maxOutputChars, 1))
+            let bridgeBox = EvaluationBridgeBox(
+                logs: logs,
+                tools: tools,
+                store: store,
+                jev: jev,
+                gate: gate
+            )
+            defer { bridgeBox.clear() }
 
-        // P3-c: session-scoped store/load globals (JSON-serializable values,
-        // shared by all cells of the conversation, persisted by the registry).
-        if let store {
-            installStoreGlobals(store, into: context)
-        }
+            // Native sink for the JS console shim: `__amberConsoleSink(level, text)`.
+            // Runs synchronously on this queue while evaluateScript executes.
+            let sink: @convention(block) (JSValue, JSValue) -> Void = { levelValue, textValue in
+                let level = levelValue.toString() ?? "LOG"
+                let text = textValue.toString() ?? ""
+                bridgeBox.logs?.append("[\(level)] \(text)")
+            }
+            context.setObject(sink, forKeyedSubscript: "__amberConsoleSink" as NSString)
 
-        // Installed plugin scripts are declarative package members, not an
-        // interactive REPL. Dynamic source construction adds no capability
-        // and makes review/signature provenance harder to reason about, so
-        // hide its direct globals. Security still rests on the fresh JSC VM
-        // and the capability-checked host bridge, not on this convenience
-        // restriction (constructors remain JavaScript language intrinsics).
-        if restrictedPluginMode {
-            context.evaluateScript("globalThis.eval = undefined; globalThis.Function = undefined;")
-        }
+            // Install a minimal console (log/info/warn/error) as a JS shim so
+            // multi-argument calls join like Android's QuickJS console. The sink is
+            // captured into the shim's closure before the global is removed. The
+            // pristine JSON.stringify is captured too — user code that overwrites
+            // the global later must not tamper with console formatting or the
+            // result serialization below.
+            context.evaluateScript("""
+            (function () {
+              const sink = globalThis.__amberConsoleSink;
+              const stringify = JSON.stringify;
+              const join = (args) => Array.from(args)
+                .map((a) => (a !== null && typeof a === 'object') ? stringify(a) : String(a))
+                .join(' ');
+              const make = (level) => function () { sink(level, join(arguments)); };
+              globalThis.console = { log: make('LOG'), info: make('INFO'), warn: make('WARN'), error: make('ERROR') };
+            })();
+            delete globalThis.__amberConsoleSink;
+            """)
 
-        // A shim failure must not be mistaken for the user script's exception.
-        context.exception = nil
+            if let tools {
+                installNestedTools(tools, bridgeBox: bridgeBox, into: context)
+                if !restrictedPluginMode {
+                    installParallel(bridgeBox: bridgeBox, into: context)
+                }
+            }
 
-        let pristineStringify = context.globalObject
-            .objectForKeyedSubscript("JSON")?
-            .objectForKeyedSubscript("stringify")
-        let value = context.evaluateScript(code)
-        if let exception = context.exception {
-            return .failure(message: exception.toString() ?? "unknown script error")
+            if jev != nil {
+                installJev(bridgeBox: bridgeBox, into: context)
+            }
+
+            if store != nil {
+                installStoreGlobals(bridgeBox: bridgeBox, into: context)
+            }
+
+            if restrictedPluginMode {
+                context.evaluateScript("globalThis.eval = undefined; globalThis.Function = undefined;")
+            }
+
+            // A shim failure must not be mistaken for the user script's exception.
+            context.exception = nil
+
+            let pristineStringify = context.globalObject
+                .objectForKeyedSubscript("JSON")?
+                .objectForKeyedSubscript("stringify")
+            let value = context.evaluateScript(code)
+            if let exception = context.exception {
+                return .failure(message: exception.toString() ?? "unknown script error")
+            }
+            return .success(result: Self.jsonify(value, stringify: pristineStringify), logs: logs.snapshot())
         }
-        return .success(result: Self.jsonify(value, stringify: pristineStringify), logs: logs.snapshot())
     }
 
     /// P3-b: installs the `tools` global for one evaluation.
@@ -354,7 +395,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
     ///   evaluation). The context is dropped and never reused.
     private static func installNestedTools(
         _ tools: IOSJsSandboxTools,
-        gate: IOSJsNestedToolsGate?,
+        bridgeBox: EvaluationBridgeBox,
         into context: JSContext
     ) {
         context.setObject(
@@ -369,28 +410,20 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             tools.toolSchemas as NSDictionary,
             forKeyedSubscript: "__amberToolSchemas" as NSString
         )
-        let nestedCall: @convention(block) (JSValue, JSValue) -> JSValue = { nameValue, argsJSONValue in
+        let nestedCall: @convention(block) (JSValue, JSValue) -> JSValue? = { nameValue, argsJSONValue in
+            guard let currentContext = JSContext.current() else { return nil }
             let name = nameValue.toString() ?? ""
             let argumentsJSON = argsJSONValue.toString() ?? "{}"
-            // P3-c: the caller abandoned this evaluation (timeout yield or
-            // cancel) — the script keeps running but its host execution
-            // context is no longer valid, so nested calls fail honestly.
-            guard gate?.isOpen ?? true else {
-                context.exception = context.objectForKeyedSubscript("Error")
+            guard let tools = bridgeBox.tools, bridgeBox.gate?.isOpen ?? true else {
+                currentContext.exception = currentContext.objectForKeyedSubscript("Error")
                     .call(withArguments: ["tool not available in exec: nested tools unavailable after the exec call yielded or was abandoned"])
-                return JSValue(undefinedIn: context)
+                return JSValue(undefinedIn: currentContext)
             }
             guard tools.availableToolNames.contains(name) else {
-                // Defense in depth: functions are only installed for whitelisted
-                // names, so this should be unreachable from JS.
-                context.exception = context.objectForKeyedSubscript("Error")
+                currentContext.exception = currentContext.objectForKeyedSubscript("Error")
                     .call(withArguments: ["tool not available in exec: \(name)"])
-                return JSValue(undefinedIn: context)
+                return JSValue(undefinedIn: currentContext)
             }
-            // Synchronous bridge: run the host execution on the MainActor and
-            // block THIS JS thread until it completes (see the deadlock
-            // argument above). The JS thread is never the MainActor and the
-            // MainActor never waits on it.
             let semaphore = DispatchSemaphore(value: 0)
             let resultBox = IOSJsNestedToolResultBox()
             Task { @MainActor in
@@ -400,11 +433,11 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             }
             let output = resultBox.waitForValue(semaphore: semaphore)
             if let output {
-                return JSValue(object: output, in: context)
+                return JSValue(object: output, in: currentContext)
             }
-            context.exception = context.objectForKeyedSubscript("Error")
+            currentContext.exception = currentContext.objectForKeyedSubscript("Error")
                 .call(withArguments: ["tool not available in exec: \(name)"])
-            return JSValue(undefinedIn: context)
+            return JSValue(undefinedIn: currentContext)
         }
         context.setObject(nestedCall, forKeyedSubscript: "__amberNestedToolCall" as NSString)
 
@@ -477,22 +510,23 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
     /// Approval-requiring tools are still resolved one card at a time by the
     /// host's nested runner.
     private static func installParallel(
-        _ tools: IOSJsSandboxTools,
-        gate: IOSJsNestedToolsGate?,
+        bridgeBox: EvaluationBridgeBox,
         into context: JSContext
     ) {
-        let parallelCall: @convention(block) (JSValue, JSValue) -> JSValue = { callsValue, concurrencyValue in
-            guard gate?.isOpen ?? true else {
-                context.exception = context.objectForKeyedSubscript("Error")
+        let parallelCall: @convention(block) (JSValue, JSValue) -> JSValue? = { callsValue, concurrencyValue in
+            guard let currentContext = JSContext.current() else { return nil }
+            let gate = bridgeBox.gate
+            guard let tools = bridgeBox.tools, gate?.isOpen ?? true else {
+                currentContext.exception = currentContext.objectForKeyedSubscript("Error")
                     .call(withArguments: ["tool not available in exec: nested tools unavailable after the exec call yielded or was abandoned"])
-                return JSValue(undefinedIn: context)
+                return JSValue(undefinedIn: currentContext)
             }
             let callsJSON = callsValue.toString() ?? "[]"
             guard let data = callsJSON.data(using: .utf8),
                   let rawCalls = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
-                context.exception = context.objectForKeyedSubscript("Error")
+                currentContext.exception = currentContext.objectForKeyedSubscript("Error")
                     .call(withArguments: ["parallel: calls must be an array of {tool, args}"])
-                return JSValue(undefinedIn: context)
+                return JSValue(undefinedIn: currentContext)
             }
             let calls: [(name: String, arguments: String)] = rawCalls.map {
                 (($0["tool"] as? String) ?? "", ($0["args"] as? String) ?? "null")
@@ -524,7 +558,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
                 semaphore.signal()
             }
             let output = resultBox.waitForValue(semaphore: semaphore) ?? "[]"
-            return JSValue(object: output, in: context)
+            return JSValue(object: output, in: currentContext)
         }
         context.setObject(parallelCall, forKeyedSubscript: "__amberParallelCall" as NSString)
 
@@ -563,15 +597,15 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
     /// slots, budgets, metrics). Blocked after the evaluation was abandoned so
     /// a yielded script cannot keep spending Jev budget.
     private static func installJev(
-        _ jev: IOSJsSandboxJev,
-        gate: IOSJsNestedToolsGate?,
+        bridgeBox: EvaluationBridgeBox,
         into context: JSContext
     ) {
-        let jevCall: @convention(block) (JSValue) -> JSValue = { requestsValue in
-            guard gate?.isOpen ?? true else {
-                context.exception = context.objectForKeyedSubscript("Error")
+        let jevCall: @convention(block) (JSValue) -> JSValue? = { requestsValue in
+            guard let currentContext = JSContext.current() else { return nil }
+            guard let jev = bridgeBox.jev, bridgeBox.gate?.isOpen ?? true else {
+                currentContext.exception = currentContext.objectForKeyedSubscript("Error")
                     .call(withArguments: ["jev unavailable after the exec call yielded or was abandoned"])
-                return JSValue(undefinedIn: context)
+                return JSValue(undefinedIn: currentContext)
             }
             let requestsJSON = requestsValue.toString() ?? "[]"
             let semaphore = DispatchSemaphore(value: 0)
@@ -581,7 +615,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
                 semaphore.signal()
             }
             let output = resultBox.waitForValue(semaphore: semaphore) ?? "[]"
-            return JSValue(object: output, in: context)
+            return JSValue(object: output, in: currentContext)
         }
         context.setObject(jevCall, forKeyedSubscript: "__amberJevCall" as NSString)
 
@@ -652,39 +686,47 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
     /// a missing key returns `undefined`; a non-JSON-serializable value or a
     /// capacity overflow surfaces as a thrown JS Error.
     private static func installStoreGlobals(
-        _ store: IOSJsSandboxStore,
+        bridgeBox: EvaluationBridgeBox,
         into context: JSContext
     ) {
-        let storeCall: @convention(block) (JSValue, JSValue) -> JSValue = { keyValue, jsonValue in
+        let storeCall: @convention(block) (JSValue, JSValue) -> JSValue? = { keyValue, jsonValue in
+            guard let currentContext = JSContext.current() else { return nil }
+            guard let store = bridgeBox.store else {
+                return JSValue(object: "store unavailable", in: currentContext)
+            }
             let key = keyValue.toString() ?? ""
             let json = jsonValue.toString() ?? ""
             let semaphore = DispatchSemaphore(value: 0)
             let resultBox = IOSJsNestedToolResultBox()
-            Task { [store] in
+            Task {
                 let error = await store.store(key, json)
                 resultBox.store(error)
                 semaphore.signal()
             }
             let error = resultBox.waitForValue(semaphore: semaphore)
             if let error {
-                return JSValue(object: error, in: context)
+                return JSValue(object: error, in: currentContext)
             }
-            return JSValue(nullIn: context)
+            return JSValue(nullIn: currentContext)
         }
-        let loadCall: @convention(block) (JSValue) -> JSValue = { keyValue in
+        let loadCall: @convention(block) (JSValue) -> JSValue? = { keyValue in
+            guard let currentContext = JSContext.current() else { return nil }
+            guard let store = bridgeBox.store else {
+                return JSValue(undefinedIn: currentContext)
+            }
             let key = keyValue.toString() ?? ""
             let semaphore = DispatchSemaphore(value: 0)
             let resultBox = IOSJsNestedToolResultBox()
-            Task { [store] in
+            Task {
                 let value = await store.load(key)
                 resultBox.store(value)
                 semaphore.signal()
             }
             let value = resultBox.waitForValue(semaphore: semaphore)
             if let value {
-                return JSValue(object: value, in: context)
+                return JSValue(object: value, in: currentContext)
             }
-            return JSValue(undefinedIn: context)
+            return JSValue(undefinedIn: currentContext)
         }
         context.setObject(storeCall, forKeyedSubscript: "__amberStoreCall" as NSString)
         context.setObject(loadCall, forKeyedSubscript: "__amberLoadCall" as NSString)

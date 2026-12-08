@@ -17,6 +17,12 @@ struct ChatSubAgentActivityBar: View {
     @State private var selectedActivity: IOSSubAgentActivity?
     @State private var gridContentHeight: CGFloat = 48
     @State private var isKeyboardVisible = false
+    @State private var horizontalViewportWidth: CGFloat = 0
+    @State private var horizontalContentWidth: CGFloat = 0
+
+    private var isHorizontalOverflowing: Bool {
+        horizontalViewportWidth > 0 && horizontalContentWidth > horizontalViewportWidth + 1
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -204,8 +210,9 @@ struct ChatSubAgentActivityBar: View {
         withAnimation(expansionAnimation) { isExpanded = expanded }
     }
 
+    @ViewBuilder
     private var collapsedActivityList: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let baseScroll = ScrollView(.horizontal, showsIndicators: false) {
             AmberGlassGroup(spacing: 6) {
                 HStack(spacing: 6) {
                     HStack(spacing: 0) {
@@ -217,25 +224,31 @@ struct ChatSubAgentActivityBar: View {
                             .frame(width: dynamicTypeSize.isAccessibilitySize ? 240 : 166, alignment: .leading)
                     }
                 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { horizontalContentWidth = $0 }
                 .scrollTargetLayout()
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { horizontalViewportWidth = $0 }
         .contentMargins(.horizontal, 12, for: .scrollContent)
         .scrollTargetBehavior(.viewAligned)
         .scrollClipDisabled()
-        // Soft edges keep scrolled capsules and controls from looking sliced;
-        // the leading content margin leaves the first circle fully visible.
-        .mask {
-            HStack(spacing: 0) {
-                LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
-                    .frame(width: 12)
-                Color.black
-                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                    .frame(width: 12)
-            }
-            .padding(.vertical, -16)
-        }
         .accessibilityIdentifier("chat.subagentActivity.horizontalList")
+
+        // Soft edges only when horizontally overflowing to avoid an unconditional offscreen mask pass.
+        if isHorizontalOverflowing {
+            baseScroll.mask {
+                HStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 12)
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 12)
+                }
+                .padding(.vertical, -16)
+            }
+        } else {
+            baseScroll
+        }
     }
 
     private var expandedActivityList: some View {
@@ -429,17 +442,37 @@ enum ChatSubAgentHumanStatus {
         return nil
     }
 
+    private static let stepCounterNoiseRegexes: [NSRegularExpression] = [
+        #"第\s*\d+\s*(?:/\s*\d+\s*)?步[:：·\s]*"#,
+        #"(?i)\bstep\s*\d+(?:\s*/\s*\d+)?[:：·\s]*"#,
+        #"\b\d+\s*/\s*\d+\b[:：·\s]*"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    private static let phraseCacheLock = NSLock()
+    nonisolated(unsafe) private static var stepCounterCache: [String: String] = [:]
+
     private static func stripStepCounterNoise(_ raw: String) -> String {
-        var cleaned = raw
-        let patterns = [
-            #"第\s*\d+\s*(?:/\s*\d+\s*)?步[:：·\s]*"#,
-            #"(?i)\bstep\s*\d+(?:\s*/\s*\d+)?[:：·\s]*"#,
-            #"\b\d+\s*/\s*\d+\b[:：·\s]*"#
-        ]
-        for pattern in patterns {
-            cleaned = cleaned.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        phraseCacheLock.lock()
+        if let cached = stepCounterCache[raw] {
+            phraseCacheLock.unlock()
+            return cached
         }
-        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        phraseCacheLock.unlock()
+
+        var cleaned = raw
+        for regex in stepCounterNoiseRegexes {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = regex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
+        }
+        let result = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        phraseCacheLock.lock()
+        if stepCounterCache.count >= 128 {
+            stepCounterCache.removeAll(keepingCapacity: true)
+        }
+        stepCounterCache[raw] = result
+        phraseCacheLock.unlock()
+        return result
     }
 
     private static func isCleanShortChinesePhrase(_ text: String) -> Bool {
@@ -488,11 +521,15 @@ private struct ChatSubAgentActivityCard: View {
 
 private struct ActivityStatusLine: View {
     let activity: IOSSubAgentActivity
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
 
     var body: some View {
         Group {
             if activity.canDismiss {
                 statusText(at: activity.endedAt ?? Date())
+            } else if isUnderlyingSheetPresented || scenePhase != .active {
+                statusText(at: Date())
             } else {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     statusText(at: context.date)
@@ -587,21 +624,6 @@ struct ChatSubAgentActivityDetailSheet: View {
                         }
                         .font(.subheadline)
                         .foregroundStyle(AmberTheme.muted)
-                        if let rawIdentifier = activity.rawIdentifier,
-                           !rawIdentifier.isEmpty,
-                           rawIdentifier != activity.title {
-                            Text(
-                                IOSAppLocalization.formatted(
-                                    "原始标识：%@",
-                                    defaultValue: "原始标识：%@",
-                                    arguments: [rawIdentifier]
-                                )
-                            )
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(AmberTheme.muted2)
-                            .textSelection(.enabled)
-                            .accessibilityIdentifier("chat.subagentActivity.rawIdentifier")
-                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     Button { dismiss() } label: {

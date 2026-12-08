@@ -456,7 +456,12 @@ final class NativeTimelineScrollDriver: NSObject {
     private func startFrameDriver() {
         guard displayLink == nil else { updateFrameDriverRate(); return }
         lastDisplayLinkTimestamp = nil
-        let link = CADisplayLink(target: self, selector: #selector(displayLinkTick(_:)))
+        let proxy = NativeTimelineDisplayLinkProxy { [weak self] link in
+            guard let self else { return false }
+            self.displayLinkTick(link)
+            return true
+        }
+        let link = CADisplayLink(target: proxy, selector: #selector(NativeTimelineDisplayLinkProxy.tick(_:)))
         displayLink = link
         updateFrameDriverRate()
         link.add(to: .main, forMode: .common)
@@ -1002,7 +1007,12 @@ struct NativeTimelineScrollViewResolver: UIViewRepresentable {
 
         private func startDisplayLinkIfNeeded() {
             guard displayLink == nil else { return }
-            let link = CADisplayLink(target: self, selector: #selector(displayLinkTick(_:)))
+            let proxy = NativeTimelineDisplayLinkProxy { [weak self] link in
+                guard let self else { return false }
+                self.displayLinkTick(link)
+                return true
+            }
+            let link = CADisplayLink(target: proxy, selector: #selector(NativeTimelineDisplayLinkProxy.tick(_:)))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
             link.add(to: .main, forMode: .common)
             displayLink = link
@@ -1016,8 +1026,17 @@ struct NativeTimelineScrollViewResolver: UIViewRepresentable {
             }
             let metrics = Metrics(scrollView)
             if metrics != lastMetrics {
+                let viewportOrInsetChanged = lastMetrics.map {
+                    $0.viewportSize != metrics.viewportSize ||
+                        $0.adjustedContentInset != metrics.adjustedContentInset
+                } ?? true
                 lastMetrics = metrics
-                monitoringDeadline = link.timestamp + quietInterval
+                // Extend the quiet window only for keyboard / viewport / inset transitions;
+                // pure streaming `contentSize.height` growth must not keep this secondary
+                // CADisplayLink running indefinitely alongside the primary scroll driver.
+                if viewportOrInsetChanged {
+                    monitoringDeadline = link.timestamp + quietInterval
+                }
                 if !invalidated {
                     onMetricsChanged()
                 }
@@ -1163,5 +1182,22 @@ private extension UIView {
             return false
         }
         return true
+    }
+}
+
+/// Weak-forwarding CADisplayLink proxy so neither `NativeTimelineScrollDriver` nor its
+/// geometry `Coordinator` is strongly retained by an active runloop display link.
+@MainActor
+private final class NativeTimelineDisplayLinkProxy: NSObject {
+    private let onTick: (CADisplayLink) -> Bool
+
+    init(onTick: @escaping (CADisplayLink) -> Bool) {
+        self.onTick = onTick
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        if !onTick(link) {
+            link.invalidate()
+        }
     }
 }

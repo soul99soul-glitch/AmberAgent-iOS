@@ -8,7 +8,8 @@ import Combine
 /// is mutable. Capture its dictionary values separately from the message so an
 /// in-place metadata update cannot make an old snapshot appear unchanged.
 struct ChatMessageContentIdentity {
-    let message: UIMessage
+    weak var message: UIMessage?
+    let messageObjectID: ObjectIdentifier
     let index: Int?
     let cachedParts: [UIMessagePart]
     typealias Metadata = [String: Kotlinx_serialization_jsonJsonElement]
@@ -18,6 +19,7 @@ struct ChatMessageContentIdentity {
 
     init(_ message: UIMessage, index: Int? = nil, bridgedParts: [UIMessagePart]? = nil) {
         self.message = message
+        self.messageObjectID = ObjectIdentifier(message)
         self.index = index
         let topParts = bridgedParts ?? message.parts
         self.cachedParts = topParts
@@ -37,6 +39,7 @@ struct ChatMessageContentIdentity {
     init(reusingMetadataFrom previous: ChatMessageContentIdentity, message: UIMessage) {
         let topParts = message.parts
         self.message = message
+        self.messageObjectID = ObjectIdentifier(message)
         self.index = previous.index
         self.cachedParts = topParts
         var flatParts: [UIMessagePart] = []
@@ -48,7 +51,7 @@ struct ChatMessageContentIdentity {
     }
 
     func matches(_ message: UIMessage) -> Bool {
-        guard self.message === message else { return false }
+        guard let held = self.message, held === message else { return false }
         return hasSameTrackedMetadata()
     }
 

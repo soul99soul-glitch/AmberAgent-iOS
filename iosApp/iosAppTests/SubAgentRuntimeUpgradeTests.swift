@@ -133,7 +133,7 @@ final class SubAgentRuntimeUpgradeTests: IOSOrchestrationToolTestCase {
         XCTAssertNotNil(loadedBeforeTerminal)
 
         let finalMessages = handoff.displayMessages + [
-            UIMessage.companion.assistant(prompt: "已核实：当前版本为 v2.4.1，无破坏性改动。")
+            UIMessage.companion.assistant(prompt: #"<｜DSML｜invoke name="subagent_report"><｜DSML｜parameter name="summary">已核实：当前版本为 v2.4.1，无破坏性改动。</｜DSML｜parameter><｜DSML｜parameter name="findings">["版本一致"]</｜DSML｜parameter></｜DSML｜invoke>"#)
         ]
         await service.notifyRunTerminal(
             conversationId: childId,
@@ -148,6 +148,8 @@ final class SubAgentRuntimeUpgradeTests: IOSOrchestrationToolTestCase {
         let pending = try await db.mailboxDao().pendingForRecipient(recipientId: parentHex)
         let finalEnvelope = try XCTUnwrap(pending.first { $0.type == MailboxEnvelopeType.finalAnswer.name })
         XCTAssertTrue(finalEnvelope.payload.contains("已核实：当前版本为 v2.4.1"))
+        XCTAssertTrue(finalEnvelope.payload.contains("- 版本一致"))
+        XCTAssertFalse(finalEnvelope.payload.contains("DSML"))
         let message = amberMailboxMessage(
             envelopeId: finalEnvelope.id,
             authorThreadId: finalEnvelope.authorThreadId,

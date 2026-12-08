@@ -7,6 +7,7 @@ each foreground command while retaining one interpreter for the process.
 
 import ast as _ast
 import builtins as _builtins
+import gc as _gc
 import sys as _sys
 import traceback as _traceback
 import types as _types
@@ -1046,6 +1047,7 @@ def execute(source, stdin):
     stdout = _LimitedTextStream(_MAX_OUTPUT_BYTES)
     stderr = _LimitedTextStream(_MAX_OUTPUT_BYTES)
     old_stdin, old_stdout, old_stderr = _sys.stdin, _sys.stdout, _sys.stderr
+    namespace = None
     try:
         _sys.stdin = _InputStream(stdin)
         _sys.stdout = stdout
@@ -1068,8 +1070,12 @@ def execute(source, stdin):
             return _result_with_output_limit(1, stdout, stderr)
         return _result_with_output_limit(0, stdout, stderr)
     finally:
+        if namespace is not None:
+            namespace.clear()
+            namespace = None
         _sys.stdin, _sys.stdout, _sys.stderr = old_stdin, old_stdout, old_stderr
         # Do this on every result path, including rejected source and Python
         # exceptions.  User code never gets to retain an allowlisted module
         # object after the call returns.
         _reset_allowlisted_modules()
+        _gc.collect()

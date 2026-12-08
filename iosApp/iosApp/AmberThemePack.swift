@@ -986,14 +986,147 @@ struct AmberThemePageBackground: View {
 
 /// Shared lattice origin so page + stacked cards + empty art share one grid (no phase seams).
 private enum AmberCanvasGridPhase {
+    /// Positive modulo in `[0, period)`.
+    static func positiveRemainder(_ value: CGFloat, period: CGFloat) -> CGFloat {
+        guard period > 0 else { return 0 }
+        let rem = value.truncatingRemainder(dividingBy: period)
+        return rem >= 0 ? rem : rem + period
+    }
+
     /// Local coordinate of the first stroke at-or-after the view's leading/top edge,
     /// such that global positions land on `base + n * spacing`.
     static func firstLocal(globalOrigin: CGFloat, spacing: CGFloat, base: CGFloat = 0) -> CGFloat {
-        let shifted = globalOrigin - base
-        let rem = shifted.truncatingRemainder(dividingBy: spacing)
-        let positive = rem >= 0 ? rem : rem + spacing
+        let positive = positiveRemainder(globalOrigin - base, period: spacing)
         // First global lattice point ≥ globalOrigin, expressed in local coords.
         return positive == 0 ? 0 : spacing - positive
+    }
+}
+
+/// Pre-rendered periodic texture tile cache keyed by style, appearance, display scale and geometry.
+/// Replaces thousands of per-frame Canvas path fills with a single cached GPU-tiled bitmap.
+@MainActor
+private enum AmberCanvasTileCache {
+    enum Kind: UInt8 {
+        case dotGrid = 1
+        case paperGrain = 2
+        case lineGrid = 3
+    }
+
+    struct Key: Hashable {
+        let kind: Kind
+        let isDark: Bool
+        let scaleMilli: Int
+        let paramAMilli: Int
+        let paramBMilli: Int
+    }
+
+    private static var tiles: [Key: UIImage] = [:]
+
+    static func dotGridTile(spacing: CGFloat, radius: CGFloat, isDark: Bool, scale: CGFloat) -> UIImage {
+        let key = Key(
+            kind: .dotGrid,
+            isDark: isDark,
+            scaleMilli: Int((scale * 1000).rounded()),
+            paramAMilli: Int((spacing * 1000).rounded()),
+            paramBMilli: Int((radius * 1000).rounded())
+        )
+        if let cached = tiles[key] { return cached }
+        let size = CGSize(width: max(spacing, 1), height: max(spacing, 1))
+        let color = AmberDotGridOverlay.dotColor
+        let half = spacing * 0.5
+        let image = renderSwiftUITile(size: size, isDark: isDark, scale: scale) {
+            Canvas { context, _ in
+                let rect = CGRect(x: half - radius, y: half - radius, width: radius * 2, height: radius * 2)
+                context.fill(Path(ellipseIn: rect), with: .color(color))
+            }
+        }
+        tiles[key] = image
+        return image
+    }
+
+    static func paperGrainTile(cell: CGFloat, isDark: Bool, scale: CGFloat) -> UIImage {
+        let key = Key(
+            kind: .paperGrain,
+            isDark: isDark,
+            scaleMilli: Int((scale * 1000).rounded()),
+            paramAMilli: Int((cell * 1000).rounded()),
+            paramBMilli: 0
+        )
+        if let cached = tiles[key] { return cached }
+        let period = max(cell * 8, 1)
+        let size = CGSize(width: period, height: period)
+        let color = AmberPaperGrainOverlay.grainColor
+        let image = renderSwiftUITile(size: size, isDark: isDark, scale: scale) {
+            Canvas { context, _ in
+                for iy in 0..<8 {
+                    for ix in 0..<8 {
+                        let h = (ix &* 374_761) &+ (iy &* 668_265)
+                        if h & 0x7 == 0 {
+                            context.fill(
+                                Path(CGRect(x: CGFloat(ix) * cell, y: CGFloat(iy) * cell, width: 1, height: 1)),
+                                with: .color(color)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        tiles[key] = image
+        return image
+    }
+
+    static func lineGridTile(spacing: CGFloat, lineWidth: CGFloat, isDark: Bool, scale: CGFloat) -> UIImage {
+        let key = Key(
+            kind: .lineGrid,
+            isDark: isDark,
+            scaleMilli: Int((scale * 1000).rounded()),
+            paramAMilli: Int((spacing * 1000).rounded()),
+            paramBMilli: Int((lineWidth * 1000).rounded())
+        )
+        if let cached = tiles[key] { return cached }
+        let size = CGSize(width: max(spacing, 1), height: max(spacing, 1))
+        let lineColor = AmberLineGridOverlay.lineColor
+        let dotColor = AmberLineGridOverlay.dotColor
+        let image = renderSwiftUITile(size: size, isDark: isDark, scale: scale) {
+            Canvas { context, tileSize in
+                for x in [CGFloat(0), spacing] {
+                    var path = Path()
+                    path.move(to: CGPoint(x: x, y: 0))
+                    path.addLine(to: CGPoint(x: x, y: tileSize.height))
+                    context.stroke(path, with: .color(lineColor), lineWidth: lineWidth)
+                }
+                for y in [CGFloat(0), spacing] {
+                    var path = Path()
+                    path.move(to: CGPoint(x: 0, y: y))
+                    path.addLine(to: CGPoint(x: tileSize.width, y: y))
+                    context.stroke(path, with: .color(lineColor), lineWidth: lineWidth)
+                }
+                let r: CGFloat = 0.65
+                for cy in [CGFloat(0), spacing] {
+                    for cx in [CGFloat(0), spacing] {
+                        let rect = CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
+                        context.fill(Path(ellipseIn: rect), with: .color(dotColor))
+                    }
+                }
+            }
+        }
+        tiles[key] = image
+        return image
+    }
+
+    private static func renderSwiftUITile<Content: View>(
+        size: CGSize,
+        isDark: Bool,
+        scale: CGFloat,
+        @ViewBuilder content: () -> Content
+    ) -> UIImage {
+        let renderer = ImageRenderer(
+            content: content()
+                .frame(width: size.width, height: size.height)
+                .environment(\.colorScheme, isDark ? .dark : .light)
+        )
+        renderer.scale = max(scale, 1)
+        return renderer.uiImage ?? UIImage()
     }
 }
 
@@ -1005,26 +1138,27 @@ struct AmberDotGridOverlay: View {
     static let lightAlpha: Double = 0.055
     static let darkAlpha: Double = 0.08
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+
     var body: some View {
-        let color = Self.dotColor
+        let tile = AmberCanvasTileCache.dotGridTile(
+            spacing: spacing,
+            radius: radius,
+            isDark: colorScheme == .dark,
+            scale: displayScale
+        )
         // GeometryReader so each clip phases to the same global lattice as the page canvas.
         GeometryReader { geo in
             let origin = geo.frame(in: .global).origin
-            let half = spacing * 0.5
-            let x0 = AmberCanvasGridPhase.firstLocal(globalOrigin: origin.x, spacing: spacing, base: half)
-            let y0 = AmberCanvasGridPhase.firstLocal(globalOrigin: origin.y, spacing: spacing, base: half)
-            Canvas { context, size in
-                var y = y0 - spacing
-                while y < size.height + spacing {
-                    var x = x0 - spacing
-                    while x < size.width + spacing {
-                        let rect = CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
-                        context.fill(Path(ellipseIn: rect), with: .color(color))
-                        x += spacing
-                    }
-                    y += spacing
-                }
-            }
+            let modX = AmberCanvasGridPhase.positiveRemainder(origin.x, period: spacing)
+            let modY = AmberCanvasGridPhase.positiveRemainder(origin.y, period: spacing)
+            Image(uiImage: tile)
+                .resizable(resizingMode: .tile)
+                .frame(width: geo.size.width + spacing, height: geo.size.height + spacing, alignment: .topLeading)
+                .offset(x: -modX, y: -modY)
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                .clipped()
         }
     }
 
@@ -1039,32 +1173,26 @@ struct AmberPaperGrainOverlay: View {
     static let lightAlpha: Double = 0.04
     static let darkAlpha: Double = 0.065
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+
     var body: some View {
-        let color = Self.grainColor
+        let period = cell * 8
+        let tile = AmberCanvasTileCache.paperGrainTile(
+            cell: cell,
+            isDark: colorScheme == .dark,
+            scale: displayScale
+        )
         GeometryReader { geo in
             let origin = geo.frame(in: .global).origin
-            let x0 = AmberCanvasGridPhase.firstLocal(globalOrigin: origin.x, spacing: cell)
-            let y0 = AmberCanvasGridPhase.firstLocal(globalOrigin: origin.y, spacing: cell)
-            Canvas { context, size in
-                var y = y0 - cell
-                while y < size.height + cell {
-                    var x = x0 - cell
-                    while x < size.width + cell {
-                        // Stable sparse pattern (≈1/5 cells) — no per-frame random.
-                        let gx = Int(((origin.x + x) / cell).rounded(.down))
-                        let gy = Int(((origin.y + y) / cell).rounded(.down))
-                        let h = (gx &* 374_761) &+ (gy &* 668_265)
-                        if h & 0x7 == 0 {
-                            context.fill(
-                                Path(CGRect(x: x, y: y, width: 1, height: 1)),
-                                with: .color(color)
-                            )
-                        }
-                        x += cell
-                    }
-                    y += cell
-                }
-            }
+            let modX = AmberCanvasGridPhase.positiveRemainder(origin.x, period: period)
+            let modY = AmberCanvasGridPhase.positiveRemainder(origin.y, period: period)
+            Image(uiImage: tile)
+                .resizable(resizingMode: .tile)
+                .frame(width: geo.size.width + period, height: geo.size.height + period, alignment: .topLeading)
+                .offset(x: -modX, y: -modY)
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                .clipped()
         }
     }
 
@@ -1106,45 +1234,26 @@ struct AmberLineGridOverlay: View {
     var spacing: CGFloat = 18
     var lineWidth: CGFloat = 1
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+
     var body: some View {
-        let line = Self.lineColor
-        let dot = Self.dotColor
+        let tile = AmberCanvasTileCache.lineGridTile(
+            spacing: spacing,
+            lineWidth: lineWidth,
+            isDark: colorScheme == .dark,
+            scale: displayScale
+        )
         GeometryReader { geo in
             let origin = geo.frame(in: .global).origin
-            let x0 = AmberCanvasGridPhase.firstLocal(globalOrigin: origin.x, spacing: spacing)
-            let y0 = AmberCanvasGridPhase.firstLocal(globalOrigin: origin.y, spacing: spacing)
-            Canvas { context, size in
-                // Vertical lines (phase-aligned to global)
-                var x = x0 - spacing
-                while x <= size.width + spacing {
-                    var path = Path()
-                    path.move(to: CGPoint(x: x, y: 0))
-                    path.addLine(to: CGPoint(x: x, y: size.height))
-                    context.stroke(path, with: .color(line), lineWidth: lineWidth)
-                    x += spacing
-                }
-                // Horizontal lines
-                var y = y0 - spacing
-                while y <= size.height + spacing {
-                    var path = Path()
-                    path.move(to: CGPoint(x: 0, y: y))
-                    path.addLine(to: CGPoint(x: size.width, y: y))
-                    context.stroke(path, with: .color(line), lineWidth: lineWidth)
-                    y += spacing
-                }
-                // Intersection dots = 点阵 cue on the 方格
-                let r: CGFloat = 0.65
-                y = y0 - spacing
-                while y <= size.height + spacing {
-                    x = x0 - spacing
-                    while x <= size.width + spacing {
-                        let rect = CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)
-                        context.fill(Path(ellipseIn: rect), with: .color(dot))
-                        x += spacing
-                    }
-                    y += spacing
-                }
-            }
+            let modX = AmberCanvasGridPhase.positiveRemainder(origin.x, period: spacing)
+            let modY = AmberCanvasGridPhase.positiveRemainder(origin.y, period: spacing)
+            Image(uiImage: tile)
+                .resizable(resizingMode: .tile)
+                .frame(width: geo.size.width + spacing, height: geo.size.height + spacing, alignment: .topLeading)
+                .offset(x: -modX, y: -modY)
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                .clipped()
         }
     }
 

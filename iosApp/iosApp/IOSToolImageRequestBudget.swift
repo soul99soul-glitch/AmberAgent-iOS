@@ -220,6 +220,19 @@ enum IOSToolImageRequestBudget {
             }
             return output
         }
+
+        func clearMemoryCache() {
+            lock.withLock {
+                lastInput.removeAll(keepingCapacity: false)
+                lastOutput.removeAll(keepingCapacity: false)
+                tools.removeAllObjects()
+                messageScans.removeAllObjects()
+            }
+        }
+    }
+
+    static func clearMemoryCache() {
+        Memo.shared.clearMemoryCache()
     }
 
 #if DEBUG

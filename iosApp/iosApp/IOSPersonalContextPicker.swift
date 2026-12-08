@@ -797,15 +797,12 @@ struct IOSPersonalContextHandoffSheet: View {
 
     private func row(_ item: IOSPersonalContextPreviewItem) -> some View {
         HStack(alignment: .center, spacing: 12) {
-            if let imageURL = item.imageURL,
-               let image = UIImage(contentsOfFile: imageURL.path) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 68, height: 68)
-                    .background(AmberTheme.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .accessibilityHidden(true)
+            if let imageURL = item.imageURL {
+                PersonalContextDownsampledThumbnail(
+                    imageURL: imageURL,
+                    pointSize: 68,
+                    fallbackSystemImage: item.systemImage
+                )
             } else {
                 Image(systemName: item.systemImage)
                     .font(.title2)
@@ -876,4 +873,43 @@ struct IOSPersonalContextHandoffSheet: View {
 
 private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+private struct PersonalContextDownsampledThumbnail: View {
+    let imageURL: URL
+    let pointSize: CGFloat
+    let fallbackSystemImage: String
+
+    @Environment(\.displayScale) private var displayScale
+    @State private var image: UIImage?
+
+    var body: some View {
+        let maxPixels = max(64, Int(ceil(pointSize * max(displayScale, 1))))
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: pointSize, height: pointSize)
+                    .background(AmberTheme.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                Image(systemName: fallbackSystemImage)
+                    .font(.title2)
+                    .foregroundStyle(AmberTheme.accent)
+                    .frame(width: 44, height: 44)
+                    .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .frame(width: pointSize, height: pointSize)
+            }
+        }
+        .accessibilityHidden(true)
+        .task(id: "\(imageURL.path)|\(maxPixels)") {
+            let decoded = await Task.detached(priority: .userInitiated) {
+                ChatImageEncoder.downsampledImage(from: imageURL, maxPixelSize: maxPixels)
+                    ?? UIImage(contentsOfFile: imageURL.path)
+            }.value
+            guard !Task.isCancelled else { return }
+            image = decoded
+        }
+    }
 }

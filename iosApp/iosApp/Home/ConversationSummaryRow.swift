@@ -337,10 +337,16 @@ struct ConversationSummaryRow: View, Equatable {
 private struct ConversationGeneratingRing: View {
     @State private var isRotating = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
+
+    private var shouldAnimate: Bool {
+        !reduceMotion && scenePhase == .active && !isUnderlyingSheetPresented
+    }
 
     @ViewBuilder
     var body: some View {
-        if reduceMotion {
+        if !shouldAnimate {
             ring.rotationEffect(.degrees(-90))
         } else {
             ring
@@ -447,10 +453,69 @@ enum ConversationRelativeTimeFormatter {
 
 /// 用宿主 layer 驱动静态光晕的透明度，保留 SwiftUI 主题颜色和模糊效果。
 struct AvatarGlowOpacityHost<Content: View>: UIViewControllerRepresentable {
-    final class Coordinator {
+    @MainActor
+    final class Coordinator: NSObject {
         var start: Date?
         var reduceMotion: Bool?
         var glowColor: Color?
+        weak var hostedLayer: CALayer?
+        private var observersAttached = false
+        private var isLayerPaused = false
+
+        func attachLifecycleObservers(for layer: CALayer) {
+            hostedLayer = layer
+            guard !observersAttached else { return }
+            observersAttached = true
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleSceneDidEnterBackground(_:)),
+                name: UIScene.didEnterBackgroundNotification,
+                object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleSceneWillEnterForeground(_:)),
+                name: UIScene.willEnterForegroundNotification,
+                object: nil
+            )
+        }
+
+        @objc private func handleSceneDidEnterBackground(_ notification: Notification) {
+            setLayerPaused(true)
+        }
+
+        @objc private func handleSceneWillEnterForeground(_ notification: Notification) {
+            setLayerPaused(false)
+        }
+
+        func setLayerPaused(_ paused: Bool) {
+            guard let layer = hostedLayer, paused != isLayerPaused else { return }
+            isLayerPaused = paused
+            if paused {
+                let time = layer.convertTime(CACurrentMediaTime(), from: nil)
+                layer.speed = 0
+                layer.timeOffset = time
+            } else {
+                let time = layer.timeOffset
+                layer.speed = 1
+                layer.timeOffset = 0
+                layer.beginTime = 0
+                layer.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) - time
+            }
+        }
+
+        func detachLifecycleObservers() {
+            if observersAttached {
+                NotificationCenter.default.removeObserver(self)
+                observersAttached = false
+            }
+            hostedLayer = nil
+            isLayerPaused = false
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
     }
 
     let start: Date
@@ -482,12 +547,14 @@ struct AvatarGlowOpacityHost<Content: View>: UIViewControllerRepresentable {
         context.coordinator.start = start
         context.coordinator.reduceMotion = reduceMotion
         context.coordinator.glowColor = glowColor
+        context.coordinator.attachLifecycleObservers(for: controller.view.layer)
         updateOpacityAnimation(on: controller.view.layer)
         return controller
     }
 
     func updateUIViewController(_ controller: UIHostingController<Content>, context: Context) {
         let coordinator = context.coordinator
+        coordinator.attachLifecycleObservers(for: controller.view.layer)
         if coordinator.glowColor != glowColor {
             controller.rootView = content
             coordinator.glowColor = glowColor
@@ -503,6 +570,7 @@ struct AvatarGlowOpacityHost<Content: View>: UIViewControllerRepresentable {
     }
 
     static func dismantleUIViewController(_ controller: UIHostingController<Content>, coordinator: Coordinator) {
+        coordinator.detachLifecycleObservers()
         controller.view.layer.removeAnimation(forKey: "homeAvatarGlowBreath")
     }
 
@@ -522,6 +590,7 @@ struct AvatarGlowOpacityHost<Content: View>: UIViewControllerRepresentable {
         animation.repeatCount = .infinity
         animation.fillMode = .both
         animation.isRemovedOnCompletion = false
+        animation.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
         layer.add(animation, forKey: "homeAvatarGlowBreath")
     }
 }

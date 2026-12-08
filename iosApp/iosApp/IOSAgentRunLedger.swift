@@ -149,7 +149,10 @@ actor IOSAgentRunLedger: IOSAgentRunLedgering {
         argsDigest: String,
         effectClass: IOSToolEffectClass
     ) async -> Bool {
-        if await toolTransaction(runId: runId, toolCallId: toolCallId) == nil {
+        let expected: IOSToolTransactionState
+        if let existing = await toolTransaction(runId: runId, toolCallId: toolCallId) {
+            expected = existing.state
+        } else {
             guard await recordToolCallPrepared(
                 runId: runId,
                 toolCallId: toolCallId,
@@ -157,10 +160,9 @@ actor IOSAgentRunLedger: IOSAgentRunLedgering {
                 argsDigest: argsDigest,
                 effectClass: effectClass
             ) == .ready else { return false }
+            expected = .prepared
         }
-        let current = await toolTransaction(runId: runId, toolCallId: toolCallId)
-        guard let expected = current?.state,
-              expected == .prepared || expected == .waitingUser,
+        guard expected == .prepared || expected == .waitingUser,
               await transitionToolTransaction(
                 runId: runId,
                 toolCallId: toolCallId,
