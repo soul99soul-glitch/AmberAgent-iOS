@@ -19,7 +19,12 @@ enum ChatGeneratedImageURL {
             case Self.scheme:
                 return generatedImageDirectory.appendingPathComponent(url.lastPathComponent)
             case "amber-blob":
+                #if os(iOS)
                 return IOSConversationBlobResolver.resolvedFileURL(from: trimmed)
+                #else
+                // This scheme points into the iOS conversation blob store.
+                return nil
+                #endif
             case "file":
                 return resolveFileURL(url, fileExists: fileExists)
             case "http", "https":

@@ -28,6 +28,26 @@ import XCTest
         XCTAssertEqual(DesktopAgentProvider.stopReason(result, rounds: 8, authMode: .chatgptSiwc)?.banner, expected)
     }
 
+    func testToolEngineKeepsModerationAndRateLimitWithoutExposingUpstreamBody() async throws {
+        struct FailedTransport: IOSAgentTextProvider {
+            let status: Int
+            func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {
+                throw IOSGeminiError.httpStatus(status, "new_sensitive 1027 private upstream text")
+            }
+        }
+        let bridge = DesktopProviderBridge.shared
+        let provider = try bridge.configurationWithAuth(kind: "responses", id: UUID().uuidString,
+            name: "Test", baseUrl: "https://example.com/v1", apiKey: "test", authMode: "apiKey")
+        for (status, expected) in [(422, DesktopProviderFailure.moderation), (429, .rateLimited)] {
+            let input = try bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .user, text: "Hello")]))
+            let engine = IOSAgentToolEngine(provider: FailedTransport(status: status), executors: [:])
+            let result = await engine.run(providerSetting: provider, messages: input, params: bridge.params(modelID: "test"))
+            XCTAssertEqual(result.providerFailureMessage, expected.message)
+            XCTAssertEqual(DesktopAgentProvider.stopReason(result, rounds: 8)?.banner, expected.message)
+        }
+        XCTAssertNil(DesktopProviderFailure.classify(engineError: IOSGeminiError.httpStatus(400, "new_sensitive 1027")))
+    }
+
     /// B3: the tool path must forward the same caching switch the plain chat path already honoured.
     func testPromptCachingAppliesToClaudeOnlyWhenEnabled() {
         var configuration = DesktopProviderConfiguration(name: "C", kind: .claude,

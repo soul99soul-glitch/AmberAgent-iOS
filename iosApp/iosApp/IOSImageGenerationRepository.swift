@@ -429,12 +429,14 @@ final class IOSImageGenerationRepository {
             }
             return data
         }
+        #if os(iOS)
         if IOSConversationBlobResolver.isBlobURL(trimmed) {
             guard let data = IOSConversationBlobResolver.readVerifiedData(from: trimmed) else {
                 throw IOSImageGenerationError.invalidImageData
             }
             return data
         }
+        #endif
         guard let url = resolvedImageURL(from: trimmed) else {
             throw IOSImageGenerationError.invalidImageData
         }

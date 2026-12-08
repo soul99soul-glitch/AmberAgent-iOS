@@ -32,7 +32,7 @@ import Foundation
                         originator: IOSCodexOAuthConstants.originator)
                     try self.startKMP(provider: provider, messages: input, params: codexParams, responseID: responseID, run: run)
                 } catch is CancellationError { run.yield(.cancelled) }
-                catch { run.yield(.failed(Self.failureMessage(error.localizedDescription))) }
+                catch { Self.publishFailure(error.localizedDescription, run: run) }
             }
             run.installCancellation { task.cancel() }
             return run
@@ -49,7 +49,7 @@ import Foundation
                     try self.startKMP(provider: provider, messages: input, params: params, responseID: responseID, run: run)
                 } catch is CancellationError { run.yield(.cancelled) }
                 catch let siwcError as DesktopSIWCError { run.yield(.failed(siwcError.localizedDescription)) }
-                catch { run.yield(.failed(Self.failureMessage(error.localizedDescription))) }
+                catch { Self.publishFailure(error.localizedDescription, run: run) }
             }
             run.installCancellation { task.cancel() }
             return run
@@ -67,7 +67,7 @@ import Foundation
                         params: IOSGrokWebProviderResolver.augmentParamsForGrok(params, provider: provider),
                         responseID: responseID, run: run)
                 } catch is CancellationError { run.yield(.cancelled) }
-                catch { run.yield(.failed(Self.failureMessage(error.localizedDescription))) }
+                catch { Self.publishFailure(error.localizedDescription, run: run) }
             }
             run.installCancellation { task.cancel() }
             return run
@@ -91,7 +91,10 @@ import Foundation
                 } catch is CancellationError { run.yield(.cancelled) }
                 catch {
                     _ = accumulator.flushAndStop()
-                    run.yield(.failed(Self.failureMessage(error.localizedDescription)))
+                    let status: Int?
+                    if case .httpStatus(let code, _) = error as? IOSGeminiError { status = code }
+                    else { status = nil }
+                    Self.publishFailure(error.localizedDescription, status: status, run: run)
                 }
             }
             run.installCancellation({ task.cancel() }, flushBeforeCancellation: { _ = accumulator.flushAndStop() })
@@ -116,7 +119,8 @@ import Foundation
                     _ = accumulator.flushAndStop()
                     let message = $0.message ?? ""
                     let planError = siwc ? DesktopSIWCError.planError(in: message) : nil
-                    run.yield(.failed(planError?.localizedDescription ?? Self.failureMessage(message)))
+                    if let planError { run.yield(.failed(planError.localizedDescription)) }
+                    else { Self.publishFailure(message, run: run) }
                 })
         } else if let value = provider as? ProviderSetting.Claude {
             job = claude.streamTextCancellable(providerSetting: value, messages: input, params: params,
@@ -124,18 +128,28 @@ import Foundation
                 onComplete: { @Sendable in if accumulator.flushAndStop() { run.yield(.complete) } },
                 onError: { @Sendable in
                     _ = accumulator.flushAndStop()
-                    run.yield(.failed(Self.failureMessage($0.message ?? "")))
+                    Self.publishFailure($0.message ?? "", run: run)
                 })
         } else { throw DesktopRuntimeError.message("此服务商协议尚未接入桌面版。") }
         let box = DesktopKMPJob(job)
         run.installCancellation({ box.cancel() }, flushBeforeCancellation: { _ = accumulator.flushAndStop() })
     }
 
-    nonisolated private static func failureMessage(_ raw: String) -> String {
+    nonisolated private static func publishFailure(_ raw: String, status: Int? = nil, run: DesktopGeneration) {
+        if let failure = DesktopProviderFailure.classify(raw, status: status) {
+            run.failWithProviderFailure(failure)
+        } else {
+            run.yield(.failed(failureMessage(raw, status: status)))
+        }
+    }
+
+    nonisolated private static func failureMessage(_ raw: String, status: Int?) -> String {
         // Provider bodies can echo credentials; present classified status, never raw bodies.
-        if raw.contains("401") || raw.contains("403") { return "服务商拒绝认证，请检查 API Key 与账号权限后重试。" }
-        if raw.contains("429") { return "服务商请求限额已到，请稍后重试或检查余额。" }
-        if raw.contains("404") { return "服务商未找到模型或 API 路径，请检查地址与 Model ID。" }
+        switch status ?? DesktopProviderFailure.transportStatus(in: raw) {
+        case 401, 403: return "服务商拒绝认证，请检查 API Key 与账号权限后重试。"
+        case 404: return "服务商未找到模型或 API 路径，请检查地址与 Model ID。"
+        default: break
+        }
         if DesktopContextBudget.isContextOverflow(raw) {
             return "本轮内容超出模型上下文窗口。Amber 已省略最早的部分消息并把摘要保留在上下文面板；仍失败时请先「压缩上下文」或换用更大窗口的模型。"
         }

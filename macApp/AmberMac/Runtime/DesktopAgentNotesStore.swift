@@ -23,6 +23,7 @@ struct DesktopAgentNoteItem: Codable, Equatable, Identifiable, Sendable {
     var read: Bool = false
     var archived: Bool = false
     var sourceKind: DesktopAgentNoteSourceKind = .botNote
+    var pixelHelperKey: String? = nil
 
     init(
         id: String,
@@ -37,7 +38,8 @@ struct DesktopAgentNoteItem: Codable, Equatable, Identifiable, Sendable {
         pinned: Bool = false,
         read: Bool = false,
         archived: Bool = false,
-        sourceKind: DesktopAgentNoteSourceKind = .botNote
+        sourceKind: DesktopAgentNoteSourceKind = .botNote,
+        pixelHelperKey: String? = nil
     ) {
         self.id = id
         self.authorBotId = authorBotId
@@ -52,6 +54,7 @@ struct DesktopAgentNoteItem: Codable, Equatable, Identifiable, Sendable {
         self.read = read
         self.archived = archived
         self.sourceKind = sourceKind
+        self.pixelHelperKey = pixelHelperKey
     }
 }
 
@@ -192,7 +195,8 @@ final class DesktopAgentNotesStore {
         conversationId: String? = nil,
         sourceKind: DesktopAgentNoteSourceKind = .botNote,
         pinned: Bool = false,
-        id: String? = nil
+        id: String? = nil,
+        pixelHelperKey: String? = nil
     ) throws -> DesktopAgentNoteItem {
         let cleanBody = Self.sanitizeMultiLine(body, maxLength: Self.maxBodyLength)
         let rawCleanTitle = Self.sanitizeSingleLine(title, maxLength: Self.maxTitleLength)
@@ -227,7 +231,8 @@ final class DesktopAgentNotesStore {
             pinned: pinned && !wasArchived,
             read: wasArchived,
             archived: wasArchived,
-            sourceKind: sourceKind
+            sourceKind: sourceKind,
+            pixelHelperKey: pixelHelperKey
         )
         guard !wasArchived else { return item }
         var next = state
@@ -432,6 +437,8 @@ struct DesktopNotesWallEntry: Equatable, Identifiable, Sendable {
     let read: Bool
     let sourceKind: DesktopAgentNoteSourceKind
     let cloudCard: DesktopProactiveCard?
+
+    var pixelHelperKey: String? = nil
 }
 
 struct DesktopNotesWallProjection: Equatable, Sendable {
@@ -524,7 +531,8 @@ enum DesktopNotesWallBuilder {
                 pinned: note.pinned,
                 read: note.read,
                 sourceKind: note.sourceKind,
-                cloudCard: nil
+                cloudCard: nil,
+                pixelHelperKey: note.pixelHelperKey
             ))
         }
 
@@ -542,6 +550,7 @@ enum DesktopNotesWallBuilder {
             let isRead = feedback != nil || notesState.readCloudSignalIds.contains(card.signalId)
             let isPinned = notesState.pinnedCloudSignalIds.contains(card.signalId)
             let convID = card.conversationId.flatMap(UUID.init(uuidString:)) ?? mainConversationId
+            let topic = card.topicKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
             allEntries.append(DesktopNotesWallEntry(
                 id: "cloud:\(card.signalId)",
@@ -558,7 +567,8 @@ enum DesktopNotesWallBuilder {
                 pinned: isPinned,
                 read: isRead,
                 sourceKind: .cloudProactive,
-                cloudCard: card
+                cloudCard: card,
+                pixelHelperKey: "cloud:" + (topic.isEmpty ? card.signalId : topic)
             ))
         }
 

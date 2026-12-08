@@ -167,6 +167,8 @@ struct DesktopScheduledTask: Identifiable, Codable, Equatable, Sendable {
 
     static let historyLimit = 20
 
+    var pixelHelperKey: String { "schedule:\(id.uuidString.lowercased())" }
+
     mutating func record(_ run: DesktopScheduleRunRecord) {
         if run.status != .skipped { lastRun = run }
         recentRuns.removeAll { $0.id == run.id }

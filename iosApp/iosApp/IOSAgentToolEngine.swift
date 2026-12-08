@@ -333,10 +333,14 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
     private func providerErrorText(_ error: Error, for setting: ProviderSetting, fallback: String? = nil) -> String {
         #if os(macOS)
         let generic = "模型请求失败，请检查网络、认证与模型配置后重试。"
-        if (setting as? ProviderSetting.OpenAI)?.authMode == .chatgptSiwc {
-            return DesktopSIWCError.planError(in: error.localizedDescription)?.localizedDescription ?? generic
+        let isSIWC = (setting as? ProviderSetting.OpenAI)?.authMode == .chatgptSiwc
+        if isSIWC, let planError = DesktopSIWCError.planError(in: error.localizedDescription) {
+            return planError.localizedDescription
         }
-        return fallback ?? generic
+        if let failure = DesktopProviderFailure.classify(engineError: error) {
+            return failure.message
+        }
+        return isSIWC ? generic : (fallback ?? generic)
         #else
         return error.localizedDescription
         #endif

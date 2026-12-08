@@ -433,6 +433,7 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
         XCTAssertEqual(cronNotes.count, 1)
         XCTAssertEqual(cronNotes.first?.title, "每周技术雷达")
         XCTAssertTrue(cronNotes.first?.body.contains("本周巡检已完成") == true)
+        XCTAssertEqual(workspace.notesWallProjection().focusNote?.pixelHelperKey, task.pixelHelperKey)
     }
 
     func testArchivedNoteAndCloudCardStayArchivedAfterRetentionAndReload() throws {

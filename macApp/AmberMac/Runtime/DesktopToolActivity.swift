@@ -124,7 +124,9 @@ struct DesktopToolActivity: Equatable {
         case "mcp_call_tool":
             action = ("正在调用 MCP 工具", "已调用 MCP 工具"); detail = string("name")
         case "subagent_dispatch":
-            action = ("正在派出子代理", "已派出子代理"); detail = string("role", "task")
+            let returned = DesktopPixelAgent.returnedNames(tool)
+            action = ("小队出发了", returned.isEmpty ? "小队任务结束" : "\(returned.joined(separator: "、"))带回了结果")
+            detail = string("task")
         case "list_agents":
             action = ("正在查看协作任务", "已查看协作任务")
         case "interrupt_agent":
@@ -660,6 +662,7 @@ enum DesktopToolHumanDetailFormatter {
         let redactedInput = DesktopHistoryRedaction.redact(arguments)
         guard let data = redactedInput.data(using: .utf8),
               let args = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            if toolName == "subagent_dispatch" { return [] }
             let plain = sanitizeRawText(redactedInput)
             return plain.isEmpty ? [] : [DetailItem(label: "说明", value: clipped(plain, limit: 160))]
         }
@@ -670,6 +673,8 @@ enum DesktopToolHumanDetailFormatter {
         var items: [DetailItem] = []
 
         switch toolName {
+        case "subagent_dispatch":
+            if let task = str("task") { items.append(DetailItem(label: "任务", value: clipped(task, limit: 160))) }
         case DesktopCrossDevicePhase2ToolNames.sendToDevice:
             let deviceName = DesktopToolActivity.resolvedDeviceName(
                 for: str("deviceId", "targetDeviceId"),
@@ -790,6 +795,7 @@ enum DesktopToolHumanDetailFormatter {
     }
 
     static func humanOutputSummary(for toolName: String, output: String) -> String? {
+        guard toolName != "subagent_dispatch" else { return nil }
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let redacted = DesktopHistoryRedaction.redact(trimmed)

@@ -240,11 +240,17 @@ struct DesktopCollaborationProgress: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            DesktopPulse()
+            if run.isCouncil {
+                DesktopPulse()
+            } else if let member = active ?? run.outputs.first {
+                DesktopPixelAgentIcon(name: member.name, size: 32, running: active != nil)
+            }
             VStack(alignment: .leading, spacing: 2) {
-                Text(run.isCouncil ? "模型议会进行中" : "子代理调研中")
+                Text(run.isCouncil ? "模型议会进行中" : active.map { "\(DesktopPixelAgent.displayName($0.name))在帮你查" } ?? "小队准备出发")
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(DesktopTheme.ink)
-                Text(active.map { "\($0.name) 正在发言" } ?? (run.outputs.isEmpty ? "主持人正在安排席位…" : "正在综合结论…"))
+                Text(run.isCouncil
+                    ? active.map { "\($0.name) 正在发言" } ?? (run.outputs.isEmpty ? "主持人正在安排席位…" : "正在综合结论…")
+                    : run.objective)
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkSecondary)
                     .lineLimit(1)
                     .contentTransition(.opacity)

@@ -238,6 +238,8 @@ struct DesktopPacedInlineStatusText: View {
 /// Replaces per-tool cards in the transcript so multi-step ReAct progress updates in a single line.
 struct DesktopTurnToolProgressBar: View {
     let progress: DesktopTurnToolProgress
+    let conversationID: UUID
+    let collaborations: DesktopCollaborations?
     @Binding var expanded: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
@@ -270,18 +272,35 @@ struct DesktopTurnToolProgressBar: View {
         progress.tools.flatMap(\.resolvedAudios)
     }
 
+    private var dispatchedMember: DesktopCollaborationOutput? {
+        guard let tool = progress.tools.last(where: { $0.status == .running || $0.status == .pending }),
+              tool.name == "subagent_dispatch" else { return nil }
+        return collaborations?.runs.last {
+            $0.parentConversationID == conversationID && $0.dispatchToolID == tool.id
+        }?.outputs.first
+    }
+
     var body: some View {
+        let member = dispatchedMember
+        let headline = member.map { "\(DesktopPixelAgent.displayName($0.name))出发帮你查" } ?? progress.headline
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 if reduceMotion { expanded.toggle() }
                 else { withAnimation(.smooth(duration: 0.24)) { expanded.toggle() } }
             } label: {
                 HStack(spacing: 7) {
-                    statusIcon
+                    if let member {
+                        DesktopPixelAgentIcon(name: member.name, size: 18, running: member.status == .running)
+                    } else if let returned = progress.tools.last.flatMap({ DesktopPixelAgent.returnedNames($0).first }),
+                       progress.status == .complete {
+                        DesktopPixelAgentIcon(name: returned, size: 18)
+                    } else {
+                        statusIcon
+                    }
                     DesktopPacedInlineStatusText(
                         active: progress.isStreaming && progress.status == .running,
-                        rawStatus: progress.headline,
-                        inactiveText: progress.headline
+                        rawStatus: headline,
+                        inactiveText: headline
                     )
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(hovering || expanded ? DesktopTheme.ink : DesktopTheme.inkSecondary)
@@ -315,8 +334,13 @@ struct DesktopTurnToolProgressBar: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .help(progress.headline)
-            .accessibilityLabel("\(expanded ? "收起" : "展开")进度：\(progress.headline)")
+            .help(headline)
+            .accessibilityLabel("\(expanded ? "收起" : "展开")进度：\(headline)")
+
+            let returns = DesktopPixelAgent.returnGroups(progress.tools)
+            ForEach(returns) { group in
+                DesktopPixelAgentReturnCapsule(items: group.items)
+            }
 
             if !allImages.isEmpty {
                 DesktopMessageImageGallery(images: allImages, maxWidth: 480, alignment: .leading)

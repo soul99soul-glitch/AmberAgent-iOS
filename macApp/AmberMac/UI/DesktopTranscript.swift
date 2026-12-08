@@ -210,6 +210,7 @@ struct DesktopTranscript: View {
                             isTaskStopping: taskStopping,
                             assistantDisplayName: resolvedAssistantName,
                             specialistEmoji: specialistBot?.avatarEmoji,
+                            collaborations: workspace.collaborations,
                             animatedReactionSequences: workspace.animatedReactionSequences[
                                 message.resolvedOrigin(in: conversation.id).canonicalKey
                             ] ?? [:],
@@ -545,6 +546,7 @@ private struct DesktopMessageRow: View, Equatable {
     let isTaskStopping: Bool
     let assistantDisplayName: String
     let specialistEmoji: String?
+    let collaborations: DesktopCollaborations?
     let animatedReactionSequences: [String: Int64]
     let onToggleSupplement: () -> Void
     let onStopTask: () -> Void
@@ -571,7 +573,7 @@ private struct DesktopMessageRow: View, Equatable {
          mutationsDisabled: Bool, highlighted: Bool, followingCount: Int,
          activeTaskToken: UUID? = nil, personaPhrase: String? = nil, isSupplementTarget: Bool = false, isTaskStopping: Bool = false,
          assistantDisplayName: String? = nil, specialistEmoji: String? = nil,
-         animatedReactionSequences: [String: Int64] = [:],
+         collaborations: DesktopCollaborations? = nil, animatedReactionSequences: [String: Int64] = [:],
          onToggleSupplement: @escaping () -> Void = {}, onStopTask: @escaping () -> Void = {},
          onReply: @escaping () -> Void = {},
          onToggleReaction: @escaping (String) -> Void = { _ in },
@@ -590,6 +592,7 @@ private struct DesktopMessageRow: View, Equatable {
         self.isTaskStopping = isTaskStopping
         self.assistantDisplayName = assistantDisplayName ?? settings.assistantDisplayName
         self.specialistEmoji = specialistEmoji
+        self.collaborations = collaborations
         self.animatedReactionSequences = animatedReactionSequences
         self.onToggleSupplement = onToggleSupplement
         self.onStopTask = onStopTask
@@ -613,6 +616,7 @@ private struct DesktopMessageRow: View, Equatable {
                 && lhs.isTaskStopping == rhs.isTaskStopping
                 && lhs.assistantDisplayName == rhs.assistantDisplayName
                 && lhs.specialistEmoji == rhs.specialistEmoji
+                && lhs.collaborations === rhs.collaborations
                 && lhs.animatedReactionSequences == rhs.animatedReactionSequences
                 && lhs.settings === rhs.settings && lhs.speech === rhs.speech && lhs.shelf === rhs.shelf
                 && lhs.reasoningExpansion === rhs.reasoningExpansion
@@ -811,6 +815,7 @@ private struct DesktopMessageRow: View, Equatable {
                    ) {
                     DesktopTurnToolProgressBar(
                         progress: progress,
+                        conversationID: conversationID, collaborations: collaborations,
                         expanded: Binding(
                             get: { reasoningExpansion[tool: message.id, "__turn_progress__"] },
                             set: { reasoningExpansion[tool: message.id, "__turn_progress__"] = $0 }

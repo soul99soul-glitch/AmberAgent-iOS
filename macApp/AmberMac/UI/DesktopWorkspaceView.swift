@@ -32,6 +32,7 @@ struct DesktopWorkspaceView: View {
     @State private var knowledgePresented = false
     @State private var backupPresented = false
     @State private var collaborationsPresented = false
+    @State private var collaborationToOpen: UUID?
     @State private var recipesPresented = false
     @State private var searchSettingsPresented = false
     @State private var imageGenerationOwner: ImageGenerationOwner?
@@ -148,9 +149,14 @@ struct DesktopWorkspaceView: View {
                                 .padding(.horizontal, 24)
                                 .padding(.bottom, 8)
                         }
-                        if let runID = workspace.composerRunID, let run = workspace.collaborations.runs.first(where: { $0.id == runID }) {
-                            DesktopCollaborationProgress(run: run, onOpen: { collaborationsPresented = true },
-                                onStop: { workspace.collaborations.cancel(runID) })
+                        if let run = workspace.collaborations.runs.last(where: {
+                            !$0.status.isTerminal && $0.parentConversationID == workspace.selectedID &&
+                                (!$0.isCouncil || $0.id == workspace.composerRunID)
+                        }) {
+                            DesktopCollaborationProgress(run: run, onOpen: {
+                                collaborationToOpen = run.id
+                                collaborationsPresented = true
+                            }, onStop: { workspace.collaborations.cancel(run.id) })
                                 .frame(maxWidth: DesktopTheme.contentWidth)
                                 .padding(.horizontal, 24)
                                 .padding(.bottom, 8)
@@ -227,8 +233,8 @@ struct DesktopWorkspaceView: View {
         .sheet(isPresented: $filesPresented) { DesktopWorkspaceFilesView(workspace: workspace) }
         .sheet(isPresented: $tasksPresented) { DesktopAgentTasksView(workspace: workspace) }
         .sheet(isPresented: $backupPresented) { DesktopBackupView(workspace: workspace) }
-        .sheet(isPresented: $collaborationsPresented) {
-            DesktopCollaborationsView(workspace: workspace) { conversationID, messageID in
+        .sheet(isPresented: $collaborationsPresented, onDismiss: { collaborationToOpen = nil }) {
+            DesktopCollaborationsView(workspace: workspace, initialRunID: collaborationToOpen) { conversationID, messageID in
                 transcriptFocus = DesktopTranscriptFocus(conversationID: conversationID, messageID: messageID)
                 workspace.select(conversationID)
                 collaborationsPresented = false

@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct DesktopCollaborationsView: View {
     @Bindable var workspace: DesktopWorkspace
+    var initialRunID: UUID? = nil
     let onOpenSavedResult: (UUID, UUID) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -18,6 +19,8 @@ struct DesktopCollaborationsView: View {
     @State private var hostPlansSeats = false
     @State private var timeoutSeconds = 180
     @State private var selectedRunID: UUID?
+    @State private var retainedRunID: UUID?
+    @State private var executionMode = DesktopSubagentExecutionMode.durable
     @State private var error: String?
 
     private var ownerRuns: [DesktopCollaborationRun] {
@@ -104,7 +107,16 @@ struct DesktopCollaborationsView: View {
         .padding(24).frame(width: 820, height: 700)
         .background(DesktopTheme.background(colorScheme))
         .tint(DesktopTheme.accent)
-        .onAppear { selectedRunID = ownerRuns.first?.id }
+        .onAppear { selectedRunID = initialRunID ?? ownerRuns.first?.id }
+        .onChange(of: selectedRunID, initial: true) { _, id in
+            if let retainedRunID { workspace.collaborations.setResultViewOpen(retainedRunID, open: false) }
+            if let id { workspace.collaborations.setResultViewOpen(id, open: true) }
+            retainedRunID = id
+        }
+        .onDisappear {
+            if let retainedRunID { workspace.collaborations.setResultViewOpen(retainedRunID, open: false) }
+            retainedRunID = nil
+        }
     }
 
     private var configuration: some View {
@@ -174,6 +186,12 @@ struct DesktopCollaborationsView: View {
                     .font(.system(size: 12)).fixedSize()
             }
             if council { modelPicker("综合模型", selection: $synthesisModelID) }
+            else {
+                Picker("执行方式", selection: $executionMode) {
+                    ForEach(DesktopSubagentExecutionMode.allCases) { mode in Text(mode.title).tag(mode) }
+                }
+                .fixedSize()
+            }
             HStack {
                 Text("同时执行最多 \(workspace.collaborations.maxConcurrent) 个成员，其余按顺序等待。")
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
@@ -187,7 +205,7 @@ struct DesktopCollaborationsView: View {
 
     private func modelPicker(_ label: String, selection: Binding<UUID?>) -> some View {
         Picker(label, selection: selection) {
-            Text("当前会话模型").tag(Optional<UUID>.none)
+            Text(council ? "当前会话模型" : "自动轮换模型").tag(Optional<UUID>.none)
             ForEach(workspace.settings.modelSelections) { model in
                 Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
             }
@@ -196,23 +214,29 @@ struct DesktopCollaborationsView: View {
     }
 
     private func outputCard(_ output: DesktopCollaborationOutput) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let isSubagent = selectedRun?.isCouncil == false
+        let name = isSubagent ? DesktopPixelAgent.displayName(output.name) : output.name
+        let report = isSubagent ? DesktopSubagentReport.clean(output.text) : output.text
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(output.name).font(.system(size: 13, weight: .semibold))
+                if isSubagent {
+                    DesktopPixelAgentIcon(name: name, size: 22, running: output.status == .running)
+                }
+                Text(name).font(.system(size: 13, weight: .semibold))
                 Text(output.modelName).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).lineLimit(1)
                 Spacer()
                 if output.status == .running || output.status == .queued { ProgressView().controlSize(.mini) }
                 Text(output.status.title).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                if !output.text.isEmpty {
+                if !report.isEmpty {
                     Button {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(output.text, forType: .string)
+                        NSPasteboard.general.setString(report, forType: .string)
                     } label: { Image(systemName: "doc.on.doc") }
-                    .buttonStyle(.borderless).accessibilityLabel("复制 \(output.name) 的结果")
+                    .buttonStyle(.borderless).accessibilityLabel("复制 \(name) 的结果")
                 }
             }
-            if !output.text.isEmpty {
-                DesktopMarkdown(text: output.text, fontFamily: workspace.settings.messageFontFamily, fontSize: workspace.settings.messageFontSize)
+            if !report.isEmpty {
+                DesktopMarkdown(text: report, fontFamily: workspace.settings.messageFontFamily, fontSize: workspace.settings.messageFontSize)
             }
             if let error = output.error { Text(error).font(.system(size: 13)).foregroundStyle(DesktopTheme.accent).fixedSize(horizontal: false, vertical: true) }
             if !output.steps.isEmpty {
@@ -225,7 +249,10 @@ struct DesktopCollaborationsView: View {
                                     if !step.result.isEmpty { Text(step.result).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).lineLimit(3) }
                                 }
                             } else {
-                                Text(step.text).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).lineLimit(4)
+                                let text = isSubagent ? DesktopSubagentReport.clean(step.text) : step.text
+                                if !text.isEmpty {
+                                    Text(text).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).lineLimit(4)
+                                }
                             }
                         }
                     }
@@ -248,7 +275,7 @@ struct DesktopCollaborationsView: View {
                     timeoutSeconds: timeoutSeconds)
             } else {
                 selectedRunID = try workspace.collaborations.startSubagents(parentConversationID: owner, objective: objective,
-                    members: members, timeoutSeconds: timeoutSeconds)
+                    members: members, timeoutSeconds: timeoutSeconds, executionMode: executionMode)
             }
             error = nil
         } catch { self.error = error.localizedDescription }
@@ -259,7 +286,11 @@ struct DesktopCollaborationsView: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
         panel.nameFieldStringValue = "Amber-协作结果.md"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let outputs = run.outputs.map { "## \($0.name) · \($0.modelName) · \($0.status.title)\n\n\($0.text)" + ($0.error.map { "\n\n> \($0)" } ?? "") }
+        let outputs = run.outputs.map { output in
+            let name = run.isCouncil ? output.name : DesktopPixelAgent.displayName(output.name)
+            let report = run.isCouncil ? output.text : DesktopSubagentReport.clean(output.text)
+            return "## \(name) · \(output.modelName) · \(output.status.title)\n\n\(report)" + (output.error.map { "\n\n> \($0)" } ?? "")
+        }
         let text = (["# \(run.objective)"] + outputs).joined(separator: "\n\n---\n\n")
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }

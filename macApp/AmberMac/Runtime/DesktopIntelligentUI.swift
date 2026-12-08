@@ -288,10 +288,10 @@ final class DesktopIntelligentUIHost {
         }
     }
 
-    func removeConversation(_ id: UUID) {
+    func removeConversation(_ id: UUID) async {
         let raw = id.uuidString
         let lower = raw.lowercased()
-        stateStore.removeConversations([raw, lower, raw.uppercased()])
+        await stateStore.removeConversations([raw, lower, raw.uppercased()])
         receipts = receipts.filter { $0.key.conversationID.lowercased() != lower }
         pending = pending.filter { $0.conversationID.lowercased() != lower }
         let before = recordedEntries.count

@@ -41,8 +41,97 @@ enum DesktopSubagentToolPolicy {
     /// The `subagent_report` arguments become the member's output text; nil rejects an empty report.
     static func reportText(arguments: String) -> String? {
         guard let object = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any] else { return nil }
-        let parts = ["summary", "findings"].compactMap { (object[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+        let report = DesktopSubagentReport.format(summary: object["summary"] as? String, findings: object["findings"] as? String)
+        return report.isEmpty ? nil : report
+    }
+}
+
+enum DesktopSubagentReport {
+    private static let tag = try! NSRegularExpression(
+        pattern: #"<(/?)[|｜]DSML(?:[|｜]([a-z_]*)([^<>\r\n]*)(?:>|(?=[<\r\n]|\z))|(?=\s*\z))"#,
+        options: .caseInsensitive
+    )
+    private static let nameAttribute = try! NSRegularExpression(pattern: #"(?:^|\s)name\s*=\s*["']([^"']+)["']"#)
+    private static let arrayElement = try! NSRegularExpression(pattern: #"\A\s*("(?:[^"\\]|\\.)*")\s*(?:,|(?=\]|\z))"#)
+
+    /// Recover report text from literal DeepSeek tags. This does not execute any of the calls.
+    static func clean(_ raw: String) -> String {
+        guard raw.contains("DSML") else { return raw }
+        let tags = tag.matches(in: raw, range: NSRange(raw.startIndex..., in: raw))
+        guard !tags.isEmpty else { return raw }
+        var prose = ""
+        var fields: [String: String] = [:]
+        var insideCalls = false
+        var insideInvoke = false
+        var reportInvoke = false
+        var field: String?
+        var cursor = raw.startIndex
+
+        func collect(until end: String.Index) {
+            let body = raw[cursor..<end]
+            if let field { fields[field, default: ""].append(contentsOf: body) }
+            else if !insideCalls && !insideInvoke { prose.append(contentsOf: body) }
+        }
+
+        for match in tags {
+            guard let bounds = Range(match.range, in: raw) else { continue }
+            collect(until: bounds.lowerBound)
+            cursor = bounds.upperBound
+            let closing = capture(match, at: 1, in: raw) == "/"
+            let attributes = capture(match, at: 3, in: raw) ?? ""
+            let name = nameAttribute.firstMatch(in: attributes, range: NSRange(attributes.startIndex..., in: attributes))
+                .flatMap { capture($0, at: 1, in: attributes) }
+            switch capture(match, at: 2, in: raw)?.lowercased() {
+            case "function_calls", "tool_calls":
+                insideCalls = !closing
+                insideInvoke = false
+                reportInvoke = false
+                field = nil
+            case "invoke":
+                insideInvoke = !closing
+                reportInvoke = !closing && name == DesktopSubagentToolPolicy.reportToolName
+                field = nil
+            case "parameter":
+                field = !closing && reportInvoke && (name == "summary" || name == "findings") ? name : nil
+            default:
+                break
+            }
+        }
+        collect(until: raw.endIndex)
+        let report = format(summary: fields["summary"], findings: fields["findings"])
+        return report.isEmpty ? prose.trimmingCharacters(in: .whitespacesAndNewlines) : report
+    }
+
+    static func format(summary: String?, findings: String?) -> String {
+        let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let findings = findings?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let firstElement = findings.dropFirst().first(where: { !$0.isWhitespace })
+        let isStringArray = findings.hasPrefix("[") && (firstElement == "\"" || firstElement == "]" || firstElement == nil)
+        let notes = isStringArray ? findingLines(findings) : findings
+        return [summary, notes].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    private static func findingLines(_ raw: String) -> String {
+        var findings: [String] = []
+        if let decoded = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)) {
+            findings = decoded
+        } else {
+            // A cutoff may leave an unterminated array. Keep complete JSON strings up to the cutoff.
+            var remaining = String(raw.dropFirst())
+            while let match = arrayElement.firstMatch(in: remaining, range: NSRange(remaining.startIndex..., in: remaining)),
+                  let element = capture(match, at: 1, in: remaining),
+                  let decoded = try? JSONDecoder().decode(String.self, from: Data(element.utf8)),
+                  let bounds = Range(match.range, in: remaining) {
+                findings.append(decoded)
+                remaining.removeSubrange(bounds)
+            }
+        }
+        return findings.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.map { "- \($0)" }.joined(separator: "\n")
+    }
+
+    private static func capture(_ match: NSTextCheckingResult, at index: Int, in text: String) -> String? {
+        Range(match.range(at: index), in: text).map { String(text[$0]) }
     }
 }
 
@@ -88,6 +177,16 @@ enum DesktopCollaborationStatus: String, Codable, Sendable {
     var isTerminal: Bool { self != .queued && self != .running }
 }
 
+enum DesktopSubagentExecutionMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case ephemeral, durable
+    var id: Self { self }
+    var title: String { self == .ephemeral ? "临时协作" : "保留步骤" }
+
+    static func automatic(for role: String) -> Self {
+        ["explorer", "fixer", "historian"].contains(role) ? .ephemeral : .durable
+    }
+}
+
 struct DesktopCollaborationOutput: Codable, Equatable, Identifiable, Sendable {
     struct Step: Codable, Equatable, Sendable {
         var tool: String?
@@ -97,7 +196,7 @@ struct DesktopCollaborationOutput: Codable, Equatable, Identifiable, Sendable {
     }
     let id: UUID
     let name: String
-    let modelName: String
+    var modelName: String
     var text = ""
     var status: DesktopCollaborationStatus = .queued
     var error: String?
@@ -130,11 +229,13 @@ struct DesktopCollaborationRun: Codable, Equatable, Identifiable, Sendable {
     var error: String?
     var mode: DesktopCouncilMode = .freeChat
     var rounds = 1
+    var executionMode: DesktopSubagentExecutionMode?
+    var dispatchToolID: String?
 }
 
 extension DesktopCollaborationRun {
     private enum CodingKeys: String, CodingKey {
-        case id, parentConversationID, objective, isCouncil, createdAt, outputs, finalText, status, error, mode, rounds
+        case id, parentConversationID, objective, isCouncil, createdAt, outputs, finalText, status, error, mode, rounds, executionMode, dispatchToolID
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -149,6 +250,8 @@ extension DesktopCollaborationRun {
         error = try values.decodeIfPresent(String.self, forKey: .error)
         mode = try values.decodeIfPresent(DesktopCouncilMode.self, forKey: .mode) ?? .freeChat
         rounds = try values.decodeIfPresent(Int.self, forKey: .rounds) ?? 1
+        executionMode = try values.decodeIfPresent(DesktopSubagentExecutionMode.self, forKey: .executionMode)
+        dispatchToolID = try values.decodeIfPresent(String.self, forKey: .dispatchToolID)
     }
 }
 
@@ -200,6 +303,9 @@ private actor DesktopCollaborationStore {
     @ObservationIgnored private var cancelled: Set<UUID> = []
     @ObservationIgnored private var timedOut: Set<UUID> = []
     @ObservationIgnored private var occupied: Set<UUID> = []
+    @ObservationIgnored private var modelReservations: [UUID: Route] = [:]
+    @ObservationIgnored private var recentProviders: [UUID] = []
+    @ObservationIgnored private var openResultViews: [UUID: Int] = [:]
     @ObservationIgnored private var queue: [UUID] = []
     @ObservationIgnored private var waiters: [UUID: (runID: UUID, continuation: CheckedContinuation<Bool, Never>)] = [:]
     /// Set by the production composition root; without it sub-agents use the text-only path.
@@ -249,9 +355,11 @@ private actor DesktopCollaborationStore {
 
     @discardableResult
     func startSubagents(parentConversationID: UUID, objective: String,
-        members: [DesktopCollaborationMember], timeoutSeconds: Int = 180) throws -> UUID {
+        members: [DesktopCollaborationMember], timeoutSeconds: Int = 180,
+        executionMode: DesktopSubagentExecutionMode = .durable, dispatchToolID: String? = nil) throws -> UUID {
         try start(parentConversationID: parentConversationID, objective: objective, members: members,
-            synthesisModelID: nil, council: false, mode: .freeChat, rounds: 1, timeoutSeconds: timeoutSeconds)
+            synthesisModelID: nil, council: false, mode: .freeChat, rounds: 1, timeoutSeconds: timeoutSeconds,
+            executionMode: executionMode, dispatchToolID: dispatchToolID)
     }
 
     /// Empty `seats` lets the host plan 2–5 seats before the first round.
@@ -263,7 +371,8 @@ private actor DesktopCollaborationStore {
     }
 
     private func start(parentConversationID: UUID, objective: String, members: [DesktopCollaborationMember],
-        synthesisModelID: UUID?, council: Bool, mode: DesktopCouncilMode, rounds: Int, timeoutSeconds: Int) throws -> UUID {
+        synthesisModelID: UUID?, council: Bool, mode: DesktopCouncilMode, rounds: Int, timeoutSeconds: Int,
+        executionMode: DesktopSubagentExecutionMode? = nil, dispatchToolID: String? = nil) throws -> UUID {
         guard !isLoading else { throw DesktopRuntimeError.message("正在读取协作记录，请稍后重试。") }
         guard loadError == nil else { throw DesktopRuntimeError.message("协作记录尚未读取成功，请先重试读取。") }
         let objective = objective.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -273,13 +382,21 @@ private actor DesktopCollaborationStore {
         }
         guard (1...5).contains(rounds) else { throw DesktopRuntimeError.message("议会轮次须为 1–5。") }
         guard (1...600).contains(timeoutSeconds) else { throw DesktopRuntimeError.message("任务超时须为 1–600 秒。") }
-        let routes = try members.map(route)
+        var usedNames = Set(runs.filter { $0.parentConversationID == parentConversationID && !$0.isCouncil }
+            .flatMap { $0.outputs.map { DesktopPixelAgent.displayName($0.name) } })
+        let routes = try members.map { member -> Route in
+            if council { return try route(member) }
+            var child = member
+            child.name = DesktopPixelAgent.assignName(preferred: member.name, used: usedNames)
+            usedNames.insert(child.name)
+            return try initialSubagentRoute(child)
+        }
         let host = council ? try route(.init(name: "综合", rolePrompt: "综合各席位的结论，说明共识、分歧、证据不足与可执行建议。", modelID: synthesisModelID)) : nil
         let id = UUID()
         let record = DesktopCollaborationRun(id: id, parentConversationID: parentConversationID, objective: objective,
             isCouncil: council, createdAt: Date(), outputs: council ? [] : routes.map {
                 DesktopCollaborationOutput(id: $0.member.id, name: $0.member.name, modelName: $0.modelName)
-            }, mode: mode, rounds: rounds)
+            }, mode: mode, rounds: rounds, executionMode: executionMode, dispatchToolID: dispatchToolID)
         runs.append(record)
         tasks[id] = Task { [weak self] in
             guard let self else { return }
@@ -294,10 +411,10 @@ private actor DesktopCollaborationStore {
             }
             await withTaskGroup(of: Void.self) { group in
                 for route in routes {
-                    let tools = toolRequest(route, ownerID: parentConversationID, objective: objective)
                     group.addTask {
-                        await self.generate(route, outputID: route.member.id, runID: id, system: route.member.rolePrompt + Self.textOnlySuffix,
-                            prompt: objective, tools: tools, timeoutSeconds: timeoutSeconds)
+                        await self.generate(route, outputID: route.member.id, runID: id,
+                            system: DesktopPixelAgent.prompt(name: route.member.name, duty: route.member.rolePrompt) + Self.textOnlySuffix,
+                            prompt: objective, subagentOwner: parentConversationID, timeoutSeconds: timeoutSeconds)
                     }
                 }
             }
@@ -365,7 +482,7 @@ private actor DesktopCollaborationStore {
     private func speak(_ route: Route, name: String, runID: UUID, system: String, prompt: String, timeoutSeconds: Int) async -> DesktopCollaborationOutput? {
         let outputID = UUID()
         update(runID) { $0.outputs.append(DesktopCollaborationOutput(id: outputID, name: name, modelName: route.modelName)) }
-        await generate(route, outputID: outputID, runID: runID, system: system, prompt: prompt, tools: nil, timeoutSeconds: timeoutSeconds)
+        await generate(route, outputID: outputID, runID: runID, system: system, prompt: prompt, timeoutSeconds: timeoutSeconds)
         return runs.first(where: { $0.id == runID })?.outputs.first { $0.id == outputID }
     }
 
@@ -375,7 +492,8 @@ private actor DesktopCollaborationStore {
         guard toolRunner != nil else { return nil }
         let role = DesktopCollaborationRole.builtIns.first { $0.id == route.member.roleID }
         return DesktopCollaborationToolRequest(configuration: route.configuration, apiKey: route.apiKey, ownerID: ownerID,
-            systemPrompt: route.member.rolePrompt + "\n\n你是子代理 \(route.member.name)。只使用允许的工具完成目标；完成后调用 subagent_report 提交简洁结论与发现。不要向用户追问。",
+            systemPrompt: DesktopPixelAgent.prompt(name: route.member.name, duty: route.member.rolePrompt)
+                + "\n\n只使用允许的工具完成目标。完成后调用 subagent_report 提交简洁结论与发现。",
             objective: objective, toolNames: DesktopSubagentToolPolicy.toolNames(for: role), maxSteps: (role?.maxTurns ?? 4) + 1,
             skillNames: route.member.skillNames.isEmpty ? role?.defaultSkillNames ?? [] : route.member.skillNames)
     }
@@ -421,6 +539,44 @@ private actor DesktopCollaborationStore {
         return Route(member: member, configuration: config, apiKey: key)
     }
 
+    private func initialSubagentRoute(_ member: DesktopCollaborationMember) throws -> Route {
+        guard member.modelID == nil else { return try route(member) }
+        if let pooled = preferredRoute(for: member) { return pooled }
+        return try route(member)
+    }
+
+    private func preferredRoute(for member: DesktopCollaborationMember, excluding failed: Route? = nil) -> Route? {
+        var candidates = settings.modelSelections.compactMap { model -> Route? in
+            guard model.id != failed?.configuration.selectedModel?.id else { return nil }
+            var candidate = member
+            candidate.modelID = model.id
+            guard let resolved = try? route(candidate) else { return nil }
+            return Route(member: member, configuration: resolved.configuration, apiKey: resolved.apiKey)
+        }
+        if let failed {
+            let distinct = candidates.filter { $0.configuration.id != failed.configuration.id }
+            if !distinct.isEmpty { candidates = distinct }
+        }
+        let counts = Dictionary(grouping: modelReservations.values, by: { $0.configuration.id }).mapValues(\.count)
+        let activeModels = Dictionary(grouping: modelReservations.values, by: { $0.configuration.selectedModel?.id }).mapValues(\.count)
+        return candidates.min {
+            let left = $0.configuration, right = $1.configuration
+            let providerA = counts[left.id, default: 0], providerB = counts[right.id, default: 0]
+            if providerA != providerB { return providerA < providerB }
+            let recentA = recentProviders.firstIndex(of: left.id) ?? -1
+            let recentB = recentProviders.firstIndex(of: right.id) ?? -1
+            if recentA != recentB { return recentA < recentB }
+            return activeModels[left.selectedModel?.id, default: 0] < activeModels[right.selectedModel?.id, default: 0]
+        }
+    }
+
+    private func reserve(_ route: Route, executionID: UUID) {
+        modelReservations[executionID] = route
+        recentProviders.removeAll { $0 == route.configuration.id }
+        recentProviders.append(route.configuration.id)
+        if recentProviders.count > 24 { recentProviders.removeFirst() }
+    }
+
     private func acquire(_ childID: UUID, runID: UUID) async -> Bool {
         guard !cancelled.contains(runID), !Task.isCancelled else { return false }
         if occupied.count < maxConcurrent { occupied.insert(childID); return true }
@@ -438,72 +594,131 @@ private actor DesktopCollaborationStore {
         }
     }
 
-    private func generate(_ route: Route, outputID childID: UUID, runID: UUID, system: String, prompt: String,
-        tools: DesktopCollaborationToolRequest?, timeoutSeconds: Int) async {
+    private func generate(_ baseline: Route, outputID childID: UUID, runID: UUID, system: String, prompt: String,
+        subagentOwner: UUID? = nil, timeoutSeconds: Int) async {
         let executionID = UUID()
         guard await acquire(executionID, runID: runID) else {
             updateOutput(runID, childID) { $0.status = .cancelled }; return
         }
-        defer { release(executionID); generations[executionID] = nil; timedOut.remove(executionID) }
-        guard !cancelled.contains(runID), !Task.isCancelled else {
+        defer {
+            modelReservations[executionID] = nil
+            timedOut.remove(executionID)
+            release(executionID)
+        }
+        guard !stopped(runID) else {
             updateOutput(runID, childID) { $0.status = .cancelled }; return
         }
-        updateOutput(runID, childID) { $0.status = .running }
-        do {
-            let generation: DesktopGeneration
-            if let tools, let toolRunner {
-                generation = try toolRunner(tools) { [weak self] steps in self?.updateOutput(runID, childID) { $0.steps = steps } }
-            } else {
-                // The old start entry has no tools/context, so children cannot recurse.
-                generation = try provider.start(configuration: route.configuration, apiKey: route.apiKey,
-                    messages: [DesktopMessage(role: .system, text: system), DesktopMessage(role: .user, text: prompt)], responseID: executionID)
-            }
-            generations[executionID] = (runID, generation)
-            let deadline = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(timeoutSeconds)) } catch { return }
-                self?.timedOut.insert(executionID); generation.cancel()
-            }
-            defer { deadline.cancel() }
-            await withTaskCancellationHandler {
-                for await _ in generation.signals {
-                    if consume(generation.drain(), runID: runID, childID: childID, executionID: executionID) { return }
-                }
-                if consume(generation.drain(), runID: runID, childID: childID, executionID: executionID) { return }
-                let expired = timedOut.contains(executionID)
-                let wasCancelled = cancelled.contains(runID) || Task.isCancelled
-                updateOutput(runID, childID) {
-                    $0.status = expired ? .timedOut : wasCancelled ? .cancelled : .failed
-                    $0.error = expired ? "任务已超时。" : wasCancelled ? nil : "模型请求结束，但未收到终态。"
-                }
 
-            } onCancel: { generation.cancel() }
-        } catch {
-            updateOutput(runID, childID) { $0.status = .failed; $0.error = "无法启动模型，请检查服务商配置。" }
+        let deadline = ContinuousClock.now + .seconds(timeoutSeconds)
+        var route = baseline
+        if subagentOwner != nil, baseline.member.modelID == nil {
+            route = preferredRoute(for: baseline.member) ?? baseline
+        }
+        for attempt in 0...1 {
+            guard !stopped(runID), ContinuousClock.now < deadline else {
+                finishAttempt(nil, runID: runID, childID: childID, expired: !stopped(runID))
+                return
+            }
+            reserve(route, executionID: executionID)
+            updateOutput(runID, childID) { $0.status = .running; $0.modelName = route.modelName }
+            let attemptID = UUID()
+            do {
+                let generation: DesktopGeneration
+                if let subagentOwner, let request = toolRequest(route, ownerID: subagentOwner, objective: prompt), let toolRunner {
+                    let modelID = route.configuration.selectedModel?.id
+                    generation = try toolRunner(request) { [weak self] steps in
+                        guard let self, let reservation = self.modelReservations[executionID],
+                              reservation.configuration.selectedModel?.id == modelID else { return }
+                        self.updateOutput(runID, childID) { $0.steps = steps }
+                    }
+                } else {
+                    generation = try provider.start(configuration: route.configuration, apiKey: route.apiKey,
+                        messages: [DesktopMessage(role: .system, text: system), DesktopMessage(role: .user, text: prompt)], responseID: attemptID)
+                }
+                generations[attemptID] = (runID, generation)
+                let (event, hasBody) = await awaitAttempt(generation, runID: runID, childID: childID,
+                    executionID: executionID, deadline: deadline)
+                generations[attemptID] = nil
+                let expired = timedOut.contains(executionID)
+                if attempt == 0, subagentOwner != nil, case .failed = event, !hasBody,
+                   !expired, !stopped(runID), generation.retryableProviderFailure != nil {
+                    modelReservations[executionID] = nil
+                    if let next = preferredRoute(for: baseline.member, excluding: route) {
+                        updateOutput(runID, childID) { $0.steps = []; $0.text = "" }
+                        route = next
+                        continue
+                    }
+                }
+                finishAttempt(event, runID: runID, childID: childID, expired: expired)
+                return
+            } catch {
+                updateOutput(runID, childID) { $0.status = .failed; $0.error = "无法启动模型，请检查服务商配置。" }
+                return
+            }
         }
     }
 
-    private func consume(_ events: [DesktopProviderEvent], runID: UUID, childID: UUID, executionID: UUID) -> Bool {
-        for event in events {
-            switch event {
-            case .snapshot(let text, _, _, _, _): updateOutput(runID, childID) { $0.text = text }
-            case .transcript(let messages):
-                if let text = messages.last(where: { $0.role == .assistant })?.text { updateOutput(runID, childID) { $0.text = text } }
-            case .complete:
-                updateOutput(runID, childID) {
-                    $0.status = $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .failed : .completed
-                    if $0.status == .failed { $0.error = "模型未返回文字内容。" }
+    private func awaitAttempt(_ generation: DesktopGeneration, runID: UUID, childID: UUID,
+        executionID: UUID, deadline: ContinuousClock.Instant) async -> (DesktopProviderEvent?, Bool) {
+        let watchdog = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            self?.timedOut.insert(executionID)
+            generation.cancel()
+        }
+        defer { watchdog.cancel() }
+        var hasBody = false
+        return await withTaskCancellationHandler {
+            for await _ in generation.signals {
+                if let terminal = receive(generation.drain(), runID: runID, childID: childID, hasBody: &hasBody) {
+                    return (terminal, hasBody)
                 }
-                return true
-            case .failed:
-                updateOutput(runID, childID) { $0.status = .failed; $0.error = "模型生成失败，请检查模型配置或网络后重试。" }
-                return true
-            case .cancelled:
-                let expired = timedOut.contains(executionID)
-                updateOutput(runID, childID) { $0.status = expired ? .timedOut : .cancelled; $0.error = expired ? "任务已超时。" : nil }
-                return true
+            }
+            let terminal = receive(generation.drain(), runID: runID, childID: childID, hasBody: &hasBody)
+            return (terminal, hasBody)
+        } onCancel: { generation.cancel() }
+    }
+
+    private func receive(_ events: [DesktopProviderEvent], runID: UUID, childID: UUID, hasBody: inout Bool) -> DesktopProviderEvent? {
+        for event in events {
+            let text: String?
+            switch event {
+            case .snapshot(let value, _, _, _, _): text = value
+            case .transcript(let messages): text = messages.filter { $0.role == .assistant }.map(\.text).joined(separator: "\n")
+            case .complete, .failed, .cancelled: return event
+            }
+            if let text {
+                hasBody = hasBody || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                updateOutput(runID, childID) { $0.text = text }
             }
         }
-        return false
+        return nil
+    }
+
+    private func finishAttempt(_ event: DesktopProviderEvent?, runID: UUID, childID: UUID, expired: Bool) {
+        let isSubagent = runs.first(where: { $0.id == runID })?.isCouncil == false
+        updateOutput(runID, childID) { output in
+            if isSubagent { output.text = DesktopSubagentReport.clean(output.text) }
+            if expired {
+                output.status = .timedOut; output.error = "任务已超时。"
+            } else if stopped(runID) {
+                output.status = .cancelled
+            } else {
+                switch event {
+                case .complete:
+                    let empty = output.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    output.status = empty ? .failed : .completed
+                    if empty { output.error = "模型未返回文字内容。" }
+                case .failed(let reason):
+                    output.status = .failed
+                    output.error = [DesktopProviderFailure.moderation.message, DesktopProviderFailure.rateLimited.message].contains(reason)
+                        ? reason : "模型生成失败，请检查模型配置或网络后重试。"
+                case .cancelled:
+                    output.status = .cancelled
+                default:
+                    output.status = .failed; output.error = "模型请求结束，但未收到终态。"
+                }
+            }
+        }
     }
 
     private func update(_ runID: UUID, _ mutate: (inout DesktopCollaborationRun) -> Void) {
@@ -517,9 +732,22 @@ private actor DesktopCollaborationStore {
             mutate(&record.outputs[index])
         }
     }
+    func setResultViewOpen(_ runID: UUID, open: Bool) {
+        if open { openResultViews[runID, default: 0] += 1 }
+        else if let count = openResultViews[runID] { openResultViews[runID] = count > 1 ? count - 1 : nil }
+    }
+
     private func finish(_ runID: UUID, status: DesktopCollaborationStatus) async {
         update(runID) { $0.status = status }
         guard await persistSnapshot().value, let run = runs.first(where: { $0.id == runID }) else { return }
+        if run.executionMode == .ephemeral, status == .completed, run.finalText.count <= 2_400,
+           openResultViews[runID] == nil, run.outputs.contains(where: { !$0.steps.isEmpty }) {
+            // The short, complete report is already on disk. Mac workers have no nested conversations to remove.
+            update(runID) { record in
+                for index in record.outputs.indices { record.outputs[index].steps = [] }
+            }
+            if !(await persistSnapshot().value) { update(runID) { $0.outputs = run.outputs } }
+        }
         let outcome: DesktopNotificationOutcome
         switch status {
         case .completed: outcome = .completed

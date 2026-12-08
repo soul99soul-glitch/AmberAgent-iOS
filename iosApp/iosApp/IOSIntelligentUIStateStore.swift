@@ -1,7 +1,11 @@
 import CryptoKit
 import Foundation
 import Observation
+#if os(macOS)
+import AppKit
+#else
 import UIKit
+#endif
 
 struct IOSIntelligentUISource: Codable, Hashable, Sendable {
     let conversationID: String
@@ -104,8 +108,13 @@ final class IOSIntelligentUIStateStore {
             )
             self.writer = writerInstance
             startAsyncHydration(fileURL: fileURL, writer: writerInstance)
+            #if os(macOS)
+            let backgroundNotification = NSApplication.didResignActiveNotification
+            #else
+            let backgroundNotification = UIApplication.didEnterBackgroundNotification
+            #endif
             backgroundObserver = NotificationCenter.default.addObserver(
-                forName: UIApplication.didEnterBackgroundNotification,
+                forName: backgroundNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in

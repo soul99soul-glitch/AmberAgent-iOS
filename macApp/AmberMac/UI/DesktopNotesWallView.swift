@@ -253,6 +253,7 @@ private struct FocusPostcardView: View {
                         }
                     }
                     Spacer()
+                    if let key = entry.pixelHelperKey { DesktopPixelHelperBadge(identity: key) }
                     if entry.pinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 12))
@@ -341,6 +342,7 @@ private struct StickyGridCardView: View {
                         .foregroundStyle(DesktopTheme.inkTertiary)
                         .lineLimit(1)
                     Spacer(minLength: 0)
+                    if let key = entry.pixelHelperKey { DesktopPixelHelperBadge(identity: key) }
                     if entry.pinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 10))

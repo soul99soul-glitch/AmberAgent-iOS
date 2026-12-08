@@ -62,22 +62,34 @@ import CryptoKit
             guard let input = try? DesktopProviderBridge.shared.messages(json: inputJSON) else {
                 generation.yield(.failed("无法构造子代理请求。")); return
             }
-            let result = await engine.run(providerSetting: provider, messages: input, params: params, onMessagesUpdated: { messages in
+            let result = await engine.run(providerSetting: provider, messages: input, params: params, onAssistantText: { report.observeBody($0) }, onMessagesUpdated: { messages in
                 let steps = Self.steps(messages)
                 Task { @MainActor in onSteps(steps) }
             })
             onSteps(Self.steps(result.messages))
             if result.wasCancelled || Task.isCancelled { generation.yield(.cancelled); return }
+            let fallback = result.messages.last { $0.role == .assistant }?.parts
+                .compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n") ?? ""
+            if result.hitOutputLimit {
+                let recovered = DesktopSubagentReport.clean(fallback)
+                if !recovered.isEmpty, recovered != fallback {
+                    generation.yield(.snapshot(text: recovered, reasoning: ""))
+                }
+            }
             if configuration.authMode == .chatgptSiwc, let failure = result.providerFailureMessage,
                let planError = DesktopSIWCError.planError(in: failure) {
                 generation.yield(.failed(planError.localizedDescription)); return
+            }
+            if let failure = result.providerFailureMessage.flatMap({ DesktopProviderFailure.classify($0) }) {
+                let hasBody = report.hasBody || Self.steps(Array(result.messages.dropLast())).contains { !$0.text.isEmpty }
+                generation.failWithProviderFailure(failure, allowRetry: !hasBody &&
+                    result.durabilityFailureMessage == nil && result.toolOutcomeUnknown == nil && result.pendingApproval == nil)
+                return
             }
             guard result.providerFailureMessage == nil, result.durabilityFailureMessage == nil, result.toolOutcomeUnknown == nil,
                   result.pendingApproval == nil, !result.guardStopped, !result.hitStepLimit else {
                 generation.yield(.failed("子代理未能完成。")); return
             }
-            let fallback = result.messages.last { $0.role == .assistant }?.parts
-                .compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n") ?? ""
             generation.yield(.snapshot(text: report.captured ?? fallback, reasoning: ""))
             generation.yield(.complete)
         }
@@ -91,7 +103,9 @@ import CryptoKit
                 let output = tool.output.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n")
                 return .init(tool: tool.toolName, arguments: String(tool.input.prefix(200)), result: String(output.prefix(300)))
             }
-            guard let text = (part as? UIMessagePart.Text)?.text.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+            guard let raw = (part as? UIMessagePart.Text)?.text else { return nil }
+            let text = DesktopSubagentReport.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
             return .init(text: String(text.prefix(600)))
         }
     }
@@ -270,10 +284,13 @@ import CryptoKit
     }
 
     /// 四种引擎终态各自对应一条可读原因：先判输出上限（它也带 providerFailureMessage），再判轮数。
-    nonisolated static func stopReason(_ result: IOSAgentToolEngineResult, rounds: Int, authMode: DesktopProviderAuthMode = .apiKey) -> DesktopAgentStopReason? {
+    nonisolated static func stopReason(_ result: IOSAgentToolEngineResult, rounds: Int,
+        authMode: DesktopProviderAuthMode = .apiKey) -> DesktopAgentStopReason? {
         if result.hitOutputLimit { return .outputLimit }
         if authMode == .chatgptSiwc, let failure = result.providerFailureMessage,
            let error = DesktopSIWCError.planError(in: failure) { return .chatGPTPlan(error) }
+        if let raw = result.providerFailureMessage,
+           let failure = DesktopProviderFailure.classify(raw) { return .classifiedProviderFailure(failure) }
         if result.hitStepLimit { return .roundLimit(rounds) }
         if result.guardStopped { return .loopGuard }
         if result.providerFailureMessage != nil { return .providerFailure }
@@ -504,10 +521,27 @@ struct DesktopEngineTransport: IOSAgentTextProvider, IOSAgentStreamingProvider {
     }
 }
 
+extension DesktopProviderFailure {
+    /// The native Gemini route has a structured status before the shared engine formats the error.
+    static func classify(engineError error: Error) -> Self? {
+        if case .httpStatus(let status, let detail) = error as? IOSGeminiError {
+            return classify(detail, status: status)
+        }
+        return classify(error.localizedDescription)
+    }
+}
+
 private final class DesktopSubagentReportExecutor: IOSToolExecutor, @unchecked Sendable {
     private let lock = NSLock()
     private var report: String?
+    private var emittedBody = false
     var captured: String? { lock.withLock { report } }
+    var hasBody: Bool { lock.withLock { emittedBody || report != nil } }
+
+    func observeBody(_ text: String) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        lock.withLock { emittedBody = true }
+    }
 
     func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
         guard let text = DesktopSubagentToolPolicy.reportText(arguments: arguments) else {
@@ -956,7 +990,17 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     }
                     let member = DesktopCollaborationMember(name: role.name, rolePrompt: role.prompt, modelID: try Self.modelID(args["model_id"]),
                         roleID: role.id, skillNames: args["skills"] as? [String] ?? [])
-                    runID = try await collaborations.startSubagents(parentConversationID: owner, objective: Self.string("task", args), members: [member])
+                    let executionMode: DesktopSubagentExecutionMode
+                    if let raw = args["execution_mode"] as? String {
+                        guard let explicit = DesktopSubagentExecutionMode(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+                            throw DesktopRuntimeError.message("子代理执行方式须为 ephemeral 或 durable。")
+                        }
+                        executionMode = explicit
+                    } else {
+                        executionMode = .automatic(for: role.id)
+                    }
+                    runID = try await collaborations.startSubagents(parentConversationID: owner, objective: Self.string("task", args),
+                        members: [member], executionMode: executionMode, dispatchToolID: tool.toolCallId)
                 } else {
                     let rawSeats = args["seats"] as? [[String: Any]] ?? []
                     let seats = try rawSeats.map { DesktopCollaborationMember(name: try Self.string("name", $0),

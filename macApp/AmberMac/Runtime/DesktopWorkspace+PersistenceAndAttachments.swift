@@ -103,7 +103,7 @@ extension DesktopWorkspace {
                 self.pendingAutoGreetByConversation[id] = nil
                 self.insights.remove(id)
                 self.boost.forget(id)
-                self.intelligentUIHost.removeConversation(id)
+                await self.intelligentUIHost.removeConversation(id)
                 if !self.artifactShelf.removeConversation(id) { cleanupFailed = true }
                 do { try await self.files.removeConversation(id) }
                 catch { cleanupFailed = true }

@@ -15,6 +15,13 @@ final class DesktopGeneration: @unchecked Sendable {
     private let signal: AsyncStream<Void>.Continuation
     private let lock = NSLock()
     private var pending: [DesktopProviderEvent] = []
+    private var retryableFailure: DesktopProviderFailure?
+    var retryableProviderFailure: DesktopProviderFailure? { lock.withLock { retryableFailure } }
+
+    func failWithProviderFailure(_ failure: DesktopProviderFailure, allowRetry: Bool = true) {
+        publish(.failed(failure.message), retryableFailure: allowRetry ? failure : nil)
+    }
+
     private var unknownToolOutcome = false
     var hasUnknownToolOutcome: Bool { lock.withLock { unknownToolOutcome } }
 
@@ -50,6 +57,10 @@ final class DesktopGeneration: @unchecked Sendable {
     }
 
     func yield(_ event: DesktopProviderEvent) {
+        publish(event, retryableFailure: nil)
+    }
+
+    private func publish(_ event: DesktopProviderEvent, retryableFailure: DesktopProviderFailure?) {
         lock.lock()
         defer { lock.unlock() }
         guard !terminal else { return }
@@ -60,6 +71,7 @@ final class DesktopGeneration: @unchecked Sendable {
             default: accepted = event
             }
         } else { accepted = event }
+        if case .failed = accepted { self.retryableFailure = retryableFailure }
         pending.append(accepted)
         switch accepted {
         case .snapshot, .transcript: break

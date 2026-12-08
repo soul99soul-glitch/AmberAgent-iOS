@@ -268,8 +268,17 @@ extension DesktopWorkspace {
                 collaborationSaveErrors[runID] = "请先完成原会话的读取或生成，再保存协作结果。"; return
             }
             if conversation.messages.contains(where: { $0.id == runID }) { savedCollaborationRuns.insert(runID); return }
-            let body = run.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? run.outputs.filter { !$0.text.isEmpty }.map { "## \($0.name)\n\n\($0.text)" }.joined(separator: "\n\n") : run.finalText
+            let hasFinalText = !run.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let body: String
+            if run.isCouncil && hasFinalText {
+                body = run.finalText
+            } else {
+                body = run.outputs.filter { !hasFinalText || $0.status == .completed }.compactMap {
+                    let name = run.isCouncil ? $0.name : DesktopPixelAgent.displayName($0.name)
+                    let report = run.isCouncil ? $0.text : DesktopSubagentReport.clean($0.text)
+                    return report.isEmpty ? nil : "## \(name)\n\n\(report)"
+                }.joined(separator: "\n\n")
+            }
             guard !body.isEmpty else { collaborationSaveErrors[runID] = "此任务没有可保存的结果。"; return }
             mutatingBranchConversationIDs.insert(owner)
             let previous = persistence
@@ -672,7 +681,8 @@ extension DesktopWorkspace {
                     isMainPersona: true,
                     conversationId: conversationID.uuidString.lowercased(),
                     sourceKind: .cron,
-                    id: "schedule:\(record.id.uuidString.lowercased())"
+                    id: "schedule:\(record.id.uuidString.lowercased())",
+                    pixelHelperKey: task.pixelHelperKey
                 )
             }
         }

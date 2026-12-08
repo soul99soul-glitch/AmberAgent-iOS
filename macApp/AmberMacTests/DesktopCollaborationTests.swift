@@ -368,4 +368,124 @@ import XCTest
         XCTAssertEqual(result.outputs[0].text, "Reported summary")
         XCTAssertEqual(result.outputs[0].steps.map(\.tool), ["search_web", nil])
     }
+    func testPixelPoolSpreadsProvidersAndRetriesOnlyBeforeBody() async throws {
+        let settings = try settings(), provider = Provider()
+        try settings.saveProvider(DesktopProviderConfiguration(name: "Second provider", kind: .claude,
+            baseURL: "https://second.example.com/v1", models: [DesktopModelConfiguration(modelID: "three", name: "Third")]),
+            apiKey: "test-key-2")
+        let runtime = DesktopCollaborations(settings: settings, provider: provider, maxConcurrent: 2)
+        let owner = UUID()
+        let id = try runtime.startSubagents(parentConversationID: owner, objective: "Find evidence", members: members(2))
+        await waitForCalls(2, provider: provider)
+        XCTAssertNotEqual(provider.calls[0].configuration.id, provider.calls[1].configuration.id)
+        let assigned = try XCTUnwrap(runtime.runs.first).outputs.map(\.name)
+        XCTAssertEqual(Set(assigned).count, 2)
+        XCTAssertTrue(assigned.allSatisfy { DesktopPixelAgent.flavors[$0] != nil })
+        XCTAssertTrue(provider.calls.allSatisfy { $0.messages.first?.text.contains("用户与主代理共同统领小队") == true })
+
+        provider.calls[0].generation.failWithProviderFailure(.moderation)
+        provider.calls[1].generation.yield(.snapshot(text: "Already delivered", reasoning: ""))
+        provider.calls[1].generation.failWithProviderFailure(.rateLimited)
+        await waitForCalls(3, provider: provider)
+        XCTAssertNotEqual(provider.calls[0].configuration.id, provider.calls[2].configuration.id)
+        XCTAssertEqual(provider.calls[0].messages.first?.text, provider.calls[2].messages.first?.text)
+        provider.calls[2].generation.failWithProviderFailure(.rateLimited)
+
+        let finished = await runtime.waitUntilFinished(id)
+        let run = try XCTUnwrap(finished)
+        XCTAssertEqual(provider.calls.count, 3)
+        XCTAssertEqual(run.outputs.map(\.name), assigned)
+        XCTAssertTrue(run.outputs.allSatisfy { $0.error == DesktopProviderFailure.rateLimited.message })
+        XCTAssertTrue(run.outputs.contains { $0.text == "Already delivered" })
+    }
+
+    func testEphemeralTrimKeepsPersistedReportAndOpenResultSteps() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let runtime = DesktopCollaborations(settings: try settings(), provider: Provider(), directory: directory)
+        await runtime.waitUntilLoaded()
+        runtime.toolRunner = { _, onSteps in
+            onSteps([.init(tool: "search_web", result: "Evidence")])
+            let output = DesktopGeneration()
+            output.yield(.snapshot(text: #"<|DSML|invoke name="subagent_report"><|DSML|parameter name="summary">Verified report"#, reasoning: ""))
+            output.yield(.complete)
+            return output
+        }
+        let owner = UUID()
+        let first = try runtime.startSubagents(parentConversationID: owner, objective: "Trim", members: members(1), executionMode: .ephemeral)
+        let second = try runtime.startSubagents(parentConversationID: owner, objective: "Keep", members: members(1), executionMode: .ephemeral)
+        runtime.setResultViewOpen(second, open: true)
+        _ = await runtime.waitUntilFinished(first)
+        _ = await runtime.waitUntilFinished(second)
+        let recorded = try JSONDecoder().decode([DesktopCollaborationRun].self,
+            from: Data(contentsOf: directory.appendingPathComponent("runs.json")))
+        XCTAssertEqual(Set(recorded.flatMap { $0.outputs.map(\.name) }).count, 2)
+        XCTAssertEqual(recorded.first { $0.id == first }?.outputs.first?.text, "Verified report")
+        XCTAssertEqual(recorded.first { $0.id == first }?.outputs.first?.steps.count, 0)
+        XCTAssertEqual(recorded.first { $0.id == second }?.outputs.first?.steps.count, 1)
+    }
+
+    func testModerationClassificationPrefersTransport() {
+        for code in [400, 401, 403, 500, 503] {
+            XCTAssertNil(DesktopProviderFailure.classify(#"OpenAI request failed: \#(code) {"error":"new_sensitive 1027"}"#))
+        }
+        XCTAssertEqual(DesktopProviderFailure.classify("HTTP 429 new_sensitive"), .rateLimited)
+        XCTAssertEqual(DesktopProviderFailure.classify("Claude request failed: 422"), .moderation)
+        XCTAssertEqual(DesktopProviderFailure.classify("new_sensitive (1027)"), .moderation)
+    }
+
+    func testReturnCardsKeepReportsAndHideLegacyRouteNames() throws {
+        let legacyName = DesktopPixelAgent.displayName("/root/@owen_2-3")
+        XCTAssertTrue(DesktopPixelAgent.names.contains(legacyName))
+        XCTAssertEqual(DesktopPixelAgent.displayName("@勇者_2"), "勇者")
+        XCTAssertEqual(DesktopPixelAgent.displayName("来源核查_2"), "来源核查")
+        XCTAssertEqual(DesktopPixelAgent.names.count, 24)
+        let memberID = UUID()
+        func returned(_ name: String, status: DesktopCollaborationStatus = .completed) throws -> DesktopToolCall {
+            let output = DesktopCollaborationOutput(id: memberID, name: name, modelName: "Test",
+                text: #"<｜DSML｜invoke name="subagent_report"><｜DSML｜parameter name="summary">报告正文"#, status: status)
+            let run = DesktopCollaborationRun(id: UUID(), parentConversationID: UUID(), objective: "test",
+                isCouncil: false, createdAt: Date(), outputs: [output], status: .completed)
+            return DesktopToolCall(id: UUID().uuidString, name: "subagent_dispatch",
+                input: #"{"task":"核查来源","role":"owen_2","debugIdentifier":"owen_2"}"#,
+                output: String(decoding: try JSONEncoder().encode(run), as: UTF8.self))
+        }
+        let tools = [try returned("owen_2-3"), try returned("巫师", status: .timedOut),
+            DesktopToolCall(id: "search", name: "search_web"), try returned("骑士")]
+        let groups = DesktopPixelAgent.returnGroups(tools)
+        XCTAssertEqual(groups.map { $0.items.map(\.name) }, [[legacyName, "巫师"], ["骑士"]])
+        XCTAssertEqual(groups.first?.items.first?.text, "报告正文")
+        XCTAssertEqual(groups.first?.items.last?.failureHint, "这次超时了")
+        XCTAssertEqual(Set(groups.flatMap { $0.items.map(\.id) }).count, 3)
+        XCTAssertEqual(DesktopPixelAgent.returnedNames(tools[0]), [legacyName])
+        XCTAssertEqual(DesktopToolHumanDetailFormatter.humanDetailItems(for: tools[0].name, arguments: tools[0].input).map(\.value), ["核查来源"])
+        XCTAssertNil(DesktopToolHumanDetailFormatter.humanOutputSummary(for: tools[0].name, output: tools[0].output))
+    }
+
+    func testDSMLReportRecoversSummaryAndFindingsAndDropsOtherCalls() {
+        let raw = #"""
+        <｜DSML｜function_calls>
+        <｜DSML｜invoke name="search_web"><｜DSML｜parameter name="query">irrelevant</｜DSML｜parameter></｜DSML｜invoke>
+        <|DSML|invoke name='subagent_report'>
+        <|DSML|parameter name="summary" string="true">核对完成</|DSML|parameter>
+        <|DSML|parameter name="findings" string="false">["来源一致", "标注\"待核实\""]</|DSML|parameter>
+        </|DSML|invoke></｜DSML｜function_calls>
+        """#
+        XCTAssertEqual(DesktopSubagentReport.clean(raw), "核对完成\n\n- 来源一致\n- 标注\"待核实\"")
+        XCTAssertEqual(DesktopSubagentReport.clean("开头<|DSML|marker>结尾</｜DSML｜mar"), "开头结尾")
+        XCTAssertEqual(DesktopSubagentReport.clean("原样保留 DSML 一词。"), "原样保留 DSML 一词。")
+    }
+
+    func testDSMLReportKeepsCompleteFindingsWhenTheStreamIsTruncated() {
+        let raw = #"""
+        <｜DSML｜function_calls><｜DSML｜invoke name="subagent_report">
+        <｜DSML｜parameter name="summary">阶段结论</｜DSML｜parameter>
+        <｜DSML｜parameter name="findings">["第一条", "第二条", "未写完
+        </｜DSML｜para
+        """#
+        XCTAssertEqual(DesktopSubagentReport.clean(raw), "阶段结论\n\n- 第一条\n- 第二条")
+        XCTAssertEqual(DesktopSubagentToolPolicy.reportText(arguments: #"{"summary":"结论","findings":"[来源](https://example.com)"}"#),
+            "结论\n\n[来源](https://example.com)")
+    }
+
 }

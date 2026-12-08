@@ -99,6 +99,7 @@ struct DesktopScheduledTasksView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(task.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(DesktopTheme.ink).lineLimit(1)
+                        DesktopPixelHelperBadge(identity: task.pixelHelperKey)
                         if task.approval.autoApproveHighRisk {
                             Text("高风险自动批准").font(.system(size: 10, weight: .semibold)).foregroundStyle(DesktopTheme.danger)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
