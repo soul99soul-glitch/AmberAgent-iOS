@@ -551,6 +551,147 @@ final class SubAgentRuntimeUpgradeTests: IOSOrchestrationToolTestCase {
         )
     }
 
+    // MARK: - 5. 切断主代理 AgentSoul 亲密人设继承 + 24 像素独立风格与主从统领层级
+
+    func testSubAgentCutsOffMainSoulInheritanceAndUsesIndependentDQPixelPersona() async throws {
+        // 1) 24 个 DQ 像素形象全部覆盖独立、非空风格。
+        let allSpriteNames = ChatSubAgentPixelSpriteLibrary.spriteNames
+        XCTAssertEqual(allSpriteNames.count, 24)
+        for name in allSpriteNames {
+            let flavor = IOSSubAgentPixelPersonaCatalog.flavorsBySpriteName[name]
+            XCTAssertNotNil(flavor, "DQ 像素形象「\(name)」必须配置独立风格")
+            XCTAssertFalse(flavor?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+
+        // 2) childUploadMessages 绝不注入主代理 soulMarkdown 里的亲密设定，改注入对应像素形象独立人设与统领层级。
+        let intimateSoulCanary = "主代理私密人设：始终称呼用户为宝宝，用黏人撒娇的伴侣口吻回复。"
+        let upload = IOSOrchestrationConfigurationCodec.childUploadMessages(
+            targetMessages: [UIMessage.companion.user(prompt: "核查下周发布计划")],
+            soulMarkdown: intimateSoulCanary,
+            configuration: IOSOrchestrationAgentConfiguration(roleId: "explorer", nickname: "骑士"),
+            availableToolNames: ["search_web"],
+            nickname: "骑士",
+            mainAgentName: "阿琥"
+        )
+        let joinedSystem = upload
+            .filter { $0.role == .system }
+            .map { $0.toText() }
+            .joined(separator: "\n")
+        XCTAssertFalse(joinedSystem.contains("主代理私密人设"), "子代理不得继承主代理 AgentSoul 亲密人设")
+        XCTAssertFalse(joinedSystem.contains("始终称呼用户为宝宝"), "子代理不得继承亲密称呼设定")
+        XCTAssertFalse(joinedSystem.contains("<agents_md>"), "子代理 upload 不得包含主代理 agents_md")
+        XCTAssertTrue(joinedSystem.contains("像素小分队成员「骑士」"))
+        XCTAssertTrue(joinedSystem.contains(IOSSubAgentPixelPersonaCatalog.flavor(for: "骑士")))
+        XCTAssertTrue(joinedSystem.contains("受用户与主代理「阿琥」共同统领调遣"))
+        XCTAssertTrue(joinedSystem.contains("绝不继承或模仿主代理"))
+
+        // 3) 真实 spawn_agent 链路：即使服务持有主代理亲密 soulMarkdown，子线程 handoff 也不得泄漏。
+        let base = makeTempDirectory("SoulIsolationSpawn")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = makeStore(directory: base)
+        await store.newConversation()
+        let parentId = try XCTUnwrap(store.currentConversation?.id)
+        let db = makeDatabase(directory: base)
+        let scheduler = FakeBackgroundScheduler()
+        let service = IOSThreadOrchestrationToolService(
+            conversationStoreProvider: { store },
+            mailboxDaoProvider: { db.mailboxDao() },
+            threadEdgeDaoProvider: { db.threadEdgeDao() },
+            agentRuntimeDaoProvider: { db.agentRuntimeDao() },
+            backgroundCoordinator: scheduler,
+            makeBackgroundToolRuntime: { [weak self] in
+                self?.makeRuntime() ?? ChatToolRuntime(
+                    settingsStore: SettingsStore(),
+                    sharedSettings: IOSSharedSettingsStore(),
+                    localToolExecutor: nil,
+                    searchTransport: StubSearchTransport(),
+                    mcpManager: IOSMcpManager(serverProvider: { [] })
+                )
+            },
+            currentConversationId: { parentId },
+            foregroundActiveRunId: { _ in nil },
+            cancelForegroundRun: { _ in false },
+            soulMarkdown: { intimateSoulCanary }
+        )
+
+        let spawned = parseJSON(await service.execute(
+            toolName: "spawn_agent",
+            arguments: spawnArguments(taskName: "verify_soul", message: "查一下本周重点进展"),
+            providerSetting: makeProviderSetting(),
+            params: makeParams(),
+            runId: "soul-isolation-parent"
+        ))
+        XCTAssertEqual(spawned["ok"] as? Bool, true)
+        let assignedNickname = try XCTUnwrap(spawned["nickname"] as? String)
+        let handoff = try XCTUnwrap(scheduler.startedHandoff)
+        let handoffSystem = handoff.uploadMessages
+            .filter { $0.role == .system }
+            .map { $0.toText() }
+            .joined(separator: "\n")
+        XCTAssertFalse(handoffSystem.contains("主代理私密人设"))
+        XCTAssertFalse(handoffSystem.contains("始终称呼用户为宝宝"))
+        XCTAssertTrue(handoffSystem.contains("像素小分队成员「\(assignedNickname)」"))
+        XCTAssertTrue(handoffSystem.contains(IOSSubAgentPixelPersonaCatalog.flavor(for: assignedNickname)))
+        XCTAssertTrue(handoffSystem.contains("共同统领调遣"))
+
+        // 4) ChatRuntimeContextBuilder 在 isOrchestratedChild == true 时跳过主代理 AgentSoul 注入。
+        let sharedSettings = IOSSharedSettingsStore(userDefaults: isolatedDefaults())
+        sharedSettings.setAgentSoulMarkdown(intimateSoulCanary)
+        let childBuilder = ChatRuntimeContextBuilder(
+            sharedSettings: sharedSettings,
+            mcpTools: [],
+            miniAppRepository: IOSMiniAppRepository(),
+            miniAppRuntimeEnabled: false,
+            isOrchestratedChild: true
+        )
+        let childInjected = childBuilder.injectingRuntimeContext(
+            into: [UIMessage.companion.user(prompt: "子线程输入")]
+        )
+        let childInjectedSystem = childInjected
+            .filter { $0.role == .system }
+            .map { $0.toText() }
+            .joined(separator: "\n")
+        XCTAssertFalse(childInjectedSystem.contains("主代理私密人设"), "isOrchestratedChild == true 时不得注入主代理 AgentSoul")
+        XCTAssertFalse(childInjectedSystem.contains("始终称呼用户为宝宝"))
+
+        let mainBuilder = ChatRuntimeContextBuilder(
+            sharedSettings: sharedSettings,
+            mcpTools: [],
+            miniAppRepository: IOSMiniAppRepository(),
+            miniAppRuntimeEnabled: false,
+            isOrchestratedChild: false
+        )
+        let mainInjected = mainBuilder.injectingRuntimeContext(
+            into: [UIMessage.companion.user(prompt: "主线程输入")]
+        )
+        let mainInjectedSystem = mainInjected
+            .filter { $0.role == .system }
+            .map { $0.toText() }
+            .joined(separator: "\n")
+        XCTAssertTrue(mainInjectedSystem.contains("主代理私密人设"), "主代理自身对话必须照常保留 AgentSoul 设定")
+
+        // 5) SubAgentRunner 同样注入对应 DQ 像素形象独立风格与统领层级。
+        let captureProvider = PromptCapturingProvider(reply: "已核对完毕。")
+        let runner = SubAgentRunner(taskStore: IOSAdvancedTaskStore(userDefaults: isolatedDefaults()))
+        let runnerRaw = await runner.runViaEngine(
+            objective: "梳理要点",
+            roleId: "explorer",
+            providerSetting: makeProviderSetting(),
+            modelId: "test-model",
+            parentToolExecutors: [:],
+            provider: captureProvider,
+            pixelNickname: "巫师",
+            mainAgentName: "阿琥"
+        )
+        let runnerJSON = parseJSON(runnerRaw)
+        XCTAssertEqual(runnerJSON["ok"] as? Bool, true)
+        XCTAssertEqual(runnerJSON["pixel_nickname"] as? String, "巫师")
+        let capturedSystem = await captureProvider.capturedSystemPrompt
+        XCTAssertTrue(capturedSystem.contains("像素小分队成员「巫师」"))
+        XCTAssertTrue(capturedSystem.contains(IOSSubAgentPixelPersonaCatalog.flavor(for: "巫师")))
+        XCTAssertTrue(capturedSystem.contains("受用户与主代理「阿琥」共同统领调遣"))
+    }
+
     // MARK: - Helpers
 
     private func makeProvider(name: String) -> ProviderSetting.OpenAI {
@@ -584,6 +725,50 @@ final class SubAgentRuntimeUpgradeTests: IOSOrchestrationToolTestCase {
         var isStartingOrActive: Bool { isActive }
         func start() { isActive = true }
         func stop() { isActive = false }
+    }
+
+    private actor PromptCapturingProvider: IOSAgentTextProvider {
+        let reply: String
+        private(set) var capturedSystemPrompt = ""
+
+        init(reply: String) {
+            self.reply = reply
+        }
+
+        private func record(_ text: String) {
+            capturedSystemPrompt = text
+        }
+
+        nonisolated func generateText(
+            providerSetting: ProviderSetting,
+            messages: [UIMessage],
+            params: TextGenerationParams
+        ) async throws -> MessageChunk {
+            let systemText = messages
+                .filter { $0.role == .system }
+                .map { $0.toText() }
+                .joined(separator: "\n")
+            await record(systemText)
+            let message = UIMessage(
+                id: KotlinUuid.companion.random(),
+                role: .assistant,
+                parts: [UIMessagePart.Text(text: reply, metadata: nil)],
+                annotations: [],
+                createdAt: Kotlinx_datetimeLocalDateTime(
+                    year: 2026, month: 12, day: 8, hour: 9, minute: 30, second: 0, nanosecond: 0
+                ),
+                finishedAt: nil,
+                modelId: nil,
+                usage: nil,
+                translation: nil
+            )
+            return MessageChunk(
+                id: UUID().uuidString,
+                model: params.model.modelId,
+                choices: [UIMessageChoice(index: 0, delta: nil, message: message, finishReason: "stop")],
+                usage: nil
+            )
+        }
     }
 
     private actor FailThenSucceedProvider: IOSAgentTextProvider {

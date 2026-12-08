@@ -270,7 +270,9 @@ final class SubAgentRunner {
         timeoutSeconds: TimeInterval? = nil,
         provider: any IOSAgentTextProvider = OpenAIKmpProviderAdapter(),
         fallbackCandidates: [IOSSubAgentModelPool.Candidate] = [],
-        modelPool: IOSSubAgentModelPool = IOSSubAgentModelPool()
+        modelPool: IOSSubAgentModelPool = IOSSubAgentModelPool(),
+        pixelNickname: String? = nil,
+        mainAgentName: String? = nil
     ) async -> String {
         let role = Self.resolveDispatchRole(
             roleId: roleId,
@@ -334,9 +336,20 @@ final class SubAgentRunner {
         // created later in runEngine and could not be projected globally.
         let executionId = UUID()
         let executionStartedAt = Date()
+        let trimmedNickname = pixelNickname?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let assignedPixelNickname = (trimmedNickname?.isEmpty == false ? trimmedNickname! : nil)
+            ?? IOSThreadOrchestrationToolService.pickRandomDQNickname(excluding: [])
+        let resolvedMainAgentName: String? = {
+            if let explicit = mainAgentName?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                return explicit.isEmpty ? nil : explicit
+            }
+            let current = AgentSoulStore.shared.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return current.isEmpty ? nil : current
+        }()
         var taskMetadata: [String: String] = [
             "provider_mode": "engine_real_provider",
             "role_name": role.name,
+            "pixel_nickname": assignedPixelNickname,
             "engine": "true",
             "execution_id": executionId.uuidString,
             "execution_started_at": String(executionStartedAt.timeIntervalSince1970)
@@ -382,13 +395,19 @@ final class SubAgentRunner {
             }
         }
 
-        // Build the prompt: role system prompt + objective + tool scope.
-        var systemPromptSections = [role.systemPrompt]
+        // Build the prompt: role system prompt + independent DQ pixel persona + objective + tool scope.
+        var systemPromptSections = [
+            role.systemPrompt,
+            IOSSubAgentPixelPersonaCatalog.personaPrompt(
+                nickname: assignedPixelNickname,
+                mainAgentName: resolvedMainAgentName
+            )
+        ]
         if let skillContext = skillContext?.trimmingCharacters(in: .whitespacesAndNewlines), !skillContext.isEmpty {
             systemPromptSections.append(skillContext)
         }
         systemPromptSections.append("""
-        You are subagent \(role.name). Work toward the objective using only the allowed tools.
+        You are subagent \(assignedPixelNickname) (\(role.name)). Work toward the objective using only the allowed tools.
         When done, call `subagent_report` with a concise, self-contained summary and key findings so the parent assistant can synthesize them naturally in its own voice.
         \(IOSSubAgentOutputProjection.progressReportingInstruction)
         Do not ask the user follow-up questions.
@@ -652,6 +671,7 @@ final class SubAgentRunner {
             "kind": IOSAdvancedTaskKind.subAgent.rawValue,
             "role_id": role.id,
             "role_name": role.name,
+            "pixel_nickname": assignedPixelNickname,
             "status": mappedStatus.rawValue,
             "tool_scope": tools,
             "removed_tools": removedTools,

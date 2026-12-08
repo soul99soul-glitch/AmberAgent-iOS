@@ -615,9 +615,9 @@ final class IOSThreadOrchestrationToolService {
             conversationId: parentHex
         )
         var childMessages = forkMessages
-        if let configuration = launch.configuration {
-            childMessages.append(IOSOrchestrationConfigurationCodec.orchestrationConfigurationMessage(configuration))
-        }
+        let childConfiguration = launch.configuration?.withNickname(assignedNickname)
+            ?? IOSOrchestrationAgentConfiguration(nickname: assignedNickname)
+        childMessages.append(IOSOrchestrationConfigurationCodec.orchestrationConfigurationMessage(childConfiguration))
         childMessages.append(newTaskMessage)
         guard await IOSOrchestrationPersistence.persistTargetMessages(store: store, conversationId: childConversationId, messages: childMessages) else {
             return Self.errorJSON(
@@ -657,9 +657,10 @@ final class IOSThreadOrchestrationToolService {
             store: store,
             toolExposureBridge: toolExposureBridge,
             executionPolicy: executionPolicy,
-            configuration: launch.configuration,
+            configuration: childConfiguration,
             modelReservation: launch.modelReservation,
-            executionMode: launch.executionMode
+            executionMode: launch.executionMode,
+            nickname: assignedNickname
         ) else {
             return Self.errorJSON(
                 toolName: "spawn_agent",
@@ -750,13 +751,19 @@ final class IOSThreadOrchestrationToolService {
 
     static func childUploadMessages(
         targetMessages: [UIMessage],
-        soulMarkdown: String,
+        soulMarkdown: String = "",
         configuration: IOSOrchestrationAgentConfiguration? = nil,
-        availableToolNames: Set<String> = []
+        availableToolNames: Set<String> = [],
+        nickname: String? = nil,
+        mainAgentName: String? = nil
     ) -> [UIMessage] {
         IOSOrchestrationConfigurationCodec.childUploadMessages(
-            targetMessages: targetMessages, soulMarkdown: soulMarkdown,
-            configuration: configuration, availableToolNames: availableToolNames
+            targetMessages: targetMessages,
+            soulMarkdown: soulMarkdown,
+            configuration: configuration,
+            availableToolNames: availableToolNames,
+            nickname: nickname,
+            mainAgentName: mainAgentName
         )
     }
 
@@ -924,7 +931,8 @@ final class IOSThreadOrchestrationToolService {
             toolExposureBridge: toolExposureBridge,
             executionPolicy: executionPolicy,
             configuration: launch.configuration,
-            modelReservation: launch.modelReservation
+            modelReservation: launch.modelReservation,
+            nickname: edge.nickname ?? launch.configuration?.nickname
         ) != nil else {
             // The task messages are already durable, but the original Room
             // envelopes remain pending and can drive a later retry.
@@ -1151,7 +1159,8 @@ final class IOSThreadOrchestrationToolService {
             toolExposureBridge: toolExposureBridge,
             executionPolicy: executionPolicy,
             configuration: launch.configuration,
-            modelReservation: launch.modelReservation
+            modelReservation: launch.modelReservation,
+            nickname: target.edge?.nickname ?? launch.configuration?.nickname
         ) else {
             return Self.errorJSON(
                 toolName: "followup_task",
@@ -1220,7 +1229,8 @@ final class IOSThreadOrchestrationToolService {
         executionPolicy: IOSExecutionPolicySnapshot?,
         configuration: IOSOrchestrationAgentConfiguration? = nil,
         modelReservation: IOSSubAgentModelPool.Reservation? = nil,
-        executionMode: IOSOrchestrationExecutionMode = .durable
+        executionMode: IOSOrchestrationExecutionMode = .durable,
+        nickname: String? = nil
     ) async -> IOSChatBackgroundHandoff? {
         defer { modelPool.release(modelReservation) }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -1260,11 +1270,13 @@ final class IOSThreadOrchestrationToolService {
         }
         // 管线闭环场景 C：子线程的后台 upload 不经 ChatViewModel 注入管线，
         // 直接在 handoff 里注入子线程向编排语境（仅 upload，不进展示/持久化）。
+        // 切断对主代理 AgentSoul 亲密人设的继承，改按 DQ 像素昵称注入独立风格与统领层级。
         var uploadMessages = IOSOrchestrationConfigurationCodec.childUploadMessages(
             targetMessages: targetMessages,
-            soulMarkdown: soulMarkdown(),
+            soulMarkdown: "",
             configuration: configuration,
-            availableToolNames: Set(fullToolNames)
+            availableToolNames: Set(fullToolNames),
+            nickname: nickname ?? configuration?.nickname
         )
         var extraModeLines: [String] = []
         if executionMode == .ephemeral {

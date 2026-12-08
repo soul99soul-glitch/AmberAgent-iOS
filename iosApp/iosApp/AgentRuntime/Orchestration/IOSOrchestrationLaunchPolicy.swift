@@ -334,7 +334,8 @@ final class IOSOrchestrationLaunchPolicy {
             modelId: childModel.id.description(),
             reasoningLevel: reasoning.name,
             deliverableHint: deliverableHint,
-            checkpointPolicy: checkpointPolicy
+            checkpointPolicy: checkpointPolicy,
+            nickname: inheritedBase?.nickname ?? inherited?.nickname
         )
         let childHeaders: [CustomHeader]
         let childBodies: [CustomBody]

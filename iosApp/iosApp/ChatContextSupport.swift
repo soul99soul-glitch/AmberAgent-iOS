@@ -529,6 +529,9 @@ struct ChatRuntimeContextBuilder {
 
     @MainActor
     private func messagesByInjectingSoul(_ messages: [UIMessage]) -> [UIMessage] {
+        // 编排子线程严禁继承主代理 AgentSoul 亲密人设（如「宝宝」等称呼）；
+        // 子代理使用自身像素小分队独立风格与主从统领层级约束。
+        guard !isOrchestratedChild else { return messages }
         let resolvedBotStore = specialistBotStore ?? .shared
         let activeBot = resolvedBotStore.findByConversationId(conversationId)
         let canCreateBot = BotCollaborationToolCatalog.canCreateBot(
