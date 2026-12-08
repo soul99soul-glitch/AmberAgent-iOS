@@ -234,9 +234,12 @@ extension IOSChatBackgroundGenerationCoordinator {
             self.keepAlive.enableLivenessHeartbeat(self.chatBackgroundAudioLeaseId(for: requestId))
             return true
         } : nil
-        @MainActor func makeExecutors(_ params: TextGenerationParams) -> [String: any IOSToolExecutor] {
+        @MainActor func makeExecutors(
+            provider: ProviderSetting,
+            params: TextGenerationParams
+        ) -> [String: any IOSToolExecutor] {
             let executors = job.toolRuntime.backgroundToolExecutors(
-                providerSetting: requestProvider,
+                providerSetting: provider,
                 params: params,
                 runId: job.runId,
                 toolExposureBridge: job.toolExposureBridge,
@@ -255,7 +258,7 @@ extension IOSChatBackgroundGenerationCoordinator {
         }
         let engine = IOSAgentToolEngine(
             provider: provider,
-            executors: makeExecutors(requestParams),
+            executors: makeExecutors(provider: requestProvider, params: requestParams),
             configuration: Self.backgroundToolLoopConfiguration,
             ledger: toolLedger,
             ledgerRunId: job.runId,
@@ -267,7 +270,9 @@ extension IOSChatBackgroundGenerationCoordinator {
             },
             // tool_search changes visibility each round. Rebuilt phone executors must use
             // the same presentation queue as the initially registered executors.
-            executorRebuilder: makeExecutors
+            executorRebuilder: { rebuiltParams in
+                makeExecutors(provider: requestProvider, params: rebuiltParams)
+            }
         )
         // P1-d: 后台引擎 mailbox drain——每轮批量执行后，或纯文本终态收口前，
         // 把本会话信封渲染折入下一轮 upload 并持久化进会话（后台无 UI 上屏，
@@ -304,6 +309,7 @@ extension IOSChatBackgroundGenerationCoordinator {
         // MainActor 上把收集到的引用 id 落 markUsed——引用是模型显式信号 →
         // force（不受 P2-b 召回同集去抖影响）。
         let initialCitationTracker = IOSMemoryCitationTracker(enforceCitationAllowlist: true)
+        let poolFallbackCitationTracker = IOSMemoryCitationTracker(enforceCitationAllowlist: true)
         let retryCitationTracker = IOSMemoryCitationTracker(enforceCitationAllowlist: true)
         let injectedIds = Set(job.uploadMessages.filter { $0.role == .system }.flatMap { message in
             message.parts.compactMap { $0 as? UIMessagePart.Text }.flatMap { IOSMemoryCitation.recordIds(in: $0) }
@@ -387,23 +393,116 @@ extension IOSChatBackgroundGenerationCoordinator {
                         job.messagesSnapshot.replace(with: messages)
                     }
                 )
+                var effectiveResult = initialResult
+                if job.subAgentTimeoutSeconds != nil,
+                   !initialResult.wasCancelled,
+                   !Task.isCancelled,
+                   initialResult.pendingApproval == nil,
+                   initialResult.toolOutcomeUnknown == nil,
+                   !job.toolRuntime.hasUnresolvedToolCall(in: initialResult.messages),
+                   let fallbackReason = IOSSubAgentModelPool.fallbackReason(
+                       forProviderFailure: initialResult.providerFailureMessage
+                   ),
+                   !Self.hasProducedEffectiveAssistantBody(
+                       in: initialResult.messages,
+                       afterUploadCount: job.uploadMessages.count,
+                       liveText: assistantTextSnapshot.text
+                   ),
+                   let fallbackTarget = await self.resolveSubAgentPoolFallback(
+                       failedProvider: requestProvider,
+                       failedParams: requestParams
+                   ) {
+                    IOSBackgroundLifecycleLog.record(
+                        "subAgentPoolFallback(run=\(job.runId.prefix(8)),reason=\(fallbackReason.rawValue),from=\(requestParams.model.modelId),to=\(fallbackTarget.params.model.modelId))"
+                    )
+                    NSLog(
+                        "[AmberChatBG] SubAgent pool fallback (%@): %@/%@ -> %@/%@",
+                        fallbackReason.rawValue,
+                        requestProvider.name, requestParams.model.modelId,
+                        fallbackTarget.provider.name, fallbackTarget.params.model.modelId
+                    )
+                    let fallbackUpload = IOSChatBackgroundRetryMessages(
+                        values: Self.strippingTrailingEngineFailureMessage(
+                            from: initialResult.messages,
+                            minimumCount: job.uploadMessages.count
+                        )
+                    )
+                    let fallbackEngine = IOSAgentToolEngine(
+                        provider: provider,
+                        executors: makeExecutors(
+                            provider: fallbackTarget.provider,
+                            params: fallbackTarget.params
+                        ),
+                        configuration: Self.backgroundToolLoopConfiguration,
+                        ledger: toolLedger,
+                        ledgerRunId: job.runId,
+                        phoneAutomaticReasoning: job.phoneAutomaticReasoning,
+                        phoneSessionIsActive: { @MainActor @Sendable runID in
+                            let controller = IOSPhoneControlController.shared
+                            return controller.handoffState(runID: runID) != nil
+                                && controller.hasRequestedSession(runID: runID)
+                        },
+                        executorRebuilder: { rebuiltParams in
+                            makeExecutors(provider: fallbackTarget.provider, params: rebuiltParams)
+                        }
+                    )
+                    effectiveResult = await fallbackEngine.run(
+                        providerSetting: fallbackTarget.provider,
+                        messages: fallbackUpload.values,
+                        params: fallbackTarget.params,
+                        citationTracker: poolFallbackCitationTracker,
+                        toolExposureBridge: job.toolExposureBridge,
+                        mailboxDrain: mailboxDrain,
+                        drainSteer: drainSteer,
+                        interjections: job.interjections,
+                        prepareRequestMessages: uploadPreparer(params: fallbackTarget.params),
+                        onAssistantTurnStarted: {
+                            runState.resetGenerationRound()
+                            assistantTextSnapshot.replace(with: "")
+                            presentationEvents.continuation.yield(
+                                AgentActivityPresentation.response(
+                                    stage: AgentActivityResponseStagePolicy.initialStage
+                                )
+                            )
+                        },
+                        onToolExecutionStarted: { toolName, input in
+                            presentationEvents.continuation.yield(
+                                AgentActivityPresentation.runningTool(toolName: toolName, input: input)
+                            )
+                        },
+                        onAssistantStage: { stage in
+                            if stage == .thinking || stage == .generating {
+                                Self.noteVisibleProgress(runState, job: job)
+                            }
+                            presentationEvents.continuation.yield(
+                                AgentActivityPresentation.response(stage: stage)
+                            )
+                        },
+                        onAssistantText: recordModelText,
+                        onAssistantReasoning: recordModelReasoning,
+                        onMessagesUpdated: { messages in
+                            recordToolResults(messages)
+                            job.messagesSnapshot.replace(with: messages)
+                        }
+                    )
+                }
                 guard !job.generativeUiFallbackAttempted,
-                      !initialResult.wasCancelled,
+                      !effectiveResult.wasCancelled,
                       !Task.isCancelled,
-                      initialResult.providerFailureMessage == nil || initialResult.hitOutputLimit,
-                      initialResult.pendingApproval == nil,
-                      initialResult.toolOutcomeUnknown == nil,
-                      !initialResult.hitStepLimit,
-                      !initialResult.guardStopped,
-                      !job.toolRuntime.hasUnresolvedToolCall(in: initialResult.messages),
+                      effectiveResult.providerFailureMessage == nil || effectiveResult.hitOutputLimit,
+                      effectiveResult.pendingApproval == nil,
+                      effectiveResult.toolOutcomeUnknown == nil,
+                      !effectiveResult.hitStepLimit,
+                      !effectiveResult.guardStopped,
+                      !job.toolRuntime.hasUnresolvedToolCall(in: effectiveResult.messages),
                       let widgetIssue = IOSGenerativeUiRequestPolicy.widgetIssue(
-                        in: initialResult.messages,
+                        in: effectiveResult.messages,
                         afterDisplayMessageCount: job.uploadMessages.count,
                         requirement: job.generativeUiRequirement
                       ) else {
-                    return initialResult
+                    return effectiveResult
                 }
-                let retryBase = IOSGenerativeUiRequestPolicy.retryBaseMessages(initialResult.messages)
+                let retryBase = IOSGenerativeUiRequestPolicy.retryBaseMessages(effectiveResult.messages)
                 let retryDisplayMessages = Self.reconciledMessages(
                     resultMessages: retryBase,
                     uploadMessageCount: job.uploadMessages.count,
@@ -511,6 +610,7 @@ extension IOSChatBackgroundGenerationCoordinator {
         // P2-c: 引擎终结处 finish() 已把引用 id 收齐（幂等）；模型显式引用 →
         // markUsed(force: true)，与前台 citation flush 同语义。空集合 no-op。
         IOSMemoryPersistence.shared.markUsed(ids: initialCitationTracker.citationIds, force: true, runId: job.runId)
+        IOSMemoryPersistence.shared.markUsed(ids: poolFallbackCitationTracker.citationIds, force: true, runId: job.runId)
         IOSMemoryPersistence.shared.markUsed(ids: retryCitationTracker.citationIds, force: true, runId: job.runId)
         presentationEvents.continuation.finish()
         await presentationConsumer.value
@@ -766,10 +866,15 @@ extension IOSChatBackgroundGenerationCoordinator {
             )
         }
         await notifyRunTerminal(job: job, runId: job.runId, finalMessages: finalMessages)
+        let isEphemeralSubAgent = IOSOrchestrationEphemeralRegistry.isEphemeral(
+            job.conversationId.toHexDashString()
+        )
         if succeeded {
-            IOSMemoryExtractionCoordinator.shared.enqueue(
-                conversationId: job.conversationId, baseline: job.runDisplayBaseline, completed: finalMessages
-            )
+            if !isEphemeralSubAgent {
+                IOSMemoryExtractionCoordinator.shared.enqueue(
+                    conversationId: job.conversationId, baseline: job.runDisplayBaseline, completed: finalMessages
+                )
+            }
             WatchTaskCoordinator.shared.publishCompleted(
                 runId: job.runId,
                 conversationId: job.conversationId.toHexDashString(),
@@ -777,7 +882,8 @@ extension IOSChatBackgroundGenerationCoordinator {
                 resultTitle: miniAppApplication?.resultTitle
             )
             // 与前台 generationSucceeded → list preview 对齐：用本 job 的消息快照，不读可能已切换的 ChatViewModel。
-            if let settings = dependencies?.sharedSettings {
+            // 轻量跑腿（ephemeral）临时会话将在投递 FINAL_ANSWER 后自动清理，不再浪费预览/回顾生成。
+            if !isEphemeralSubAgent, let settings = dependencies?.sharedSettings {
                 ConversationListPreviewGenerator.schedule(
                     conversationId: job.conversationId,
                     messages: finalMessages,
@@ -810,6 +916,91 @@ extension IOSChatBackgroundGenerationCoordinator {
         } else {
             removePayload(requestId: backgroundTask.identifier)
         }
+    }
+
+    private func resolveSubAgentPoolFallback(
+        failedProvider: ProviderSetting,
+        failedParams: TextGenerationParams
+    ) async -> (provider: ProviderSetting, params: TextGenerationParams)? {
+        guard let sharedSettings = dependencies?.sharedSettings else { return nil }
+        let settings = sharedSettings.snapshot
+        let pool = IOSSubAgentModelPool()
+        let candidates = pool.candidates(settings: settings, sharedSettings: sharedSettings)
+        guard let chosen = pool.selectFallbackCandidate(
+            from: candidates,
+            excludingModelId: failedParams.model.id.toHexDashString(),
+            excludingApiModelId: failedParams.model.modelId,
+            preferringDifferentProviderFrom: failedProvider.id.toHexDashString(),
+            activeModelCounts: activeModelCounts,
+            activeProviderCounts: activeProviderCounts
+        ) else {
+            return nil
+        }
+        let resolvedProvider: ProviderSetting
+        do {
+            resolvedProvider = try await IOSGrokWebProviderResolver.resolved(
+                try await IOSCodexProviderResolver.resolved(chosen.provider)
+            )
+        } catch {
+            NSLog("[AmberChatBG] SubAgent pool fallback provider resolution failed: \(error.localizedDescription)")
+            return nil
+        }
+        let assistant = settings.getCurrentAssistant()
+        let fallbackHeaders = IOSProviderRequestHeaderStore.headers(
+            for: resolvedProvider.id.description()
+        ) + assistant.customHeaders + chosen.model.customHeaders
+        let fallbackBodies = assistant.customBodies + chosen.model.customBodies
+        let fallbackReasoning = chosen.configuredReasoning.flatMap {
+            chosen.supportedReasoning.contains($0) ? $0 : nil
+        } ?? pool.defaultReasoning(for: chosen)
+        let baseFallbackParams = TextGenerationParams(
+            model: chosen.model,
+            temperature: failedParams.temperature,
+            topP: failedParams.topP,
+            maxTokens: failedParams.maxTokens,
+            tools: failedParams.tools,
+            reasoningLevel: fallbackReasoning,
+            customHeaders: fallbackHeaders,
+            customBody: fallbackBodies
+        )
+        let augmentedParams = IOSGrokWebProviderResolver.augmentParamsForGrok(
+            IOSCodexProviderResolver.augmentParamsForCodex(baseFallbackParams, provider: resolvedProvider),
+            provider: resolvedProvider
+        )
+        return (resolvedProvider, augmentedParams)
+    }
+
+    static func hasProducedEffectiveAssistantBody(
+        in messages: [UIMessage],
+        afterUploadCount: Int,
+        liveText: String?
+    ) -> Bool {
+        if let liveText, !liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        let generated = messages.dropFirst(min(afterUploadCount, messages.count))
+        for message in generated where message.role == MessageRole.assistant {
+            for part in message.parts {
+                guard let textPart = part as? UIMessagePart.Text else { continue }
+                let trimmed = textPart.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("[engine] provider error:") else { continue }
+                return true
+            }
+        }
+        return false
+    }
+
+    static func strippingTrailingEngineFailureMessage(
+        from messages: [UIMessage],
+        minimumCount: Int
+    ) -> [UIMessage] {
+        guard messages.count > minimumCount,
+              let last = messages.last,
+              last.role == MessageRole.assistant,
+              last.toText().hasPrefix("[engine] provider error:") else {
+            return messages
+        }
+        return Array(messages.dropLast())
     }
 
 }

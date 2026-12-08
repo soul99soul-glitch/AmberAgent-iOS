@@ -262,7 +262,8 @@ extension ChatViewModel {
             executionConversationId: executionConversationID,
             runId: runID,
             status: statusWire,
-            title: task.title
+            title: task.title,
+            pixelHelperName: task.resolvedPixelHelperName
         )
         let cardMessage = ChatExecutionCardMetadata.makeMessage(
             id: cardID,

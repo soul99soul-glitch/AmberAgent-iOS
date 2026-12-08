@@ -1,8 +1,26 @@
 import Foundation
 @preconcurrency import Shared
 
+enum IOSOrchestrationExecutionMode: String, Codable, Equatable, Sendable {
+    case ephemeral = "ephemeral"
+    case durable = "durable"
+
+    init?(rawMode: String?) {
+        guard let normalized = rawMode?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !normalized.isEmpty else {
+            return nil
+        }
+        self.init(rawValue: normalized)
+    }
+}
+
 @MainActor
 final class IOSOrchestrationLaunchPolicy {
+    static let recommendedConcurrentFanOut = 2...4
+    static let lightweightEphemeralRoleIds: Set<String> = ["explorer", "fixer", "historian"]
+
     struct ResolvedAgentLaunch {
         let configuration: IOSOrchestrationAgentConfiguration?
         let providerSetting: ProviderSetting
@@ -11,6 +29,7 @@ final class IOSOrchestrationLaunchPolicy {
         let baselinePoolModelId: String?
         let poolSelectionSnapshot: IOSSubAgentModelPool.SelectionSnapshot?
         let poolSelectionCandidates: [IOSSubAgentModelPool.SelectionKey]
+        let executionMode: IOSOrchestrationExecutionMode
     }
 
     struct AgentLaunchError: Error {
@@ -36,7 +55,8 @@ final class IOSOrchestrationLaunchPolicy {
         allowPoolForInheritedModel: Bool = false,
         jevPreferredModelIds: [String] = [],
         jevObservedPreferredModelIds: [String] = [],
-        jevSuggestedRoleId: String? = nil
+        jevSuggestedRoleId: String? = nil,
+        forkTurns: String = "all"
     ) -> Result<ResolvedAgentLaunch, AgentLaunchError> {
         let settings = sharedSettingsProvider()?.snapshot
         let allowDynamic = settings?.agentRuntime.subAgent.allowDynamicSubAgents ?? true
@@ -59,6 +79,13 @@ final class IOSOrchestrationLaunchPolicy {
            IOSOrchestrationCheckpointPolicy(rawPolicy: rawPolicy) == nil {
             return .failure(AgentLaunchError(
                 reason: "checkpoint_policy 必须是 \"none\" 或 \"pause_for_decision\"，实际: \(rawPolicy)"
+            ))
+        }
+        if arguments.keys.contains("execution_mode"),
+           let rawMode = Self.optionalTrimmedString(arguments["execution_mode"]),
+           IOSOrchestrationExecutionMode(rawMode: rawMode) == nil {
+            return .failure(AgentLaunchError(
+                reason: "execution_mode 必须是 \"ephemeral\" 或 \"durable\"，实际: \(rawMode)"
             ))
         }
 
@@ -332,6 +359,12 @@ final class IOSOrchestrationLaunchPolicy {
             customHeaders: childHeaders,
             customBody: childBodies
         )
+        let executionMode = Self.resolveExecutionMode(
+            arguments: arguments,
+            roleId: effectiveRoleId,
+            forkTurns: forkTurns,
+            checkpointPolicy: checkpointPolicy
+        )
         return .success(ResolvedAgentLaunch(
             configuration: configuration,
             providerSetting: childProvider,
@@ -339,8 +372,31 @@ final class IOSOrchestrationLaunchPolicy {
             modelReservation: modelReservation,
             baselinePoolModelId: baselinePoolModelId,
             poolSelectionSnapshot: poolSelectionSnapshot,
-            poolSelectionCandidates: poolSelectionCandidates
+            poolSelectionCandidates: poolSelectionCandidates,
+            executionMode: executionMode
         ))
+    }
+
+    static func resolveExecutionMode(
+        arguments: [String: Any],
+        roleId: String?,
+        forkTurns: String,
+        checkpointPolicy: String?
+    ) -> IOSOrchestrationExecutionMode {
+        if let rawMode = optionalTrimmedString(arguments["execution_mode"]),
+           let explicit = IOSOrchestrationExecutionMode(rawMode: rawMode) {
+            return explicit
+        }
+        if IOSOrchestrationCheckpointPolicy(rawPolicy: checkpointPolicy) == .pauseForDecision {
+            return .durable
+        }
+        let normalizedRole = roleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if forkTurns == "none",
+           let normalizedRole,
+           lightweightEphemeralRoleIds.contains(normalizedRole) {
+            return .ephemeral
+        }
+        return .durable
     }
 
     static func shouldRequestJevSubAgentIntent(

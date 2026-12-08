@@ -60,11 +60,20 @@ struct CloudProactiveCardPresentation: Equatable, Sendable {
     let hasMetadata: Bool
     let createdAtMs: Int64?
     let formattedTimestamp: String?
+    let pixelHelperKey: String
 
     init(event: MacGatewayCloudDialogueEvent, timeZone: TimeZone = .current) {
         let meta = event.proactive
         self.hasMetadata = meta != nil
         self.signalId = event.proactiveSignalId
+        let trimmedTopic = meta?.topicKey.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedTopic.isEmpty {
+            self.pixelHelperKey = trimmedTopic
+        } else if let signal = event.proactiveSignalId?.trimmingCharacters(in: .whitespacesAndNewlines), !signal.isEmpty {
+            self.pixelHelperKey = signal
+        } else {
+            self.pixelHelperKey = event.id
+        }
         let effectiveTimestampMs: Int64? = {
             if let created = event.createdAtMs, created > 0 { return created }
             if let updated = event.updatedAtMs, updated > 0 { return updated }
@@ -542,8 +551,24 @@ struct CloudProactiveCardView: View {
     }
 
     private func headerSection(_ model: CloudProactiveCardPresentation) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let helperName = IOSProactivePixelHelperStore.shared.helperName(forKey: model.pixelHelperKey)
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .center, spacing: 6) {
+                HStack(spacing: 4) {
+                    ChatSubAgentPixelAvatar(
+                        identity: helperName,
+                        size: 16,
+                        isRunning: false
+                    )
+                    Text(verbatim: helperName)
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(AmberTheme.foreground)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(AmberTheme.surface2, in: Capsule(style: .continuous))
+
                 HStack(spacing: 4) {
                     Image(systemName: model.sourceIconName)
                         .font(.caption2.weight(.semibold))

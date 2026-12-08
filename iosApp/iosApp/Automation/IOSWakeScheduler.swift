@@ -97,14 +97,15 @@ final class IOSWakeScheduler {
         requestID: String,
         intervalMinutes: Int? = nil,
         watchCondition: String? = nil,
-        stopWhenTriggered: Bool = true
+        stopWhenTriggered: Bool = true,
+        pixelHelperName: String? = nil
     ) async throws -> IOSWakeTask {
         let task = try store.schedule(
             conversationID: conversationID, sourceRunID: sourceRunID, origin: origin,
             title: title, prompt: prompt, fireAt: fireAt, event: event,
             requiresForeground: requiresForeground, requestID: requestID,
             intervalMinutes: intervalMinutes, watchCondition: watchCondition,
-            stopWhenTriggered: stopWhenTriggered
+            stopWhenTriggered: stopWhenTriggered, pixelHelperName: pixelHelperName
         )
         await refreshScheduling()
         return task

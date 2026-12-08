@@ -268,7 +268,9 @@ final class SubAgentRunner {
         toolCallId: String = "",
         sourceConversationId: String? = nil,
         timeoutSeconds: TimeInterval? = nil,
-        provider: any IOSAgentTextProvider = OpenAIKmpProviderAdapter()
+        provider: any IOSAgentTextProvider = OpenAIKmpProviderAdapter(),
+        fallbackCandidates: [IOSSubAgentModelPool.Candidate] = [],
+        modelPool: IOSSubAgentModelPool = IOSSubAgentModelPool()
     ) async -> String {
         let role = Self.resolveDispatchRole(
             roleId: roleId,
@@ -387,7 +389,7 @@ final class SubAgentRunner {
         }
         systemPromptSections.append("""
         You are subagent \(role.name). Work toward the objective using only the allowed tools.
-        When done, call `subagent_report` with a concise summary and findings.
+        When done, call `subagent_report` with a concise, self-contained summary and key findings so the parent assistant can synthesize them naturally in its own voice.
         \(IOSSubAgentOutputProjection.progressReportingInstruction)
         Do not ask the user follow-up questions.
         """)
@@ -450,7 +452,7 @@ final class SubAgentRunner {
             SubAgentLiveModel(executionId: executionId.uuidString)
         }
         await MainActor.run { SubAgentLiveRegistry.shared.register(toolCallId: toolCallId, liveModel) }
-        let execution = await runEngine(
+        var execution = await runEngine(
             engine,
             providerSetting: providerSetting,
             messages: messages,
@@ -459,6 +461,62 @@ final class SubAgentRunner {
             timeoutSeconds: timeoutSeconds ?? TimeInterval(role.timeoutSeconds),
             liveModel: liveModel
         )
+        var poolFallbackReason: IOSSubAgentModelPool.PoolFallbackReason?
+        var poolFallbackFromModel: String?
+        var poolFallbackToModel: String?
+        var poolFallbackToProvider: String?
+        if case .result(let initialResult) = execution,
+           !initialResult.wasCancelled,
+           initialResult.pendingApproval == nil,
+           initialResult.toolOutcomeUnknown == nil,
+           reportCapture.captured == nil,
+           let reason = IOSSubAgentModelPool.fallbackReason(forProviderFailure: initialResult.providerFailureMessage),
+           !Self.hasProducedEffectiveAssistantText(in: initialResult.messages, afterPrefixCount: messages.count),
+           let fallbackCandidate = modelPool.selectFallbackCandidate(
+               from: fallbackCandidates,
+               excludingModelId: params.model.id.toHexDashString(),
+               excludingApiModelId: params.model.modelId,
+               preferringDifferentProviderFrom: providerSetting.id.toHexDashString(),
+               activeModelCounts: [:],
+               activeProviderCounts: [:]
+           ) {
+            poolFallbackReason = reason
+            poolFallbackFromModel = params.model.modelId
+            poolFallbackToModel = fallbackCandidate.model.modelId
+            poolFallbackToProvider = fallbackCandidate.provider.name
+            NSLog(
+                "[AmberSubAgent] Pool fallback (%@): %@/%@ -> %@/%@",
+                reason.rawValue,
+                providerSetting.name, params.model.modelId,
+                fallbackCandidate.provider.name, fallbackCandidate.model.modelId
+            )
+            let fallbackReasoning = fallbackCandidate.configuredReasoning.flatMap {
+                fallbackCandidate.supportedReasoning.contains($0) ? $0 : nil
+            } ?? modelPool.defaultReasoning(for: fallbackCandidate)
+            let fallbackParams = TextGenerationParams(
+                model: fallbackCandidate.model,
+                temperature: params.temperature,
+                topP: params.topP,
+                maxTokens: params.maxTokens,
+                tools: params.tools,
+                reasoningLevel: fallbackReasoning,
+                customHeaders: fallbackCandidate.model.customHeaders,
+                customBody: fallbackCandidate.model.customBodies
+            )
+            let retryMessages = Self.strippingTrailingEngineFailureMessage(
+                from: initialResult.messages,
+                minimumCount: messages.count
+            )
+            execution = await runEngine(
+                engine,
+                providerSetting: fallbackCandidate.provider,
+                messages: retryMessages,
+                params: fallbackParams,
+                executionId: executionId,
+                timeoutSeconds: timeoutSeconds ?? TimeInterval(role.timeoutSeconds),
+                liveModel: liveModel
+            )
+        }
         await MainActor.run { liveModel.finish() }
 
         let result: IOSAgentToolEngineResult?
@@ -550,6 +608,12 @@ final class SubAgentRunner {
         if result?.pendingApproval != nil {
             terminalMetadata["approval_required"] = "true"
         }
+        if let poolFallbackReason {
+            terminalMetadata["pool_fallback_reason"] = poolFallbackReason.rawValue
+            if let poolFallbackFromModel { terminalMetadata["pool_fallback_from_model"] = poolFallbackFromModel }
+            if let poolFallbackToModel { terminalMetadata["pool_fallback_to_model"] = poolFallbackToModel }
+            if let poolFallbackToProvider { terminalMetadata["pool_fallback_to_provider"] = poolFallbackToProvider }
+        }
         if mappedStatus.isTerminal {
             let reportSummary = IOSSubAgentOutputProjection.summaryFromStoredResult(summary)
             let projected = IOSSubAgentOutputProjection.snapshot(
@@ -582,7 +646,7 @@ final class SubAgentRunner {
             now: executionFinishedAt
         )
         lastRunResult = summary
-        return Self.json([
+        var responsePayload: [String: Any] = [
             "ok": mappedStatus == .completed,
             "task_id": task.id,
             "kind": IOSAdvancedTaskKind.subAgent.rawValue,
@@ -595,7 +659,43 @@ final class SubAgentRunner {
             "steps_executed": result?.stepsExecuted ?? 0,
             "report_captured": reportCapture.captured != nil,
             "summary": String(summary.prefix(2_000))
-        ])
+        ]
+        if let poolFallbackReason {
+            responsePayload["pool_fallback_reason"] = poolFallbackReason.rawValue
+            if let poolFallbackFromModel { responsePayload["pool_fallback_from_model"] = poolFallbackFromModel }
+            if let poolFallbackToModel { responsePayload["pool_fallback_to_model"] = poolFallbackToModel }
+            if let poolFallbackToProvider { responsePayload["pool_fallback_to_provider"] = poolFallbackToProvider }
+        }
+        return Self.json(responsePayload)
+    }
+
+    private static func hasProducedEffectiveAssistantText(
+        in messages: [UIMessage],
+        afterPrefixCount: Int
+    ) -> Bool {
+        let generated = messages.dropFirst(min(afterPrefixCount, messages.count))
+        for message in generated where message.role == MessageRole.assistant {
+            for part in message.parts {
+                guard let textPart = part as? UIMessagePart.Text else { continue }
+                let trimmed = textPart.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("[engine] provider error:") else { continue }
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func strippingTrailingEngineFailureMessage(
+        from messages: [UIMessage],
+        minimumCount: Int
+    ) -> [UIMessage] {
+        guard messages.count > minimumCount,
+              let last = messages.last,
+              last.role == MessageRole.assistant,
+              last.toText().hasPrefix("[engine] provider error:") else {
+            return messages
+        }
+        return Array(messages.dropLast())
     }
 
     private enum EngineExecution {

@@ -34,6 +34,7 @@ struct ChatExecutionCardPayload: Codable, Equatable, Sendable {
     let runId: String
     let status: String
     var title: String? = nil
+    var pixelHelperName: String? = nil
 
     var resolvedStatus: ChatExecutionCardStatus {
         ChatExecutionCardStatus(rawValue: status.lowercased()) ?? .completed
@@ -42,6 +43,14 @@ struct ChatExecutionCardPayload: Codable, Equatable, Sendable {
     var displayTitle: String {
         let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? "定时任务结论" : trimmed
+    }
+
+    var resolvedPixelHelperName: String {
+        if let trimmed = pixelHelperName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return trimmed
+        }
+        return ChatSubAgentPixelSpriteLibrary.spriteName(for: taskId)
     }
 }
 
@@ -224,17 +233,25 @@ struct ChatExecutionCardView: View {
 
         VStack(alignment: .leading, spacing: 10) {
             headerLayout {
-                HStack(spacing: 7) {
-                    Image(systemName: status.systemImage)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(statusForeground)
-                        .accessibilityHidden(true)
+                HStack(alignment: .center, spacing: 8) {
+                    ChatSubAgentPixelAvatar(
+                        identity: card.resolvedPixelHelperName,
+                        size: 22,
+                        isRunning: false
+                    )
 
-                    Text(verbatim: card.displayTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(AmberTheme.foreground)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: card.displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(AmberTheme.foreground)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(verbatim: card.resolvedPixelHelperName)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(AmberTheme.muted)
+                            .lineLimit(1)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 

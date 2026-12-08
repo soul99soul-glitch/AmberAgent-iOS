@@ -37,6 +37,11 @@ final class IOSSubAgentModelPool {
         let providerId: String
     }
 
+    enum PoolFallbackReason: String, Equatable, Sendable {
+        case contentModeration422 = "http_422_moderation"
+        case rateLimited429 = "http_429_rate_limit"
+    }
+
     /// Immutable selector inputs captured before the real pool choice. A shadow
     /// result may arrive after reservations and the rotation cursor have moved;
     /// evaluating against this snapshot keeps its counterfactual tied to the
@@ -47,6 +52,26 @@ final class IOSSubAgentModelPool {
         let activeProviderCounts: [String: Int]
         let reservedModelCounts: [String: Int]
         let reservedProviderCounts: [String: Int]
+        /// Oldest-to-newest provider IDs recently picked by this pool. Providers
+        /// absent from this list receive rank 0 so concurrent/burst dispatches
+        /// naturally fan out across distinct providers first.
+        let recentProviderOrder: [String]
+
+        init(
+            roundRobinCursor: Int,
+            activeModelCounts: [String: Int],
+            activeProviderCounts: [String: Int],
+            reservedModelCounts: [String: Int],
+            reservedProviderCounts: [String: Int],
+            recentProviderOrder: [String] = []
+        ) {
+            self.roundRobinCursor = roundRobinCursor
+            self.activeModelCounts = activeModelCounts
+            self.activeProviderCounts = activeProviderCounts
+            self.reservedModelCounts = reservedModelCounts
+            self.reservedProviderCounts = reservedProviderCounts
+            self.recentProviderOrder = recentProviderOrder
+        }
 
         func selectedModelId(from candidates: [SelectionKey]) -> String? {
             guard !candidates.isEmpty else { return nil }
@@ -63,18 +88,20 @@ final class IOSSubAgentModelPool {
             originalIndex: Int,
             start: Int,
             candidateCount: Int
-        ) -> (Int, Int, Int) {
+        ) -> (Int, Int, Int, Int) {
             let providerLoad = activeProviderCounts[candidate.providerId, default: 0]
                 + reservedProviderCounts[candidate.providerId, default: 0]
+            let recentProviderRank = recentProviderOrder.firstIndex(of: candidate.providerId).map { $0 + 1 } ?? 0
             let modelLoad = activeModelCounts[candidate.modelId, default: 0]
                 + reservedModelCounts[candidate.modelId, default: 0]
             let rotation = (originalIndex - start + candidateCount) % candidateCount
-            return (providerLoad, modelLoad, rotation)
+            return (providerLoad, recentProviderRank, modelLoad, rotation)
         }
     }
 
     private var reservedModelCounts: [String: Int] = [:]
     private var reservedProviderCounts: [String: Int] = [:]
+    private var recentProviderOrder: [String] = []
     private var roundRobinCursor = 0
 
     func candidates(
@@ -146,7 +173,99 @@ final class IOSSubAgentModelPool {
         )
         let selectedId = snapshot.selectedModelId(from: candidates.map(\.selectionKey))
         roundRobinCursor = (roundRobinCursor + 1) % candidates.count
-        return candidates.first { $0.modelId == selectedId }
+        guard let chosen = candidates.first(where: { $0.modelId == selectedId }) else {
+            return nil
+        }
+        recordProviderSelection(chosen.providerId)
+        return chosen
+    }
+
+    /// Selects a fallback candidate after an upstream 422/429 failure. Strongly
+    /// prefers a different provider first to avoid hitting the same vendor's
+    /// moderation or rate-limit bucket, falling back to a different model on
+    /// the same provider only when the pool has a single provider.
+    func selectFallbackCandidate(
+        from candidates: [Candidate],
+        excludingModelId failedModelId: String,
+        excludingApiModelId failedApiModelId: String? = nil,
+        preferringDifferentProviderFrom failedProviderId: String,
+        activeModelCounts: [String: Int],
+        activeProviderCounts: [String: Int]
+    ) -> Candidate? {
+        let remaining = candidates.filter { candidate in
+            if candidate.modelId.caseInsensitiveCompare(failedModelId) == .orderedSame {
+                return false
+            }
+            if let failedApiModelId,
+               !failedApiModelId.isEmpty,
+               candidate.providerId.caseInsensitiveCompare(failedProviderId) == .orderedSame,
+               candidate.model.modelId.caseInsensitiveCompare(failedApiModelId) == .orderedSame {
+                return false
+            }
+            return true
+        }
+        guard !remaining.isEmpty else { return nil }
+
+        let crossProvider = remaining.filter {
+            $0.providerId.caseInsensitiveCompare(failedProviderId) != .orderedSame
+        }
+        let targetPool = crossProvider.isEmpty ? remaining : crossProvider
+        let snapshot = selectionSnapshot(
+            activeModelCounts: activeModelCounts,
+            activeProviderCounts: activeProviderCounts
+        )
+        guard let selectedId = snapshot.selectedModelId(from: targetPool.map(\.selectionKey)),
+              let chosen = targetPool.first(where: { $0.modelId == selectedId }) else {
+            return nil
+        }
+        roundRobinCursor = (roundRobinCursor + 1) % max(1, candidates.count)
+        recordProviderSelection(chosen.providerId)
+        return chosen
+    }
+
+    nonisolated static func fallbackReason(forProviderFailure message: String?) -> PoolFallbackReason? {
+        guard let raw = message?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower.contains("new_sensitive")
+            || lower.contains("content_filter")
+            || lower.contains("content moderation")
+            || lower.contains("inappropriate content")
+            || containsStatusToken("422", in: lower)
+            || (containsStatusToken("1027", in: lower) && (lower.contains("sensitive") || lower.contains("error") || lower.contains("code") || lower.contains("output"))) {
+            return .contentModeration422
+        }
+        if containsStatusToken("429", in: lower)
+            || lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("too many requests")
+            || lower.contains("resource_exhausted")
+            || lower.contains("quota exceeded") {
+            return .rateLimited429
+        }
+        return nil
+    }
+
+    private nonisolated static func containsStatusToken(_ code: String, in lowercasedText: String) -> Bool {
+        var searchStart = lowercasedText.startIndex
+        while let range = lowercasedText.range(of: code, range: searchStart..<lowercasedText.endIndex) {
+            let beforeOK: Bool = {
+                guard range.lowerBound > lowercasedText.startIndex else { return true }
+                let prev = lowercasedText[lowercasedText.index(before: range.lowerBound)]
+                return !prev.isNumber
+            }()
+            let afterOK: Bool = {
+                guard range.upperBound < lowercasedText.endIndex else { return true }
+                let next = lowercasedText[range.upperBound]
+                return !next.isNumber
+            }()
+            if beforeOK && afterOK {
+                return true
+            }
+            searchStart = range.upperBound
+        }
+        return false
     }
 
     func selectionSnapshot(
@@ -158,7 +277,8 @@ final class IOSSubAgentModelPool {
             activeModelCounts: activeModelCounts,
             activeProviderCounts: activeProviderCounts,
             reservedModelCounts: reservedModelCounts,
-            reservedProviderCounts: reservedProviderCounts
+            reservedProviderCounts: reservedProviderCounts,
+            recentProviderOrder: recentProviderOrder
         )
     }
 
@@ -174,6 +294,11 @@ final class IOSSubAgentModelPool {
             activeProviderCounts: activeProviderCounts
         ).selectedModelId(from: candidates.map(\.selectionKey))
         return candidates.first { $0.modelId == selectedId }
+    }
+
+    private func recordProviderSelection(_ providerId: String) {
+        recentProviderOrder.removeAll { $0 == providerId }
+        recentProviderOrder.append(providerId)
     }
 
     private func decrement(_ values: inout [String: Int], key: String) {

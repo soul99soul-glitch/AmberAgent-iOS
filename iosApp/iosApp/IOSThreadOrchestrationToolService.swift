@@ -14,6 +14,64 @@ import Foundation
 /// - 终态回传：`notifyRunTerminal` 检查本会话是否有 Open 父 edge，有则向父线程
 ///   的 mailbox 投递 FINAL_ANSWER（前台 finishStreaming 与后台 job 终态两个挂钩点）。
 ///
+/// Tracks child conversation IDs launched in lightweight `ephemeral` mode so
+/// background post-processing skips preview/memory extraction and terminal
+/// delivery can clean up the temporary session after `FINAL_ANSWER` lands in
+/// the parent mailbox.
+@MainActor
+enum IOSOrchestrationEphemeralRegistry {
+    private static let storageKey = "amber.orchestration.ephemeralChildIds"
+    private static var cachedIds: Set<String>?
+
+    private static func loadIfNeeded() -> Set<String> {
+        if let cachedIds { return cachedIds }
+        let stored = UserDefaults.standard.stringArray(forKey: storageKey) ?? []
+        let set = Set(stored.map { $0.lowercased() })
+        cachedIds = set
+        return set
+    }
+
+    private static func persist(_ ids: Set<String>) {
+        cachedIds = ids
+        if ids.isEmpty {
+            UserDefaults.standard.removeObject(forKey: storageKey)
+        } else {
+            UserDefaults.standard.set(Array(ids).sorted(), forKey: storageKey)
+        }
+    }
+
+    static func markEphemeral(_ childHex: String) {
+        let normalized = childHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+        var current = loadIfNeeded()
+        if current.insert(normalized).inserted {
+            persist(current)
+        }
+    }
+
+    static func isEphemeral(_ childHex: String) -> Bool {
+        let normalized = childHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        return loadIfNeeded().contains(normalized)
+    }
+
+    static func clear(_ childHex: String) {
+        let normalized = childHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+        var current = loadIfNeeded()
+        if current.remove(normalized) != nil {
+            persist(current)
+        }
+    }
+
+#if DEBUG
+    static func resetForTesting() {
+        cachedIds = []
+        UserDefaults.standard.removeObject(forKey: storageKey)
+    }
+#endif
+}
+
 @MainActor
 final class IOSThreadOrchestrationToolService {
 
@@ -44,6 +102,17 @@ final class IOSThreadOrchestrationToolService {
     /// 默认并发上限。运行时优先读取 shared settings，测试/旧调用点可通过
     /// initializer 显式覆盖；占用只统计子代理，不把父线程算进来。
     static let defaultMaxConcurrentRuns = 4
+
+    /// Personal Agent 推荐的并发子代理精兵扇出区间（2–4 路）。
+    static let recommendedConcurrentFanOut = IOSOrchestrationLaunchPolicy.recommendedConcurrentFanOut
+
+    /// Personal Agent 派发护栏与汇总口径。
+    static let personalAgentDispatchGuardrail = """
+    Personal Agent 子代理派发护栏：
+    - 日常寒暄、单步查询或简单任务直接在前台完成，不要拆子代理。
+    - 并发扇出默认控制在 2–4 个精兵（上限 4 路）；短平快只读调研/核查优先使用 execution_mode="ephemeral"（完成后自动收口临时会话），需多轮互动、后台长驻或用户拍板时再使用 "durable"。
+    - 收到全部子代理回报后，由主 Agent 用自身人设口吻融合成一段自然、连贯的总结汇报给用户，避免机械复述内部路径或原始元数据。
+    """
 
     /// FINAL_ANSWER 正文摘要长度；截断说明和原文引用不计入此限额。
     static let finalAnswerMaxChars = 2_000
@@ -99,6 +168,9 @@ final class IOSThreadOrchestrationToolService {
     /// P1-e: spawn bootstrap 在途计数（服务内跟踪）。限额检查与占槽之间无
     /// await（全部 MainActor 同步读），两个并发 spawn 不会同时通过检查。
     private var inFlightBootstrapCount = 0
+    /// Tracks DQ nicknames claimed by concurrent spawns under the same parent
+    /// before their `thread_edge` row commits to Room.
+    private var inFlightNicknamesByParent: [String: Set<String>] = [:]
     /// Idle followup bootstrap and terminal resume share one per-child gate.
     /// A second operation waits for the first operation's active check plus
     /// enqueue/start sequence, instead of observing a transient idle window.
@@ -447,7 +519,8 @@ final class IOSThreadOrchestrationToolService {
             allowPoolForInheritedModel: true,
             jevPreferredModelIds: jevDecision.preferredModelIds,
             jevObservedPreferredModelIds: jevDecision.observedPreferredModelIds,
-            jevSuggestedRoleId: jevDecision.intent.roleId
+            jevSuggestedRoleId: jevDecision.intent.roleId,
+            forkTurns: forkTurns
         )
         let launch: IOSOrchestrationLaunchPolicy.ResolvedAgentLaunch
         switch launchResult {
@@ -461,10 +534,30 @@ final class IOSThreadOrchestrationToolService {
             )
         }
         defer { modelPool.release(launch.modelReservation) }
+        // 随机分配当前活跃兄弟线程未使用的勇者斗恶龙 RPG 像素昵称（不与角色死板绑定），
+        // 全部 24 个用完后再放开随机；外部展示优先走 nickname，内部路由仍走 agentPath。
+        let openSiblings = await IOSOrchestrationPersistence.children(
+            of: parentAgentPath,
+            threadEdgeDao: threadEdgeDao
+        ).filter { $0.status == EdgeStatus.open }
+        var usedNicknames = Set(
+            openSiblings.compactMap { $0.nickname?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        usedNicknames.formUnion(inFlightNicknamesByParent[parentHex] ?? [])
+        let assignedNickname = Self.pickRandomDQNickname(excluding: usedNicknames)
+        inFlightNicknamesByParent[parentHex, default: []].insert(assignedNickname)
+        defer {
+            inFlightNicknamesByParent[parentHex]?.remove(assignedNickname)
+            if inFlightNicknamesByParent[parentHex]?.isEmpty == true {
+                inFlightNicknamesByParent.removeValue(forKey: parentHex)
+            }
+        }
+
         let forked = ConversationForkKt.forkConversation(
             source: sourceConversation,
             newId: childConversationId,
-            newTitle: resolvedTaskName,
+            newTitle: assignedNickname,
             forkTurns: forkTurns,
             assistantId: resolvedRoleAssistantId
         )
@@ -476,7 +569,7 @@ final class IOSThreadOrchestrationToolService {
                     childThreadId: childHex,
                     parentThreadId: parentHex,
                     agentPath: childAgentPath,
-                    nickname: nil,
+                    nickname: assignedNickname,
                     roleAssistantId: roleAssistantId,
                     forkTurns: forkTurns,
                     status: EdgeStatus.open,
@@ -488,6 +581,9 @@ final class IOSThreadOrchestrationToolService {
                 toolName: "spawn_agent", code: ErrorCode.startFailed,
                 reason: "子代理关系保存失败，任务未启动：\(error.localizedDescription)"
             )
+        }
+        if launch.executionMode == .ephemeral {
+            IOSOrchestrationEphemeralRegistry.markEphemeral(childHex)
         }
         AmberHubStore.shared.inheritConversationBinding(from: parentHex, to: childHex)
         store.registerSubagentConversation(id: childConversationId)
@@ -562,7 +658,8 @@ final class IOSThreadOrchestrationToolService {
             toolExposureBridge: toolExposureBridge,
             executionPolicy: executionPolicy,
             configuration: launch.configuration,
-            modelReservation: launch.modelReservation
+            modelReservation: launch.modelReservation,
+            executionMode: launch.executionMode
         ) else {
             return Self.errorJSON(
                 toolName: "spawn_agent",
@@ -590,9 +687,12 @@ final class IOSThreadOrchestrationToolService {
             "ok": true,
             "tool": "spawn_agent",
             "task_name": resolvedTaskName,
+            "nickname": assignedNickname,
             "agent_path": childAgentPath,
             "child_thread_id": childHex,
+            "execution_mode": launch.executionMode.rawValue,
             "status": "started",
+            "dispatch_guidance": "并发子代理建议控制在 2–4 个精兵；全部回报到齐后请用自身人设口吻融合成一段自然总结汇报给用户。",
         ]
         if let deliverableHint = launch.configuration?.deliverableHint?.nilIfEmpty {
             spawnResult["deliverable_hint"] = deliverableHint
@@ -1119,7 +1219,8 @@ final class IOSThreadOrchestrationToolService {
         toolExposureBridge: IosToolExposureBridge?,
         executionPolicy: IOSExecutionPolicySnapshot?,
         configuration: IOSOrchestrationAgentConfiguration? = nil,
-        modelReservation: IOSSubAgentModelPool.Reservation? = nil
+        modelReservation: IOSSubAgentModelPool.Reservation? = nil,
+        executionMode: IOSOrchestrationExecutionMode = .durable
     ) async -> IOSChatBackgroundHandoff? {
         defer { modelPool.release(modelReservation) }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -1159,12 +1260,25 @@ final class IOSThreadOrchestrationToolService {
         }
         // 管线闭环场景 C：子线程的后台 upload 不经 ChatViewModel 注入管线，
         // 直接在 handoff 里注入子线程向编排语境（仅 upload，不进展示/持久化）。
-        let uploadMessages = IOSOrchestrationConfigurationCodec.childUploadMessages(
+        var uploadMessages = IOSOrchestrationConfigurationCodec.childUploadMessages(
             targetMessages: targetMessages,
             soulMarkdown: soulMarkdown(),
             configuration: configuration,
             availableToolNames: Set(fullToolNames)
         )
+        var extraModeLines: [String] = []
+        if executionMode == .ephemeral {
+            extraModeLines.append("Execution mode: ephemeral (one-shot lightweight errand). Deliver a concise, self-contained final answer; this temporary session will be cleaned up automatically after reporting to the parent.")
+        }
+        if fullToolNames.contains("spawn_agent") {
+            extraModeLines.append(Self.personalAgentDispatchGuardrail)
+        }
+        if !extraModeLines.isEmpty,
+           let firstSystem = uploadMessages.first,
+           firstSystem.role == MessageRole.system {
+            let merged = firstSystem.toText() + "\n\n" + extraModeLines.joined(separator: "\n\n")
+            uploadMessages[0] = UIMessage.companion.system(prompt: merged)
+        }
         // 子线程是干活线程，不能继承聊天取向的输出上限：聊天下每条回复的
         // maxTokens 通常只有几千 token（或为 nil 吃服务商默认的小上限），长报告
         // 必被截断成"达到输出上限"终态（真机观察到的子代理失败）。地板 32k，
@@ -1243,6 +1357,48 @@ final class IOSThreadOrchestrationToolService {
             terminalStatus: terminalStatus,
             terminalReason: terminalReason
         )
+        if let conversationId {
+            let childHex = conversationId.toHexDashString()
+            if IOSOrchestrationEphemeralRegistry.isEphemeral(childHex) {
+                await cleanupEphemeralChildIfSafe(
+                    conversationId: conversationId,
+                    childHex: childHex
+                )
+            }
+        }
+    }
+
+    /// Cleans up a temporary `ephemeral` child session after its `FINAL_ANSWER`
+    /// has been delivered to the parent mailbox. Skips deletion if a followup
+    /// task is already queued for this child, if open grandchildren still exist,
+    /// or if the user is actively viewing the child session.
+    private func cleanupEphemeralChildIfSafe(
+        conversationId: KotlinUuid,
+        childHex: String
+    ) async {
+        let pendingForChild = await IOSOrchestrationPersistence.pendingCount(
+            mailboxDao: mailboxDaoProvider(),
+            recipientId: childHex
+        )
+        guard pendingForChild == 0 else { return }
+
+        let threadEdgeDao = threadEdgeDaoProvider()
+        let descendants = await IOSOrchestrationPersistence.descendants(
+            of: childHex,
+            threadEdgeDao: threadEdgeDao
+        )
+        guard descendants.allSatisfy({ $0.status != EdgeStatus.open }) else { return }
+
+        _ = try? await threadEdgeDao.setStatus(
+            childThreadId: childHex,
+            status: EdgeStatus.closed
+        )
+        IOSOrchestrationEphemeralRegistry.clear(childHex)
+
+        if let store = conversationStoreProvider(),
+           store.currentConversation?.id != conversationId {
+            _ = await store.deleteConversation(id: conversationId)
+        }
     }
 
     /// Keep the service's existing outcome entry point for callers that record
@@ -1262,6 +1418,29 @@ final class IOSThreadOrchestrationToolService {
     }
 
     // MARK: - 纯辅助
+
+    static func pickRandomDQNickname(
+        excluding usedNicknames: Set<String>,
+        from pool: [String] = ChatSubAgentPixelSpriteLibrary.spriteNames
+    ) -> String {
+        var rng = SystemRandomNumberGenerator()
+        return pickRandomDQNickname(excluding: usedNicknames, from: pool, using: &rng)
+    }
+
+    static func pickRandomDQNickname<R: RandomNumberGenerator>(
+        excluding usedNicknames: Set<String>,
+        from pool: [String] = ChatSubAgentPixelSpriteLibrary.spriteNames,
+        using rng: inout R
+    ) -> String {
+        let normalizedPool = pool.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !normalizedPool.isEmpty else { return "勇者" }
+        let unused = normalizedPool.filter { !usedNicknames.contains($0) }
+        if let pick = unused.randomElement(using: &rng) {
+            return pick
+        }
+        return normalizedPool.randomElement(using: &rng) ?? normalizedPool[0]
+    }
 
     static func latestRunStatusByConversation(agentRuntimeDao: AgentRuntimeDao) async -> [String: String] {
         await IOSOrchestrationPersistence.latestRunStatusByConversation(agentRuntimeDao: agentRuntimeDao)

@@ -50,6 +50,17 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
     var lastMessage: String?
     var resultText: String?
     var attemptNumber: Int?
+    /// Persistent Dragon-Quest pixel helper name bound to this scheduled/recurring
+    /// proactive task so long-running check-ins keep the same familiar buddy.
+    var pixelHelperName: String? = nil
+
+    var resolvedPixelHelperName: String {
+        if let trimmed = pixelHelperName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return trimmed
+        }
+        return ChatSubAgentPixelSpriteLibrary.spriteName(for: id)
+    }
 
     var isRecurringWatch: Bool {
         if let intervalMinutes, intervalMinutes > 0 { return true }
@@ -84,7 +95,8 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
         finishedAt: Date? = nil,
         lastMessage: String? = nil,
         resultText: String? = nil,
-        attemptNumber: Int? = nil
+        attemptNumber: Int? = nil,
+        pixelHelperName: String? = nil
     ) {
         self.id = id
         self.requestID = requestID
@@ -114,6 +126,7 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
         self.lastMessage = lastMessage
         self.resultText = resultText
         self.attemptNumber = attemptNumber
+        self.pixelHelperName = pixelHelperName
     }
 
     init(from decoder: Decoder) throws {
@@ -146,6 +159,7 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
         lastMessage = try container.decodeIfPresent(String.self, forKey: .lastMessage)
         resultText = try container.decodeIfPresent(String.self, forKey: .resultText)
         attemptNumber = try container.decodeIfPresent(Int.self, forKey: .attemptNumber)
+        pixelHelperName = try container.decodeIfPresent(String.self, forKey: .pixelHelperName)
     }
 
     func isDue(at date: Date) -> Bool {
@@ -268,7 +282,8 @@ final class IOSWakeTaskStore {
         requestID: String,
         intervalMinutes: Int? = nil,
         watchCondition: String? = nil,
-        stopWhenTriggered: Bool = true
+        stopWhenTriggered: Bool = true,
+        pixelHelperName: String? = nil
     ) throws -> IOSWakeTask {
         if let existing = tasks.first(where: { $0.requestID == requestID && $0.conversationID == conversationID }) {
             return existing
@@ -317,6 +332,15 @@ final class IOSWakeTaskStore {
         guard tasks.filter({ $0.status == .scheduled || $0.status == .running }).count < 32 else {
             throw IOSWakeError.invalid("待执行任务已达 32 项，请先完成或取消已有任务。")
         }
+        let explicitHelper = pixelHelperName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeHelpers = Set(
+            tasks
+                .filter { $0.status == .scheduled || $0.status == .running }
+                .compactMap { $0.pixelHelperName?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        let resolvedHelperName = (explicitHelper?.isEmpty == false ? explicitHelper! : nil)
+            ?? IOSThreadOrchestrationToolService.pickRandomDQNickname(excluding: activeHelpers)
         let task = IOSWakeTask(
             id: UUID().uuidString,
             requestID: requestID,
@@ -331,7 +355,8 @@ final class IOSWakeTaskStore {
             requiresForeground: requiresForeground,
             intervalMinutes: intervalMinutes,
             watchCondition: watchCondition,
-            stopWhenTriggered: stopWhenTriggered
+            stopWhenTriggered: stopWhenTriggered,
+            pixelHelperName: resolvedHelperName
         )
         try commit(tasks + [task])
         return task
@@ -515,5 +540,78 @@ final class IOSWakeTaskStore {
         let data = try JSONEncoder().encode(Archive(version: 1, tasks: candidate))
         try write(data, fileURL)
         tasks = candidate
+    }
+}
+
+/// Persists Dragon-Quest pixel helper bindings for cloud proactive monitors,
+/// pending wakeups, and proactive reminder cards by stable task/topic key.
+/// Keeps an in-memory cache so SwiftUI body lookups never perform disk I/O
+/// once bound.
+@MainActor
+final class IOSProactivePixelHelperStore {
+    static let shared = IOSProactivePixelHelperStore()
+
+    private let userDefaults: UserDefaults
+    private let storageKey: String
+    private var bindings: [String: String]
+
+    init(
+        userDefaults: UserDefaults = .standard,
+        storageKey: String = "amber.proactive.pixelHelperBindings.v1"
+    ) {
+        self.userDefaults = userDefaults
+        self.storageKey = storageKey
+        if let stored = userDefaults.dictionary(forKey: storageKey) as? [String: String] {
+            self.bindings = stored
+        } else {
+            self.bindings = [:]
+        }
+    }
+
+    func existingHelperName(forKey rawKey: String) -> String? {
+        let key = Self.normalizedKey(rawKey)
+        guard !key.isEmpty else { return nil }
+        return bindings[key]
+    }
+
+    /// Returns the persisted DQ pixel helper for `rawKey`, lazily assigning
+    /// and persisting a non-duplicate random DQ name on first sight.
+    @discardableResult
+    func helperName(forKey rawKey: String) -> String {
+        let key = Self.normalizedKey(rawKey)
+        guard !key.isEmpty else {
+            return ChatSubAgentPixelSpriteLibrary.spriteNames.first ?? "勇者"
+        }
+        if let existing = bindings[key], !existing.isEmpty {
+            return existing
+        }
+        let used = Set(bindings.values)
+        let assigned = IOSThreadOrchestrationToolService.pickRandomDQNickname(excluding: used)
+        bindings[key] = assigned
+        persist()
+        return assigned
+    }
+
+    func assign(helperName: String, forKey rawKey: String) {
+        let key = Self.normalizedKey(rawKey)
+        let trimmed = helperName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !trimmed.isEmpty else { return }
+        guard bindings[key] != trimmed else { return }
+        bindings[key] = trimmed
+        persist()
+    }
+
+    func removeBinding(forKey rawKey: String) {
+        let key = Self.normalizedKey(rawKey)
+        guard !key.isEmpty, bindings.removeValue(forKey: key) != nil else { return }
+        persist()
+    }
+
+    private func persist() {
+        userDefaults.set(bindings, forKey: storageKey)
+    }
+
+    private static func normalizedKey(_ rawKey: String) -> String {
+        rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

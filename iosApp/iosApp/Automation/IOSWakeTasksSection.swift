@@ -376,15 +376,29 @@ struct IOSWakeTasksSection: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
         let summary = IOSWakeTaskPresentation.meaningfulSummary(for: task)
+        let helperName = task.resolvedPixelHelperName
 
         return VStack(alignment: .leading, spacing: 8) {
             titleLayout {
-                Text(verbatim: task.title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AmberTheme.foreground)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .top, spacing: 8) {
+                    ChatSubAgentPixelAvatar(
+                        identity: helperName,
+                        size: 24,
+                        isRunning: task.status == .running
+                    )
+                    .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: task.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(AmberTheme.foreground)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        helperTag(name: helperName)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 statusBadge(for: task.status)
             }
@@ -687,20 +701,30 @@ struct IOSWakeTasksSection: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
             : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
         let executionID = task.executionConversationID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let helperName = task.resolvedPixelHelperName
 
         return VStack(alignment: .leading, spacing: 8) {
             Button {
                 openConversation(for: task)
             } label: {
                 HStack(alignment: .center, spacing: 10) {
+                    ChatSubAgentPixelAvatar(
+                        identity: helperName,
+                        size: 22,
+                        isRunning: false
+                    )
+
                     VStack(alignment: .leading, spacing: 5) {
                         titleLayout {
-                            Text(verbatim: task.title)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(AmberTheme.foreground)
-                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: task.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(AmberTheme.foreground)
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                helperTag(name: helperName)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                             statusBadge(for: task.status)
                         }
@@ -746,6 +770,13 @@ struct IOSWakeTasksSection: View {
     }
 
     // MARK: - Status Badge & Helpers
+
+    private func helperTag(name: String) -> some View {
+        Text(verbatim: "像素帮手 · \(name)")
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(AmberTheme.muted)
+            .lineLimit(1)
+    }
 
     private func statusBadge(for status: IOSWakeTask.Status) -> some View {
         let tone = IOSWakeTaskPresentation.semanticTone(for: status)

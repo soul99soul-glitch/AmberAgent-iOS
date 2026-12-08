@@ -837,14 +837,26 @@ struct CloudProactiveCenterView: View {
         }()
         let triggerText = CloudProactiveCenterPresentation.formatTimestamp(wakeup.triggerAtEpochMs)
         let trimmedDetail = wakeup.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let helperName = IOSProactivePixelHelperStore.shared.helperName(forKey: "wakeup:\(wakeup.id)")
 
         return HStack(alignment: .center, spacing: 10) {
+            ChatSubAgentPixelAvatar(
+                identity: helperName,
+                size: 24,
+                isRunning: false
+            )
+
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(verbatim: wakeup.title.isEmpty ? macGatewayL("未命名提醒") : wakeup.title)
                         .font(.body.weight(.medium))
                         .foregroundStyle(AmberTheme.foreground)
                         .lineLimit(2)
+
+                    Text(verbatim: helperName)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(AmberTheme.muted)
+                        .lineLimit(1)
 
                     Text(verbatim: sourceLabel)
                         .font(.caption2.weight(.semibold))
@@ -1345,13 +1357,28 @@ struct CloudProactiveCenterView: View {
             }
         )
 
+        let helperName = IOSProactivePixelHelperStore.shared.helperName(forKey: "watchtower:\(monitor.id)")
+
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
+                ChatSubAgentPixelAvatar(
+                    identity: helperName,
+                    size: 24,
+                    isRunning: false
+                )
+
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: monitor.title.isEmpty ? monitor.url : monitor.title)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(AmberTheme.foreground)
-                        .lineLimit(2)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(verbatim: monitor.title.isEmpty ? monitor.url : monitor.title)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(AmberTheme.foreground)
+                            .lineLimit(2)
+
+                        Text(verbatim: helperName)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(AmberTheme.muted)
+                            .lineLimit(1)
+                    }
                     Text(verbatim: monitor.url)
                         .font(.caption.monospaced())
                         .foregroundStyle(AmberTheme.muted)
