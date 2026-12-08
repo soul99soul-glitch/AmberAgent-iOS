@@ -94,8 +94,83 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
         }
     }
 
+    private struct SubAgentResultBatching {
+        let batchesByHeadID: [String: [ChatSubAgentResultItem]]
+        let collapsedMemberIDs: Set<String>
+    }
+
+    private func computeSubAgentResultBatching() -> SubAgentResultBatching {
+        let entries = chunk.entries
+        guard entries.count >= 2 else {
+            return SubAgentResultBatching(batchesByHeadID: [:], collapsedMemberIDs: [])
+        }
+        var batchesByHeadID: [String: [ChatSubAgentResultItem]] = [:]
+        var collapsedMemberIDs: Set<String> = []
+        var index = 0
+        while index < entries.count {
+            guard isBatchableSubAgentResult(entries[index], allowHistoryBoundary: true) else {
+                index += 1
+                continue
+            }
+            var end = index + 1
+            while end < entries.count,
+                  isBatchableSubAgentResult(entries[end], allowHistoryBoundary: false) {
+                end += 1
+            }
+            if end - index >= 2 {
+                let items = (index..<end).compactMap { makeSubAgentResultItem(from: entries[$0]) }
+                if items.count >= 2 {
+                    batchesByHeadID[entries[index].id] = items
+                    for collapsedIndex in (index + 1)..<end {
+                        collapsedMemberIDs.insert(entries[collapsedIndex].id)
+                    }
+                }
+            }
+            index = end
+        }
+        return SubAgentResultBatching(
+            batchesByHeadID: batchesByHeadID,
+            collapsedMemberIDs: collapsedMemberIDs
+        )
+    }
+
+    private func isBatchableSubAgentResult(
+        _ entry: NativeTimelineEntry,
+        allowHistoryBoundary: Bool
+    ) -> Bool {
+        guard entry.kind == .message,
+              let message = entry.message,
+              ChatMessageProjector.isSubAgentResult(message),
+              entry.executionCard == nil,
+              entry.botRelayCard == nil,
+              delegatedAfterEntry[entry.id] == nil else {
+            return false
+        }
+        if let messageId = entry.messageId, messageId == activity?.anchorMessageID {
+            return false
+        }
+        if !allowHistoryBoundary,
+           entry.id == historyLoadTriggerID || historyBoundaryIDs.contains(entry.id) {
+            return false
+        }
+        return true
+    }
+
+    private func makeSubAgentResultItem(from entry: NativeTimelineEntry) -> ChatSubAgentResultItem? {
+        guard let message = entry.message else { return nil }
+        let sender = IosMailboxMessageBridge.shared.sender(message: message) ?? "subagent"
+        let parts = Array(message.parts)
+        let body = parts.enumerated().compactMap { partIndex, part -> String? in
+            guard let textPart = part as? UIMessagePart.Text else { return nil }
+            let text = entry.displayTexts[partIndex] ?? textPart.text
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        }.joined(separator: "\n\n")
+        return ChatSubAgentResultItem(id: entry.id, sender: sender, displayText: body)
+    }
+
     var body: some View {
         let _ = ChatRenderProbe.record("chunk", id: chunk.id)
+        let subAgentBatches = computeSubAgentResultBatching()
         ChatTimelineChunkLayout(
             chunkID: chunk.id,
             orderedMessageIDs: trackedRowIDs,
@@ -104,12 +179,14 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
         ) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(chunk.entries) { entry in
+                    let isCollapsedSubAgentBatchMember = subAgentBatches.collapsedMemberIDs.contains(entry.id)
                     let observesHistoryBoundary = entry.id == historyLoadTriggerID
                     let hasHistoryBoundaryAnchor = observesHistoryBoundary || historyBoundaryIDs.contains(entry.id)
                     let activityHere = entry.messageId != nil && entry.messageId == activity?.anchorMessageID
                     let awaitingSegmentedFirstBlock = entry.isAwaitingSegmentedFirstBlock
                     let statusReplacesEntry = activityHere && entry.isGlobalStatusOnly
-                    let isHiddenStatus = (entry.isGlobalStatusOnly && !statusReplacesEntry) ||
+                    let isHiddenStatus = isCollapsedSubAgentBatchMember ||
+                        (entry.isGlobalStatusOnly && !statusReplacesEntry) ||
                         entry.automationScreenshotGroup?.isCollapsedMember == true ||
                         entry.kind == .pendingAssistant ||
                         entry.kind == .visionRecognition ||
@@ -145,7 +222,14 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                     let suppressesEntryTopSpacing = hasHistoryBoundaryAnchor ||
                         (!statusReplacesEntry && awaitingSegmentedFirstBlock)
                     Group {
-                        if let activity, statusReplacesEntry {
+                        if isCollapsedSubAgentBatchMember {
+                            EmptyView()
+                        } else if let batchItems = subAgentBatches.batchesByHeadID[entry.id] {
+                            ChatSubAgentReturnStackCapsule(items: batchItems)
+                                .environment(\.markdownLayoutInvalidationID, entry.messageId ?? entry.id)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(entry.id)
+                        } else if let activity, statusReplacesEntry {
                             ChatTimelineActivityRowView(activity: activity, showAgentName: !entry.isAssistantContinuation, onAction: { callbacks.action($0) })
                                 .id(entry.id)
                         } else if entry.kind == .message,

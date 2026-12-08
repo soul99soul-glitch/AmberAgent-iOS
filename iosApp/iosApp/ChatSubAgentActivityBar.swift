@@ -323,6 +323,140 @@ private struct SubAgentCollapseGesture: UIGestureRecognizerRepresentable {
     }
 }
 
+/// Maps raw runtime statuses, tool names, or engineering step strings into
+/// lively 3–8 character plain-language Chinese phrases for the pixel camp strip.
+enum ChatSubAgentHumanStatus {
+    private static let defaultRunningPhrases = [
+        "正在查资料…",
+        "忙活任务中…",
+        "整理思路中…",
+        "核对信息中…"
+    ]
+
+    static func phrase(for activity: IOSSubAgentActivity) -> String {
+        phrase(
+            status: activity.status,
+            rawDetail: activity.statusDetail,
+            identity: activity.avatarIdentity
+        )
+    }
+
+    static func phrase(
+        status: IOSAdvancedTaskStatus,
+        rawDetail: String? = nil,
+        latestToolOrStep: String? = nil,
+        identity: String = ""
+    ) -> String {
+        switch status {
+        case .completed:
+            return IOSAppLocalization.string("刚交卷", defaultValue: "刚交卷")
+        case .failed:
+            return IOSAppLocalization.string("遇到点状况", defaultValue: "遇到点状况")
+        case .timedOut:
+            return IOSAppLocalization.string("超时收队了", defaultValue: "超时收队了")
+        case .cancelled:
+            return IOSAppLocalization.string("先撤回了", defaultValue: "先撤回了")
+        case .interrupted:
+            return IOSAppLocalization.string("中途暂停了", defaultValue: "中途暂停了")
+        case .approvalRequired:
+            return IOSAppLocalization.string("等你点个头", defaultValue: "等你点个头")
+        case .queued:
+            let combined = "\(latestToolOrStep ?? "") \(rawDetail ?? "")".lowercased()
+            if combined.contains("恢复") || combined.contains("resum") {
+                return IOSAppLocalization.string("准备接着干", defaultValue: "准备接着干")
+            }
+            if combined.contains("外部") || combined.contains("external") {
+                return IOSAppLocalization.string("等那边回信", defaultValue: "等那边回信")
+            }
+            if combined.contains("确认") || combined.contains("unknown") {
+                return IOSAppLocalization.string("核对结果中", defaultValue: "核对结果中")
+            }
+            return IOSAppLocalization.string("排队准备中…", defaultValue: "排队准备中…")
+        case .running:
+            return runningPhrase(
+                rawDetail: rawDetail,
+                latestToolOrStep: latestToolOrStep,
+                identity: identity
+            )
+        }
+    }
+
+    private static func runningPhrase(
+        rawDetail: String?,
+        latestToolOrStep: String?,
+        identity: String
+    ) -> String {
+        let candidates = [latestToolOrStep, rawDetail]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        for candidate in candidates {
+            if isCleanShortChinesePhrase(candidate) {
+                return candidate
+            }
+            if let mapped = mappedSemanticPhrase(for: candidate) {
+                return mapped
+            }
+            let cleaned = stripStepCounterNoise(candidate)
+            if isCleanShortChinesePhrase(cleaned) {
+                return cleaned
+            }
+        }
+
+        let seed = identity.utf8.reduce(0) { ($0 &* 31) &+ Int($1) }
+        let index = abs(seed) % defaultRunningPhrases.count
+        let fallback = defaultRunningPhrases[index]
+        return IOSAppLocalization.string(fallback, defaultValue: fallback)
+    }
+
+    private static func mappedSemanticPhrase(for raw: String) -> String? {
+        let lower = raw.lowercased()
+        let rules: [([String], String)] = [
+            (["web_search", "tavily", "serp", "search", "query", "搜索", "检索", "查资料", "查找"], "正在查资料…"),
+            (["wm_", "web_fetch", "fetch_url", "open_url", "browser", "browse", "网页", "页面", "浏览", "核对"], "翻网页核对中…"),
+            (["memory_", "episode", "session_read", "read_file", "history", "记忆", "回忆", "翻记录", "读取"], "翻旧记录中…"),
+            (["phone_", "device_", "virtual_display", "tap", "swipe", "screen", "手机", "屏幕", "虚拟屏"], "操控页面中…"),
+            (["calendar", "eventkit", "mail", "email", "reminder", "contact", "日程", "邮件", "提醒", "备忘"], "翻日程邮件中…"),
+            (["bash", "shell", "ssh_", "terminal", "exec", "compile", "test", "code", "代码", "脚本", "终端"], "跑命令验证中…"),
+            (["write", "edit", "save", "summary", "draft", "organize", "report", "整理", "汇总", "总结", "撰写"], "整理结果中…"),
+            (["image", "vision", "ocr", "photo", "图片", "识图"], "看图辨认中…"),
+            (["subagent", "spawn_agent", "followup_task", "council", "议会", "协同"], "拉帮手商量中…"),
+            (["mcp_", "skill", "plugin", "tool"], "调工具忙活中…")
+        ]
+        for (needles, label) in rules where needles.contains(where: { lower.contains($0) }) {
+            return IOSAppLocalization.string(label, defaultValue: label)
+        }
+        return nil
+    }
+
+    private static func stripStepCounterNoise(_ raw: String) -> String {
+        var cleaned = raw
+        let patterns = [
+            #"第\s*\d+\s*(?:/\s*\d+\s*)?步[:：·\s]*"#,
+            #"(?i)\bstep\s*\d+(?:\s*/\s*\d+)?[:：·\s]*"#,
+            #"\b\d+\s*/\s*\d+\b[:：·\s]*"#
+        ]
+        for pattern in patterns {
+            cleaned = cleaned.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isCleanShortChinesePhrase(_ text: String) -> Bool {
+        guard (2...8).contains(text.count) else { return false }
+        let forbiddenCharacters = CharacterSet(charactersIn: "_:/\\{}[]()<>|\"'`")
+        guard text.rangeOfCharacter(from: forbiddenCharacters) == nil else { return false }
+        // Never leak raw English tool identifiers or numeric engineering counters.
+        guard !text.unicodeScalars.contains(where: { $0.isASCII && (CharacterSet.alphanumerics.contains($0)) }) else {
+            return false
+        }
+        return text.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+        }
+    }
+}
+
 private struct ChatSubAgentActivityCard: View {
     let activity: IOSSubAgentActivity
 
@@ -347,8 +481,8 @@ private struct ChatSubAgentActivityCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        .frame(minHeight: 48, alignment: .leading)
+        .padding(.vertical, 5)
+        .frame(minHeight: 46, alignment: .leading)
     }
 }
 
@@ -369,16 +503,21 @@ private struct ActivityStatusLine: View {
 
     @ViewBuilder
     private func statusText(at date: Date) -> some View {
+        let phrase = ChatSubAgentHumanStatus.phrase(for: activity)
+        let elapsedCompact = ChatSubAgentActivityDuration.compactText(seconds: activity.elapsed(at: date))
+        let elapsedAccessible = ChatSubAgentActivityDuration.text(seconds: activity.elapsed(at: date))
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             Circle()
                 .fill(activity.status.activityColor)
                 .frame(width: 5, height: 5)
                 .accessibilityHidden(true)
 
-            Text("\(activity.statusTitle) · \(ChatSubAgentActivityDuration.compactText(seconds: activity.elapsed(at: date)))")
+            Text(activity.status == .completed ? phrase : "\(phrase) · \(elapsedCompact)")
                 .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel("\(activity.statusTitle)，用时 \(ChatSubAgentActivityDuration.text(seconds: activity.elapsed(at: date)))")
+                .accessibilityLabel("\(phrase)，用时 \(elapsedAccessible)")
         }
         .font(.system(.caption2, design: .rounded).weight(.medium))
         .foregroundStyle(AmberTheme.muted)
@@ -438,7 +577,7 @@ struct ChatSubAgentActivityDetailSheet: View {
                             HStack(spacing: 6) {
                                 Circle().fill(activity.status.activityColor)
                                     .frame(width: 6, height: 6).accessibilityHidden(true)
-                                Text(activity.statusTitle)
+                                Text(ChatSubAgentHumanStatus.phrase(for: activity))
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             if !dynamicTypeSize.isAccessibilitySize {
@@ -448,6 +587,21 @@ struct ChatSubAgentActivityDetailSheet: View {
                         }
                         .font(.subheadline)
                         .foregroundStyle(AmberTheme.muted)
+                        if let rawIdentifier = activity.rawIdentifier,
+                           !rawIdentifier.isEmpty,
+                           rawIdentifier != activity.title {
+                            Text(
+                                IOSAppLocalization.formatted(
+                                    "原始标识：%@",
+                                    defaultValue: "原始标识：%@",
+                                    arguments: [rawIdentifier]
+                                )
+                            )
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(AmberTheme.muted2)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("chat.subagentActivity.rawIdentifier")
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     Button { dismiss() } label: {

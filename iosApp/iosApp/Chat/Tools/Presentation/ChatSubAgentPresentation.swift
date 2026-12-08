@@ -2,6 +2,132 @@ import SwiftUI
 import UIKit
 import Shared
 
+struct ChatSubAgentResolvedIdentity: Equatable, Sendable {
+    let displayName: String
+    let avatarIdentity: String
+    /// Original English/slug identifier preserved only for detail-sheet diagnostics.
+    let debugIdentifier: String?
+}
+
+/// Unified display-name priority for all subagent presentation surfaces:
+/// 1) Explicit Dragon-Quest RPG nickname (e.g. "魔王", "勇者", "史莱姆") -> 100% sprite-name match.
+/// 2) Explicit meaningful Chinese role name (e.g. "来源核查", "探索者") -> kept with random sprite.
+/// 3) English/slug `agentPath` (e.g. `explorer_2`, `research_3`) or empty/generic -> mapped to the
+///    instance's randomly assigned DQ sprite name, stripping trailing numbers and demoting raw English
+///    identifiers to `debugIdentifier`.
+enum ChatSubAgentNaming {
+    private static let genericNames: Set<String> = [
+        "子代理", "主代理", "助手", "帮手", "小帮手", "代理", "任务",
+        "subagent", "agent", "assistant", "worker", "helper"
+    ]
+
+    static func resolve(
+        nickname: String? = nil,
+        roleName: String? = nil,
+        rawIdentifier: String? = nil,
+        fallbackIdentity: String
+    ) -> ChatSubAgentResolvedIdentity {
+        let trimmedIdentity = fallbackIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawToken = firstNonEmpty([
+            extractedPathTail(rawIdentifier),
+            extractedPathTail(roleName),
+            extractedPathTail(nickname)
+        ])
+
+        // ① Explicit Dragon-Quest RPG nickname (figure & name 100% aligned).
+        for candidate in [nickname, roleName, rawIdentifier] {
+            guard let candidate,
+                  let index = ChatSubAgentPixelSpriteLibrary.spriteIndex(forName: candidate) else {
+                continue
+            }
+            let dqName = ChatSubAgentPixelSpriteLibrary.spriteNames[index]
+            let alignedIdentity: String
+            if !trimmedIdentity.isEmpty,
+               ChatSubAgentPixelSpriteLibrary.spriteIndex(for: trimmedIdentity) == index {
+                alignedIdentity = trimmedIdentity
+            } else if !trimmedIdentity.isEmpty {
+                alignedIdentity = "dq:\(dqName)|\(trimmedIdentity)"
+            } else {
+                alignedIdentity = "dq:\(dqName)"
+            }
+            return ChatSubAgentResolvedIdentity(
+                displayName: dqName,
+                avatarIdentity: alignedIdentity,
+                debugIdentifier: diagnosticIdentifier(rawToken: rawToken, excluding: dqName)
+            )
+        }
+
+        // ② Explicit meaningful Chinese role name (keeps random sprite freedom).
+        for candidate in [nickname, roleName] {
+            guard let candidate else { continue }
+            let cleaned = ChatSubAgentPixelSpriteLibrary.cleanFallbackDisplayName(candidate)
+            if isMeaningfulChineseName(cleaned) {
+                let effectiveIdentity = trimmedIdentity.isEmpty ? "dynamic:\(cleaned)" : trimmedIdentity
+                return ChatSubAgentResolvedIdentity(
+                    displayName: cleaned,
+                    avatarIdentity: effectiveIdentity,
+                    debugIdentifier: diagnosticIdentifier(rawToken: rawToken, excluding: cleaned)
+                )
+            }
+        }
+
+        // ③ English/slug `agentPath` or generic/empty -> random DQ sprite name matching its avatar.
+        let effectiveIdentity: String
+        if !trimmedIdentity.isEmpty {
+            effectiveIdentity = trimmedIdentity
+        } else if let rawToken, !rawToken.isEmpty {
+            effectiveIdentity = "dynamic:\(rawToken.lowercased())"
+        } else {
+            effectiveIdentity = "dynamic:subagent"
+        }
+        let dqName = ChatSubAgentPixelSpriteLibrary.spriteName(for: effectiveIdentity)
+        return ChatSubAgentResolvedIdentity(
+            displayName: dqName,
+            avatarIdentity: effectiveIdentity,
+            debugIdentifier: diagnosticIdentifier(rawToken: rawToken, excluding: dqName)
+        )
+    }
+
+    static func isMeaningfulChineseName(_ candidate: String) -> Bool {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard !genericNames.contains(trimmed.lowercased()) else { return false }
+        return trimmed.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+                || (0xF900...0xFAFF).contains(scalar.value)
+        }
+    }
+
+    private static func extractedPathTail(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let tail = trimmed
+            .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            .last
+            .map(String.init) ?? trimmed
+        let cleaned = tail
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func firstNonEmpty(_ values: [String?]) -> String? {
+        values.compactMap { $0 }.first { !$0.isEmpty }
+    }
+
+    private static func diagnosticIdentifier(rawToken: String?, excluding displayName: String) -> String? {
+        guard let rawToken, !rawToken.isEmpty else { return nil }
+        let lower = rawToken.lowercased()
+        if rawToken == displayName || genericNames.contains(lower) {
+            return nil
+        }
+        return rawToken
+    }
+}
+
 /// The compact identity/status projection used by a subagent capsule.
 ///
 /// The model output is deliberately kept out of the row. A dispatch can return
@@ -12,6 +138,7 @@ import Shared
 struct ChatSubAgentCapsulePresentation: Equatable {
     let identity: String
     let displayName: String
+    let rawIdentifier: String?
     let status: String
     let workSummary: String?
     /// The child conversation that owns this orchestration request. This is
@@ -22,6 +149,30 @@ struct ChatSubAgentCapsulePresentation: Equatable {
     /// run. A failed request can still contain a target id, but its old child
     /// status must never repaint the failed tool capsule as completed.
     let hasAcceptedReceipt: Bool
+
+    init(
+        identity: String,
+        displayName: String,
+        status: String,
+        workSummary: String?,
+        threadID: String?,
+        hasAcceptedReceipt: Bool,
+        rawIdentifier: String? = nil
+    ) {
+        let resolved = ChatSubAgentNaming.resolve(
+            nickname: nil,
+            roleName: displayName,
+            rawIdentifier: rawIdentifier ?? displayName,
+            fallbackIdentity: identity
+        )
+        self.identity = resolved.avatarIdentity
+        self.displayName = resolved.displayName
+        self.rawIdentifier = resolved.debugIdentifier
+        self.status = status
+        self.workSummary = workSummary
+        self.threadID = threadID
+        self.hasAcceptedReceipt = hasAcceptedReceipt
+    }
 
     var statusLine: String {
         guard let workSummary, !workSummary.isEmpty else { return status }

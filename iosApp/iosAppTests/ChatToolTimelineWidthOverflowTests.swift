@@ -1003,7 +1003,11 @@ final class ChatToolGlyphMappingTests: XCTestCase {
             metadata: nil
         )
         let presentation = try XCTUnwrap(ChatToolStepModel(tool: spawn).subAgentPresentation)
-        XCTAssertEqual(presentation.displayName, "alex_2")
+        XCTAssertEqual(
+            presentation.displayName,
+            ChatSubAgentPixelSpriteLibrary.spriteName(for: "dynamic:alex_2")
+        )
+        XCTAssertEqual(presentation.rawIdentifier, "alex_2")
         XCTAssertEqual(presentation.identity, "dynamic:alex_2")
         XCTAssertEqual(presentation.threadID, "child-2")
     }
@@ -1023,9 +1027,11 @@ final class ChatToolGlyphMappingTests: XCTestCase {
         )
         let spawnStep = ChatToolStepModel(tool: spawn)
         let spawnPresentation = try XCTUnwrap(spawnStep.subAgentPresentation)
+        let expectedBrowserDQName = ChatSubAgentPixelSpriteLibrary.spriteName(for: "dynamic:browser")
         XCTAssertTrue(spawnStep.isSubAgent)
         XCTAssertEqual(spawnStep.state, .done)
-        XCTAssertEqual(spawnPresentation.displayName, "browser")
+        XCTAssertEqual(spawnPresentation.displayName, expectedBrowserDQName)
+        XCTAssertEqual(spawnPresentation.rawIdentifier, "browser")
         XCTAssertEqual(
             spawnPresentation.status,
             IOSAppLocalization.string("已启动", defaultValue: "已启动")
@@ -1056,7 +1062,8 @@ final class ChatToolGlyphMappingTests: XCTestCase {
         let followupPresentation = try XCTUnwrap(followupStep.subAgentPresentation)
         XCTAssertTrue(followupStep.isSubAgent)
         XCTAssertEqual(followupStep.state, .done)
-        XCTAssertEqual(followupPresentation.displayName, "browser")
+        XCTAssertEqual(followupPresentation.displayName, expectedBrowserDQName)
+        XCTAssertEqual(followupPresentation.rawIdentifier, "browser")
         XCTAssertEqual(
             followupPresentation.status,
             IOSAppLocalization.string("已排队", defaultValue: "已排队")

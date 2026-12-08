@@ -16,6 +16,7 @@ struct IOSSubAgentActivity: Identifiable, Equatable, Codable, Sendable {
     var startedAt: Date
     var endedAt: Date?
     var statusDetail: String? = nil
+    var rawIdentifier: String? = nil
 
     var statusTitle: String { statusDetail ?? status.title }
     var canDismiss: Bool { status.isTerminal }
@@ -305,21 +306,44 @@ final class IOSSubAgentActivityStore {
             .map { Date(timeIntervalSince1970: $0) } ?? task.createdAt
         let end = task.metadata["execution_finished_at"].flatMap(Double.init)
             .map { Date(timeIntervalSince1970: $0) }
-        // The legacy task title includes objective text. Only the real role /
-        // task name belongs in this cross-conversation presentation.
-        let name = task.metadata["role_name"] ?? task.roleId ?? "子代理"
+        // The legacy task title includes objective text. Only the real nickname /
+        // role name belongs in this cross-conversation presentation, prioritizing
+        // Dragon-Quest RPG names over English slugs with numeric suffixes.
+        let nickname = task.metadata["nickname"] ?? task.metadata["dq_name"]
+        let roleName = task.metadata["role_name"]
+        let rawSlug = task.roleId ?? task.metadata["agent_path"] ?? roleName
+        let seedBase = (nickname ?? roleName ?? rawSlug ?? "subagent")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let resolved = ChatSubAgentNaming.resolve(
+            nickname: nickname,
+            roleName: roleName,
+            rawIdentifier: rawSlug,
+            fallbackIdentity: "dynamic:\(seedBase)|\(task.id)"
+        )
+        let liveDetail = task.status == .running
+            ? (task.metadata["status_text"] ?? task.metadata["latest_step"] ?? task.metadata["current_tool"])
+            : nil
         return IOSSubAgentActivity(
-            id: "task:\(task.id):\(execution)", taskId: "task:\(task.id)", title: name,
-            avatarIdentity: "dynamic:\(name.lowercased())",
-            sourceConversationId: task.metadata["source_conversation_id"], status: task.status,
-            startedAt: start, endedAt: task.status.isTerminal ? (end ?? task.updatedAt) : nil
+            id: "task:\(task.id):\(execution)",
+            taskId: "task:\(task.id)",
+            title: resolved.displayName,
+            avatarIdentity: resolved.avatarIdentity,
+            sourceConversationId: task.metadata["source_conversation_id"],
+            status: task.status,
+            startedAt: start,
+            endedAt: task.status.isTerminal ? (end ?? task.updatedAt) : nil,
+            statusDetail: liveDetail,
+            rawIdentifier: resolved.debugIdentifier
         )
     }
 
     private struct Edge: Sendable {
         let child: String
         let parent: String
-        let name: String
+        let displayName: String
+        let avatarIdentity: String
+        let rawIdentifier: String?
     }
 
     static func loadDurableActivities(knownActivities: [IOSSubAgentActivity] = []) async throws -> [IOSSubAgentActivity] {
@@ -327,9 +351,23 @@ final class IOSSubAgentActivityStore {
         let edges: [Edge] = try await withCheckedThrowingContinuation { continuation in
             db.threadEdgeDao().allEdges { @Sendable values, error in
                 if let error { continuation.resume(throwing: error); return }
-                continuation.resume(returning: (values ?? []).map {
-                    Edge(child: $0.childThreadId.lowercased(), parent: $0.parentThreadId,
-                         name: $0.nickname ?? $0.agentPath.split(separator: "/").last.map(String.init) ?? "子代理")
+                continuation.resume(returning: (values ?? []).map { edge in
+                    let childId = edge.childThreadId.lowercased()
+                    let pathTail = edge.agentPath.split(separator: "/").last.map(String.init)
+                    let seedToken = (pathTail ?? "subagent").lowercased()
+                    let resolved = ChatSubAgentNaming.resolve(
+                        nickname: edge.nickname,
+                        roleName: nil,
+                        rawIdentifier: pathTail,
+                        fallbackIdentity: "thread:\(childId):\(seedToken)"
+                    )
+                    return Edge(
+                        child: childId,
+                        parent: edge.parentThreadId,
+                        displayName: resolved.displayName,
+                        avatarIdentity: resolved.avatarIdentity,
+                        rawIdentifier: resolved.debugIdentifier
+                    )
                 })
             }
         }
@@ -339,7 +377,13 @@ final class IOSSubAgentActivityStore {
         for known in knownActivities where known.taskId.hasPrefix("thread:") {
             let child = String(known.taskId.dropFirst("thread:".count))
             if byChild[child] == nil, let source = known.sourceConversationId {
-                byChild[child] = Edge(child: child, parent: source, name: known.title)
+                byChild[child] = Edge(
+                    child: child,
+                    parent: source,
+                    displayName: known.title,
+                    avatarIdentity: known.avatarIdentity,
+                    rawIdentifier: known.rawIdentifier
+                )
             }
         }
         let lookup = byChild
@@ -353,11 +397,16 @@ final class IOSSubAgentActivityStore {
                           let edge = lookup[conversationId] else { return nil }
                     let state = durableStatus(run.status, reason: run.terminalReason ?? run.interruptedReason)
                     return IOSSubAgentActivity(
-                        id: "run:\(run.runId)", taskId: "thread:\(conversationId)", title: edge.name,
-                        avatarIdentity: "dynamic:\(edge.name.lowercased())", sourceConversationId: edge.parent,
-                        status: state.0, startedAt: Date(timeIntervalSince1970: Double(run.startedAt) / 1_000),
+                        id: "run:\(run.runId)",
+                        taskId: "thread:\(conversationId)",
+                        title: edge.displayName,
+                        avatarIdentity: edge.avatarIdentity,
+                        sourceConversationId: edge.parent,
+                        status: state.0,
+                        startedAt: Date(timeIntervalSince1970: Double(run.startedAt) / 1_000),
                         endedAt: run.finishedAt.map { Date(timeIntervalSince1970: Double($0.int64Value) / 1_000) },
-                        statusDetail: state.1
+                        statusDetail: state.1,
+                        rawIdentifier: edge.rawIdentifier
                     )
                 }
                 continuation.resume(returning: activities)

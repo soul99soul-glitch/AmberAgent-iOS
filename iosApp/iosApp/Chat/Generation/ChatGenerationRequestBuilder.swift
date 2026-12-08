@@ -930,6 +930,11 @@ extension ChatViewModel {
                 "请求尚未发送，因为本地运行记录写入失败。请重试；若问题持续，请检查设备可用存储空间。",
                 defaultValue: "请求尚未发送，因为本地运行记录写入失败。请重试；若问题持续，请检查设备可用存储空间。"
             )
+        } else if !isURLSessionFailure && isContentSafetyRejection(lowercased) {
+            prefix = IOSAppLocalization.string(
+                "上游模型触发了内容安全拦截，可换个说法或切换模型重试。",
+                defaultValue: "上游模型触发了内容安全拦截，可换个说法或切换模型重试。"
+            )
         } else if !isURLSessionFailure && (lowercased.contains("invalid api key") ||
             lowercased.contains("incorrect api key") ||
             lowercased.contains("unauthorized") ||
@@ -982,6 +987,45 @@ extension ChatViewModel {
             defaultValue: "原始错误：%@",
             arguments: [truncatedError(raw)]
         )
+    }
+
+    private static func isContentSafetyRejection(_ lowercased: String) -> Bool {
+        if lowercased.contains("new_sensitive")
+            || lowercased.contains("(1027)")
+            || lowercased.contains("content_filter")
+            || lowercased.contains("content filter")
+            || lowercased.contains("content_policy")
+            || lowercased.contains("content policy")
+            || lowercased.contains("sensitive_content")
+            || lowercased.contains("data_inspection_failed")
+            || lowercased.contains("moderation_blocked")
+            || lowercased.contains("内容安全")
+            || lowercased.contains("敏感内容") {
+            return true
+        }
+        if lowercased.contains("1027")
+            && (lowercased.contains("sensitive") || lowercased.contains("422") || lowercased.contains("output")) {
+            return true
+        }
+        if lowercased.contains("unprocessable_entity_error")
+            && (lowercased.contains("sensitive")
+                || lowercased.contains("safety")
+                || lowercased.contains("filter")
+                || lowercased.contains("policy")) {
+            return true
+        }
+        if lowercased.contains("safety")
+            && (lowercased.contains("block")
+                || lowercased.contains("filter")
+                || lowercased.contains("violat")
+                || lowercased.contains("reject")
+                || lowercased.contains("policy")
+                || lowercased.contains("prohibited")
+                || lowercased.contains("intercept")
+                || lowercased.contains("422")) {
+            return true
+        }
+        return false
     }
 
     private static func truncatedError(_ value: String, maxLength: Int = 700) -> String {

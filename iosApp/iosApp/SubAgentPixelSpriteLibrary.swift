@@ -182,6 +182,14 @@ enum ChatSubAgentPixelSpriteLibrary {
     static let spriteNames = arts.map(\.name)
     static let baseFaceCount = spriteCount
     private static let masks: [[[UInt16]]] = arts.map { makeMasks(rows: $0.rows) }
+    private static let indexByName: [String: Int] = Dictionary(
+        uniqueKeysWithValues: spriteNames.enumerated().map { ($1, $0) }
+    )
+    private static let namesByLengthDescending: [(name: String, index: Int)] = spriteNames
+        .enumerated()
+        .map { (name: $1, index: $0) }
+        .sorted { $0.name.count > $1.name.count }
+    private static let knownIdentityPrefixes = ["dq:", "dynamic:", "role:", "reference:", "call:"]
 
     /// Run-cycle motion for one character. Frames are derived from the base
     /// art by 1px row shifts, so all characters animate without hand-drawn
@@ -213,7 +221,28 @@ enum ChatSubAgentPixelSpriteLibrary {
         [layers, layers.map(crouched), layers.map(airborne)]
     }
 
+    /// Exact lookup by Dragon-Quest RPG sprite name (accepts `"魔王"`, `"@魔王"`, `"dq:魔王"`, `"dynamic:魔王"`, `"/root/魔王"`).
+    static func spriteIndex(forName name: String) -> Int? {
+        let token = normalizedNameToken(name)
+        guard !token.isEmpty else { return nil }
+        return indexByName[token]
+    }
+
     static func spriteIndex(for identity: String) -> Int {
+        if let exact = spriteIndex(forName: identity) {
+            return exact
+        }
+        let trimmed = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("dq:") {
+            let body = String(trimmed.dropFirst(3))
+            let head = body.split(whereSeparator: { $0 == "|" || $0 == ":" || $0 == "/" }).first.map(String.init) ?? body
+            if let explicit = indexByName[head.trimmingCharacters(in: .whitespacesAndNewlines)] {
+                return explicit
+            }
+        }
+        for entry in namesByLengthDescending where trimmed.contains(entry.name) {
+            return entry.index
+        }
         let hash = seed(for: identity)
         let mixed = hash ^ (hash >> 8) ^ (hash >> 16) ^ (hash >> 24)
             ^ (hash >> 32) ^ (hash >> 40) ^ (hash >> 48) ^ (hash >> 56)
@@ -226,6 +255,45 @@ enum ChatSubAgentPixelSpriteLibrary {
 
     static func spriteName(for identity: String) -> String {
         spriteNames[spriteIndex(for: identity)]
+    }
+
+    /// Strips auto-generated trailing sequence suffixes such as `_2`, `-3`, ` 2`, `#4`
+    /// when falling back to an English/slug display name, preserving the core stem.
+    static func cleanFallbackDisplayName(_ raw: String) -> String {
+        var working = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            .last
+            .map(String.init) ?? ""
+        working = working
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !working.isEmpty else { return "" }
+
+        while let range = working.range(of: #"(?:[_\-\s#]+)\d+$"#, options: .regularExpression) {
+            let candidate = String(working[..<range.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty else { break }
+            working = candidate
+        }
+        return working
+    }
+
+    private static func normalizedNameToken(_ raw: String) -> String {
+        var token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = token.lowercased()
+        for prefix in knownIdentityPrefixes where lower.hasPrefix(prefix) {
+            token = String(token.dropFirst(prefix.count))
+            break
+        }
+        if let tail = token.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last {
+            token = String(tail)
+        }
+        return token
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func spriteRows(for index: Int) -> [String] {
