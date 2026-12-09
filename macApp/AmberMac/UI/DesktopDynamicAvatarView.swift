@@ -36,7 +36,7 @@ struct DesktopDynamicAvatarView: View {
             }
             .frame(width: size, height: size)
             .background {
-                DesktopAvatarWindowVisibility { visible in
+                DesktopWindowVisibility(requiresKeyWindow: true) { visible, _ in
                     if windowVisible != visible { windowVisible = visible }
                 }
             }
@@ -75,19 +75,23 @@ struct DesktopDynamicAvatarView: View {
     }
 }
 
-private struct DesktopAvatarWindowVisibility: NSViewRepresentable {
-    let onChange: (Bool) -> Void
+struct DesktopWindowVisibility: NSViewRepresentable {
+    var requiresKeyWindow = false
+    let onChange: (Bool, Int) -> Void
 
     func makeNSView(context: Context) -> Probe { Probe() }
 
     func updateNSView(_ view: Probe, context: Context) {
         view.onChange = onChange
+        view.requiresKeyWindow = requiresKeyWindow
         view.reportVisibility()
     }
 
     final class Probe: NSView {
-        var onChange: ((Bool) -> Void)?
+        var onChange: ((Bool, Int) -> Void)?
+        var requiresKeyWindow = false
         private var lastVisible: Bool?
+        private var lastRefreshRate: Int?
         private var notificationQueued = false
 
         override init(frame frameRect: NSRect) {
@@ -95,7 +99,7 @@ private struct DesktopAvatarWindowVisibility: NSViewRepresentable {
             let center = NotificationCenter.default
             for event in [
                 NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
-                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didChangeOcclusionStateNotification, NSWindow.didChangeScreenNotification,
                 NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
                 NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
             ] {
@@ -131,11 +135,13 @@ private struct DesktopAvatarWindowVisibility: NSViewRepresentable {
                 guard let self else { return }
                 self.notificationQueued = false
                 let visible = self.window.map {
-                    $0.isKeyWindow && !$0.isMiniaturized && $0.occlusionState.contains(.visible)
-                } == true && NSApp.isActive && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-                guard visible != self.lastVisible else { return }
+                    (!self.requiresKeyWindow || $0.isKeyWindow) && !$0.isMiniaturized && $0.occlusionState.contains(.visible)
+                } == true && NSApp.isActive
+                let refreshRate = self.window?.screen?.maximumFramesPerSecond ?? 60
+                guard visible != self.lastVisible || refreshRate != self.lastRefreshRate else { return }
                 self.lastVisible = visible
-                self.onChange?(visible)
+                self.lastRefreshRate = refreshRate
+                self.onChange?(visible, refreshRate)
             }
         }
     }

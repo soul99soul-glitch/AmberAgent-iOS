@@ -50,6 +50,16 @@ extension DesktopPluginStore {
         args: [Any],
         activeToolEffect: DesktopToolEffect?
     ) throws -> String {
+        let (request, host) = try prepareHTTPSyncBridgeCall(plugin: plugin, method: method, args: args, activeToolEffect: activeToolEffect)
+        return try Self.performSynchronousHTTPRequest(request: request, host: host, transport: httpTransport)
+    }
+
+    func prepareHTTPSyncBridgeCall(
+        plugin: DesktopInstalledPlugin,
+        method: String,
+        args: [Any],
+        activeToolEffect: DesktopToolEffect?
+    ) throws -> (URLRequest, String) {
         guard method == "fetch" else {
             throw DesktopRuntimeError.message("未知的 http 方法：\(method)")
         }
@@ -82,6 +92,6 @@ extension DesktopPluginStore {
                   let data = try? JSONSerialization.data(withJSONObject: bodyObj) {
             request.httpBody = data
         }
-        return try performSynchronousHTTPRequest(request: request, host: host)
+        return (request, host)
     }
 }

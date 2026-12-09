@@ -74,12 +74,12 @@ private enum DesktopMathTextSharedCache {
         let dark: Bool
     }
 
-    private static var entries: [Key: Text] = [:]
+    private static var entries: [Key: DesktopMathText.Rendered] = [:]
     private static var order: [Key] = []
     private static let limit = 256
 
-    static func render(source: String, fontSize: Double, dark: Bool) -> Text {
-        guard source.utf8.count <= 8_192 else {
+    static func render(source: String, fontSize: Double, dark: Bool, streaming: Bool) -> DesktopMathText.Rendered {
+        guard !streaming, source.utf8.count <= 8_192 else {
             return DesktopMathText.render(source, fontSize: fontSize, scheme: dark ? .dark : .light)
         }
         let key = Key(source: source, fontSize: fontSize, dark: dark)
@@ -103,13 +103,13 @@ private final class DesktopMathTextCache {
     }
 
     private var key: Key?
-    private var value: Text?
+    private var value: DesktopMathText.Rendered?
 
     @MainActor
-    func render(source: String, fontSize: Double, dark: Bool) -> Text {
+    func render(source: String, fontSize: Double, dark: Bool, streaming: Bool) -> DesktopMathText.Rendered {
         let next = Key(source: source, fontSize: fontSize, dark: dark)
         if key == next, let value { return value }
-        let rendered = DesktopMathTextSharedCache.render(source: source, fontSize: fontSize, dark: dark)
+        let rendered = DesktopMathTextSharedCache.render(source: source, fontSize: fontSize, dark: dark, streaming: streaming)
         key = next
         value = rendered
         return rendered
@@ -119,21 +119,34 @@ private final class DesktopMathTextCache {
 struct DesktopMathTextView: View {
     let source: String
     let fontSize: Double
+    var streaming = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.desktopStreamingMarkdown) private var streamingMarkdown
     @State private var cache = DesktopMathTextCache()
 
     var body: some View {
-        cache.render(source: source, fontSize: fontSize, dark: scheme == .dark)
+        let rendered = cache.render(source: source, fontSize: fontSize, dark: scheme == .dark, streaming: streaming || streamingMarkdown)
+        rendered.text.modifier(DesktopStreamingTextModifier(text: source, active: streaming, visibleCount: rendered.visibleCount))
     }
 }
 
 @MainActor enum DesktopMathText {
-    static func render(_ source: String, fontSize: Double, scheme: ColorScheme) -> Text {
+    struct Rendered {
+        let text: Text
+        let visibleCount: Int
+    }
+
+    static func render(_ source: String, fontSize: Double, scheme: ColorScheme) -> Rendered {
         var result = Text("")
+        var visibleCount = 0
         for segment in DesktopMathTokenizer.inline(source) {
             switch segment {
-            case .text(let value): result = result + Text(DesktopMarkdownInline.parse(value))
+            case .text(let value):
+                let parsed = DesktopMarkdownInline.parse(value)
+                result = result + Text(parsed)
+                visibleCount += parsed.characters.count { !$0.isNewline }
             case .formula(let value):
+                visibleCount += 1
                 let label = MTMathUILabel()
                 label.fontSize = fontSize
                 label.labelMode = .text
@@ -150,6 +163,6 @@ struct DesktopMathTextView: View {
                 result = result + Text(Image(nsImage: image)).baselineOffset(-CGFloat(label.displayList?.descent ?? 0))
             }
         }
-        return result
+        return Rendered(text: result, visibleCount: visibleCount)
     }
 }

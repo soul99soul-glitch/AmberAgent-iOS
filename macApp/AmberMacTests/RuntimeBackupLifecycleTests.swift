@@ -5,7 +5,7 @@ import XCTest
     private final class Provider: DesktopTextProvider {
         func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration { DesktopGeneration() }
     }
-    private final class Storage: DesktopConversationStorage {
+    @MainActor private final class Storage: DesktopConversationStorage {
         var values: [DesktopConversation]
         var gate: CheckedContinuation<Void, Never>?
         init(_ values: [DesktopConversation]) { self.values = values }

@@ -116,7 +116,7 @@ final class DesktopStreamingScrollPerfTests: XCTestCase {
         ))
 
         let conversation = DesktopConversation(messages: messages)
-        workspace.conversations = [conversation]
+        workspace.insertLoadedConversation(conversation, atFront: true)
         workspace.selectedID = conversation.id
 
         let host = NSHostingView(rootView: TranscriptHost(workspace: workspace))

@@ -1,5 +1,27 @@
 import Foundation
 
+@MainActor final class DesktopThermalPowerPolicy {
+    static let shared = DesktopThermalPowerPolicy()
+
+    private var constrained = false
+    var coalescingMilliseconds: Int { constrained ? 50 : 33 }
+    var backgroundMultiplier: Double { constrained ? 2 : 1 }
+
+    private init() {
+        refresh()
+        for name in [ProcessInfo.thermalStateDidChangeNotification, .NSProcessInfoPowerStateDidChange] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
+    }
+
+    private func refresh() {
+        let info = ProcessInfo.processInfo
+        constrained = info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical
+    }
+}
+
 enum DesktopProviderEvent: Sendable {
     case snapshot(text: String, reasoning: String, canonicalJSON: String? = nil, unsupportedPartCount: Int = 0,
         tools: [DesktopToolCall] = [])
@@ -15,6 +37,9 @@ final class DesktopGeneration: @unchecked Sendable {
     private let signal: AsyncStream<Void>.Continuation
     private let lock = NSLock()
     private var pending: [DesktopProviderEvent] = []
+    private var minimumSignalInterval: Duration?
+    private var lastSignal: ContinuousClock.Instant?
+    private var deferredSignal: Task<Void, Never>?
     private var retryableFailure: DesktopProviderFailure?
     var retryableProviderFailure: DesktopProviderFailure? { lock.withLock { retryableFailure } }
 
@@ -60,6 +85,10 @@ final class DesktopGeneration: @unchecked Sendable {
         publish(event, retryableFailure: nil)
     }
 
+    func spaceIntermediateSignals(by interval: Duration) {
+        lock.withLock { minimumSignalInterval = interval }
+    }
+
     private func publish(_ event: DesktopProviderEvent, retryableFailure: DesktopProviderFailure?) {
         lock.lock()
         defer { lock.unlock() }
@@ -72,7 +101,12 @@ final class DesktopGeneration: @unchecked Sendable {
             }
         } else { accepted = event }
         if case .failed = accepted { self.retryableFailure = retryableFailure }
-        pending.append(accepted)
+        switch (pending.last, accepted) {
+        case (.snapshot?, .snapshot), (.transcript?, .transcript):
+            pending[pending.count - 1] = accepted
+        default:
+            pending.append(accepted)
+        }
         switch accepted {
         case .snapshot, .transcript: break
         case .complete, .failed, .cancelled:
@@ -80,8 +114,35 @@ final class DesktopGeneration: @unchecked Sendable {
             cancellation = nil
             cancellationFlush = nil
         }
-        signal.yield(())
-        if terminal { signal.finish() }
+        if terminal {
+            deferredSignal?.cancel()
+            deferredSignal = nil
+            signal.yield(())
+            signal.finish()
+        } else {
+            let now = ContinuousClock.now
+            if let interval = minimumSignalInterval, let lastSignal, now < lastSignal + interval {
+                if deferredSignal == nil {
+                    let target = lastSignal + interval
+                    deferredSignal = Task { [weak self] in
+                        do { try await Task.sleep(until: target, clock: .continuous) } catch { return }
+                        self?.flushIntermediateSignal()
+                    }
+                }
+            } else {
+                self.lastSignal = now
+                signal.yield(())
+            }
+        }
+    }
+
+    private func flushIntermediateSignal() {
+        lock.withLock {
+            deferredSignal = nil
+            guard !terminal, !pending.isEmpty else { return }
+            lastSignal = .now
+            signal.yield(())
+        }
     }
 
     func drain() -> [DesktopProviderEvent] {

@@ -460,6 +460,16 @@ struct DesktopNotesWallProjection: Equatable, Sendable {
 enum DesktopNotesWallBuilder {
     static let defaultMainPersonaName = "Amber"
 
+    static func unreadCount(notesState: DesktopAgentNotesState, cloudCards: [DesktopProactiveCard]) -> Int {
+        notesState.notes.count {
+            !$0.archived && !$0.read && (!$0.body.trimmingCharacters(in: .newlines).isEmpty
+                || !DesktopNoteMarkdownPreview.stripSyntax(sanitizeNoteTitle($0.title)).isEmpty)
+        } + cloudCards.count {
+            $0.feedbackState == nil && !notesState.archivedCloudSignalIds.contains($0.signalId)
+                && !notesState.readCloudSignalIds.contains($0.signalId)
+        }
+    }
+
     static func sanitizeNoteTitle(_ raw: String) -> String {
         let noUUID = raw.replacingOccurrences(
             of: #"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#,

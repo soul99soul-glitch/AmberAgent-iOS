@@ -292,6 +292,7 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
 
         let afterProjection = workspace.taskInboxProjection()
         XCTAssertEqual(afterProjection.badgeCount, 0)
+        XCTAssertEqual(workspace.personalTasksBadgeCount, afterProjection.badgeCount)
         XCTAssertEqual(afterProjection.recentDoneItems.count, 1)
         XCTAssertEqual(afterProjection.recentDoneItems.first?.subtitle, "已完成大纲与数据核对")
 
@@ -315,6 +316,7 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
         XCTAssertEqual(workspace.preferredMainHost, .cloud)
         XCTAssertTrue(workspace.draft.contains("确认测试机证书过期时间"))
         XCTAssertEqual(workspace.taskInboxProjection().badgeCount, 1)
+        XCTAssertEqual(workspace.personalTasksBadgeCount, 1)
         XCTAssertFalse(try workspace.delegateSuggestedTodo(suggestion))
     }
 
@@ -476,7 +478,9 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
           - 子项 [发布说明](https://example.com/a03fc9b3-12a0-4cb0-98b1-1b77dcf55143)
         """
         let note = try store.add(title: "", body: body, authorName: "Amber")
-        let entry = try XCTUnwrap(DesktopNotesWallBuilder.build(notesState: store.state).focusNote)
+        let projection = DesktopNotesWallBuilder.build(notesState: store.state)
+        let entry = try XCTUnwrap(projection.focusNote)
+        XCTAssertEqual(DesktopNotesWallBuilder.unreadCount(notesState: store.state, cloudCards: []), projection.unreadCount)
         XCTAssertEqual(note.title, "摘要: 本周进展")
         XCTAssertEqual(entry.title, "摘要: 本周进展")
         XCTAssertEqual(entry.body, body)

@@ -79,6 +79,7 @@ enum DesktopTheme {
 /// Drawn inside a fixed 6×6 Canvas via TimelineView so streaming height changes in parent rows
 /// can never couple into a GeometryEffect / scaleEffect projection or shift the dot's vertical baseline.
 struct DesktopPulse: View {
+    @Environment(\.desktopWindowVisible) private var windowVisible
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static func metrics(at time: TimeInterval, reduceMotion: Bool = false) -> (scale: CGFloat, opacity: Double) {
@@ -90,7 +91,7 @@ struct DesktopPulse: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || !windowVisible)) { context in
             let current = Self.metrics(
                 at: context.date.timeIntervalSinceReferenceDate,
                 reduceMotion: reduceMotion

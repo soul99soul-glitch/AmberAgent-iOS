@@ -357,7 +357,9 @@ internal data class DesktopConversation(
             ?: Conversation(id = incomingID, assistantId = DEFAULT_ASSISTANT_ID, title = title,
                 isPinned = isPinned, messageNodes = emptyList())
         base.validateDesktopSelection()
-        val originals = base.messageNodes.flatMap { it.messages }.associateBy { it.id }
+        val originals = buildMap {
+            for (node in base.messageNodes) for (message in node.messages) put(message.id, message)
+        }
         val incoming = messages.map { it.toMessage(originals[Uuid.parse(it.id)]) }
         val updated = base.reconcileDesktopMessages(messages, incoming)
         val timestamp = if (updatedAt == base.updateAt.toEpochMilliseconds().toDouble()) base.updateAt
@@ -366,13 +368,13 @@ internal data class DesktopConversation(
     }
 
     companion object {
-        fun from(conversation: Conversation): DesktopConversation {
+        fun from(conversation: Conversation, includeCanonical: Boolean = true): DesktopConversation {
             conversation.validateDesktopSelection()
             return DesktopConversation(
                 id = conversation.id.toString(), title = conversation.title,
                 updatedAt = conversation.updateAt.toEpochMilliseconds().toDouble(), isPinned = conversation.isPinned,
                 messages = conversation.messageNodes.map { DesktopMessage.from(it.currentMessage, it) },
-                canonicalJSON = JsonInstant.encodeToString(conversation),
+                canonicalJSON = if (includeCanonical) JsonInstant.encodeToString(conversation) else null,
             )
         }
     }
@@ -391,21 +393,36 @@ private fun Conversation.reconcileDesktopMessages(
     }
     val claimedNodeByMsg = IntArray(incoming.size) { -1 }
     val claimedNodes = BooleanArray(messageNodes.size)
+    val nodesByID = mutableMapOf<String, MutableList<Int>>()
+    val nodesByMessageID = mutableMapOf<String, MutableList<Int>>()
+    val nextNodeOffset = mutableMapOf<String, Int>()
+    val nextMessageOffset = mutableMapOf<String, Int>()
+    for ((index, node) in messageNodes.withIndex()) {
+        nodesByID.getOrPut(node.id.toString()) { mutableListOf() }.add(index)
+        for (message in node.messages) nodesByMessageID.getOrPut(message.id.toString()) { mutableListOf() }.add(index)
+    }
+
+    fun firstUnclaimed(id: String, indexes: Map<String, List<Int>>, offsets: MutableMap<String, Int>): Int {
+        val positions = indexes[id] ?: return Int.MAX_VALUE
+        var offset = offsets[id] ?: 0
+        while (offset < positions.size && claimedNodes[positions[offset]]) offset++
+        offsets[id] = offset
+        return positions.getOrElse(offset) { Int.MAX_VALUE }
+    }
 
     // Pass 1: Match existing nodes by message ID, explicit nodeID, or variant IDs so in-place multi-turn
     // insertion for an earlier task never shifts a later concurrent task's message into the wrong node.
     for (msgIndex in incoming.indices) {
         val message = incoming[msgIndex]
         val dto = desktopMessages[msgIndex]
-        val variantSet = dto.variantIDs.toHashSet()
-        val matchedNodeIndex = messageNodes.indices.firstOrNull { nodeIndex ->
-            !claimedNodes[nodeIndex] && (
-                messageNodes[nodeIndex].messages.any { it.id == message.id } ||
-                    (dto.nodeID != null && messageNodes[nodeIndex].id.toString() == dto.nodeID) ||
-                    (variantSet.isNotEmpty() && messageNodes[nodeIndex].messages.any { it.id.toString() in variantSet })
-                )
+        var matchedNodeIndex = firstUnclaimed(message.id.toString(), nodesByMessageID, nextMessageOffset)
+        dto.nodeID?.let {
+            matchedNodeIndex = minOf(matchedNodeIndex, firstUnclaimed(it, nodesByID, nextNodeOffset))
         }
-        if (matchedNodeIndex != null) {
+        for (variantID in dto.variantIDs) {
+            matchedNodeIndex = minOf(matchedNodeIndex, firstUnclaimed(variantID, nodesByMessageID, nextMessageOffset))
+        }
+        if (matchedNodeIndex != Int.MAX_VALUE) {
             claimedNodeByMsg[msgIndex] = matchedNodeIndex
             claimedNodes[matchedNodeIndex] = true
         }
@@ -583,10 +600,26 @@ class DesktopConversationRepository(directory: String) {
     }
 
     @Throws(Throwable::class)
-    suspend fun save(json: String): String = withContext(Dispatchers.Default) {
+    suspend fun save(json: String): String = saveEnvelope(json, compactProjection = false)
+
+    @Throws(Throwable::class)
+    suspend fun saveProjection(json: String, recoveryDocument: String?): String =
+        saveEnvelope(json, compactProjection = true, recoveryDocument = recoveryDocument)
+
+    private suspend fun saveEnvelope(
+        json: String,
+        compactProjection: Boolean,
+        recoveryDocument: String? = null,
+    ): String = withContext(Dispatchers.Default) {
         val envelope = desktopJson.decodeFromString<DesktopConversation>(json)
-        val incoming = envelope.toConversation(storage.loadConversation(Uuid.parse(envelope.id)))
-        desktopJson.encodeToString(DesktopConversation.from(storage.saveConversation(incoming)))
+        val existing = storage.loadConversation(Uuid.parse(envelope.id))
+        val effectiveEnvelope = if (existing == null && recoveryDocument != null) {
+            envelope.copy(canonicalJSON = recoveryDocument)
+        } else envelope
+        val incoming = effectiveEnvelope.toConversation(existing)
+        val saved = storage.saveConversation(incoming)
+        desktopJson.encodeToString(DesktopConversation.from(saved,
+            includeCanonical = !compactProjection || (existing == null && effectiveEnvelope.canonicalJSON != null)))
     }
 
     @Throws(Throwable::class)

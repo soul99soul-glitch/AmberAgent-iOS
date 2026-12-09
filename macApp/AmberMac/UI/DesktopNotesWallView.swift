@@ -224,6 +224,7 @@ private struct FocusPostcardView: View {
     let colorScheme: ColorScheme
     let onTap: () -> Void
     @State private var hovering = false
+    @State private var previewCache = DesktopNoteMarkdownPreview.CardCache()
 
     private var fillColor: Color {
         if colorScheme == .dark {
@@ -235,7 +236,7 @@ private struct FocusPostcardView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let relTime = DesktopTaskInboxBuilder.formatRelativeTime(timestampMs: entry.createdAtMs)
-        let strippedBody = DesktopNoteMarkdownPreview.stripSyntax(entry.body)
+        let preview = previewCache.preview(entry.body, scheme: colorScheme)
 
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 10) {
@@ -275,14 +276,9 @@ private struct FocusPostcardView: View {
                         .lineLimit(2)
                 }
 
-                if !entry.body.isEmpty && strippedBody != entry.title {
-                    let preview = DesktopNoteMarkdownPreview.formatAttributed(
-                        entry.body,
-                        boldColor: DesktopTheme.ink,
-                        codeBackground: DesktopTheme.ink.opacity(colorScheme == .dark ? 0.14 : 0.08)
-                    )
-                    if !String(preview.characters).isEmpty {
-                        Text(preview)
+                if !entry.body.isEmpty && preview.plain != entry.title {
+                    if !preview.styled.characters.isEmpty {
+                        Text(preview.styled)
                             .font(.system(size: 13))
                             .foregroundStyle(DesktopTheme.inkSecondary)
                             .lineSpacing(3.5)
@@ -307,6 +303,7 @@ private struct StickyGridCardView: View {
     let colorScheme: ColorScheme
     let onTap: () -> Void
     @State private var hovering = false
+    @State private var previewCache = DesktopNoteMarkdownPreview.CardCache()
 
     private var fillColor: Color {
         let bucket = abs(entry.id.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }) % 4
@@ -330,7 +327,7 @@ private struct StickyGridCardView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         let relTime = DesktopTaskInboxBuilder.formatRelativeTime(timestampMs: entry.createdAtMs)
-        let strippedBody = DesktopNoteMarkdownPreview.stripSyntax(entry.body)
+        let preview = previewCache.preview(entry.body, scheme: colorScheme)
         let borderColor = (entry.pinned || !entry.read || hovering) ? DesktopTheme.honeyEdge : DesktopTheme.hairline
 
         Button(action: onTap) {
@@ -364,14 +361,9 @@ private struct StickyGridCardView: View {
                         .lineLimit(2)
                 }
 
-                if !entry.body.isEmpty && strippedBody != entry.title {
-                    let preview = DesktopNoteMarkdownPreview.formatAttributed(
-                        entry.body,
-                        boldColor: DesktopTheme.ink,
-                        codeBackground: DesktopTheme.ink.opacity(colorScheme == .dark ? 0.14 : 0.08)
-                    )
-                    if !String(preview.characters).isEmpty {
-                        Text(preview)
+                if !entry.body.isEmpty && preview.plain != entry.title {
+                    if !preview.styled.characters.isEmpty {
+                        Text(preview.styled)
                             .font(.system(size: 12.5))
                             .foregroundStyle(DesktopTheme.inkSecondary)
                             .lineSpacing(3)

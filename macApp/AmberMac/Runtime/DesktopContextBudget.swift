@@ -103,15 +103,19 @@ enum DesktopContextBudget {
     }
 
     private static func textTokens(_ text: String) -> Int {
-        guard !text.isEmpty else { return 0 }
+        tokens(forWeight: textWeight(text))
+    }
+
+    static func tokens(forWeight weight: Int) -> Int { (weight + 3) / 4 }
+
+    static func textWeight(_ text: String) -> Int {
         // Same CJK weighting as the iOS compaction estimator; this is not a tokenizer.
-        let weighted = text.unicodeScalars.reduce(0) { total, scalar in
+        text.unicodeScalars.reduce(0) { total, scalar in
             let cjk = (0x3400...0x9FFF).contains(scalar.value)
                 || (0x20000...0x2FA1F).contains(scalar.value)
                 || (0xF900...0xFAFF).contains(scalar.value)
             return total + (cjk ? 4 : 1)
         }
-        return max((weighted + 3) / 4, 1)
     }
 }
 
@@ -138,7 +142,7 @@ struct DesktopTokenUsage: Equatable, Sendable {
 
     /// The newest finished assistant reply that carries usage, newest first.
     static func latest(in messages: [DesktopMessage]) -> DesktopTokenUsage? {
-        for message in messages.reversed() where message.role == .assistant {
+        for message in messages.reversed() where message.role == .assistant && message.state != .streaming {
             if let usage = decode(message) { return usage }
         }
         return nil

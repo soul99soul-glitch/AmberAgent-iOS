@@ -89,9 +89,10 @@ import XCTest
         XCTAssertEqual(Array(try XCTUnwrap(workspace.selectedConversation).messages.suffix(2)), suffix)
         workspace.draft = "再继续"
         workspace.send()
-        XCTAssertEqual(provider.requests.last?[1].id, original.id)
-        XCTAssertEqual(provider.requests.last?[1].canonicalJSON, original.canonicalJSON)
-        XCTAssertEqual(provider.requests.last?.count, 5)
+        let history = try XCTUnwrap(provider.requests.last).filter { $0.role != .system }
+        XCTAssertEqual(history.map(\.role), [.user, .assistant, .user, .assistant, .user])
+        XCTAssertEqual(history.dropFirst().first?.id, original.id)
+        XCTAssertEqual(history.dropFirst().first?.canonicalJSON, original.canonicalJSON)
         workspace.stop()
         _ = await workspace.flush()
     }
@@ -323,7 +324,7 @@ import XCTest
         XCTAssertEqual(storage.values.first?.messages.last?.state, .failed)
     }
 
-    private final class GateStorage: DesktopConversationStorage {
+    @MainActor private final class GateStorage: DesktopConversationStorage {
         let memory: DesktopMemoryConversationStorage
         var isWaiting = false
         var failsMetadata = false

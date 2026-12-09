@@ -187,21 +187,8 @@ private final class DesktopKMPAccumulator: @unchecked Sendable {
         accumulator.append(chunk: chunk)
         dirty = true
         let now = DispatchTime.now().uptimeNanoseconds
-        let flushNow: Bool
-        if let lastPublishedUptime {
-            flushNow = now >= lastPublishedUptime
-                && now - lastPublishedUptime >= Self.publishIntervalNanoseconds
-        } else {
-            flushNow = true
-        }
-        if flushNow {
-            timer?.cancel()
-            timer = nil
-        } else {
-            scheduleFlushLocked(now: now, lastPublishedUptime: lastPublishedUptime)
-        }
+        scheduleFlushLocked(now: now, lastPublishedUptime: lastPublishedUptime)
         lock.unlock()
-        if flushNow { _ = publishCurrent() }
     }
 
     @discardableResult
@@ -211,13 +198,13 @@ private final class DesktopKMPAccumulator: @unchecked Sendable {
         timer?.cancel()
         timer = nil
         lock.unlock()
-        return publishCurrent()
+        return timerQueue.sync { publishCurrent() }
     }
 
     private func scheduleFlushLocked(now: UInt64, lastPublishedUptime: UInt64?) {
         guard timer == nil, !stopped else { return }
-        let elapsed = lastPublishedUptime.map { now >= $0 ? now - $0 : 0 } ?? 0
-        let delay = max(1, Self.publishIntervalNanoseconds - min(Self.publishIntervalNanoseconds, elapsed))
+        let elapsed = lastPublishedUptime.map { now >= $0 ? now - $0 : 0 } ?? Self.publishIntervalNanoseconds
+        let delay = Self.publishIntervalNanoseconds - min(Self.publishIntervalNanoseconds, elapsed)
         let work = DispatchWorkItem { [weak self] in _ = self?.publishCurrent() }
         timer = work
         timerQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(delay)), execute: work)
@@ -226,15 +213,16 @@ private final class DesktopKMPAccumulator: @unchecked Sendable {
     @discardableResult
     private func publishCurrent() -> Bool {
         lock.lock()
-        defer { lock.unlock() }
         timer?.cancel()
         timer = nil
         guard dirty else {
+            lock.unlock()
             return true
         }
         dirty = false
         lastPublishedUptime = DispatchTime.now().uptimeNanoseconds
         let input = Array(accumulator.snapshot().suffix(1))
+        lock.unlock()
         do {
             let json = try DesktopProviderBridge.shared.snapshot(messages: input, assistantId: responseID.uuidString)
             let messages = try DesktopJSON.decode([DesktopMessage].self, from: json)

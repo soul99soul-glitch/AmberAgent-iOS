@@ -28,6 +28,10 @@ enum DesktopNoteMarkdownPreview {
     /// Strips raw Markdown syntax into a clean single-line string for titles and equality checks.
     static func stripSyntax(_ raw: String) -> String {
         let preview = formatAttributed(raw)
+        return plainText(preview)
+    }
+
+    private static func plainText(_ preview: AttributedString) -> String {
         return String(preview.characters)
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
@@ -35,6 +39,23 @@ enum DesktopNoteMarkdownPreview {
     }
 
     #if canImport(SwiftUI)
+    @MainActor final class CardCache {
+        private var source: String?
+        private var scheme: ColorScheme?
+        private var result: (plain: String, styled: AttributedString)?
+
+        func preview(_ body: String, scheme: ColorScheme) -> (plain: String, styled: AttributedString) {
+            if source == body, self.scheme == scheme, let result { return result }
+            let styled = formatAttributed(body, boldColor: DesktopTheme.ink,
+                codeBackground: DesktopTheme.ink.opacity(scheme == .dark ? 0.14 : 0.08))
+            let next = (plain: plainText(styled), styled: styled)
+            source = body
+            self.scheme = scheme
+            result = next
+            return next
+        }
+    }
+
     /// Styled `AttributedString` ready for SwiftUI `Text(...)` inside Focus Postcard and grid cards.
     static func formatAttributed(
         _ raw: String,

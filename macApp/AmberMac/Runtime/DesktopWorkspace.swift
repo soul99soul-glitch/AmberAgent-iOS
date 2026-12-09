@@ -16,22 +16,62 @@ enum DesktopWorkspaceSurface: Equatable, Sendable {
 @MainActor @Observable
 final class DesktopWorkspace {
     var conversations: [DesktopConversation] = [] {
-        // Views outside the transcript only need membership; publishing it separately keeps a streaming chunk
-        // (which rewrites `conversations`) from re-rendering the composer, toolbar and window chrome.
         didSet {
-            let loaded = Set(conversations.map(\.id))
-            if loaded != loadedConversationIDs { loadedConversationIDs = loaded }
-            let nonEmpty = Set(conversations.lazy.filter { !$0.messages.isEmpty }.map(\.id))
-            if nonEmpty != nonEmptyConversationIDs { nonEmptyConversationIDs = nonEmpty }
+            transcriptRevision &+= 1
+            transcriptTailChange = nil
         }
+    }
+    @ObservationIgnored private(set) var transcriptRevision: UInt64 = 0
+    @ObservationIgnored private(set) var transcriptTailChange: TranscriptTailChange?
+
+    struct TranscriptTailChange {
+        let messageID: UUID
+        let sinceRevision: UInt64
+    }
+
+    func noteTranscriptTailUpdate(from previous: DesktopMessage, to current: DesktopMessage,
+        priorRevision: UInt64, priorChange: TranscriptTailChange?) {
+        guard current.state == .streaming, current.role == .assistant,
+              !current.isHiddenFromTimeline, !current.isCrossDeviceCard,
+              !current.isVoiceCallTranscript, !current.isVoiceCallSummary,
+              current.remoteSourceLabel == nil else { return }
+        var unchanged = current
+        unchanged.text = previous.text
+        unchanged.reasoning = previous.reasoning
+        unchanged.canonicalJSON = previous.canonicalJSON
+        guard unchanged == previous, !previous.isCrossDeviceCard, !previous.isVoiceCallTranscript,
+              !previous.isVoiceCallSummary, previous.remoteSourceLabel == nil else { return }
+        let from = priorChange?.messageID == current.id ? priorChange?.sinceRevision ?? priorRevision : priorRevision
+        transcriptTailChange = .init(messageID: current.id, sinceRevision: from)
     }
     /// Set by the transcript while the reader drags or flicks it. Snapshots then reach the UI ~4×/s instead of ~30×/s
     /// so scrolling keeps the main thread; drain() still delivers every event, and normal pace resumes on release.
     @ObservationIgnored var transcriptIsUserScrolling = false
-    var loadedConversationIDs: Set<UUID> = []
-    var nonEmptyConversationIDs: Set<UUID> = []
+    private(set) var loadedConversationIDs: Set<UUID> = []
+    private(set) var nonEmptyConversationIDs: Set<UUID> = []
+    private(set) var contextHistoryVersions: [UUID: Int] = [:]
+    @ObservationIgnored private var contextMessageCounts: [UUID: Int] = [:]
+    @ObservationIgnored private var contextPresentationCache: (ContextPresentationKey, ContextPresentation)?
     var selectedID: UUID?
-    var draft = ""
+    var draft = "" {
+        didSet {
+            guard draft != oldValue else { return }
+            draftTokenTask?.cancel()
+            if draft.isEmpty {
+                draftTokenTask = nil
+                if draftTokenWeight != 0 { draftTokenWeight = 0 }
+                return
+            }
+            draftTokenTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, let self else { return }
+                let weight = DesktopContextBudget.textWeight(self.draft)
+                if self.draftTokenWeight != weight { self.draftTokenWeight = weight }
+            }
+        }
+    }
+    @ObservationIgnored private var draftTokenTask: Task<Void, Never>?
+    private(set) var draftTokenWeight = 0
     var pendingReplyDrafts: [UUID: DesktopReplyTo] = [:]
     var reactionLedger = DesktopReactionFoldingLedger()
     var animatedReactionSequences: [String: [String: Int64]] = [:]
@@ -129,12 +169,15 @@ final class DesktopWorkspace {
     var cloudSelf: DesktopCloudSelfStore?
     @ObservationIgnored nonisolated(unsafe) var appDidBecomeActiveObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) var gatewayControlKeepAliveTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) var workspaceRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var memoryPressureCoordinator: DesktopMemoryPressureCoordinator?
 
     deinit {
         if let observer = appDidBecomeActiveObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         gatewayControlKeepAliveTask?.cancel()
+        workspaceRefreshTask?.cancel()
     }
 
     @ObservationIgnored var registryCache: (modified: Date, sessions: [SessionRecord])?
@@ -214,6 +257,16 @@ final class DesktopWorkspace {
             mainConversationId: resolvedMainConversationID,
             specialistBots: specialistBots.bots
         )
+    }
+
+    var personalTasksBadgeCount: Int {
+        DesktopTaskInboxBuilder.badgeCount(todoState: personalTodos.state, agentTasks: agentTasks.records,
+            collaborations: collaborations.runs)
+    }
+
+    var notesWallUnreadCount: Int {
+        DesktopNotesWallBuilder.unreadCount(notesState: agentNotes.state,
+            cloudCards: cloudSelf?.dialogueSession?.proactiveCards ?? [])
     }
 
     func notesWallProjection() -> DesktopNotesWallProjection {
@@ -339,12 +392,6 @@ final class DesktopWorkspace {
             composerMode = .chat
         }
     }
-    /// Items that need the user, for the sidebar badge; refreshed by the board and the sidebar poll.
-    var boardNeedsYouCount = 0
-
-    func refreshBoardBadge(from items: [AmberControl.BoardItem]? = nil) {
-        boardNeedsYouCount = (items ?? boardItems()).filter { $0.column == .needsYou }.count
-    }
     var savingCollaborationRuns: Set<UUID> = []
     var savedCollaborationRuns: Set<UUID> = []
     var collaborationSaveErrors: [UUID: String] = [:]
@@ -384,6 +431,7 @@ final class DesktopWorkspace {
         var autoGreetContinuityId: String? = nil
         var roundtripId: String? = nil
         var roundtripSourceDeviceName: String? = nil
+        var toolHeadline: String? = nil
     }
 
     @ObservationIgnored let storage: any DesktopConversationStorage
@@ -392,6 +440,7 @@ final class DesktopWorkspace {
     @ObservationIgnored let provider: any DesktopTextProvider
     @ObservationIgnored var persistence: Task<Void, Never>?
     @ObservationIgnored var activeTasks: [UUID: ActiveGeneration] = [:]
+    var activeToolHeadlines: [UUID: String] = [:]
     var avatarToolActivities: [UUID: DesktopAvatarSlot] = [:]
     var activeGenerations: [UUID: ActiveGeneration] {
         var result: [UUID: ActiveGeneration] = [:]
@@ -425,6 +474,11 @@ final class DesktopWorkspace {
     var contextPrefixFingerprints: [UUID: UInt64] = [:]
     @ObservationIgnored var unsavedConversationIDs: Set<UUID> = []
     @ObservationIgnored var unsavedMetadataIDs: Set<UUID> = []
+    @ObservationIgnored var pendingConversationWrites: [UUID: Int] = [:]
+    @ObservationIgnored var lastStreamingCheckpoints: [UUID: DesktopConversation] = [:]
+    @ObservationIgnored private var recentLoadedConversations: [UUID] = []
+    @ObservationIgnored var durableConversationIDs: Set<UUID> = []
+    @ObservationIgnored private var evictsLoadedConversations = false
     @ObservationIgnored var branchMutationTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var branchGenerationCancelled: Set<UUID> = []
     /// Conversations a scheduled task is writing into right now; the composer and branch edits stay off them.
@@ -597,6 +651,8 @@ final class DesktopWorkspace {
         reconcilePluginState()
         if let initialConversations {
             conversations = initialConversations
+            loadedConversationIDs = Set(initialConversations.map(\.id))
+            for value in initialConversations { noteConversationHistory(value) }
             summaries = DesktopConversationSummary.ordered(initialConversations.map(DesktopConversationSummary.init))
             refreshSidebar()
             let botIDs = specialistBotConversationIDs
@@ -614,7 +670,10 @@ final class DesktopWorkspace {
                 self.refreshIntelligentUIReceipts(for: selectedID)
                 reloadFiles()
             }
-        } else { loadingTask = Task { await load() } }
+        } else {
+            evictsLoadedConversations = true
+            loadingTask = Task { await load() }
+        }
     }
 
     var selectedConversation: DesktopConversation? { conversations.first { $0.id == selectedID } }
@@ -632,7 +691,45 @@ final class DesktopWorkspace {
     var selectedConversationHasMessages: Bool { selectedID.map(nonEmptyConversationIDs.contains) ?? false }
     var selectedConversationTitle: String {
         if let bot = activeSpecialistBot { return bot.name }
-        return selectedConversation?.title ?? summaries.first { $0.id == selectedID }?.title ?? "Amber"
+        return summaries.first { $0.id == selectedID }?.title ?? "Amber"
+    }
+
+    struct ContextPresentationKey: Equatable {
+        let owner: UUID
+        let version: Int
+        let insightIDs: [UUID?]
+    }
+
+    struct ContextPresentation {
+        let owner: UUID
+        let historyTokens: Int
+        let usage: DesktopTokenUsage?
+        let insights: [DesktopInsightKind: DesktopInsightValue]
+    }
+
+    var contextPresentationKey: ContextPresentationKey? {
+        guard let owner = selectedID, loadedConversationIDs.contains(owner) else { return nil }
+        return .init(owner: owner, version: contextHistoryVersions[owner, default: 0], insightIDs: insights.presentationIDs(for: owner))
+    }
+
+    func contextPresentation(for key: ContextPresentationKey) -> ContextPresentation? {
+        if let (previous, presentation) = contextPresentationCache, previous == key { return presentation }
+        guard let conversation = conversations.first(where: { $0.id == key.owner }) else { return nil }
+        let values = DesktopInsightKind.allCases.compactMap { kind in
+            insights.value(kind, for: conversation).map { (kind, $0) }
+        }
+        let messages = conversation.messages.filter { $0.state != .streaming }
+        let presentation = ContextPresentation(
+            owner: key.owner, historyTokens: DesktopContextBudget.estimate(insights.prepare(messages: messages, conversationID: key.owner)),
+            usage: DesktopTokenUsage.latest(in: messages), insights: Dictionary(uniqueKeysWithValues: values))
+        contextPresentationCache = (key, presentation)
+        return presentation
+    }
+
+    var contextInputTokens: Int {
+        let weight = DesktopContextBudget.textWeight(settings.systemPrompt) + draftTokenWeight
+            + pendingAttachments.reduce(0) { $0 + DesktopContextBudget.textWeight($1.text) }
+        return DesktopContextBudget.tokens(forWeight: weight)
     }
     /// DeepSeek 专属 `/boost` 只在当前会话选中 DeepSeek 模型时可用。
     var isBoostAvailable: Bool { selectedID != nil && DesktopDeepSeekBoost.isDeepSeek(settings.selectedProvider) }
@@ -710,7 +807,8 @@ final class DesktopWorkspace {
                 for index in value.messages.indices where value.messages[index].state == .streaming {
                     value.messages[index].state = .cancelled
                 }
-                conversations.append(value)
+                insertLoadedConversation(value)
+                durableConversationIDs.insert(id)
                 updateSummary(value)
                 if !unsavedConversationIDs.contains(id), !unsavedMetadataIDs.contains(id) {
                     conversationErrors[id] = nil
@@ -800,10 +898,71 @@ final class DesktopWorkspace {
 
     func updateSummary(_ conversation: DesktopConversation) {
         let value = DesktopConversationSummary(conversation)
-        if let index = summaries.firstIndex(where: { $0.id == value.id }) { summaries[index] = value }
+        if let index = summaries.firstIndex(where: { $0.id == value.id }) {
+            guard summaries[index] != value else {
+                if !normalizedSearch.isEmpty { refreshSidebar() }
+                return
+            }
+            summaries[index] = value
+        }
         else { summaries.append(value) }
         summaries = DesktopConversationSummary.ordered(summaries)
         refreshSidebar()
+    }
+
+    func insertLoadedConversation(_ value: DesktopConversation, atFront: Bool = false) {
+        if atFront { conversations.insert(value, at: 0) }
+        else { conversations.append(value) }
+        if !loadedConversationIDs.contains(value.id) { loadedConversationIDs.insert(value.id) }
+        touchLoadedConversation(value.id)
+        noteConversationHistory(value, edited: true)
+    }
+
+    func removeLoadedConversation(_ id: UUID) {
+        conversations.removeAll { $0.id == id }
+        if loadedConversationIDs.contains(id) { loadedConversationIDs.remove(id) }
+        if nonEmptyConversationIDs.contains(id) { nonEmptyConversationIDs.remove(id) }
+        contextHistoryVersions[id] = nil
+        contextMessageCounts[id] = nil
+        if contextPresentationCache?.0.owner == id { contextPresentationCache = nil }
+        recentLoadedConversations.removeAll { $0 == id }
+        lastStreamingCheckpoints[id] = nil
+    }
+
+    private func touchLoadedConversation(_ id: UUID) {
+        guard evictsLoadedConversations, recentLoadedConversations.last != id else { return }
+        recentLoadedConversations.removeAll { $0 == id }
+        recentLoadedConversations.append(id)
+    }
+
+    func evictInactiveConversations(keepingRecent count: Int = 5) {
+        guard evictsLoadedConversations, !isLoading, !isManagingBackup else { return }
+        let recent = Set(recentLoadedConversations.suffix(count))
+        for id in recentLoadedConversations where id != selectedID && !recent.contains(id) {
+            guard durableConversationIDs.contains(id), !generatingConversationIDs.contains(id),
+                  !hasBackgroundWriter(id), !mutatingBranchConversationIDs.contains(id),
+                  !loadingConversationIDs.contains(id), !insights.activeOwners.contains(id),
+                  pendingConversationWrites[id] == nil,
+                  !unsavedConversationIDs.contains(id), !unsavedMetadataIDs.contains(id),
+                  drafts[id]?.isEmpty != false, attachments[id]?.isEmpty != false,
+                  !attachmentTasks.values.contains(where: { $0.owner == id }),
+                  !instructionQueue.contains(where: { $0.conversationID == id }),
+                  imageGeneration.ownerID != id, pendingReplyDrafts[id] == nil else { continue }
+            removeLoadedConversation(id)
+            durableConversationIDs.remove(id)
+        }
+    }
+
+    func noteConversationHistory(_ value: DesktopConversation, edited: Bool = false) {
+        let count = value.messages.count
+        let nonEmpty = count > 0
+        if nonEmpty != nonEmptyConversationIDs.contains(value.id) {
+            if nonEmpty { nonEmptyConversationIDs.insert(value.id) }
+            else { nonEmptyConversationIDs.remove(value.id) }
+        }
+        guard edited || contextMessageCounts[value.id] != count else { return }
+        contextMessageCounts[value.id] = count
+        contextHistoryVersions[value.id, default: 0] &+= 1
     }
 
     func createConversation() {
@@ -811,7 +970,7 @@ final class DesktopWorkspace {
         let wasViewingBot = isViewingSpecialistBot
         saveDraft()
         let conversation = DesktopConversation()
-        conversations.insert(conversation, at: 0)
+        insertLoadedConversation(conversation, atFront: true)
         selectedID = conversation.id
         lastMainConversationID = conversation.id
         activeSurface = .chat
@@ -826,6 +985,8 @@ final class DesktopWorkspace {
 
     func select(_ id: UUID) {
         guard summaries.contains(where: { $0.id == id }) || conversations.contains(where: { $0.id == id }) else { return }
+        touchLoadedConversation(id)
+        defer { evictInactiveConversations() }
         let wasViewingBot = isViewingSpecialistBot
         let isBot = specialistBots.find(conversationID: id) != nil
         if isBot {
@@ -1032,8 +1193,9 @@ final class DesktopWorkspace {
                 let saved = try await action(original, responseID)
                 guard let index = conversations.firstIndex(where: { $0.id == owner }) else { return }
                 conversations[index].messages = saved.messages
-                conversations[index].canonicalJSON = saved.canonicalJSON
+                if let canonical = saved.canonicalJSON { conversations[index].canonicalJSON = canonical }
                 conversations[index].updatedAt = saved.updatedAt
+                noteConversationHistory(conversations[index], edited: true)
                 updateSummary(conversations[index])
                 refreshIntelligentUIReceipts(for: owner)
                 if !unsavedConversationIDs.contains(owner), !unsavedMetadataIDs.contains(owner) {

@@ -9,7 +9,7 @@ import XCTest
         }
     }
 
-    private final class LoadingStorage: DesktopConversationStorage {
+    @MainActor private final class LoadingStorage: DesktopConversationStorage {
         let values: [DesktopConversation]
         private var started = false
         private var startWaiter: CheckedContinuation<Void, Never>?

@@ -92,7 +92,7 @@ extension DesktopWorkspace {
         }
         var conversation = DesktopConversation()
         conversation.title = "📱 " + Self.shortTaskTitle(from: item.prompt)
-        conversations.insert(conversation, at: 0)
+        insertLoadedConversation(conversation, atFront: true)
         dialogueConversationByRemoteKey[remoteKey] = conversation.id
         return (conversation.id, true)
     }
@@ -163,7 +163,7 @@ extension DesktopWorkspace {
             localConversationID: conversationID,
             statusText: "Mac 端正在处理…"
         ) else {
-            if isNew { conversations.removeAll { $0.id == conversationID } }
+            if isNew { removeLoadedConversation(conversationID) }
             coordinator.settle(workItemId: workItemId, outcome: "failed", text: "无法保存运行状态，任务未启动。")
             return
         }
@@ -172,7 +172,7 @@ extension DesktopWorkspace {
         do {
             request = try requestConfiguration(conversationID: conversationID)
         } catch {
-            if isNew { conversations.removeAll { $0.id == conversationID } }
+            if isNew { removeLoadedConversation(conversationID) }
             let message = "Mac 端尚未配置可用模型：\(error.localizedDescription)"
             coordinator.settle(workItemId: workItemId, outcome: "failed", text: message)
             return
@@ -484,10 +484,10 @@ extension DesktopWorkspace {
                     }
                     if let activeTool = tools.last?.name, !activeTool.isEmpty, activeTool != lastReportedTool {
                         lastReportedTool = activeTool
-                        coordinator.appendProcessEvent(workItemId: workItemId, text: "Mac 端正在调用工具：\(activeTool)")
+                        coordinator.coalesceProgressEvent(workItemId: workItemId, text: "Mac 端正在调用工具：\(activeTool)")
                     } else if !reportedStreaming, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         reportedStreaming = true
-                        coordinator.appendProcessEvent(workItemId: workItemId, text: "Mac 端正在生成回复…")
+                        coordinator.coalesceProgressEvent(workItemId: workItemId, text: "Mac 端正在生成回复…")
                     }
                 case .transcript(let turns):
                     guard !turns.isEmpty, replaceDialogueSuffix(turns, owner: owner, prefixIDs: prefixIDs) else { continue }
@@ -497,7 +497,7 @@ extension DesktopWorkspace {
                     assistantID = turns.last?.role == .assistant ? turns.last?.id : nil
                     if let activeTool = turns.last?.tools.last?.name, !activeTool.isEmpty, activeTool != lastReportedTool {
                         lastReportedTool = activeTool
-                        coordinator.appendProcessEvent(workItemId: workItemId, text: "Mac 端正在调用工具：\(activeTool)")
+                        coordinator.coalesceProgressEvent(workItemId: workItemId, text: "Mac 端正在调用工具：\(activeTool)")
                     }
                 case .complete:
                     result = (.complete, nil)
@@ -511,10 +511,10 @@ extension DesktopWorkspace {
             }
             if let result {
                 finishDialogueReply(owner: owner, replyID: assistantID, state: result.state)
-            } else if Date().timeIntervalSince(lastCheckpoint) >= 1,
+            } else if Date().timeIntervalSince(lastCheckpoint) >= 2.5,
                       let value = conversations.first(where: { $0.id == owner }) {
                 lastCheckpoint = Date()
-                persist(value)
+                persist(value, streamingCheckpoint: true)
             }
         }
 

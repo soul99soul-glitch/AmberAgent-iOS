@@ -9,7 +9,7 @@ import XCTest
             return DesktopGeneration()
         }
     }
-    private final class Storage: DesktopConversationStorage {
+    @MainActor private final class Storage: DesktopConversationStorage {
         var values: [DesktopConversation]
         var loadAllCount = 0
         var reads: [UUID] = []

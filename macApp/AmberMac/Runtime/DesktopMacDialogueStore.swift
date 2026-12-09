@@ -341,6 +341,8 @@ final class DesktopMacDialogueCoordinator {
     private var lateStopCauseIds: Set<String> = []
     // Interrupted runs are settled on restart. Keep their unconsumed payloads out of the durable event ledger.
     private var pendingAttachments: [String: (inputs: [DesktopDialogueAttachmentInput], byteSize: Int64)] = [:]
+    private var pendingProgress: [String: String] = [:]
+    private var progressFlushes: [String: Task<Void, Never>] = [:]
 
     init(
         fileURL: URL? = nil,
@@ -855,6 +857,20 @@ final class DesktopMacDialogueCoordinator {
         return persist()
     }
 
+    /// Coalesce cosmetic updates before allocating a cursor. Approval and terminal events remain immediate.
+    func coalesceProgressEvent(workItemId: String, text: String) {
+        pendingProgress[workItemId] = text
+        guard progressFlushes[workItemId] == nil else { return }
+        progressFlushes[workItemId] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, !Task.isCancelled else { return }
+            self.progressFlushes[workItemId] = nil
+            if let text = self.pendingProgress.removeValue(forKey: workItemId) {
+                self.appendProcessEvent(workItemId: workItemId, text: text)
+            }
+        }
+    }
+
     func appendProcessEvent(
         workItemId: String,
         text: String,
@@ -864,6 +880,8 @@ final class DesktopMacDialogueCoordinator {
         diffPreview: String? = nil,
         requiresLocalApproval: Bool? = nil
     ) {
+        progressFlushes.removeValue(forKey: workItemId)?.cancel()
+        pendingProgress[workItemId] = nil
         guard let item = state.workItems[workItemId], !item.lifecycle.isTerminal else { return }
         let safe = Self.redact(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !safe.isEmpty else { return }

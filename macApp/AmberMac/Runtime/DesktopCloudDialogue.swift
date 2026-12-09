@@ -186,6 +186,8 @@ extension DesktopCloudClient {
     private var discoveryCursor: Int64 = 0
     private var primaryNotesProjection = DesktopCloudDialogueProjection()
     private var refreshingPrimaryNotes = false
+    private static let cacheWriter = DispatchQueue(label: "amber.cloud-dialogue.cache", qos: .utility)
+    @ObservationIgnored private var pendingCacheWrites: [String: (UUID, DesktopCloudDialogueProjection, DispatchWorkItem)] = [:]
 
     /// Projected cloud proactive cards from the live or cached primary dialogue stream, for the Notes wall.
     var proactiveCards: [DesktopProactiveCard] {
@@ -207,7 +209,10 @@ extension DesktopCloudClient {
     func invalidate() {
         active = false
         historicalConversations = [:]
-        try? FileManager.default.removeItem(at: cacheDirectory)
+        for (_, _, write) in pendingCacheWrites.values { write.cancel() }
+        pendingCacheWrites.removeAll()
+        let directory = cacheDirectory
+        Self.cacheWriter.sync { try? FileManager.default.removeItem(at: directory) }
         projection = DesktopCloudDialogueProjection()
         primaryNotesProjection = DesktopCloudDialogueProjection()
         draft = ""
@@ -232,6 +237,7 @@ extension DesktopCloudClient {
     }
 
     private func cachedProjection(_ id: String) -> DesktopCloudDialogueProjection {
+        if let (_, pending, _) = pendingCacheWrites[id] { return pending }
         guard let cached = try? JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: Data(contentsOf: file(id))),
               cached.timestampVersion == 1 else { return .init() }
         return cached
@@ -246,11 +252,29 @@ extension DesktopCloudClient {
         }
     }
 
-    private func persist(_ new: DesktopCloudDialogueProjection, id: String) throws {
-        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        try JSONEncoder().encode(new).write(to: file(id), options: .atomic)
+    private func persist(_ new: DesktopCloudDialogueProjection, id: String) {
         if conversationID == id { projection = new }
         if id == DesktopCloudDialogueProjection.primaryConversationID { primaryNotesProjection = new }
+        pendingCacheWrites[id]?.2.cancel()
+        let token = UUID()
+        let directory = cacheDirectory, destination = file(id)
+        let write = DispatchWorkItem { [weak self] in
+            let failed: Bool
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try JSONEncoder().encode(new).write(to: destination, options: .atomic)
+                failed = false
+            } catch {
+                failed = true
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingCacheWrites[id]?.0 == token else { return }
+                self.pendingCacheWrites[id] = nil
+                if failed && self.conversationID == id { self.refreshError = "云端对话缓存未能保存。" }
+            }
+        }
+        pendingCacheWrites[id] = (token, new, write)
+        Self.cacheWriter.asyncAfter(deadline: .now() + .milliseconds(150), execute: write)
     }
 
     /// The unscoped feed is the authenticated public index. Private messages are fetched only on opening their scope.
@@ -289,12 +313,12 @@ extension DesktopCloudClient {
                 if previous > 0, next.features != features {
                     next = .init()
                     next.features = features
-                    try persist(next, id: id)
+                    persist(next, id: id)
                     continue
                 }
                 next.features = features
                 next.apply(page, conversationID: id)
-                if next.cursor != previous || next.features != projection.features { try persist(next, id: id) }
+                if next.cursor != previous || next.features != projection.features { persist(next, id: id) }
                 for event in page.items where event.seq > previous {
                     if let approvalId = event.approvalId {
                         onApprovalEvent?(approvalId, event.id.hasPrefix("approval-resolved:"))
@@ -337,7 +361,7 @@ extension DesktopCloudClient {
             }
             if !Task.isCancelled,
                next.cursor != primaryNotesProjection.cursor || next.features != primaryNotesProjection.features {
-                try persist(next, id: id)
+                persist(next, id: id)
             }
         } catch {
             if active, (error as? DesktopCloudError) == .unauthorized { onRevoked?() }
@@ -355,13 +379,13 @@ extension DesktopCloudClient {
             let beforeCount = next.messages.count
             next.apply(page, conversationID: targetConvId)
             if next.cursor != beforeCursor || next.messages.count != beforeCount {
-                try? persist(next, id: targetConvId)
+                persist(next, id: targetConvId)
             }
             verified = true
         } else if targetConvId == DesktopCloudDialogueProjection.primaryConversationID {
             var next = primaryNotesProjection
             next.apply(page, conversationID: targetConvId)
-            try? persist(next, id: targetConvId)
+            persist(next, id: targetConvId)
         }
         if let approvalId = event.approvalId {
             onApprovalEvent?(approvalId, event.id.hasPrefix("approval-resolved:"))
@@ -406,7 +430,7 @@ extension DesktopCloudClient {
             if next.reactions.apply(reactionEventId: result.reactionEventId, target: target, actor: result.actor,
                     emoji: result.emoji, seq: result.seq, updatedAtMs: result.updatedAtMs,
                     sourceLedgerId: target.originLedgerId, allowEqualSeq: result.conflict) {
-                try persist(next, id: id)
+                persist(next, id: id)
             }
             actionError = result.conflict ? "另一台设备已更新表情，已显示最新状态。" : nil
         } catch { if active, selectionVersion == version { handle(error) } }

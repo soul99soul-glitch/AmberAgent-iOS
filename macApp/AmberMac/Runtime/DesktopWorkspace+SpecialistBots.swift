@@ -111,7 +111,7 @@ extension DesktopWorkspace {
         let convID = bot.conversationID
         if !conversations.contains(where: { $0.id == convID }) && !summaries.contains(where: { $0.id == convID }) {
             let conversation = DesktopConversation(id: convID, title: bot.name)
-            conversations.append(conversation)
+            insertLoadedConversation(conversation)
             persist(conversation)
         }
         return convID

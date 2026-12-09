@@ -574,6 +574,8 @@ private final class DesktopEngineTranscript: @unchecked Sendable {
     private let responseID: UUID
     private let generation: DesktopGeneration
     private var messages: [UIMessage]
+    private var projectedTurns: [DesktopMessage] = []
+    private var firstAssistantIndex: Int?
 
     init(input: [UIMessage], responseID: UUID, generation: DesktopGeneration) {
         inputCount = input.count; messages = input; self.responseID = responseID; self.generation = generation
@@ -582,13 +584,36 @@ private final class DesktopEngineTranscript: @unchecked Sendable {
     func update(_ messages: [UIMessage]) {
         lock.lock(); defer { lock.unlock() }
         self.messages = messages
-        publish(messages)
+        do {
+            let tail = messages.dropFirst(inputCount)
+            firstAssistantIndex = tail.firstIndex { $0.role == .assistant }.map { $0 - tail.startIndex }
+            projectedTurns = try projection(messages)
+            if !projectedTurns.isEmpty { generation.yield(.transcript(projectedTurns)) }
+        } catch { generation.yield(.failed("工具消息无法读取，原始任务记录已保留。")) }
     }
 
     func provisional(_ message: UIMessage) {
         lock.lock(); defer { lock.unlock() }
-        let values = messages.last?.id == message.id ? Array(messages.dropLast()) + [message] : messages + [message]
-        publish(values)
+        let replacesTail = !projectedTurns.isEmpty && messages.last?.id == message.id
+        let tailIndex = projectedTurns.count - (replacesTail ? 1 : 0)
+        let firstAssistant = message.role == .assistant && (firstAssistantIndex == nil || firstAssistantIndex == tailIndex)
+        do {
+            let json = try DesktopProviderBridge.shared.snapshot(messages: [message],
+                assistantId: firstAssistant ? responseID.uuidString : nil)
+            guard var reply = try DesktopJSON.decode([DesktopMessage].self, from: json).first else { return }
+            reply.state = .agentProjection(role: reply.role, isLast: true)
+            var frame = projectedTurns
+            if replacesTail {
+                frame[tailIndex] = reply
+            } else {
+                if !frame.isEmpty {
+                    let previous = frame.count - 1
+                    frame[previous].state = .agentProjection(role: frame[previous].role, isLast: false)
+                }
+                frame.append(reply)
+            }
+            generation.yield(.transcript(frame))
+        } catch { generation.yield(.failed("工具消息无法读取，原始任务记录已保留。")) }
     }
 
     func checkpoint(_ values: [UIMessage], persist: @MainActor @Sendable ([DesktopMessage]) async -> Bool) async -> Bool {
@@ -596,14 +621,6 @@ private final class DesktopEngineTranscript: @unchecked Sendable {
             let turns = try projection(values)
             return turns.isEmpty ? true : await persist(turns)
         } catch { return false }
-    }
-
-    private func publish(_ values: [UIMessage]) {
-        do {
-            let projected = try projection(values)
-            guard !projected.isEmpty else { return }
-            generation.yield(.transcript(projected))
-        } catch { generation.yield(.failed("工具消息无法读取，原始任务记录已保留。")) }
     }
 
     private func projection(_ values: [UIMessage]) throws -> [DesktopMessage] {

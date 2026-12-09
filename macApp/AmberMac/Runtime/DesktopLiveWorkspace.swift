@@ -225,12 +225,14 @@ import Foundation
         }
         // Not as a test host: the title model's key is a Keychain read, which prompts an unsigned test build.
         if !isTestHost {
-            Task { @MainActor [weak self] in
+            memoryPressureCoordinator = DesktopMemoryPressureCoordinator(workspace: self)
+            workspaceRefreshTask = Task { @MainActor [weak self] in
                 await self?.cloudSelf?.refresh()
-                while true {
-                    try? await Task.sleep(for: .seconds(20))
-                    self?.writeBoardTitles()
-                    if let cloud = self?.cloudSelf, cloud.connection != nil {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(20 * DesktopThermalPowerPolicy.shared.backgroundMultiplier))
+                    guard !Task.isCancelled, let self else { return }
+                    self.writeBoardTitles()
+                    if let cloud = self.cloudSelf, cloud.connection != nil {
                         // §2.2: When SSE is live, skip redundant 20s full polling; keep external-sessions sync light.
                         if cloud.sseState != .connected {
                             await cloud.refresh()

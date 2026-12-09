@@ -59,6 +59,16 @@ struct DesktopAgentTask: Identifiable, Codable, Equatable, Sendable {
     var error: String?
     var requestDigests: [String]?
     var resultText: String?
+
+    fileprivate func withoutArchivedToolPayloads() -> Self {
+        guard transactions.contains(where: { $0.resultPayload != nil || $0.canonicalInvocation != nil }) else { return self }
+        var summary = self
+        for index in summary.transactions.indices {
+            summary.transactions[index].resultPayload = nil
+            summary.transactions[index].canonicalInvocation = nil
+        }
+        return summary
+    }
 }
 
 enum DesktopToolPreparation: Sendable, Equatable {
@@ -69,10 +79,17 @@ actor DesktopAgentJournal {
     private let directory: URL?
     private var records: [UUID: DesktopAgentTask] = [:]
     private var loaded = false
+    private var summariesOnDisk: Set<UUID> = []
 
     init(directory: URL? = nil) { self.directory = directory }
 
     func load() throws -> [DesktopAgentTask] {
+        try ensureLoaded()
+        compactFinishedRecords()
+        return records.values.sorted { $0.updatedAt.timeIntervalSince($1.updatedAt) > 0 }
+    }
+
+    private func ensureLoaded() throws {
         if !loaded {
             if let directory, FileManager.default.fileExists(atPath: directory.path) {
                 for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -100,26 +117,32 @@ actor DesktopAgentJournal {
             }
             loaded = true
         }
-        return records.values.sorted { $0.updatedAt.timeIntervalSince($1.updatedAt) > 0 }
     }
 
     func value(_ id: UUID) throws -> DesktopAgentTask {
-        _ = try load()
+        try ensureLoaded()
+        if summariesOnDisk.contains(id), let directory {
+            let file = directory.appendingPathComponent(id.uuidString + ".json")
+            return try JSONDecoder().decode(DesktopAgentTask.self, from: Data(contentsOf: file))
+        }
         guard let value = records[id] else { throw DesktopRuntimeError.message("找不到此任务。") }
         return value
     }
 
-    func save(_ value: DesktopAgentTask) throws {
+    @discardableResult
+    func save(_ value: DesktopAgentTask) throws -> DesktopAgentTask {
+        let previous = records[value.id]
         var sanitized = value
-        if var approval = sanitized.approval {
+        if var approval = sanitized.approval, approval.arguments != previous?.approval?.arguments {
             approval.arguments = DesktopHistoryRedaction.redact(approval.arguments)
             sanitized.approval = approval
         }
         for index in sanitized.transactions.indices {
-            if let payload = sanitized.transactions[index].resultPayload {
+            let earlier = previous?.transactions.indices.contains(index) == true ? previous?.transactions[index] : nil
+            if let payload = sanitized.transactions[index].resultPayload, payload != earlier?.resultPayload {
                 sanitized.transactions[index].resultPayload = DesktopHistoryRedaction.redact(payload)
             }
-            if let canonical = sanitized.transactions[index].canonicalInvocation {
+            if let canonical = sanitized.transactions[index].canonicalInvocation, canonical != earlier?.canonicalInvocation {
                 sanitized.transactions[index].canonicalInvocation = DesktopHistoryRedaction.redact(canonical)
             }
         }
@@ -128,14 +151,28 @@ actor DesktopAgentJournal {
             try JSONEncoder().encode(sanitized).write(to: directory.appendingPathComponent(value.id.uuidString + ".json"), options: .atomic)
         }
         records[value.id] = sanitized
+        let wasArchived = summariesOnDisk.remove(value.id) != nil
+        if loaded && sanitized.status != .running && sanitized.status != .waiting
+            && (previous?.status != sanitized.status || wasArchived) {
+            compactFinishedRecords()
+        }
+        return records[value.id] ?? sanitized
+    }
+
+    private func compactFinishedRecords() {
+        guard directory != nil else { return }
+        let terminal = records.values.filter { $0.status != .running && $0.status != .waiting }
+            .sorted { $0.updatedAt.timeIntervalSince($1.updatedAt) > 0 }
+        for record in terminal.dropFirst(50) where summariesOnDisk.insert(record.id).inserted {
+            records[record.id] = record.withoutArchivedToolPayloads()
+        }
     }
 
     func change(_ id: UUID, _ update: @Sendable (inout DesktopAgentTask) throws -> Void) throws -> DesktopAgentTask {
         var record = try value(id)
         try update(&record)
         record.updatedAt = Date()
-        try save(record)
-        return record
+        return try save(record)
     }
 
     func prepare(_ runID: UUID, callID: String, name: String, argsDigest: String, effect: String) throws -> DesktopToolPreparation {
@@ -153,7 +190,12 @@ actor DesktopAgentJournal {
         }
         record.transactions.append(DesktopToolTransaction(id: callID, name: name, argsDigest: argsDigest, effect: effect, state: "prepared"))
         record.updatedAt = Date()
-        try save(record)
+        if effect == "pure" || effect == "networkRead" {
+            // Read-only calls still require a durable started record before dispatch.
+            records[record.id] = record
+        } else {
+            try save(record)
+        }
         return .ready
     }
 }
@@ -214,6 +256,7 @@ final class DesktopAgentTasks {
         didSet { defaults.set(subagentsEnabled, forKey: "desktop.agent-subagents-enabled") }
     }
     @ObservationIgnored let journal: DesktopAgentJournal
+    @ObservationIgnored private let storesArchivedToolPayloads: Bool
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let notifications: DesktopNotifications?
     @ObservationIgnored private var loading: Task<Void, Never>?
@@ -234,6 +277,7 @@ final class DesktopAgentTasks {
 
     init(directory: URL? = nil, defaults: UserDefaults = .standard, notifications: DesktopNotifications? = nil) {
         self.defaults = defaults
+        self.storesArchivedToolPayloads = directory != nil
         self.notifications = notifications
         toolsEnabled = defaults.bool(forKey: "desktop.agent-tools-enabled")
         subagentsEnabled = defaults.bool(forKey: "desktop.agent-subagents-enabled")
@@ -260,9 +304,22 @@ final class DesktopAgentTasks {
     }
 
     func publish(_ record: DesktopAgentTask) {
-        var updated = records.filter { $0.id != record.id }
-        updated.append(record)
-        records = updated.sorted { $0.updatedAt.timeIntervalSince($1.updatedAt) > 0 }
+        if let index = records.firstIndex(where: { $0.id == record.id }) {
+            guard records[index] != record else { return }
+            records.remove(at: index)
+        }
+        let index = records.firstIndex { $0.updatedAt.timeIntervalSince(record.updatedAt) < 0 } ?? records.endIndex
+        records.insert(record, at: index)
+        if storesArchivedToolPayloads && record.status != .running && record.status != .waiting {
+            var finished = 0
+            for position in records.indices where records[position].status != .running && records[position].status != .waiting {
+                finished += 1
+                if finished > 50 {
+                    let summary = records[position].withoutArchivedToolPayloads()
+                    if summary != records[position] { records[position] = summary }
+                }
+            }
+        }
     }
 
     func requestApproval(runID: UUID, approval: DesktopToolApproval) async throws {

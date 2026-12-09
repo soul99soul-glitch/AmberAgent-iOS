@@ -394,14 +394,7 @@ struct DesktopComposer: View {
             ForEach(workspace.selectedConversationActiveTasks, id: \.token) { task in
                 let isSelected = workspace.selectedSupplementRunID == task.token
                 let isStopping = workspace.isTaskStopping(task.token)
-                let taskMessage = workspace.selectedConversation?.messages.first { $0.id == task.assistantID || $0.id == task.initialAssistantID }
-                let toolProgress = taskMessage.flatMap { msg in
-                    DesktopTurnToolProgress(
-                        tools: msg.tools,
-                        isStreaming: msg.state == .streaming,
-                        hasReplyText: !msg.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
-                }
+                let toolHeadline = workspace.activeToolHeadlines[task.token]
                 HStack(spacing: 8) {
                     DesktopPulse()
                     Text(task.title)
@@ -410,12 +403,12 @@ struct DesktopComposer: View {
                         .lineLimit(1)
                     DesktopPacedInlineStatusText(
                         active: !isStopping,
-                        rawStatus: toolProgress.map { "· \($0.headline)" },
+                        rawStatus: toolHeadline.map { "· \($0)" },
                         fallbackStatus: "· 正在处理…",
                         inactiveText: "· 正在停止…"
                     )
                     .font(.system(size: 11.5))
-                    .foregroundStyle(toolProgress != nil ? DesktopTheme.inkSecondary : DesktopTheme.inkTertiary)
+                    .foregroundStyle(toolHeadline != nil ? DesktopTheme.inkSecondary : DesktopTheme.inkTertiary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     Spacer(minLength: 6)

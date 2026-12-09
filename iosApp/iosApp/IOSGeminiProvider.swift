@@ -483,7 +483,7 @@ enum IOSGeminiPayloadBuilder {
 
 // MARK: - SSE parsing
 
-struct IOSGeminiStreamFrame: Equatable {
+struct IOSGeminiStreamFrame: Equatable, @unchecked Sendable {
     enum Kind: Equatable {
         case text(String)
         case reasoning(String)
@@ -712,7 +712,7 @@ final class IOSGeminiClient {
     private func readStream(
         messages: [UIMessage],
         params: TextGenerationParams,
-        onChunk: (MessageChunk) -> Void
+        onChunk: @escaping (MessageChunk) -> Void
     ) async throws -> (finishReason: String?, usage: TokenUsage?) {
         let (request, wireModelId) = try await makeStreamRequest(messages: messages, params: params)
         try Task.checkCancellation()
@@ -733,10 +733,9 @@ final class IOSGeminiClient {
         var latestUsage: TokenUsage?
         var finishReason: String?
 
-        for try await line in bytes.lines {
-            if Task.isCancelled { throw CancellationError() }
+        try await Self.readFrames(bytes) { frames in
             var frameSlots: [Int: Int] = [:]
-            func slot(for index: Int) -> Int {
+            @MainActor func slot(for index: Int) -> Int {
                 if let slot = frameSlots[index] { return slot }
                 if let slot = fragmentSlots[index] {
                     frameSlots[index] = slot
@@ -748,7 +747,7 @@ final class IOSGeminiClient {
                 frameSlots[index] = slot
                 return slot
             }
-            for frame in IOSGeminiStreamParser.parse(line) {
+            for frame in frames {
                 switch frame.kind {
                 case .text(let text):
                     if !text.isEmpty {
@@ -858,6 +857,15 @@ final class IOSGeminiClient {
             onChunk(Self.toolDeltaChunk(callId: index, call: call))
         }
         return (finishReason, latestUsage)
+    }
+
+    @concurrent nonisolated private static func readFrames(_ bytes: URLSession.AsyncBytes,
+        consume: @escaping @MainActor @Sendable ([IOSGeminiStreamFrame]) throws -> Void) async throws {
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            let frames = IOSGeminiStreamParser.parse(line)
+            if !frames.isEmpty { try await consume(frames) }
+        }
     }
 
     // MARK: non-streaming (engine paths)
@@ -1135,7 +1143,7 @@ final class IOSGeminiClient {
 
     // MARK: chunk helpers
 
-    static func httpErrorDetail(_ body: Data) -> String {
+    nonisolated static func httpErrorDetail(_ body: Data) -> String {
         guard !body.isEmpty else { return "" }
         if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
             let error = obj["error"] as? [String: Any]
@@ -1157,7 +1165,7 @@ final class IOSGeminiClient {
         return String(text.prefix(240))
     }
 
-    private static func readHTTPErrorDetail(from bytes: URLSession.AsyncBytes) async -> String {
+    @concurrent nonisolated private static func readHTTPErrorDetail(from bytes: URLSession.AsyncBytes) async -> String {
         var collected = Data()
         do {
             for try await byte in bytes {

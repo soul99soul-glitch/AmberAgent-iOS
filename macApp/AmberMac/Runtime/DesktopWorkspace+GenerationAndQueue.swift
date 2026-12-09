@@ -705,7 +705,8 @@ extension DesktopWorkspace {
                     guard let self, self.activeTasks[token] != nil else { return }
                     self.apply(run.drain(), for: conversationID, token: token)
                     // Coalesce token bursts into ~30 layout passes a second; drain() returns everything that arrived.
-                    try? await Task.sleep(for: .milliseconds(self.transcriptIsUserScrolling ? 250 : 33))
+                    try? await Task.sleep(for: .milliseconds(self.transcriptIsUserScrolling ? 250
+                        : DesktopThermalPowerPolicy.shared.coalescingMilliseconds))
                 }
             }
             activeTasks[token] = state
@@ -749,19 +750,21 @@ extension DesktopWorkspace {
                       let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }) else { continue }
                 active.personaStatus?.received(text: text, tools: tools)
                 updateAvatarToolActivity(token: resolvedToken, tools: tools)
-                if conversations[index].messages[messageIndex].text != text {
-                    conversations[index].messages[messageIndex].text = text
-                }
-                if conversations[index].messages[messageIndex].reasoning != reasoning {
-                    conversations[index].messages[messageIndex].reasoning = reasoning
-                }
-                conversations[index].messages[messageIndex].canonicalJSON = canonicalJSON
-                conversations[index].messages[messageIndex].unsupportedPartCount = unsupportedPartCount
-                if conversations[index].messages[messageIndex].tools != tools {
-                    conversations[index].messages[messageIndex].tools = tools
-                }
+                let priorRevision = transcriptRevision, priorChange = transcriptTailChange
+                let previous = conversations[index].messages[messageIndex]
+                var reply = previous
+                reply.text = text
+                reply.reasoning = reasoning
+                reply.canonicalJSON = canonicalJSON
+                reply.unsupportedPartCount = unsupportedPartCount
+                reply.tools = tools
                 if let callID = active.voiceCallID {
-                    conversations[index].messages[messageIndex].markCascadedSpokenReply(callID: callID)
+                    reply.markCascadedSpokenReply(callID: callID)
+                }
+                updateToolHeadline(&active, from: reply)
+                conversations[index].messages[messageIndex] = reply
+                if messageIndex == conversations[index].messages.count - 1 {
+                    noteTranscriptTailUpdate(from: previous, to: reply, priorRevision: priorRevision, priorChange: priorChange)
                 }
             case .transcript(let turns):
                 guard !turns.isEmpty else { continue }
@@ -769,7 +772,18 @@ extension DesktopWorkspace {
                     active.personaStatus?.received(text: reply.text, tools: reply.tools)
                     updateAvatarToolActivity(token: resolvedToken, tools: reply.tools)
                 }
+                let priorRevision = transcriptRevision, priorChange = transcriptTailChange
+                let previousTail = conversations[index].messages.last
+                let onlyTail = turns.count == 1 && active.ownedMessageIDs.count == 1
+                    && active.ownedMessageIDs.first == previousTail?.id
                 replaceTaskTurnsInPlace(turns, for: &active, in: &conversations[index].messages)
+                let progressReply = turns.first { $0.id == active.initialAssistantID || $0.id == active.assistantID }
+                updateToolHeadline(&active, from: progressReply)
+                let nextTail = conversations[index].messages.last
+                if onlyTail, let previousTail, let nextTail {
+                    noteTranscriptTailUpdate(from: previousTail, to: nextTail, priorRevision: priorRevision, priorChange: priorChange)
+                }
+                noteConversationHistory(conversations[index], edited: previousTail?.state == .streaming && nextTail?.state != .streaming)
             case .complete:
                 terminal = .complete
             case .cancelled:
@@ -910,11 +924,22 @@ extension DesktopWorkspace {
                     dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
                 }
             }
-        } else if checkpoint, Date().timeIntervalSince(active.lastCheckpoint) >= 1 {
+        } else if checkpoint, Date().timeIntervalSince(active.lastCheckpoint) >= 2.5 {
             active.lastCheckpoint = Date()
             activeTasks[resolvedToken] = active
-            persist(conversations[index])
+            persist(conversations[index], streamingCheckpoint: true)
         }
+    }
+
+    private func updateToolHeadline(_ active: inout ActiveGeneration, from reply: DesktopMessage?) {
+        let headline = reply.flatMap { message -> String? in
+            guard !message.tools.isEmpty else { return nil }
+            return DesktopTurnToolProgress(tools: message.tools, isStreaming: message.state == .streaming,
+                hasReplyText: !message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)?.headline
+        }
+        guard headline != active.toolHeadline else { return }
+        active.toolHeadline = headline
+        activeToolHeadlines[active.token] = headline
     }
 
     private func replaceTaskTurnsInPlace(
@@ -1065,6 +1090,7 @@ extension DesktopWorkspace {
         activeTasks[token]?.personaStatus?.clear()
         activeTasks[token] = nil
         if avatarToolActivities[token] != nil { avatarToolActivities[token] = nil }
+        if activeToolHeadlines[token] != nil { activeToolHeadlines[token] = nil }
         generatingTaskIDs.remove(token)
         stoppingTaskIDs.remove(token)
         activeTaskOrder.removeAll { $0 == token }
@@ -1082,6 +1108,7 @@ extension DesktopWorkspace {
             activeTasks[token]?.task?.cancel()
             activeTasks[token] = nil
             if avatarToolActivities[token] != nil { avatarToolActivities[token] = nil }
+            if activeToolHeadlines[token] != nil { activeToolHeadlines[token] = nil }
             generatingTaskIDs.remove(token)
             stoppingTaskIDs.remove(token)
             activeTaskOrder.removeAll { $0 == token }
@@ -1276,7 +1303,7 @@ extension DesktopWorkspace {
         guard let targetID else { return false }
         if !conversations.contains(where: { $0.id == targetID }) {
             guard let loaded = try? await storage.load(targetID) else { return false }
-            if !conversations.contains(where: { $0.id == targetID }) { conversations.append(loaded) }
+            if !conversations.contains(where: { $0.id == targetID }) { insertLoadedConversation(loaded) }
         }
         guard appendOrUpdateCrossDeviceCard(card, conversationIdHex: targetID.uuidString) else { return false }
         await persistence?.value
@@ -1322,7 +1349,7 @@ extension DesktopWorkspace {
         guard let targetID else { return false }
         if !conversations.contains(where: { $0.id == targetID }) {
             guard let loaded = try? await storage.load(targetID) else { return false }
-            if !conversations.contains(where: { $0.id == targetID }) { conversations.append(loaded) }
+            if !conversations.contains(where: { $0.id == targetID }) { insertLoadedConversation(loaded) }
         }
         guard appendOrUpdateScreenVideoCard(card, video: video, conversationIdHex: targetID.uuidString) else { return false }
         await persistence?.value
@@ -1360,7 +1387,7 @@ extension DesktopWorkspace {
         guard let targetID else { return false }
         if !conversations.contains(where: { $0.id == targetID }) {
             guard let loaded = try? await storage.load(targetID) else { return false }
-            if !conversations.contains(where: { $0.id == targetID }) { conversations.append(loaded) }
+            if !conversations.contains(where: { $0.id == targetID }) { insertLoadedConversation(loaded) }
         }
         guard appendOrUpdateOrchestrationCard(card, conversationIdHex: targetID.uuidString) else { return false }
         await persistence?.value
@@ -1967,7 +1994,7 @@ extension DesktopWorkspace {
         guard let targetID else { return false }
         if !conversations.contains(where: { $0.id == targetID }) {
             guard let loaded = try? await storage.load(targetID) else { return false }
-            if !conversations.contains(where: { $0.id == targetID }) { conversations.append(loaded) }
+            if !conversations.contains(where: { $0.id == targetID }) { insertLoadedConversation(loaded) }
         }
         guard let index = conversations.firstIndex(where: { $0.id == targetID }) else { return false }
         if conversations[index].messages.contains(where: { $0.remoteResultID == resultID }) {
@@ -2031,7 +2058,7 @@ extension DesktopWorkspace {
             if conversations.contains(where: { $0.id == targetUUID }) {
                 conversationExists = true
             } else if let loaded = try await storage.load(targetUUID) {
-                if !conversations.contains(where: { $0.id == targetUUID }) { conversations.append(loaded) }
+                if !conversations.contains(where: { $0.id == targetUUID }) { insertLoadedConversation(loaded) }
                 conversationExists = true
             } else {
                 conversationExists = false
@@ -2213,7 +2240,7 @@ extension DesktopWorkspace {
             guard let owner = UUID(uuidString: existing.conversationId) else { return nil }
             if !conversations.contains(where: { $0.id == owner }) {
                 guard let loaded = try? await storage.load(owner) else { return nil }
-                if !conversations.contains(where: { $0.id == owner }) { conversations.append(loaded) }
+                if !conversations.contains(where: { $0.id == owner }) { insertLoadedConversation(loaded) }
             }
             targetID = owner
         } else {
@@ -2435,7 +2462,7 @@ extension DesktopWorkspace {
                 guard let self else { return }
                 if let loaded = try? await self.storage.load(convID) {
                     if !self.conversations.contains(where: { $0.id == convID }) {
-                        self.conversations.append(loaded)
+                        self.insertLoadedConversation(loaded)
                     }
                     _ = self.dispatchCrossDeviceRoundtripReply(roundtripId: roundtripId)
                 } else {

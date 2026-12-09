@@ -2,7 +2,7 @@ import XCTest
 @testable import AmberMac
 
 @MainActor final class RuntimeAgentDurabilityTests: XCTestCase {
-    private final class Storage: DesktopConversationStorage {
+    @MainActor private final class Storage: DesktopConversationStorage {
         var values: [DesktopConversation]
         var failMessages = false
         var failMetadata = false

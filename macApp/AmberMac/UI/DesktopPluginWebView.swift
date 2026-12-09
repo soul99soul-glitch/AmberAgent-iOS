@@ -66,7 +66,11 @@ struct DesktopPluginWebView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: CoordinatorHolder) {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "amberBridge")
+        webView.configuration.userContentController.removeAllUserScripts()
+        coordinator.bridgeCoordinator.webView = nil
         coordinator.store?.unregisterWebViewCoordinator(pluginID: coordinator.pluginID, viewID: coordinator.viewID)
     }
 

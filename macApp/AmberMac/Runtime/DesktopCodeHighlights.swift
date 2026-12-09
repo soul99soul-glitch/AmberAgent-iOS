@@ -48,10 +48,10 @@ enum DesktopCodeHighlights {
         }
     }
 
-    static func highlight(_ source: String, language: String, fontSize: Double) -> AttributedString {
+    static func highlight(_ source: String, language: String, fontSize: Double, streaming: Bool = false) -> AttributedString {
         let canonical = canonicalLanguage(language)
         let key = CacheKey(source: source, language: canonical, fontSize: fontSize)
-        if source.utf8.count <= 32_768 {
+        if !streaming, source.utf8.count <= 32_768 {
             cacheLock.lock()
             let hit = cache[key]
             cacheLock.unlock()
@@ -78,7 +78,7 @@ enum DesktopCodeHighlights {
             }
         }
         let attributed = AttributedString(result)
-        if source.utf8.count <= 32_768 {
+        if !streaming, source.utf8.count <= 32_768 {
             cacheLock.lock()
             if cache[key] == nil {
                 if cacheOrder.count >= cacheLimit, let evicted = cacheOrder.first {

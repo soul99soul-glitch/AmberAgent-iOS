@@ -2,7 +2,7 @@ import XCTest
 @testable import AmberMac
 
 @MainActor final class DesktopBackupTests: XCTestCase {
-    private final class Storage: DesktopConversationStorage {
+    @MainActor private final class Storage: DesktopConversationStorage {
         let memory: DesktopMemoryConversationStorage
         var saves = 0
         var failAtSave: Int?

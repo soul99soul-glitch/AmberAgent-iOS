@@ -1,7 +1,7 @@
 import Foundation
 @preconcurrency import Shared
 
-@MainActor final class DesktopKMPConversationStorage: DesktopConversationStorage {
+actor DesktopKMPConversationStorage: DesktopConversationStorage {
     private let repository: DesktopConversationRepository
     private let interactionSidecar: DesktopMessageInteractionSidecarStore
 
@@ -32,8 +32,10 @@ import Foundation
 
     func save(_ conversation: DesktopConversation) async throws -> DesktopConversation {
         try interactionSidecar.record(conversation: conversation)
+        var projection = conversation
+        projection.canonicalJSON = nil
         let saved = try DesktopJSON.decode(DesktopConversation.self,
-            from: await repository.save(json: DesktopJSON.encode(conversation)))
+            from: await repository.saveProjection(json: DesktopJSON.encode(projection), recoveryDocument: conversation.canonicalJSON))
         return interactionSidecar.hydrate(saved)
     }
 

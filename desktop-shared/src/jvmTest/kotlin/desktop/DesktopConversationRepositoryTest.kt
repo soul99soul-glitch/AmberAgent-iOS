@@ -164,7 +164,14 @@ class DesktopConversationRepositoryTest {
             val original = canonicalConversationFixture()
             val repository = DesktopConversationRepository(directory.path)
             val normalized = repository.normalizeImport(JsonInstant.encodeToString(original))
-            repository.save(normalized)
+            val importEnvelope = Json.decodeFromString<DesktopConversation>(normalized)
+            val compactInput = Json.encodeToString(importEnvelope.copy(canonicalJSON = null))
+            val firstSave = Json.decodeFromString<DesktopConversation>(
+                repository.saveProjection(compactInput, importEnvelope.canonicalJSON))
+            assertEquals(original, JsonInstant.decodeFromString<Conversation>(firstSave.canonicalJSON!!))
+            val nextSave = Json.decodeFromString<DesktopConversation>(
+                repository.saveProjection(compactInput, importEnvelope.canonicalJSON))
+            assertEquals(null, nextSave.canonicalJSON)
             val loaded = DesktopConversationRepository(directory.path).load(original.id.toString())!!
             val envelope = Json.decodeFromString<DesktopConversation>(loaded)
             assertEquals(original, JsonInstant.decodeFromString<Conversation>(envelope.canonicalJSON!!))

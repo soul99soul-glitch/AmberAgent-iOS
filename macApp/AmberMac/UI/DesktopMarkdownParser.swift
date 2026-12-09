@@ -651,70 +651,78 @@ extension DesktopMessage {
 }
 
 extension DesktopToolCall {
-    private static func mayContainMarkdownMedia(_ text: String) -> Bool {
-        text.utf8.contains(0x5B) && text.utf8.contains(0x28)
-    }
-
-    /// Combines explicit tool media images with any Markdown images or JSON `images` arrays in `output`.
-    var resolvedImages: [DesktopMessageImage] {
-        var result: [DesktopMessageImage] = []
-        var seen = Set<String>()
-        func add(_ image: DesktopMessageImage) {
-            guard !image.url.isEmpty, seen.insert(image.url).inserted else { return }
-            result.append(image)
-        }
-        for image in images { add(image) }
-        guard !output.isEmpty else { return result }
-
-        if Self.mayContainMarkdownMedia(output) {
-            for block in DesktopMarkdownParser.parse(output) {
-                if case .images(let imgs) = block {
-                    for img in imgs { add(img) }
-                }
-            }
-        }
-        if output.contains("\"images\""),
-           let data = output.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let rawImages = json["images"] as? [Any] {
-            for item in rawImages {
-                if let str = item as? String {
-                    add(DesktopMessageImage(url: str))
-                } else if let dict = item as? [String: Any], let url = dict["url"] as? String {
-                    add(DesktopMessageImage(
-                        url: url,
-                        name: dict["name"] as? String,
-                        title: dict["title"] as? String,
-                        sourceURL: dict["sourceURL"] as? String ?? dict["source_url"] as? String
-                    ))
-                }
-            }
-        }
-        return result
-    }
-
-    var resolvedVideos: [DesktopVideoMedia] {
-        var result = videos
-        guard !output.isEmpty, Self.mayContainMarkdownMedia(output) else { return result }
-        var seen = Set(result.map(\.url))
-        for block in DesktopMarkdownParser.parse(output) {
-            if case .video(let video) = block, seen.insert(video.url).inserted {
-                result.append(video)
-            }
-        }
-        return result
-    }
-
-    var resolvedAudios: [DesktopAudioMedia] {
-        var result = audios
-        guard !output.isEmpty, Self.mayContainMarkdownMedia(output) else { return result }
-        var seen = Set(result.map(\.url))
-        for block in DesktopMarkdownParser.parse(output) {
-            if case .audio(let audio) = block, seen.insert(audio.url).inserted {
-                result.append(audio)
-            }
-        }
-        return result
-    }
+    var resolvedImages: [DesktopMessageImage] { DesktopToolPresentationCache.shared.entry(for: self).images }
+    var resolvedVideos: [DesktopVideoMedia] { DesktopToolPresentationCache.shared.entry(for: self).videos }
+    var resolvedAudios: [DesktopAudioMedia] { DesktopToolPresentationCache.shared.entry(for: self).audios }
 }
 
+final class DesktopToolPresentationCache: @unchecked Sendable {
+    static let shared = DesktopToolPresentationCache()
+    private let entries = NSCache<NSString, Entry>()
+
+    private init() {
+        entries.countLimit = 128
+        entries.totalCostLimit = 1_500_000
+    }
+
+    func entry(for tool: DesktopToolCall) -> Entry {
+        let key = tool.id as NSString
+        let outputBytes = tool.output.utf8.count
+        // Equal-length streaming replacements and late explicit attachments must invalidate too.
+        if let entry = entries.object(forKey: key), entry.outputBytes == outputBytes, entry.tool == tool { return entry }
+        let entry = Entry(tool: tool, outputBytes: outputBytes)
+        let cost = outputBytes + tool.input.utf8.count
+            + tool.images.reduce(0) { $0 + $1.url.utf8.count }
+            + tool.videos.reduce(0) { $0 + $1.url.utf8.count }
+            + tool.audios.reduce(0) { $0 + $1.url.utf8.count }
+        if cost <= 1_500_000 { entries.setObject(entry, forKey: key, cost: max(cost, 256)) }
+        return entry
+    }
+
+    final class Entry {
+        let tool: DesktopToolCall
+        let outputBytes: Int
+        let images: [DesktopMessageImage]
+        let videos: [DesktopVideoMedia]
+        let audios: [DesktopAudioMedia]
+        let screenshot: CrossDeviceToolNames.ScreenshotPreview?
+        let returns: [DesktopPixelAgent.ReturnItem]
+
+        init(tool: DesktopToolCall, outputBytes: Int) {
+            self.tool = tool
+            self.outputBytes = outputBytes
+            screenshot = CrossDeviceToolNames.processScreenshot(tool.name, output: tool.output)
+            returns = DesktopPixelAgent.decodeReturnItems(tool)
+            var images: [DesktopMessageImage] = [], videos = tool.videos, audios = tool.audios
+            var imageURLs = Set<String>(), videoURLs = Set(videos.map(\.url)), audioURLs = Set(audios.map(\.url))
+            func addImage(_ image: DesktopMessageImage) {
+                if !image.url.isEmpty, imageURLs.insert(image.url).inserted { images.append(image) }
+            }
+            for image in tool.images { addImage(image) }
+            if tool.output.utf8.contains(0x5B) && tool.output.utf8.contains(0x28) {
+                for block in DesktopMarkdownParser.parse(tool.output) {
+                    switch block {
+                    case .images(let items): for image in items { addImage(image) }
+                    case .video(let item) where videoURLs.insert(item.url).inserted: videos.append(item)
+                    case .audio(let item) where audioURLs.insert(item.url).inserted: audios.append(item)
+                    default: break
+                    }
+                }
+            }
+            if tool.output.contains("\"images\""),
+               let json = try? JSONSerialization.jsonObject(with: Data(tool.output.utf8)) as? [String: Any],
+               let values = json["images"] as? [Any] {
+                for value in values {
+                    if let url = value as? String { addImage(DesktopMessageImage(url: url)) }
+                    else if let fields = value as? [String: Any], let url = fields["url"] as? String {
+                        addImage(DesktopMessageImage(url: url, name: fields["name"] as? String,
+                            title: fields["title"] as? String, sourceURL: fields["sourceURL"] as? String ?? fields["source_url"] as? String))
+                    }
+                }
+            }
+            self.images = images
+            self.videos = videos
+            self.audios = audios
+        }
+    }
+}

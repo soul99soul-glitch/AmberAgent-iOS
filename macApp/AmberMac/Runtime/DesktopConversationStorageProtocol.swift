@@ -4,7 +4,7 @@ enum DesktopConversationDeletionError: Error {
     case interactionCleanupFailed
 }
 
-@MainActor protocol DesktopConversationStorage {
+protocol DesktopConversationStorage: Sendable {
     func loadAll() async throws -> [DesktopConversation]
     func listSummaries() async throws -> [DesktopConversationSummary]
     func search(_ query: String) async throws -> [DesktopConversationSearchResult]

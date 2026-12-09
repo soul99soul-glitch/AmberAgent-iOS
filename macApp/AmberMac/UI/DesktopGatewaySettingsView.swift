@@ -15,6 +15,7 @@ struct DesktopGatewaySettingsView: View {
     @State private var importingAPNs = false
     @State private var credentialError: String?
     @State private var removingCredential: CredentialKind?
+    @State private var windowVisible = false
 
     var body: some View {
         Group {
@@ -27,7 +28,12 @@ struct DesktopGatewaySettingsView: View {
                 }
             }
         }
-        .onAppear { gateway.startPolling() }
+        .background { DesktopWindowVisibility { visible, _ in
+            if windowVisible != visible { windowVisible = visible }
+        } }
+        .onChange(of: windowVisible, initial: true) { _, visible in
+            if visible { gateway.startPolling() } else { gateway.stopPolling() }
+        }
         .onDisappear { gateway.stopPolling() }
         .sheet(item: Binding(get: { gateway.pairing.map { PairingSheetID(url: $0.url) } }, set: { if $0 == nil { gateway.cancelPairing() } })) { _ in
             DesktopGatewayPairingSheet(gateway: gateway)

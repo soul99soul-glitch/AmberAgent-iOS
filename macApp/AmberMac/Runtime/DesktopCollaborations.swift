@@ -660,6 +660,7 @@ private actor DesktopCollaborationStore {
 
     private func awaitAttempt(_ generation: DesktopGeneration, runID: UUID, childID: UUID,
         executionID: UUID, deadline: ContinuousClock.Instant) async -> (DesktopProviderEvent?, Bool) {
+        generation.spaceIntermediateSignals(by: .milliseconds(80))
         let watchdog = Task { [weak self] in
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             self?.timedOut.insert(executionID)

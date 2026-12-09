@@ -56,7 +56,7 @@ struct AmberMacApp: App {
                     .disabled(workspace.isLoading)
                 Button("导出当前会话…") { DesktopFileActions.exportConversation(workspace) }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
-                    .disabled(workspace.selectedConversation == nil)
+                    .disabled(!workspace.hasSelectedConversation)
             }
             CommandGroup(after: .textEditing) {
                 Button("命令面板…") { commandPaletteRequest += 1 }
@@ -64,7 +64,7 @@ struct AmberMacApp: App {
                 Divider()
                 Button("在会话中查找") { findRequest += 1 }
                     .keyboardShortcut("f", modifiers: .command)
-                    .disabled(workspace.selectedConversation?.messages.isEmpty != false)
+                    .disabled(!workspace.selectedConversationHasMessages)
                 Button("搜索会话") { searchRequest += 1 }
                     .keyboardShortcut("f", modifiers: [.command, .shift])
             }

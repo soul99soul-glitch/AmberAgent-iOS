@@ -12,6 +12,7 @@ private final class DesktopTranscriptScrollBox {
     var followsBottom = true
     var userScrolling = false
     var visibleRect = CGRect.zero
+    var geometry: DesktopScrollFollower.Geometry?
 }
 
 @MainActor
@@ -41,38 +42,68 @@ private struct DesktopTranscriptScrollPositionModifier: ViewModifier {
     }
 }
 
+private struct DesktopTranscriptRows: RandomAccessCollection {
+    typealias Element = (offset: Int, element: DesktopMessage)
+    var prefix: [Element] = []
+    var tail: Element?
+
+    var startIndex: Int { 0 }
+    var endIndex: Int { prefix.count + (tail == nil ? 0 : 1) }
+    subscript(index: Int) -> Element { index == prefix.count ? tail! : prefix[index] }
+}
+
 @MainActor
 private final class DesktopVisibleRowsCache {
-    private var messages: [DesktopMessage]?
+    private var owner: UUID?
+    private var revision: UInt64?
     private var hidesToolCalls: Bool?
     private var activeOwnedGroups: [[UUID]]?
     private var activeVoiceCallID: String?
-    private var cached: [(offset: Int, element: DesktopMessage)] = []
+    private var cached = DesktopTranscriptRows()
+    private var voiceEntries: [String: [DesktopVoiceCallTranscriptEntry]] = [:]
 
     func rows(
+        owner: UUID,
         messages: [DesktopMessage],
+        revision: UInt64,
+        tailChange: DesktopWorkspace.TranscriptTailChange?,
         hidesToolCalls: Bool,
         activeOwnedGroups: [[UUID]],
         activeVoiceCallID: String?
-    ) -> [(offset: Int, element: DesktopMessage)] {
-        if self.messages == messages,
-           self.hidesToolCalls == hidesToolCalls,
-           self.activeOwnedGroups == activeOwnedGroups,
-           self.activeVoiceCallID == activeVoiceCallID {
-            return cached
+    ) -> DesktopTranscriptRows {
+        if self.owner == owner, self.hidesToolCalls == hidesToolCalls,
+           self.activeOwnedGroups == activeOwnedGroups, self.activeVoiceCallID == activeVoiceCallID {
+            if self.revision == revision { return cached }
+            if let previous = self.revision, let change = tailChange, change.sinceRevision <= previous,
+               let tail = messages.last, let lastRow = cached.tail,
+               tail.id == change.messageID, lastRow.element.id == tail.id, lastRow.offset == messages.count - 1 {
+                var row = tail
+                if hidesToolCalls {
+                    row.tools = []
+                    row.parts.removeAll { $0.kind == .tool }
+                }
+                cached.tail = (lastRow.offset, row)
+                self.revision = revision
+                return cached
+            }
         }
-        let projected = DesktopTranscriptTurnGrouping.projectRows(
-            messages: messages,
-            hidesToolCalls: hidesToolCalls,
-            activeOwnedGroups: activeOwnedGroups,
-            activeVoiceCallID: activeVoiceCallID
-        )
-        self.messages = messages
+        let projected = DesktopTranscriptTurnGrouping.projectRows(messages: messages, hidesToolCalls: hidesToolCalls,
+            activeOwnedGroups: activeOwnedGroups, activeVoiceCallID: activeVoiceCallID)
+        self.owner = owner
+        self.revision = revision
         self.hidesToolCalls = hidesToolCalls
         self.activeOwnedGroups = activeOwnedGroups
         self.activeVoiceCallID = activeVoiceCallID
-        self.cached = projected
-        return projected
+        cached = DesktopTranscriptRows(prefix: Array(projected.dropLast()), tail: projected.last)
+        voiceEntries.removeAll(keepingCapacity: true)
+        return cached
+    }
+
+    func entries(for callID: String, in messages: [DesktopMessage]) -> [DesktopVoiceCallTranscriptEntry] {
+        if let entries = voiceEntries[callID] { return entries }
+        let entries = DesktopVoiceCallCardModel.transcriptEntries(forCallID: callID, in: messages)
+        voiceEntries[callID] = entries
+        return entries
     }
 }
 
@@ -82,6 +113,8 @@ struct DesktopTranscript: View {
     let focusRequest: DesktopTranscriptFocus?
     var findRequest = 0
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.desktopWindowVisible) private var windowVisible
+    @Environment(\.desktopWindowRefreshRate) private var refreshRate
     @State private var editingMessage: MessageEditDraft?
     @State private var findPresented = false
     @State private var findQuery = ""
@@ -175,10 +208,7 @@ struct DesktopTranscript: View {
                         } else if let voiceCallSummary = message.voiceCallSummary {
                             DesktopVoiceCallSummaryCard(
                                 summary: voiceCallSummary,
-                                transcriptEntries: DesktopVoiceCallCardModel.transcriptEntries(
-                                    forCallID: voiceCallSummary.callID,
-                                    in: conversation.messages
-                                ),
+                                transcriptEntries: visibleRowsCache.entries(for: voiceCallSummary.callID, in: conversation.messages),
                                 userDisplayName: workspace.settings.userDisplayName,
                                 assistantDisplayName: resolvedAssistantName,
                                 highlighted: highlighted,
@@ -284,9 +314,12 @@ struct DesktopTranscript: View {
                 let nextNearBottom = value.bottom - value.offset < 80
                 if nearBottom != nextNearBottom { nearBottom = nextNearBottom }
                 if scrollBox.userScrolling { scrollBox.followsBottom = nextNearBottom && workspace.settings.automaticallyFollowGeneration }
-                follower.update(target: value.bottom, actual: value.offset,
-                    following: scrollBox.followsBottom && workspace.settings.automaticallyFollowGeneration && !scrollBox.userScrolling,
-                    streaming: workspace.isSelectedConversationGenerating) { scrollPositionController.scroll(toY: $0) }
+                scrollBox.geometry = value
+                updateFollower(value)
+            }
+            .onChange(of: windowVisible) { _, visible in
+                if !visible { follower.stop() }
+                else if let geometry = scrollBox.geometry { updateFollower(geometry) }
             }
             .onScrollGeometryChange(for: Int.self) { geometry in
                 DesktopLiveRows.contentWidth(
@@ -365,15 +398,12 @@ struct DesktopTranscript: View {
             findFocused = true
         }
         .onChange(of: findQuery) { updateFind() }
-        .onDisappear { workspace.transcriptIsUserScrolling = false }
+        .onDisappear { workspace.transcriptIsUserScrolling = false; follower.stop() }
         .accessibilityIdentifier("conversation-transcript")
         .sheet(item: $selectedVoiceCallSheet) { item in
             DesktopVoiceCallDetailSheet(
                 summary: item.summary,
-                entries: DesktopVoiceCallCardModel.transcriptEntries(
-                    forCallID: item.summary.callID,
-                    in: conversation.messages
-                ),
+                entries: visibleRowsCache.entries(for: item.summary.callID, in: conversation.messages),
                 userDisplayName: workspace.settings.userDisplayName,
                 assistantDisplayName: item.assistantDisplayName
             )
@@ -459,13 +489,24 @@ struct DesktopTranscript: View {
 
     /// Rows keep their index in `conversation.messages`; multi-step assistant tool rounds coalesce into one row
     /// so progress updates in-place instead of emitting a separate row or card per tool round.
-    private var visibleRows: [(offset: Int, element: DesktopMessage)] {
+    private var visibleRows: DesktopTranscriptRows {
         visibleRowsCache.rows(
+            owner: conversation.id,
             messages: conversation.messages,
+            revision: workspace.transcriptRevision,
+            tailChange: workspace.transcriptTailChange,
             hidesToolCalls: workspace.settings.hidesToolCalls,
             activeOwnedGroups: workspace.activeOwnedMessageGroups(in: conversation.id),
             activeVoiceCallID: workspace.voiceCall.isActive ? workspace.voiceCall.activeCallID : nil
         )
+    }
+
+    private func updateFollower(_ geometry: DesktopScrollFollower.Geometry) {
+        follower.update(target: geometry.bottom, actual: geometry.offset,
+            following: windowVisible && scrollBox.followsBottom && workspace.settings.automaticallyFollowGeneration && !scrollBox.userScrolling,
+            streaming: workspace.isSelectedConversationGenerating, refreshRate: refreshRate) {
+                scrollPositionController.scroll(toY: $0)
+            }
     }
 
     /// Re-picks the live rows only once the viewport nears the edge of the current window, so scrolling within it
@@ -815,12 +856,13 @@ private struct DesktopMessageRow: View, Equatable {
                    ) {
                     DesktopTurnToolProgressBar(
                         progress: progress,
-                        conversationID: conversationID, collaborations: collaborations,
+                        conversationID: conversationID, messageID: message.id, collaborations: collaborations,
                         expanded: Binding(
                             get: { reasoningExpansion[tool: message.id, "__turn_progress__"] },
                             set: { reasoningExpansion[tool: message.id, "__turn_progress__"] = $0 }
                         )
                     )
+                    .equatable()
                 }
                 ForEach(Array(orderedBlocks.enumerated()), id: \.offset) { blockIndex, block in
                     assistantBlockView(block, blockIndex: blockIndex)
@@ -1043,7 +1085,7 @@ private struct DesktopMessageRow: View, Equatable {
                         NSPasteboard.general.setString(copyText, forType: .string)
                         copied = true
                     } else if let firstImage = message.images.first {
-                        copied = DesktopRemoteImageCache.shared.copyImageToPasteboard(from: firstImage.url)
+                        Task { copied = await DesktopRemoteImageCache.shared.copyImageToPasteboard(from: firstImage.url) }
                     }
                 } label: {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 12)).frame(width: 24, height: 24)

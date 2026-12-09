@@ -28,8 +28,6 @@ import Observation
     typealias Runner = @MainActor (DesktopScheduledTask, Date?) async -> DesktopScheduleRunRecord
 
     static let maxConcurrentRuns = 2
-    /// Even with nothing due the timer rechecks this often, so a missed system notification cannot strand a task.
-    static let maximumTimerInterval: TimeInterval = 60
     /// Event-triggered runs of one task start at least this far apart, like the interval rule's floor.
     static let minimumEventGap = TimeInterval(DesktopSchedule.minimumIntervalMinutes * 60)
 
@@ -247,8 +245,9 @@ import Observation
     private func rescheduleTimer() {
         timer?.cancel()
         guard timerEnabled, isLoaded, !isPaused else { timer = nil; return }
-        let next = tasks.compactMap { $0.enabled ? $0.nextRunAt : nil }.min { $0.timeIntervalSince($1) < 0 }
-        let delay = min(max(0, (next ?? .distantFuture).timeIntervalSince(clock())), Self.maximumTimerInterval)
+        guard let next = tasks.lazy.compactMap({ $0.enabled && $0.trigger == nil ? $0.nextRunAt : nil })
+            .min(by: { $0.timeIntervalSince($1) < 0 }) else { timer = nil; return }
+        let delay = max(0, next.timeIntervalSince(clock()))
         timer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay + 0.05))
             guard !Task.isCancelled else { return }

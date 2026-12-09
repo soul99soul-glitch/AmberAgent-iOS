@@ -14,7 +14,7 @@ import XCTest
             let run = DesktopGeneration(); runs.append(run); return run
         }
     }
-    private final class Storage: DesktopConversationStorage {
+    @MainActor private final class Storage: DesktopConversationStorage {
         var fail = false
         func loadAll() async throws -> [DesktopConversation] { [] }
         func save(_ value: DesktopConversation) async throws -> DesktopConversation {

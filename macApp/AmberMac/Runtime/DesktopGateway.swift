@@ -128,24 +128,29 @@ extension SMAppService: DesktopGatewayService {}
     }
 
     func refresh() {
-        if let frozen = frozenStatus { status = frozen } else { refreshServiceStatus() }
+        if let frozen = frozenStatus {
+            if status != frozen { status = frozen }
+        } else { refreshServiceStatus() }
         refreshFiles()
     }
 
     private func refreshServiceStatus() {
-        switch service.status {
-        case .enabled: status = paths.daemonRunning ? .running : .starting
-        case .requiresApproval: status = .needsApproval
-        case .notRegistered, .notFound: status = .off
-        @unknown default: status = .off
+        let next: Status = switch service.status {
+        case .enabled: paths.daemonRunning ? .running : .starting
+        case .requiresApproval: .needsApproval
+        case .notRegistered, .notFound: .off
+        @unknown default: .off
         }
+        if status != next { status = next }
     }
 
     private func refreshFiles() {
-        devices = DeviceStore(url: paths.devices).load()
+        let updatedDevices = DeviceStore(url: paths.devices).load()
             .sorted { $0.pairedAt.timeIntervalSince($1.pairedAt) < 0 }
+        if devices != updatedDevices { devices = updatedDevices }
         let store = CredentialStore(dir: paths.secretsDir)
-        credentials = Set(CredentialKind.allCases.filter(store.exists))
+        let updatedCredentials = Set(CredentialKind.allCases.filter(store.exists))
+        if credentials != updatedCredentials { credentials = updatedCredentials }
         if var session = pairing {
             if session.pairedDeviceName == nil,
                let fresh = devices.first(where: { !session.knownDeviceIds.contains($0.id) }) {
@@ -165,7 +170,8 @@ extension SMAppService: DesktopGatewayService {}
         guard poll == nil else { return }
         poll = Task { [weak self] in
             while !Task.isCancelled {
-                self?.refresh()
+                guard let self else { return }
+                self.refresh()
                 try? await Task.sleep(for: .seconds(1))
             }
         }

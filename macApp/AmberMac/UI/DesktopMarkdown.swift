@@ -16,6 +16,7 @@ struct DesktopCodePinning: Equatable {
 
 extension EnvironmentValues {
     @Entry var desktopCodePinning: DesktopCodePinning?
+    @Entry var desktopStreamingMarkdown = false
 }
 
 struct DesktopMarkdown: View {
@@ -32,6 +33,10 @@ struct DesktopMarkdown: View {
     @State private var cache = DesktopMarkdownCache()
 
     var body: some View {
+        content.environment(\.desktopStreamingMarkdown, streaming)
+    }
+
+    @ViewBuilder private var content: some View {
         let taskSegments = cache.taskSegments(for: text, streaming: streaming, enabled: intelligentUIEnabled)
         if !taskSegments.isEmpty {
             VStack(alignment: .leading, spacing: 18) {
@@ -233,8 +238,7 @@ private struct DesktopMarkdownBlockView: View, Equatable {
     var body: some View {
         switch block {
         case .paragraph(let text):
-            DesktopMathTextView(source: text, fontSize: fontSize)
-                .desktopStreamingText(text, active: tail)
+            DesktopMathTextView(source: text, fontSize: fontSize, streaming: tail)
                 .textSelection(.enabled)
                 .lineSpacing(fontSize * 0.5)
                 .foregroundStyle(DesktopTheme.ink)
@@ -247,7 +251,7 @@ private struct DesktopMarkdownBlockView: View, Equatable {
                 .textSelection(.enabled)
                 .padding(.top, level <= 2 ? 12 : 6)
         case .code(let text, let language):
-            DesktopCodeBlock(text: text, language: language, fontSize: fontSize, maxWidth: maxWidth)
+            DesktopCodeBlock(text: text, language: language, fontSize: fontSize, maxWidth: maxWidth, streaming: tail)
         case .math(let source):
             ScrollView(.horizontal) {
                 DesktopMathBlock(source: source, fontSize: fontSize + 3)
@@ -307,9 +311,8 @@ private struct DesktopMarkdownList: View {
                         .font(item.marker.first?.isNumber == true ? DesktopTheme.serif(size: fontSize, weight: .medium) : .system(size: fontSize + 4, weight: .bold))
                         .foregroundStyle(DesktopTheme.inkTertiary)
                         .frame(width: markerWidth, alignment: .trailing)
-                    DesktopMathTextView(source: item.text, fontSize: fontSize)
+                    DesktopMathTextView(source: item.text, fontSize: fontSize, streaming: streaming && itemIndex == items.count - 1)
                         .font(fontFamily.swiftUIFont(size: fontSize))
-                        .desktopStreamingText(item.text, active: streaming && itemIndex == items.count - 1)
                         .textSelection(.enabled)
                         .lineSpacing(fontSize * 0.45)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -331,10 +334,10 @@ private final class DesktopCodeHighlightCache {
     private var key: Key?
     private var highlighted: AttributedString?
 
-    func value(text: String, language: String, fontSize: Double, dark: Bool) -> AttributedString {
+    func value(text: String, language: String, fontSize: Double, dark: Bool, streaming: Bool) -> AttributedString {
         let next = Key(source: text, language: language, fontSize: fontSize, dark: dark)
         if key == next, let highlighted { return highlighted }
-        let value = DesktopCodeHighlights.highlight(text, language: language, fontSize: fontSize)
+        let value = DesktopCodeHighlights.highlight(text, language: language, fontSize: fontSize, streaming: streaming)
         key = next
         highlighted = value
         return value
@@ -346,8 +349,10 @@ private struct DesktopCodeBlock: View {
     let language: String
     let fontSize: Double
     var maxWidth: CGFloat = 680
+    var streaming = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.desktopCodePinning) private var pinning
+    @Environment(\.desktopStreamingMarkdown) private var streamingMarkdown
     @State private var copied = false
     @State private var highlightCache = DesktopCodeHighlightCache()
 
@@ -403,7 +408,7 @@ private struct DesktopCodeBlock: View {
                 Rectangle().fill(DesktopTheme.hairline).frame(height: 1)
             }
             let highlighted = highlightCache.value(text: text.isEmpty ? " " : text,
-                language: language, fontSize: fontSize - 2, dark: scheme == .dark)
+                language: language, fontSize: fontSize - 2, dark: scheme == .dark, streaming: streaming || streamingMarkdown)
             let codeText = Text(highlighted)
                 .lineSpacing(3.5)
                 .textSelection(.enabled)
@@ -434,6 +439,7 @@ private struct DesktopMarkdownTable: View {
     var fontFamily: DesktopMessageFontFamily = .system
     var fontSize: Double = 15
     var maxWidth: CGFloat = 680
+    var streaming = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {

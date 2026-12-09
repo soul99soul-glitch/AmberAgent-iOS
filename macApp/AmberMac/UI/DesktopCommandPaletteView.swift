@@ -71,7 +71,7 @@ struct DesktopCommandPaletteView: View {
             })
         }
 
-        let taskBadge = workspace.taskInboxProjection().badgeCount
+        let taskBadge = workspace.personalTasksBadgeCount
         all.append(PaletteItem(
             id: "nav.personal_tasks",
             category: "工作区视图",
@@ -84,7 +84,7 @@ struct DesktopCommandPaletteView: View {
             onDismiss()
         })
 
-        let notesBadge = workspace.notesWallProjection().unreadCount
+        let notesBadge = workspace.notesWallUnreadCount
         all.append(PaletteItem(
             id: "nav.notes_wall",
             category: "工作区视图",

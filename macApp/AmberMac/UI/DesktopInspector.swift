@@ -14,7 +14,7 @@ struct DesktopInspector: View {
 
     private enum Section: String, CaseIterable { case context, shelf, files, tasks }
 
-    private var conversation: DesktopConversation? { workspace.selectedConversation }
+    @State private var context: DesktopWorkspace.ContextPresentation?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -154,6 +154,9 @@ struct DesktopInspector: View {
             .scrollIndicators(.automatic)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .task(id: workspace.contextPresentationKey) {
+            context = workspace.contextPresentationKey.flatMap(workspace.contextPresentation(for:))
+        }
     }
 
     private func floatingIsland<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -273,17 +276,14 @@ struct DesktopInspector: View {
     // MARK: Badges
 
     private var contextBadge: String? {
-        guard let conversation else { return nil }
-        let prepared = workspace.insights.prepare(messages: conversation.messages, conversationID: conversation.id)
-        let extraText = workspace.settings.systemPrompt + workspace.draft
-            + workspace.pendingAttachments.map(\.text).joined()
-        let tokens = DesktopConversationInsights.estimatedTokens(prepared, extraText: extraText)
+        guard workspace.hasSelectedConversation else { return nil }
+        let tokens = (context?.owner == workspace.selectedID ? context?.historyTokens ?? 0 : 0) + workspace.contextInputTokens
         return tokens >= 1_000 ? String(format: "%.1fk", Double(tokens) / 1_000) : "\(tokens)"
     }
 
     private var shelfCount: Int? {
-        guard let conversation else { return nil }
-        let count = workspace.artifactShelf.pins(for: conversation.id).count
+        guard let owner = workspace.selectedID, workspace.hasSelectedConversation else { return nil }
+        let count = workspace.artifactShelf.pins(for: owner).count
         return count == 0 ? nil : count
     }
 

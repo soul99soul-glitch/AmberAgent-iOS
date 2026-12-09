@@ -7,6 +7,8 @@ import SwiftUI
 /// a calm center node with two delicate partial concentric arcs that softly breathe while thinking.
 /// Replaces the overused `sparkles` (✨) cliché.
 struct DesktopReasoningGlyph: View {
+    @Environment(\.desktopWindowVisible) private var windowVisible
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var thinking = false
     @State private var breathing = false
 
@@ -35,9 +37,11 @@ struct DesktopReasoningGlyph: View {
         .frame(width: 13, height: 13)
         .scaleEffect(thinking && breathing ? 0.90 : 1.0)
         .opacity(thinking && breathing ? 0.45 : 0.92)
-        .animation(thinking ? .easeInOut(duration: 1.35).repeatForever(autoreverses: true) : .default, value: breathing)
-        .onAppear { if thinking { breathing = true } }
-        .onChange(of: thinking) { _, active in breathing = active }
+        .onChange(of: thinking && windowVisible && !reduceMotion, initial: true) { _, active in
+            withAnimation(active ? .easeInOut(duration: 1.35).repeatForever(autoreverses: true) : nil) {
+                breathing = active
+            }
+        }
         .accessibilityHidden(true)
     }
 }

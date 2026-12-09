@@ -656,6 +656,30 @@ struct DesktopTaskInboxProjection: Equatable, Sendable {
 }
 
 enum DesktopTaskInboxBuilder {
+    static func badgeCount(todoState: DesktopPersonalTodoState, agentTasks: [DesktopAgentTask],
+        collaborations: [DesktopCollaborationRun]) -> Int {
+        func isActive(_ id: String) -> Bool {
+            !todoState.dismissedExternalIds.contains(id) && !todoState.completedExternalIds.contains(id)
+        }
+        return todoState.items.count { !$0.isDoneBucket && $0.kind != .suggested && !isPlaceholderTitle($0.title) }
+            + agentTasks.count {
+                $0.status != .cancelled && $0.status != .completed
+                    && isActive(DesktopPersonalTodoStore.localTaskExternalId($0.id))
+                    && !isPlaceholderTitle(localTitle($0.title))
+            }
+            + collaborations.count {
+                $0.status != .cancelled && $0.status != .completed && $0.status != .partial
+                    && isActive(DesktopPersonalTodoStore.collaborationExternalId($0.id))
+                    && !isPlaceholderTitle(DesktopPersonalTodoStore.sanitizeSingleLine($0.objective, maxLength: 96))
+            }
+    }
+
+    private static func localTitle(_ raw: String) -> String {
+        let title = raw.replacingOccurrences(
+            of: #"^<current_time>[^<\n]+</current_time>\s*"#, with: "", options: .regularExpression
+        )
+        return DesktopPersonalTodoStore.sanitizeSingleLine(title, maxLength: 96)
+    }
     private static let placeholderTitles: Set<String> = [
         "生成回复", "generate reply", "generating reply", "generation", "reply", "工具任务",
     ]
@@ -807,10 +831,7 @@ enum DesktopTaskInboxBuilder {
             let extId = DesktopPersonalTodoStore.localTaskExternalId(task.id)
             if todoState.dismissedExternalIds.contains(extId) { continue }
             if task.status == .cancelled { continue }
-            let title = task.title.replacingOccurrences(
-                of: #"^<current_time>[^<\n]+</current_time>\s*"#, with: "", options: .regularExpression
-            )
-            let cleanTitle = DesktopPersonalTodoStore.sanitizeSingleLine(title, maxLength: 96)
+            let cleanTitle = localTitle(task.title)
             if isPlaceholderTitle(cleanTitle) { continue }
 
             let isRunning = task.status == .running

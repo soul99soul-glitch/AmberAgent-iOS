@@ -73,7 +73,7 @@ extension DesktopWorkspace {
         let savedAttachments = selectedID == id ? pendingAttachments : attachments[id]
         let savedQueue = instructionQueue.filter { $0.conversationID == id }
         summaries.removeAll { $0.id == id }
-        conversations.removeAll { $0.id == id }
+        removeLoadedConversation(id)
         drafts[id] = nil
         attachments[id] = nil
         attachmentDraftAnchors[id] = nil
@@ -95,6 +95,7 @@ extension DesktopWorkspace {
                 catch DesktopConversationDeletionError.interactionCleanupFailed { cleanupFailed = true }
                 self.unsavedConversationIDs.remove(id)
                 self.unsavedMetadataIDs.remove(id)
+                self.durableConversationIDs.remove(id)
                 self.conversationErrors[id] = nil
                 self.fileErrors[id] = nil
                 self.fileReadFailures.remove(id)
@@ -116,7 +117,7 @@ extension DesktopWorkspace {
                 } catch {
                     self.recordError("无法恢复专职 Bot 设置。请检查磁盘或文件权限。", owner: self.selectedID)
                 }
-                if let recoverable { self.conversations.append(recoverable) }
+                if let recoverable { self.insertLoadedConversation(recoverable) }
                 self.summaries = DesktopConversationSummary.ordered(self.summaries + [summary])
                 self.refreshSidebar()
                 self.drafts[id] = savedDraft
@@ -149,10 +150,18 @@ extension DesktopWorkspace {
         persistMetadata(summary)
     }
 
-    func persist(_ value: DesktopConversation) {
+    func persist(_ value: DesktopConversation, streamingCheckpoint: Bool = false) {
+        if streamingCheckpoint {
+            guard lastStreamingCheckpoints[value.id] != value else { return }
+            lastStreamingCheckpoints[value.id] = value
+        } else {
+            lastStreamingCheckpoints[value.id] = nil
+        }
+        noteConversationHistory(value, edited: !streamingCheckpoint)
         updateSummary(value)
         enqueue(ownerID: value.id) {
             let saved = try await self.storage.save(value)
+            self.durableConversationIDs.insert(value.id)
             guard let index = self.conversations.firstIndex(where: { $0.id == value.id }) else { return }
             // Keep first-match semantics from the old linear searches without paying O(N²)
             // when a long conversation is checkpointed during streaming.
@@ -169,27 +178,30 @@ extension DesktopWorkspace {
             let durableIDs = Set(savedByID.keys)
             self.instructionQueue.removeAll { $0.conversationID == value.id && durableIDs.contains($0.id) }
             // The saved full document is the next base; newer visible messages remain owned by their run.
-            self.conversations[index].canonicalJSON = saved.canonicalJSON
+            if let canonical = saved.canonicalJSON { self.conversations[index].canonicalJSON = canonical }
             for messageIndex in self.conversations[index].messages.indices {
                 let current = self.conversations[index].messages[messageIndex]
                 guard let previous = previousByID[current.id], current == previous,
                       let actual = savedByID[current.id] else { continue }
-                self.conversations[index].messages[messageIndex].canonicalJSON = actual.canonicalJSON
-                self.conversations[index].messages[messageIndex].unsupportedPartCount = actual.unsupportedPartCount
-                self.conversations[index].messages[messageIndex].variantIDs = actual.variantIDs
-                self.conversations[index].messages[messageIndex].editableTextPartIndex = actual.editableTextPartIndex
-                self.conversations[index].messages[messageIndex].editableText = actual.editableText
-                self.conversations[index].messages[messageIndex].estimatedTokens = actual.estimatedTokens
-                self.conversations[index].messages[messageIndex].images = actual.images
-                self.conversations[index].messages[messageIndex].videos = actual.videos
-                self.conversations[index].messages[messageIndex].audios = actual.audios
-                self.conversations[index].messages[messageIndex].tools = actual.tools
-                self.conversations[index].messages[messageIndex].parts = actual.parts
+                var reconciled = current
+                reconciled.canonicalJSON = actual.canonicalJSON
+                reconciled.unsupportedPartCount = actual.unsupportedPartCount
+                reconciled.variantIDs = actual.variantIDs
+                reconciled.editableTextPartIndex = actual.editableTextPartIndex
+                reconciled.editableText = actual.editableText
+                reconciled.estimatedTokens = actual.estimatedTokens
+                reconciled.images = actual.images
+                reconciled.videos = actual.videos
+                reconciled.audios = actual.audios
+                reconciled.tools = actual.tools
+                reconciled.parts = actual.parts
+                if current != reconciled { self.conversations[index].messages[messageIndex] = reconciled }
             }
         }
     }
 
     func persistMetadata(_ value: DesktopConversation) {
+        noteConversationHistory(value)
         updateSummary(value)
         persistMetadata(DesktopConversationSummary(value))
     }
@@ -203,8 +215,15 @@ extension DesktopWorkspace {
 
     func enqueue(ownerID: UUID? = nil, kind: WriteKind = .messages,
         _ action: @escaping @MainActor () async throws -> Void) {
+        if let ownerID { pendingConversationWrites[ownerID, default: 0] += 1 }
         let previous = persistence
         persistence = Task { [weak self] in
+            defer {
+                if let self, let ownerID, let count = pendingConversationWrites[ownerID] {
+                    pendingConversationWrites[ownerID] = count > 1 ? count - 1 : nil
+                    evictInactiveConversations()
+                }
+            }
             await previous?.value
             do {
                 try await action()
@@ -222,6 +241,7 @@ extension DesktopWorkspace {
                     if kind == .metadata { self?.unsavedMetadataIDs.insert(ownerID) }
                     else {
                         self?.unsavedConversationIDs.insert(ownerID)
+                        self?.lastStreamingCheckpoints[ownerID] = nil
                         if let self {
                             let submitted = Set(conversations.first(where: { $0.id == ownerID })?.messages.map(\.id) ?? [])
                             for index in instructionQueue.indices where instructionQueue[index].conversationID == ownerID

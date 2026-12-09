@@ -346,12 +346,12 @@ extension DesktopPluginStore {
         var result: Result<(Data, Int), Error>?
     }
 
-    func performSynchronousHTTPRequest(request: URLRequest, host: String) throws -> String {
-        let transport = self.httpTransport
+    nonisolated static func performSynchronousHTTPRequest(request: URLRequest, host: String,
+        transport: any DesktopPluginHTTPTransport) throws -> String {
         let box = SandboxHTTPBox()
         let semaphore = DispatchSemaphore(value: 0)
         let capturedRequest = request
-        Task.detached {
+        let work = Task.detached {
             do {
                 let response = try await transport.send(request: capturedRequest)
                 box.result = .success(response)
@@ -361,6 +361,7 @@ extension DesktopPluginStore {
             semaphore.signal()
         }
         if semaphore.wait(timeout: .now() + 22) == .timedOut {
+            work.cancel()
             throw DesktopRuntimeError.message("外部请求超时（20 秒）：\(host)")
         }
         switch box.result {

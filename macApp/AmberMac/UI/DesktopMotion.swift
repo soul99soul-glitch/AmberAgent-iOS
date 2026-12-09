@@ -7,12 +7,14 @@ struct DesktopAmberMark: View {
     let size: CGFloat
     @Binding var taps: Int
     var breathes = false
+    @Environment(\.desktopWindowVisible) private var windowVisible
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var glow = false
     @State private var drop = false
     @State private var wobble = false
     @State private var lastTap = Date.distantPast
 
-    var body: some View {
+    private var mark: some View {
         Group {
             if let nsImage = NSImage(named: "AmberMark") {
                 Image(nsImage: nsImage).resizable().interpolation(.high)
@@ -22,7 +24,29 @@ struct DesktopAmberMark: View {
                 DesktopAmberEmblem(size: size)
             }
         }
-        .shadow(color: DesktopTheme.honey.opacity(breathes && glow ? 0.85 : 0.25), radius: breathes ? size * 0.35 : size * 0.14, y: size * 0.05)
+    }
+
+    var body: some View {
+        Group {
+            if breathes {
+                mark.background {
+                    Canvas { context, bounds in
+                        guard let symbol = context.resolveSymbol(id: 0) else { return }
+                        context.addFilter(.shadow(color: DesktopTheme.honey, radius: size * 0.35, y: size * 0.05,
+                            options: .shadowOnly))
+                        context.draw(symbol, at: CGPoint(x: bounds.width / 2, y: bounds.height / 2))
+                    } symbols: {
+                        mark.tag(0)
+                    }
+                    .frame(width: size * 4, height: size * 4)
+                    .drawingGroup()
+                    .opacity(glow ? 0.85 : 0.25)
+                    .allowsHitTesting(false)
+                }
+            } else {
+                mark.shadow(color: DesktopTheme.honey.opacity(0.25), radius: size * 0.14, y: size * 0.05)
+            }
+        }
         .rotationEffect(.degrees(wobble ? -8 : 0), anchor: .bottom)
             .overlay(alignment: .bottom) {
                 Circle()
@@ -33,9 +57,10 @@ struct DesktopAmberMark: View {
                     .opacity(drop ? 1 : 0)
                     .allowsHitTesting(false)
             }
-            .onAppear {
-                guard breathes else { return }
-                withAnimation(.easeInOut(duration: 2.4).repeatForever(autoreverses: true)) { glow = true }
+            .onChange(of: breathes && windowVisible && !reduceMotion, initial: true) { _, active in
+                withAnimation(active ? .easeInOut(duration: 2.4).repeatForever(autoreverses: true) : nil) {
+                    glow = active
+                }
             }
             .onTapGesture {
                 taps = Date().timeIntervalSince(lastTap) < 0.6 ? taps + 1 : 1
@@ -70,13 +95,14 @@ struct DesktopRiseIn: ViewModifier {
 
 /// While a reply streams in, a soft Claude Desktop warm-gray shimmer travels along its leading edge.
 struct DesktopStreamingEdge: ViewModifier {
+    @Environment(\.desktopWindowVisible) private var windowVisible
     let active: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content.overlay(alignment: .leading) {
             if active {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { context in
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion || !windowVisible)) { context in
                     let t = context.date.timeIntervalSinceReferenceDate
                     let phase: CGFloat = reduceMotion ? 0.5 : CGFloat(0.5 * (1.0 - cos(t * .pi / 1.6)))
                     GeometryReader { proxy in
@@ -287,7 +313,18 @@ struct DesktopStreamingFade: TextRenderer, Animatable {
         let tail = max(1, total - settled)
         var index = 0
         for line in layout {
+            let count = line.reduce(0) { $0 + $1.count }
+            if count <= settled - index {
+                context.draw(line)
+                index += count
+                continue
+            }
             for run in line {
+                if run.count <= settled - index {
+                    context.draw(run)
+                    index += run.count
+                    continue
+                }
                 for glyph in run {
                     let position = index
                     index += 1
@@ -308,6 +345,8 @@ struct DesktopStreamingFade: TextRenderer, Animatable {
 struct DesktopStreamingTextModifier: ViewModifier {
     let text: String
     let active: Bool
+    let visibleCount: Int
+    @State private var shownVisibleCount = 0
     @State private var settled = 0
     @State private var progress = 1.0
     @State private var shown = ""
@@ -322,42 +361,27 @@ struct DesktopStreamingTextModifier: ViewModifier {
         }
         .onChange(of: text, initial: true) { old, new in
             guard active, new.count > shown.count, new.hasPrefix(shown) else {
-                shown = new; settled = active ? Self.visibleCount(new) : 0; progress = 1; return
+                shown = new; shownVisibleCount = visibleCount; settled = active ? visibleCount : 0; progress = 1; return
             }
             // Boundary in rendered characters (markdown markers removed, a formula draws as one image).
-            settled = Self.visibleCount(shown)
+            settled = shownVisibleCount
             shown = new
+            shownVisibleCount = visibleCount
             progress = 0
             withAnimation(.easeOut(duration: 0.35)) { progress = 1 }
         }
     }
 }
 
-extension DesktopStreamingTextModifier {
-    @MainActor static func visibleCount(_ source: String) -> Int {
-        DesktopMathTokenizer.inline(source).reduce(0) { count, segment in
-            switch segment {
-            case .text(let value): count + DesktopMarkdownInline.parse(value).characters.filter { !$0.isNewline }.count
-            case .formula: count + 1
-            }
-        }
-    }
-}
-
-extension View {
-    func desktopStreamingText(_ text: String, active: Bool) -> some View {
-        modifier(DesktopStreamingTextModifier(text: text, active: active))
-    }
-}
-
 /// Claude Desktop style soft warm-gray shimmer across active thinking/status labels:
 /// a gentle luminance wave that never glares or changes color saturation.
 struct DesktopSoftShimmer: ViewModifier {
+    @Environment(\.desktopWindowVisible) private var windowVisible
     let active: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
-        if active && !reduceMotion {
+        if active && !reduceMotion && windowVisible {
             content
                 .overlay {
                     TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
@@ -494,7 +518,7 @@ extension DesktopReasoningCard {
     private var write: ((CGFloat) -> Void)?
     private var lastTick = Date()
 
-    func update(target newTarget: CGFloat, actual: CGFloat, following: Bool, streaming: Bool, write: @escaping (CGFloat) -> Void) {
+    func update(target newTarget: CGFloat, actual: CGFloat, following: Bool, streaming: Bool, refreshRate: Int = 120, write: @escaping (CGFloat) -> Void) {
         guard following else { stop(); return }
         self.write = write
         // Fresh start: seed from where the view really is; monotonic only while a run is engaged.
@@ -506,14 +530,14 @@ extension DesktopReasoningCard {
         }
         guard timer == nil, abs(target - (virtual ?? actual)) > 0.5 else { return }
         lastTick = Date()
-        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+        let timer = Timer(timeInterval: 1.0 / Double(max(1, refreshRate)), repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
     func stop() {
         timer?.invalidate(); timer = nil
-        virtual = nil; velocity = 0; target = 0
+        virtual = nil; velocity = 0; target = 0; write = nil
     }
 
     private func tick() {

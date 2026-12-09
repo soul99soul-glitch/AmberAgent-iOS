@@ -8,6 +8,7 @@ struct DesktopBoardView: View {
     let scheduler: DesktopScheduler
     var onOpenConversation: (UUID) -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.desktopWindowVisible) private var windowVisible
     @State private var items: [AmberControl.BoardItem] = []
     @State private var editingTasks = false
     @State private var editingTaskID: UUID?
@@ -39,10 +40,11 @@ struct DesktopBoardView: View {
             }
         }
         .background(DesktopTheme.paper)
-        .task {
+        .task(id: windowVisible) {
+            guard windowVisible else { return }
             while !Task.isCancelled {
-                items = workspace.boardItems()
-                workspace.refreshBoardBadge(from: items)
+                let next = workspace.boardItems()
+                if items != next { items = next }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -218,8 +220,8 @@ struct DesktopBoardView: View {
 
     private func refresh() {
         message = nil
-        items = workspace.boardItems()
-        workspace.refreshBoardBadge(from: items)
+        let next = workspace.boardItems()
+        if items != next { items = next }
     }
 
     private func detail(_ item: AmberControl.BoardItem) -> String {

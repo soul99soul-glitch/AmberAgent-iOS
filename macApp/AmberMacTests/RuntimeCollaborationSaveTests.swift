@@ -8,7 +8,7 @@ import XCTest
             let run = DesktopGeneration(); runs.append(run); return run
         }
     }
-    private final class Storage: DesktopConversationStorage {
+    @MainActor private final class Storage: DesktopConversationStorage {
         var values: [DesktopConversation]
         var failSave = false
         init(_ values: [DesktopConversation]) { self.values = values }

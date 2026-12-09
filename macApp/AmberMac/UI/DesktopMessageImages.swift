@@ -1,108 +1,149 @@
 import AppKit
+import CryptoKit
+import ImageIO
 import SwiftUI
 
 @MainActor
 final class DesktopRemoteImageCache {
+    struct Request: Equatable, Sendable {
+        var width: CGFloat
+        var height: CGFloat
+        var scale: CGFloat
+        var tile = false
+    }
+
+    private struct Decoded: @unchecked Sendable {
+        let image: NSImage
+        let cost: Int
+    }
+
     static let shared = DesktopRemoteImageCache()
-    private var memoryCache: [String: NSImage] = [:]
-    // An inline image's original bytes are already in its message.
-    private let inlineImages: NSCache<NSString, NSImage> = {
+    private static let byteLimit = 96 * 1024 * 1024
+    private let memoryCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.totalCostLimit = 16 * 1024 * 1024
-        cache.countLimit = 12
+        cache.totalCostLimit = byteLimit
+        cache.countLimit = 128
         return cache
     }()
-    private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    private var inFlight: [String: (UUID, Task<Decoded?, Never>)] = [:]
+    private var pendingCopy: UUID?
 
-    func cachedImage(for raw: String) -> NSImage? {
-        if raw.drop(while: { $0.isWhitespace }).prefix(11).lowercased() == "data:image/" {
-            let key = raw as NSString
-            if let image = inlineImages.object(forKey: key) { return image }
-            guard let image = Self.decodeImmediateImage(from: raw) else { return nil }
-            inlineImages.setObject(image, forKey: key, cost: raw.utf8.count)
-            return image
-        }
-        if let hit = memoryCache[raw] { return hit }
-        if let decoded = Self.decodeImmediateImage(from: raw) {
-            memoryCache[raw] = decoded
-            return decoded
-        }
-        return nil
+    private func cachedImage(for key: String) -> NSImage? {
+        memoryCache.object(forKey: key as NSString)
     }
 
-    func loadImage(from raw: String) async -> NSImage? {
-        if let immediate = cachedImage(for: raw) {
-            return immediate
-        }
-        if let task = inFlight[raw] {
-            return await task.value
-        }
-        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = url.scheme?.lowercased(),
-              ["http", "https"].contains(scheme) else {
-            return nil
-        }
-        let task = Task<NSImage?, Never> {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 15
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode),
-                  data.count <= 25 * 1024 * 1024,
-                  let image = NSImage(data: data),
-                  image.size.width > 0, image.size.height > 0 else {
-                return nil
-            }
-            return image
-        }
-        inFlight[raw] = task
+    func loadImage(from raw: String, request: Request? = nil) async -> NSImage? {
+        let key = await Self.cacheKey(raw: raw, request: request)
+        guard !Task.isCancelled else { return nil }
+        if let cached = cachedImage(for: key) { return cached }
+        if let (_, running) = inFlight[key] { return await running.value?.image }
+        let token = UUID()
+        let task = Task { await Self.decode(raw: raw, request: request) }
+        inFlight[key] = (token, task)
         let result = await task.value
-        inFlight[raw] = nil
-        if let result {
-            memoryCache[raw] = result
+        if inFlight[key]?.0 == token {
+            inFlight[key] = nil
+            if let result, result.cost <= Self.byteLimit {
+                memoryCache.setObject(result.image, forKey: key as NSString, cost: result.cost)
+            }
         }
-        return result
+        return result?.image
     }
 
-    static func decodeImmediateImage(from raw: String) -> NSImage? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed.prefix(11).lowercased() == "data:image/",
-           let comma = trimmed.firstIndex(of: ",") {
-            let base64 = String(trimmed[trimmed.index(after: comma)...])
-            if let data = Data(base64Encoded: base64, options: [.ignoreUnknownCharacters]),
-               let image = NSImage(data: data),
-               image.size.width > 0, image.size.height > 0 {
-                return image
-            }
-            return nil
-        }
-        if let url = URL(string: trimmed), url.isFileURL {
-            if let data = try? Data(contentsOf: url),
-               let image = NSImage(data: data),
-               image.size.width > 0, image.size.height > 0 {
-                return image
-            }
-            return nil
-        }
-        if trimmed.hasPrefix("/") || trimmed.hasPrefix("./") || trimmed.hasPrefix("../") {
-            let fileURL = URL(fileURLWithPath: trimmed)
-            if let data = try? Data(contentsOf: fileURL),
-               let image = NSImage(data: data),
-               image.size.width > 0, image.size.height > 0 {
-                return image
-            }
-        }
-        return nil
+    func clear() {
+        memoryCache.removeAllObjects()
+        for (_, task) in inFlight.values { task.cancel() }
+        inFlight.removeAll()
     }
 
-    @discardableResult
-    func copyImageToPasteboard(from raw: String) -> Bool {
-        guard let image = cachedImage(for: raw) else { return false }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        return pb.writeObjects([image])
+    @concurrent nonisolated private static func cacheKey(raw: String, request: Request?) async -> String {
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return Data(digest).base64EncodedString() + (request.map { ":\($0.width):\($0.height):\($0.scale):\($0.tile)" } ?? ":original")
     }
+
+    @concurrent nonisolated private static func decode(raw: String, request: Request?) async -> Decoded? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data: Data
+        if text.prefix(11).lowercased() == "data:image/", let comma = text.firstIndex(of: ",") {
+            guard let inline = Data(base64Encoded: String(text[text.index(after: comma)...]), options: .ignoreUnknownCharacters) else { return nil }
+            data = inline
+        } else if let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+            var fetch = URLRequest(url: url)
+            fetch.timeoutInterval = 15
+            guard let (remote, response) = try? await URLSession.shared.data(for: fetch),
+                  let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  remote.count <= 25 * 1024 * 1024 else { return nil }
+            data = remote
+        } else {
+            let url: URL
+            if let parsed = URL(string: text), parsed.isFileURL { url = parsed }
+            else if text.hasPrefix("/") || text.hasPrefix("./") || text.hasPrefix("../") {
+                url = URL(fileURLWithPath: text)
+            } else { return nil }
+            guard let local = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+            data = local
+        }
+        guard !Task.isCancelled, let original = NSImage(data: data), original.size.width > 0, original.size.height > 0 else { return nil }
+        let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        let frames = source.map(CGImageSourceGetCount) ?? 1
+        if let request, let source, frames == 1,
+           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = props[kCGImagePropertyPixelWidth] as? Int, let height = props[kCGImagePropertyPixelHeight] as? Int,
+           width > 0, height > 0 {
+            let rotated = (5...8).contains(props[kCGImagePropertyOrientation] as? Int ?? 1)
+            let pixels = rotated ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+            let rendered = request.tile ? CGSize(width: request.width, height: request.height)
+                : DesktopMessageImageView.fittedSize(for: original.size, maxWidth: request.width, maxHeight: request.height)
+            let factor = min(1, request.scale * max(rendered.width / pixels.width, rendered.height / pixels.height))
+            let maxPixel = Int(ceil(max(pixels.width, pixels.height) * factor))
+            if factor < 1, let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                kCGImageSourceShouldCacheImmediately: true,
+            ] as CFDictionary) {
+                return Decoded(image: NSImage(cgImage: thumbnail, size: original.size),
+                    cost: decodedCost(width: thumbnail.width, height: thumbnail.height, frames: 1))
+            }
+        }
+        let rep = original.representations.max { Double($0.pixelsWide) * Double($0.pixelsHigh) < Double($1.pixelsWide) * Double($1.pixelsHigh) }
+        return Decoded(image: original, cost: max(data.count, decodedCost(width: rep?.pixelsWide ?? 0,
+            height: rep?.pixelsHigh ?? 0, frames: frames)))
+    }
+
+    nonisolated private static func decodedCost(width: Int, height: Int, frames: Int) -> Int {
+        Int(min(Double(Int32.max), max(0, Double(width) * Double(height) * 4 * Double(max(1, frames)))))
+    }
+
+    func copyImageToPasteboard(from raw: String) async -> Bool {
+        let token = UUID()
+        pendingCopy = token
+        let pasteboard = NSPasteboard.general
+        let previousChangeCount = pasteboard.changeCount
+        guard let image = await loadImage(from: raw), pendingCopy == token, !Task.isCancelled,
+              pasteboard.changeCount == previousChangeCount else { return false }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([image])
+    }
+}
+
+@MainActor
+final class DesktopMemoryPressureCoordinator {
+    private let source: any DispatchSourceMemoryPressure
+
+    init(workspace: DesktopWorkspace) {
+        source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak workspace] in
+            MainActor.assumeIsolated {
+                DesktopRemoteImageCache.shared.clear()
+                workspace?.evictInactiveConversations(keepingRecent: 0)
+                Task { await DesktopAvatarDecoder.shared.clearAll() }
+            }
+        }
+        source.resume()
+    }
+
+    deinit { source.cancel() }
 }
 
 struct DesktopMessageImageView: View {
@@ -129,7 +170,7 @@ struct DesktopMessageImageView: View {
 
     /// Computes the exact aspect-fitted display size so the rounded-corner clip shape and border
     /// hug all 4 edges of the rendered image rather than an oversized outer container.
-    static func fittedSize(for imageSize: CGSize, maxWidth: CGFloat, maxHeight: CGFloat) -> CGSize {
+    nonisolated static func fittedSize(for imageSize: CGSize, maxWidth: CGFloat, maxHeight: CGFloat) -> CGSize {
         let clampedMaxW = max(96, maxWidth)
         let clampedMaxH = max(72, maxHeight)
         guard imageSize.width > 0, imageSize.height > 0 else {
@@ -266,22 +307,29 @@ struct DesktopMessageImageGallery: View {
     }
 }
 
+private struct ImageLoadKey: Equatable {
+    let source: String
+    let request: DesktopRemoteImageCache.Request?
+}
+
 private struct DesktopMessageImageContent: View {
     let source: String
     var maxWidth: CGFloat = 360
     var maxHeight: CGFloat = 240
 
+    var loadsOriginal = false
+    @Environment(\.displayScale) private var displayScale
     @State private var loadedImage: NSImage?
     @State private var loadFailed = false
 
-    private var activeImage: NSImage? {
-        loadedImage ?? DesktopRemoteImageCache.shared.cachedImage(for: source)
+    private var request: DesktopRemoteImageCache.Request? {
+        loadsOriginal ? nil : .init(width: maxWidth, height: maxHeight, scale: displayScale)
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: DesktopMessageImageView.cornerRadius, style: .continuous)
         Group {
-            if let nsImage = activeImage {
+            if let nsImage = loadedImage {
                 let pixelSize = Self.logicalImageSize(nsImage)
                 let fitted = DesktopMessageImageView.fittedSize(
                     for: pixelSize,
@@ -321,14 +369,13 @@ private struct DesktopMessageImageContent: View {
                 .overlay(shape.strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 1))
             }
         }
-        .task(id: source) {
-            guard activeImage == nil else { return }
-            if let remote = await DesktopRemoteImageCache.shared.loadImage(from: source) {
-                loadedImage = remote
-                loadFailed = false
-            } else {
-                loadFailed = true
-            }
+        .task(id: ImageLoadKey(source: source, request: request)) {
+            loadedImage = nil
+            loadFailed = false
+            let next = await DesktopRemoteImageCache.shared.loadImage(from: source, request: request)
+            guard !Task.isCancelled else { return }
+            loadedImage = next
+            loadFailed = next == nil
         }
     }
 
@@ -347,18 +394,19 @@ private struct DesktopMessageImageTile: View {
     let width: CGFloat
     let height: CGFloat
 
+    @Environment(\.displayScale) private var displayScale
     @State private var loadedImage: NSImage?
     @State private var loadFailed = false
 
-    private var activeImage: NSImage? {
-        loadedImage ?? DesktopRemoteImageCache.shared.cachedImage(for: source)
+    private var request: DesktopRemoteImageCache.Request? {
+        .init(width: width, height: height, scale: displayScale, tile: true)
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: DesktopMessageImageView.cornerRadius, style: .continuous)
         ZStack {
             DesktopTheme.card
-            if let nsImage = activeImage {
+            if let nsImage = loadedImage {
                 Image(nsImage: nsImage)
                     .resizable()
                     .interpolation(.high)
@@ -382,14 +430,13 @@ private struct DesktopMessageImageTile: View {
         .frame(width: width, height: height)
         .clipShape(shape)
         .overlay(shape.strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 1))
-        .task(id: source) {
-            guard activeImage == nil else { return }
-            if let remote = await DesktopRemoteImageCache.shared.loadImage(from: source) {
-                loadedImage = remote
-                loadFailed = false
-            } else {
-                loadFailed = true
-            }
+        .task(id: ImageLoadKey(source: source, request: request)) {
+            loadedImage = nil
+            loadFailed = false
+            let next = await DesktopRemoteImageCache.shared.loadImage(from: source, request: request)
+            guard !Task.isCancelled else { return }
+            loadedImage = next
+            loadFailed = next == nil
         }
     }
 }
@@ -436,8 +483,10 @@ private struct DesktopMessageImagePreview: View {
                 }
 
                 Button(copied ? "已复制" : "复制图片") {
-                    if DesktopRemoteImageCache.shared.copyImageToPasteboard(from: currentImage.url) {
-                        copied = true
+                    let source = currentImage.url
+                    Task {
+                        let succeeded = await DesktopRemoteImageCache.shared.copyImageToPasteboard(from: source)
+                        if currentImage.url == source { copied = succeeded }
                     }
                 }
 
@@ -466,7 +515,8 @@ private struct DesktopMessageImagePreview: View {
             DesktopMessageImageContent(
                 source: currentImage.url,
                 maxWidth: 780,
-                maxHeight: 540
+                maxHeight: 540,
+                loadsOriginal: true
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }

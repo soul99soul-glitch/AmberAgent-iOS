@@ -120,6 +120,11 @@ final class DesktopConversationInsights {
     private(set) var activeOwners: Set<UUID> = []
     private(set) var errors: [UUID: String] = [:]
     private var records: [UUID: DesktopInsightRecord] = [:]
+
+    func presentationIDs(for owner: UUID) -> [UUID?] {
+        let record = records[owner]
+        return [record?.recap?.id, record?.suggestions?.id, record?.compact?.id, record?.compacts.last?.id]
+    }
     @ObservationIgnored private let store: DesktopInsightStore
     @ObservationIgnored private var loaded: Set<UUID> = []
     @ObservationIgnored private var readFailures: Set<UUID> = []

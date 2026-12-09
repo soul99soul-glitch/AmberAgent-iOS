@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Pure incremental SSE parser (RFC 8895) supporting `id:`, `event:`, `data:`, and `: ping` comments.
 struct DesktopSSEParser: Sendable {
@@ -224,43 +225,14 @@ struct DesktopSSEParser: Sendable {
                 guard generation == self.generation, !Task.isCancelled else { return .failedToConnect }
                 state = .connected
 
-                var parser = DesktopSSEParser()
-                let activityTracker = SSEActivityTracker()
-                let watchdogTimeout = watchdogSeconds
-                let watchdog = Task {
-                    while !Task.isCancelled {
-                        try? await Task.sleep(for: .seconds(5))
-                        guard !Task.isCancelled else { return }
-                        if await activityTracker.elapsedSinceLastByte() >= watchdogTimeout {
-                            session.invalidateAndCancel()
-                            return
-                        }
+                try await Self.consumeStream(bytes, session: session, timeout: watchdogSeconds) { [weak self] frame in
+                    guard let self, generation == self.generation, !Task.isCancelled else { return false }
+                    await self.onFrame?(frame)
+                    guard generation == self.generation, !Task.isCancelled else { return false }
+                    if let identifier = frame.id, let sequence = Int64(identifier) {
+                        self.updateLastEventSeq(sequence)
                     }
-                }
-                defer { watchdog.cancel() }
-
-                var lineBuffer = Data()
-                for try await byte in bytes {
-                    guard generation == self.generation, !Task.isCancelled else { break }
-                    await activityTracker.markActivity()
-                    if byte == 0x0A { // '\n'
-                        let line = String(decoding: lineBuffer, as: UTF8.self)
-                        lineBuffer.removeAll(keepingCapacity: true)
-                        if let frame = parser.feedLine(line) {
-                            await onFrame?(frame)
-                            if generation == self.generation, !Task.isCancelled,
-                               let idStr = frame.id, let parsed = Int64(idStr) {
-                                updateLastEventSeq(parsed)
-                            }
-                        }
-                    } else {
-                        lineBuffer.append(byte)
-                        // Guard against runaway lines without newline (> 2 MiB)
-                        if lineBuffer.count > 2 * 1024 * 1024 {
-                            lineBuffer.removeAll(keepingCapacity: false)
-                            break
-                        }
-                    }
+                    return true
                 }
                 return .disconnectedAfterLive
             } catch {
@@ -270,17 +242,33 @@ struct DesktopSSEParser: Sendable {
         }
         return .failedToConnect
     }
-}
 
-private actor SSEActivityTracker {
-    private var lastByteAt = ContinuousClock.now
-
-    func markActivity() {
-        lastByteAt = ContinuousClock.now
-    }
-
-    func elapsedSinceLastByte() -> TimeInterval {
-        let elapsed = lastByteAt.duration(to: ContinuousClock.now)
-        return Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+    @concurrent nonisolated private static func consumeStream(_ bytes: URLSession.AsyncBytes, session: URLSession, timeout: TimeInterval,
+        onFrame: @escaping @MainActor @Sendable (DesktopCloudSSEFrame) async -> Bool) async throws {
+        let activity = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let watchdog = Task {
+            while !Task.isCancelled {
+                let remaining = activity.withLock { ContinuousClock.now.duration(to: $0 + .seconds(timeout)) }
+                if remaining <= .zero { session.invalidateAndCancel(); return }
+                try await Task.sleep(for: remaining)
+            }
+        }
+        defer { watchdog.cancel() }
+        var parser = DesktopSSEParser()
+        var line = [UInt8]()
+        line.reserveCapacity(1024)
+        for try await byte in bytes {
+            if byte == 0x0A {
+                try Task.checkCancellation()
+                activity.withLock { $0 = .now }
+                let frame = parser.feedLine(String(decoding: line, as: UTF8.self))
+                line.removeAll(keepingCapacity: true)
+                if let frame, !(await onFrame(frame)) { return }
+            } else {
+                line.append(byte)
+                if line.count > 2 * 1024 * 1024 { return }
+                if line.count.isMultiple(of: 16 * 1024) { activity.withLock { $0 = .now } }
+            }
+        }
     }
 }

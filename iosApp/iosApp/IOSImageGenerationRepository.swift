@@ -111,7 +111,7 @@ struct IOSURLSessionImageGenerationHTTPTransport: IOSImageGenerationHTTPTranspor
             throw IOSImageGenerationError.invalidResponse
         }
         let stream = AsyncThrowingStream<IOSImageGenerationSSEEvent, Error> { continuation in
-            let task = Task {
+            let task = Task.detached(priority: .userInitiated) {
                 do {
                     var parser = IOSImageGenerationSSEParser()
                     var rawBodyLines: [String] = []
@@ -126,7 +126,6 @@ struct IOSURLSessionImageGenerationHTTPTransport: IOSImageGenerationHTTPTranspor
                         }
                     }
                     for try await byte in bytes {
-                        try Task.checkCancellation()
                         if byte == 0x0A {
                             try consumeLine(String(decoding: lineBytes, as: UTF8.self))
                             lineBytes.removeAll(keepingCapacity: true)

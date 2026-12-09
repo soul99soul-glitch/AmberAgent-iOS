@@ -158,6 +158,28 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
     }
 }
 
+extension EnvironmentValues {
+    @Entry var desktopWindowVisible = true
+    @Entry var desktopWindowRefreshRate = 60
+}
+
+struct DesktopWindowVisibilityScope: ViewModifier {
+    @State private var visible = false
+    @State private var refreshRate = 60
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.desktopWindowVisible, visible)
+            .environment(\.desktopWindowRefreshRate, refreshRate)
+            .background {
+                DesktopWindowVisibility { nextVisible, nextRate in
+                    if visible != nextVisible { visible = nextVisible }
+                    if refreshRate != nextRate { refreshRate = nextRate }
+                }
+            }
+    }
+}
+
 struct DesktopWindowLifecycleView: View {
     let workspace: DesktopWorkspace
     let delegate: AmberMacAppDelegate
@@ -174,6 +196,7 @@ struct DesktopWindowLifecycleView: View {
             findRequest: findRequest,
             commandPaletteRequest: commandPaletteRequest
         )
+            .modifier(DesktopWindowVisibilityScope())
             .task {
                 delegate.bind(workspace: workspace) {
                     delegate.backgroundMode?.showDockIcon()

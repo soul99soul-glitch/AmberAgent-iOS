@@ -7,25 +7,27 @@ struct DesktopConversationInsightsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var hiddenResultKinds: Set<DesktopInsightKind> = []
 
-    private var conversation: DesktopConversation? { workspace.selectedConversation }
+    @State private var cachedContext: DesktopWorkspace.ContextPresentation?
+    private var context: DesktopWorkspace.ContextPresentation? {
+        cachedContext?.owner == conversationID ? cachedContext : nil
+    }
+
+    private var conversationID: UUID? { workspace.hasSelectedConversation ? workspace.selectedID : nil }
     private var active: Bool {
-        conversation.map { workspace.insights.activeOwners.contains($0.id) } ?? false
+        conversationID.map { workspace.insights.activeOwners.contains($0) } ?? false
     }
     private var actionsDisabled: Bool {
         workspace.isLoading || workspace.isSelectedConversationGenerating
             || workspace.isSelectedConversationMutatingBranch || active
-            || conversation?.messages.isEmpty != false
+            || !workspace.selectedConversationHasMessages
     }
 
     var body: some View {
-        let isEmpty = conversation?.messages.isEmpty ?? true
+        let isEmpty = !workspace.selectedConversationHasMessages
         return VStack(alignment: .leading, spacing: embedded ? 10 : 16) {
             if !embedded { Text("上下文与回顾").font(DesktopTheme.serif(size: 18, weight: .semibold)) }
-            if let conversation {
-                let prepared = workspace.insights.prepare(messages: conversation.messages, conversationID: conversation.id)
-                let tokens = DesktopConversationInsights.estimatedTokens(prepared,
-                    extraText: workspace.settings.systemPrompt + workspace.draft
-                        + workspace.pendingAttachments.map(\.text).joined())
+            if let conversationID {
+                let tokens = (context?.historyTokens ?? 0) + workspace.contextInputTokens
                 if !embedded {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("下次请求约 \(tokens.formatted()) tokens").font(.callout.weight(.medium))
@@ -38,11 +40,11 @@ struct DesktopConversationInsightsView: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(tokens >= limit ? DesktopTheme.danger : DesktopTheme.inkTertiary)
                         }
-                        lastUsageLines(conversation, compact: false)
-                        if workspace.insights.value(.compact, for: conversation) != nil {
+                        lastUsageLines(conversationID, compact: false)
+                        if context?.insights[.compact] != nil {
                             Label("已使用较早对话的摘要，原消息仍保留", systemImage: "checkmark.circle")
                                 .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                            Button("恢复完整上下文") { workspace.insights.clearCompaction(conversation.id) }
+                            Button("恢复完整上下文") { workspace.insights.clearCompaction(conversationID) }
                                 .font(.system(size: 12))
                                 .disabled(actionsDisabled)
                                 .help("后续请求重新使用完整消息，保留原有会话回顾和建议")
@@ -54,7 +56,7 @@ struct DesktopConversationInsightsView: View {
                             ProgressView(value: Double(min(tokens, limit)), total: Double(limit))
                                 .tint(tokens >= limit ? DesktopTheme.danger : DesktopTheme.accent)
                         }
-                        lastUsageLines(conversation, compact: true)
+                        lastUsageLines(conversationID, compact: true)
                     }
                 }
                 if active {
@@ -62,15 +64,15 @@ struct DesktopConversationInsightsView: View {
                         ProgressView().controlSize(.small)
                         Text("正在处理会话辅助内容…").font(.system(size: 12.5))
                         Spacer()
-                        Button("停止") { workspace.insights.cancel(conversation.id) }
+                        Button("停止") { workspace.insights.cancel(conversationID) }
                     }
                 }
-                if let error = workspace.insights.errors[conversation.id] {
+                if let error = workspace.insights.errors[conversationID] {
                     VStack(alignment: .leading, spacing: 7) {
                         Label(error, systemImage: "exclamationmark.circle")
                             .font(.system(size: 12.5)).foregroundStyle(DesktopTheme.accent)
                             .textSelection(.enabled)
-                        Button("重新读取记录") { workspace.insights.retryLoad(conversation.id) }
+                        Button("重新读取记录") { workspace.insights.retryLoad(conversationID) }
                             .disabled(active)
                             .help("重新读取本机会话辅助记录；生成失败可使用对应的生成按钮重试")
                     }
@@ -78,18 +80,18 @@ struct DesktopConversationInsightsView: View {
                 let sections = VStack(alignment: .leading, spacing: embedded ? 10 : 18) {
                     if embedded {
                         if !isEmpty {
-                            embeddedQuickActions(conversation: conversation)
+                            embeddedQuickActions
                         } else {
                             Text("发送消息后可一键生成回顾、追问建议或压缩上下文。")
                                 .font(.system(size: 12))
                                 .foregroundStyle(DesktopTheme.inkTertiary)
                         }
                     } else {
-                        insightSection(.recap, conversation: conversation)
+                        insightSection(.recap)
                         Divider()
-                        insightSection(.suggestions, conversation: conversation)
+                        insightSection(.suggestions)
                         Divider()
-                        insightSection(.compact, conversation: conversation)
+                        insightSection(.compact)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -101,13 +103,16 @@ struct DesktopConversationInsightsView: View {
         }
         .padding(embedded ? 0 : 20)
         .frame(width: embedded ? nil : 420)
+        .task(id: workspace.contextPresentationKey) {
+            cachedContext = workspace.contextPresentationKey.flatMap(workspace.contextPresentation(for:))
+        }
     }
 
     @ViewBuilder
-    private func embeddedQuickActions(conversation: DesktopConversation) -> some View {
-        let recapValue = workspace.insights.value(.recap, for: conversation)
-        let suggestionsValue = workspace.insights.value(.suggestions, for: conversation)
-        let compactValue = workspace.insights.value(.compact, for: conversation)
+    private var embeddedQuickActions: some View {
+        let recapValue = context?.insights[.recap]
+        let suggestionsValue = context?.insights[.suggestions]
+        let compactValue = context?.insights[.compact]
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -193,16 +198,16 @@ struct DesktopConversationInsightsView: View {
     /// Provider-reported usage for the last finished reply, plus any request-time budget notice.
     /// A zero cache count is reported as zero: macOS never claims a cache gain it did not observe.
     @ViewBuilder
-    private func lastUsageLines(_ conversation: DesktopConversation, compact: Bool) -> some View {
+    private func lastUsageLines(_ conversationID: UUID, compact: Bool) -> some View {
         let size: CGFloat = compact ? 11 : 12
-        if let usage = DesktopTokenUsage.latest(in: conversation.messages) {
+        if let usage = context?.usage {
             let ratio = usage.cacheHitRatio
             noteLine(
                 ratio.map { "上次请求 输入 \(usage.promptTokens.formatted()) · 缓存命中 \(Int(($0 * 100).rounded()))%" }
                     ?? "上次请求 输入 \(usage.promptTokens.formatted()) tokens · 缓存命中 0",
                 tint: DesktopTheme.inkTertiary, size: size)
         }
-        if let notice = workspace.contextNotices[conversation.id] {
+        if let notice = workspace.contextNotices[conversationID] {
             noteLine(notice, tint: DesktopTheme.accent, size: size)
         }
     }
@@ -297,8 +302,8 @@ struct DesktopConversationInsightsView: View {
     }
 
     @ViewBuilder
-    private func insightSection(_ kind: DesktopInsightKind, conversation: DesktopConversation) -> some View {
-        let value = workspace.insights.value(kind, for: conversation)
+    private func insightSection(_ kind: DesktopInsightKind) -> some View {
+        let value = context?.insights[kind]
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(kind.title).font(.system(size: 14, weight: .semibold))

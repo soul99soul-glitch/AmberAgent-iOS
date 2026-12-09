@@ -99,14 +99,27 @@ import Foundation
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse else { throw IOSSearchExecutorError.invalidHTTPResponse }
-        var data = Data()
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            guard data.count < maximumResponseBytes else { throw IOSSearchExecutorError.responseTooLarge(maximumResponseBytes) }
-            data.append(byte)
-        }
-        return (response, data)
+        return (response, try await Self.readBody(bytes, limit: maximumResponseBytes))
     }
+
+    @concurrent nonisolated private static func readBody(_ bytes: URLSession.AsyncBytes, limit: Int) async throws -> Data {
+        var data = Data()
+        var chunk = [UInt8]()
+        chunk.reserveCapacity(16 * 1024)
+        for try await byte in bytes {
+            guard data.count + chunk.count < limit else { throw IOSSearchExecutorError.responseTooLarge(limit) }
+            chunk.append(byte)
+            if chunk.count == 16 * 1024 {
+                try Task.checkCancellation()
+                data.append(contentsOf: chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+        try Task.checkCancellation()
+        data.append(contentsOf: chunk)
+        return data
+    }
+
 }
 
 final class DesktopPublicSearchRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {

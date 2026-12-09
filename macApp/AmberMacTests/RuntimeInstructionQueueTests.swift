@@ -14,7 +14,7 @@ import XCTest
             return run
         }
     }
-    private final class Storage: DesktopConversationStorage {
+    @MainActor private final class Storage: DesktopConversationStorage {
         var values: [DesktopConversation]
         var failSave = false
         var failDelete = false

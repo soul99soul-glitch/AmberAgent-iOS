@@ -15,7 +15,8 @@ import XCTest
         }
     }
 
-    private func setup(_ values: [DesktopConversation] = []) throws -> (DesktopWorkspace, Provider, DesktopMemoryConversationStorage) {
+    private func setup(_ values: [DesktopConversation] = [], loadFromStorage: Bool = false) throws
+        -> (DesktopWorkspace, Provider, DesktopMemoryConversationStorage) {
         let defaults = UserDefaults(suiteName: "amber.runtime.tests.\(UUID().uuidString)")!
         let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
         var config = settings.selectedProvider!
@@ -23,7 +24,8 @@ import XCTest
         try settings.saveProvider(config, apiKey: "test-key")
         let provider = Provider()
         let storage = DesktopMemoryConversationStorage(values)
-        return (DesktopWorkspace(settings: settings, storage: storage, provider: provider, initialConversations: values), provider, storage)
+        return (DesktopWorkspace(settings: settings, storage: storage, provider: provider,
+            initialConversations: loadFromStorage ? nil : values), provider, storage)
     }
 
     func testStopDrainsAcceptedChunkAndIgnoresLaterCallbacks() async throws {
@@ -38,6 +40,48 @@ import XCTest
         XCTAssertEqual(workspace.selectedConversation?.messages.last?.state, .cancelled)
         XCTAssertEqual(storage.values.first?.messages.last?.text, "已收到的最后一段")
         XCTAssertFalse(workspace.isGenerating)
+    }
+
+    func testStreamingTailKeepsHistoryKeyUntilTheReplyFinishes() async throws {
+        let owner = DesktopConversation()
+        let (workspace, _, _) = try setup([owner])
+        XCTAssertTrue(workspace.hasSelectedConversation)
+        XCTAssertFalse(workspace.selectedConversationHasMessages)
+        workspace.draft = "核对上下文"
+        workspace.send()
+        XCTAssertTrue(workspace.selectedConversationHasMessages)
+        XCTAssertEqual(workspace.selectedConversationTitle, "核对上下文")
+        let key = try XCTUnwrap(workspace.contextPresentationKey)
+        let earlierRevision = workspace.transcriptRevision
+        workspace.apply([.snapshot(text: "流式正文", reasoning: "思考")], for: owner.id, checkpoint: false)
+        XCTAssertEqual(workspace.contextPresentationKey, key)
+        XCTAssertEqual(workspace.transcriptTailChange?.sinceRevision, earlierRevision)
+        workspace.apply([.complete], for: owner.id, checkpoint: false)
+        XCTAssertNotEqual(workspace.contextPresentationKey, key)
+        XCTAssertNil(workspace.transcriptTailChange)
+        _ = await workspace.flush()
+    }
+
+    func testColdConversationEvictionPreservesDraftAndCanReloadTheStoredTranscript() async throws {
+        let originals = (0..<8).map { index in
+            DesktopConversation(title: "Chat \(index)", messages: [.init(role: .user, text: "Message \(index)")])
+        }
+        let (workspace, _, _) = try setup(originals, loadFromStorage: true)
+        await workspace.waitUntilLoaded()
+        workspace.select(originals[0].id)
+        await workspace.waitUntilSelectedConversationLoaded()
+        workspace.draft = "仍在编辑"
+        for item in originals.dropFirst() {
+            workspace.select(item.id)
+            await workspace.waitUntilSelectedConversationLoaded()
+        }
+        XCTAssertTrue(workspace.loadedConversationIDs.contains(originals[0].id))
+        XCTAssertFalse(workspace.loadedConversationIDs.contains(originals[1].id))
+        workspace.select(originals[1].id)
+        await workspace.waitUntilSelectedConversationLoaded()
+        XCTAssertEqual(workspace.selectedConversation?.messages.first?.text, "Message 1")
+        workspace.select(originals[0].id)
+        XCTAssertEqual(workspace.draft, "仍在编辑")
     }
 
     func testCancellationFlushHookPublishesCanonicalPartialBeforeCancelled() throws {
@@ -60,6 +104,22 @@ import XCTest
         XCTAssertEqual(payload, canonical)
         XCTAssertEqual(unsupported, 2)
         guard case .cancelled = events[1] else { return XCTFail("Cancellation must remain terminal") }
+    }
+
+    func testQueuedFramesCoalesceWithoutReplacingTerminalOrChangingEventKinds() {
+        let run = DesktopGeneration()
+        run.yield(.snapshot(text: "first", reasoning: ""))
+        run.yield(.snapshot(text: "latest", reasoning: ""))
+        run.yield(.transcript([.init(role: .assistant, text: "tool round")]))
+        run.yield(.transcript([.init(role: .assistant, text: "latest tool round")]))
+        run.yield(.complete)
+        let events = run.drain()
+        guard events.count == 3,
+              case .snapshot(let text, _, _, _, _) = events[0],
+              case .transcript(let turns) = events[1],
+              case .complete = events[2] else { return XCTFail("Expected two latest frames followed by the terminal event") }
+        XCTAssertEqual(text, "latest")
+        XCTAssertEqual(turns.first?.text, "latest tool round")
     }
 
     func testTerminalAlreadyQueuedWinsOverStop() async throws {
@@ -361,13 +421,13 @@ import XCTest
         XCTAssertEqual(storage.values.first(where: { $0.id == second.id })?.messages.last?.state, .cancelled)
     }
 
-    private final class SaveFailureDeleteSuccessStorage: DesktopConversationStorage {
+    @MainActor private final class SaveFailureDeleteSuccessStorage: DesktopConversationStorage {
         func loadAll() async throws -> [DesktopConversation] { [] }
         func save(_ conversation: DesktopConversation) async throws -> DesktopConversation { throw DesktopRuntimeError.message("写入错误") }
         func delete(_ id: UUID) async throws {}
     }
 
-    private final class FailingStorage: DesktopConversationStorage {
+    @MainActor private final class FailingStorage: DesktopConversationStorage {
         let values: [DesktopConversation]
         init(_ values: [DesktopConversation]) { self.values = values }
         func loadAll() async throws -> [DesktopConversation] { values }

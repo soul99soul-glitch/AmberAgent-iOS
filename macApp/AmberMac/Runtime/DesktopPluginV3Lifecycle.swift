@@ -16,13 +16,23 @@ final class DesktopPluginRuntimeHost {
     private(set) var dynamicViews: [String: DesktopPluginViewManifest] = [:]
     private(set) var eventListenerCounts: [String: Int] = [:]
     private(set) var watchedWorkspacePrefixes: Set<String> = []
-    private var directoryWatcherSource: DispatchSourceFileSystemObject?
-    private var directoryFileDescriptor: Int32 = -1
-    private var workspaceWatcherSources: [String: DispatchSourceFileSystemObject] = [:]
+    private nonisolated(unsafe) var directoryWatcherSource: DispatchSourceFileSystemObject?
+    private nonisolated(unsafe) var workspaceWatcherSources: [String: DispatchSourceFileSystemObject] = [:]
     /// Effect of the tool currently executing in this runtime (nil outside tool execution).
     private(set) var currentToolEffect: DesktopToolEffect?
     /// Workspace the bridge resolves relative paths against.
     private(set) var currentWorkspaceDirectory: URL?
+
+    private let toolQueue = DispatchQueue(label: "amber.plugin.tool", qos: .userInitiated)
+    private var invocationTail: Task<Void, Never>?
+    private var lifecycleID = UUID()
+    private var evaluatingTool = false
+    private var queuedEvents = 0
+
+    deinit {
+        directoryWatcherSource?.cancel()
+        workspaceWatcherSources.values.forEach { $0.cancel() }
+    }
 
     init(pluginID: String, store: DesktopPluginStore) {
         self.pluginID = pluginID
@@ -65,11 +75,16 @@ final class DesktopPluginRuntimeHost {
     func stop() {
         stopWatchers()
         if let ctx = context, isLoaded {
-            if let onunloadFn = ctx.objectForKeyedSubscript("onunload"), !onunloadFn.isUndefined, !onunloadFn.isNull {
-                _ = onunloadFn.call(withArguments: [])
+            if evaluatingTool || queuedEvents > 0 {
+                let box = PluginJSContext(ctx)
+                toolQueue.async { Self.runOnUnload(box.context) }
+            } else if Self.runOnUnload(ctx) {
                 onunloadCount += 1
             }
         }
+        lifecycleID = UUID()
+        evaluatingTool = false
+        currentToolEffect = nil
         context = nil
         isLoaded = false
         dynamicTools.removeAll()
@@ -82,23 +97,14 @@ final class DesktopPluginRuntimeHost {
     func stopWatchers() {
         directoryWatcherSource?.cancel()
         directoryWatcherSource = nil
-        if directoryFileDescriptor >= 0 {
-            close(directoryFileDescriptor)
-            directoryFileDescriptor = -1
-        }
         workspaceWatcherSources.values.forEach { $0.cancel() }
         workspaceWatcherSources.removeAll()
     }
 
     func startDirectoryHotReloadWatcher(folderURL: URL, onModified: @escaping @MainActor () -> Void) {
         directoryWatcherSource?.cancel()
-        if directoryFileDescriptor >= 0 {
-            close(directoryFileDescriptor)
-            directoryFileDescriptor = -1
-        }
         let fd = open(folderURL.path, O_EVTONLY)
         guard fd >= 0 else { return }
-        directoryFileDescriptor = fd
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .rename, .delete, .extend, .attrib],
@@ -109,14 +115,25 @@ final class DesktopPluginRuntimeHost {
                 onModified()
             }
         }
+        source.setCancelHandler { close(fd) }
         source.resume()
         directoryWatcherSource = source
     }
 
     func emitEvent(name: String, payload: [String: Any]) {
         guard let ctx = context, isLoaded else { return }
-        guard let emitFn = ctx.objectForKeyedSubscript("__amberEmitEvent"), !emitFn.isUndefined else { return }
-        _ = emitFn.call(withArguments: [name, payload])
+        if evaluatingTool || queuedEvents > 0 {
+            let owner = lifecycleID
+            let event = PluginEventJob(context: PluginJSContext(ctx), name: name, payload: payload)
+            queuedEvents += 1
+            toolQueue.async { [weak self] in
+                let current = try? Self.bridgeOnMain { [weak self] in self?.lifecycleID == owner }
+                if current == true { Self.runEvent(event) }
+                Task { @MainActor [weak self] in self?.queuedEvents -= 1 }
+            }
+            return
+        }
+        Self.runEvent(PluginEventJob(context: PluginJSContext(ctx), name: name, payload: payload))
     }
 
     func invokeTool(
@@ -128,90 +145,120 @@ final class DesktopPluginRuntimeHost {
         if !isLoaded || context == nil {
             try start(plugin: plugin, workspaceDirectory: workspaceDirectory)
         }
-        guard let ctx = context else {
-            throw DesktopRuntimeError.message("插件 \(plugin.manifest.name) 运行时未就绪。")
-        }
-
-        var toolException: String?
-        ctx.exceptionHandler = { _, exception in
-            toolException = exception?.toString() ?? "未知工具脚本异常"
-        }
-
-        // The bridge reads the effect guard and workspace from these properties on every call, so a read-only
-        // tool cannot write while it runs, and later event handlers or onload code are not stuck with its guard.
-        let previousEffect = currentToolEffect
-        let previousWorkspace = currentWorkspaceDirectory
-        currentToolEffect = tool.effect
-        currentWorkspaceDirectory = workspaceDirectory
-        defer {
-            currentToolEffect = previousEffect
-            currentWorkspaceDirectory = previousWorkspace
-        }
-
-        let resultValue: JSValue?
-        if let registryExec = ctx.objectForKeyedSubscript("__amberInvokeRegisteredTool"),
-           !registryExec.isUndefined,
-           let hasDynamic = ctx.objectForKeyedSubscript("__amberHasRegisteredTool")?.call(withArguments: [tool.name]),
-           hasDynamic.toBool() {
-            resultValue = registryExec.call(withArguments: [tool.name, arguments])
-        } else {
-            guard let fn = ctx.objectForKeyedSubscript(tool.entry), !fn.isUndefined, !fn.isNull else {
-                throw DesktopRuntimeError.message("插件 \(plugin.manifest.name) 缺少入口函数 \(tool.entry)。")
+        let owner = lifecycleID
+        let previous = invocationTail
+        let call = Task { @MainActor in
+            await previous?.value
+            try Task.checkCancellation()
+            guard lifecycleID == owner, let ctx = context else {
+                throw DesktopRuntimeError.message("插件 \(plugin.manifest.name) 运行时已重载。")
             }
-            resultValue = fn.call(withArguments: [arguments])
+            let job = PluginToolJob(context: PluginJSContext(ctx), tool: tool, arguments: arguments)
+            return try await runTool(job, owner: owner, workspaceDirectory: workspaceDirectory)
         }
-
-        if let toolException {
-            throw DesktopRuntimeError.message("插件工具 \(tool.name) 执行异常：\(toolException)")
-        }
-        guard let unwrapped = resultValue else {
-            throw DesktopRuntimeError.message("插件工具 \(tool.name) 未返回结果。")
-        }
-
-        let resolvedJSON = try await resolveJSValueToJSON(unwrapped, in: ctx, toolName: tool.name)
-        if let toolException {
-            throw DesktopRuntimeError.message("插件工具 \(tool.name) 执行异常：\(toolException)")
-        }
-        return resolvedJSON
+        invocationTail = Task { _ = await call.result }
+        return try await withTaskCancellationHandler { try await call.value } onCancel: { call.cancel() }
     }
 
-    private static func stringifyJSValue(_ value: JSValue, in ctx: JSContext) -> String {
-        if let json = ctx.objectForKeyedSubscript("JSON")?
-            .objectForKeyedSubscript("stringify")?
-            .call(withArguments: [value])?
-            .toString(),
-           json != "undefined" {
-            return json
+    private func runTool(_ job: PluginToolJob, owner: UUID, workspaceDirectory: URL) async throws -> String {
+        let previousWorkspace = currentWorkspaceDirectory
+        evaluatingTool = true
+        defer {
+            if lifecycleID == owner {
+                currentWorkspaceDirectory = previousWorkspace
+                currentToolEffect = nil
+                evaluatingTool = false
+            }
         }
+        let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let result = PluginToolResult(continuation)
+        toolQueue.async { [weak self] in
+            let current = try? Self.bridgeOnMain { [weak self] in
+                guard let self, self.lifecycleID == owner else { return false }
+                self.currentWorkspaceDirectory = workspaceDirectory
+                self.currentToolEffect = job.tool.effect
+                return true
+            }
+            if current == true {
+                Self.evaluateTool(job, result: result)
+            } else {
+                result.offer(.failure(DesktopRuntimeError.message("插件运行时已重载。")))
+                result.didReturn()
+            }
+        }
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            continuation.finish(throwing: PluginInvocationTimeout())
+        }
+        defer { deadline.cancel() }
+        do {
+            var iterator = stream.makeAsyncIterator()
+            guard let value = try await iterator.next(), !Task.isCancelled else { throw CancellationError() }
+            guard lifecycleID == owner else { throw DesktopRuntimeError.message("插件运行时已重载。") }
+            return value
+        } catch {
+            if lifecycleID == owner && (error is CancellationError || error is PluginInvocationTimeout) { stop() }
+            throw error
+        }
+    }
+
+    nonisolated private static func runOnUnload(_ ctx: JSContext) -> Bool {
+        guard let entry = ctx.objectForKeyedSubscript("onunload"), !entry.isUndefined, !entry.isNull else { return false }
+        _ = entry.call(withArguments: [])
+        return true
+    }
+
+    nonisolated private static func runEvent(_ event: PluginEventJob) {
+        let ctx = event.context.context
+        guard let emit = ctx.objectForKeyedSubscript("__amberEmitEvent"), !emit.isUndefined else { return }
+        _ = emit.call(withArguments: [event.name, event.payload])
+    }
+
+    nonisolated private static func evaluateTool(_ job: PluginToolJob, result: PluginToolResult) {
+        defer { result.didReturn() }
+        let ctx = job.context.context
+        let tool = job.tool
+        var exception: String?
+        ctx.exceptionHandler = { _, value in exception = value?.toString() ?? "未知工具脚本异常" }
+        defer { ctx.exceptionHandler = nil }
+        let output: JSValue?
+        if let registry = ctx.objectForKeyedSubscript("__amberInvokeRegisteredTool"), !registry.isUndefined,
+           ctx.objectForKeyedSubscript("__amberHasRegisteredTool")?.call(withArguments: [tool.name])?.toBool() == true {
+            output = registry.call(withArguments: [tool.name, job.arguments])
+        } else if let entry = ctx.objectForKeyedSubscript(tool.entry), !entry.isUndefined, !entry.isNull {
+            output = entry.call(withArguments: [job.arguments])
+        } else {
+            result.offer(.failure(DesktopRuntimeError.message("插件缺少入口函数 \(tool.entry)。")))
+            return
+        }
+        guard let output, exception == nil else {
+            result.offer(.failure(DesktopRuntimeError.message(exception ?? "插件工具未返回结果。")))
+            return
+        }
+        if output.isObject, let then = output.forProperty("then"), !then.isUndefined, !then.isNull {
+            let success: @convention(block) (JSValue) -> Void = { value in
+                result.offer(.success(Self.stringifyJSValue(value, in: ctx)))
+            }
+            let failure: @convention(block) (JSValue) -> Void = { reason in
+                result.offer(.failure(DesktopRuntimeError.message(reason.toString() ?? "插件工具 Promise 被拒绝。")))
+            }
+            _ = output.invokeMethod("then", withArguments: [unsafeBitCast(success, to: AnyObject.self),
+                unsafeBitCast(failure, to: AnyObject.self)])
+            if let exception { result.offer(.failure(DesktopRuntimeError.message(exception))) }
+        } else {
+            result.offer(.success(Self.stringifyJSValue(output, in: ctx)))
+        }
+    }
+
+    nonisolated private static func stringifyJSValue(_ value: JSValue, in ctx: JSContext) -> String {
+        if let json = ctx.objectForKeyedSubscript("JSON")?.objectForKeyedSubscript("stringify")?
+            .call(withArguments: [value])?.toString(), json != "undefined" { return json }
         return value.toString() ?? "{}"
     }
 
-    private func resolveJSValueToJSON(_ value: JSValue, in ctx: JSContext, toolName: String) async throws -> String {
-        guard value.isObject,
-              let thenFn = value.forProperty("then"),
-              !thenFn.isUndefined,
-              !thenFn.isNull else {
-            return Self.stringifyJSValue(value, in: ctx)
-        }
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
-            var settled = false
-            let onFulfilled: @convention(block) (JSValue) -> Void = { resolved in
-                guard !settled else { return }
-                settled = true
-                let serialized = Self.stringifyJSValue(resolved, in: ctx)
-                continuation.resume(returning: serialized)
-            }
-            let onRejected: @convention(block) (JSValue) -> Void = { reason in
-                guard !settled else { return }
-                settled = true
-                let msg = reason.toString() ?? "Promise rejected"
-                continuation.resume(throwing: DesktopRuntimeError.message("插件工具 \(toolName) 执行异常：\(msg)"))
-            }
-            _ = value.invokeMethod("then", withArguments: [
-                unsafeBitCast(onFulfilled, to: AnyObject.self),
-                unsafeBitCast(onRejected, to: AnyObject.self)
-            ])
-        }
+    nonisolated private static func bridgeOnMain<T: Sendable>(_ call: @escaping @MainActor @Sendable () throws -> T) throws -> T {
+        if Thread.isMainThread { return try MainActor.assumeIsolated(call) }
+        return try DispatchQueue.main.sync { try MainActor.assumeIsolated(call) }
     }
 
     private func installBridge(into ctx: JSContext, plugin: DesktopInstalledPlugin) {
@@ -219,21 +266,31 @@ final class DesktopPluginRuntimeHost {
         let pluginID = plugin.id
         let fallbackWorkspace = currentWorkspaceDirectory ?? store.workspaceDirectory
 
+        let owner = lifecycleID
         let dispatchSyncBlock: @convention(block) (String, String, String) -> String = { [weak store, weak self] namespace, method, argsJSON in
-            guard let store else { return "__AMBER_ERR__:插件宿主已释放。" }
-            let argsData = Data(argsJSON.utf8)
-            let args = (try? JSONSerialization.jsonObject(with: argsData) as? [Any]) ?? []
             do {
-                let output = try store.performSynchronousBridgeCall(
-                    pluginID: pluginID,
-                    runtimeHost: self,
-                    namespace: namespace,
-                    method: method,
-                    args: args,
-                    workspaceDirectory: self?.currentWorkspaceDirectory ?? fallbackWorkspace,
-                    activeToolEffect: self?.currentToolEffect
-                )
-                return output
+                if namespace == "http", !Thread.isMainThread {
+                    let (request, host, transport) = try Self.bridgeOnMain { [weak self, weak store] in
+                        guard let self, let store, self.lifecycleID == owner,
+                              let current = store.plugins.first(where: { $0.id == pluginID && $0.enabled }) else {
+                            throw DesktopRuntimeError.message("插件宿主已释放或停用。")
+                        }
+                        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [Any]) ?? []
+                        let (request, host) = try store.prepareHTTPSyncBridgeCall(plugin: current, method: method,
+                            args: args, activeToolEffect: self.currentToolEffect)
+                        return (request, host, store.httpTransport)
+                    }
+                    return try DesktopPluginStore.performSynchronousHTTPRequest(request: request, host: host, transport: transport)
+                }
+                return try Self.bridgeOnMain { [weak self, weak store] in
+                    guard let self, let store, self.lifecycleID == owner else {
+                        throw DesktopRuntimeError.message("插件宿主已释放。")
+                    }
+                    let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [Any]) ?? []
+                    return try store.performSynchronousBridgeCall(pluginID: pluginID, runtimeHost: self, namespace: namespace,
+                        method: method, args: args, workspaceDirectory: self.currentWorkspaceDirectory ?? fallbackWorkspace,
+                        activeToolEffect: self.currentToolEffect)
+                }
             } catch {
                 let code = DesktopPluginBridgeErrorCode.classify(error).rawValue
                 return "__AMBER_ERR__:\(code):\(error.localizedDescription)"
@@ -294,6 +351,59 @@ final class DesktopPluginRuntimeHost {
         }
         source.resume()
         workspaceWatcherSources[prefix] = source
+    }
+}
+
+/// A JSContext is leased to one serial worker for an invocation. Lifecycle remains on MainActor.
+private struct PluginJSContext: @unchecked Sendable {
+    let context: JSContext
+    init(_ context: JSContext) { self.context = context }
+}
+
+private struct PluginToolJob: @unchecked Sendable {
+    let context: PluginJSContext
+    let tool: DesktopPluginToolManifest
+    let arguments: [String: Any]
+}
+
+private struct PluginEventJob: @unchecked Sendable {
+    let context: PluginJSContext
+    let name: String
+    let payload: [String: Any]
+}
+
+private struct PluginInvocationTimeout: LocalizedError {
+    var errorDescription: String? { "插件工具执行超时。" }
+}
+
+private final class PluginToolResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private let continuation: AsyncThrowingStream<String, Error>.Continuation
+    private var result: Result<String, Error>?
+    private var returned = false
+
+    init(_ continuation: AsyncThrowingStream<String, Error>.Continuation) { self.continuation = continuation }
+
+    func offer(_ outcome: Result<String, Error>) {
+        lock.withLock {
+            guard result == nil else { return }
+            result = outcome
+            if returned { finish(outcome) }
+        }
+    }
+
+    func didReturn() {
+        lock.withLock {
+            returned = true
+            if let result { finish(result) }
+        }
+    }
+
+    private func finish(_ outcome: Result<String, Error>) {
+        switch outcome {
+        case .success(let value): continuation.yield(value); continuation.finish()
+        case .failure(let error): continuation.finish(throwing: error)
+        }
     }
 }
 

@@ -88,7 +88,7 @@ enum DesktopPixelAgent {
         let items: [ReturnItem]
     }
 
-    private static func returnItems(_ tool: DesktopToolCall) -> [ReturnItem] {
+    static func decodeReturnItems(_ tool: DesktopToolCall) -> [ReturnItem] {
         guard tool.name == "subagent_dispatch", tool.status == .complete,
               let run = try? JSONDecoder().decode(DesktopCollaborationRun.self, from: Data(tool.output.utf8)),
               !run.isCouncil else { return [] }
@@ -99,14 +99,20 @@ enum DesktopPixelAgent {
     }
 
     static func returnedNames(_ tool: DesktopToolCall) -> [String] {
-        returnItems(tool).filter { $0.status == .completed }.map(\.name)
+        guard tool.name == "subagent_dispatch", tool.status == .complete else { return [] }
+        return DesktopToolPresentationCache.shared.entry(for: tool).returns.filter { $0.status == .completed }.map(\.name)
     }
 
     static func returnGroups(_ tools: [DesktopToolCall]) -> [ReturnGroup] {
+        returnGroups(tools.map {
+            $0.name == "subagent_dispatch" ? DesktopToolPresentationCache.shared.entry(for: $0).returns : []
+        })
+    }
+
+    static func returnGroups(_ batches: [[ReturnItem]]) -> [ReturnGroup] {
         var groups: [ReturnGroup] = []
         var current: [ReturnItem] = []
-        for tool in tools {
-            let returned = returnItems(tool)
+        for returned in batches {
             if returned.isEmpty {
                 if let first = current.first { groups.append(ReturnGroup(id: first.id, items: current)) }
                 current = []

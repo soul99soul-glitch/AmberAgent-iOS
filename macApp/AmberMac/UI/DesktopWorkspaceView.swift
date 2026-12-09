@@ -37,7 +37,6 @@ struct DesktopWorkspaceView: View {
     @State private var searchSettingsPresented = false
     @State private var imageGenerationOwner: ImageGenerationOwner?
     @State private var composerFocusRequest = 0
-    @State private var hoveredRow: UUID?
     @AppStorage("desktop.inspector.visible") private var inspectorVisible = true
     @State private var inspectorDocked = false
     /// Detail-column width from which the inspector docks beside the transcript (680 column + margins + 300 panel).
@@ -281,13 +280,6 @@ struct DesktopWorkspaceView: View {
         .onChange(of: searchRequest) {
             columnVisibility = .all
             searchFocused = true
-        }
-        .task(id: workspace.scheduler != nil && workspace.plugins.isCoreEnabled(.taskBoard)) {
-            guard workspace.scheduler != nil, workspace.plugins.isCoreEnabled(.taskBoard) else { return }
-            while !Task.isCancelled {
-                workspace.refreshBoardBadge()
-                try? await Task.sleep(for: .seconds(5))
-            }
         }
         .alert("重命名会话", isPresented: Binding(get: { renameID != nil }, set: { if !$0 { renameID = nil } })) {
             TextField("会话名称", text: $renameTitle)
@@ -1161,7 +1153,7 @@ struct DesktopWorkspaceView: View {
 
     /// 「任务」: opens the Action Inbox & Recap view; badge syncs live uncompleted count.
     private var personalTasksRow: some View {
-        let badgeCount = workspace.taskInboxProjection().badgeCount
+        let badgeCount = workspace.personalTasksBadgeCount
         return DesktopSelectableRow(selected: workspace.activeSurface == .personalTasks || workspace.showsTaskBoard, action: {
             workspace.openPersonalTasksSurface()
         }) {
@@ -1189,7 +1181,7 @@ struct DesktopWorkspaceView: View {
 
     /// 「动态」: opens the warm-paper Markdown sticky-note wall; badge shows unread note count.
     private var notesWallRow: some View {
-        let unreadCount = workspace.notesWallProjection().unreadCount
+        let unreadCount = workspace.notesWallUnreadCount
         return DesktopSelectableRow(selected: workspace.activeSurface == .notesWall, action: {
             workspace.openNotesWallSurface()
         }) {
@@ -1247,66 +1239,7 @@ struct DesktopWorkspaceView: View {
     }
 
     private func conversationRow(_ conversation: DesktopConversationSearchResult) -> some View {
-        let selected = workspace.activeSurface == .chat && workspace.selectedID == conversation.id
-        let generating = workspace.isConversationGenerating(conversation.id)
-        let searching = !workspace.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(conversation.title)
-                    .font(.system(size: 14, weight: selected ? .medium : .regular))
-                    .foregroundStyle(selected ? DesktopTheme.ink : DesktopTheme.inkSecondary)
-                    .lineLimit(1)
-                if searching {
-                    highlightedSnippet(conversation)
-                        .font(.system(size: 12))
-                        .foregroundStyle(DesktopTheme.inkTertiary)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 0)
-            if generating {
-                DesktopPulse()
-                    .help("这个会话正在生成")
-            } else if workspace.agentTasks.records.contains(where: { $0.conversationID == conversation.id && $0.approval != nil }) {
-                Text("待批准").font(.system(size: 12, weight: .medium)).foregroundStyle(DesktopTheme.accent)
-            } else if workspace.titles.activeOwners.contains(conversation.id) {
-                ProgressView().controlSize(.mini).help("正在生成会话标题")
-            } else {
-                Text(Self.sidebarTime(conversation.updatedAt))
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(DesktopTheme.inkTertiary)
-                    .fixedSize()
-            }
-        }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 34)
-        .padding(.vertical, searching ? 6 : 0)
-        .background {
-            if selected {
-                DesktopTheme.glow(RoundedRectangle(cornerRadius: 8))
-            } else if hoveredRow == conversation.id {
-                RoundedRectangle(cornerRadius: 8).fill(DesktopTheme.hover)
-            }
-        }
-        .onHover { hoveredRow = $0 ? conversation.id : (hoveredRow == conversation.id ? nil : hoveredRow) }
-        .animation(.easeOut(duration: 0.15), value: selected)
-        .contentShape(RoundedRectangle(cornerRadius: 8))
-        .help("\(conversation.title)\n\(conversation.messageCount) 条消息 · \(conversation.updatedAt.formatted(date: .abbreviated, time: .shortened))")
-        .accessibilityElement(children: .combine)
-        .accessibilityValue("\(conversation.messageCount) 条消息")
-    }
-
-    private static func sidebarTime(_ date: Date) -> String {
-        if Calendar.current.isDateInToday(date) { return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) }
-        if Calendar.current.isDateInYesterday(date) { return "昨天" }
-        return date.formatted(.dateTime.month(.defaultDigits).day())
-    }
-
-    private func highlightedSnippet(_ result: DesktopConversationSearchResult) -> Text {
-        guard let range = result.matchRange else { return Text(result.snippet) }
-        return Text(String(result.snippet[..<range.lowerBound]))
-            + Text(String(result.snippet[range])).bold()
-            + Text(String(result.snippet[range.upperBound...]))
+        DesktopSidebarConversationRow(conversation: conversation, workspace: workspace)
     }
 
     @ToolbarContentBuilder
@@ -1540,4 +1473,74 @@ struct DesktopWorkspaceView: View {
         .padding(.horizontal, 24)
         .padding(.bottom, 8)
     }
+}
+
+private struct DesktopSidebarConversationRow: View {
+    let conversation: DesktopConversationSearchResult
+    let workspace: DesktopWorkspace
+    @State private var hovered = false
+
+    var body: some View {
+        let selected = workspace.activeSurface == .chat && workspace.selectedID == conversation.id
+        let generating = workspace.isConversationGenerating(conversation.id)
+        let searching = !workspace.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(conversation.title)
+                    .font(.system(size: 14, weight: selected ? .medium : .regular))
+                    .foregroundStyle(selected ? DesktopTheme.ink : DesktopTheme.inkSecondary)
+                    .lineLimit(1)
+                if searching {
+                    highlightedSnippet(conversation)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            if generating {
+                DesktopPulse()
+                    .help("这个会话正在生成")
+            } else if workspace.agentTasks.records.contains(where: { $0.conversationID == conversation.id && $0.approval != nil }) {
+                Text("待批准").font(.system(size: 12, weight: .medium)).foregroundStyle(DesktopTheme.accent)
+            } else if workspace.titles.activeOwners.contains(conversation.id) {
+                ProgressView().controlSize(.mini).help("正在生成会话标题")
+            } else {
+                Text(Self.sidebarTime(conversation.updatedAt))
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(minHeight: 34)
+        .padding(.vertical, searching ? 6 : 0)
+        .background {
+            if selected {
+                DesktopTheme.glow(RoundedRectangle(cornerRadius: 8))
+            } else if hovered {
+                RoundedRectangle(cornerRadius: 8).fill(DesktopTheme.hover)
+            }
+        }
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.15), value: selected)
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .help("\(conversation.title)\n\(conversation.messageCount) 条消息 · \(conversation.updatedAt.formatted(date: .abbreviated, time: .shortened))")
+        .accessibilityElement(children: .combine)
+        .accessibilityValue("\(conversation.messageCount) 条消息")
+    }
+
+    private static func sidebarTime(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) { return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) }
+        if Calendar.current.isDateInYesterday(date) { return "昨天" }
+        return date.formatted(.dateTime.month(.defaultDigits).day())
+    }
+
+    private func highlightedSnippet(_ result: DesktopConversationSearchResult) -> Text {
+        guard let range = result.matchRange else { return Text(result.snippet) }
+        return Text(String(result.snippet[..<range.lowerBound]))
+            + Text(String(result.snippet[range])).bold()
+            + Text(String(result.snippet[range.upperBound...]))
+    }
+
 }

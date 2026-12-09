@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Shares the same pixel art and palettes as the phone without bundling bitmap assets.
 struct DesktopPixelAgentIcon: View {
+    @Environment(\.desktopWindowVisible) private var windowVisible
     let name: String
     var size: CGFloat = 24
     var running = false
@@ -10,7 +11,7 @@ struct DesktopPixelAgentIcon: View {
     var body: some View {
         let identity = DesktopPixelAgent.spriteName(name)
         let sprite = ChatSubAgentPixelSpriteLibrary.spriteIndex(for: identity)
-        if running && !reduceMotion {
+        if running && !reduceMotion && windowVisible {
             TimelineView(.animation(minimumInterval: ChatSubAgentPixelSpriteLibrary.frameInterval(for: identity))) { context in
                 let step = Int(context.date.timeIntervalSinceReferenceDate / ChatSubAgentPixelSpriteLibrary.frameInterval(for: identity))
                 pixels(ChatSubAgentPixelSpriteLibrary.animatedLayers(forSprite: sprite, identity: identity, step: step))
@@ -25,19 +26,33 @@ struct DesktopPixelAgentIcon: View {
             let cell = floor(min(bounds.width, bounds.height) / 16)
             let originX = floor((bounds.width - cell * 16) / 2)
             let originY = floor((bounds.height - cell * 16) / 2)
+            // Shared unit paths are MSB-left. Desktop has always rendered these masks LSB-left.
+            let transform = CGAffineTransform(a: -cell, b: 0, c: 0, d: cell, tx: originX + 16 * cell, ty: originY)
             for layer in layers {
-                var shape = Path()
-                for (y, row) in layer.bits.enumerated() {
-                    for x in 0..<16 where row & (1 << x) != 0 {
-                        shape.addRect(CGRect(x: originX + CGFloat(x) * cell, y: originY + CGFloat(y) * cell,
-                                             width: cell, height: cell))
-                    }
-                }
-                context.fill(shape, with: .color(layer.color))
+                context.fill(layer.unitPath.applying(transform), with: .color(layer.color))
             }
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
+    }
+}
+
+/// Desktop implementation for the shared sprite library; the iOS target provides its own shape.
+struct HomePixelSitShape: Shape {
+    let bits: [UInt16]
+
+    func path(in rect: CGRect) -> Path {
+        let cell = min(rect.width, rect.height) / 16
+        let originX = rect.midX - 8 * cell
+        let originY = rect.midY - 8 * cell
+        var path = Path()
+        for (row, mask) in bits.prefix(16).enumerated() {
+            for column in 0..<16 where mask & (1 << (15 - column)) != 0 {
+                path.addRect(CGRect(x: originX + CGFloat(column) * cell, y: originY + CGFloat(row) * cell,
+                    width: cell, height: cell))
+            }
+        }
+        return path
     }
 }
 

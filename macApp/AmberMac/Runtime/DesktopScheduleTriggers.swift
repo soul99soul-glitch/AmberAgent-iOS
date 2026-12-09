@@ -34,6 +34,8 @@ import Foundation
     private var sessionStates: [String: TaskState]?
     private var firedSessions: Set<String> = []
     private var poll: Task<Void, Never>?
+    private var isStarted = false
+    private var retrySeconds = 30
 
     init(scheduler: DesktopScheduler, registryURL: URL = GatewayPaths.resolve().registry,
          debounce: Duration = .seconds(30), registryDebounce: Duration = .milliseconds(500), fire: Fire? = nil) {
@@ -42,21 +44,18 @@ import Foundation
         self.fire = fire ?? { [weak scheduler] in scheduler?.fire($0, context: $1) }
     }
 
-    /// Arms the watchers and keeps them in step with task edits; a 30s pass re-opens folders that were missing.
+    /// Arms watchers on task edits and retries paths that could not be opened.
     func start() {
-        guard poll == nil else { return }
+        guard !isStarted else { return }
+        isStarted = true
         reconcile()
         observeTasks()
-        poll = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(30))
-                self?.reconcile()
-            }
-        }
     }
 
     func stop() {
+        isStarted = false
         poll?.cancel(); poll = nil
+        retrySeconds = 30
         for id in Array(folders.keys) { unwatch(id) }
         registryPending?.cancel()
         registrySource?.cancel(); registrySource = nil
@@ -65,7 +64,7 @@ import Foundation
     private func observeTasks() {
         withObservationTracking { _ = scheduler.tasks } onChange: { [weak self] in
             Task { @MainActor in
-                guard let self, self.poll != nil else { return }
+                guard let self, self.isStarted else { return }
                 self.reconcile(); self.observeTasks()
             }
         }
@@ -79,9 +78,24 @@ import Foundation
         }
         for (id, watch) in folders where wanted[id] != watch.path { unwatch(id) }
         for (id, path) in wanted where folders[id] == nil { watch(id, path: path) }
-        if registrySource == nil, scheduler.tasks.contains(where: { task in
+        let watchesRegistry = scheduler.tasks.contains { task in
             if task.enabled, case .agentSession = task.trigger { true } else { false }
-        }) { watchRegistry() }
+        }
+        if watchesRegistry && registrySource == nil { watchRegistry() }
+        let needsRegistry = watchesRegistry && registrySource == nil
+        if !needsRegistry && wanted.keys.allSatisfy({ folders[$0] != nil }) {
+            poll?.cancel(); poll = nil
+            retrySeconds = 30
+        } else if isStarted && poll == nil {
+            let delay = retrySeconds
+            retrySeconds = delay == 30 ? 60 : 300
+            poll = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, let self else { return }
+                self.poll = nil
+                self.reconcile()
+            }
+        }
     }
 
     // MARK: folder
@@ -94,7 +108,7 @@ import Foundation
             let gone = source.map { !$0.data.isDisjoint(with: [.delete, .rename]) } ?? false
             MainActor.assumeIsolated {
                 // The folder itself moved away; the next reconcile re-opens whatever is at the path then.
-                if gone { self?.unwatch(id) } else { self?.folderChanged(id) }
+                if gone { self?.unwatch(id); self?.reconcile() } else { self?.folderChanged(id) }
             }
         }
         source.setCancelHandler { close(descriptor) }
@@ -160,7 +174,11 @@ import Foundation
             let gone = source.map { !$0.data.isDisjoint(with: [.delete, .rename]) } ?? false
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if gone { self.registrySource?.cancel(); self.registrySource = nil; return }
+                if gone {
+                    self.registrySource?.cancel(); self.registrySource = nil
+                    self.reconcile()
+                    return
+                }
                 self.registryPending?.cancel()
                 self.registryPending = Task { [weak self, registryDebounce = self.registryDebounce] in
                     try? await Task.sleep(for: registryDebounce)

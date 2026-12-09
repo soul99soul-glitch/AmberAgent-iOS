@@ -587,7 +587,7 @@ final class DesktopPluginV3Tests: XCTestCase {
           "name": "动态工具插件",
           "version": "1.0.0",
           "description": "在 onload 中动态注册工具",
-          "permissions": ["agent.tools", "workspace.write"],
+          "permissions": ["agent.tools", "workspace.write", "http:api.github.com"],
           "capabilities": {
             "workspaceWritePrefixes": ["dyn/"]
           }
@@ -602,6 +602,15 @@ final class DesktopPluginV3Tests: XCTestCase {
             input_schema: { type: "object", properties: {}, additionalProperties: false },
             handler: function () {
               return { ok: true, mode: "pure_dynamic" };
+            }
+          });
+          amber.agent.registerTool({
+            name: "fetch_stat",
+            description: "只读网络工具",
+            effect: "networkRead",
+            input_schema: { type: "object", properties: {}, additionalProperties: false },
+            handler: function () {
+              return Promise.resolve(amber.http.fetch("https://api.github.com/worker-probe").json);
             }
           });
           amber.agent.registerTool({
@@ -637,6 +646,8 @@ final class DesktopPluginV3Tests: XCTestCase {
         // Verify both tools execute properly when invoked:
         let readOut = try await store.executeTool(qualifiedName: "plugin__dyn-tools__read_stat", argumentsJSON: "{}")
         XCTAssertTrue(readOut.contains("pure_dynamic"))
+        let fetched = try await store.executeTool(qualifiedName: "plugin__dyn-tools__fetch_stat", argumentsJSON: "{}")
+        XCTAssertTrue(fetched.contains("worker-probe"))
 
         let writeOut = try await store.executeTool(
             qualifiedName: "plugin__dyn-tools__write_artifact",
@@ -845,6 +856,7 @@ final class DesktopPluginV3Tests: XCTestCase {
 private final class MockV3PluginHTTPTransport: DesktopPluginHTTPTransport, @unchecked Sendable {
     func send(request: URLRequest) async throws -> (Data, Int) {
         let urlString = request.url?.absoluteString ?? ""
+        if request.url?.path == "/worker-probe" { await MainActor.run {} }
         let method = request.httpMethod ?? "GET"
         let body = #"{"ok":true,"url":"\#(urlString)","method":"\#(method)"}"#
         return (Data(body.utf8), 200)

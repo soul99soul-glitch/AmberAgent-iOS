@@ -2,6 +2,16 @@ import XCTest
 @testable import AmberMac
 
 final class DesktopToolActivityTests: XCTestCase {
+    func testParsedMediaRefreshesForEqualLengthReplacement() {
+        var tool = DesktopToolCall(id: UUID().uuidString, name: "search_web",
+            output: #"{"images":["https://example.com/a.png"]}"#)
+        let first = DesktopToolPresentationCache.shared.entry(for: tool)
+        XCTAssertTrue(first === DesktopToolPresentationCache.shared.entry(for: tool))
+        tool.output = #"{"images":["https://example.com/b.png"]}"#
+        XCTAssertEqual(first.outputBytes, tool.output.utf8.count)
+        XCTAssertEqual(tool.resolvedImages.map(\.url), ["https://example.com/b.png"])
+    }
+
     private func activity(_ name: String, _ input: String, _ status: DesktopToolCall.Status = .complete) -> DesktopToolActivity {
         DesktopToolActivity(DesktopToolCall(id: "1", name: name, input: input, status: status))
     }

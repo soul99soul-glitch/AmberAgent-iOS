@@ -236,40 +236,19 @@ struct DesktopPacedInlineStatusText: View {
 
 /// Single-line in-place tool progress bar for an entire assistant turn.
 /// Replaces per-tool cards in the transcript so multi-step ReAct progress updates in a single line.
-struct DesktopTurnToolProgressBar: View {
+struct DesktopTurnToolProgressBar: View, Equatable {
     let progress: DesktopTurnToolProgress
     let conversationID: UUID
+    let messageID: UUID
     let collaborations: DesktopCollaborations?
     @Binding var expanded: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
     @State private var screenshotsExpanded = false
 
-    private var allImages: [DesktopMessageImage] {
-        progress.tools.filter {
-            CrossDeviceToolNames.processScreenshot($0.name, output: $0.output) == nil
-        }.flatMap(\.resolvedImages)
-    }
-
-    private var screenshots: [DesktopMessageImage] {
-        var seen = Set<String>()
-        return progress.tools.flatMap { tool -> [DesktopMessageImage] in
-            guard let shot = CrossDeviceToolNames.processScreenshot(tool.name, output: tool.output), !shot.isDuplicate else {
-                return []
-            }
-            let images = tool.resolvedImages
-            guard !images.isEmpty else { return [] }
-            if let relayId = shot.relayId, !seen.insert(relayId).inserted { return [] }
-            return images
-        }
-    }
-
-    private var allVideos: [DesktopVideoMedia] {
-        progress.tools.flatMap(\.resolvedVideos)
-    }
-
-    private var allAudios: [DesktopAudioMedia] {
-        progress.tools.flatMap(\.resolvedAudios)
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.messageID == rhs.messageID && lhs.conversationID == rhs.conversationID
+            && lhs.progress == rhs.progress && lhs.collaborations === rhs.collaborations
     }
 
     private var dispatchedMember: DesktopCollaborationOutput? {
@@ -281,6 +260,16 @@ struct DesktopTurnToolProgressBar: View {
     }
 
     var body: some View {
+        let presentations = progress.tools.map(DesktopToolPresentationCache.shared.entry(for:))
+        let allImages = presentations.filter { $0.screenshot == nil }.flatMap(\.images)
+        var seen = Set<String>()
+        let shots = presentations.flatMap { entry -> [DesktopMessageImage] in
+            guard let shot = entry.screenshot, !shot.isDuplicate, !entry.images.isEmpty else { return [] }
+            if let relay = shot.relayId, !seen.insert(relay).inserted { return [] }
+            return entry.images
+        }
+        let allVideos = presentations.flatMap(\.videos)
+        let allAudios = presentations.flatMap(\.audios)
         let member = dispatchedMember
         let headline = member.map { "\(DesktopPixelAgent.displayName($0.name))出发帮你查" } ?? progress.headline
         VStack(alignment: .leading, spacing: 8) {
@@ -291,7 +280,7 @@ struct DesktopTurnToolProgressBar: View {
                 HStack(spacing: 7) {
                     if let member {
                         DesktopPixelAgentIcon(name: member.name, size: 18, running: member.status == .running)
-                    } else if let returned = progress.tools.last.flatMap({ DesktopPixelAgent.returnedNames($0).first }),
+                    } else if let returned = presentations.last?.returns.first(where: { $0.status == .completed })?.name,
                        progress.status == .complete {
                         DesktopPixelAgentIcon(name: returned, size: 18)
                     } else {
@@ -337,7 +326,7 @@ struct DesktopTurnToolProgressBar: View {
             .help(headline)
             .accessibilityLabel("\(expanded ? "收起" : "展开")进度：\(headline)")
 
-            let returns = DesktopPixelAgent.returnGroups(progress.tools)
+            let returns = DesktopPixelAgent.returnGroups(presentations.map(\.returns))
             ForEach(returns) { group in
                 DesktopPixelAgentReturnCapsule(items: group.items)
             }
@@ -345,7 +334,6 @@ struct DesktopTurnToolProgressBar: View {
             if !allImages.isEmpty {
                 DesktopMessageImageGallery(images: allImages, maxWidth: 480, alignment: .leading)
             }
-            let shots = screenshots
             if !shots.isEmpty {
                 DisclosureGroup(isExpanded: $screenshotsExpanded) {
                     DesktopMessageImageGallery(images: shots, maxWidth: 320, alignment: .leading)

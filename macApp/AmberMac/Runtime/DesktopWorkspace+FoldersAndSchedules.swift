@@ -303,8 +303,9 @@ extension DesktopWorkspace {
                     let saved = try await storage.save(latest)
                     guard let index = conversations.firstIndex(where: { $0.id == owner }) else { return }
                     conversations[index].messages = saved.messages
-                    conversations[index].canonicalJSON = saved.canonicalJSON
+                    if let canonical = saved.canonicalJSON { conversations[index].canonicalJSON = canonical }
                     conversations[index].updatedAt = saved.updatedAt
+                    noteConversationHistory(conversations[index], edited: true)
                     updateSummary(conversations[index])
                     savedCollaborationRuns.insert(runID)
                     if !unsavedConversationIDs.contains(owner), !unsavedMetadataIDs.contains(owner) {
@@ -412,7 +413,7 @@ extension DesktopWorkspace {
                 guard await flush() else { throw DesktopRuntimeError.message("现有会话尚未保存，请先导出会话备份并检查磁盘。") }
                 let restored = try await backupCoordinator.restore(value)
                 for conversation in restored.conversations {
-                    conversations.append(conversation)
+                    insertLoadedConversation(conversation)
                     updateSummary(conversation)
                 }
                 if let id = restored.knowledgeConversationID ?? restored.conversations.first?.id { select(id) }
@@ -465,7 +466,7 @@ extension DesktopWorkspace {
                 await persistence?.value
                 let saved = try await storage.save(conversation)
                 saveDraft()
-                conversations.insert(saved, at: 0)
+                insertLoadedConversation(saved, atFront: true)
                 updateSummary(saved)
                 selectedID = saved.id
                 showsTaskBoard = false
@@ -510,7 +511,7 @@ extension DesktopWorkspace {
         case .newConversation:
             var conversation = DesktopConversation()
             conversation.title = Self.scheduledTitle(task.name, at: startedAt)
-            conversations.insert(conversation, at: 0)
+            insertLoadedConversation(conversation, atFront: true)
             conversationID = conversation.id
             isNew = true
         case .appendTo(let id):
@@ -556,7 +557,7 @@ extension DesktopWorkspace {
             request = try validatedRequest(configuration)
             user = try provider.userMessage(id: UUID(), text: task.prompt, attachments: [])
         } catch {
-            if isNew { conversations.removeAll { $0.id == conversationID } }
+            if isNew { removeLoadedConversation(conversationID) }
             return failed(error.localizedDescription)
         }
         conversations[index].messages.append(user)
@@ -733,10 +734,10 @@ extension DesktopWorkspace {
                     assistantID = reply.id
                 }
                 finishScheduledReply(owner: owner, replyID: assistantID, state: result.state)
-            } else if Date().timeIntervalSince(lastCheckpoint) >= 1,
+            } else if Date().timeIntervalSince(lastCheckpoint) >= 2.5,
                       let value = conversations.first(where: { $0.id == owner }) {
                 lastCheckpoint = Date()
-                persist(value)
+                persist(value, streamingCheckpoint: true)
             }
         }
         for await _ in run.signals {
