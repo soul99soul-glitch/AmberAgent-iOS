@@ -2557,6 +2557,21 @@ final class VoiceCallSession {
         audioPipeline.onSessionInterrupted = { [weak self] began in
             self?.handleAudioPipelineInterruption(began: began)
         }
+        audioPipeline.onEngineRecovered = { [weak self] in
+            self?.handleAudioPipelineEngineRecovered()
+        }
+    }
+
+    private func handleAudioPipelineEngineRecovered() {
+        guard isActive, didStartCascadedAudioPipeline, !isAudioSessionInterrupted else { return }
+        audioRoute = audioPipeline.currentRoute
+        updatePipelineSpeakingGate()
+        if phase == .speaking {
+            isSpeakingASRActive = false
+            updateSpeakingASR()
+        } else {
+            resumeCascadedCapture()
+        }
     }
 
     private static let audioInterruptionStatusLine = "音频暂时中断，等待恢复…"

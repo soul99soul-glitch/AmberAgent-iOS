@@ -1,4 +1,6 @@
 import AVFoundation
+import os
+import UIKit
 import XCTest
 @preconcurrency import Shared
 @testable import iosApp
@@ -547,6 +549,264 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(session.errorMessage, "通话音频中断后未能恢复，请重试。")
     }
 
+    func testPipelineIgnoresStartupInterruptionAndOneWayReasonsWithoutStallingCall() async throws {
+        let center = NotificationCenter()
+        let sharedSettings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let asr = StubVoiceASRService()
+        let transport = StubVoiceCallTransport()
+
+        var activationCount = 0
+        let engineRunning = OSAllocatedUnfairLock(initialState: true)
+        let pipeline = VoiceAudioPipeline(
+            notificationCenter: center,
+            isAppForegroundActive: { true },
+            interruptionProbeDelays: [.milliseconds(20)],
+            foregroundReturnProbeDelay: .milliseconds(20),
+            configChangeDebounceDelay: .milliseconds(20),
+            activateAndStartOverride: {
+                activationCount += 1
+                if activationCount == 1 {
+                    // Interruption arriving during initial session/engine startup must not poison the new call.
+                    center.post(
+                        name: AVAudioSession.interruptionNotification,
+                        object: nil,
+                        userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue]
+                    )
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+                engineRunning.withLock { $0 = true }
+            },
+            probeSessionReactivationOverride: { true },
+            engineRunningOverride: { engineRunning.withLock { $0 } }
+        )
+
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline,
+            ttsPlayer: IOSTTSPlayer(),
+            asrFactory: { _ in asr },
+            transportFactory: { transport }
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        defer { session.endCall() }
+
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertNil(session.activeStatusLine)
+        XCTAssertEqual(activationCount, 1)
+        let initialASRStarts = asr.startCount
+        XCTAssertGreaterThan(initialASRStarts, 0)
+
+        // One-way `.appWasSuspended` and `.routeDisconnected` `.began` notifications have no `.ended`.
+        // When the engine stopped, the pipeline must recover silently instead of stalling in interruption status.
+        engineRunning.withLock { $0 = false }
+        center.post(
+            name: AVAudioSession.interruptionNotification,
+            object: nil,
+            userInfo: [
+                AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue,
+                AVAudioSessionInterruptionReasonKey: UInt(1) // AVAudioSession.InterruptionReason.appWasSuspended
+            ]
+        )
+        for _ in 0..<50 where activationCount < 2 || asr.startCount <= initialASRStarts {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(activationCount, 2)
+        XCTAssertNil(session.activeStatusLine)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertGreaterThan(asr.startCount, initialASRStarts)
+
+        let asrStartsBeforeRouteDisconnect = asr.startCount
+        engineRunning.withLock { $0 = false }
+        center.post(
+            name: AVAudioSession.interruptionNotification,
+            object: nil,
+            userInfo: [
+                AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue,
+                AVAudioSessionInterruptionReasonKey: AVAudioSession.InterruptionReason.routeDisconnected.rawValue
+            ]
+        )
+        for _ in 0..<50 where activationCount < 3 || asr.startCount <= asrStartsBeforeRouteDisconnect {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(activationCount, 3)
+        XCTAssertNil(session.activeStatusLine)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertGreaterThan(asr.startCount, asrStartsBeforeRouteDisconnect)
+    }
+
+    func testPipelineScopesConfigChangeToActiveEngineAndRecoversDroppedInterruptionEnded() async throws {
+        let center = NotificationCenter()
+        let sharedSettings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let asr = StubVoiceASRService()
+        let transport = StubVoiceCallTransport()
+
+        let activeEngineToken = NSObject()
+        let unrelatedEngineToken = NSObject()
+        let activeEngineID = ObjectIdentifier(activeEngineToken)
+        var activationCount = 0
+        let engineRunning = OSAllocatedUnfairLock(initialState: true)
+        let canReactivateSession = OSAllocatedUnfairLock(initialState: false)
+        let foregroundActive = true
+
+        let pipeline = VoiceAudioPipeline(
+            notificationCenter: center,
+            isAppForegroundActive: { foregroundActive },
+            interruptionProbeDelays: [.milliseconds(25), .milliseconds(25)],
+            foregroundReturnProbeDelay: .milliseconds(20),
+            configChangeDebounceDelay: .milliseconds(20),
+            activateAndStartOverride: {
+                activationCount += 1
+                engineRunning.withLock { $0 = true }
+            },
+            probeSessionReactivationOverride: { canReactivateSession.withLock { $0 } },
+            engineRunningOverride: { engineRunning.withLock { $0 } },
+            activeEngineIDOverride: { activeEngineID }
+        )
+
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline,
+            ttsPlayer: IOSTTSPlayer(),
+            asrFactory: { _ in asr },
+            transportFactory: { transport }
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        defer { session.endCall() }
+        XCTAssertEqual(activationCount, 1)
+
+        // Configuration change from an unrelated/discarded AVAudioEngine must be ignored.
+        engineRunning.withLock { $0 = false }
+        center.post(name: .AVAudioEngineConfigurationChange, object: unrelatedEngineToken)
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(activationCount, 1)
+        XCTAssertNil(session.activeStatusLine)
+
+        // Configuration change for the active stopped engine recovers silently without flashing interruption status.
+        let asrStartsBeforeConfigRecovery = asr.startCount
+        center.post(name: .AVAudioEngineConfigurationChange, object: activeEngineToken)
+        for _ in 0..<50 where activationCount < 2 || asr.startCount <= asrStartsBeforeConfigRecovery {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(activationCount, 2)
+        XCTAssertNil(session.activeStatusLine)
+        XCTAssertEqual(session.phase, .listening)
+
+        // Real interruption `.began` pauses call while interrupter holds audio (probe refused).
+        canReactivateSession.withLock { $0 = false }
+        center.post(
+            name: AVAudioSession.interruptionNotification,
+            object: nil,
+            userInfo: [
+                AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue,
+                AVAudioSessionInterruptionReasonKey: AVAudioSession.InterruptionReason.default.rawValue
+            ]
+        )
+        for _ in 0..<50 where session.activeStatusLine != "音频暂时中断，等待恢复…" {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.activeStatusLine, "音频暂时中断，等待恢复…")
+        try? await Task.sleep(for: .milliseconds(70))
+        XCTAssertEqual(session.activeStatusLine, "音频暂时中断，等待恢复…")
+        XCTAssertEqual(activationCount, 2)
+
+        // Even if iOS drops `.ended`, returning active when session is free recovers automatically.
+        let asrStartsBeforeResume = asr.startCount
+        canReactivateSession.withLock { $0 = true }
+        center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        for _ in 0..<50 where session.activeStatusLine != nil || activationCount < 3 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(activationCount, 3)
+        XCTAssertNil(session.activeStatusLine)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertGreaterThan(asr.startCount, asrStartsBeforeResume)
+    }
+
+    func testStandardVoiceCallStreamsMiniMaxProfileAndReturnsToListeningAfterPreview() async throws {
+        let sharedSettings = makeIsolatedSettingsStore()
+        let miniMax = TtsEngineProfile(
+            id: "minimax-zhao",
+            name: "MiniMax",
+            provider: .minimax,
+            baseUrl: "https://api.minimaxi.com/v1",
+            apiKeyRef: nil,
+            linkedChatProviderId: nil,
+            groupId: nil,
+            model: "speech-2.8-hd",
+            voiceId: "zhao_kuangyin_henan_v2",
+            speed: 0.80,
+            instructions: "",
+            streaming: true
+        )
+        _ = try XCTUnwrap(sharedSettings.upsertTtsProfile(miniMax, apiKey: "sk-minimax-test", activate: true))
+
+        let synthesizer = RecordingMiniMaxCallTTS()
+        let audioBackend = StubCallAudioBackend()
+        let ttsPlayer = IOSTTSPlayer(cloudSynthesizer: synthesizer, playbackBackend: audioBackend)
+
+        // 1. Standalone preview succeeds.
+        ttsPlayer.speak(
+            text: "你好，这是 Amber 的语音试听。",
+            profile: sharedSettings.activeTtsProfile(),
+            apiKey: sharedSettings.resolvedTtsApiKey(for: miniMax),
+            baseUrl: sharedSettings.resolvedTtsBaseUrl(for: miniMax),
+            manageAudioKeepAlive: false
+        )
+        for _ in 0..<50 where audioBackend.playedCount < 1 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(audioBackend.playedCount, 1)
+        audioBackend.finishCurrent()
+        for _ in 0..<50 where ttsPlayer.isSpeaking {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        // 2. Standard cascaded voice call streams reply using the exact MiniMax configuration.
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let pipeline = StubVoiceAudioPipeline()
+        let asr = StubVoiceASRService()
+        let transport = StubVoiceCallTransport()
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline,
+            ttsPlayer: ttsPlayer,
+            asrFactory: { _ in asr },
+            transportFactory: { transport }
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        defer { session.endCall() }
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertNil(session.activeStatusLine)
+
+        asr.onFinalTranscript?("你在吗")
+        XCTAssertEqual(session.phase, .thinking)
+
+        transport.callbacks?.onAssistantTextDelta("在呢，有啥事儿直接说。")
+        transport.callbacks?.onAssistantTurnCompleted()
+        for _ in 0..<50 where audioBackend.playedCount < 2 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.phase, .speaking)
+        let callRequest = try XCTUnwrap(synthesizer.recordedRequests().last)
+        XCTAssertEqual(callRequest.profile.provider, .minimax)
+        XCTAssertEqual(callRequest.profile.model, "speech-2.8-hd")
+        XCTAssertEqual(callRequest.profile.voiceId, "zhao_kuangyin_henan_v2")
+        XCTAssertEqual(callRequest.profile.speed, 0.80, accuracy: 0.001)
+        XCTAssertEqual(callRequest.baseUrl, "https://api.minimaxi.com/v1")
+
+        audioBackend.finishCurrent()
+        for _ in 0..<50 where session.phase != .listening {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertNil(session.activeStatusLine)
+    }
+
     // MARK: - Helpers
 
     private func makeIsolatedSettingsStore() -> IOSSharedSettingsStore {
@@ -675,13 +935,42 @@ private final class StubCallCloudTTS: CloudTTSSynthesizing, @unchecked Sendable 
     }
 }
 
+private final class RecordingMiniMaxCallTTS: CloudTTSSynthesizing, @unchecked Sendable {
+    struct Request: Sendable {
+        let text: String
+        let profile: TtsEngineProfile
+        let apiKey: String?
+        let baseUrl: String
+    }
+
+    private let lock = NSLock()
+    private var requests: [Request] = []
+
+    func recordedRequests() -> [Request] {
+        lock.withLock { requests }
+    }
+
+    func synthesize(text: String, profile: TtsEngineProfile, apiKey: String?, resolvedBaseUrl: String) async throws -> CloudTTSAudioChunk {
+        lock.withLock {
+            requests.append(Request(text: text, profile: profile, apiKey: apiKey, baseUrl: resolvedBaseUrl))
+        }
+        return CloudTTSAudioChunk(data: Data("audio:\(text)".utf8), formatHint: "mp3")
+    }
+}
+
 @MainActor
 private final class StubCallAudioBackend: StreamingAudioPlaybackBackend {
     var onFinishedChunk: (() -> Void)?
     var onOutputLevelChanged: ((Float) -> Void)?
     var lastInterruptFadeOutMs: Int?
+    var playedCount = 0
 
-    func play(audioData: Data) throws {}
+    func play(audioData: Data) throws {
+        playedCount += 1
+    }
+    func finishCurrent() {
+        onFinishedChunk?()
+    }
     func interrupt(fadeOutMs: Int) { lastInterruptFadeOutMs = fadeOutMs }
     func stopImmediately() { lastInterruptFadeOutMs = 0 }
 }

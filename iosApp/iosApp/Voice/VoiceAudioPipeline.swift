@@ -4,6 +4,7 @@ import CoreAudio
 #endif
 import Foundation
 #if os(iOS)
+import UIKit
 import WebRTC
 #endif
 
@@ -131,6 +132,7 @@ protocol VoiceAudioPipelineControlling: AnyObject {
     var onBargeInDetected: (() -> Void)? { get set }
     var onRouteChanged: ((VoiceAudioRoute) -> Void)? { get set }
     var onSessionInterrupted: ((Bool) -> Void)? { get set }
+    var onEngineRecovered: (() -> Void)? { get set }
 
     func start() async throws
     func stop()
@@ -146,6 +148,7 @@ protocol VoiceAudioPipelineControlling: AnyObject {
 
 extension VoiceAudioPipelineControlling {
     var onSessionInterrupted: ((Bool) -> Void)? { get { nil } set {} }
+    var onEngineRecovered: (() -> Void)? { get { nil } set {} }
     func resumeAfterInterruption() async throws {}
     func toggleSpeakerOverride() {}
 }
@@ -174,6 +177,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     var onBargeInDetected: (() -> Void)?
     var onRouteChanged: ((VoiceAudioRoute) -> Void)?
     var onSessionInterrupted: ((Bool) -> Void)?
+    var onEngineRecovered: (() -> Void)?
 
     private(set) var currentRoute: VoiceAudioRoute = .speaker
     private(set) var isMuted = false
@@ -204,6 +208,40 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     private var observerTokens: [NSObjectProtocol] = []
     private var configRecoveryTask: Task<Void, Never>?
     private var recoveryID: UUID?
+    #if os(iOS)
+    private var interruptionProbeTask: Task<Void, Never>?
+    private let notificationCenter: NotificationCenter
+    private let isAppForegroundActive: @MainActor () -> Bool
+    private let interruptionProbeDelays: [Duration]
+    private let foregroundReturnProbeDelay: Duration
+    private let configChangeDebounceDelay: Duration
+    private let activateAndStartOverride: (@MainActor () async throws -> Void)?
+    private let probeSessionReactivationOverride: (@Sendable () -> Bool)?
+    private let engineRunningOverride: (@Sendable () -> Bool)?
+    private let activeEngineIDOverride: (@Sendable () -> ObjectIdentifier?)?
+
+    init(
+        notificationCenter: NotificationCenter = .default,
+        isAppForegroundActive: (@MainActor () -> Bool)? = nil,
+        interruptionProbeDelays: [Duration] = [.milliseconds(1_500), .milliseconds(2_500), .milliseconds(4_000)],
+        foregroundReturnProbeDelay: Duration = .milliseconds(300),
+        configChangeDebounceDelay: Duration = .milliseconds(150),
+        activateAndStartOverride: (@MainActor () async throws -> Void)? = nil,
+        probeSessionReactivationOverride: (@Sendable () -> Bool)? = nil,
+        engineRunningOverride: (@Sendable () -> Bool)? = nil,
+        activeEngineIDOverride: (@Sendable () -> ObjectIdentifier?)? = nil
+    ) {
+        self.notificationCenter = notificationCenter
+        self.isAppForegroundActive = isAppForegroundActive ?? { UIApplication.shared.applicationState == .active }
+        self.interruptionProbeDelays = interruptionProbeDelays
+        self.foregroundReturnProbeDelay = foregroundReturnProbeDelay
+        self.configChangeDebounceDelay = configChangeDebounceDelay
+        self.activateAndStartOverride = activateAndStartOverride
+        self.probeSessionReactivationOverride = probeSessionReactivationOverride
+        self.engineRunningOverride = engineRunningOverride
+        self.activeEngineIDOverride = activeEngineIDOverride
+    }
+    #endif
 
     /// State shared with the realtime audio tap callback, synchronized via a lock.
     private final class TapSharedState: @unchecked Sendable {
@@ -231,7 +269,10 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         isInterrupted = false
         configRecoveryTask?.cancel()
         configRecoveryTask = nil
-        installObserversIfNeeded(generation: startGeneration)
+        #if os(iOS)
+        interruptionProbeTask?.cancel()
+        interruptionProbeTask = nil
+        #endif
         tapState.lock.withLock {
             tapState.isMuted = isMuted
             tapState.isAgentSpeaking = false
@@ -246,18 +287,29 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             throw CancellationError()
         }
         self.isRunning = true
+        installObserversIfNeeded(generation: startGeneration)
         refreshCurrentRoute()
     }
 
     func resumeAfterInterruption() async throws {
+        try await recoverEngine(cancelConfigRecovery: true)
+    }
+
+    private func recoverEngine(cancelConfigRecovery: Bool) async throws {
         guard isRunning else { return }
         let expectedGeneration = generation
         let recovery = UUID()
         recoveryID = recovery
         defer { if recoveryID == recovery { recoveryID = nil } }
         isInterrupted = false
-        configRecoveryTask?.cancel()
-        configRecoveryTask = nil
+        if cancelConfigRecovery {
+            configRecoveryTask?.cancel()
+            configRecoveryTask = nil
+        }
+        #if os(iOS)
+        interruptionProbeTask?.cancel()
+        interruptionProbeTask = nil
+        #endif
         tapState.lock.withLock {
             tapState.vad.reset()
             tapState.lastSpeechState = false
@@ -286,6 +338,12 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     }
 
     private func activateSessionAndStartEngine(generation startGeneration: Int) async throws {
+        #if os(iOS)
+        if let activateAndStartOverride {
+            try await activateAndStartOverride()
+            return
+        }
+        #endif
         let preferSpeakerSnapshot = preferSpeaker
         let engineState = engineState
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
@@ -326,9 +384,11 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     private nonisolated func startEngine(voiceProcessing: Bool, generation: Int) throws -> AVAudioEngine {
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
-        try inputNode.setVoiceProcessingEnabled(voiceProcessing)
-        // Connect the output reference before installing the input tap.
-        _ = engine.mainMixerNode
+        if voiceProcessing {
+            try inputNode.setVoiceProcessingEnabled(true)
+            // Connect the output reference before installing the input tap.
+            _ = engine.mainMixerNode
+        }
         let format = inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             #if os(macOS)
@@ -337,13 +397,16 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             throw CocoaError(.featureUnsupported)
             #endif
         }
-        installInputTap(on: inputNode, format: format, generation: generation)
+        installInputTap(on: inputNode, format: nil, generation: generation)
         engine.prepare()
         do {
             try engine.start()
         } catch {
             inputNode.removeTap(onBus: 0)
             engine.stop()
+            if inputNode.isVoiceProcessingEnabled {
+                try? inputNode.setVoiceProcessingEnabled(false)
+            }
             throw error
         }
         return engine
@@ -356,18 +419,27 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         isInterrupted = false
         configRecoveryTask?.cancel()
         configRecoveryTask = nil
+        #if os(iOS)
+        interruptionProbeTask?.cancel()
+        interruptionProbeTask = nil
+        #endif
         removeObservers()
         let engineState = engineState
         tapState.lock.withLock { tapState.hasVoiceProcessing = false }
         onInputLevelChanged?(0)
 
+        #if os(iOS)
+        let shouldDeactivateRealAudioSession = activateAndStartOverride == nil
+        #endif
         Self.enqueueAudioWork {
             engineState.cuePlayer?.stop()
             engineState.cuePlayer = nil
             engineState.stopEngine()
             #if os(iOS)
-            try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(false)
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if shouldDeactivateRealAudioSession {
+                try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(false)
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
             #endif
         }
     }
@@ -463,7 +535,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
 
     // MARK: - Input Tap
 
-    private nonisolated func installInputTap(on inputNode: AVAudioInputNode, format: AVAudioFormat, generation: Int) {
+    private nonisolated func installInputTap(on inputNode: AVAudioInputNode, format: AVAudioFormat?, generation: Int) {
         let sharedState = tapState
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable [weak self] buffer, _ in
             guard let floatData = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
@@ -536,17 +608,24 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     private func installObserversIfNeeded(generation: Int) {
         #if os(iOS)
         guard observerTokens.isEmpty else { return }
-        let center = NotificationCenter.default
+        let center = notificationCenter
         observerTokens.append(
             center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
                 let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
                 Task { @MainActor [weak self] in
-                    guard let self, self.generation == generation else { return }
+                    guard let self, self.isRunning, self.generation == generation else { return }
                     self.refreshCurrentRoute()
                     if let rawReason,
                        let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
                        reason == .oldDeviceUnavailable || reason == .newDeviceAvailable || reason == .routeConfigurationChange {
-                        self.scheduleEngineRecoveryIfNeeded(expectedGeneration: generation)
+                        if self.isInterrupted {
+                            self.scheduleForegroundInterruptionRecoveryIfNeeded(
+                                expectedGeneration: generation,
+                                delays: [self.foregroundReturnProbeDelay]
+                            )
+                        } else {
+                            self.scheduleEngineRecoveryIfNeeded(expectedGeneration: generation, changedEngineID: nil)
+                        }
                     }
                 }
             }
@@ -554,16 +633,35 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         observerTokens.append(
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
                 let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                let rawReason = note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt
+                let wasSuspended = (note.userInfo?["AVAudioSessionInterruptionWasSuspendedKey"] as? Bool) == true
                 Task { @MainActor [weak self] in
-                    guard let self, self.generation == generation, let rawType,
+                    guard let self, self.isRunning, self.generation == generation, let rawType,
                           let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
                     if type == .began {
+                        let reason = rawReason.flatMap(AVAudioSession.InterruptionReason.init(rawValue:))
+                        // iOS delivers `appWasSuspended` (rawValue 1) and `.routeDisconnected` as one-way `.began`
+                        // notifications with no matching `.ended`. Recover the engine instead of stalling forever.
+                        let isAppSuspendedReason = rawReason == 1 || (reason == nil && wasSuspended)
+                        if isAppSuspendedReason || reason == .routeDisconnected {
+                            self.refreshCurrentRoute()
+                            self.scheduleEngineRecoveryIfNeeded(expectedGeneration: generation, changedEngineID: nil)
+                            return
+                        }
                         self.isInterrupted = true
                         self.configRecoveryTask?.cancel()
                         self.configRecoveryTask = nil
+                        self.interruptionProbeTask?.cancel()
+                        self.interruptionProbeTask = nil
                         self.pauseEngineForInterruption()
                         self.onSessionInterrupted?(true)
+                        self.scheduleForegroundInterruptionRecoveryIfNeeded(
+                            expectedGeneration: generation,
+                            delays: self.interruptionProbeDelays
+                        )
                     } else if type == .ended, self.isInterrupted {
+                        self.interruptionProbeTask?.cancel()
+                        self.interruptionProbeTask = nil
                         self.isInterrupted = false
                         self.onSessionInterrupted?(false)
                     }
@@ -571,10 +669,11 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             }
         )
         observerTokens.append(
-            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
+            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
+                let changedEngineID = note.object.map { ObjectIdentifier($0 as AnyObject) }
                 Task { @MainActor [weak self] in
-                    guard let self, self.generation == generation else { return }
-                    self.scheduleEngineRecoveryIfNeeded(expectedGeneration: generation)
+                    guard let self, self.isRunning, self.generation == generation else { return }
+                    self.scheduleEngineRecoveryIfNeeded(expectedGeneration: generation, changedEngineID: changedEngineID)
                 }
             }
         )
@@ -585,10 +684,23 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                     self.isInterrupted = true
                     self.configRecoveryTask?.cancel()
                     self.configRecoveryTask = nil
+                    self.interruptionProbeTask?.cancel()
+                    self.interruptionProbeTask = nil
                     self.pauseEngineForInterruption()
                     self.onSessionInterrupted?(true)
                     self.isInterrupted = false
                     self.onSessionInterrupted?(false)
+                }
+            }
+        )
+        observerTokens.append(
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRunning, self.isInterrupted, self.generation == generation else { return }
+                    self.scheduleForegroundInterruptionRecoveryIfNeeded(
+                        expectedGeneration: generation,
+                        delays: [self.foregroundReturnProbeDelay] + self.interruptionProbeDelays
+                    )
                 }
             }
         )
@@ -608,29 +720,119 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         }
     }
 
-    private func scheduleEngineRecoveryIfNeeded(expectedGeneration: Int) {
+    #if os(iOS)
+    private func scheduleForegroundInterruptionRecoveryIfNeeded(expectedGeneration: Int, delays: [Duration]) {
+        guard isRunning, isInterrupted, recoveryID == nil, generation == expectedGeneration, !delays.isEmpty else { return }
+        interruptionProbeTask?.cancel()
+        interruptionProbeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for delay in delays {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, self.isRunning, self.isInterrupted,
+                      self.recoveryID == nil, self.generation == expectedGeneration else { return }
+                guard self.isAppForegroundActive() else { return }
+                let preferSpeakerSnapshot = self.preferSpeaker
+                let probeOverride = self.probeSessionReactivationOverride
+                let canResume = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    Self.enqueueAudioWork {
+                        if let probeOverride {
+                            continuation.resume(returning: probeOverride())
+                            return
+                        }
+                        let session = AVAudioSession.sharedInstance()
+                        do {
+                            try Self.configureSession(session, preferSpeaker: preferSpeakerSnapshot)
+                            try session.setActive(true)
+                            BackgroundAudioKeepAlive.recordMediaSessionActivation()
+                            continuation.resume(returning: true)
+                        } catch {
+                            continuation.resume(returning: false)
+                        }
+                    }
+                }
+                guard !Task.isCancelled, self.isRunning, self.isInterrupted,
+                      self.recoveryID == nil, self.generation == expectedGeneration else { return }
+                if canResume {
+                    self.interruptionProbeTask = nil
+                    self.isInterrupted = false
+                    self.onSessionInterrupted?(false)
+                    return
+                }
+            }
+        }
+    }
+    #endif
+
+    private func scheduleEngineRecoveryIfNeeded(expectedGeneration: Int, changedEngineID: ObjectIdentifier?) {
         guard isRunning, !isInterrupted, recoveryID == nil, generation == expectedGeneration else { return }
         configRecoveryTask?.cancel()
         configRecoveryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
-            guard let self, !Task.isCancelled, self.isRunning, !self.isInterrupted,
-                  self.generation == expectedGeneration else { return }
+            guard let self else { return }
+            #if os(iOS)
+            let debounce = self.configChangeDebounceDelay
+            #else
+            let debounce: Duration = .milliseconds(150)
+            #endif
+            try? await Task.sleep(for: debounce)
+            guard !Task.isCancelled, self.isRunning, !self.isInterrupted,
+                  self.recoveryID == nil, self.generation == expectedGeneration else { return }
             let engineState = self.engineState
+            #if os(iOS)
+            let runningOverride = self.engineRunningOverride
+            let activeIDOverride = self.activeEngineIDOverride
+            #endif
             let needsRestart = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 Self.enqueueAudioWork {
+                    if let changedEngineID {
+                        #if os(iOS)
+                        let currentID = activeIDOverride?() ?? engineState.engine.map(ObjectIdentifier.init)
+                        #else
+                        let currentID = engineState.engine.map(ObjectIdentifier.init)
+                        #endif
+                        guard currentID == changedEngineID else {
+                            continuation.resume(returning: false)
+                            return
+                        }
+                    }
+                    #if os(iOS)
+                    if let runningOverride {
+                        continuation.resume(returning: !runningOverride())
+                        return
+                    }
+                    #endif
                     continuation.resume(returning: engineState.engine?.isRunning != true)
                 }
             }
             guard needsRestart, !Task.isCancelled, self.isRunning, !self.isInterrupted,
-                  self.generation == expectedGeneration else { return }
-            self.onSessionInterrupted?(true)
-            self.onSessionInterrupted?(false)
+                  self.recoveryID == nil, self.generation == expectedGeneration else { return }
+            do {
+                try await self.recoverEngine(cancelConfigRecovery: false)
+                guard !Task.isCancelled, self.isRunning, !self.isInterrupted,
+                      self.generation == expectedGeneration else { return }
+                self.configRecoveryTask = nil
+                self.onEngineRecovered?()
+            } catch {
+                guard !Task.isCancelled, self.isRunning, !self.isInterrupted,
+                      self.generation == expectedGeneration else { return }
+                self.configRecoveryTask = nil
+                self.onSessionInterrupted?(true)
+                self.onSessionInterrupted?(false)
+            }
         }
     }
 
     private func removeObservers() {
+        #if os(iOS)
+        let center = notificationCenter
+        #else
+        let center = NotificationCenter.default
+        #endif
         for token in observerTokens {
-            NotificationCenter.default.removeObserver(token)
+            center.removeObserver(token)
         }
         observerTokens.removeAll()
     }
