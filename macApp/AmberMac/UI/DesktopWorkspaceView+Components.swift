@@ -60,7 +60,7 @@ struct DesktopSelectedTranscript: View {
 
     var body: some View {
         if let conversation = workspace.selectedConversation {
-            DesktopTranscript(conversation: conversation, workspace: workspace, focusRequest: focusRequest, findRequest: findRequest)
+            DesktopTranscript(conversation: conversation, workspace: workspace, focusRequest: focusRequest, findRequest: findRequest, showsTopFade: true)
         }
     }
 }
@@ -114,214 +114,37 @@ struct WelcomeSuggestionButton: View {
     }
 }
 
-/// Top-right toolbar capsule bar that shortens when the right inspector expands and lengthens when the right
-/// inspector collapses, using a bouncy Liquid Glass morph (`DesktopLiquidMotion.toolbarCapsuleTransform`) while
-/// keeping the trailing `sidebar.right` toggle button at a fixed window coordinate (`ΔX = 0`).
-struct DesktopToolbarLiquidCapsule: View, Animatable {
-    @Bindable var workspace: DesktopWorkspace
-    var extensionProgress: CGFloat
-    let reduceMotion: Bool
-    let inspectorVisible: Bool
-    @Binding var insightsPresented: Bool
-    @Binding var shelfPresented: Bool
-    @Binding var filesPresented: Bool
-    @Binding var tasksPresented: Bool
-    @Binding var pluginInspectorPresented: Bool
-    @Binding var commandPalettePresented: Bool
-    let onLocateArtifact: (UUID) -> Void
-    let onFocusComposer: () -> Void
-    let onToggleInspector: () -> Void
-
-    nonisolated var animatableData: CGFloat {
-        get { extensionProgress }
-        set { extensionProgress = newValue }
-    }
+/// Fixed-size rail labels keep selection and counts independent of the conversation layout.
+struct DesktopRailIcon: View {
+    let symbol: String
+    var selected = false
+    var badge = 0
 
     var body: some View {
-        let isChat = workspace.activeSurface == .chat
-        let hasPluginItem = !workspace.plugins.inspectorSnapshots.isEmpty
-        let extraItemCount = isChat ? (hasPluginItem ? 5 : 4) : 0
-        let transform = DesktopLiquidMotion.toolbarCapsuleTransform(
-            extensionProgress: isChat ? extensionProgress : 0.0,
-            extraItemCount: extraItemCount,
-            reduceMotion: reduceMotion
-        )
-        let effectiveWidth: CGFloat = isChat ? transform.width : 42.0
-        let capsuleShape = DesktopLiquidCapsuleShape(waistPinch: isChat ? transform.waistPinch : 0.0)
-
-        HStack(spacing: 0) {
-            DesktopToolbarIconButton(
-                systemName: "command",
-                help: "命令面板 ⌘K",
-                accessibilityLabel: "命令面板",
-                action: { commandPalettePresented = true }
-            )
-            .padding(.leading, 4)
-
-            if isChat {
-                HStack(spacing: 4) {
-                    collapsibleItem(index: 0, totalCount: extraItemCount) {
-                        DesktopToolbarIconButton(
-                            systemName: "text.bubble",
-                            help: "上下文与回顾",
-                            accessibilityLabel: "上下文与回顾",
-                            disabled: !workspace.hasSelectedConversation || workspace.isLoading,
-                            isActive: insightsPresented,
-                            action: { insightsPresented.toggle() }
-                        )
-                        .popover(isPresented: $insightsPresented, arrowEdge: .bottom) {
-                            DesktopConversationInsightsView(workspace: workspace)
-                        }
-                    }
-
-                    collapsibleItem(index: 1, totalCount: extraItemCount) {
-                        DesktopToolbarIconButton(
-                            systemName: "pin",
-                            help: "产物架",
-                            accessibilityLabel: "产物架",
-                            disabled: !workspace.hasSelectedConversation || workspace.isLoading,
-                            isActive: shelfPresented,
-                            action: { shelfPresented.toggle() }
-                        )
-                        .popover(isPresented: $shelfPresented, arrowEdge: .bottom) {
-                            DesktopArtifactShelfView(workspace: workspace, onLocate: onLocateArtifact)
-                        }
-                    }
-
-                    collapsibleItem(index: 2, totalCount: extraItemCount) {
-                        DesktopToolbarIconButton(
-                            systemName: "folder",
-                            help: "此会话的文件与产物",
-                            accessibilityLabel: "会话文件",
-                            disabled: workspace.selectedID == nil || workspace.isLoading,
-                            action: { filesPresented = true }
-                        )
-                    }
-
-                    collapsibleItem(index: 3, totalCount: extraItemCount) {
-                        DesktopToolbarIconButton(
-                            systemName: "checklist",
-                            help: "工具任务与待确认操作",
-                            accessibilityLabel: "任务工作台",
-                            showsApprovalPulse: workspace.agentTasks.records.contains(where: { $0.approval != nil }),
-                            bounceValue: workspace.agentTasks.records.filter { $0.status == .completed }.count,
-                            action: { tasksPresented = true }
-                        )
-                    }
-
-                    if hasPluginItem {
-                        collapsibleItem(index: 4, totalCount: extraItemCount) {
-                            DesktopToolbarIconButton(
-                                systemName: workspace.plugins.inspectorSnapshots.first?.symbol ?? "puzzlepiece.extension",
-                                help: "插件右侧栏卡片",
-                                accessibilityLabel: "插件右侧栏卡片",
-                                isActive: pluginInspectorPresented,
-                                action: { pluginInspectorPresented.toggle() }
-                            )
-                            .popover(isPresented: $pluginInspectorPresented, arrowEdge: .bottom) {
-                                DesktopPluginInspectorPopoverView(
-                                    workspace: workspace,
-                                    onFocusComposer: onFocusComposer,
-                                    onDismiss: { pluginInspectorPresented = false }
-                                )
-                            }
-                        }
-                    }
+        Image(systemName: symbol)
+            .font(.system(size: 16, weight: selected ? .semibold : .regular))
+            .foregroundStyle(selected ? DesktopTheme.accentInk : DesktopTheme.inkSecondary)
+            .frame(width: 36, height: 36)
+            .background(selected ? DesktopTheme.honeySoft : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(alignment: .leading) {
+                if selected {
+                    Capsule().fill(DesktopTheme.accent).frame(width: 2, height: 14)
                 }
-                .frame(width: max(0, effectiveWidth - 74), height: transform.baseHeight, alignment: .trailing)
-                .clipped()
-                .allowsHitTesting(extensionProgress > 0.65)
-
-                Spacer(minLength: 0)
-
-                DesktopToolbarIconButton(
-                    systemName: "sidebar.right",
-                    help: inspectorVisible ? "隐藏右侧面板" : "显示右侧面板（窗口足够宽时常驻）",
-                    accessibilityLabel: "右侧面板",
-                    action: onToggleInspector
-                )
-                .background(
-                    DesktopToolbarSubframeProbe(
-                        identifier: "amber.toolbar.inspectorToggle",
-                        toolTip: inspectorVisible ? "隐藏右侧面板" : "显示右侧面板（窗口足够宽时常驻）"
-                    )
-                )
-                .padding(.trailing, 4)
-            } else {
-                Spacer(minLength: 0)
             }
-        }
-        .frame(width: effectiveWidth, height: transform.baseHeight)
-        .background {
-            ZStack {
-                capsuleShape
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                DesktopTheme.card.opacity(0.97),
-                                DesktopTheme.paper.opacity(0.93)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                if transform.specularOpacity > 0.01 {
-                    capsuleShape
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    DesktopTheme.honeySoft.opacity(0.90),
-                                    DesktopTheme.honeySoft.opacity(0.25),
-                                    .clear
-                                ],
-                                center: .center,
-                                startRadius: 4,
-                                endRadius: effectiveWidth * 0.55
-                            )
-                        )
-                        .opacity(transform.specularOpacity)
+            .overlay(alignment: .topTrailing) {
+                if badge > 0 {
+                    Text(badge > 99 ? "99+" : String(badge))
+                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(DesktopTheme.paper)
+                        .padding(.horizontal, 3)
+                        .frame(minWidth: 14, minHeight: 14)
+                        .background(DesktopTheme.accentInk, in: Capsule())
+                        .overlay(Capsule().strokeBorder(DesktopTheme.paper, lineWidth: 1))
+                        .offset(x: 3, y: -2)
+                        .accessibilityHidden(true)
                 }
-                capsuleShape
-                    .stroke(
-                        LinearGradient(
-                            colors: [
-                                DesktopTheme.honeyEdge.opacity(0.35 + 0.65 * transform.specularOpacity),
-                                DesktopTheme.hairlineStrong,
-                                DesktopTheme.honeyEdge.opacity(0.25 + 0.55 * transform.specularOpacity)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.0 + 0.5 * transform.specularOpacity
-                    )
             }
-            .scaleEffect(x: 1.0, y: isChat ? transform.scaleY : 1.0, anchor: .center)
-            .shadow(color: .black.opacity(0.045), radius: 4, y: 1.5)
-        }
-        .background(
-            DesktopToolbarSubframeProbe(
-                identifier: "amber.toolbar.liquidCapsule",
-                toolTip: nil
-            )
-        )
-    }
-
-    @ViewBuilder
-    private func collapsibleItem<Content: View>(
-        index: Int,
-        totalCount: Int,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        let itemTransform = DesktopLiquidMotion.toolbarItemTransform(
-            index: index,
-            totalCount: totalCount,
-            extensionProgress: extensionProgress,
-            reduceMotion: reduceMotion
-        )
-        content()
-            .scaleEffect(itemTransform.scale)
-            .offset(x: itemTransform.offsetX)
-            .opacity(itemTransform.opacity)
+            .contentShape(Rectangle())
     }
 }
 
@@ -331,8 +154,6 @@ struct DesktopToolbarIconButton: View {
     let accessibilityLabel: String
     var disabled = false
     var isActive = false
-    var showsApprovalPulse = false
-    var bounceValue: Int? = nil
     let action: () -> Void
     @State private var hovering = false
 
@@ -344,21 +165,9 @@ struct DesktopToolbarIconButton: View {
                         .fill(DesktopTheme.hover)
                         .frame(width: 26, height: 26)
                 }
-                if let bounceValue {
-                    Image(systemName: systemName)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(DesktopTheme.ink)
-                        .symbolEffect(.bounce, value: bounceValue)
-                        .overlay(alignment: .topTrailing) {
-                            if showsApprovalPulse {
-                                DesktopPulse().offset(x: 4, y: -3)
-                            }
-                        }
-                } else {
-                    Image(systemName: systemName)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(DesktopTheme.ink)
-                }
+                Image(systemName: systemName)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(isActive ? DesktopTheme.accentInk : DesktopTheme.ink)
             }
             .frame(width: 32, height: 28)
             .contentShape(Rectangle())

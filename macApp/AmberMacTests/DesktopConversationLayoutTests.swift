@@ -6,12 +6,11 @@ import XCTest
 /// Window-level layout checks: they need the SwiftUI view tree and AppKit hosting, so they run in the
 /// Xcode test target instead of the platform-independent runtime harness.
 final class DesktopConversationLayoutTests: XCTestCase {
-    @MainActor func testTranscriptContentWidthClampsSidebarToggleAndRowHeightsPreserveOffWindowFallback() {
-        // At default 1180pt window width, toggling the 288pt sidebar or 324pt inspector keeps container width >= 728pt,
-        // so the centered 680pt transcript column width must remain constant and never invalidate row heights.
-        XCTAssertEqual(DesktopLiveRows.contentWidth(forContainerWidth: 892), 680)
-        XCTAssertEqual(DesktopLiveRows.contentWidth(forContainerWidth: 1180), 680)
-        XCTAssertEqual(DesktopLiveRows.contentWidth(forContainerWidth: 856), 680)
+    @MainActor func testTranscriptContentWidthClampsRailAndInspectorAndPreservesOffWindowRowHeights() {
+        // The fixed rail and optional 324pt inspector leave room for the 680pt transcript at the default window size.
+        let detailWidth = 1180 - DesktopWorkspaceView.railWidth
+        XCTAssertEqual(DesktopLiveRows.contentWidth(forContainerWidth: detailWidth), 680)
+        XCTAssertEqual(DesktopLiveRows.contentWidth(forContainerWidth: detailWidth - 324), 680)
         // Narrow container subtracts horizontal padding (48pt) and clamps at 0.
         XCTAssertEqual(DesktopLiveRows.contentWidth(forContainerWidth: 572), 524)
         XCTAssertEqual(DesktopLiveRows.contentWidth(forContainerWidth: 24), 0)
@@ -63,7 +62,6 @@ final class DesktopConversationLayoutTests: XCTestCase {
         let root = DesktopWorkspaceView(workspace: workspace, searchRequest: 0)
             .frame(width: 1440, height: 860)
             .environment(\.colorScheme, .light)
-            .environment(\.desktopLiquidMorphPreviewProgress, nil)
             .tint(DesktopTheme.accent)
         let controller = NSHostingController(rootView: root)
         controller.sceneBridgingOptions = [.toolbars, .title]
@@ -101,8 +99,8 @@ final class DesktopConversationLayoutTests: XCTestCase {
             try findSubprobe("amber.toolbar.inspectorToggle")
         }
 
-        func findToolbarCapsule() throws -> (view: NSView, frameInWindow: NSRect) {
-            try findSubprobe("amber.toolbar.liquidCapsule")
+        func findToolbarActions() throws -> (view: NSView, frameInWindow: NSRect) {
+            try findSubprobe("amber.toolbar.actions")
         }
 
         func clickWindow(at point: NSPoint) {
@@ -120,52 +118,52 @@ final class DesktopConversationLayoutTests: XCTestCase {
             }
         }
 
-        // Initial state: right inspector is docked -> top capsule bar is SHORT (80pt) and toggle tooltip is "隐藏右侧面板".
+        // The inspector starts docked. The two toolbar actions stay in place while the panel animates.
         let initial = try findInspectorItem()
-        let initialCapsule = try findToolbarCapsule()
+        let initialActions = try findToolbarActions()
         XCTAssertEqual(initial.view.toolTip, "隐藏右侧面板")
-        XCTAssertEqual(initialCapsule.frameInWindow.width, 80.0, accuracy: 2.0)
+        XCTAssertEqual(initialActions.frameInWindow.width, 67, accuracy: 1)
         let anchorPoint = NSPoint(x: initial.frameInWindow.midX, y: initial.frameInWindow.midY)
 
-        // Click 1 at anchorPoint: collapse right inspector -> top capsule bar LENGTHENS to 260pt while toggle anchor stays fixed.
+        // Collapse using the original hit point.
         clickWindow(at: anchorPoint)
         RunLoop.main.run(until: Date().addingTimeInterval(0.85))
         let collapsed = try findInspectorItem()
-        let collapsedCapsule = try findToolbarCapsule()
-        XCTAssertEqual(collapsed.view.toolTip, "显示右侧面板（窗口足够宽时常驻）")
+        let collapsedActions = try findToolbarActions()
+        XCTAssertEqual(collapsed.view.toolTip, "显示右侧面板")
         XCTAssertTrue(collapsed.frameInWindow.contains(anchorPoint),
                       "Expected collapsed item frame \(collapsed.frameInWindow) to contain fixed cursor point \(anchorPoint)")
         XCTAssertEqual(collapsed.frameInWindow.midX, initial.frameInWindow.midX, accuracy: 1.0)
-        XCTAssertEqual(collapsedCapsule.frameInWindow.width, 260.0, accuracy: 2.0)
-        XCTAssertEqual(collapsedCapsule.frameInWindow.maxX, initialCapsule.frameInWindow.maxX, accuracy: 1.0)
+        XCTAssertEqual(collapsedActions.frameInWindow.width, initialActions.frameInWindow.width, accuracy: 1)
+        XCTAssertEqual(collapsedActions.frameInWindow.maxX, initialActions.frameInWindow.maxX, accuracy: 1.0)
 
-        // Click 2 at the exact same anchorPoint without moving the cursor: re-expand right inspector -> top capsule SHORTENS back to 80pt.
+        // Open again from the same point.
         clickWindow(at: anchorPoint)
         RunLoop.main.run(until: Date().addingTimeInterval(0.85))
         let reexpanded = try findInspectorItem()
-        let reexpandedCapsule = try findToolbarCapsule()
+        let reexpandedActions = try findToolbarActions()
         XCTAssertEqual(reexpanded.view.toolTip, "隐藏右侧面板")
         XCTAssertTrue(reexpanded.frameInWindow.contains(anchorPoint))
         XCTAssertEqual(reexpanded.frameInWindow.midX, initial.frameInWindow.midX, accuracy: 1.0)
-        XCTAssertEqual(reexpandedCapsule.frameInWindow.width, 80.0, accuracy: 2.0)
-        XCTAssertEqual(reexpandedCapsule.frameInWindow.maxX, initialCapsule.frameInWindow.maxX, accuracy: 1.0)
+        XCTAssertEqual(reexpandedActions.frameInWindow.width, initialActions.frameInWindow.width, accuracy: 1)
+        XCTAssertEqual(reexpandedActions.frameInWindow.maxX, initialActions.frameInWindow.maxX, accuracy: 1.0)
 
         // Rapid mid-animation reversal (click to collapse, then reverse 90ms into the spring at the same anchorPoint).
         clickWindow(at: anchorPoint)
         RunLoop.main.run(until: Date().addingTimeInterval(0.09))
         let midTransition = try findInspectorItem()
-        let midCapsule = try findToolbarCapsule()
+        let midActions = try findToolbarActions()
         XCTAssertTrue(midTransition.frameInWindow.contains(anchorPoint))
         XCTAssertEqual(midTransition.frameInWindow.midX, initial.frameInWindow.midX, accuracy: 1.0)
-        XCTAssertGreaterThan(midCapsule.frameInWindow.width, 95.0)
+        XCTAssertEqual(midActions.frameInWindow.width, initialActions.frameInWindow.width, accuracy: 1)
         clickWindow(at: anchorPoint)
         RunLoop.main.run(until: Date().addingTimeInterval(0.85))
         let reversed = try findInspectorItem()
-        let reversedCapsule = try findToolbarCapsule()
+        let reversedActions = try findToolbarActions()
         XCTAssertEqual(reversed.view.toolTip, "隐藏右侧面板")
         XCTAssertTrue(reversed.frameInWindow.contains(anchorPoint))
         XCTAssertEqual(reversed.frameInWindow.midX, initial.frameInWindow.midX, accuracy: 1.0)
-        XCTAssertEqual(reversedCapsule.frameInWindow.width, 80.0, accuracy: 2.0)
+        XCTAssertEqual(reversedActions.frameInWindow.width, initialActions.frameInWindow.width, accuracy: 1)
     }
 
 }

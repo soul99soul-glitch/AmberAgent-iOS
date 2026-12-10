@@ -7,6 +7,7 @@ struct AmberMacApp: App {
     @State private var workspace: DesktopWorkspace
     @State private var backgroundMode: DesktopBackgroundMode
     @State private var searchRequest = 0
+    @State private var historyToggleRequest = 0
     @State private var findRequest = 0
     @State private var commandPaletteRequest = 0
     @State private var backupPresented = false
@@ -34,6 +35,7 @@ struct AmberMacApp: App {
                 workspace: workspace,
                 delegate: appDelegate,
                 searchRequest: searchRequest,
+                historyToggleRequest: historyToggleRequest,
                 findRequest: findRequest,
                 commandPaletteRequest: commandPaletteRequest,
                 windowID: "main"
@@ -62,11 +64,13 @@ struct AmberMacApp: App {
                 Button("命令面板…") { commandPaletteRequest += 1 }
                     .keyboardShortcut("k", modifiers: .command)
                 Divider()
-                Button("在会话中查找") { findRequest += 1 }
-                    .keyboardShortcut("f", modifiers: .command)
-                    .disabled(!workspace.selectedConversationHasMessages)
                 Button("搜索会话") { searchRequest += 1 }
+                    .keyboardShortcut("f", modifiers: .command)
+                Button("切换会话历史") { historyToggleRequest += 1 }
+                    .keyboardShortcut("\\", modifiers: .command)
+                Button("在会话中查找") { findRequest += 1 }
                     .keyboardShortcut("f", modifiers: [.command, .shift])
+                    .disabled(workspace.activeSurface != .chat || !workspace.selectedConversationHasMessages)
             }
             SidebarCommands()
         }

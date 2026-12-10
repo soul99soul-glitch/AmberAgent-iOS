@@ -10,7 +10,7 @@ final class DesktopStreamingScrollPerfTests: XCTestCase {
 
         var body: some View {
             if let conversation = workspace.selectedConversation {
-                DesktopTranscript(conversation: conversation, workspace: workspace, focusRequest: nil)
+                DesktopTranscript(conversation: conversation, workspace: workspace, focusRequest: nil, showsTopFade: true)
             }
         }
     }

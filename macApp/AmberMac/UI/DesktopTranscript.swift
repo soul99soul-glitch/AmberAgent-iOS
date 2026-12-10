@@ -43,7 +43,7 @@ private struct DesktopTranscriptScrollPositionModifier: ViewModifier {
 }
 
 private struct DesktopTranscriptRows: RandomAccessCollection {
-    typealias Element = (offset: Int, element: DesktopMessage)
+    typealias Element = (offset: Int, element: DesktopMessage, timestampLabel: String?, turnChanged: Bool)
     var prefix: [Element] = []
     var tail: Element?
 
@@ -82,19 +82,33 @@ private final class DesktopVisibleRowsCache {
                     row.tools = []
                     row.parts.removeAll { $0.kind == .tool }
                 }
-                cached.tail = (lastRow.offset, row)
+                cached.tail = (lastRow.offset, row, lastRow.timestampLabel, lastRow.turnChanged)
                 self.revision = revision
                 return cached
             }
         }
         let projected = DesktopTranscriptTurnGrouping.projectRows(messages: messages, hidesToolCalls: hidesToolCalls,
             activeOwnedGroups: activeOwnedGroups, activeVoiceCallID: activeVoiceCallID)
+        let now = Date()
+        let calendar = Calendar.current
+        var previousDate: Date?
+        var previousRole: DesktopMessageRole?
+        let decorated: [DesktopTranscriptRows.Element] = projected.map { item in
+            let currentDate = item.element.effectiveCreatedAt
+            let label = DesktopTranscriptTimestampFormatter.shouldShowSeparator(
+                previous: previousDate, current: currentDate, calendar: calendar
+            ) ? currentDate.map { DesktopTranscriptTimestampFormatter.label(for: $0, now: now, calendar: calendar) } : nil
+            let turnChanged = previousRole != nil && previousRole != item.element.role
+            if let currentDate { previousDate = currentDate }
+            previousRole = item.element.role
+            return (item.offset, item.element, label, turnChanged)
+        }
         self.owner = owner
         self.revision = revision
         self.hidesToolCalls = hidesToolCalls
         self.activeOwnedGroups = activeOwnedGroups
         self.activeVoiceCallID = activeVoiceCallID
-        cached = DesktopTranscriptRows(prefix: Array(projected.dropLast()), tail: projected.last)
+        cached = DesktopTranscriptRows(prefix: Array(decorated.dropLast()), tail: decorated.last)
         voiceEntries.removeAll(keepingCapacity: true)
         return cached
     }
@@ -112,7 +126,9 @@ struct DesktopTranscript: View {
     @Bindable var workspace: DesktopWorkspace
     let focusRequest: DesktopTranscriptFocus?
     var findRequest = 0
+    var showsTopFade = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.desktopWindowVisible) private var windowVisible
     @Environment(\.desktopWindowRefreshRate) private var refreshRate
     @State private var editingMessage: MessageEditDraft?
@@ -124,6 +140,30 @@ struct DesktopTranscript: View {
     @State private var quoteHighlightedMessageID: UUID?
     @State private var quoteHighlightTask: Task<Void, Never>?
     @State private var selectedVoiceCallSheet: VoiceCallDetailSheetItem?
+
+    private var topFade: some View {
+        DesktopTheme.paper.opacity(reduceTransparency ? 1 : 0.82)
+            .background {
+                if !reduceTransparency { Rectangle().fill(.regularMaterial) }
+            }
+            .mask {
+                LinearGradient(stops: [
+                    .init(color: .black, location: 0),
+                    .init(color: .black.opacity(0.72), location: 0.35),
+                    .init(color: .black.opacity(0.20), location: 0.72),
+                    .init(color: .clear, location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+            }
+            .frame(height: 38)
+            .overlay(alignment: .top) {
+                // Scroll views extend into the title bar. Keep that part opaque and fade only below it.
+                Color.clear
+                    .frame(height: 1)
+                    .background(DesktopTheme.paper, ignoresSafeAreaEdges: .top)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
 
     private struct VoiceCallDetailSheetItem: Identifiable {
         let id: String
@@ -182,10 +222,22 @@ struct DesktopTranscript: View {
             }
             ScrollView {
                 DesktopTranscriptStack(eager: isWindowed) {
-                    ForEach(rows, id: \.element.rowIdentity) { index, message in
+                    ForEach(rows, id: \.element.rowIdentity) { row in
+                        let index = row.offset
+                        let message = row.element
                         let following = conversation.messages.count - index - 1
                         let highlighted = (findPresented && find.currentMessageID == message.id)
                             || quoteHighlightedMessageID == message.id
+                        VStack(alignment: .leading, spacing: 12) {
+                        if let label = row.timestampLabel {
+                            Text(label)
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(DesktopTheme.inkTertiary.opacity(0.82))
+                                .padding(.top, index == 0 ? 0 : 8)
+                                .padding(.bottom, 2)
+                                .frame(maxWidth: .infinity)
+                                .accessibilityLabel("时间 \(label)")
+                        }
                         if let crossDeviceCard = message.crossDeviceCard, crossDeviceCard.kind != .orchestration {
                             DesktopCrossDeviceCardView(
                                 card: crossDeviceCard,
@@ -196,7 +248,6 @@ struct DesktopTranscript: View {
                                     && workspace.cloudSelf?.cloudFeatureAvailability.screenPeekSupported == true
                             )
                             .equatable()
-                            .id(message.rowIdentity)
                         } else if let orchestrationCard = message.orchestrationCard {
                             DesktopOrchestrationCardView(
                                 card: orchestrationCard,
@@ -204,7 +255,6 @@ struct DesktopTranscript: View {
                                 highlighted: highlighted
                             )
                             .equatable()
-                            .id(message.rowIdentity)
                         } else if let voiceCallSummary = message.voiceCallSummary {
                             DesktopVoiceCallSummaryCard(
                                 summary: voiceCallSummary,
@@ -221,7 +271,6 @@ struct DesktopTranscript: View {
                                 }
                             )
                             .equatable()
-                            .id(message.rowIdentity)
                         } else {
                         let matchedTask = workspace.activeTask(forMessageID: message.id)
                         let taskToken = matchedTask?.token
@@ -278,8 +327,10 @@ struct DesktopTranscript: View {
                             .modifier(DesktopRiseIn(enabled: message.id == conversation.messages.last?.id
                                 && message.state == .streaming && message.text.isEmpty))
                             .modifier(DesktopStreamingEdge(active: message.state == .streaming))
-                            .id(message.rowIdentity)
                         }
+                        }
+                        .padding(.top, row.timestampLabel == nil && row.turnChanged ? 6 : 0)
+                        .id(message.rowIdentity)
                     }
                     if !isMutationsDisabled, let last = conversation.messages.last, last.role == .assistant,
                        last.state == .cancelled || last.state == .failed {
@@ -292,7 +343,7 @@ struct DesktopTranscript: View {
                 .coordinateSpace(.named(Self.contentSpace))
                 .frame(maxWidth: DesktopTheme.contentWidth)
                 .padding(.horizontal, 24)
-                .padding(.top, 32)
+                .padding(.top, showsTopFade ? 48 : 32)
                 .padding(.bottom, 32)
                 .frame(maxWidth: .infinity)
                 // Streaming text growth is not an animatable event for the list; only explicit withAnimation moves rows.
@@ -367,6 +418,11 @@ struct DesktopTranscript: View {
             }
             .onChange(of: workspace.settings.automaticallyFollowGeneration) { _, enabled in
                 scrollBox.followsBottom = enabled && nearBottom
+            }
+            .overlay(alignment: .top) {
+                if showsTopFade && !findPresented {
+                    topFade
+                }
             }
             .overlay(alignment: .bottomTrailing) {
                 if !nearBottom {
@@ -686,23 +742,13 @@ private struct DesktopMessageRow: View, Equatable {
     }
 
     var body: some View {
-        VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 12) {
+        VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 10) {
             if message.role != .user {
-                HStack(alignment: .center, spacing: 7) {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [DesktopTheme.accent, DesktopTheme.honeyEdge],
-                                center: .topLeading,
-                                startRadius: 0,
-                                endRadius: 8
-                            )
-                        )
-                        .frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
+                HStack(alignment: .center, spacing: 8) {
+                    DesktopAgentReactionMiniAvatar(size: 18, displayName: assistantDisplayName, emoji: specialistEmoji)
                     Text(roleTitle)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(DesktopTheme.ink)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
                         .lineLimit(1)
                         .help(roleTitle)
                     if message.state == .streaming {
@@ -844,7 +890,7 @@ private struct DesktopMessageRow: View, Equatable {
                                 userBlockView(block)
                             }
                         }
-                        .frame(maxWidth: min(560, max(320, layoutWidth * 0.78)), alignment: .trailing)
+                        .frame(maxWidth: min(520, max(300, layoutWidth * 0.74)), alignment: .trailing)
                     }
                 }
             } else {
@@ -948,15 +994,21 @@ private struct DesktopMessageRow: View, Equatable {
     private func userBlockView(_ block: DesktopMessageDisplayBlock) -> some View {
         switch block {
         case .text(let segment):
+            let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
             Text(segment)
                 .font(settings.messageFontFamily.swiftUIFont(size: settings.messageFontSize + 0.5))
                 .foregroundStyle(DesktopTheme.ink)
-                .lineSpacing(5)
+                .lineSpacing(4.5)
                 .textSelection(.enabled)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                .desktopGlass(cornerRadius: 18, tinted: true, highlighted: highlighted)
-                .frame(maxWidth: 520, alignment: .trailing)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+                .background {
+                    shape.fill(DesktopTheme.paperDeep)
+                        .overlay(shape.fill(DesktopTheme.honeySoft.opacity(scheme == .dark ? 0.52 : 0.42)))
+                }
+                .overlay(shape.strokeBorder(highlighted ? DesktopTheme.honeyEdge : DesktopTheme.hairlineStrong.opacity(0.72), lineWidth: 0.75))
+                .shadow(color: .black.opacity(scheme == .dark ? 0.2 : 0.028), radius: 8, y: 2)
+                .frame(maxWidth: 500, alignment: .trailing)
                 .fixedSize(horizontal: false, vertical: true)
         case .images(let images):
             if images.count == 1, let first = images.first {
@@ -996,42 +1048,23 @@ private struct DesktopMessageRow: View, Equatable {
                 )
                 : [segment]
             if bubbles.count > 1 {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 9) {
                     ForEach(Array(bubbles.enumerated()), id: \.offset) { bubbleIndex, bubbleText in
-                        let isTailBubble = message.state == .streaming && bubbleIndex == bubbles.count - 1
-                        DesktopMarkdown(
-                            text: bubbleText,
-                            fontFamily: settings.messageFontFamily,
-                            fontSize: settings.messageFontSize,
-                            streaming: isTailBubble,
-                            maxWidth: max(248, layoutWidth - 32),
-                            messageID: message.id.uuidString,
+                        assistantTextBubble(
+                            bubbleText,
+                            streaming: message.state == .streaming && bubbleIndex == bubbles.count - 1,
                             textPartIndex: textPartIndex,
-                            isMessageComplete: message.state == .complete
-                        )
-                        .environment(\.desktopCodePinning, codePinning)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
-                        .frame(maxWidth: max(280, layoutWidth), alignment: .leading)
-                        .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(DesktopTheme.hairline, lineWidth: 0.75)
+                            verticalPadding: 12
                         )
                     }
                 }
             } else if let single = bubbles.first {
-                DesktopMarkdown(
-                    text: single,
-                    fontFamily: settings.messageFontFamily,
-                    fontSize: settings.messageFontSize,
+                assistantTextBubble(
+                    single,
                     streaming: message.state == .streaming,
-                    maxWidth: max(280, layoutWidth),
-                    messageID: message.id.uuidString,
                     textPartIndex: textPartIndex,
-                    isMessageComplete: message.state == .complete
+                    verticalPadding: 13
                 )
-                .environment(\.desktopCodePinning, codePinning)
             }
         case .images(let images):
             if images.count == 1, let first = images.first {
@@ -1050,11 +1083,24 @@ private struct DesktopMessageRow: View, Equatable {
             }
         case .video(let video):
             DesktopVideoCard(video: video, maxWidth: min(480, max(260, layoutWidth * 0.74)))
-        case .audio(let audio):
-            DesktopAudioCard(audio: audio, maxWidth: min(420, max(240, layoutWidth * 0.65)))
-        case .tool:
-            EmptyView()
+        case .audio(let audio): DesktopAudioCard(audio: audio, maxWidth: min(420, max(240, layoutWidth * 0.65)))
+        case .tool: EmptyView()
         }
+    }
+
+    private func assistantTextBubble(_ text: String, streaming: Bool, textPartIndex: Int, verticalPadding: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return DesktopMarkdown(
+            text: text, fontFamily: settings.messageFontFamily, fontSize: settings.messageFontSize,
+            streaming: streaming, maxWidth: max(248, layoutWidth - 36),
+            messageID: message.id.uuidString, textPartIndex: textPartIndex, isMessageComplete: message.state == .complete
+        )
+        .environment(\.desktopCodePinning, codePinning)
+        .padding(.horizontal, 18).padding(.vertical, verticalPadding)
+        .frame(maxWidth: max(280, layoutWidth), alignment: .leading)
+        .background(DesktopTheme.card.opacity(scheme == .dark ? 0.88 : 0.96), in: shape)
+        .overlay(shape.strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+        .shadow(color: .black.opacity(scheme == .dark ? 0.16 : 0.025), radius: 8, y: 2)
     }
 
     private var actionButtons: some View {
@@ -1154,8 +1200,8 @@ private struct DesktopTranscriptStack<Content: View>: View {
     let eager: Bool
     @ViewBuilder let content: Content
     var body: some View {
-        if eager { VStack(alignment: .leading, spacing: 32) { content } }
-        else { LazyVStack(alignment: .leading, spacing: 32) { content } }
+        if eager { VStack(alignment: .leading, spacing: 18) { content } }
+        else { LazyVStack(alignment: .leading, spacing: 18) { content } }
     }
 }
 

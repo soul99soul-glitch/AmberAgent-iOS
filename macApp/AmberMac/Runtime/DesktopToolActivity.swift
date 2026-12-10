@@ -614,7 +614,8 @@ enum DesktopTranscriptTurnGrouping {
             originRef: first.originRef ?? last.originRef,
             replyTo: first.replyTo ?? last.replyTo,
             reactions: mergedReactions,
-            botRelay: first.botRelay ?? last.botRelay
+            botRelay: first.botRelay ?? last.botRelay,
+            createdAt: first.effectiveCreatedAt ?? last.effectiveCreatedAt
         )
     }
 }

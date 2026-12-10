@@ -6,23 +6,18 @@ import UniformTypeIdentifiers
 struct DesktopWorkspaceView: View {
     @Bindable var workspace: DesktopWorkspace
     let searchRequest: Int
+    var historyToggleRequest = 0
     var findRequest = 0
     var commandPaletteRequest = 0
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.desktopLiquidMorphPreviewProgress) private var morphPreviewProgress
     @FocusState private var searchFocused: Bool
     @State private var renameID: UUID?
     @State private var renameTitle = ""
     @State private var deleteID: UUID?
-    @State private var columnVisibility = NavigationSplitViewVisibility.all
-    @State private var toolbarCapsuleProgress: CGFloat = 0.0
+    @State private var historyPresented = false
     @State private var transcriptFocus: DesktopTranscriptFocus?
-    @State private var insightsPresented = false
-    @State private var shelfPresented = false
     @State private var filesPresented = false
     @State private var tasksPresented = false
-    @State private var pluginInspectorPresented = false
     @State private var commandPalettePresented = false
     @State private var agentSoulPresented = false
     @State private var avatarHandoffs: [UUID: UUID] = [:]
@@ -38,7 +33,9 @@ struct DesktopWorkspaceView: View {
     @State private var imageGenerationOwner: ImageGenerationOwner?
     @State private var composerFocusRequest = 0
     @AppStorage("desktop.inspector.visible") private var inspectorVisible = true
-    @State private var inspectorDocked = false
+    @State private var inspectorCanDock = false
+    @State private var inspectorPresented = false
+    static let railWidth: CGFloat = 52
     /// Detail-column width from which the inspector docks beside the transcript (680 column + margins + 300 panel).
     static let inspectorDockWidth: CGFloat = 1080
     @State private var markTaps = 0
@@ -53,28 +50,12 @@ struct DesktopWorkspaceView: View {
         DesktopLiquidMotion.panelAnimation(reduceMotion: reduceMotion)
     }
 
-    private var toolbarCapsuleAnimation: Animation {
-        DesktopLiquidMotion.toolbarCapsuleAnimation(reduceMotion: reduceMotion)
-    }
-
     var body: some View {
         GeometryReader { windowGeometry in
-            let sidebarShown = columnVisibility != .detailOnly
-            let detailWidth = windowGeometry.size.width - (sidebarShown ? 288 : 0)
-            let docked = inspectorVisible && detailWidth >= Self.inspectorDockWidth
+            let canDock = windowGeometry.size.width - Self.railWidth >= Self.inspectorDockWidth
+            let docked = inspectorVisible && canDock && workspace.activeSurface == .chat
             HStack(alignment: .top, spacing: 0) {
-                if sidebarShown {
-                    sidebar
-                        .frame(width: 288, height: windowGeometry.size.height)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .asymmetric(
-                                    insertion: .opacity.combined(with: .scale(scale: 0.97, anchor: .topLeading)).combined(with: .offset(x: -14)),
-                                    removal: .opacity.combined(with: .scale(scale: 0.97, anchor: .topLeading)).combined(with: .offset(x: -14))
-                                )
-                        )
-                }
+                navigationRail
                 if workspace.activeSurface == .personalTasks {
                     DesktopPersonalTasksView(
                         workspace: workspace,
@@ -109,7 +90,6 @@ struct DesktopWorkspaceView: View {
                     .transition(.opacity)
                 } else {
                     VStack(spacing: 0) {
-                        dynamicAvatarBadge
                         if workspace.isLoading {
                             ProgressView("正在读取会话…").frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if workspace.isLoadingSelectedConversation {
@@ -161,46 +141,28 @@ struct DesktopWorkspaceView: View {
                                 .padding(.bottom, 8)
                                 .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
-                        DesktopComposer(workspace: workspace, focusRequest: composerFocusRequest, onOpenCollaborations: { collaborationsPresented = true })
+                        DesktopComposer(
+                            workspace: workspace,
+                            focusRequest: composerFocusRequest,
+                            onOpenCollaborations: { collaborationsPresented = true },
+                            onOpenPersona: { agentSoulPresented = true },
+                            onOpenCommandPalette: { commandPalettePresented = true }
+                        )
                             .disabled(workspace.isLoading || workspace.isLoadingSelectedConversation || workspace.selectedConversationUnavailable || workspace.isManagingBackup)
                     }
                     .animation(.spring(response: 0.38, dampingFraction: 0.86), value: workspace.selectedID)
                     .frame(maxWidth: .infinity, maxHeight: windowGeometry.size.height)
                 }
-                if docked, workspace.activeSurface == .chat {
-                    DesktopInspector(workspace: workspace,
-                        onLocate: { messageID in
-                            guard let conversationID = workspace.selectedID else { return }
-                            transcriptFocus = DesktopTranscriptFocus(conversationID: conversationID, messageID: messageID)
-                        },
-                        onOpenFiles: { filesPresented = true },
-                        onOpenTasks: { tasksPresented = true },
-                        onFocusComposer: { composerFocusRequest += 1 })
+                if docked {
+                    inspector
                         .frame(width: 324, height: windowGeometry.size.height)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .asymmetric(
-                                    insertion: .opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)).combined(with: .offset(x: 12)),
-                                    removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing))
-                                )
-                        )
+                        .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
             }
-            .animation(panelAnimation, value: sidebarShown)
             .animation(panelAnimation, value: docked)
-            .onChange(of: docked, initial: true) { old, value in
-                inspectorDocked = value
-                let target: CGFloat = (!value && workspace.activeSurface == .chat) ? 1.0 : 0.0
-                if old != value {
-                    withAnimation(toolbarCapsuleAnimation) { toolbarCapsuleProgress = target }
-                } else {
-                    toolbarCapsuleProgress = target
-                }
-            }
-            .onChange(of: workspace.activeSurface) { _, surface in
-                let target: CGFloat = (!inspectorDocked && surface == .chat) ? 1.0 : 0.0
-                withAnimation(toolbarCapsuleAnimation) { toolbarCapsuleProgress = target }
+            .onChange(of: canDock, initial: true) { _, value in
+                inspectorCanDock = value
+                if value { inspectorPresented = false }
             }
         }
         .background { DesktopAmbientCanvas() }
@@ -278,9 +240,13 @@ struct DesktopWorkspaceView: View {
             commandPalettePresented = true
         }
         .onChange(of: searchRequest) {
-            columnVisibility = .all
-            searchFocused = true
+            if historyPresented {
+                searchFocused = true
+            } else {
+                historyPresented = true
+            }
         }
+        .onChange(of: historyToggleRequest) { historyPresented.toggle() }
         .alert("重命名会话", isPresented: Binding(get: { renameID != nil }, set: { if !$0 { renameID = nil } })) {
             TextField("会话名称", text: $renameTitle)
             Button("取消", role: .cancel) { renameID = nil }
@@ -323,6 +289,118 @@ struct DesktopWorkspaceView: View {
         }
     }
 
+    private var navigationRail: some View {
+        VStack(spacing: 6) {
+            railButton("对话", symbol: "bubble", selected: workspace.activeSurface == .chat) {
+                workspace.openChatSurface()
+            }
+            railButton("会话历史 ⌘F", symbol: "magnifyingglass", selected: historyPresented) {
+                historyPresented.toggle()
+            }
+            .popover(isPresented: $historyPresented, arrowEdge: .trailing) {
+                sidebar
+            }
+
+            Divider().padding(.horizontal, 14).padding(.vertical, 4)
+            railButton("动态", symbol: "note.text", selected: workspace.activeSurface == .notesWall,
+                       badge: workspace.notesWallUnreadCount) {
+                workspace.openNotesWallSurface()
+            }
+            railButton("任务", symbol: "checklist",
+                       selected: workspace.activeSurface == .personalTasks || workspace.activeSurface == .taskBoard,
+                       badge: workspace.personalTasksBadgeCount) {
+                workspace.openPersonalTasksSurface()
+            }
+            Menu {
+                workbenchActions
+            } label: {
+                DesktopRailIcon(symbol: "square.grid.2x2", selected: isPluginSurface)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("技能与工作台")
+            .accessibilityLabel("技能与工作台")
+
+            Spacer(minLength: 10)
+            SettingsLink {
+                DesktopRailIcon(symbol: "gearshape")
+            }
+            .buttonStyle(DesktopQuietButtonStyle())
+            .help("设置 ⌘,")
+            .accessibilityLabel("设置")
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 14)
+        .frame(width: Self.railWidth)
+        .frame(maxHeight: .infinity)
+        .background(DesktopTheme.paperSide.opacity(0.48))
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(DesktopTheme.hairline).frame(width: 1).allowsHitTesting(false)
+        }
+    }
+
+    private var isPluginSurface: Bool {
+        if case .pluginView = workspace.activeSurface { return true }
+        return false
+    }
+
+    private func railButton(_ title: String, symbol: String, selected: Bool, badge: Int = 0,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            DesktopRailIcon(symbol: symbol, selected: selected, badge: badge)
+        }
+        .buttonStyle(DesktopQuietButtonStyle())
+        .help(badge > 0 ? "\(title) · \(badge)" : title)
+        .accessibilityLabel(title)
+        .accessibilityValue(badge > 0 ? "\(badge)" : "")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var workbenchActions: some View {
+        Button("命令面板…", systemImage: "command") { commandPalettePresented = true }
+        Divider()
+        Button("形象人设", systemImage: "person.crop.circle.badge.sparkles") { agentSoulPresented = true }
+        Button("新建专职 Bot…", systemImage: "sparkles.rectangle.stack") { botEditorMode = .create }
+        Button("会话文件", systemImage: "folder") { filesPresented = true }
+            .disabled(workspace.selectedID == nil)
+        Button("工具任务记录", systemImage: "terminal") { tasksPresented = true }
+        if workspace.plugins.isCoreEnabled(.knowledge) {
+            Button("知识与偏好", systemImage: "brain") { knowledgePresented = true }
+        }
+        if workspace.plugins.isCoreEnabled(.collaborations) {
+            Button("多模型协作", systemImage: "person.3") { collaborationsPresented = true }
+                .disabled(workspace.selectedID == nil || workspace.selectedConversationUnavailable)
+        }
+        if workspace.plugins.isCoreEnabled(.recipes) {
+            Button("Recipe 自动流程", systemImage: "list.number") { recipesPresented = true }
+        }
+        if workspace.scheduler != nil && workspace.plugins.isCoreEnabled(.taskBoard) {
+            Button("任务看板", systemImage: "clock") { workspace.showsTaskBoard = true }
+        }
+        if workspace.plugins.isCoreEnabled(.imageGeneration) {
+            Button("图片生成", systemImage: "photo.badge.plus") {
+                if let owner = workspace.imageGeneration.isRunning ? workspace.imageGeneration.ownerID : workspace.selectedID {
+                    imageGenerationOwner = ImageGenerationOwner(id: owner)
+                }
+            }
+            .disabled(workspace.selectedID == nil || workspace.selectedConversationUnavailable)
+        }
+        if !workspace.plugins.activeWorkspaceViews.isEmpty {
+            Divider()
+            ForEach(workspace.plugins.activeWorkspaceViews) { entry in
+                let title = entry.badgeCount > 0 ? "\(entry.title) · \(entry.badgeCount)" : entry.title
+                Button(title, systemImage: entry.symbol) {
+                    workspace.openPluginView(pluginID: entry.pluginID, viewID: entry.viewID)
+                }
+            }
+        }
+        Divider()
+        Button("联网搜索设置", systemImage: "globe") { searchSettingsPresented = true }
+        Button("备份与恢复", systemImage: "externaldrive") { backupPresented = true }
+    }
+
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Top Brand & New Conversation Header
@@ -341,13 +419,19 @@ struct DesktopWorkspaceView: View {
                 .accessibilityLabel("形象人设")
                 Spacer()
                 if workspace.cloudSelf?.dialogueSession != nil {
-                    Button { workspace.setCloudDialoguePresented(true) } label: {
+                    Button {
+                        historyPresented = false
+                        workspace.setCloudDialoguePresented(true)
+                    } label: {
                         Image(systemName: "cloud").accessibilityLabel("云端对话")
                     }
                     .buttonStyle(.borderless)
                     .help("打开云端对话")
                 }
-                Button { workspace.createConversation() } label: {
+                Button {
+                    workspace.createConversation()
+                    historyPresented = false
+                } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "square.and.pencil")
                             .font(.system(size: 12, weight: .medium))
@@ -384,7 +468,7 @@ struct DesktopWorkspaceView: View {
                         .foregroundStyle(DesktopTheme.inkTertiary)
                         .accessibilityLabel("清空搜索")
                 } else {
-                    DesktopKeycap(text: "⇧⌘F")
+                    DesktopKeycap(text: "⌘F")
                 }
             }
             .font(.system(size: 13))
@@ -397,23 +481,6 @@ struct DesktopWorkspaceView: View {
             )
             .padding(.horizontal, 14)
             .padding(.bottom, 16)
-
-            // Workspace Apps Section
-            Text("工作台")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(DesktopTheme.inkTertiary)
-                .padding(.horizontal, 22)
-                .padding(.bottom, 6)
-            personalTasksRow
-            notesWallRow
-            if !workspace.plugins.activeWorkspaceViews.isEmpty { pluginWorkspaceRows }
-
-            Rectangle()
-                .fill(DesktopTheme.hairline)
-                .frame(height: 1)
-                .padding(.horizontal, 18)
-                .padding(.top, 4)
-                .padding(.bottom, 14)
 
             if let error = workspace.searchErrorMessage {
                 HStack(alignment: .top, spacing: 7) {
@@ -448,7 +515,14 @@ struct DesktopWorkspaceView: View {
                                 .padding(.bottom, 2)
                             ForEach(group.items) { conversation in
                                 conversationRow(conversation)
-                                    .onTapGesture { selectResult(conversation) }
+                                    .onTapGesture {
+                                        selectResult(conversation)
+                                        historyPresented = false
+                                    }
+                                    .accessibilityAction {
+                                        selectResult(conversation)
+                                        historyPresented = false
+                                    }
                                     .accessibilityAddTraits(workspace.selectedID == conversation.id ? [.isSelected, .isButton] : .isButton)
                                     .contextMenu {
                                         Button(conversation.isPinned ? "取消置顶" : "置顶", systemImage: conversation.isPinned ? "pin.slash" : "pin") {
@@ -501,76 +575,7 @@ struct DesktopWorkspaceView: View {
                 .frame(height: 1)
                 .padding(.horizontal, 16)
             HStack(spacing: 12) {
-                SettingsLink {
-                    HStack(spacing: 5) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 12))
-                        Text("设置")
-                            .font(.system(size: 12.5, weight: .medium))
-                    }
-                    .foregroundStyle(DesktopTheme.inkSecondary)
-                    .frame(height: 28)
-                }
-                .buttonStyle(.borderless)
-                .help("设置 ⌘,")
-
-                Menu {
-                    Button("命令面板…", systemImage: "command") { commandPalettePresented = true }
-                    Divider()
-                    Button("形象人设", systemImage: "person.crop.circle.badge.sparkles") { agentSoulPresented = true }
-                    Button("新建专职 Bot…", systemImage: "sparkles.rectangle.stack") { botEditorMode = .create }
-                    Button("会话文件", systemImage: "folder") { filesPresented = true }
-                        .disabled(workspace.selectedID == nil)
-                    Button("任务", systemImage: "checklist") { workspace.openPersonalTasksSurface() }
-                    Button("动态", systemImage: "note.text") { workspace.openNotesWallSurface() }
-                    Button("工具任务记录", systemImage: "terminal") { tasksPresented = true }
-                    if workspace.plugins.isCoreEnabled(.knowledge) {
-                        Button("知识与偏好", systemImage: "brain") { knowledgePresented = true }
-                    }
-                    if workspace.plugins.isCoreEnabled(.collaborations) {
-                        Button("多模型协作", systemImage: "person.3") { collaborationsPresented = true }
-                            .disabled(workspace.selectedID == nil || workspace.selectedConversationUnavailable)
-                    }
-                    if workspace.plugins.isCoreEnabled(.recipes) {
-                        Button("Recipe 自动流程", systemImage: "list.number") { recipesPresented = true }
-                    }
-                    if workspace.scheduler != nil && workspace.plugins.isCoreEnabled(.taskBoard) {
-                        Button("任务看板", systemImage: "clock") { workspace.showsTaskBoard = true }
-                    }
-                    if workspace.plugins.isCoreEnabled(.imageGeneration) {
-                        Button("图片生成", systemImage: "photo.badge.plus") {
-                            if let owner = workspace.imageGeneration.isRunning ? workspace.imageGeneration.ownerID : workspace.selectedID {
-                                imageGenerationOwner = ImageGenerationOwner(id: owner)
-                            }
-                        }
-                        .disabled(workspace.selectedID == nil || workspace.selectedConversationUnavailable)
-                    }
-                    if !workspace.plugins.activeWorkspaceViews.isEmpty {
-                        Divider()
-                        ForEach(workspace.plugins.activeWorkspaceViews) { entry in
-                            Button(entry.title, systemImage: entry.symbol) {
-                                workspace.openPluginView(pluginID: entry.pluginID, viewID: entry.viewID)
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("联网搜索设置", systemImage: "globe") { searchSettingsPresented = true }
-                    Button("备份与恢复", systemImage: "externaldrive") { backupPresented = true }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "square.grid.2x2")
-                            .font(.system(size: 11.5))
-                        Text("工作台")
-                            .font(.system(size: 12.5, weight: .medium))
-                    }
-                    .foregroundStyle(DesktopTheme.inkSecondary)
-                    .frame(height: 28)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-
                 Spacer()
-
                 Menu {
                     if let store = workspace.cloudSelf,
                        store.connection != nil,
@@ -611,11 +616,9 @@ struct DesktopWorkspaceView: View {
             .padding(.horizontal, 18)
             .frame(height: 46)
         }
-        .desktopGlass(cornerRadius: 20)
-        .padding(.leading, 16)
-        .padding(.trailing, 8)
-        .padding(.top, 12)
-        .padding(.bottom, 16)
+        .frame(width: 304, height: 482)
+        .background(DesktopTheme.card)
+        .defaultFocus($searchFocused, true)
     }
 
     private func moveSelection(_ step: Int) -> KeyPress.Result {
@@ -1003,6 +1006,7 @@ struct DesktopWorkspaceView: View {
                 isExplicitHandoff: isHandoff,
                 waitsForInput: waitsForInput,
                 blocked: blocked,
+                size: 26,
                 onTap: { agentSoulPresented = true }
             )
         }
@@ -1020,40 +1024,6 @@ struct DesktopWorkspaceView: View {
         case .pluginView(let pluginID, let viewID):
             workspace.plugins.activeWorkspaceViews.first(where: { $0.pluginID == pluginID && $0.viewID == viewID })?.title ?? "插件视图"
         }
-    }
-
-    private var pluginWorkspaceRows: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(workspace.plugins.activeWorkspaceViews) { entry in
-                let selected = workspace.activeSurface == .pluginView(pluginID: entry.pluginID, viewID: entry.viewID)
-                let craftGlyph: DesktopCraftGlyph = entry.viewID.contains("bot") ? .botPlane : .calendar
-                let craftTone: DesktopCraftTone = entry.viewID.contains("bot") ? .jade : .terracotta
-                DesktopSelectableRow(selected: selected, action: {
-                    workspace.openPluginView(pluginID: entry.pluginID, viewID: entry.viewID)
-                }) {
-                    HStack(spacing: 10) {
-                        DesktopCraftIcon(glyph: craftGlyph, tone: craftTone, size: 22)
-                        Text(entry.title)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(DesktopTheme.ink)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                        if entry.badgeCount > 0 {
-                            Text(entry.pluginID == "feishu_calendar" && entry.viewID != "bot_studio"
-                                ? "今日 \(entry.badgeCount)"
-                                : "\(entry.badgeCount)")
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundStyle(DesktopTheme.accentInk)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 1.5)
-                                .background(DesktopTheme.honeySoft, in: Capsule())
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 10)
     }
 
     /// Compact single-line Specialist Bot rows (0 bots = completely hidden).
@@ -1093,6 +1063,7 @@ struct DesktopWorkspaceView: View {
         let isRunning = workspace.isConversationGenerating(bot.conversationID)
         return DesktopSelectableRow(selected: isCurrent, action: {
             workspace.selectSpecialistBot(bot.id)
+            historyPresented = false
         }, verticalPadding: 3) {
             HStack(spacing: 8) {
                 ZStack {
@@ -1151,58 +1122,6 @@ struct DesktopWorkspaceView: View {
         .accessibilityValue(isRunning ? "正在运行" : bot.unreadCount > 0 ? "\(bot.unreadCount) 条未读" : "")
     }
 
-    /// 「任务」: opens the Action Inbox & Recap view; badge syncs live uncompleted count.
-    private var personalTasksRow: some View {
-        let badgeCount = workspace.personalTasksBadgeCount
-        return DesktopSelectableRow(selected: workspace.activeSurface == .personalTasks || workspace.showsTaskBoard, action: {
-            workspace.openPersonalTasksSurface()
-        }) {
-            HStack(spacing: 10) {
-                Image(systemName: "checklist")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(DesktopTheme.accentInk)
-                    .frame(width: 22, height: 22)
-                    .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 6))
-                Text("任务").font(.system(size: 13, weight: .medium)).foregroundStyle(DesktopTheme.ink)
-                Spacer(minLength: 0)
-                if badgeCount > 0 {
-                    Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(DesktopTheme.paper)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(DesktopTheme.accent, in: Capsule())
-                        .accessibilityLabel("\(badgeCount) 项未完成任务")
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 3)
-    }
-
-    /// 「动态」: opens the warm-paper Markdown sticky-note wall; badge shows unread note count.
-    private var notesWallRow: some View {
-        let unreadCount = workspace.notesWallUnreadCount
-        return DesktopSelectableRow(selected: workspace.activeSurface == .notesWall, action: {
-            workspace.openNotesWallSurface()
-        }) {
-            HStack(spacing: 10) {
-                DesktopCraftIcon(glyph: .editorialPen, tone: .terracotta, size: 22)
-                Text("动态").font(.system(size: 13, weight: .medium)).foregroundStyle(DesktopTheme.ink)
-                Spacer(minLength: 0)
-                if unreadCount > 0 {
-                    Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(DesktopTheme.paper)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(DesktopTheme.accent, in: Capsule())
-                        .accessibilityLabel("\(unreadCount) 条未读动态")
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 4)
-    }
-
     private func selectResult(_ result: DesktopConversationSearchResult) {
         workspace.showsTaskBoard = false
         if let messageID = result.messageID {
@@ -1242,98 +1161,123 @@ struct DesktopWorkspaceView: View {
         DesktopSidebarConversationRow(conversation: conversation, workspace: workspace)
     }
 
+    private var inspector: some View {
+        let conversationID = workspace.selectedID
+        let isHandoff = conversationID != nil && avatarHandoffs.values.contains(where: { $0 == conversationID })
+        return DesktopInspector(workspace: workspace,
+            onLocate: { messageID in
+                guard let conversationID = workspace.selectedID else { return }
+                transcriptFocus = DesktopTranscriptFocus(conversationID: conversationID, messageID: messageID)
+                inspectorPresented = false
+            },
+            onOpenFiles: {
+                inspectorPresented = false
+                filesPresented = true
+            },
+            onOpenTasks: {
+                inspectorPresented = false
+                tasksPresented = true
+            },
+            onFocusComposer: {
+                inspectorPresented = false
+                composerFocusRequest += 1
+            },
+            onOpenPersona: {
+                inspectorPresented = false
+                if let bot = workspace.activeSpecialistBot {
+                    botEditorMode = .edit(bot)
+                } else {
+                    agentSoulPresented = true
+                }
+            },
+            onOpenKnowledge: {
+                inspectorPresented = false
+                knowledgePresented = true
+            },
+            onOpenScheduleBoard: {
+                inspectorPresented = false
+                workspace.showsTaskBoard = true
+            },
+            onOpenNotesWall: {
+                inspectorPresented = false
+                workspace.openNotesWallSurface()
+            },
+            onOpenSearchSettings: {
+                inspectorPresented = false
+                searchSettingsPresented = true
+            },
+            onCreateSpecialistBot: {
+                inspectorPresented = false
+                botEditorMode = .create
+            },
+            avatarHandoffActive: isHandoff)
+    }
+
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
-            Button {
-                withAnimation(panelAnimation) {
-                    columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
-                }
-            } label: {
-                Image(systemName: "sidebar.left")
-            }
-            .help(columnVisibility == .detailOnly ? "显示左侧面板" : "隐藏左侧面板")
-            .accessibilityLabel("左侧面板")
+            leadingToolbar
         }
-        if #available(macOS 26.0, *) {
+        if workspace.activeSurface == .chat {
             ToolbarItem(placement: .primaryAction) {
-                trailingToolbarCluster
-            }
-            .sharedBackgroundVisibility(.hidden)
-        } else {
-            ToolbarItem(placement: .primaryAction) {
-                trailingToolbarCluster
+                trailingToolbar
             }
         }
     }
 
-    private var trailingToolbarCluster: some View {
-        let effectiveCapsuleProgress = morphPreviewProgress ?? toolbarCapsuleProgress
-        return HStack(spacing: 8) {
-            modelPickerPill
-            DesktopToolbarLiquidCapsule(
-                workspace: workspace,
-                extensionProgress: effectiveCapsuleProgress,
-                reduceMotion: reduceMotion,
-                inspectorVisible: inspectorVisible,
-                insightsPresented: $insightsPresented,
-                shelfPresented: $shelfPresented,
-                filesPresented: $filesPresented,
-                tasksPresented: $tasksPresented,
-                pluginInspectorPresented: $pluginInspectorPresented,
-                commandPalettePresented: $commandPalettePresented,
-                onLocateArtifact: { messageID in
-                    guard let conversationID = workspace.selectedID else { return }
-                    transcriptFocus = DesktopTranscriptFocus(conversationID: conversationID, messageID: messageID)
-                    shelfPresented = false
-                },
-                onFocusComposer: { composerFocusRequest += 1 },
-                onToggleInspector: {
-                    withAnimation(panelAnimation) {
-                        inspectorVisible.toggle()
+    private var leadingToolbar: some View {
+        HStack(spacing: 8) {
+            DesktopToolbarIconButton(
+                systemName: "clock.arrow.circlepath",
+                help: "会话历史 ⌘F",
+                accessibilityLabel: "会话历史",
+                isActive: historyPresented,
+                action: { historyPresented.toggle() }
+            )
+            if workspace.activeSurface == .chat { dynamicAvatarBadge }
+        }
+    }
+
+    private var trailingToolbar: some View {
+        let expanded = inspectorCanDock ? inspectorVisible : inspectorPresented
+        let inspectorHelp = expanded ? "隐藏右侧面板" : "显示右侧面板"
+        let isCalling = workspace.voiceCall.keepsCallSurfaceVisible
+        let voiceLabel = isCalling ? "结束语音通话" : "发起语音通话"
+        return HStack(spacing: 3) {
+            DesktopToolbarIconButton(
+                systemName: isCalling ? "phone.down" : "waveform",
+                help: voiceLabel,
+                accessibilityLabel: voiceLabel,
+                disabled: !isCalling && (workspace.isLoading || workspace.isLoadingSelectedConversation
+                    || workspace.selectedConversationUnavailable || workspace.isManagingBackup),
+                isActive: isCalling,
+                action: {
+                    if workspace.voiceCall.keepsCallSurfaceVisible {
+                        workspace.voiceCall.endCall()
+                    } else {
+                        Task { await workspace.voiceCall.startCall(workspace: workspace) }
                     }
                 }
             )
-        }
-        .frame(width: 452, height: 36, alignment: .trailing)
-    }
-
-    private var modelPickerPill: some View {
-        Menu {
-            Picker("服务商与模型", selection: Binding(
-                get: { workspace.settings.selectedModelID },
-                set: { if let id = $0 { workspace.settings.selectModel(id) } })) {
-                if workspace.settings.selectedModelID == nil { Text("选择模型").tag(Optional<UUID>.none) }
-                ForEach(workspace.settings.modelSelections) { model in
-                    Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
-                        .help(model.modelID)
+            DesktopToolbarIconButton(
+                systemName: "sidebar.right",
+                help: inspectorHelp,
+                accessibilityLabel: "右侧面板",
+                isActive: expanded,
+                action: {
+                    if inspectorCanDock {
+                        inspectorVisible.toggle()
+                    } else {
+                        inspectorPresented.toggle()
+                    }
                 }
+            )
+            .background(DesktopToolbarSubframeProbe(identifier: "amber.toolbar.inspectorToggle", toolTip: inspectorHelp))
+            .popover(isPresented: $inspectorPresented, arrowEdge: .bottom) {
+                inspector.frame(width: 324, height: 540)
             }
-            Divider()
-            SettingsLink { Label("管理服务商…", systemImage: "slider.horizontal.3") }
-        } label: {
-            Text(workspace.settings.selectedProvider?.selectedModel?.displayName ?? "选择模型")
-                .font(.system(size: 13))
-                .foregroundStyle(DesktopTheme.inkSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 160)
         }
-        .menuStyle(.borderlessButton)
-        .padding(.horizontal, 12)
-        .frame(height: 32)
-        .background(
-            Capsule(style: .continuous)
-                .fill(DesktopTheme.card.opacity(0.95))
-                .shadow(color: .black.opacity(0.04), radius: 3, y: 1)
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 1)
-        )
-        .help(workspace.settings.selectedModelID == nil ? "在设置中添加服务商与模型"
-            : workspace.settings.selectedProvider.map { "\($0.name) · \($0.modelID)" } ?? "在设置中添加服务商与模型")
-        .accessibilityLabel("选择服务商与模型")
+        .background(DesktopToolbarSubframeProbe(identifier: "amber.toolbar.actions", toolTip: nil))
     }
 
     @ViewBuilder private var exportActions: some View {

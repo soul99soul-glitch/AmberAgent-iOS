@@ -287,10 +287,18 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var reasoning = ""
     var state: DesktopMessageState = .complete
     var canonicalJSON: String? {
-        didSet { hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON) }
+        didSet {
+            hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON)
+            parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)
+        }
     }
     // Ordinary history rows have no call metadata. Check once when their source changes.
     private var hasVoiceCallKey: Bool
+    var createdAt: Date?
+    private var parsedCanonicalCreatedAt: Date?
+    var effectiveCreatedAt: Date? {
+        createdAt ?? parsedCanonicalCreatedAt ?? voiceCallTranscriptTimestamp
+    }
     var unsupportedPartCount = 0
     var variantIDs: [UUID] = []
     var editableTextPartIndex: Int?
@@ -740,6 +748,61 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         json?.contains(voiceCallIDKey) == true
     }
 
+    /// Lightweight ASCII parser for Kotlinx `LocalDateTime` / ISO-8601 `"createdAt":"..."` inside `canonicalJSON`.
+    /// Runs once on decode/assignment so scrolling and 30Hz streaming never parse JSON or allocate DateFormatters.
+    static func parseCanonicalCreatedAt(_ json: String?) -> Date? {
+        guard let json, let keyRange = json.range(of: "\"createdAt\":\"") else { return nil }
+        let start = keyRange.upperBound
+        guard let end = json[start...].firstIndex(of: "\"") else { return nil }
+        let raw = json[start..<end]
+        let bytes = Array(raw.utf8)
+        guard bytes.count >= 16 else { return nil }
+        func digits(_ offset: Int, _ length: Int) -> Int? {
+            guard offset + length <= bytes.count else { return nil }
+            var value = 0
+            for i in offset..<(offset + length) {
+                let c = bytes[i]
+                guard c >= 48 && c <= 57 else { return nil }
+                value = value * 10 + Int(c - 48)
+            }
+            return value
+        }
+        guard bytes[4] == 45, bytes[7] == 45, (bytes[10] == 84 || bytes[10] == 32), bytes[13] == 58,
+              let year = digits(0, 4), let month = digits(5, 2), let day = digits(8, 2),
+              let hour = digits(11, 2), let minute = digits(14, 2) else {
+            return nil
+        }
+        var second = 0
+        var cursor = 16
+        if cursor + 3 <= bytes.count, bytes[cursor] == 58, let parsedSec = digits(cursor + 1, 2) {
+            second = parsedSec
+            cursor += 3
+            if cursor < bytes.count, bytes[cursor] == 46 {
+                cursor += 1
+                while cursor < bytes.count, bytes[cursor] >= 48 && bytes[cursor] <= 57 {
+                    cursor += 1
+                }
+            }
+        }
+        var timeZone = TimeZone.current
+        if cursor < bytes.count {
+            let tzChar = bytes[cursor]
+            if tzChar == 90 || tzChar == 122 { // 'Z' or 'z'
+                timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+            } else if tzChar == 43 || tzChar == 45 { // '+' or '-'
+                let sign = tzChar == 45 ? -1 : 1
+                if let tzH = digits(cursor + 1, 2) {
+                    let minOffset = (cursor + 3 < bytes.count && bytes[cursor + 3] == 58) ? cursor + 4 : cursor + 3
+                    let tzM = digits(minOffset, 2) ?? 0
+                    timeZone = TimeZone(secondsFromGMT: sign * (tzH * 3600 + tzM * 60)) ?? .current
+                }
+            }
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: second))
+    }
+
     private func canonicalVoiceCallMetadata() -> [String: Any]? {
         guard hasVoiceCallKey, let canonicalJSON,
               let data = canonicalJSON.data(using: .utf8),
@@ -795,7 +858,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
          replyTo: DesktopReplyTo? = nil,
          reactions: [String: DesktopMessageReactionState] = [:],
          botRelay: DesktopBotRelayMetadata? = nil,
-         isHiddenFromTimeline: Bool = false) {
+         isHiddenFromTimeline: Bool = false,
+         createdAt: Date? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -803,6 +867,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         self.state = state
         self.canonicalJSON = canonicalJSON
         hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON)
+        self.createdAt = createdAt
+        parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)
         self.unsupportedPartCount = unsupportedPartCount
         self.variantIDs = variantIDs
         self.editableTextPartIndex = editableTextPartIndex
@@ -824,7 +890,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         case id, role, text, reasoning, state, canonicalJSON, unsupportedPartCount
         case variantIDs, editableTextPartIndex, editableText, estimatedTokens
         case images, videos, audios, tools, parts, originRef, replyTo, reactions, botRelay
-        case isHiddenFromTimeline
+        case isHiddenFromTimeline, createdAt
     }
 
     init(from decoder: any Decoder) throws {
@@ -836,6 +902,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         state = try container.decodeIfPresent(DesktopMessageState.self, forKey: .state) ?? .complete
         canonicalJSON = try container.decodeIfPresent(String.self, forKey: .canonicalJSON)
         hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON)
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt)
+        parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)
         unsupportedPartCount = try container.decodeIfPresent(Int.self, forKey: .unsupportedPartCount) ?? 0
         variantIDs = try container.decodeIfPresent([UUID].self, forKey: .variantIDs) ?? []
         editableTextPartIndex = try container.decodeIfPresent(Int.self, forKey: .editableTextPartIndex)
@@ -885,6 +953,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         if !reactions.isEmpty { try container.encode(reactions, forKey: .reactions) }
         try container.encodeIfPresent(botRelay, forKey: .botRelay)
         if isHiddenFromTimeline { try container.encode(true, forKey: .isHiddenFromTimeline) }
+        try container.encodeIfPresent(createdAt, forKey: .createdAt)
     }
 
     /// Ordered content parts preserving the exact sequence of text, images, media, and tools across
@@ -1203,5 +1272,47 @@ extension DesktopMessage {
         role == .assistant
             ? stripAssistantBubbleSplitMarkers(text: text, stripIncompleteStreamingTail: state == .streaming)
             : text
+    }
+}
+
+/// Decides when to insert a quiet centered timestamp separator in the transcript and formats it
+/// in Muse-like natural cadence (e.g. `8:46`, `14:04`, `昨天 21:30`, `12月5日 14:04`).
+enum DesktopTranscriptTimestampFormatter {
+    static let minimumGapSeconds: TimeInterval = 5 * 60
+
+    static func shouldShowSeparator(
+        previous: Date?,
+        current: Date?,
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard let current else { return false }
+        guard let previous else { return true }
+        if !calendar.isDate(current, inSameDayAs: previous) { return true }
+        return current.timeIntervalSince(previous) >= minimumGapSeconds
+    }
+
+    static func label(
+        for date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let hour = calendar.component(.hour, from: date)
+        let minute = calendar.component(.minute, from: date)
+        let clock = "\(hour):\(String(format: "%02d", minute))"
+        if calendar.isDate(date, inSameDayAs: now) {
+            return clock
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "昨天 \(clock)"
+        }
+        let year = calendar.component(.year, from: date)
+        let nowYear = calendar.component(.year, from: now)
+        let month = calendar.component(.month, from: date)
+        let day = calendar.component(.day, from: date)
+        if year == nowYear {
+            return "\(month)月\(day)日 \(clock)"
+        }
+        return "\(year)年\(month)月\(day)日 \(clock)"
     }
 }

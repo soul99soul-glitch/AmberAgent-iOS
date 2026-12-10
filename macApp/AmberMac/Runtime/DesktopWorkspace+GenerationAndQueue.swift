@@ -188,6 +188,9 @@ extension DesktopWorkspace {
                 eventId: message.id.uuidString.lowercased()
             )
             message.replyTo = pendingReply
+            if message.effectiveCreatedAt == nil {
+                message.createdAt = Date()
+            }
             conversations[index].messages.append(message)
             pendingReplyDrafts[id] = nil
             if let continuation {
@@ -471,7 +474,7 @@ extension DesktopWorkspace {
             replyID = preparedResponseID
             messages.removeLast()
         } else {
-            var reply = DesktopMessage(role: .assistant, text: "", state: .streaming)
+            var reply = DesktopMessage(role: .assistant, text: "", state: .streaming, createdAt: Date())
             if let voiceCallID { reply.markCascadedSpokenReply(callID: voiceCallID) }
             replyID = reply.id
             conversations[index].messages.append(reply)

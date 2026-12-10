@@ -226,6 +226,7 @@ struct DesktopStabilizedAvatarBadge: View {
     let isExplicitHandoff: Bool
     let waitsForInput: Bool
     let blocked: Bool
+    let size: CGFloat
     let onTap: () -> Void
 
     private struct Signal: Equatable {
@@ -251,7 +252,7 @@ struct DesktopStabilizedAvatarBadge: View {
         Group {
             if let asset = store.asset(for: slot) ?? ((waitsForInput || blocked) ? store.asset(for: .working) : nil) {
                 Button(action: onTap) {
-                    DesktopDynamicAvatarView(asset: asset, slot: slot, size: 44, freeze: waitsForInput || blocked)
+                    DesktopDynamicAvatarView(asset: asset, slot: slot, size: size, freeze: waitsForInput || blocked)
                         .overlay {
                             Circle().strokeBorder(blocked ? DesktopTheme.danger : waitsForInput ? DesktopTheme.accent : DesktopTheme.hairline)
                         }
@@ -260,7 +261,6 @@ struct DesktopStabilizedAvatarBadge: View {
                 .accessibilityLabel("形象人设")
                 .accessibilityValue(blocked ? "遇到问题" : waitsForInput ? "等待确认" : slot.title)
                 .help("形象人设")
-                .padding(.vertical, 6)
             }
         }
         .onChange(of: signal, initial: true) { _, next in

@@ -184,6 +184,7 @@ struct DesktopWindowLifecycleView: View {
     let workspace: DesktopWorkspace
     let delegate: AmberMacAppDelegate
     let searchRequest: Int
+    var historyToggleRequest = 0
     var findRequest = 0
     var commandPaletteRequest = 0
     let windowID: String
@@ -193,6 +194,7 @@ struct DesktopWindowLifecycleView: View {
         DesktopWorkspaceView(
             workspace: workspace,
             searchRequest: searchRequest,
+            historyToggleRequest: historyToggleRequest,
             findRequest: findRequest,
             commandPaletteRequest: commandPaletteRequest
         )
