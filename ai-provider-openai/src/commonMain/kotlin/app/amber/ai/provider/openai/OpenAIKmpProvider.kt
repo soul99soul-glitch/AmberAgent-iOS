@@ -66,6 +66,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -205,15 +206,63 @@ class OpenAIKmpProvider internal constructor(
             ?: throw Exception("OpenAI model listing response is missing data")
         return data.mapNotNull { modelJson ->
             val modelObj = modelJson.obj() ?: return@mapNotNull null
-            val id = modelObj.str("id") ?: return@mapNotNull null
+            val id = modelObj.str("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val displayName = modelObj.str("display_name")?.trim()?.takeIf { it.isNotEmpty() } ?: id
+            val metadataLabel = modelObj.str("magpie_label")?.trim()?.takeIf { it.isNotEmpty() }
+            val declaredModalities = (
+                modelObj["modalities"]?.obj()?.get("input")?.arr()
+                    ?: modelObj["input_modalities"]?.arr()
+                )?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() }
+                .orEmpty()
+            val inputModalities = if (declaredModalities.isNotEmpty()) {
+                buildList {
+                    if ("text" in declaredModalities) add(Modality.TEXT)
+                    if ("image" in declaredModalities) add(Modality.IMAGE)
+                    if ("audio" in declaredModalities) add(Modality.AUDIO)
+                    if ("video" in declaredModalities) add(Modality.VIDEO)
+                }.ifEmpty { ModelRegistry.MODEL_INPUT_MODALITIES.getData(id) }
+            } else {
+                ModelRegistry.MODEL_INPUT_MODALITIES.getData(id)
+            }
+            val declaredReasoningLevels = parseDeclaredReasoningLevels(modelObj)
+            val abilities = ModelRegistry.MODEL_ABILITIES.getData(id).toMutableSet()
+            if (modelObj.bool("tool_call") == true) {
+                abilities += ModelAbility.TOOL
+            }
+            if (modelObj.bool("reasoning") == true || !declaredReasoningLevels.isNullOrEmpty()) {
+                abilities += ModelAbility.REASONING
+            }
+            val contextWindow = listOf(
+                modelObj.int("context_window"),
+                modelObj.int("context_length"),
+                modelObj.int("max_input_tokens"),
+            ).firstOrNull { it != null && it > 0 }
+            val maxOutputTokens = modelObj.int("max_output_tokens")?.takeIf { it > 0 }
             Model(
                 modelId = id,
-                displayName = id,
+                displayName = displayName,
                 type = if (isOpenAIImageModelId(id)) ModelType.IMAGE else ModelType.CHAT,
-                inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(id),
-                abilities = ModelRegistry.MODEL_ABILITIES.getData(id),
+                inputModalities = inputModalities,
+                abilities = abilities.toList(),
+                contextWindowTokens = contextWindow,
+                maxOutputTokens = maxOutputTokens,
+                metadataLabel = metadataLabel,
+                supportedReasoningLevels = declaredReasoningLevels,
             )
         }
+    }
+
+    private fun parseDeclaredReasoningLevels(modelObj: JsonObject): List<String>? {
+        val fromStrings = modelObj["reasoning_levels"]?.arr()
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()?.takeIf(String::isNotEmpty) }
+        val fromObjects = modelObj["supported_reasoning_levels"]?.arr()
+            ?.mapNotNull { it.obj()?.str("effort")?.trim()?.lowercase()?.takeIf(String::isNotEmpty) }
+        val raw = when {
+            fromStrings != null -> fromStrings
+            fromObjects != null -> fromObjects
+            else -> return null
+        }
+        return raw.distinct()
     }
 
     internal fun parseSiwcModelsResponse(bodyJson: JsonObject): List<Model> {
@@ -820,6 +869,10 @@ class OpenAIKmpProvider internal constructor(
             }
             return listOf(CustomHeader("Authorization", "Bearer $token")) + headers
         }
+        val extra = resolveOpenAIRequestHeaders(providerSetting.authMode, extraHeaders)
+        if (token.isBlank()) {
+            return extra
+        }
         val host = hostOf(providerSetting.baseUrl)
         val usesMimoApiKey = providerSetting.brand == OpenAIBrand.MIMO ||
             providerSetting.authMode == OpenAIAuthMode.MIMO_CODING_PLAN ||
@@ -828,7 +881,7 @@ class OpenAIKmpProvider internal constructor(
             name = if (usesMimoApiKey) "api-key" else "Authorization",
             value = if (usesMimoApiKey) token else "Bearer $token",
         )
-        return listOf(authentication) + resolveOpenAIRequestHeaders(providerSetting.authMode, extraHeaders)
+        return listOf(authentication) + extra
     }
 
     private fun HttpRequestBuilder.configureAuth(
@@ -859,6 +912,8 @@ class OpenAIKmpProvider internal constructor(
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
 
     private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
+
+    private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
 
     private fun JsonElement?.obj(): JsonObject? = this as? JsonObject
 

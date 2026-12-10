@@ -17,8 +17,43 @@ data class Model(
     val abilities: List<ModelAbility> = emptyList(),
     val tools: Set<BuiltInTools> = emptySet(),
     val contextWindowTokens: Int? = null,
+    val maxOutputTokens: Int? = null,
+    val metadataLabel: String? = null,
+    val supportedReasoningLevels: List<String>? = null,
     val providerOverwrite: ProviderSetting? = null,
-)
+) {
+    /** Preserves the legacy 12-parameter Kotlin/Native Swift initializer for iOS/macOS callers. */
+    constructor(
+        modelId: String,
+        displayName: String,
+        id: Uuid,
+        type: ModelType,
+        customHeaders: List<CustomHeader>,
+        customBodies: List<CustomBody>,
+        inputModalities: List<Modality>,
+        outputModalities: List<Modality>,
+        abilities: List<ModelAbility>,
+        tools: Set<BuiltInTools>,
+        contextWindowTokens: Int?,
+        providerOverwrite: ProviderSetting?,
+    ) : this(
+        modelId = modelId,
+        displayName = displayName,
+        id = id,
+        type = type,
+        customHeaders = customHeaders,
+        customBodies = customBodies,
+        inputModalities = inputModalities,
+        outputModalities = outputModalities,
+        abilities = abilities,
+        tools = tools,
+        contextWindowTokens = contextWindowTokens,
+        maxOutputTokens = null,
+        metadataLabel = null,
+        supportedReasoningLevels = null,
+        providerOverwrite = providerOverwrite,
+    )
+}
 
 @Serializable
 enum class ModelType {

@@ -300,9 +300,13 @@ final class DesktopSettings {
 
     var modelSelections: [DesktopModelSelection] {
         providers.flatMap { provider in
-            provider.models.filter { $0.enabled && !$0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.map { model in
+            let enabled = provider.models.filter { $0.enabled && !$0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let ordered = enabled.filter(\.isCustomRoutingGroup)
+                + enabled.filter { $0.isRoutingGroup && !$0.isCustomRoutingGroup }
+                + enabled.filter { !$0.isRoutingGroup }
+            return ordered.map { model in
                 DesktopModelSelection(id: model.id, providerID: provider.id, providerName: provider.name,
-                    modelName: model.displayName, modelID: model.modelID)
+                    modelName: model.displayName, modelID: model.modelID, isRoutingGroup: model.isRoutingGroup)
             }
         }
     }
@@ -427,13 +431,34 @@ final class DesktopSettings {
     static func validateEndpoint(_ value: String) throws {
         guard let url = URLComponents(string: value), let host = url.host, !host.isEmpty,
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-              url.scheme == "https" || (url.scheme == "http" && isLoopback(host)) else {
-            throw DesktopRuntimeError.message("请使用 HTTPS API 地址；本机模型可使用 http://localhost 或回环 IP。地址中不能包含密钥、查询参数或片段。")
+              url.scheme == "https" || (url.scheme == "http" && (isLoopback(host) || isPrivateLANHost(host))) else {
+            throw DesktopRuntimeError.message("请使用 HTTPS API 地址；本机或局域网服务可使用 HTTP 回环或内网地址。地址中不能包含密钥、查询参数或片段。")
         }
     }
 
+    static func isLoopbackEndpoint(_ value: String) -> Bool {
+        guard let url = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = url.host, !host.isEmpty else { return false }
+        return isLoopback(host.lowercased())
+    }
+
     private static func isLoopback(_ host: String) -> Bool {
-        host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1"
+        let lower = host.lowercased()
+        return lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]" || lower == "::1"
+    }
+
+    private static func isPrivateLANHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if lower.hasSuffix(".local") { return true }
+        let parts = lower.split(separator: ".").compactMap { UInt8($0) }
+        guard parts.count == 4 else { return false }
+        switch (parts[0], parts[1]) {
+        case (10, _): return true
+        case (172, 16...31): return true
+        case (192, 168): return true
+        case (100, 64...127): return true
+        default: return false
+        }
     }
 
     private func persistVoiceSettings() {

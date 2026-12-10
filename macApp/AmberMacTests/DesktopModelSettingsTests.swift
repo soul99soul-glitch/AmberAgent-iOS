@@ -426,4 +426,81 @@ import XCTest
             }
         }
     }
+
+    func testMagpiePresetSupportsLoopbackKeylessAndLANEndpoints() throws {
+        let magpie = try XCTUnwrap(DesktopProviderPreset.all.first { $0.id == "magpie" })
+        XCTAssertEqual(magpie.group, .local)
+        XCTAssertEqual(magpie.kind, .openAI)
+        XCTAssertEqual(magpie.baseURL, "http://127.0.0.1:3425/v1")
+        XCTAssertFalse(magpie.needsKey)
+        XCTAssertTrue(magpie.allowsOptionalKey)
+
+        XCTAssertNoThrow(try DesktopSettings.validateEndpoint("http://127.0.0.1:3425/v1"))
+        XCTAssertNoThrow(try DesktopSettings.validateEndpoint("http://localhost:3425/v1"))
+        XCTAssertNoThrow(try DesktopSettings.validateEndpoint("http://192.168.1.50:3425/v1"))
+        XCTAssertNoThrow(try DesktopSettings.validateEndpoint("http://my-mac.local:3425/v1"))
+        XCTAssertThrowsError(try DesktopSettings.validateEndpoint("http://example.com:3425/v1"))
+
+        var lanConfig = magpie.configuration(plan: false)
+        lanConfig.baseURL = "http://192.168.1.50:3425/v1"
+        XCTAssertTrue(DesktopProviderPreset.isMagpie(lanConfig))
+        XCTAssertFalse(DesktopSettings.isLoopbackEndpoint(lanConfig.baseURL))
+        XCTAssertTrue(DesktopSettings.isLoopbackEndpoint(magpie.baseURL))
+    }
+
+    func testMagpieCatalogSortingMetadataMergeAndDeclaredReasoningLevels() throws {
+        let raw = [
+            DesktopCatalogModel(
+                modelID: "codex/gpt-6.2-sol",
+                name: "GPT-6.2 Sol",
+                contextWindowTokens: 500_000,
+                maxOutputTokens: 128_000,
+                supportsVision: true,
+                metadataLabel: "GPT-6.2 Sol · ChatGPT",
+                supportedReasoningLevels: ["low", "medium", "high", "xhigh"]
+            ),
+            DesktopCatalogModel(
+                modelID: "auto/deepseek-v4.1-flash",
+                name: "DeepSeek V4.1 Flash",
+                contextWindowTokens: 1_000_000,
+                maxOutputTokens: 384_000,
+                supportsVision: true,
+                metadataLabel: "DeepSeek V4.1 Flash · routing group",
+                supportedReasoningLevels: ["low", "high", "max"]
+            ),
+            DesktopCatalogModel(
+                modelID: "group/never-stuck",
+                name: "锵锵锵锵",
+                contextWindowTokens: 500_000,
+                maxOutputTokens: 128_000,
+                supportsVision: true,
+                metadataLabel: "锵锵锵锵 · routing group",
+                supportedReasoningLevels: ["xhigh"]
+            ),
+        ]
+
+        let sorted = DesktopCatalogModel.sortedForDisplay(raw)
+        XCTAssertEqual(sorted.map(\.modelID), ["group/never-stuck", "auto/deepseek-v4.1-flash", "codex/gpt-6.2-sol"])
+        XCTAssertTrue(sorted[0].isCustomRoutingGroup)
+        XCTAssertTrue(sorted[0].isRoutingGroup)
+        XCTAssertTrue(sorted[1].isRoutingGroup)
+        XCTAssertFalse(sorted[2].isRoutingGroup)
+        XCTAssertEqual(sorted[0].metadataBadgeSummary, "自定义路由组 · 500K 上下文 · 128K 输出 · 图片")
+
+        let merged = DesktopModelCatalogMerge.merge(sorted, into: [])
+        XCTAssertEqual(merged[0].maxOutputTokens, 128_000)
+        XCTAssertEqual(merged[0].supportsVision, true)
+        XCTAssertEqual(merged[0].supportedReasoningLevels, [.off, .xhigh])
+
+        let store = settings()
+        var provider = try XCTUnwrap(DesktopProviderPreset.all.first { $0.id == "magpie" }).configuration(plan: false)
+        provider.models = [merged[2], merged[1], merged[0]]
+        try store.saveProvider(provider, apiKey: "")
+        let selections = store.modelSelections.filter { $0.providerID == provider.id }
+        XCTAssertEqual(selections.map(\.modelID), ["group/never-stuck", "auto/deepseek-v4.1-flash", "codex/gpt-6.2-sol"])
+        XCTAssertEqual(selections.map(\.isRoutingGroup), [true, true, false])
+
+        store.selectModel(merged[0].id)
+        XCTAssertEqual(store.selectedModelSupportedReasoningLevels, [.off, .xhigh])
+    }
 }

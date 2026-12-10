@@ -45,8 +45,37 @@ import Foundation
         catch {
             if configuration.authMode == .chatgptSiwc,
                let planError = DesktopSIWCError.planError(in: error.localizedDescription) { throw planError }
+            if let magpieError = Self.friendlyMagpieError(for: configuration, rawError: error.localizedDescription) {
+                throw DesktopRuntimeError.message(magpieError)
+            }
             throw DesktopRuntimeError.message("获取模型失败，请核对协议、地址、凭证与网络。")
         }
+    }
+
+    private static func friendlyMagpieError(for configuration: DesktopProviderConfiguration, rawError: String) -> String? {
+        guard DesktopProviderPreset.isMagpie(configuration) else { return nil }
+        let lower = rawError.lowercased()
+        let isLoopback = DesktopSettings.isLoopbackEndpoint(configuration.baseURL)
+        let hostPort: String = {
+            guard let components = URLComponents(string: configuration.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let host = components.host else { return configuration.baseURL }
+            if let port = components.port { return "\(host):\(port)" }
+            return host
+        }()
+        if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") {
+            return "Magpie 网关要求认证，请填写对应的 Gateway Key 后重试。"
+        }
+        if lower.contains("could not connect") || lower.contains("connection refused")
+            || lower.contains("econnrefused") || lower.contains("cannot connect")
+            || lower.contains("timed out") || lower.contains("unreachable")
+            || lower.contains("network connection was lost") {
+            return isLoopback
+                ? "未检测到运行中的本机 Magpie 网关（\(hostPort)），请先启动 Magpie 并确认网关服务已开启。"
+                : "无法连接到 Magpie 网关（\(hostPort)），请确认目标设备已启动 Magpie 且端口可达。"
+        }
+        return isLoopback
+            ? "无法从本机 Magpie 网关（\(hostPort)）获取模型，请确认 Magpie 正在运行且接口地址正确。"
+            : "无法从 Magpie 网关（\(hostPort)）获取模型，请核对地址、端口与 Gateway Key。"
     }
 
     func testConnection(for configuration: DesktopProviderConfiguration, apiKey: String) async throws {

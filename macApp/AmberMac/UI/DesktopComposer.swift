@@ -624,7 +624,10 @@ struct DesktopComposer: View {
                 set: { if let id = $0 { workspace.settings.selectModel(id) } })) {
                 if workspace.settings.selectedModelID == nil { Text("选择模型").tag(Optional<UUID>.none) }
                 ForEach(workspace.settings.modelSelections) { model in
-                    Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
+                    let label = model.isRoutingGroup
+                        ? "\(model.providerName) · \(model.modelName)（路由组）"
+                        : "\(model.providerName) · \(model.modelName)"
+                    Text(label).tag(Optional(model.id))
                         .help(model.modelID)
                 }
             }

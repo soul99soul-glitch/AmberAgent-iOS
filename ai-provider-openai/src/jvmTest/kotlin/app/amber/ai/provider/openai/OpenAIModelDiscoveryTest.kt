@@ -99,4 +99,75 @@ class OpenAIModelDiscoveryTest {
             client.close()
         }
     }
+
+    @Test
+    fun magpieDiscoveryParsesRichMetadataAndOmitsAuthHeaderWhenApiKeyIsBlank() = runBlocking {
+        var authHeaders: List<String>? = null
+        val engine = MockEngine { request ->
+            authHeaders = request.headers.getAll(HttpHeaders.Authorization)
+            respond(
+                content = """
+                    {"data":[
+                      {
+                        "id":"group/never-stuck",
+                        "display_name":"锵锵锵锵",
+                        "magpie_label":"锵锵锵锵 · routing group",
+                        "context_window":500000,
+                        "context_length":500000,
+                        "max_input_tokens":500000,
+                        "max_output_tokens":128000,
+                        "modalities":{"input":["text","image"]},
+                        "reasoning":true,
+                        "reasoning_levels":["xhigh"],
+                        "tool_call":true
+                      },
+                      {
+                        "id":"minimax-cn/MiniMax-M2.7",
+                        "display_name":"MiniMax-M2.7",
+                        "magpie_label":"MiniMax-M2.7 · MiniMax (China)",
+                        "context_length":204800,
+                        "max_output_tokens":131072,
+                        "modalities":{"input":["text"]},
+                        "reasoning":false,
+                        "reasoning_levels":[],
+                        "tool_call":true
+                      }
+                    ]}
+                """.trimIndent(),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+            )
+        }
+        val client = HttpClient(engine)
+        try {
+            val models = OpenAIKmpProvider(client, client).listModelsWithHeadersOrThrow(
+                ProviderSetting.OpenAI(
+                    apiKey = "",
+                    baseUrl = "http://127.0.0.1:3425/v1",
+                ),
+                emptyList(),
+            )
+
+            assertEquals(null, authHeaders)
+            assertEquals(2, models.size)
+            val group = models[0]
+            assertEquals("group/never-stuck", group.modelId)
+            assertEquals("锵锵锵锵", group.displayName)
+            assertEquals("锵锵锵锵 · routing group", group.metadataLabel)
+            assertEquals(500000, group.contextWindowTokens)
+            assertEquals(128000, group.maxOutputTokens)
+            assertEquals(listOf(app.amber.ai.provider.Modality.TEXT, app.amber.ai.provider.Modality.IMAGE), group.inputModalities)
+            assertEquals(listOf("xhigh"), group.supportedReasoningLevels)
+            assertEquals(true, app.amber.ai.provider.ModelAbility.REASONING in group.abilities)
+            assertEquals(true, app.amber.ai.provider.ModelAbility.TOOL in group.abilities)
+
+            val single = models[1]
+            assertEquals("MiniMax-M2.7", single.displayName)
+            assertEquals(204800, single.contextWindowTokens)
+            assertEquals(131072, single.maxOutputTokens)
+            assertEquals(listOf(app.amber.ai.provider.Modality.TEXT), single.inputModalities)
+        } finally {
+            client.close()
+        }
+    }
 }

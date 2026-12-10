@@ -18,6 +18,8 @@ struct DesktopProviderPreset: Identifiable, Equatable, Sendable {
     var keyPlaceholder = "sk-…"
     var keyURL: URL?
     var needsKey = true
+    /// Allows an optional key field even when loopback use needs no key (e.g. local vs LAN Magpie).
+    var allowsOptionalKey = false
     var monogram: String { String(name.prefix(1)).uppercased() }
 
     static let all: [DesktopProviderPreset] = [
@@ -44,6 +46,9 @@ struct DesktopProviderPreset: Identifiable, Equatable, Sendable {
               keyURL: URL(string: "https://platform.minimaxi.com/user-center/basic-information/interface-key")),
         .init(id: "mimo", name: "小米 MiMo", group: .domestic, kind: .openAI, baseURL: "https://api.xiaomimimo.com/v1",
               summary: "MiMo 系列；支持 Token Plan", plan: .mimoCodingPlan, planTitle: "Token Plan"),
+        .init(id: "magpie", name: "Magpie（本机网关）", group: .local, kind: .openAI, baseURL: "http://127.0.0.1:3425/v1",
+              summary: "本机 AI 网关，免 Key 自动识别路由组与多模型",
+              keyPlaceholder: "本机可留空；局域网共享填 Gateway Key", needsKey: false, allowsOptionalKey: true),
         .init(id: "ollama", name: "Ollama", group: .local, kind: .openAI, baseURL: "http://localhost:11434/v1",
               summary: "本机模型，无需 Key", needsKey: false),
         .init(id: "lmstudio", name: "LM Studio", group: .local, kind: .openAI, baseURL: "http://localhost:1234/v1",
@@ -56,7 +61,25 @@ struct DesktopProviderPreset: Identifiable, Equatable, Sendable {
     static func matching(_ provider: DesktopProviderConfiguration) -> DesktopProviderPreset? {
         if provider.authMode.isPlan { return all.first { $0.plan == provider.authMode } }
         let base = provider.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        return all.first { !$0.baseURL.isEmpty && $0.baseURL == base && $0.kind == provider.kind }
+        if let exact = all.first(where: { !$0.baseURL.isEmpty && $0.baseURL == base && $0.kind == provider.kind }) {
+            return exact
+        }
+        if isMagpieEndpointOrName(provider) {
+            return all.first { $0.id == "magpie" }
+        }
+        return nil
+    }
+
+    static func isMagpie(_ provider: DesktopProviderConfiguration) -> Bool {
+        matching(provider)?.id == "magpie"
+    }
+
+    private static func isMagpieEndpointOrName(_ provider: DesktopProviderConfiguration) -> Bool {
+        guard provider.kind == .openAI else { return false }
+        if provider.name.localizedCaseInsensitiveContains("magpie") { return true }
+        guard let components = URLComponents(string: provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              components.port == 3425 else { return false }
+        return true
     }
 
     func configuration(plan usePlan: Bool) -> DesktopProviderConfiguration {

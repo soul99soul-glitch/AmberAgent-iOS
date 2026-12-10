@@ -32,6 +32,9 @@ enum DesktopThinkingPolicy {
         provider: DesktopProviderConfiguration?
     ) -> [DesktopReasoningLevel] {
         guard let model, model.enabled else { return [] }
+        if let declared = model.supportedReasoningLevels {
+            return declared
+        }
         return supportedLevels(
             modelID: model.modelID,
             kind: provider?.kind ?? .openAI,
@@ -39,6 +42,35 @@ enum DesktopThinkingPolicy {
             baseURL: provider?.baseURL ?? "",
             authMode: provider?.authMode ?? .apiKey
         )
+    }
+
+    /// Normalizes gateway-declared reasoning effort strings (e.g. Magpie `/v1/models` `reasoning_levels`)
+    /// into `DesktopReasoningLevel` options. Returns `nil` when the gateway omitted the field.
+    static func parseDeclaredLevels(_ raw: [String]?) -> [DesktopReasoningLevel]? {
+        guard let raw else { return nil }
+        if raw.isEmpty { return [] }
+        var levels: [DesktopReasoningLevel] = []
+        for item in raw {
+            let mapped: DesktopReasoningLevel?
+            switch item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "none", "off": mapped = .off
+            case "auto": mapped = .auto
+            case "minimal", "low": mapped = .low
+            case "medium": mapped = .medium
+            case "high": mapped = .high
+            case "xhigh": mapped = .xhigh
+            case "max", "ultra": mapped = .max
+            default: mapped = nil
+            }
+            if let mapped, !levels.contains(mapped) {
+                levels.append(mapped)
+            }
+        }
+        guard !levels.isEmpty else { return [] }
+        if !levels.contains(.off) {
+            levels.insert(.off, at: 0)
+        }
+        return levels
     }
 
     static func supportedLevels(
@@ -154,7 +186,7 @@ enum DesktopThinkingPolicy {
         baseURL: String = "",
         authMode: DesktopProviderAuthMode = .apiKey
     ) -> [DesktopReasoningLevel] {
-        let supported = supportedLevels(
+        let supported = model.supportedReasoningLevels ?? supportedLevels(
             modelID: model.modelID,
             kind: kind,
             providerName: providerName,
@@ -336,6 +368,23 @@ enum DesktopThinkingPolicy {
     }
 }
 
+enum DesktopModelRouting {
+    static func isCustomRoutingGroup(modelID: String) -> Bool {
+        modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("group/")
+    }
+
+    static func isAutoRoutingGroup(modelID: String) -> Bool {
+        modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("auto/")
+    }
+
+    static func isRoutingGroup(modelID: String, metadataLabel: String? = nil) -> Bool {
+        if isCustomRoutingGroup(modelID: modelID) || isAutoRoutingGroup(modelID: modelID) {
+            return true
+        }
+        return metadataLabel?.localizedCaseInsensitiveContains("routing group") == true
+    }
+}
+
 struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
     var id = UUID()
     var modelID: String
@@ -348,8 +397,11 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
     var customHeaders: [String: String] = [:]
     var customBody: String?
     var supportsVision: Bool?
+    var supportedReasoningLevels: [DesktopReasoningLevel]? = nil
 
     var displayName: String { name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? modelID : name }
+    var isCustomRoutingGroup: Bool { DesktopModelRouting.isCustomRoutingGroup(modelID: modelID) }
+    var isRoutingGroup: Bool { DesktopModelRouting.isRoutingGroup(modelID: modelID) }
 
     func validated(for kind: DesktopProviderKind) throws -> DesktopModelConfiguration {
         var value = self
@@ -386,7 +438,7 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
 extension DesktopModelConfiguration {
     private enum CodingKeys: String, CodingKey {
         case id, modelID, name, enabled, contextWindowTokens, temperature, maxOutputTokens, reasoning
-        case customHeaders, customBody, supportsVision
+        case customHeaders, customBody, supportsVision, supportedReasoningLevels
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -401,6 +453,7 @@ extension DesktopModelConfiguration {
         customHeaders = try values.decodeIfPresent([String: String].self, forKey: .customHeaders) ?? [:]
         customBody = try values.decodeIfPresent(String.self, forKey: .customBody)
         supportsVision = try values.decodeIfPresent(Bool.self, forKey: .supportsVision)
+        supportedReasoningLevels = try values.decodeIfPresent([DesktopReasoningLevel].self, forKey: .supportedReasoningLevels)
     }
 }
 
@@ -410,6 +463,7 @@ struct DesktopModelSelection: Identifiable, Equatable, Sendable {
     let providerName: String
     let modelName: String
     let modelID: String
+    var isRoutingGroup: Bool = false
 }
 
 enum DesktopAuxiliaryModelTask: String, CaseIterable, Identifiable, Sendable {

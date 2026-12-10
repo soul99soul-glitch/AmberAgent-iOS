@@ -339,8 +339,20 @@ struct DesktopSettingsView: View {
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
             }
             if draft.authMode == .apiKey || draft.authMode.isPlan {
-                if preset?.needsKey != false {
-                    SecureField("API Key", text: $apiKey, prompt: Text(preset?.keyPlaceholder ?? "sk-…")).accessibilityIdentifier("provider-api-key")
+                if preset?.needsKey != false || preset?.allowsOptionalKey == true {
+                    let isOptionalKey = preset?.allowsOptionalKey == true && preset?.needsKey == false
+                    SecureField(
+                        isOptionalKey ? "Gateway Key（可选）" : "API Key",
+                        text: $apiKey,
+                        prompt: Text(preset?.keyPlaceholder ?? "sk-…")
+                    ).accessibilityIdentifier("provider-api-key")
+                    if isOptionalKey {
+                        Text(DesktopSettings.isLoopbackEndpoint(draft.baseURL)
+                             ? "本机回环地址可直接免 Key 使用；若连接局域网共享 Magpie，请在此填写 Gateway Key。"
+                             : "当前为非本机地址，如目标 Magpie 开启了认证请填写 Gateway Key。")
+                            .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if let url = preset?.keyURL {
                         Link("获取 \(preset?.name ?? "") API Key", destination: url).font(.system(size: 12)).foregroundStyle(DesktopTheme.accent)
                     }
@@ -360,7 +372,7 @@ struct DesktopSettingsView: View {
                     if draft.authMode == .antigravityOAuth { Text("已有 Antigravity 登录").tag(DesktopProviderAuthMode.antigravityOAuth) }
                     if draft.authMode.isPlan { Text(preset?.planTitle ?? "编程套餐").tag(draft.authMode) }
                 }
-                Text("基础地址须使用 HTTPS；本机模型支持 localhost 回环地址。认证方式与协议分别保存。")
+                Text("基础地址须使用 HTTPS；本机或局域网私有服务支持 HTTP 地址。认证方式与协议分别保存。")
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
             } else {
                 LabeledContent("接口") {
@@ -590,11 +602,14 @@ struct DesktopSettingsView: View {
     }
 
     private var models: some View {
-        Section("模型") {
+        let preset = DesktopProviderPreset.matching(draft)
+        return Section("模型") {
             if draft.models.isEmpty {
                 Text(draft.authMode == .chatgptSiwc
                      ? "完成 ChatGPT 登录后将自动拉取可用模型，也可点击上方「获取模型列表」或手动添加。"
-                     : "填好地址和 API Key 后，点「获取模型列表」勾选要用的模型；服务商不提供列表时再手动添加。")
+                     : (preset?.needsKey == false
+                        ? "点击上方「获取模型列表」即可自动发现可用路由组与模型；也可手动添加。"
+                        : "填好地址和 API Key 后，点「获取模型列表」勾选要用的模型；服务商不提供列表时再手动添加。"))
                     .font(.system(size: 13)).foregroundStyle(DesktopTheme.inkTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -604,7 +619,12 @@ struct DesktopSettingsView: View {
                             .labelsHidden().toggleStyle(.checkbox)
                         Button { modelBeingEdited = model.id } label: {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(model.displayName.isEmpty ? "新模型" : model.displayName).lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(model.displayName.isEmpty ? "新模型" : model.displayName).lineLimit(1)
+                                    if model.isRoutingGroup {
+                                        routingGroupBadge(custom: model.isCustomRoutingGroup)
+                                    }
+                                }
                                 if !model.name.isEmpty { Text(model.modelID).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).lineLimit(1) }
                             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                         }.buttonStyle(.plain)
@@ -669,21 +689,27 @@ struct DesktopSettingsView: View {
     }
 
     private var catalogModels: some View {
-        Section("可添加的模型") {
+        let routingGroups = catalogRequest.models.filter(\.isRoutingGroup)
+        let regularModels = catalogRequest.models.filter { !$0.isRoutingGroup }
+        return Section("可添加的模型") {
             Text("添加会保留已有模型的标识、名称和参数。").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-            ForEach(catalogRequest.models) { model in
-                Toggle(isOn: Binding(get: { selectedCatalogIDs.contains(model.id) }, set: {
-                    if $0 { selectedCatalogIDs.insert(model.id) } else { selectedCatalogIDs.remove(model.id) }
-                })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(model.name.isEmpty ? model.modelID : model.name)
-                        if model.name != model.modelID { Text(model.modelID).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary) }
-                    }
-                    if draft.models.contains(where: { $0.modelID == model.modelID }) {
-                        Spacer()
-                        Text("已添加").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                    }
-                }.toggleStyle(.checkbox).disabled(draft.models.contains(where: { $0.modelID == model.modelID }))
+            if !routingGroups.isEmpty {
+                Text("路由分组（\(routingGroups.count)）")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.accentInk)
+                    .padding(.top, 2)
+                ForEach(routingGroups) { model in
+                    catalogModelRow(model)
+                }
+                if !regularModels.isEmpty {
+                    Text("单模型（\(regularModels.count)）")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .padding(.top, 6)
+                }
+            }
+            ForEach(regularModels) { model in
+                catalogModelRow(model)
             }
             Button("添加所选模型（\(selectedCatalogIDs.count)）") {
                 draft.models.removeAll { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -697,6 +723,48 @@ struct DesktopSettingsView: View {
                 catalogRequest.cancel(); selectedCatalogIDs = []
             }.disabled(selectedCatalogIDs.isEmpty)
         }
+    }
+
+    private func catalogModelRow(_ model: DesktopCatalogModel) -> some View {
+        let alreadyAdded = draft.models.contains(where: { $0.modelID == model.modelID })
+        return Toggle(isOn: Binding(get: { selectedCatalogIDs.contains(model.id) }, set: {
+            if $0 { selectedCatalogIDs.insert(model.id) } else { selectedCatalogIDs.remove(model.id) }
+        })) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(model.displayName).lineLimit(1)
+                    if model.isRoutingGroup {
+                        routingGroupBadge(custom: model.isCustomRoutingGroup)
+                    }
+                }
+                let subtitle = [
+                    model.displayName != model.modelID ? model.modelID : nil,
+                    model.metadataBadgeSummary,
+                ].compactMap { $0 }.joined(separator: " · ")
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            if alreadyAdded {
+                Spacer()
+                Text("已添加").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
+            }
+        }.toggleStyle(.checkbox).disabled(alreadyAdded)
+    }
+
+    private func routingGroupBadge(custom: Bool) -> some View {
+        Text(custom ? "路由组" : "自动路由")
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(DesktopTheme.accentInk)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(DesktopTheme.honeySoft, in: Capsule())
+            .overlay(Capsule().strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.5))
+            .fixedSize()
     }
 
     private var statusFooter: some View {
