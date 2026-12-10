@@ -1,6 +1,71 @@
 import CryptoKit
 import Foundation
 
+/// Performance heuristics inspired by Poki 0.5.4 (zero private APIs):
+/// - Lightweight AX tree (<=300 nodes) for 10 heavy-list apps and first read after app launch.
+/// - 2.0s hard timeout for full trees with automatic lightweight retry.
+/// - Action-tiered settle budgets replacing flat 700ms sleeps.
+/// - Adaptive settle skip when the previous tree read already spans the settle window.
+public enum PhoneControlPerformancePolicy {
+    public static let lightweightMaxNodes = 300
+    public static let fullTreeHardTimeoutSeconds: TimeInterval = 2.0
+    public static let settleTreeReuseWindowMs: Double = 350.0
+
+    /// 10 heavy-list Chinese/social/ecommerce apps whose full AX trees can contain thousands of cells.
+    public static let heavyListBundleIDs: Set<String> = [
+        "com.tencent.xin",              // 微信
+        "com.xingin.discover",          // 小红书
+        "com.taobao.taobao4iphone",     // 淘宝
+        "com.ss.iphone.ugc.aweme",      // 抖音
+        "com.xunmeng.pinduoduo",        // 拼多多
+        "com.360buy.jdmobile",          // 京东
+        "com.meituan.imeituan",         // 美团
+        "com.meituan.itakeaway",        // 美团外卖
+        "tv.danmaku.bilianime",         // 哔哩哔哩
+        "com.sina.weibo",               // 微博
+        "com.alipay.iphoneclient",      // 支付宝
+    ]
+
+    public static func isHeavyListApp(_ bundleID: String) -> Bool {
+        heavyListBundleIDs.contains(bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    public static func effectiveMaxNodes(
+        requested: Int,
+        bundleID: String,
+        isFirstReadAfterLaunch: Bool
+    ) -> Int {
+        let clamped = min(2_000, max(1, requested))
+        if isHeavyListApp(bundleID) || isFirstReadAfterLaunch {
+            return min(clamped, lightweightMaxNodes)
+        }
+        return clamped
+    }
+
+    public static func settleBudgetMs(for action: PhoneAction) -> Int {
+        switch action {
+        case .type, .clear, .dismissKeyboard:
+            return 250
+        case .tap, .tapPoint, .tapAlert, .longPress, .longPressPoint, .pressButton:
+            return 450
+        case .swipe, .swipePoint:
+            return 600
+        case .launch, .home, .lockScreen, .unlockScreen:
+            return 900
+        }
+    }
+
+    /// Skips `/wda/settle` when the previous AX tree read on the same app already consumed
+    /// >=75% of the settle budget (meaning the tree read itself naturally covers UI settling
+    /// and an extra settle probe risks redundant latency or timeouts).
+    public static func shouldSkipSettle(lastTreeDurationMs: Double?, settleBudgetMs: Int) -> Bool {
+        guard let lastTreeDurationMs, lastTreeDurationMs.isFinite, lastTreeDurationMs > 0 else {
+            return false
+        }
+        return lastTreeDurationMs >= Double(settleBudgetMs) * 0.75
+    }
+}
+
 /// A client for one locally launched, authenticated runner session.
 ///
 /// The app allowlist is a preflight guard, not an OS sandbox: XCTest can observe and control other
@@ -15,10 +80,16 @@ public actor PhoneRunnerClient {
     private var operationInFlight = false
     private var measurement: OperationMeasurement?
     private var snapshot: Snapshot?
+    private var lastTreeDurationMsByBundle: [String: Double] = [:]
+    private var justLaunchedBundleID: String?
+    private var lastSettledChangedObservation: (id: String, capturedAt: ContinuousClock.Instant)?
 
     /// The same observation whose references are currently valid. Reading it performs no I/O.
     public var latestObservation: PhoneObservation? { snapshot?.observation }
     public private(set) var latestOperationDiagnostics: PhoneOperationDiagnostics?
+    public func lastTreeDurationMs(for bundleID: String) -> Double? {
+        lastTreeDurationMsByBundle[bundleID.lowercased()]
+    }
 
     public init(token: String, allowedBundleIDs: Set<String>, port: UInt16 = 8100,
                 allowHome: Bool = false, sessionConfiguration: URLSessionConfiguration? = nil) throws {
@@ -40,6 +111,8 @@ public actor PhoneRunnerClient {
     public func stop() {
         stopped = true
         snapshot = nil
+        justLaunchedBundleID = nil
+        lastSettledChangedObservation = nil
     }
 
     /// Revokes this client's work and asks its authenticated runner to end testServe.
@@ -127,25 +200,60 @@ public actor PhoneRunnerClient {
                         settleBudgetMs: Int? = nil) async throws -> PhoneObservation {
         try beginOperation(.observe)
         defer { finishOperation() }
-        // A failed fresh observation must not leave old actionable references alive.
-        snapshot = nil
         if let settleBudgetMs, !(50...15_000).contains(settleBudgetMs) {
+            snapshot = nil
             throw PhoneControlProblem(.invalidConfiguration, "Screen-stability budget must be between 50 and 15000 milliseconds.")
         }
+
+        let reusable = lastSettledChangedObservation
+        let cached = snapshot
+        snapshot = nil
+        lastSettledChangedObservation = nil
+
         let before = try await activeApp()
         try checkScope(before)
         try checkCanContinue()
+
+        // A settled tree can serve one immediate follow-up on the same foreground process.
+        if settleBudgetMs == nil,
+           let reusable, let cached, cached.app == before, cached.id == reusable.id,
+           (!includeScreenSize || cached.observation.screenBounds != nil),
+           cached.sourceMaxNodes == PhoneControlPerformancePolicy.effectiveMaxNodes(
+               requested: maxNodes, bundleID: before.bundleID, isFirstReadAfterLaunch: false
+           ),
+           Self.milliseconds(since: reusable.capturedAt) <= PhoneControlPerformancePolicy.settleTreeReuseWindowMs {
+            snapshot = cached
+            return cached.observation
+        }
+
+        let normalizedBundle = before.bundleID.lowercased()
+        let isFirstReadAfterLaunch = (justLaunchedBundleID?.lowercased() == normalizedBundle)
+        if isFirstReadAfterLaunch { justLaunchedBundleID = nil }
+
         let stability: PhoneScreenStability?
         if let settleBudgetMs {
-            stability = try await settleScreen(budgetMs: settleBudgetMs)
-            try checkCanContinue()
+            if PhoneControlPerformancePolicy.shouldSkipSettle(
+                lastTreeDurationMs: lastTreeDurationMsByBundle[normalizedBundle],
+                settleBudgetMs: settleBudgetMs
+            ) {
+                stability = nil
+            } else {
+                stability = try await settleScreen(budgetMs: settleBudgetMs)
+                try checkCanContinue()
+            }
         } else {
             stability = nil
         }
-        let effectiveMaxNodes = min(2_000, max(1, maxNodes))
-        let response = try await request(stage: .source, path: "/source", query: [
-            "format": "json", "max_nodes": String(effectiveMaxNodes),
-        ])
+
+        let effectiveMaxNodes = PhoneControlPerformancePolicy.effectiveMaxNodes(
+            requested: maxNodes,
+            bundleID: before.bundleID,
+            isFirstReadAfterLaunch: isFirstReadAfterLaunch
+        )
+        let (response, resolvedMaxNodes) = try await fetchSourceWithAdaptiveFallback(
+            maxNodes: effectiveMaxNodes,
+            bundleID: before.bundleID
+        )
         guard let sourcePID = response.header("X-IPU-Pid").flatMap(Int.init), sourcePID == before.pid else {
             throw PhoneControlProblem(.appChanged, "The source tree does not belong to the checked foreground process.")
         }
@@ -160,6 +268,147 @@ public actor PhoneRunnerClient {
         let after = try await activeApp()
         try checkSameApp(before, after)
         try checkCanContinue()
+        let observation = try buildObservation(
+            from: response,
+            app: before,
+            bounds: bounds,
+            stability: stability,
+            sourceMaxNodes: resolvedMaxNodes
+        )
+        if let stability, stability.stable, stability.blank != true, stability.changedPixels > 0 {
+            lastSettledChangedObservation = (observation.observationID, .now)
+        }
+        return observation
+    }
+
+    /// Observes the AX tree and captures a screenshot concurrently (taking advantage of the runner's
+    /// separate `captureQueue` and HTTP/1.1 Keep-Alive connection pool), eliminating sequential wait.
+    public func observeWithScreenshot(
+        maxNodes: Int = 500,
+        settleBudgetMs: Int? = nil
+    ) async throws -> (observation: PhoneObservation, screenshot: PhoneScreenshot) {
+        try beginOperation(.observe)
+        defer { finishOperation() }
+        snapshot = nil
+        lastSettledChangedObservation = nil
+        if let settleBudgetMs, !(50...15_000).contains(settleBudgetMs) {
+            throw PhoneControlProblem(.invalidConfiguration, "Screen-stability budget must be between 50 and 15000 milliseconds.")
+        }
+
+        let before = try await activeApp()
+        try checkScope(before)
+        try checkCanContinue()
+
+        let normalizedBundle = before.bundleID.lowercased()
+        let isFirstReadAfterLaunch = (justLaunchedBundleID?.lowercased() == normalizedBundle)
+        if isFirstReadAfterLaunch { justLaunchedBundleID = nil }
+
+        let stability: PhoneScreenStability?
+        if let settleBudgetMs {
+            if PhoneControlPerformancePolicy.shouldSkipSettle(
+                lastTreeDurationMs: lastTreeDurationMsByBundle[normalizedBundle],
+                settleBudgetMs: settleBudgetMs
+            ) {
+                stability = nil
+            } else {
+                stability = try await settleScreen(budgetMs: settleBudgetMs)
+                try checkCanContinue()
+            }
+        } else {
+            stability = nil
+        }
+
+        let effectiveMaxNodes = PhoneControlPerformancePolicy.effectiveMaxNodes(
+            requested: maxNodes,
+            bundleID: before.bundleID,
+            isFirstReadAfterLaunch: isFirstReadAfterLaunch
+        )
+
+        let sizeBefore = try await screenSize()
+        // Dispatch `/source` (runner main lane) and `/screenshot` + `/window/size` (capture lane) concurrently.
+        async let sourceFetch = fetchSourceWithAdaptiveFallback(
+            maxNodes: effectiveMaxNodes,
+            bundleID: before.bundleID
+        )
+        async let screenshotFetch = screenshotPNG()
+        let ((response, resolvedMaxNodes), pngData) = try await (sourceFetch, screenshotFetch)
+        let size = try await screenSize()
+        guard sizeBefore == size else {
+            throw PhoneControlProblem(.staleObservation, "The screen orientation or dimensions changed during capture. Observe again.")
+        }
+
+        guard let sourcePID = response.header("X-IPU-Pid").flatMap(Int.init), sourcePID == before.pid else {
+            throw PhoneControlProblem(.appChanged, "The source tree does not belong to the checked foreground process.")
+        }
+        try checkCanContinue()
+        let after = try await activeApp()
+        try checkSameApp(before, after)
+        try checkCanContinue()
+        try size.checkPNGDimensions(pngData)
+
+        let bounds = PhoneElementRect(x: 0, y: 0, width: size.width, height: size.height)
+        let observation = try buildObservation(
+            from: response,
+            app: before,
+            bounds: bounds,
+            stability: stability,
+            sourceMaxNodes: resolvedMaxNodes,
+            screenshotSize: size
+        )
+        let shot = PhoneScreenshot(
+            data: pngData,
+            observationID: observation.observationID,
+            width: size.width,
+            height: size.height
+        )
+        return (observation, shot)
+    }
+
+    private func fetchSourceWithAdaptiveFallback(
+        maxNodes: Int,
+        bundleID: String
+    ) async throws -> (response: RunnerResponse, resolvedMaxNodes: Int) {
+        let normalizedBundle = bundleID.lowercased()
+        let started = ContinuousClock.now
+        let isFullTree = maxNodes > PhoneControlPerformancePolicy.lightweightMaxNodes
+        let timeout: TimeInterval? = isFullTree ? PhoneControlPerformancePolicy.fullTreeHardTimeoutSeconds : nil
+        do {
+            let response = try await request(
+                stage: .source,
+                path: "/source",
+                query: ["format": "json", "max_nodes": String(maxNodes)],
+                timeoutInterval: timeout
+            )
+            let elapsedMs = max(Self.milliseconds(since: started), Self.runnerMilliseconds(response) ?? 0)
+            lastTreeDurationMsByBundle[normalizedBundle] = elapsedMs
+            return (response, maxNodes)
+        } catch let error as URLError where isFullTree && error.code == .timedOut {
+            // Hard 2.0s timeout reached on full tree -> fall back to lightweight 300-node tree immediately.
+            lastTreeDurationMsByBundle[normalizedBundle] = PhoneControlPerformancePolicy.fullTreeHardTimeoutSeconds * 1_000
+            let fallbackNodes = PhoneControlPerformancePolicy.lightweightMaxNodes
+            let fallbackStart = ContinuousClock.now
+            let fallbackResponse = try await request(
+                stage: .source,
+                path: "/source",
+                query: ["format": "json", "max_nodes": String(fallbackNodes)]
+            )
+            let fallbackElapsedMs = max(Self.milliseconds(since: fallbackStart), Self.runnerMilliseconds(fallbackResponse) ?? 0)
+            lastTreeDurationMsByBundle[normalizedBundle] = max(
+                PhoneControlPerformancePolicy.fullTreeHardTimeoutSeconds * 1_000,
+                fallbackElapsedMs
+            )
+            return (fallbackResponse, fallbackNodes)
+        }
+    }
+
+    private func buildObservation(
+        from response: RunnerResponse,
+        app before: ActiveApp,
+        bounds: PhoneElementRect?,
+        stability: PhoneScreenStability?,
+        sourceMaxNodes: Int,
+        screenshotSize: ScreenSize? = nil
+    ) throws -> PhoneObservation {
         let tree = try SourceNode(response.value)
         let id = UUID().uuidString.lowercased()
         var nodes: [PhoneObservationNode] = []
@@ -186,7 +435,8 @@ public actor PhoneRunnerClient {
                                            diagnostics: currentDiagnostics(), alerts: alerts,
                                            alertActionsSupported: response.header("X-IPU-Alert-Guard") == "context-v1")
         snapshot = Snapshot(id: id, app: before, references: references, tree: tree,
-                            sourceMaxNodes: effectiveMaxNodes, observation: observation)
+                            sourceMaxNodes: sourceMaxNodes, observation: observation,
+                            screenshotSize: screenshotSize)
         return observation
     }
 
@@ -260,6 +510,7 @@ public actor PhoneRunnerClient {
         defer { finishOperation() }
         let observed = snapshot
         snapshot = nil
+        lastSettledChangedObservation = nil
         var dispatched = false
         do {
             guard !outcomeUnknown else {
@@ -469,6 +720,9 @@ public actor PhoneRunnerClient {
             if case .longPressPoint = resolvedAction, response.header("X-IPU-Gesture") == "xcui-coordinate" {
                 // Older runners may downgrade a failed two-point hold path to a tap.
                 throw PhoneControlProblem(.runner, "The runner fell back to a tap instead of a long press. Observe and reconcile before starting another run.")
+            }
+            if case .launch(let bundleID) = resolvedAction {
+                justLaunchedBundleID = bundleID
             }
             return .completed
         } catch {

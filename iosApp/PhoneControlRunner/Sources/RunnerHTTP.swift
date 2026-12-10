@@ -1,5 +1,5 @@
-// Minimal HTTP/1.1 server for the iphone-use native runner: one request per connection,
-// `Connection: close`, JSON bodies.
+// HTTP/1.1 server for the iphone-use native runner with persistent Keep-Alive connection reuse
+// and JSON bodies.
 //
 // The single-long-running-XCTest-method + NWListener design is adapted from
 // callstack/agent-device (MIT License, Copyright (c) 2026 Callstack), RunnerTests+Transport.swift.
@@ -14,9 +14,20 @@ struct HTTPRequest {
   let path: String
   /// The request target exactly as sent (path plus `?query`): what a signature covers.
   var target: String = ""
+  var version: String = "HTTP/1.1"
   let query: [String: String]
   let headers: [String: String]
   let body: Data
+
+  /// HTTP/1.1 defaults to persistent keep-alive unless `Connection: close` is sent.
+  var prefersKeepAlive: Bool {
+    let connection = headers["connection"]?.lowercased() ?? ""
+    if connection.contains("close") { return false }
+    if version.uppercased() == "HTTP/1.0" {
+      return connection.contains("keep-alive")
+    }
+    return true
+  }
 
   /// The JSON object body, or an empty dictionary when there is no body.
   func jsonObject() throws -> [String: Any] {
@@ -31,13 +42,14 @@ struct HTTPRequest {
   enum ParseResult {
     case incomplete
     case invalid(String)
-    case complete(HTTPRequest)
+    case complete(HTTPRequest, consumedBytes: Int)
   }
 
   /// The request line and headers, once they are complete (nil while they are not).
   struct Head {
     let method: String
     let target: String
+    let version: String
     let headers: [String: String]
     let end: Data.Index
   }
@@ -46,20 +58,29 @@ struct HTTPRequest {
     guard let headerEnd = data.range(of: Data("\r\n\r\n".utf8)) else {
       return data.count > 64 * 1024 ? .failure(ParseFailure("request header too large")) : nil
     }
+    guard headerEnd.lowerBound - data.startIndex <= 64 * 1024 else {
+      return .failure(ParseFailure("request header too large"))
+    }
     let head = String(decoding: data.subdata(in: data.startIndex..<headerEnd.lowerBound), as: UTF8.self)
     var lines = head.components(separatedBy: "\r\n")
     guard !lines.isEmpty else { return .failure(ParseFailure("empty request")) }
     let requestLine = lines.removeFirst().split(separator: " ", omittingEmptySubsequences: true)
-    guard requestLine.count >= 2 else { return .failure(ParseFailure("malformed request line")) }
+    guard requestLine.count == 3, ["HTTP/1.0", "HTTP/1.1"].contains(requestLine[2]) else {
+      return .failure(ParseFailure("malformed request line"))
+    }
+    let version = String(requestLine[2])
     var headers: [String: String] = [:]
     for line in lines {
       guard let colon = line.firstIndex(of: ":") else { continue }
       let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
       let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+      if name == "content-length", headers[name] != nil {
+        return .failure(ParseFailure("duplicate content-length"))
+      }
       headers[name] = value
     }
     return .success(Head(method: String(requestLine[0]).uppercased(), target: String(requestLine[1]),
-                         headers: headers, end: headerEnd.upperBound))
+                         version: version, headers: headers, end: headerEnd.upperBound))
   }
 
   struct ParseFailure: Error {
@@ -75,12 +96,14 @@ struct HTTPRequest {
     case .success(let value)?: parsedHead = value
     }
     let headers = parsedHead.headers
-    let contentLength = headers["content-length"].flatMap { Int($0) } ?? 0
+    guard headers["transfer-encoding"] == nil else { return .invalid("unsupported transfer-encoding") }
+    let contentLength = headers["content-length"].map { Int($0) ?? -1 } ?? 0
     if contentLength < 0 || contentLength > RunnerHTTPServer.maxBodyBytes {
       return .invalid("content-length out of range")
     }
     let bodyStart = parsedHead.end
-    if data.count - (bodyStart - data.startIndex) < contentLength { return .incomplete }
+    let consumedBytes = (bodyStart - data.startIndex) + contentLength
+    if data.count < consumedBytes { return .incomplete }
     let body = data.subdata(in: bodyStart..<(bodyStart + contentLength))
 
     let target = parsedHead.target
@@ -90,7 +113,7 @@ struct HTTPRequest {
       path = String(target[..<questionMark])
       let rawQuery = String(target[target.index(after: questionMark)...])
       for pair in rawQuery.split(separator: "&") {
-        let parts = pair.split(separator: "=", maxSplits: 1).map(String.init)
+        let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
         let key = parts[0].removingPercentEncoding ?? parts[0]
         let value = parts.count > 1 ? (parts[1].replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? parts[1]) : ""
         query[key] = value
@@ -98,8 +121,9 @@ struct HTTPRequest {
     }
     if path.count > 1 && path.hasSuffix("/") { path.removeLast() }
     return .complete(
-      HTTPRequest(method: parsedHead.method, path: path, target: target, query: query,
-                  headers: headers, body: body)
+      HTTPRequest(method: parsedHead.method, path: path, target: target, version: parsedHead.version,
+                  query: query, headers: headers, body: body),
+      consumedBytes: consumedBytes
     )
   }
 }
@@ -138,11 +162,16 @@ struct HTTPResponse {
     }
   }
 
-  func serialized() -> Data {
+  func serialized(keepAlive: Bool = false) -> Data {
     var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
     head += "Content-Type: application/json; charset=utf-8\r\n"
     head += "Content-Length: \(body.count)\r\n"
-    head += "Connection: close\r\n"
+    if keepAlive {
+      head += "Connection: keep-alive\r\n"
+      head += "Keep-Alive: timeout=\(RunnerHTTPServer.keepAliveIdleTimeoutSeconds), max=\(RunnerHTTPServer.keepAliveMaxRequests)\r\n"
+    } else {
+      head += "Connection: close\r\n"
+    }
     for (name, value) in headers.sorted(by: { $0.key < $1.key }) {
       head += "\(name): \(value)\r\n"
     }
@@ -416,6 +445,8 @@ final class RunnerAuth {
 /// behind a slow command.
 final class RunnerHTTPServer {
   static let maxBodyBytes = 8 * 1024 * 1024
+  static let keepAliveIdleTimeoutSeconds = 30
+  static let keepAliveMaxRequests = 200
 
   private let queue = DispatchQueue(label: "com.leeguoo.iphone-use.runner.transport")
   private let commandQueue = DispatchQueue(label: "com.leeguoo.iphone-use.runner.commands")
@@ -488,7 +519,7 @@ final class RunnerHTTPServer {
     listener.newConnectionHandler = { [weak self] connection in
       guard let self else { return }
       connection.start(queue: self.queue)
-      self.receive(on: connection, buffer: Data())
+      self.receive(on: connection, buffer: Data(), requestsServed: 0)
     }
     listener.start(queue: queue)
   }
@@ -497,52 +528,84 @@ final class RunnerHTTPServer {
     listener.cancel()
   }
 
-  private func receive(on connection: NWConnection, buffer: Data) {
+  private func receive(on connection: NWConnection, buffer: Data, requestsServed: Int) {
+    if !buffer.isEmpty {
+      if handleBufferedData(buffer, on: connection, requestsServed: requestsServed, isComplete: false, error: nil) {
+        return
+      }
+    }
+    let idleTimeout = DispatchWorkItem { [weak connection] in
+      connection?.cancel()
+    }
+    queue.asyncAfter(deadline: .now() + .seconds(Self.keepAliveIdleTimeoutSeconds), execute: idleTimeout)
     connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, isComplete, error in
+      idleTimeout.cancel()
       guard let self else {
         connection.cancel()
         return
       }
       var buffer = buffer
       if let data { buffer.append(data) }
-      if buffer.count > Self.maxBodyBytes + 64 * 1024 {
-        self.send(.error(413, "invalid argument", "request too large"), on: connection)
+      if buffer.isEmpty && (isComplete || error != nil) {
+        connection.cancel()
         return
       }
-      switch HTTPRequest.parse(buffer) {
-      case .incomplete:
-        // Headers in, body still coming: a request with no usable credentials is refused now,
-        // before its body is read.
-        if case .success(let head)? = HTTPRequest.head(buffer), let refusal = self.auth.precheck(head.headers) {
-          NSLog("ipu-runner: refused %@ from %@: %@", head.method, String(describing: connection.endpoint),
-                refusal.message)
-          self.send(RunnerAuth.refusalResponse(refusal), on: connection)
-          return
-        }
+      if !self.handleBufferedData(buffer, on: connection, requestsServed: requestsServed, isComplete: isComplete, error: error) {
         if isComplete || error != nil {
           connection.cancel()
         } else {
-          self.receive(on: connection, buffer: buffer)
+          self.receive(on: connection, buffer: buffer, requestsServed: requestsServed)
         }
-      case .invalid(let message):
-        self.send(.error(400, "invalid argument", message), on: connection)
-      case .complete(let request):
-        self.dispatch(request, on: connection)
       }
     }
   }
 
-  private func dispatch(_ request: HTTPRequest, on connection: NWConnection) {
+  /// Parses buffered bytes; returns `true` if a response/dispatch or refusal was triggered.
+  private func handleBufferedData(
+    _ buffer: Data,
+    on connection: NWConnection,
+    requestsServed: Int,
+    isComplete: Bool,
+    error: NWError?
+  ) -> Bool {
+    if buffer.count > Self.maxBodyBytes + 64 * 1024 {
+      send(.error(413, "invalid argument", "request too large"), on: connection, keepAlive: false, remainder: Data(), requestsServed: requestsServed)
+      return true
+    }
+    switch HTTPRequest.parse(buffer) {
+    case .incomplete:
+      // Headers in, body still coming: a request with no usable credentials is refused now,
+      // before its body is read.
+      if case .success(let head)? = HTTPRequest.head(buffer), let refusal = auth.precheck(head.headers) {
+        NSLog("ipu-runner: refused %@ from %@: %@", head.method, String(describing: connection.endpoint),
+              refusal.message)
+        send(RunnerAuth.refusalResponse(refusal), on: connection, keepAlive: false, remainder: Data(), requestsServed: requestsServed)
+        return true
+      }
+      return false
+    case .invalid(let message):
+      send(.error(400, "invalid argument", message), on: connection, keepAlive: false, remainder: Data(), requestsServed: requestsServed)
+      return true
+    case .complete(let request, let consumedBytes):
+      let remainder = consumedBytes < buffer.count
+        ? Data(buffer.subdata(in: (buffer.startIndex + consumedBytes)..<buffer.endIndex))
+        : Data()
+      dispatch(request, on: connection, remainder: remainder, requestsServed: requestsServed)
+      return true
+    }
+  }
+
+  private func dispatch(_ request: HTTPRequest, on connection: NWConnection, remainder: Data, requestsServed: Int) {
     let started = DispatchTime.now().uptimeNanoseconds
     // Before anything else: an unauthenticated request does no work at all.
     if let refusal = auth.check(request) {
       NSLog("ipu-runner: refused %@ %@ from %@: %@", request.method, request.path,
             String(describing: connection.endpoint), refusal.message)
-      send(RunnerAuth.refusalResponse(refusal), on: connection)
+      send(RunnerAuth.refusalResponse(refusal), on: connection, keepAlive: false, remainder: Data(), requestsServed: requestsServed)
       return
     }
     if let response = inlineHandler(request) {
-      finish(request, response, started: started, on: connection)
+      finish(request, response, started: started, on: connection, remainder: remainder, requestsServed: requestsServed)
       return
     }
     if CaptureLane.claims(request) {
@@ -550,17 +613,17 @@ final class RunnerHTTPServer {
         guard let self else { return }
         if var response = self.captureHandler(request) {
           response.headers["X-IPU-Lane"] = "capture"
-          self.finish(request, response, started: started, on: connection)
+          self.finish(request, response, started: started, on: connection, remainder: remainder, requestsServed: requestsServed)
         } else {
-          self.enqueueCommand(request, started: started, on: connection)
+          self.enqueueCommand(request, started: started, on: connection, remainder: remainder, requestsServed: requestsServed)
         }
       }
       return
     }
-    enqueueCommand(request, started: started, on: connection)
+    enqueueCommand(request, started: started, on: connection, remainder: remainder, requestsServed: requestsServed)
   }
 
-  private func enqueueCommand(_ request: HTTPRequest, started: UInt64, on connection: NWConnection) {
+  private func enqueueCommand(_ request: HTTPRequest, started: UInt64, on connection: NWConnection, remainder: Data, requestsServed: Int) {
     // One command at a time: the serial command queue blocks on main.sync, so even if XCTest
     // spins the main run loop inside a handler (synthesis, queries) no second request can start.
     commandQueue.async { [weak self] in
@@ -580,29 +643,46 @@ final class RunnerHTTPServer {
           String(format: "dropped after %.0f ms waiting behind other commands; nothing was executed", waitedMs))
         response.headers["X-IPU-Queued-Ms"] = String(format: "%.0f", waitedMs)
         response.headers["X-IPU-Dropped"] = "1"
-        self.finish(request, response, started: started, on: connection)
+        self.finish(request, response, started: started, on: connection, remainder: remainder, requestsServed: requestsServed)
         return
       }
       var response = DispatchQueue.main.sync { self.mainHandler(request) }
       response.headers["X-IPU-Queued-Ms"] = String(format: "%.0f", waitedMs)
-      self.finish(request, response, started: started, on: connection)
+      self.finish(request, response, started: started, on: connection, remainder: remainder, requestsServed: requestsServed)
     }
   }
 
-  private func finish(_ request: HTTPRequest, _ response: HTTPResponse, started: UInt64, on connection: NWConnection) {
+  private func finish(_ request: HTTPRequest, _ response: HTTPResponse, started: UInt64,
+                      on connection: NWConnection, remainder: Data, requestsServed: Int) {
     let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
     var response = response
     response.headers["Server-Timing"] = String(format: "runner;dur=%.1f", elapsedMs)
     NSLog("ipu-runner: %@ %@ -> %d (%.1f ms)", request.method, request.path, response.status, elapsedMs)
-    send(response, on: connection)
+    let nextServed = requestsServed + 1
+    let keepAlive = request.prefersKeepAlive
+      && request.path != "/shutdown"
+      && response.status < 500
+      && nextServed < Self.keepAliveMaxRequests
+    send(response, on: connection, keepAlive: keepAlive, remainder: remainder, requestsServed: nextServed)
   }
 
-  private func send(_ response: HTTPResponse, on connection: NWConnection) {
-    connection.send(content: response.serialized(), isComplete: true, completion: .contentProcessed { error in
+  private func send(_ response: HTTPResponse, on connection: NWConnection, keepAlive: Bool,
+                    remainder: Data, requestsServed: Int) {
+    connection.send(content: response.serialized(keepAlive: keepAlive),
+                    contentContext: keepAlive ? .defaultMessage : .finalMessage,
+                    isComplete: true, completion: .contentProcessed { [weak self] error in
       if let error {
         NSLog("ipu-runner: send failed: %@", String(describing: error))
+        connection.cancel()
+        return
       }
-      connection.cancel()
+      guard keepAlive, let self else {
+        connection.cancel()
+        return
+      }
+      self.queue.async {
+        self.receive(on: connection, buffer: remainder, requestsServed: requestsServed)
+      }
     })
   }
 }

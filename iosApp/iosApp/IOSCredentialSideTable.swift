@@ -161,6 +161,9 @@ enum IOSCredentialSideTable {
         "tts.\(profileId).apiKey"
     }
 
+    /// Gemini Live stores the endpoint with its key so the pair is updated atomically.
+    static let geminiLiveCredentials = "voice.geminiLive.credentials"
+
     /// Cloud Whisper ASR API key ref (never stored in UserDefaults).
     static func voiceAsrApiKey() -> String {
         "voice.asr.apiKey"

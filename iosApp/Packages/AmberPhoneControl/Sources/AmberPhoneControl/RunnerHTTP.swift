@@ -46,6 +46,7 @@ struct RunnerHTTP: Sendable {
         config.urlCredentialStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 4
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 35
         self.session = URLSession(configuration: config, delegate: RunnerSessionDelegate(), delegateQueue: nil)
@@ -74,7 +75,7 @@ struct RunnerHTTP: Sendable {
         request.httpMethod = method
         request.httpBody = method == "POST" ? data : nil
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("close", forHTTPHeaderField: "Connection")
+        request.setValue("keep-alive", forHTTPHeaderField: "Connection")
         let target = components.percentEncodedPath
             + (components.percentEncodedQuery.map { "?" + $0 } ?? "")
         let authorization = RunnerSigning.authorization(
@@ -83,7 +84,22 @@ struct RunnerHTTP: Sendable {
             nonce: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         )
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
-        let (responseData, response) = try await session.data(for: request)
+        let (responseData, response): (Data, URLResponse)
+        if let timeoutInterval {
+            let timedRequest = request
+            (responseData, response) = try await withThrowingTaskGroup(of: (Data, URLResponse).self) { group in
+                group.addTask { try await session.data(for: timedRequest) }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeoutInterval))
+                    throw URLError(.timedOut)
+                }
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else { throw CancellationError() }
+                return result
+            }
+        } else {
+            (responseData, response) = try await session.data(for: request)
+        }
         guard let response = response as? HTTPURLResponse else {
             throw PhoneControlProblem(.malformedResponse, "Runner did not return HTTP.")
         }

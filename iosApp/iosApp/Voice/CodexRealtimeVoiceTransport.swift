@@ -782,6 +782,18 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
 
 // MARK: - CodexRealtimeVoiceTransport (VoiceCallTransport Adapter)
 
+#if os(iOS)
+extension CodexRealtimeVoiceTransport: RealtimeReconnectableVoiceTransport {}
+#endif
+
+#if os(iOS)
+@MainActor
+protocol RealtimeReconnectableVoiceTransport: VoiceCallTransport {
+    var activeDelegationPrompt: String? { get }
+    func prepareToReconnect(with context: RealtimeVoiceTransportBuildContext)
+}
+#endif
+
 /// Scheme B full-duplex `VoiceCallTransport` connecting directly to ChatGPT subscription
 /// Codex Realtime v3 (`gpt-live-1-codex`) over WebRTC + Sideband WebSocket, with automatic
 /// direct-mode retry bypassing VPN/loopback adapters and live Amber main-brain delegation.

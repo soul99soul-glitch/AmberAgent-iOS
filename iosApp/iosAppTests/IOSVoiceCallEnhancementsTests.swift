@@ -803,6 +803,110 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertEqual(notesStore.state.notes.count, 1)
     }
 
+    func testFullTranscriptDigestRemovesTruncationRunsMapReduceForExtraLongCallsAndSamplesEvenly() async throws {
+        // 1. 35-turn call with 320-char utterance -> buildAuxPrompt retains turn 1, middle, turn 35 and full text (no 24-turn / 240-char truncation).
+        let longBody = "开场重点讨论" + String(repeating: "详细方案细节", count: 55) + "尾部关键结论"
+        var mediumEntries: [VoiceCallTranscriptEntry] = [
+            .init(id: "t1", isUser: true, text: longBody, timestampLabel: "09:00"),
+        ]
+        for idx in 2...34 {
+            mediumEntries.append(.init(
+                id: "t\(idx)",
+                isUser: idx % 2 == 1,
+                text: "第\(idx)轮议题讨论内容，确认模块\(idx)的执行顺序。",
+                timestampLabel: String(format: "09:%02d", idx)
+            ))
+        }
+        mediumEntries.append(.init(id: "t35", isUser: false, text: "最后总结：明天上午十点评审最终上线清单。", timestampLabel: "09:35"))
+
+        let prompt = VoiceCallPostCallExtractor.buildAuxPrompt(entries: mediumEntries, durationSeconds: 600)
+        XCTAssertTrue(prompt.contains("开场重点讨论"), "Opening turn must not be dropped by suffix(24)")
+        XCTAssertTrue(prompt.contains("尾部关键结论"), "Long turn >240 chars must not be clipped by prefix(240)")
+        XCTAssertTrue(prompt.contains("第18轮议题讨论内容"), "Middle turn must be preserved")
+        XCTAssertTrue(prompt.contains("明天上午十点评审最终上线清单"), "Closing turn must be preserved")
+
+        // 2. Local fallback evenly samples head, middle, and tail up to 8 points for long calls.
+        let localLong = VoiceCallPostCallExtractor.extractLocally(from: mediumEntries, durationSeconds: 600)
+        XCTAssertGreaterThanOrEqual(localLong.summaryPoints.count, 6)
+        XCTAssertLessThanOrEqual(localLong.summaryPoints.count, 8)
+        XCTAssertTrue(localLong.summaryPoints.first?.contains("开场重点讨论") == true)
+        XCTAssertTrue(localLong.summaryPoints.last?.contains("明天上午十点评审最终上线清单") == true || localLong.summaryPoints.last?.contains("第34轮") == true)
+
+        // 3. Extra-long transcript (>12,000 chars) triggers Map-Reduce chunking + final merge preserving opening/middle/closing.
+        var extraLongEntries: [VoiceCallTranscriptEntry] = []
+        for idx in 1...45 {
+            let phase = idx <= 15 ? "开场架构" : (idx <= 30 ? "中段排期" : "收尾上线")
+            let body = "\(phase)第\(idx)段：" + String(repeating: "同步细节与风险确认，", count: 32)
+            extraLongEntries.append(.init(id: "xl-\(idx)", isUser: idx % 2 == 1, text: body, timestampLabel: "10:00"))
+        }
+        XCTAssertGreaterThan(VoiceCallPostCallExtractor.totalTranscriptChars(entries: extraLongEntries), VoiceCallPostCallExtractor.singlePassMaxChars)
+
+        var promptsSent: [String] = []
+        let reduced = await VoiceCallPostCallExtractor.summarizeWithAuxModel(
+            entries: extraLongEntries,
+            durationSeconds: 1_200,
+            auxSummarizer: { promptText in
+                promptsSent.append(promptText)
+                if promptText.contains("分段纪要") {
+                    return #"{"summary_points":["开场：敲定架构拆分","中段：确定两周开发排期","中段：明确测试验收边界","收尾：安排周五灰度上线","收尾：准备回滚预案"]}"#
+                }
+                return #"{"summary_points":["提炼本段核心决定"],"todos":[]}"#
+            }
+        )
+        XCTAssertGreaterThanOrEqual(promptsSent.count, 3, "Extra-long call should invoke Map chunks + Reduce merge")
+        XCTAssertEqual(reduced?.summaryPoints.count, 5)
+        XCTAssertTrue(promptsSent.last?.contains("分段纪要") == true)
+
+        // 4. Persisted message supplement recovers earlier turns paged out of live memory window.
+        let makeTranscriptMsg: (String, String) -> UIMessage = { text, callId in
+            UIMessage(
+                id: KotlinUuid.companion.random(),
+                role: .user,
+                parts: [IosToolOutputJsonBridge.shared.textPart(text: text, metadata: ChatVoiceCallMetadata.makeTranscriptMetadata(callId: callId))],
+                annotations: [],
+                createdAt: chatNowLocalDateTime(),
+                finishedAt: chatNowLocalDateTime(),
+                modelId: nil,
+                usage: nil,
+                translation: nil
+            )
+        }
+        let earlyPersisted = makeTranscriptMsg("开场聊了预算分配", "call-full")
+        let lateShared = makeTranscriptMsg("结尾确认了汇报时间", "call-full")
+        let merged = VoiceCallPostCallDigestCoordinator.mergeTranscriptMessages(
+            persisted: [earlyPersisted, lateShared],
+            live: [lateShared]
+        )
+        let mergedEntries = ChatVoiceCallMetadata.transcriptEntries(forCallId: "call-full", in: merged)
+        XCTAssertEqual(mergedEntries.map(\.text), ["开场聊了预算分配", "结尾确认了汇报时间"])
+    }
+
+    func testOversizedUnicodeTurnAndFailedMapKeepFullCallAvailableLocally() async {
+        let text = "开场议题与预算" + String(repeating: "👩🏽‍💻", count: 5_000)
+            + "中段转向排期" + String(repeating: "界", count: 5_000) + "最后确认明天上线"
+        let entries = [VoiceCallTranscriptEntry(id: "long", isUser: true, text: text, timestampLabel: "09:00")]
+        let chunks = VoiceCallPostCallExtractor.chunkTranscriptEntries(entries, maxChunkChars: 2_000)
+        XCTAssertEqual(chunks.flatMap { $0 }.map(\.text).joined(), text)
+        XCTAssertTrue(chunks.allSatisfy { VoiceCallPostCallExtractor.totalTranscriptChars(entries: $0) <= 2_000 })
+        var calls = 0
+        let reduced = await VoiceCallPostCallExtractor.summarizeWithAuxModel(
+            entries: entries, singlePassMaxChars: 1_000, mapChunkTargetChars: 2_000
+        ) { _ in
+            calls += 1
+            return calls == 2 ? nil : #"{"summary_points":["开场议题与预算"]}"#
+        }
+        XCTAssertNil(reduced)
+        let local = VoiceCallPostCallExtractor.extractLocally(from: entries)
+        XCTAssertTrue(local.summaryPoints.first?.contains("开场议题与预算") == true)
+        XCTAssertTrue(local.summaryPoints.last?.contains("最后确认明天上线") == true)
+
+        let secret = VoiceCallTranscriptEntry(
+            id: "sensitive", isUser: true, text: "提醒我保存验证码：654321。下周评审产品方案。", timestampLabel: nil
+        )
+        XCTAssertFalse(VoiceCallPostCallExtractor.buildAuxPrompt(entries: [secret]).contains("654321"))
+        XCTAssertTrue(VoiceCallPostCallExtractor.extractLocally(from: [secret]).todos.isEmpty)
+    }
+
     // MARK: - 1 & 4. VoiceCallSession Integration (Verbal Approval Sync + In-Call Image Handoff)
 
     private func makeIsolatedSettingsStore() -> IOSSharedSettingsStore {

@@ -338,7 +338,11 @@ extension ChatView {
                                     session: voiceCallSession,
                                     ttsLevelMeter: IOSTTSPlayer.shared.levelMeter,
                                     onTakePhoto: presentCamera,
-                                    onPickPhoto: presentPhotosPicker
+                                    onPickPhoto: presentPhotosPicker,
+                                    onConfigureGemini: {
+                                        voiceCallSession.dismissFailedState()
+                                        router.navigate(to: .ttsSettings)
+                                    }
                                 )
                                 .transition(.asymmetric(
                                     insertion: .opacity.combined(with: .scale(scale: 0.96)),

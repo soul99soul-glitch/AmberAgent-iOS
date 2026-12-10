@@ -12,6 +12,9 @@ import UniformTypeIdentifiers
 enum IOSPhoneScreenshotEncoder {
     static let maxLongEdgePixels = 1_280
     static let jpegQuality = 0.65
+    /// Compact low-res preset for multi-step phone control & voice contexts (1-frame budget).
+    static let compactMaxLongEdgePixels = 896
+    static let compactJpegQuality = 0.52
 
     struct Encoded: Equatable {
         let data: Data
@@ -20,6 +23,10 @@ enum IOSPhoneScreenshotEncoder {
         let pixelHeight: Int
 
         var dataURL: String { "data:\(mimeType);base64,\(data.base64EncodedString())" }
+    }
+
+    static func encodeCompactForPhoneControl(_ imageData: Data) -> Encoded? {
+        encodeForModel(imageData, maxLongEdge: compactMaxLongEdgePixels, quality: compactJpegQuality)
     }
 
     /// Returns nil when the input cannot be decoded or re-encoded; callers keep the original.

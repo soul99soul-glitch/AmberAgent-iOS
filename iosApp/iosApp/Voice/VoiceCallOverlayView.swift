@@ -11,6 +11,7 @@ struct VoiceCallTalkBarView: View {
     let ttsLevelMeter: VoiceAudioLevelMeter
     var onTakePhoto: (() -> Void)? = nil
     var onPickPhoto: (() -> Void)? = nil
+    var onConfigureGemini: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -239,6 +240,11 @@ struct VoiceCallTalkBarView: View {
         .composerDockGlass(cornerRadius: 29)
     }
 
+    private var failedTalkBarActionTitle: String {
+        if session.requiresGeminiConfiguration, onConfigureGemini != nil { return "配置 Gemini" }
+        return session.requiresSettingsRedirect ? "去设置" : "重试"
+    }
+
     private var failedTalkBarContent: some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -253,25 +259,20 @@ struct VoiceCallTalkBarView: View {
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if session.requiresSettingsRedirect {
-                Button("去设置") {
+            Button(failedTalkBarActionTitle) {
+                if session.requiresGeminiConfiguration, let onConfigureGemini {
+                    onConfigureGemini()
+                } else if session.requiresSettingsRedirect {
                     session.openSystemSettings()
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(AmberTheme.accent, in: Capsule())
-            } else {
-                Button("重试") {
+                } else {
                     Task { await session.retryLastCall() }
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(AmberTheme.accent, in: Capsule())
             }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(AmberTheme.accent, in: Capsule())
 
             Button {
                 session.dismissFailedState()

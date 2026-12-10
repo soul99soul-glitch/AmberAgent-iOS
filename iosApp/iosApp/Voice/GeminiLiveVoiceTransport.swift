@@ -1,0 +1,1427 @@
+import AVFoundation
+import Foundation
+import os
+
+private let geminiLiveLogger = Logger(subsystem: "app.amber.ios", category: "GeminiLiveVoice")
+
+// MARK: - Errors & Protocol Models
+
+enum GeminiLiveError: LocalizedError, Equatable {
+    case missingConfiguration
+    case credentialSaveFailed
+    case invalidEndpoint
+    case connectionClosed(String, recoverable: Bool)
+    case setupFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingConfiguration:
+            return "请在「语音服务」里填写 Gemini Live 的 API Key。"
+        case .credentialSaveFailed:
+            return "无法保存 Gemini Live 的 API Key，请稍后重试。"
+        case .invalidEndpoint:
+            return "Gemini Live 接口地址无效，请在「语音服务」中检查地址。"
+        case .connectionClosed(let reason, _):
+            return reason.isEmpty ? "Gemini Live 语音连接已断开。" : reason
+        case .setupFailed(let reason):
+            return reason.isEmpty ? "Gemini Live 握手失败，请稍后重试。" : reason
+        }
+    }
+
+    var isRecoverable: Bool {
+        switch self {
+        case .missingConfiguration, .invalidEndpoint, .credentialSaveFailed:
+            return false
+        case .connectionClosed(_, let recoverable):
+            return recoverable
+        case .setupFailed:
+            return true
+        }
+    }
+}
+
+struct GeminiLiveFunctionCall: Equatable, Sendable {
+    let id: String
+    let name: String
+    let task: String
+    let reason: String?
+}
+
+enum GeminiLiveServerEvent: Equatable, Sendable {
+    case setupComplete
+    case audioChunk(Data)
+    case outputText(String)
+    case inputTranscription(text: String, finished: Bool)
+    case outputTranscription(text: String, finished: Bool)
+    case turnComplete
+    case interrupted
+    case toolCall([GeminiLiveFunctionCall])
+    case toolCallCancellation([String])
+    case sessionResumptionUpdate(handle: String?, resumable: Bool)
+    case goAway(timeLeftSeconds: Double?)
+    case serverError(String)
+}
+
+// MARK: - Wire Protocol (Strictly Gemini Live v1beta BidiGenerateContent; zero deprecated `media` field)
+
+enum GeminiLiveWireProtocol {
+    static let defaultModelId = GeminiLiveModel.standard.rawValue
+    static let inputAudioMimeType = "audio/pcm;rate=16000"
+    static let inputSampleRate: Double = 16_000
+    static let outputSampleRate: Double = 24_000
+    static let delegationToolName = "delegate_to_main_brain"
+    static let bidiEndpointPath = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+    /// Converts an official or custom proxy Gemini HTTP(S)/WS(S) Base URL into the BidiGenerateContent WebSocket URL.
+    static func webSocketURL(baseUrl: String, apiKey: String) -> URL? {
+        let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveBase = trimmedBase.isEmpty ? IOSGeminiConstants.apiKeyDefaultBaseUrl : trimmedBase
+        guard var components = URLComponents(string: effectiveBase),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host, !host.isEmpty, components.user == nil, components.password == nil else {
+            return nil
+        }
+
+        switch scheme {
+        case "https": components.scheme = "wss"
+        case "http": components.scheme = "ws"
+        case "wss", "ws": break
+        default: return nil
+        }
+
+        var path = components.percentEncodedPath
+        while path.hasSuffix("/") { path.removeLast() }
+
+        if !path.hasSuffix("GenerativeService.BidiGenerateContent") {
+            let apiSuffixes = ["/v1beta/models", "/v1alpha/models", "/v1/models", "/v1beta", "/v1alpha", "/v1", "/models"]
+            for suffix in apiSuffixes {
+                if path.lowercased().hasSuffix(suffix) {
+                    path = String(path.dropLast(suffix.count))
+                    while path.hasSuffix("/") { path.removeLast() }
+                    break
+                }
+            }
+            path += bidiEndpointPath
+        }
+        components.percentEncodedPath = path
+        components.fragment = nil
+
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        var queryItems = (components.queryItems ?? []).filter { $0.name.lowercased() != "key" }
+        if !trimmedKey.isEmpty {
+            queryItems.append(URLQueryItem(name: "key", value: trimmedKey))
+        }
+        components.queryItems = queryItems.isEmpty ? nil : queryItems
+        return components.url
+    }
+
+    static func upgradeHeaders(apiKey: String) -> [String: String] {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return [:] }
+        return ["x-goog-api-key": trimmedKey]
+    }
+
+    /// Builds the initial `setup` handshake message with audio output, native voice,
+    /// input/output transcription, session resumption, and non-blocking `delegate_to_main_brain` tool.
+    static func buildSetupMessage(
+        model: String = defaultModelId,
+        voice: GeminiLiveVoice = .defaultVoice,
+        instructions: String,
+        resumptionHandle: String? = nil,
+        hasInitialHistory: Bool = false
+    ) -> [String: Any] {
+        let normalizedModel = model.hasPrefix("models/") ? model : "models/\(model)"
+        var setup: [String: Any] = [
+            "model": normalizedModel,
+            "generationConfig": [
+                "responseModalities": ["AUDIO"],
+                "speechConfig": [
+                    "voiceConfig": [
+                        "prebuiltVoiceConfig": [
+                            "voiceName": voice.rawValue
+                        ]
+                    ]
+                ]
+            ],
+            "inputAudioTranscription": [:],
+            "outputAudioTranscription": [:],
+            "contextWindowCompression": ["slidingWindow": [:]],
+            "tools": [
+                [
+                    "functionDeclarations": [
+                        [
+                            "name": delegationToolName,
+                            "behavior": "NON_BLOCKING",
+                            "description": "当用户需要联网检索、查文件、发消息、控制手机/电脑、创建日程或待办、运行代码或调用任何外部工具时，调用此异步工具把任务委派给 Amber 主脑执行。调用后可先简短告知用户正在处理，同时保持语音对话畅通，等工具返回结果后再自然口播。",
+                            "parameters": [
+                                "type": "OBJECT",
+                                "properties": [
+                                    "task": [
+                                        "type": "STRING",
+                                        "description": "清晰完整的用户任务指令，包含必要上下文与目标。"
+                                    ],
+                                    "reason": [
+                                        "type": "STRING",
+                                        "description": "简短说明为何需要主脑执行（可选）。"
+                                    ]
+                                ],
+                                "required": ["task"]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        let trimmedInstructions = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedInstructions.isEmpty {
+            setup["systemInstruction"] = [
+                "parts": [
+                    ["text": trimmedInstructions]
+                ]
+            ]
+        }
+
+        if let handle = resumptionHandle?.trimmingCharacters(in: .whitespacesAndNewlines), !handle.isEmpty {
+            setup["sessionResumption"] = ["handle": handle]
+        } else {
+            setup["sessionResumption"] = [:]
+        }
+
+        if hasInitialHistory {
+            setup["historyConfig"] = ["initialHistoryInClientContent": true]
+        }
+        return ["setup": setup]
+    }
+
+    /// Builds a `realtimeInput.audio` frame (16kHz 16-bit mono PCM). Never emits deprecated `media`.
+    static func buildRealtimeAudioMessage(pcm16kData: Data) -> [String: Any] {
+        [
+            "realtimeInput": [
+                "audio": [
+                    "mimeType": inputAudioMimeType,
+                    "data": pcm16kData.base64EncodedString()
+                ]
+            ]
+        ]
+    }
+
+    /// Builds a `realtimeInput.text` message for live text input / steering during an active voice turn.
+    static func buildRealtimeTextMessage(_ text: String) -> [String: Any] {
+        [
+            "realtimeInput": [
+                "text": text
+            ]
+        ]
+    }
+
+    /// Builds a `clientContent` message for seeding initial conversation history or injecting structured context.
+    static func buildClientContentMessage(
+        turns: [(role: String, text: String)],
+        turnComplete: Bool
+    ) -> [String: Any] {
+        let encodedTurns: [[String: Any]] = turns.compactMap { item in
+            let clean = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return nil }
+            let role = item.role.lowercased() == "assistant" || item.role.lowercased() == "model" ? "model" : "user"
+            return [
+                "role": role,
+                "parts": [["text": clean]]
+            ]
+        }
+        return [
+            "clientContent": [
+                "turns": encodedTurns,
+                "turnComplete": turnComplete
+            ]
+        ]
+    }
+
+    /// Builds a `toolResponse` message returning the main-brain delegation result to Gemini Live.
+    static func buildToolResponseMessage(
+        callId: String,
+        name: String = delegationToolName,
+        resultText: String,
+        ok: Bool = true,
+        model: GeminiLiveModel = .standard,
+        scheduling: String = "WHEN_IDLE"
+    ) -> [String: Any] {
+        var responsePayload: [String: Any] = [
+            "status": ok ? "completed" : "error",
+            "result": resultText
+        ]
+        if !ok {
+            responsePayload["error"] = resultText
+        }
+        var response: [String: Any] = ["id": callId, "name": name, "response": responsePayload]
+        if model != .extendedThinking { response["scheduling"] = scheduling }
+        return ["toolResponse": ["functionResponses": [response]]]
+    }
+
+    /// Parses one JSON server frame into zero or more ordered `GeminiLiveServerEvent` values.
+    static func parseServerMessage(_ data: Data) -> [GeminiLiveServerEvent] {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return []
+        }
+
+        var events: [GeminiLiveServerEvent] = []
+
+        if let errorObj = root["error"] as? [String: Any] {
+            let message = (errorObj["message"] as? String)
+                ?? (errorObj["status"] as? String)
+                ?? "Gemini Live 返回错误"
+            events.append(.serverError(message))
+            return events
+        }
+
+        if root["setupComplete"] != nil {
+            events.append(.setupComplete)
+        }
+
+        if let resumption = root["sessionResumptionUpdate"] as? [String: Any] {
+            let newHandle = (resumption["newHandle"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let resumable = resumption["resumable"] as? Bool ?? (newHandle?.isEmpty == false)
+            events.append(.sessionResumptionUpdate(
+                handle: (newHandle?.isEmpty == false) ? newHandle : nil,
+                resumable: resumable
+            ))
+        }
+
+        if let goAway = root["goAway"] as? [String: Any] {
+            let timeLeft = parseProtobufDurationSeconds(goAway["timeLeft"] as? String)
+            events.append(.goAway(timeLeftSeconds: timeLeft))
+        }
+
+        if let serverContent = root["serverContent"] as? [String: Any] {
+            if serverContent["interrupted"] as? Bool == true {
+                events.append(.interrupted)
+            }
+
+            if let inputTrans = serverContent["inputTranscription"] as? [String: Any],
+               inputTrans["text"] != nil || inputTrans["finished"] as? Bool == true {
+                let text = inputTrans["text"] as? String ?? ""
+                let finished = inputTrans["finished"] as? Bool ?? false
+                events.append(.inputTranscription(text: text, finished: finished))
+            }
+
+            if let outputTrans = serverContent["outputTranscription"] as? [String: Any],
+               outputTrans["text"] != nil || outputTrans["finished"] as? Bool == true {
+                let text = outputTrans["text"] as? String ?? ""
+                let finished = outputTrans["finished"] as? Bool ?? false
+                events.append(.outputTranscription(text: text, finished: finished))
+            }
+
+            if serverContent["interrupted"] as? Bool != true,
+               let modelTurn = serverContent["modelTurn"] as? [String: Any],
+               let parts = modelTurn["parts"] as? [[String: Any]] {
+                for part in parts {
+                    if let inlineData = part["inlineData"] as? [String: Any],
+                       let mimeType = inlineData["mimeType"] as? String,
+                       mimeType.lowercased().hasPrefix("audio/pcm"),
+                       let b64 = inlineData["data"] as? String,
+                       let pcmData = Data(base64Encoded: b64),
+                       !pcmData.isEmpty {
+                        events.append(.audioChunk(pcmData))
+                    } else if let text = part["text"] as? String, !text.isEmpty,
+                              part["thought"] as? Bool != true {
+                        events.append(.outputText(text))
+                    }
+                }
+            }
+
+            if serverContent["turnComplete"] as? Bool == true {
+                events.append(.turnComplete)
+            }
+        }
+
+        if let toolCall = root["toolCall"] as? [String: Any],
+           let calls = toolCall["functionCalls"] as? [[String: Any]] {
+            let parsedCalls: [GeminiLiveFunctionCall] = calls.compactMap { raw in
+                guard let name = raw["name"] as? String, !name.isEmpty,
+                      let id = (raw["id"] as? String)?.nilIfBlank else { return nil }
+                let args = raw["args"] as? [String: Any] ?? [:]
+                let task = (args["task"] as? String)
+                    ?? (args["prompt"] as? String)
+                    ?? (args["query"] as? String)
+                    ?? ""
+                let reason = args["reason"] as? String
+                return GeminiLiveFunctionCall(
+                    id: id,
+                    name: name,
+                    task: task.trimmingCharacters(in: .whitespacesAndNewlines),
+                    reason: reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
+            if !parsedCalls.isEmpty {
+                events.append(.toolCall(parsedCalls))
+            }
+        }
+
+        if let cancellation = root["toolCallCancellation"] as? [String: Any],
+           let ids = cancellation["ids"] as? [String], !ids.isEmpty {
+            events.append(.toolCallCancellation(ids))
+        }
+
+        return events
+    }
+
+    static func parseProtobufDurationSeconds(_ raw: String?) -> Double? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix("s") else { return Double(trimmed) }
+        return Double(trimmed.dropLast())
+    }
+}
+
+// MARK: - Injectable WebSocket Transport Seam
+
+@MainActor
+protocol GeminiLiveWebSocketTransporting: AnyObject {
+    var onMessage: ((Data) -> Void)? { get set }
+    var onClosed: ((String, Bool) -> Void)? { get set }
+    func connect(url: URL, headers: [String: String]) async throws
+    func send(jsonObject: [String: Any]) async throws
+    func close()
+}
+
+@MainActor
+final class URLSessionGeminiLiveWebSocketClient: NSObject, GeminiLiveWebSocketTransporting {
+    var onMessage: ((Data) -> Void)?
+    var onClosed: ((String, Bool) -> Void)?
+
+    private var session: URLSession?
+    private var task: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var isClosed = false
+
+    func connect(url: URL, headers: [String: String]) async throws {
+        close()
+        isClosed = false
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        let urlSession = URLSession(configuration: config)
+        let wsTask = urlSession.webSocketTask(with: request)
+        wsTask.maximumMessageSize = 16 * 1024 * 1024
+        self.session = urlSession
+        self.task = wsTask
+        wsTask.resume()
+
+        receiveTask = Task { @MainActor [weak self, weak wsTask] in
+            guard let self, let wsTask else { return }
+            await self.receiveLoop(task: wsTask)
+        }
+    }
+
+    func send(jsonObject: [String: Any]) async throws {
+        guard !isClosed, let task else {
+            throw GeminiLiveError.connectionClosed("连接尚未建立", recoverable: true)
+        }
+        let data = try JSONSerialization.data(withJSONObject: jsonObject)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw GeminiLiveError.setupFailed("无法编码 Gemini Live 请求")
+        }
+        try await task.send(.string(text))
+    }
+
+    func close() {
+        isClosed = true
+        receiveTask?.cancel()
+        receiveTask = nil
+        task?.cancel(with: .normalClosure, reason: nil)
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
+    }
+
+    private func receiveLoop(task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled && !isClosed && self.task === task {
+            do {
+                let message = try await task.receive()
+                guard !isClosed, self.task === task else { return }
+                switch message {
+                case .data(let data):
+                    onMessage?(data)
+                case .string(let text):
+                    if let data = text.data(using: .utf8) {
+                        onMessage?(data)
+                    }
+                @unknown default:
+                    break
+                }
+            } catch {
+                guard !isClosed, self.task === task else { return }
+                let closeCode = task.closeCode
+                let reasonData = task.closeReason
+                let reasonText = reasonData.flatMap { String(data: $0, encoding: .utf8) }?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let recoverable = closeCode != .policyViolation && !Self.isAuthError(error)
+                let detail = (reasonText?.isEmpty == false)
+                    ? reasonText!
+                    : error.localizedDescription
+                isClosed = true
+                onClosed?(detail, recoverable)
+                return
+            }
+        }
+    }
+
+    private static func isAuthError(_ error: Error) -> Bool {
+        let text = error.localizedDescription.lowercased()
+        return text.contains("401") || text.contains("403") || text.contains("api key")
+    }
+}
+
+// MARK: - Injectable Full-Duplex PCM Audio Engine Seam (16kHz in / 24kHz out + Hardware AEC)
+
+@MainActor
+protocol GeminiLiveAudioEngine: AnyObject {
+    var onMicPCM16kChunk: ((Data, Float) -> Void)? { get set }
+    var onOutputLevelChanged: ((Float) -> Void)? { get set }
+    var onRouteChanged: ((VoiceAudioRoute) -> Void)? { get set }
+    var onAudioInterruptionChanged: ((Bool) -> Void)? { get set }
+
+    func start() throws
+    func stop()
+    func enqueuePCM24k(_ pcmData: Data)
+    func flushPlayback()
+    func setInputMuted(_ muted: Bool)
+    func setRemoteVolume(_ value: Double)
+    func toggleSpeakerRoute()
+    func currentAudioRoute() -> VoiceAudioRoute
+}
+
+#if os(iOS)
+@MainActor
+final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
+    var onMicPCM16kChunk: ((Data, Float) -> Void)?
+    var onOutputLevelChanged: ((Float) -> Void)?
+    var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+    var onAudioInterruptionChanged: ((Bool) -> Void)?
+
+    private var engine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var isStarted = false
+    private var ownsAudioSession = false
+    private var isMuted = false
+    private var preferSpeaker = true
+    private var remoteVolume: Float = 1.0
+    private var pendingPlaybackBuffers = 0
+    private var playbackGeneration = 0
+    private var captureGeneration = 0
+    private var routeObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+
+    private let captureFormat16k = AVAudioFormat(
+        commonFormat: .pcmFormatInt16,
+        sampleRate: GeminiLiveWireProtocol.inputSampleRate,
+        channels: 1,
+        interleaved: true
+    )!
+
+    private let playbackFormat24k = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: GeminiLiveWireProtocol.outputSampleRate,
+        channels: 1,
+        interleaved: false
+    )!
+
+    func start() throws {
+        guard !isStarted else { return }
+
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(
+            .playAndRecord,
+            mode: .voiceChat,
+            options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
+        )
+        try? session.setPreferredSampleRate(GeminiLiveWireProtocol.outputSampleRate)
+        try? session.setPreferredIOBufferDuration(0.02)
+        try session.setActive(true)
+        ownsAudioSession = true
+        try? session.overrideOutputAudioPort(preferSpeaker ? .speaker : .none)
+
+        let audioEngine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        audioEngine.attach(player)
+        audioEngine.connect(player, to: audioEngine.mainMixerNode, format: playbackFormat24k)
+        player.volume = remoteVolume
+
+        let inputNode = audioEngine.inputNode
+        do {
+            try inputNode.setVoiceProcessingEnabled(true)
+        } catch {
+            geminiLiveLogger.debug("Hardware voice processing unavailable")
+        }
+
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            throw GeminiLiveError.setupFailed("麦克风音频格式不可用")
+        }
+        guard let converter = AVAudioConverter(from: hwFormat, to: captureFormat16k) else {
+            throw GeminiLiveError.setupFailed("无法初始化 16kHz 音频转换器")
+        }
+
+        let targetFormat = captureFormat16k
+        captureGeneration &+= 1
+        let generation = captureGeneration
+        inputNode.installTap(onBus: 0, bufferSize: 1_024, format: hwFormat) { @Sendable [weak self] buffer, _ in
+            guard let pcm = Self.convertToPCM16k(buffer: buffer, converter: converter, targetFormat: targetFormat),
+                  !pcm.isEmpty else { return }
+            let level = Self.pcm16NormalizedRMS(pcm)
+            Task { @MainActor [weak self] in
+                guard let self, self.captureGeneration == generation, self.isStarted, !self.isMuted else { return }
+                self.onMicPCM16kChunk?(pcm, level)
+            }
+        }
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            audioEngine.stop()
+            throw error
+        }
+        player.play()
+
+        self.engine = audioEngine
+        self.playerNode = player
+        self.isStarted = true
+        installAudioSessionObservers()
+        onRouteChanged?(currentAudioRoute())
+    }
+
+    func stop() {
+        removeAudioSessionObservers()
+        isStarted = false
+        playbackGeneration &+= 1
+        captureGeneration &+= 1
+        pendingPlaybackBuffers = 0
+        playerNode?.stop()
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        playerNode = nil
+        engine = nil
+        if ownsAudioSession {
+            ownsAudioSession = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        onOutputLevelChanged?(0)
+    }
+
+    func enqueuePCM24k(_ pcmData: Data) {
+        guard isStarted, let player = playerNode, pcmData.count >= 2 else { return }
+        let sampleCount = pcmData.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0,
+              let buffer = AVAudioPCMBuffer(
+                  pcmFormat: playbackFormat24k,
+                  frameCapacity: AVAudioFrameCount(sampleCount)
+              ),
+              let floatChannel = buffer.floatChannelData?[0] else {
+            return
+        }
+        buffer.frameLength = AVAudioFrameCount(sampleCount)
+
+        var sumSquares: Float = 0
+        pcmData.withUnsafeBytes { raw in
+            let int16Samples = raw.bindMemory(to: Int16.self)
+            for idx in 0..<sampleCount {
+                let sample = Float(Int16(littleEndian: int16Samples[idx])) / 32768.0
+                floatChannel[idx] = sample
+                sumSquares += sample * sample
+            }
+        }
+        let rms = min(1.0, sqrt(sumSquares / Float(max(1, sampleCount))) * 2.8)
+        onOutputLevelChanged?(rms)
+
+        if !player.isPlaying {
+            player.play()
+        }
+        pendingPlaybackBuffers += 1
+        let generation = playbackGeneration
+        player.scheduleBuffer(buffer) { @Sendable [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, generation == self.playbackGeneration else { return }
+                self.pendingPlaybackBuffers = max(0, self.pendingPlaybackBuffers - 1)
+                if self.pendingPlaybackBuffers == 0 {
+                    self.onOutputLevelChanged?(0)
+                }
+            }
+        }
+    }
+
+    func flushPlayback() {
+        playbackGeneration &+= 1
+        pendingPlaybackBuffers = 0
+        guard let player = playerNode else { return }
+        player.stop()
+        if isStarted {
+            player.play()
+        }
+        onOutputLevelChanged?(0)
+    }
+
+    func setInputMuted(_ muted: Bool) {
+        isMuted = muted
+    }
+
+    func setRemoteVolume(_ value: Double) {
+        remoteVolume = Float(min(max(value, 0.0), 1.0))
+        playerNode?.volume = remoteVolume
+    }
+
+    func toggleSpeakerRoute() {
+        preferSpeaker.toggle()
+        let session = AVAudioSession.sharedInstance()
+        try? session.overrideOutputAudioPort(preferSpeaker ? .speaker : .none)
+        onRouteChanged?(currentAudioRoute())
+    }
+
+    func currentAudioRoute() -> VoiceAudioRoute {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        for output in outputs {
+            switch output.portType {
+            case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE:
+                return .bluetooth
+            case .headphones, .headsetMic:
+                return .headphones
+            case .builtInSpeaker:
+                return .speaker
+            case .builtInReceiver:
+                return .receiver
+            default:
+                continue
+            }
+        }
+        return preferSpeaker ? .speaker : .receiver
+    }
+
+    private func installAudioSessionObservers() {
+        removeAudioSessionObservers()
+        let nc = NotificationCenter.default
+        routeObserver = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.onRouteChanged?(self.currentAudioRoute())
+            }
+        }
+        interruptionObserver = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+            let interrupted = (type == .began)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !interrupted, self.isStarted {
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    try? self.engine?.start()
+                    self.playerNode?.play()
+                }
+                self.onAudioInterruptionChanged?(interrupted)
+            }
+        }
+    }
+
+    private func removeAudioSessionObservers() {
+        if let routeObserver {
+            NotificationCenter.default.removeObserver(routeObserver)
+            self.routeObserver = nil
+        }
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+            self.interruptionObserver = nil
+        }
+    }
+
+    nonisolated private static func convertToPCM16k(
+        buffer: AVAudioPCMBuffer,
+        converter: AVAudioConverter,
+        targetFormat: AVAudioFormat
+    ) -> Data? {
+        let ratio = targetFormat.sampleRate / max(1, buffer.format.sampleRate)
+        let frameCapacity = max(1, AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 16)
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frameCapacity) else {
+            return nil
+        }
+        var consumed = false
+        var error: NSError?
+        let status = converter.convert(to: outputBuffer, error: &error) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, error == nil, outputBuffer.frameLength > 0,
+              let int16Data = outputBuffer.int16ChannelData?[0] else {
+            return nil
+        }
+        let byteCount = Int(outputBuffer.frameLength) * MemoryLayout<Int16>.size
+        return Data(bytes: int16Data, count: byteCount)
+    }
+
+    nonisolated private static func pcm16NormalizedRMS(_ data: Data) -> Float {
+        let count = data.count / MemoryLayout<Int16>.size
+        guard count > 0 else { return 0 }
+        var sumSquares: Float = 0
+        data.withUnsafeBytes { raw in
+            let samples = raw.bindMemory(to: Int16.self)
+            for idx in 0..<count {
+                let normalized = Float(Int16(littleEndian: samples[idx])) / 32768.0
+                sumSquares += normalized * normalized
+            }
+        }
+        return min(1.0, sqrt(sumSquares / Float(count)) * 3.5)
+    }
+}
+#endif
+
+// MARK: - GeminiLiveVoiceTransport (Full-Duplex VoiceCallTransport Peer to CodexRealtimeVoiceTransport)
+
+#if os(iOS)
+@MainActor
+final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableVoiceTransport {
+    let transportName = "gemini-live-websocket"
+    let handlesFullDuplexAudio = true
+
+    private let configurationProvider: () -> IOSGeminiLiveConfiguration?
+    private let webSocketFactory: () -> any GeminiLiveWebSocketTransporting
+    private let audioEngine: any GeminiLiveAudioEngine
+    private let delegationExecutor: any CodexRealtimeDelegationExecuting
+
+    private var voice: GeminiLiveVoice
+    private var model: GeminiLiveModel
+    private var instructions: String
+    private var initialItems: [CodexRealtimeInitialItem]
+
+    private var callbacks: VoiceCallTransportCallbacks?
+    private var webSocket: (any GeminiLiveWebSocketTransporting)?
+    private var handshakingSocket: (any GeminiLiveWebSocketTransporting)?
+    private var setupContinuation: AsyncThrowingStream<Void, Error>.Continuation?
+    private var isStopped = false
+    private var isSetupComplete = false
+    private var isSilentHandoffInProgress = false
+    private var isAssistantSpeaking = false
+    private var awaitingDelegationCheckpoint = false
+
+    private(set) var sessionResumptionHandle: String?
+    private(set) var activeDelegationPrompt: String?
+    private var activeDelegationTasks: [String: Task<Void, Never>] = [:]
+    private var pendingToolResponses: [[String: Any]] = []
+    private var goAwayReconnectTask: Task<Void, Never>?
+
+    private var outgoingAudio: [Data] = []
+    private var audioSendTask: Task<Void, Never>?
+    private var inputMuted = false
+    private var currentUserTranscript = ""
+    private var currentAssistantTranscript = ""
+    private var latestInputLevel: Float = 0
+    private var latestOutputLevel: Float = 0
+
+    var hasActiveDelegation: Bool { !activeDelegationTasks.isEmpty }
+    var canCancelActiveDelegation: Bool { delegationExecutor.canCancelActiveDelegation }
+
+    init(
+        configurationProvider: @escaping () -> IOSGeminiLiveConfiguration?,
+        delegationExecutor: any CodexRealtimeDelegationExecuting,
+        voice: GeminiLiveVoice = .defaultVoice,
+        model: GeminiLiveModel = .defaultModel,
+        instructions: String,
+        initialItems: [CodexRealtimeInitialItem] = [],
+        webSocketFactory: @escaping () -> any GeminiLiveWebSocketTransporting = { URLSessionGeminiLiveWebSocketClient() },
+        audioEngine: any GeminiLiveAudioEngine = AVAudioEngineGeminiLiveAudioEngine()
+    ) {
+        self.configurationProvider = configurationProvider
+        self.delegationExecutor = delegationExecutor
+        self.voice = voice
+        self.model = model
+        self.instructions = instructions
+        self.initialItems = initialItems
+        self.webSocketFactory = webSocketFactory
+        self.audioEngine = audioEngine
+    }
+
+    func attach(callbacks: VoiceCallTransportCallbacks) {
+        self.callbacks = callbacks
+    }
+
+    func prepareToReconnect(with context: RealtimeVoiceTransportBuildContext) {
+        instructions = context.instructions
+        initialItems = context.initialItems
+    }
+
+    func start() async throws {
+        isStopped = false
+        isSetupComplete = false
+        isAssistantSpeaking = false
+        currentUserTranscript = ""
+        currentAssistantTranscript = ""
+
+        guard let config = configurationProvider() else {
+            throw GeminiLiveError.missingConfiguration
+        }
+        guard let wsURL = GeminiLiveWireProtocol.webSocketURL(baseUrl: config.baseUrl, apiKey: config.apiKey) else {
+            throw GeminiLiveError.invalidEndpoint
+        }
+
+        let socket = webSocketFactory()
+        let handle = sessionResumptionHandle
+        do {
+            try await connectAndHandshake(
+                socket: socket, url: wsURL,
+                headers: GeminiLiveWireProtocol.upgradeHeaders(apiKey: config.apiKey),
+                resumptionHandle: handle
+            )
+            try Task.checkCancellation()
+            guard !isStopped, handshakingSocket === socket else { throw CancellationError() }
+            if handle == nil {
+                clearDelegations()
+            }
+            handshakingSocket = nil
+            webSocket = socket
+            await flushPendingToolResponses()
+            guard !isStopped, webSocket === socket else { throw CancellationError() }
+            wireAudioEngine()
+            try audioEngine.start()
+            isSetupComplete = true
+            callbacks?.onAudioRouteChanged?(audioEngine.currentAudioRoute())
+            callbacks?.onRealtimePhaseChanged?(hasActiveDelegation ? .acting : .listening)
+        } catch {
+            socket.close()
+            if handshakingSocket === socket { handshakingSocket = nil }
+            if webSocket === socket {
+                webSocket = nil
+                audioEngine.stop()
+            }
+            if error is CancellationError || error is GeminiLiveError { throw error }
+            throw GeminiLiveError.connectionClosed(safeSocketDetail(error.localizedDescription), recoverable: true)
+        }
+    }
+
+    func submitUserUtterance(_ text: String) async throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isStopped, !isSilentHandoffInProgress, isSetupComplete, let webSocket else { return }
+        let payload = GeminiLiveWireProtocol.buildRealtimeTextMessage(trimmed)
+        try await webSocket.send(jsonObject: payload)
+    }
+
+    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isStopped, !isSilentHandoffInProgress, isSetupComplete, let webSocket else { return }
+        let content = channel == .commentary ? "【系统背景提示，请勿直接复述】\(trimmed)" : trimmed
+        try? await webSocket.send(jsonObject: GeminiLiveWireProtocol.buildRealtimeTextMessage(content))
+    }
+
+    func steerActiveDelegation(_ instruction: String) -> Bool {
+        delegationExecutor.steerActiveDelegation(instruction)
+    }
+
+    func setInputMuted(_ muted: Bool) {
+        inputMuted = muted
+        audioEngine.setInputMuted(muted)
+        if muted {
+            outgoingAudio.removeAll()
+            latestInputLevel = 0
+            callbacks?.onAudioLevelsChanged?(0, latestOutputLevel)
+        }
+    }
+
+    func setRemoteVolume(_ value: Double) {
+        audioEngine.setRemoteVolume(value)
+    }
+
+    func toggleSpeakerRoute() {
+        audioEngine.toggleSpeakerRoute()
+    }
+
+    func cancelCurrentTurn() {
+        audioEngine.flushPlayback()
+        isAssistantSpeaking = false
+        if !activeDelegationTasks.isEmpty {
+            for (_, task) in activeDelegationTasks {
+                task.cancel()
+            }
+            activeDelegationTasks.removeAll()
+            activeDelegationPrompt = nil
+            delegationExecutor.cancelActiveDelegation()
+        }
+        callbacks?.onRealtimePhaseChanged?(.listening)
+    }
+
+    func stopForReconnect() {
+        goAwayReconnectTask?.cancel()
+        goAwayReconnectTask = nil
+        isSilentHandoffInProgress = false
+        isSetupComplete = false
+        stopSendingAudio()
+        closeSockets()
+        audioEngine.stop()
+    }
+
+    func stop() {
+        isStopped = true
+        isSetupComplete = false
+        goAwayReconnectTask?.cancel()
+        goAwayReconnectTask = nil
+        isSilentHandoffInProgress = false
+        stopSendingAudio()
+        clearDelegations()
+        closeSockets()
+        audioEngine.stop()
+        callbacks = nil
+    }
+
+    private func clearDelegations() {
+        if hasActiveDelegation { delegationExecutor.cancelActiveDelegation() }
+        for task in activeDelegationTasks.values { task.cancel() }
+        activeDelegationTasks.removeAll()
+        activeDelegationPrompt = nil
+        pendingToolResponses.removeAll()
+        awaitingDelegationCheckpoint = false
+    }
+
+    private func closeSockets() {
+        setupContinuation?.finish(throwing: CancellationError())
+        setupContinuation = nil
+        let pending = handshakingSocket
+        let current = webSocket
+        handshakingSocket = nil
+        webSocket = nil
+        pending?.close()
+        current?.close()
+    }
+
+    // MARK: - Handshake & Smooth Silent Reconnect (GoAway + SessionResumption)
+
+    private func connectAndHandshake(
+        socket: any GeminiLiveWebSocketTransporting,
+        url: URL,
+        headers: [String: String],
+        resumptionHandle: String?
+    ) async throws {
+        let (events, continuation) = AsyncThrowingStream<Void, Error>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        handshakingSocket = socket
+        setupContinuation = continuation
+        socket.onMessage = { [weak self, weak socket] data in
+            guard let self, let socket else { return }
+            self.handleIncomingData(data, from: socket)
+        }
+        socket.onClosed = { [weak self, weak socket] reason, recoverable in
+            guard let self, let socket else { return }
+            self.handleSocketClosed(socket: socket, reason: reason, recoverable: recoverable)
+        }
+
+        let timeout = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            continuation.finish(throwing: GeminiLiveError.setupFailed("Gemini Live 握手超时"))
+            socket.close()
+        }
+        defer {
+            timeout.cancel()
+            if handshakingSocket === socket { setupContinuation = nil }
+        }
+        try await socket.connect(url: url, headers: headers)
+        guard handshakingSocket === socket else { throw CancellationError() }
+        let turns = resumptionHandle == nil
+            ? initialItems.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            : []
+        try await socket.send(jsonObject: GeminiLiveWireProtocol.buildSetupMessage(
+            model: model.rawValue, voice: voice, instructions: instructions,
+            resumptionHandle: resumptionHandle, hasInitialHistory: !turns.isEmpty
+        ))
+        var iterator = events.makeAsyncIterator()
+        guard try await iterator.next() != nil, handshakingSocket === socket else { throw CancellationError() }
+        if !turns.isEmpty {
+            try await socket.send(jsonObject: GeminiLiveWireProtocol.buildClientContentMessage(
+                turns: turns.map { (role: $0.role.rawValue, text: $0.text) }, turnComplete: true
+            ))
+        }
+    }
+
+    private func scheduleSmoothGoAwayReconnect(timeLeftSeconds: Double?) {
+        guard !isStopped, goAwayReconnectTask == nil, let previous = webSocket else { return }
+        let seconds = timeLeftSeconds.flatMap { $0.isFinite ? $0 : nil } ?? 5
+        let deadline = ContinuousClock.now + .seconds(max(0, min(seconds - 2, 60)))
+        goAwayReconnectTask = Task { @MainActor [weak self, weak previous] in
+            guard let self, let previous else { return }
+            defer {
+                if !Task.isCancelled { self.goAwayReconnectTask = nil }
+            }
+            while !Task.isCancelled, self.webSocket === previous {
+                if !self.hasActiveDelegation, self.pendingToolResponses.isEmpty,
+                   !self.awaitingDelegationCheckpoint, !self.isAssistantSpeaking,
+                   let handle = self.sessionResumptionHandle {
+                    await self.performSilentSessionHandoff(from: previous, handle: handle)
+                    return
+                }
+                guard .now < deadline else { return }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    private func performSilentSessionHandoff(from previous: any GeminiLiveWebSocketTransporting, handle: String) async {
+        guard let config = configurationProvider(),
+              let wsURL = GeminiLiveWireProtocol.webSocketURL(baseUrl: config.baseUrl, apiKey: config.apiKey) else { return }
+        isSilentHandoffInProgress = true
+        defer {
+            if !Task.isCancelled {
+                isSilentHandoffInProgress = false
+                drainOutgoingAudio()
+            }
+        }
+        let nextSocket = webSocketFactory()
+        do {
+            try await connectAndHandshake(
+                socket: nextSocket, url: wsURL,
+                headers: GeminiLiveWireProtocol.upgradeHeaders(apiKey: config.apiKey),
+                resumptionHandle: handle
+            )
+            try Task.checkCancellation()
+            guard !isStopped, handshakingSocket === nextSocket else { throw CancellationError() }
+            guard !hasActiveDelegation, pendingToolResponses.isEmpty, !awaitingDelegationCheckpoint,
+                  !isAssistantSpeaking, sessionResumptionHandle == handle || webSocket == nil else {
+                nextSocket.close()
+                handshakingSocket = nil
+                if webSocket == nil { callbacks?.onUnexpectedDisconnect?("Gemini Live 需要重新连接", true) }
+                return
+            }
+            handshakingSocket = nil
+            webSocket = nextSocket
+            isSetupComplete = true
+            previous.close()
+        } catch {
+            nextSocket.close()
+            if handshakingSocket === nextSocket { handshakingSocket = nil }
+            if !Task.isCancelled, !isStopped, webSocket == nil {
+                callbacks?.onUnexpectedDisconnect?("Gemini Live 续连失败", true)
+            }
+        }
+    }
+
+    // MARK: - Audio Engine Wiring
+
+    private func wireAudioEngine() {
+        audioEngine.onMicPCM16kChunk = { [weak self] pcm16kData, level in
+            guard let self, !self.isStopped else { return }
+            self.latestInputLevel = level
+            self.callbacks?.onAudioLevelsChanged?(level, self.latestOutputLevel)
+            guard !self.inputMuted, self.isSetupComplete || self.isSilentHandoffInProgress else { return }
+            // Bound the buffered microphone frames during a socket handoff or stalled send.
+            if self.outgoingAudio.count >= 100 { self.outgoingAudio.removeFirst() }
+            self.outgoingAudio.append(pcm16kData)
+            self.drainOutgoingAudio()
+        }
+        audioEngine.onOutputLevelChanged = { [weak self] level in
+            guard let self, !self.isStopped else { return }
+            self.latestOutputLevel = level
+            self.callbacks?.onAudioLevelsChanged?(self.latestInputLevel, level)
+        }
+        audioEngine.onRouteChanged = { [weak self] route in
+            guard let self, !self.isStopped else { return }
+            self.callbacks?.onAudioRouteChanged?(route)
+        }
+        audioEngine.onAudioInterruptionChanged = { [weak self] interrupted in
+            guard let self, !self.isStopped else { return }
+            if interrupted {
+                self.audioEngine.flushPlayback()
+            }
+        }
+    }
+
+    private func drainOutgoingAudio() {
+        guard audioSendTask == nil, !isSilentHandoffInProgress, isSetupComplete, let socket = webSocket else { return }
+        audioSendTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.audioSendTask = nil
+                    if self.webSocket !== socket { self.drainOutgoingAudio() }
+                }
+            }
+            while !Task.isCancelled, !self.isSilentHandoffInProgress, self.webSocket === socket, !self.outgoingAudio.isEmpty {
+                let frame = self.outgoingAudio.removeFirst()
+                do {
+                    try await socket.send(jsonObject: GeminiLiveWireProtocol.buildRealtimeAudioMessage(pcm16kData: frame))
+                } catch {
+                    if !Task.isCancelled {
+                        self.handleSocketClosed(socket: socket, reason: error.localizedDescription, recoverable: true)
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    private func stopSendingAudio() {
+        audioSendTask?.cancel()
+        audioSendTask = nil
+        outgoingAudio.removeAll()
+    }
+
+    // MARK: - Server Event Handling
+
+    private func handleIncomingData(_ data: Data, from socket: any GeminiLiveWebSocketTransporting) {
+        guard !isStopped, socket === webSocket || socket === handshakingSocket else { return }
+        let events = GeminiLiveWireProtocol.parseServerMessage(data)
+        for event in events {
+            switch event {
+            case .setupComplete:
+                if socket === handshakingSocket { setupContinuation?.yield(()) }
+
+            case .serverError(let message):
+                let detail = safeSocketDetail(message)
+                handleSocketClosed(socket: socket, reason: detail, recoverable: true)
+
+            case .sessionResumptionUpdate(let handle, let resumable):
+                guard socket === webSocket else { continue }
+                sessionResumptionHandle = resumable ? handle : nil
+                if sessionResumptionHandle != nil {
+                    awaitingDelegationCheckpoint = false
+                }
+
+            case .goAway(let timeLeftSeconds):
+                guard socket === webSocket else { continue }
+                scheduleSmoothGoAwayReconnect(timeLeftSeconds: timeLeftSeconds)
+
+            case .audioChunk(let pcm24k):
+                guard socket === webSocket else { continue }
+                if !isAssistantSpeaking {
+                    isAssistantSpeaking = true
+                    finalizePendingUserTranscriptIfNeeded()
+                    callbacks?.onRealtimePhaseChanged?(.speaking)
+                }
+                audioEngine.enqueuePCM24k(pcm24k)
+
+            case .outputText(let text):
+                guard socket === webSocket else { continue }
+                appendAssistantTranscriptDelta(text)
+
+            case .inputTranscription(let text, let finished):
+                guard socket === webSocket else { continue }
+                currentUserTranscript += text
+                callbacks?.onUserTranscriptDelta?(nil, text)
+                if !isAssistantSpeaking {
+                    callbacks?.onRealtimePhaseChanged?(.hearing)
+                }
+                if finished {
+                    finalizePendingUserTranscriptIfNeeded()
+                }
+
+            case .outputTranscription(let text, let finished):
+                guard socket === webSocket else { continue }
+                finalizePendingUserTranscriptIfNeeded()
+                appendAssistantTranscriptDelta(text)
+                if finished {
+                    finalizePendingAssistantTranscriptIfNeeded()
+                }
+
+            case .interrupted:
+                guard socket === webSocket else { continue }
+                audioEngine.flushPlayback()
+                isAssistantSpeaking = false
+                finalizePendingAssistantTranscriptIfNeeded()
+                callbacks?.onRealtimePhaseChanged?(.listening)
+
+            case .turnComplete:
+                guard socket === webSocket else { continue }
+                isAssistantSpeaking = false
+                finalizePendingUserTranscriptIfNeeded()
+                finalizePendingAssistantTranscriptIfNeeded()
+                callbacks?.onAssistantTurnCompleted()
+                callbacks?.onRealtimePhaseChanged?(hasActiveDelegation ? .acting : .listening)
+
+            case .toolCall(let calls):
+                guard socket === webSocket else { continue }
+                awaitingDelegationCheckpoint = true
+                for call in calls {
+                    handleFunctionCall(call)
+                }
+
+            case .toolCallCancellation(let ids):
+                guard socket === webSocket else { continue }
+                handleToolCallCancellation(ids)
+            }
+        }
+    }
+
+    private func handleSocketClosed(
+        socket: any GeminiLiveWebSocketTransporting,
+        reason: String,
+        recoverable: Bool
+    ) {
+        let detail = safeSocketDetail(reason)
+        if socket === handshakingSocket {
+            handshakingSocket = nil
+            setupContinuation?.finish(throwing: GeminiLiveError.connectionClosed(detail, recoverable: recoverable))
+            setupContinuation = nil
+            socket.close()
+            return
+        }
+        guard !isStopped, socket === webSocket else { return }
+        isSetupComplete = false
+        webSocket = nil
+        socket.close()
+        if !isSilentHandoffInProgress {
+            callbacks?.onUnexpectedDisconnect?(detail, recoverable)
+        }
+    }
+
+    private func safeSocketDetail(_ detail: String) -> String {
+        let key = configurationProvider()?.apiKey ?? ""
+        let safe = key.isEmpty ? detail : detail.replacingOccurrences(of: key, with: IOSCredentialRedactor.redactionMask)
+        return IOSCredentialRedactor.redactCredentials(safe)
+    }
+
+    private func appendAssistantTranscriptDelta(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        currentAssistantTranscript += delta
+        callbacks?.onAssistantTextDelta(delta)
+        callbacks?.onAssistantTranscriptDelta?(delta, false)
+    }
+
+    private func finalizePendingUserTranscriptIfNeeded() {
+        let trimmed = currentUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        currentUserTranscript = ""
+        callbacks?.onUserTurnCompleted?(nil, trimmed)
+    }
+
+    private func finalizePendingAssistantTranscriptIfNeeded() {
+        let trimmed = currentAssistantTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        currentAssistantTranscript = ""
+        callbacks?.onAssistantTranscriptCompleted?(trimmed, false)
+    }
+
+    // MARK: - Non-Blocking Delegation Bridge (`delegate_to_main_brain`)
+
+    private func handleFunctionCall(_ call: GeminiLiveFunctionCall) {
+        guard activeDelegationTasks[call.id] == nil else { return }
+        guard call.name == GeminiLiveWireProtocol.delegationToolName else {
+            let unsupported = GeminiLiveWireProtocol.buildToolResponseMessage(
+                callId: call.id,
+                name: call.name,
+                resultText: "当前语音通道仅支持 delegate_to_main_brain 委派工具。",
+                ok: false, model: model
+            )
+            Task { @MainActor [weak self] in
+                await self?.sendToolResponse(unsupported)
+            }
+            return
+        }
+
+        if callbacks?.shouldSuppressDelegation?() == true {
+            let suppressed = GeminiLiveWireProtocol.buildToolResponseMessage(
+                callId: call.id,
+                name: call.name,
+                resultText: "本地语音审批正在处理中，已跳过重复委派。",
+                ok: true, model: model, scheduling: "SILENT"
+            )
+            Task { @MainActor [weak self] in
+                await self?.sendToolResponse(suppressed)
+            }
+            return
+        }
+
+        let prompt = call.task.isEmpty ? (call.reason ?? "处理用户刚才的请求") : call.task
+        activeDelegationPrompt = prompt
+        callbacks?.onDelegationStarted?(prompt)
+        callbacks?.onStatusChanged("正在交给 Amber 主脑处理…", true)
+        callbacks?.onRealtimePhaseChanged?(.acting)
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var producedVisibleReply = false
+            do {
+                let outcome = try await self.delegationExecutor.executeDelegationWithOutcome(
+                    itemId: call.id,
+                    prompt: prompt,
+                    onStatus: { [weak self] status in
+                        self?.callbacks?.onStatusChanged(status, status != nil)
+                    }
+                )
+                guard !Task.isCancelled, !self.isStopped else { return }
+                producedVisibleReply = outcome.producedVisibleTimelineReply
+                let response = GeminiLiveWireProtocol.buildToolResponseMessage(
+                    callId: call.id,
+                    name: call.name,
+                    resultText: outcome.text,
+                    ok: true, model: self.model
+                )
+                await self.sendToolResponse(response)
+            } catch {
+                guard !Task.isCancelled, !self.isStopped else { return }
+                let response = GeminiLiveWireProtocol.buildToolResponseMessage(
+                    callId: call.id,
+                    name: call.name,
+                    resultText: "主脑执行失败：\(error.localizedDescription)",
+                    ok: false, model: self.model
+                )
+                await self.sendToolResponse(response)
+            }
+            guard !Task.isCancelled, !self.isStopped else { return }
+            self.activeDelegationTasks.removeValue(forKey: call.id)
+            if self.activeDelegationTasks.isEmpty {
+                self.activeDelegationPrompt = nil
+                self.callbacks?.onStatusChanged(nil, false)
+            }
+            self.callbacks?.onDelegationFinished?(call.id, producedVisibleReply)
+        }
+        activeDelegationTasks[call.id] = task
+    }
+
+    private func handleToolCallCancellation(_ ids: [String]) {
+        for id in ids {
+            if let task = activeDelegationTasks.removeValue(forKey: id) {
+                task.cancel()
+            }
+        }
+        if activeDelegationTasks.isEmpty {
+            activeDelegationPrompt = nil
+            delegationExecutor.cancelActiveDelegation()
+            callbacks?.onStatusChanged(nil, false)
+        }
+    }
+
+    private func sendToolResponse(_ payload: [String: Any]) async {
+        guard !isStopped, !Task.isCancelled else { return }
+        awaitingDelegationCheckpoint = true
+        guard let webSocket else {
+            pendingToolResponses.append(payload)
+            return
+        }
+        do {
+            try await webSocket.send(jsonObject: payload)
+        } catch {
+            if !isStopped, !Task.isCancelled { pendingToolResponses.append(payload) }
+        }
+    }
+
+    private func flushPendingToolResponses() async {
+        let queued = pendingToolResponses
+        pendingToolResponses.removeAll()
+        for payload in queued {
+            guard !isStopped, !Task.isCancelled else { return }
+            await sendToolResponse(payload)
+        }
+    }
+}
+#endif

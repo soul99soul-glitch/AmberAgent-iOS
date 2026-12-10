@@ -422,6 +422,9 @@ enum VoiceCallReconnectPolicy {
         if error is CancellationError {
             return false
         }
+        if let geminiError = error as? GeminiLiveError {
+            return geminiError.isRecoverable
+        }
         if let realtimeError = error as? CodexRealtimeError {
             switch realtimeError {
             case .notSignedIn, .missingAccountId, .invalidURL:
@@ -551,7 +554,7 @@ final class VoiceCallSession {
             let mode = session.isActive ? session.callEngineMode : IOSSharedSettingsStore.readVoiceSettings().callEngineMode
             return VoiceCallTool.status(
                 phase: session.phase,
-                realtime: mode == .codexRealtime,
+                realtime: mode.isRealtime,
                 conversationID: session.isActive ? session.activeConversationId : nil,
                 appActive: appActive, microphone: microphonePermission
             )
@@ -620,6 +623,7 @@ final class VoiceCallSession {
     var errorMessage: String?
     var fallbackNotice: String?
     var requiresSettingsRedirect = false
+    private(set) var requiresGeminiConfiguration = false
     var callStartedAt: Date?
     var elapsedSeconds = 0
     var turnCount = 0
@@ -706,7 +710,7 @@ final class VoiceCallSession {
     @ObservationIgnored private var realtimeMicWasActive = false
     @ObservationIgnored private var suppressRealtimeDelegationForUserTurn = false
     @ObservationIgnored private var isSpeakingInteractionPrompt = false
-    @ObservationIgnored private var reconnectingTransport: CodexRealtimeVoiceTransport?
+    @ObservationIgnored private var reconnectingTransport: (any RealtimeReconnectableVoiceTransport)?
 
     var isActive: Bool { phase.isActive }
     var keepsCallSurfaceVisible: Bool { phase.keepsCallSurfaceVisible }
@@ -786,6 +790,7 @@ final class VoiceCallSession {
         errorMessage = nil
         clearFallbackNotice()
         requiresSettingsRedirect = false
+        requiresGeminiConfiguration = false
         liveUserTranscript = ""
         liveAgentCaption = ""
         activeStatusLine = nil
@@ -819,6 +824,21 @@ final class VoiceCallSession {
         gracefulHangup.reset()
         let generation = callGeneration
         phase = .connecting
+
+        if voicePrefs.callEngineMode == .geminiLive {
+            let configurationError: GeminiLiveError?
+            if let config = sharedSettings.resolvedGeminiLiveConfiguration() {
+                configurationError = GeminiLiveWireProtocol.webSocketURL(baseUrl: config.baseUrl, apiKey: config.apiKey) == nil
+                    ? .invalidEndpoint : nil
+            } else {
+                configurationError = .missingConfiguration
+            }
+            if let configurationError {
+                requiresGeminiConfiguration = true
+                failInline(message: configurationError.localizedDescription, requiresSettings: false)
+                return
+            }
+        }
 
         // Setup transport first so permission checks know whether Speech Recognition is needed.
         let resolvedTransport = makeTransport(
@@ -966,6 +986,7 @@ final class VoiceCallSession {
         guard phase == .failed else { return }
         errorMessage = nil
         requiresSettingsRedirect = false
+        requiresGeminiConfiguration = false
         phase = .idle
     }
 
@@ -1719,7 +1740,7 @@ final class VoiceCallSession {
         transportGeneration &+= 1
         let detachedTransport = transport
         transport = nil
-        reconnectingTransport = detachedTransport as? CodexRealtimeVoiceTransport
+        reconnectingTransport = detachedTransport as? any RealtimeReconnectableVoiceTransport
         teardownHandle?.transport = reconnectingTransport
         detachedTransport?.stopForReconnect()
     }
@@ -1793,7 +1814,7 @@ final class VoiceCallSession {
             return customTransportFactory()
         }
         if let customRealtimeTransportFactory,
-           isReconnect || sharedSettings.voiceSettings.callEngineMode == .codexRealtime {
+           isReconnect || sharedSettings.voiceSettings.callEngineMode.isRealtime {
             let context = makeRealtimeTransportBuildContext(
                 viewModel: viewModel,
                 sharedSettings: sharedSettings,
@@ -1801,7 +1822,8 @@ final class VoiceCallSession {
             )
             return customRealtimeTransportFactory(context)
         }
-        if sharedSettings.voiceSettings.callEngineMode == .codexRealtime || isReconnect {
+        let voicePrefs = sharedSettings.voiceSettings
+        if voicePrefs.callEngineMode.isRealtime || isReconnect {
             let context = makeRealtimeTransportBuildContext(
                 viewModel: viewModel,
                 sharedSettings: sharedSettings,
@@ -1811,8 +1833,6 @@ final class VoiceCallSession {
                 reconnectingTransport.prepareToReconnect(with: context)
                 return reconnectingTransport
             }
-            let credentialProvider = IOSCodexRealtimeCredentialProvider(settingsStore: sharedSettings)
-            let signalingClient = CodexRealtimeSignalingClient(credentialProvider: credentialProvider)
             let conversationID = activeConversationId
             let localHangup: (() -> String)?
             if isCloudMainDialogueActive || executionTarget.endpointRole != nil {
@@ -1835,6 +1855,20 @@ final class VoiceCallSession {
                     self.handleHostRoutingNotice(notice)
                 }
             )
+            if voicePrefs.callEngineMode == .geminiLive {
+                return GeminiLiveVoiceTransport(
+                    configurationProvider: { [weak sharedSettings] in
+                        sharedSettings?.resolvedGeminiLiveConfiguration()
+                    },
+                    delegationExecutor: delegationExecutor,
+                    voice: voicePrefs.geminiLiveVoice,
+                    model: voicePrefs.geminiLiveModel,
+                    instructions: context.instructions,
+                    initialItems: context.initialItems
+                )
+            }
+            let credentialProvider = IOSCodexRealtimeCredentialProvider(settingsStore: sharedSettings)
+            let signalingClient = CodexRealtimeSignalingClient(credentialProvider: credentialProvider)
             return CodexRealtimeVoiceTransport(
                 signalingClient: signalingClient,
                 delegationExecutor: delegationExecutor,
@@ -2737,18 +2771,29 @@ final class VoiceCallSession {
                             model: auxModel,
                             prompt: prompt,
                             conversationId: conversationUUID,
-                            maxTokens: KotlinInt(value: 320)
+                            maxTokens: KotlinInt(value: 800)
                         )
                     }
                 }
                 Task { @MainActor [weak viewModel] in
                     guard let viewModel, await summaryInfo.persistence.value else { return }
-                    let entries = ChatVoiceCallMetadata.transcriptEntries(forCallId: summaryInfo.callId, in: callConversation.messages)
+                    let persistedMessages: [UIMessage]?
+                    if let conversationUUID {
+                        persistedMessages = try? await viewModel.conversationStore?.messagesForExport(for: conversationUUID)
+                    } else {
+                        persistedMessages = nil
+                    }
+                    let fullMessages = VoiceCallPostCallDigestCoordinator.mergeTranscriptMessages(
+                        persisted: persistedMessages,
+                        live: callConversation.messages
+                    )
+                    let entries = ChatVoiceCallMetadata.transcriptEntries(forCallId: summaryInfo.callId, in: fullMessages)
                     guard !entries.isEmpty else { return }
                     _ = await VoiceCallPostCallDigestCoordinator.runPostCallDigest(
                         callId: summaryInfo.callId,
                         summaryMessageId: summaryInfo.messageId,
                         entries: entries,
+                        durationSeconds: durationSeconds,
                         conversationId: convId,
                         conversation: callConversation,
                         viewModel: viewModel,

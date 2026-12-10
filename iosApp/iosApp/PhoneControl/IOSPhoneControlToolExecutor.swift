@@ -411,7 +411,16 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                 do {
                     await reportActivity(.observing)
                     try Task.checkCancellation()
-                    let observation = try await runner.observe(maxNodes: maxNodes, includeScreenSize: true)
+                    let observation: PhoneObservation
+                    let preCapturedScreenshot: PhoneScreenshot?
+                    if includeScreenshot || includeScreenText {
+                        let pair = try await runner.observeWithScreenshot(maxNodes: maxNodes)
+                        observation = pair.observation
+                        preCapturedScreenshot = pair.screenshot
+                    } else {
+                        observation = try await runner.observe(maxNodes: maxNodes, includeScreenSize: true)
+                        preCapturedScreenshot = nil
+                    }
                     var parts: [UIMessagePart] = [UIMessagePart.Text(text: observation.compactText, metadata: nil)]
                     if let diagnostics = observation.diagnostics {
                         parts.append(UIMessagePart.Text(text: Self.json(["observation_metrics": Self.object(diagnostics)]), metadata: nil))
@@ -419,9 +428,12 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     parts.append(UIMessagePart.Text(text: Self.json([
                         "alerts": Self.object(observation.alerts), "alert_actions_supported": observation.alertActionsSupported,
                     ]), metadata: nil))
-                    if includeScreenshot || includeScreenText {
-                        parts += try await screenshotEvidence(runner: runner, includeImage: includeScreenshot,
-                                                              includeScreenText: includeScreenText)
+                    if let preCapturedScreenshot {
+                        parts += try await formatScreenshotEvidence(
+                            preCapturedScreenshot,
+                            includeImage: includeScreenshot,
+                            includeScreenText: includeScreenText
+                        )
                     }
                     return .filledParts(parts)
                 } catch {
@@ -437,7 +449,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                 guard !Task.isCancelled else { return Self.applicationFailure(CancellationError()) }
                 let receipt = await dispatch(action, runner: runner)
                 guard receipt == .completed else { return Self.actionOutcome(receipt) }
-                return await observeCompletedAction(runner: runner)
+                return await observeCompletedAction(action: action, runner: runner)
             }
         case .verifiedAct(let action, let expectation):
             switch await prepareRunner() {
@@ -483,7 +495,10 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     isCurrent: { [controller, runID] in controller.canDispatchAction(runID: runID) },
                     reportActivity: reportActivity,
                     observeAfterAction: {
-                        try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: 700)
+                        let swipeBudget = PhoneControlPerformancePolicy.settleBudgetMs(
+                            for: .swipePoint(observationID: "", startX: 0.5, startY: 0.8, endX: 0.5, endY: 0.2)
+                        )
+                        return try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: swipeBudget)
                     }))
                 let result = await collector.run(request)
                 var fields: [String: Any] = [
@@ -512,7 +527,8 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     isCurrent: { [controller, runID] in controller.canDispatchAction(runID: runID) },
                     reportActivity: reportActivity,
                     observeAfterAction: {
-                        try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: 700)
+                        let tapBudget = PhoneControlPerformancePolicy.settleBudgetMs(for: .tap(ref: ""))
+                        return try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: tapBudget)
                     }))
                 let result = await flow.run(request)
                 let acknowledged = result.steps.contains { $0.outcome == "completed" }
@@ -567,7 +583,8 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     configurationRevision: { IOSSharedSettingsStore.loadPersistedJevSettings().revision },
                     waitForStability: { try await runner.waitForStability() },
                     observeAfterAction: {
-                        try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: 700)
+                        let tapBudget = PhoneControlPerformancePolicy.settleBudgetMs(for: .tap(ref: ""))
+                        return try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: tapBudget)
                     },
                     candidateLimit: {
                         // Jev reserves three options (handback/needs_screenshot/wait) within its 64 cap.
@@ -625,7 +642,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         }
     }
 
-    private func observeCompletedAction(runner: PhoneRunnerClient) async -> IOSAgentToolOutcome {
+    private func observeCompletedAction(action: PhoneAction, runner: PhoneRunnerClient) async -> IOSAgentToolOutcome {
         var fields: [String: Any] = [
             "outcome": "completed", "retry_safe": false,
             "visual_actions_available": false,
@@ -640,7 +657,8 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         }
         await reportActivity(.verifying)
         do {
-            let after = try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: 700)
+            let settleBudget = PhoneControlPerformancePolicy.settleBudgetMs(for: action)
+            let after = try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: settleBudget)
             guard !Task.isCancelled, controller.canDispatchAction(runID: runID) else {
                 fields["fresh_observation_available"] = false
                 return .filled(Self.json(fields))
@@ -718,6 +736,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             let reusable = latest?.observationID == observation.observationID
                 && controller.canDispatchAction(runID: runID) && !Task.isCancelled
             fields["observation_id"] = observation.observationID
+            fields["bundle_id"] = observation.bundleID
             fields["fresh_observation_available"] = reusable
             fields["next_step_hint"] = reusable
                 ? "已返回最新界面及可用 ref；若无需新的截图，不必重复 phone_observe。多步导航、浏览或作答优先 phone_run_goal（只给 goal、bundle_id、completion）；固定小流程用 phone_run_flow。只规划未完成内容，禁止整体重放。"
@@ -731,6 +750,15 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                                     includeScreenText: Bool) async throws -> [UIMessagePart] {
         try Task.checkCancellation()
         let screenshot = try await runner.screenshotObservation()
+        return try await formatScreenshotEvidence(
+            screenshot,
+            includeImage: includeImage,
+            includeScreenText: includeScreenText
+        )
+    }
+
+    private func formatScreenshotEvidence(_ screenshot: PhoneScreenshot, includeImage: Bool,
+                                          includeScreenText: Bool) async throws -> [UIMessagePart] {
         var parts: [UIMessagePart] = [UIMessagePart.Text(text: Self.json([
             "screenshot_observation_id": screenshot.observationID,
             "screen_width_points": screenshot.width, "screen_height_points": screenshot.height,
@@ -1229,7 +1257,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     }
 
     nonisolated static func modelImageURL(_ png: Data) -> String {
-        if let encoded = IOSPhoneScreenshotEncoder.encodeForModel(png), encoded.data.count < png.count {
+        if let encoded = IOSPhoneScreenshotEncoder.encodeCompactForPhoneControl(png), encoded.data.count < png.count {
             return encoded.dataURL
         }
         return "data:image/png;base64,\(png.base64EncodedString())"
@@ -1371,5 +1399,173 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     private struct InvalidArguments: LocalizedError {
         let errorDescription: String?
         init(_ message: String) { errorDescription = message }
+    }
+}
+
+// MARK: - Deterministic Single-Step Short-Circuit Policy
+
+/// Recognizes unambiguous single-step phone control commands (open App / home / back / single explicit swipe)
+/// so `IOSAgentToolEngine` can return a deterministic reply right after a completed tool receipt without
+/// spending an extra LLM summary round-trip.
+enum IOSPhoneControlShortCircuitPolicy {
+    enum DirectIntent: Equatable {
+        case openApp(targetName: String)
+        case home
+        case back
+        case swipe(directionLabel: String?)
+    }
+
+    private static let appNamesByBundle = [
+        "com.tencent.xin": ["微信", "wechat"],
+        "com.xingin.discover": ["小红书", "rednote"],
+        "com.taobao.taobao4iphone": ["淘宝"],
+        "com.ss.iphone.ugc.aweme": ["抖音"],
+        "com.xunmeng.pinduoduo": ["拼多多"],
+        "com.360buy.jdmobile": ["京东"],
+        "com.meituan.imeituan": ["美团"],
+        "tv.danmaku.bilianime": ["哔哩哔哩", "b站", "bilibili"],
+        "com.sina.weibo": ["微博"],
+        "com.alipay.iphoneclient": ["支付宝"],
+        "com.apple.preferences": ["设置", "settings"],
+        "com.apple.mobilesafari": ["safari"],
+    ]
+
+    private static let compoundSeparators = [
+        "然后", "再", "并且", "并", "接着", "顺便", "之后", "帮我查", "搜索", "搜一下",
+        "发给", "发送", "回复", "看看", "告诉我", "截图", "点击", "输入", "买", "下单",
+        "，", ",", "；", ";", " and ", " then "
+    ]
+
+    static func parseDirectUserIntent(_ rawText: String) -> DirectIntent? {
+        let trimmed = rawText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。！!？? "))
+        guard !trimmed.isEmpty, trimmed.count <= 28 else { return nil }
+        let lowered = trimmed.lowercased()
+        if compoundSeparators.contains(where: { lowered.contains($0) }) {
+            return nil
+        }
+
+        // 1. Home
+        let homePatterns: Set<String> = [
+            "回到桌面", "回桌面", "返回桌面", "回主屏幕", "回到主屏幕", "返回主屏幕",
+            "帮我回到桌面", "帮我回桌面", "go home", "home screen"
+        ]
+        if homePatterns.contains(lowered) {
+            return .home
+        }
+
+        // 2. Back
+        let backPatterns: Set<String> = [
+            "返回", "返回上一页", "退回上一页", "回到上一页", "退回", "上一页",
+            "帮我返回", "帮我返回上一页", "go back", "back"
+        ]
+        if backPatterns.contains(lowered) {
+            return .back
+        }
+
+        // 3. Single explicit swipe
+        let swipeMap: [(matches: [String], label: String?)] = [
+            (["往上滑", "向上滑", "往上滑动", "向上滑动", "往上滑一下", "向上滑一下", "往上翻", "向上滚动", "swipe up"], "向上"),
+            (["往下滑", "向下滑", "往下滑动", "向下滑动", "往下滑一下", "向下滑一下", "往下翻", "向下滚动", "swipe down"], "向下"),
+            (["往左滑", "向左滑", "左滑", "左滑一下", "向左滑动", "swipe left"], "向左"),
+            (["往右滑", "向右滑", "右滑", "右滑一下", "向右滑动", "swipe right"], "向右"),
+            (["滑一下", "滑动一下"], nil),
+        ]
+        for entry in swipeMap {
+            let stripped = lowered
+                .replacingOccurrences(of: "帮我", with: "")
+                .replacingOccurrences(of: "请", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            if entry.matches.contains(stripped) {
+                return .swipe(directionLabel: entry.label)
+            }
+        }
+
+        // 4. Open App
+        let openPrefixes = ["帮我打开", "请打开", "打开", "帮我启动", "启动", "切换到", "切到", "open "]
+        for prefix in openPrefixes {
+            if lowered.hasPrefix(prefix) {
+                var target = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                for suffix in ["一下", "吧"] where target.hasSuffix(suffix) {
+                    target = String(target.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                    break
+                }
+                guard !target.isEmpty, target.count <= 18,
+                      !target.contains("里面"), !target.contains("里的"), !target.contains("中的") else {
+                    return nil
+                }
+                return .openApp(targetName: target)
+            }
+        }
+
+        return nil
+    }
+
+    static func directReplyIfEligible(
+        messages: [UIMessage],
+        batchOutputs: [(tool: UIMessagePart.Tool, parts: [UIMessagePart])]
+    ) -> String? {
+        guard batchOutputs.count == 1, let single = batchOutputs.first else { return nil }
+        let toolName = single.tool.toolName
+        guard toolName == "phone_act" || toolName == "phone_system" else { return nil }
+
+        guard let latestUserText = messages.last(where: { $0.role == MessageRole.user })?
+            .parts
+            .compactMap({ ($0 as? UIMessagePart.Text)?.text })
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              let intent = parseDirectUserIntent(latestUserText) else {
+            return nil
+        }
+
+        // Parse tool input JSON
+        guard let inputData = single.tool.input.data(using: .utf8),
+              let inputObj = (try? JSONSerialization.jsonObject(with: inputData)) as? [String: Any],
+              let action = (inputObj["action"] as? String)?.lowercased() else {
+            return nil
+        }
+
+        guard let output = firstJSONObject(in: single.parts),
+              output["outcome"] as? String == "completed",
+              output["fresh_observation_available"] as? Bool == true,
+              let alerts = output["alerts"] as? [[String: Any]], alerts.isEmpty,
+              let foreground = (output["bundle_id"] as? String)?.lowercased() else { return nil }
+        let verification = (output["verification"] as? [String: Any])?["status"] as? String
+        guard output["verification"] == nil || verification == "satisfied" else { return nil }
+
+        switch intent {
+        case .openApp(let targetName):
+            let target = targetName.lowercased()
+            guard toolName == "phone_act", action == "launch",
+                  (inputObj["bundle_id"] as? String)?.lowercased() == foreground,
+                  target == foreground || appNamesByBundle[foreground]?.contains(target) == true else { return nil }
+            return "已打开\(targetName)。"
+        case .home:
+            guard action == "home", foreground == "com.apple.springboard" else { return nil }
+            return "已回到桌面。"
+        case .back:
+            return nil
+        case .swipe(let directionLabel):
+            guard toolName == "phone_act", action == "swipe", verification == "satisfied" else { return nil }
+            let directions = ["向上": "up", "向下": "down", "向左": "left", "向右": "right"]
+            if let directionLabel {
+                guard let direction = directions[directionLabel], inputObj["direction"] as? String == direction else { return nil }
+                return "已\(directionLabel)滑动。"
+            }
+            return "已完成滑动。"
+        }
+    }
+
+    private static func firstJSONObject(in parts: [UIMessagePart]) -> [String: Any]? {
+        for part in parts {
+            guard let text = (part as? UIMessagePart.Text)?.text,
+                  let data = text.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                continue
+            }
+            return obj
+        }
+        return nil
     }
 }

@@ -146,7 +146,9 @@ struct TTSSettingsView: View {
 
     private var voiceCallSection: some View {
         let codexAccount = signedInCodexAccount
-        let isCodexSelected = voiceSettings.callEngineMode == .codexRealtime
+        let geminiConfig = sharedSettings.resolvedGeminiLiveConfiguration()
+        let isRealtimeSelected = voiceSettings.callEngineMode.isRealtime
+        let isGeminiSelected = voiceSettings.callEngineMode == .geminiLive
 
         return VStack(spacing: 0) {
             AmberSectionLabel(text: "语音通话")
@@ -155,11 +157,13 @@ struct TTSSettingsView: View {
                 TTSRadioRow(
                     title: "极速语音",
                     subtitle: "真人感实时对话",
-                    isSelected: isCodexSelected
+                    isSelected: isRealtimeSelected
                 ) {
                     var updated = voiceSettings
-                    updated.callEngineMode = .codexRealtime
-                    sharedSettings.voiceSettings = updated
+                    if !updated.callEngineMode.isRealtime {
+                        updated.callEngineMode = (codexAccount == nil && geminiConfig != nil) ? .geminiLive : .codexRealtime
+                        sharedSettings.voiceSettings = updated
+                    }
                 }
 
                 TTSSettingsDivider()
@@ -167,40 +171,118 @@ struct TTSSettingsView: View {
                 TTSRadioRow(
                     title: "标准语音",
                     subtitle: "使用当前对话模型与朗读声音",
-                    isSelected: !isCodexSelected
+                    isSelected: !isRealtimeSelected
                 ) {
                     var updated = voiceSettings
                     updated.callEngineMode = .cascaded
                     sharedSettings.voiceSettings = updated
                 }
 
-                if isCodexSelected {
+                if isRealtimeSelected {
                     TTSSettingsDivider()
 
                     TTSMenuRow(
-                        title: "音色",
-                        value: voiceSettings.codexRealtimeVoice.shortLabel
+                        title: "实时引擎",
+                        value: isGeminiSelected ? "Gemini Live" : "Codex Realtime"
                     ) {
-                        ForEach(CodexRealtimeVoice.allCases) { voice in
-                            Button {
-                                var updated = voiceSettings
-                                updated.codexRealtimeVoice = voice
-                                sharedSettings.voiceSettings = updated
-                            } label: {
-                                if voiceSettings.codexRealtimeVoice == voice {
-                                    Label(voice.pickerLabel, systemImage: "checkmark")
-                                } else {
-                                    Text(voice.pickerLabel)
-                                }
+                        Button {
+                            var updated = voiceSettings
+                            updated.callEngineMode = .codexRealtime
+                            sharedSettings.voiceSettings = updated
+                        } label: {
+                            if !isGeminiSelected {
+                                Label("Codex Realtime（ChatGPT）", systemImage: "checkmark")
+                            } else {
+                                Text("Codex Realtime（ChatGPT）")
+                            }
+                        }
+
+                        Button {
+                            var updated = voiceSettings
+                            updated.callEngineMode = .geminiLive
+                            sharedSettings.voiceSettings = updated
+                        } label: {
+                            if isGeminiSelected {
+                                Label("Gemini Live（gemini-3.8-live）", systemImage: "checkmark")
+                            } else {
+                                Text("Gemini Live（gemini-3.8-live）")
                             }
                         }
                     }
 
                     TTSSettingsDivider()
 
-                    voiceAccountRow(codexAccount: codexAccount)
+                    if isGeminiSelected {
+                        TTSMenuRow(
+                            title: "音色",
+                            value: voiceSettings.geminiLiveVoice.shortLabel
+                        ) {
+                            ForEach(GeminiLiveVoice.allCases) { voice in
+                                Button {
+                                    var updated = voiceSettings
+                                    updated.geminiLiveVoice = voice
+                                    sharedSettings.voiceSettings = updated
+                                } label: {
+                                    if voiceSettings.geminiLiveVoice == voice {
+                                        Label(voice.pickerLabel, systemImage: "checkmark")
+                                    } else {
+                                        Text(voice.pickerLabel)
+                                    }
+                                }
+                            }
+                        }
+
+                        TTSSettingsDivider()
+
+                        TTSMenuRow(
+                            title: "模型",
+                            value: voiceSettings.geminiLiveModel.shortLabel
+                        ) {
+                            ForEach(GeminiLiveModel.allCases) { model in
+                                Button {
+                                    var updated = voiceSettings
+                                    updated.geminiLiveModel = model
+                                    sharedSettings.voiceSettings = updated
+                                } label: {
+                                    if voiceSettings.geminiLiveModel == model {
+                                        Label(model.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(model.displayName)
+                                    }
+                                }
+                            }
+                        }
+
+                        TTSSettingsDivider()
+
+                        GeminiLiveConnectionFields(sharedSettings: sharedSettings, configuration: geminiConfig)
+                    } else {
+                        TTSMenuRow(
+                            title: "音色",
+                            value: voiceSettings.codexRealtimeVoice.shortLabel
+                        ) {
+                            ForEach(CodexRealtimeVoice.allCases) { voice in
+                                Button {
+                                    var updated = voiceSettings
+                                    updated.codexRealtimeVoice = voice
+                                    sharedSettings.voiceSettings = updated
+                                } label: {
+                                    if voiceSettings.codexRealtimeVoice == voice {
+                                        Label(voice.pickerLabel, systemImage: "checkmark")
+                                    } else {
+                                        Text(voice.pickerLabel)
+                                    }
+                                }
+                            }
+                        }
+
+                        TTSSettingsDivider()
+
+                        voiceAccountRow(codexAccount: codexAccount)
+                    }
                 }
             }
+
         }
     }
 
@@ -561,6 +643,131 @@ struct TTSSettingsView: View {
     }
 }
 
+// MARK: - Gemini Live Connection
+
+private struct GeminiLiveConnectionFields: View {
+    let sharedSettings: IOSSharedSettingsStore
+
+    private enum Field: Hashable { case apiKey, endpoint }
+    @FocusState private var focusedField: Field?
+    @State private var apiKey: String
+    @State private var baseUrl: String
+    @State private var keyWasEdited = false
+    @State private var showsAddress = false
+    @State private var saveError: String?
+
+    init(sharedSettings: IOSSharedSettingsStore, configuration: IOSGeminiLiveConfiguration?) {
+        self.sharedSettings = sharedSettings
+        _apiKey = State(initialValue: configuration?.apiKey ?? "")
+        _baseUrl = State(initialValue: configuration?.baseUrl ?? IOSGeminiConstants.apiKeyDefaultBaseUrl)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("API Key")
+                    .font(.body)
+                    .foregroundStyle(AmberTheme.foreground)
+
+                TextField("填写 Gemini API Key", text: Binding(
+                    get: { apiKey },
+                    set: { value in
+                        apiKey = value
+                        keyWasEdited = true
+                    }
+                ))
+                .keyboardType(.asciiCapable)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.footnote.monospaced())
+                .foregroundStyle(AmberTheme.foreground)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: AmberTheme.radiusMedium))
+                .privacySensitive()
+                .focused($focusedField, equals: .apiKey)
+                .submitLabel(.done)
+                .accessibilityLabel("Gemini Live API Key")
+                .accessibilityIdentifier("voice.geminiLive.apiKey")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            TTSSettingsDivider()
+
+            DisclosureGroup("高级地址", isExpanded: $showsAddress) {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("接口地址", text: $baseUrl)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(AmberTheme.foreground)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: AmberTheme.radiusMedium))
+                        .focused($focusedField, equals: .endpoint)
+                        .submitLabel(.done)
+                        .accessibilityLabel("Gemini Live 接口地址")
+                        .accessibilityIdentifier("voice.geminiLive.endpoint")
+                    Text("更换接口地址时，请填写对应的 API Key。")
+                        .font(.caption)
+                        .foregroundStyle(AmberTheme.muted)
+                }
+                .padding(.vertical, 6)
+            }
+            .tint(AmberTheme.muted)
+            .foregroundStyle(AmberTheme.foreground)
+            .frame(minHeight: 44)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+
+            if let saveError {
+                Text(saveError)
+                    .font(.caption)
+                    .foregroundStyle(AmberTheme.accentRed)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+            }
+        }
+        .onSubmit {
+            saveIfEdited()
+            focusedField = nil
+        }
+        .onChange(of: focusedField) { _, field in
+            if field == nil { saveIfEdited() }
+        }
+        .onChange(of: showsAddress) { _, expanded in
+            if !expanded, focusedField == .endpoint { focusedField = nil }
+        }
+        .onDisappear(perform: saveIfEdited)
+    }
+
+    private func saveIfEdited() {
+        let saved = sharedSettings.resolvedGeminiLiveConfiguration()
+        let savedEndpoint = saved?.baseUrl ?? IOSGeminiConstants.apiKeyDefaultBaseUrl
+        let endpoint = baseUrl.nilIfBlank ?? IOSGeminiConstants.apiKeyDefaultBaseUrl
+        let input = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard endpoint != savedEndpoint || (keyWasEdited && !input.isEmpty && input != saved?.apiKey) else {
+            apiKey = saved?.apiKey ?? ""
+            keyWasEdited = false
+            saveError = nil
+            return
+        }
+
+        do {
+            try sharedSettings.saveGeminiLiveConfiguration(apiKey: keyWasEdited ? input : "", baseUrl: endpoint)
+            apiKey = input
+            baseUrl = endpoint
+            keyWasEdited = false
+            saveError = nil
+        } catch {
+            saveError = error.localizedDescription
+        }
+    }
+}
+
 // MARK: - Cloud Voice Editor Sheet
 
 private struct TTSEngineEditorSheet: View {
@@ -804,6 +1011,25 @@ private struct TTSEngineEditorSheet: View {
 }
 
 // MARK: - Human-Readable Display Helpers
+
+private extension GeminiLiveVoice {
+    var shortLabel: String {
+        rawValue
+    }
+
+    var pickerLabel: String {
+        switch self {
+        case .kore: "Kore · 沉稳清晰"
+        case .puck: "Puck · 轻快活泼"
+        case .charon: "Charon · 低沉稳重"
+        case .fenrir: "Fenrir · 温暖有力"
+        case .aoede: "Aoede · 清亮柔和"
+        case .leda: "Leda · 温和知性"
+        case .zephyr: "Zephyr · 清爽自然"
+        case .orus: "Orus · 笃定从容"
+        }
+    }
+}
 
 private extension CodexRealtimeVoice {
     var shortLabel: String {

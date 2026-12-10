@@ -192,13 +192,19 @@ enum IOSVoiceASRMode: String, Codable, CaseIterable, Identifiable, Sendable {
 enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case cascaded = "cascaded"
     case codexRealtime = "codex_realtime"
+    case geminiLive = "gemini_live"
 
     var id: String { rawValue }
+
+    var isRealtime: Bool {
+        self == .codexRealtime || self == .geminiLive
+    }
 
     var title: String {
         switch self {
         case .cascaded: "全能模式（任意模型 + 流式 TTS）"
         case .codexRealtime: "ChatGPT 极速语音"
+        case .geminiLive: "Gemini Live 实时语音"
         }
     }
 
@@ -206,6 +212,7 @@ enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendab
         switch self {
         case .cascaded: "全能"
         case .codexRealtime: "极速"
+        case .geminiLive: "Gemini"
         }
     }
 
@@ -219,7 +226,82 @@ enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendab
             #endif
         case .codexRealtime:
             "WebRTC 直连 ChatGPT 语音通道（gpt-live-1.1-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑"
+        case .geminiLive:
+            "WebSocket 直连 Gemini Live（gemini-3.8-live），双向原生低延迟实时语音，遇复杂工具异步委派给 Amber 主脑"
         }
+    }
+}
+
+/// Official Gemini Live native voices (`gemini-3.8-live`).
+enum GeminiLiveVoice: String, Codable, CaseIterable, Identifiable, Sendable {
+    case kore = "Kore"
+    case puck = "Puck"
+    case charon = "Charon"
+    case fenrir = "Fenrir"
+    case aoede = "Aoede"
+    case leda = "Leda"
+    case zephyr = "Zephyr"
+    case orus = "Orus"
+
+    static let defaultVoice: GeminiLiveVoice = .kore
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .kore: "Kore（沉稳清晰）"
+        case .puck: "Puck（轻快活泼）"
+        case .charon: "Charon（低沉稳重）"
+        case .fenrir: "Fenrir（温暖有力）"
+        case .aoede: "Aoede（清亮柔和）"
+        case .leda: "Leda（温和知性）"
+        case .zephyr: "Zephyr（清爽自然）"
+        case .orus: "Orus（笃定从容）"
+        }
+    }
+}
+
+/// Selectable Gemini Live model IDs.
+enum GeminiLiveModel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case standard = "gemini-3.8-live"
+    case extendedThinking = "gemini-3.8-live-extended-thinking"
+
+    static let defaultModel: GeminiLiveModel = .standard
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .standard: "Gemini 3.8 Live（标准低延迟）"
+        case .extendedThinking: "Gemini 3.8 Live Extended Thinking（深度思考）"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .standard: "3.8 Live"
+        case .extendedThinking: "3.8 Live 思考"
+        }
+    }
+}
+
+/// Resolved Gemini API Key & Base URL reused from the user's configured Gemini provider.
+private struct IOSGeminiLiveCredentials: Codable {
+    let apiKey: String
+    let baseUrl: String
+}
+
+struct IOSGeminiLiveConfiguration: Equatable, Sendable {
+    let providerId: String
+    let providerName: String
+    let apiKey: String
+    let baseUrl: String
+
+    var hostLabel: String {
+        if let url = URL(string: baseUrl), let host = url.host, !host.isEmpty {
+            return host == "generativelanguage.googleapis.com" ? "官方 API" : host
+        }
+        return "官方 API"
     }
 }
 
@@ -285,6 +367,8 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
     var profiles: [TtsEngineProfile] = []
     var callEngineMode: IOSVoiceCallEngineMode = .cascaded
     var codexRealtimeVoice: CodexRealtimeVoice = .cove
+    var geminiLiveVoice: GeminiLiveVoice = .kore
+    var geminiLiveModel: GeminiLiveModel = .standard
     var callInterruptMode: IOSVoiceCallInterruptMode = .auto
     var asrMode: IOSVoiceASRMode = .onDevicePreferred
     var cloudAsrBaseUrl: String = ""
@@ -299,6 +383,8 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         case profiles
         case callEngineMode
         case codexRealtimeVoice
+        case geminiLiveVoice
+        case geminiLiveModel
         case callInterruptMode
         case asrMode
         case cloudAsrBaseUrl
@@ -314,6 +400,8 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         profiles: [TtsEngineProfile] = [],
         callEngineMode: IOSVoiceCallEngineMode = .cascaded,
         codexRealtimeVoice: CodexRealtimeVoice = .cove,
+        geminiLiveVoice: GeminiLiveVoice = .kore,
+        geminiLiveModel: GeminiLiveModel = .standard,
         callInterruptMode: IOSVoiceCallInterruptMode = .auto,
         asrMode: IOSVoiceASRMode = .onDevicePreferred,
         cloudAsrBaseUrl: String = "",
@@ -327,6 +415,8 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         self.profiles = profiles
         self.callEngineMode = callEngineMode
         self.codexRealtimeVoice = codexRealtimeVoice
+        self.geminiLiveVoice = geminiLiveVoice
+        self.geminiLiveModel = geminiLiveModel
         self.callInterruptMode = callInterruptMode
         self.asrMode = asrMode
         self.cloudAsrBaseUrl = cloudAsrBaseUrl
@@ -343,6 +433,8 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         profiles = try container.decodeIfPresent([TtsEngineProfile].self, forKey: .profiles) ?? []
         callEngineMode = try container.decodeIfPresent(IOSVoiceCallEngineMode.self, forKey: .callEngineMode) ?? .cascaded
         codexRealtimeVoice = try container.decodeIfPresent(CodexRealtimeVoice.self, forKey: .codexRealtimeVoice) ?? .cove
+        geminiLiveVoice = try container.decodeIfPresent(GeminiLiveVoice.self, forKey: .geminiLiveVoice) ?? .kore
+        geminiLiveModel = try container.decodeIfPresent(GeminiLiveModel.self, forKey: .geminiLiveModel) ?? .standard
         callInterruptMode = try container.decodeIfPresent(IOSVoiceCallInterruptMode.self, forKey: .callInterruptMode) ?? .auto
         asrMode = try container.decodeIfPresent(IOSVoiceASRMode.self, forKey: .asrMode) ?? .onDevicePreferred
         cloudAsrBaseUrl = try container.decodeIfPresent(String.self, forKey: .cloudAsrBaseUrl) ?? ""
@@ -578,6 +670,63 @@ extension IOSSharedSettingsStore {
                 }
             }
             return "ChatGPT"
+        }
+        return nil
+    }
+
+    func saveGeminiLiveConfiguration(apiKey: String, baseUrl: String) throws {
+        let input = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = baseUrl.nilIfBlank ?? IOSGeminiConstants.apiKeyDefaultBaseUrl
+        guard GeminiLiveWireProtocol.webSocketURL(baseUrl: endpoint, apiKey: "") != nil else {
+            throw GeminiLiveError.invalidEndpoint
+        }
+        let existing = resolvedGeminiLiveConfiguration()
+        let key = input.isEmpty && endpoint == existing?.baseUrl ? (existing?.apiKey ?? "") : input
+        guard !key.isEmpty, key != IOSCredentialRedactor.mask else {
+            throw GeminiLiveError.missingConfiguration
+        }
+        let data = try JSONEncoder().encode(IOSGeminiLiveCredentials(apiKey: key, baseUrl: endpoint))
+        guard storeVoiceCredential(key: IOSCredentialSideTable.geminiLiveCredentials,
+                                   value: String(decoding: data, as: UTF8.self)) else {
+            throw GeminiLiveError.credentialSaveFailed
+        }
+        notifyVoiceSettingsChanged()
+    }
+
+    /// Resolves the user's configured Gemini API Key & Base URL for Gemini Live voice calls.
+    /// Reuses a Gemini chat provider when no dedicated voice credential has been saved.
+    func resolvedGeminiLiveConfiguration() -> IOSGeminiLiveConfiguration? {
+        if let raw = loadVoiceCredential(key: IOSCredentialSideTable.geminiLiveCredentials),
+           let credentials = try? JSONDecoder().decode(IOSGeminiLiveCredentials.self, from: Data(raw.utf8)),
+           !credentials.apiKey.isEmpty {
+            return IOSGeminiLiveConfiguration(
+                providerId: IOSCredentialSideTable.geminiLiveCredentials,
+                providerName: "Gemini Live",
+                apiKey: credentials.apiKey,
+                baseUrl: credentials.baseUrl
+            )
+        }
+        let googleProviders = snapshot.providers.compactMap { provider -> ProviderSetting.Google? in
+            guard let google = provider as? ProviderSetting.Google,
+                  google.authMode == GoogleAuthMode.apiKey,
+                  !google.vertexAI else { return nil }
+            return google
+        }
+        let ordered = googleProviders.sorted { lhs, rhs in
+            lhs.enabled && !rhs.enabled
+        }
+        for google in ordered {
+            let apiKey = google.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !apiKey.isEmpty, apiKey != IOSCredentialRedactor.mask else { continue }
+            let rawBase = google.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseUrl = rawBase.isEmpty ? IOSGeminiConstants.apiKeyDefaultBaseUrl : rawBase
+            let name = google.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return IOSGeminiLiveConfiguration(
+                providerId: IOSGeminiProviderResolver.providerKey(google),
+                providerName: name.isEmpty ? "Gemini" : name,
+                apiKey: apiKey,
+                baseUrl: baseUrl
+            )
         }
         return nil
     }

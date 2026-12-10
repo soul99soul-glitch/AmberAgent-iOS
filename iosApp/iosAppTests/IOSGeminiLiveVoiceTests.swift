@@ -1,0 +1,398 @@
+import Foundation
+import XCTest
+@preconcurrency import Shared
+@testable import iosApp
+
+@MainActor
+final class IOSGeminiLiveVoiceTests: XCTestCase {
+    private func makeIsolatedSettingsStore() -> IOSSharedSettingsStore {
+        let suite = "GeminiLiveVoiceTest-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        var memory: [String: String] = [:]
+        return IOSSharedSettingsStore(
+            userDefaults: defaults,
+            loadCredential: { memory[$0] },
+            storeCredential: { k, v in memory[k] = v; return true },
+            deleteCredential: { k in memory.removeValue(forKey: k); return true }
+        )
+    }
+
+    // MARK: - 1. Wire Protocol & Strict No-Deprecated-Media Compliance
+
+    func testWebSocketURLSupportsOfficialAndCustomProxyBaseURLs() throws {
+        let official = try XCTUnwrap(GeminiLiveWireProtocol.webSocketURL(
+            baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+            apiKey: "AIza-test-key"
+        ))
+        XCTAssertEqual(official.scheme, "wss")
+        XCTAssertEqual(official.host, "generativelanguage.googleapis.com")
+        XCTAssertEqual(official.path, "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+        XCTAssertEqual(URLComponents(url: official, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "key" })?.value, "AIza-test-key")
+
+        let proxy = try XCTUnwrap(GeminiLiveWireProtocol.webSocketURL(
+            baseUrl: "https://relay.example.com/gemini%2Fedge/v1beta/?key=stale&channel=voice#fragment",
+            apiKey: "proxy-key-123"
+        ))
+        XCTAssertEqual(proxy.scheme, "wss")
+        XCTAssertEqual(proxy.host, "relay.example.com")
+        let components = try XCTUnwrap(URLComponents(url: proxy, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(components.percentEncodedPath, "/gemini%2Fedge/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+        XCTAssertNil(components.fragment)
+        XCTAssertEqual(components.queryItems?.first(where: { $0.name == "channel" })?.value, "voice")
+        XCTAssertEqual(URLComponents(url: proxy, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "key" })?.value, "proxy-key-123")
+    }
+
+    func testSetupAndRealtimeMessagesUseStrictGeminiLiveProtocolWithoutDeprecatedMedia() throws {
+        XCTAssertEqual(GeminiLiveVoice.allCases.map(\.rawValue), [
+            "Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Zephyr", "Orus"
+        ])
+
+        let setupObj = GeminiLiveWireProtocol.buildSetupMessage(
+            model: GeminiLiveModel.standard.rawValue,
+            voice: .aoede,
+            instructions: "你是 Amber。",
+            resumptionHandle: "handle-abc"
+        )
+        let setup = try XCTUnwrap(setupObj["setup"] as? [String: Any])
+        XCTAssertEqual(setup["model"] as? String, "models/gemini-3.8-live")
+
+        let genConfig = try XCTUnwrap(setup["generationConfig"] as? [String: Any])
+        XCTAssertEqual(genConfig["responseModalities"] as? [String], ["AUDIO"])
+        let speechConfig = try XCTUnwrap(genConfig["speechConfig"] as? [String: Any])
+        let voiceConfig = try XCTUnwrap(speechConfig["voiceConfig"] as? [String: Any])
+        let prebuilt = try XCTUnwrap(voiceConfig["prebuiltVoiceConfig"] as? [String: Any])
+        XCTAssertEqual(prebuilt["voiceName"] as? String, "Aoede")
+
+        let resumption = try XCTUnwrap(setup["sessionResumption"] as? [String: Any])
+        XCTAssertEqual(resumption["handle"] as? String, "handle-abc")
+
+        let tools = try XCTUnwrap(setup["tools"] as? [[String: Any]])
+        let decls = try XCTUnwrap(tools.first?["functionDeclarations"] as? [[String: Any]])
+        let delegateTool = try XCTUnwrap(decls.first)
+        XCTAssertEqual(delegateTool["name"] as? String, "delegate_to_main_brain")
+        XCTAssertEqual(delegateTool["behavior"] as? String, "NON_BLOCKING")
+
+        let extended = GeminiLiveWireProtocol.buildToolResponseMessage(
+            callId: "thinking-tool", resultText: "ok", model: .extendedThinking
+        )
+        let result = try XCTUnwrap(extended["toolResponse"] as? [String: Any])
+        let responses = try XCTUnwrap(result["functionResponses"] as? [[String: Any]])
+        XCTAssertNil(responses.first?["scheduling"])
+
+        // Verify realtimeInput.audio & realtimeInput.text NEVER use deprecated `media` field
+        let audioMsg = GeminiLiveWireProtocol.buildRealtimeAudioMessage(pcm16kData: Data([0x01, 0x02, 0x03, 0x04]))
+        let rtAudio = try XCTUnwrap(audioMsg["realtimeInput"] as? [String: Any])
+        XCTAssertNil(rtAudio["media"], "Deprecated realtimeInput.media must never be emitted")
+        let audioBlob = try XCTUnwrap(rtAudio["audio"] as? [String: Any])
+        XCTAssertEqual(audioBlob["mimeType"] as? String, "audio/pcm;rate=16000")
+        XCTAssertEqual(audioBlob["data"] as? String, Data([0x01, 0x02, 0x03, 0x04]).base64EncodedString())
+
+        let textMsg = GeminiLiveWireProtocol.buildRealtimeTextMessage("帮我查明天上海天气")
+        let rtText = try XCTUnwrap(textMsg["realtimeInput"] as? [String: Any])
+        XCTAssertNil(rtText["media"])
+        XCTAssertEqual(rtText["text"] as? String, "帮我查明天上海天气")
+    }
+
+    // MARK: - 2. Non-Blocking Delegation Bridge, Barge-In & GoAway Silent Reconnect
+
+    func testTransportBridgesNonBlockingDelegationAndPerformsSilentGoAwayHandoff() async throws {
+        var createdSockets: [MockGeminiLiveSocket] = []
+        let audioEngine = MockGeminiLiveAudioEngine()
+        let delegationExecutor = MockGeminiDelegationExecutor()
+
+        let settings = makeIsolatedSettingsStore()
+        try settings.saveGeminiLiveConfiguration(apiKey: "test-key", baseUrl: "https://example.test/gemini")
+        let transport = GeminiLiveVoiceTransport(
+            configurationProvider: { settings.resolvedGeminiLiveConfiguration() },
+            delegationExecutor: delegationExecutor,
+            voice: .kore,
+            model: .standard,
+            instructions: "你是 Amber",
+            initialItems: [.init(role: .user, text: "之前聊到北京出差")],
+            webSocketFactory: {
+                let sock = MockGeminiLiveSocket()
+                sock.acknowledgeSetupImmediately = createdSockets.isEmpty
+                createdSockets.append(sock)
+                return sock
+            },
+            audioEngine: audioEngine
+        )
+
+        var assistantDeltas: [String] = []
+        var completedUserTurns: [String] = []
+        var unexpectedDisconnects: [String] = []
+        transport.attach(callbacks: VoiceCallTransportCallbacks(
+            onAssistantTextDelta: { assistantDeltas.append($0) },
+            onAssistantTurnCompleted: {},
+            onAssistantTurnFailed: { _ in },
+            onStatusChanged: { _, _ in },
+            onUserTurnCompleted: { _, text in completedUserTurns.append(text) },
+            onUnexpectedDisconnect: { reason, _ in unexpectedDisconnects.append(reason) }
+        ))
+
+        try await transport.start()
+        let firstSocket = try XCTUnwrap(createdSockets.first)
+        XCTAssertTrue(audioEngine.started)
+        XCTAssertEqual(firstSocket.connectedURL?.host, "example.test")
+        XCTAssertEqual(firstSocket.connectedHeaders["x-goog-api-key"], "test-key")
+        let setup = try XCTUnwrap(firstSocket.sentObjects.first?["setup"] as? [String: Any])
+        XCTAssertEqual((setup["historyConfig"] as? [String: Bool])?["initialHistoryInClientContent"], true)
+        let history = try XCTUnwrap(firstSocket.sentObjects.last?["clientContent"] as? [String: Any])
+        XCTAssertEqual(history["turnComplete"] as? Bool, true)
+
+        // 1. Server sends PCM 24kHz audio + outputTranscription + interrupted -> flushes audio
+        let pcm24k = Data([0x10, 0x00, 0x20, 0x00])
+        firstSocket.emitJSON([
+            "serverContent": [
+                "inputTranscription": ["text": "帮我查一下明天天气", "finished": true],
+                "outputTranscription": ["text": "好嘞，我让主脑查一下", "finished": false],
+                "modelTurn": [
+                    "parts": [
+                        [
+                            "inlineData": [
+                                "mimeType": "audio/pcm;rate=24000",
+                                "data": pcm24k.base64EncodedString()
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ])
+        XCTAssertEqual(completedUserTurns, ["帮我查一下明天天气"])
+        XCTAssertEqual(audioEngine.enqueuedPCM, [pcm24k])
+        XCTAssertEqual(assistantDeltas, ["好嘞，我让主脑查一下"])
+
+        firstSocket.emitJSON(["serverContent": ["interrupted": true]])
+        XCTAssertEqual(audioEngine.flushCount, 1)
+
+        // 2. Non-blocking toolCall -> AmberMainBrainDelegationExecutor -> toolResponse
+        delegationExecutor.nextResult = CodexRealtimeDelegationOutcome(text: "明天上海晴转多云，22度。")
+        delegationExecutor.holdNextResult = true
+        firstSocket.emitJSON([
+            "toolCall": [
+                "functionCalls": [
+                    [
+                        "id": "call-weather-1",
+                        "name": "delegate_to_main_brain",
+                        "args": ["task": "查询明天上海天气"]
+                    ]
+                ]
+            ]
+        ])
+        try await Task.sleep(nanoseconds: 50_000_000)
+        firstSocket.emitJSON(["goAway": ["timeLeft": "4s"]])
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(createdSockets.count, 1, "GoAway must wait for the in-flight tool")
+        try XCTUnwrap(delegationExecutor.heldResult).resume()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(createdSockets.count, 1, "GoAway must wait for a checkpoint after the tool response")
+        XCTAssertEqual(delegationExecutor.executedPrompts, ["查询明天上海天气"])
+        let toolRespMsg = try XCTUnwrap(firstSocket.sentObjects.last { $0["toolResponse"] != nil })
+        let toolResp = try XCTUnwrap(toolRespMsg["toolResponse"] as? [String: Any])
+        let fnResponses = try XCTUnwrap(toolResp["functionResponses"] as? [[String: Any]])
+        XCTAssertEqual(fnResponses.first?["id"] as? String, "call-weather-1")
+        XCTAssertEqual(fnResponses.first?["name"] as? String, "delegate_to_main_brain")
+        let responseBody = try XCTUnwrap(fnResponses.first?["response"] as? [String: Any])
+        XCTAssertEqual(responseBody["result"] as? String, "明天上海晴转多云，22度。")
+
+        // 3. sessionResumptionUpdate + goAway -> silent reconnect with saved handle, zero disconnect error
+        firstSocket.emitJSON([
+            "sessionResumptionUpdate": [
+                "newHandle": "resume-token-999",
+                "resumable": true
+            ]
+        ])
+        XCTAssertEqual(transport.sessionResumptionHandle, "resume-token-999")
+
+        try await Task.sleep(for: .milliseconds(170))
+        XCTAssertEqual(createdSockets.count, 2, "goAway should open a fresh replacement socket proactively")
+        let secondSocket = createdSockets[1]
+        let secondSetup = try XCTUnwrap(secondSocket.sentObjects.first?["setup"] as? [String: Any])
+        let secondResumption = try XCTUnwrap(secondSetup["sessionResumption"] as? [String: Any])
+        XCTAssertEqual(secondResumption["handle"] as? String, "resume-token-999")
+
+        let staleClose = firstSocket.onClosed
+        secondSocket.emitJSON(["setupComplete": [:]])
+        try await Task.sleep(nanoseconds: 30_000_000)
+        staleClose?("late disconnect from prior socket", true)
+        XCTAssertTrue(firstSocket.closed)
+        XCTAssertTrue(unexpectedDisconnects.isEmpty, "Silent goAway handoff must not drop the active call")
+
+        transport.stop()
+        XCTAssertFalse(audioEngine.started)
+    }
+
+    // MARK: - 3. Settings Persistence & Gemini Provider Config Reuse
+
+    func testMissingGeminiKeyFailsAtCallEntryWithConfigurationAction() async {
+        let settings = makeIsolatedSettingsStore()
+        var preferences = settings.voiceSettings
+        preferences.callEngineMode = .geminiLive
+        settings.voiceSettings = preferences
+        let viewModel = ChatViewModel(
+            settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings
+        )
+        let session = VoiceCallSession(permissionChecker: SkipPermissionPromptChecker(), postCallDigestEnabled: false)
+
+        await session.startCall(viewModel: viewModel, sharedSettings: settings)
+
+        XCTAssertEqual(session.phase, .failed)
+        XCTAssertTrue(session.requiresGeminiConfiguration)
+        XCTAssertTrue(session.errorMessage?.contains("API Key") == true)
+        session.dismissFailedState()
+        XCTAssertFalse(session.requiresGeminiConfiguration)
+    }
+
+    func testVoiceSettingsPersistGeminiLiveAndReuseConfiguredGeminiProvider() throws {
+        let store = makeIsolatedSettingsStore()
+
+        var prefs = store.voiceSettings
+        prefs.callEngineMode = .geminiLive
+        prefs.geminiLiveVoice = .zephyr
+        prefs.geminiLiveModel = .extendedThinking
+        store.voiceSettings = prefs
+
+        let reloaded = store.voiceSettings
+        XCTAssertEqual(reloaded.callEngineMode, .geminiLive)
+        XCTAssertTrue(reloaded.callEngineMode.isRealtime)
+        XCTAssertEqual(reloaded.geminiLiveVoice, .zephyr)
+        XCTAssertEqual(reloaded.geminiLiveModel, .extendedThinking)
+
+        // Add a Google API-Key provider with custom proxy Base URL and verify resolution.
+        let googleProvider = ProviderSetting.Google(
+            id: KotlinUuid.companion.random(),
+            enabled: true,
+            name: "My Gemini Proxy",
+            models: [],
+            balanceOption: BalanceOption(enabled: false, apiPath: "", resultPath: ""),
+            builtIn: false,
+            descriptionText: nil,
+            shortDescriptionText: nil,
+            apiKey: "AIza-custom-proxy-key",
+            baseUrl: "https://proxy.myhost.dev/gemini/v1beta",
+            vertexAI: false,
+            useServiceAccount: false,
+            privateKey: "",
+            serviceAccountEmail: "",
+            location: "us-central1",
+            projectId: "",
+            authMode: GoogleAuthMode.apiKey
+        )
+        _ = store.addProvider(googleProvider)
+
+        let resolved = try XCTUnwrap(store.resolvedGeminiLiveConfiguration())
+        XCTAssertEqual(resolved.providerName, "My Gemini Proxy")
+        XCTAssertEqual(resolved.apiKey, "AIza-custom-proxy-key")
+        XCTAssertEqual(resolved.baseUrl, "https://proxy.myhost.dev/gemini/v1beta")
+        XCTAssertEqual(resolved.hostLabel, "proxy.myhost.dev")
+
+        XCTAssertThrowsError(try store.saveGeminiLiveConfiguration(apiKey: "new-key", baseUrl: "invalid"))
+        XCTAssertThrowsError(try store.saveGeminiLiveConfiguration(apiKey: "", baseUrl: "https://voice.example.test"))
+        try store.saveGeminiLiveConfiguration(apiKey: " new-key ", baseUrl: "https://voice.example.test")
+        try store.saveGeminiLiveConfiguration(apiKey: "", baseUrl: "https://voice.example.test")
+        let voice = try XCTUnwrap(store.resolvedGeminiLiveConfiguration())
+        XCTAssertEqual(voice.apiKey, "new-key")
+        XCTAssertEqual(voice.baseUrl, "https://voice.example.test")
+        XCTAssertEqual((store.snapshot.providers.first { $0.name == googleProvider.name } as? ProviderSetting.Google)?.apiKey,
+                       "AIza-custom-proxy-key")
+        XCTAssertNotNil(store.loadVoiceCredential(key: IOSCredentialSideTable.geminiLiveCredentials))
+        XCTAssertFalse(store.defaults.dictionaryRepresentation().values.contains { value in
+            (value as? String)?.contains("new-key") == true
+                || (value as? Data).flatMap { String(data: $0, encoding: .utf8) }?.contains("new-key") == true
+        })
+    }
+}
+
+// MARK: - Test Doubles
+
+@MainActor
+private struct SkipPermissionPromptChecker: VoiceCallPermissionChecking {
+    func ensurePermissions(requireSpeechRecognition: Bool) async -> (granted: Bool, message: String?, needsSettings: Bool) {
+        XCTFail("Missing Gemini credentials must be handled before requesting microphone permission")
+        return (false, nil, false)
+    }
+
+    func openAppSettings() {}
+}
+
+
+@MainActor
+private final class MockGeminiLiveSocket: GeminiLiveWebSocketTransporting {
+    var onMessage: ((Data) -> Void)?
+    var onClosed: ((String, Bool) -> Void)?
+    var connectedURL: URL?
+    var connectedHeaders: [String: String] = [:]
+    var sentObjects: [[String: Any]] = []
+    var closed = false
+    var acknowledgeSetupImmediately = false
+
+    func connect(url: URL, headers: [String: String]) async throws {
+        connectedURL = url
+        connectedHeaders = headers
+    }
+
+    func send(jsonObject: [String: Any]) async throws {
+        sentObjects.append(jsonObject)
+        if acknowledgeSetupImmediately, jsonObject["setup"] != nil { emitJSON(["setupComplete": [:]]) }
+    }
+
+    func close() {
+        closed = true
+    }
+
+    func emitJSON(_ object: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        onMessage?(data)
+    }
+}
+
+@MainActor
+private final class MockGeminiLiveAudioEngine: GeminiLiveAudioEngine {
+    var onMicPCM16kChunk: ((Data, Float) -> Void)?
+    var onOutputLevelChanged: ((Float) -> Void)?
+    var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+    var onAudioInterruptionChanged: ((Bool) -> Void)?
+
+    var started = false
+    var muted = false
+    var enqueuedPCM: [Data] = []
+    var flushCount = 0
+
+    func start() throws { started = true }
+    func stop() { started = false }
+    func enqueuePCM24k(_ pcmData: Data) { enqueuedPCM.append(pcmData) }
+    func flushPlayback() { flushCount += 1 }
+    func setInputMuted(_ muted: Bool) { self.muted = muted }
+    func setRemoteVolume(_ value: Double) {}
+    func toggleSpeakerRoute() {}
+    func currentAudioRoute() -> VoiceAudioRoute { .speaker }
+}
+
+@MainActor
+private final class MockGeminiDelegationExecutor: CodexRealtimeDelegationExecuting {
+    var executedPrompts: [String] = []
+    var nextResult = CodexRealtimeDelegationOutcome(text: "ok")
+    var holdNextResult = false
+    var heldResult: CheckedContinuation<Void, Never>?
+
+    func executeDelegation(prompt: String, onStatus: @escaping @MainActor (String?) -> Void) async throws -> String {
+        executedPrompts.append(prompt)
+        return nextResult.text
+    }
+
+    func executeDelegationWithOutcome(
+        itemId: String,
+        prompt: String,
+        onStatus: @escaping @MainActor (String?) -> Void
+    ) async throws -> CodexRealtimeDelegationOutcome {
+        executedPrompts.append(prompt)
+        if holdNextResult {
+            holdNextResult = false
+            await withCheckedContinuation { heldResult = $0 }
+            heldResult = nil
+        }
+        return nextResult
+    }
+
+    func cancelActiveDelegation() {}
+}

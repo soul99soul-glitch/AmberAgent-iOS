@@ -930,6 +930,40 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 )
             }
 
+            // Deterministic short-circuit for unambiguous single-step phone control actions
+            // after the first tool batch confirms the requested effect.
+            if steps == 0, !configuration.resumesWorker, !batchResult.guardStopped, !Task.isCancelled,
+               interjections.map({ $0.revision == revision }) != false,
+               let directReply = IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+                   messages: working,
+                   batchOutputs: batchResult.outputs.map { ($0.tool, $0.parts) }
+               ) {
+                let textPart = UIMessagePart.Text(text: directReply, metadata: nil)
+                if let last = working.last, last.role == MessageRole.assistant {
+                    let updatedAssistant = UIMessage(
+                        id: last.id,
+                        role: last.role,
+                        parts: last.parts + [textPart],
+                        annotations: last.annotations,
+                        createdAt: last.createdAt,
+                        finishedAt: last.finishedAt,
+                        modelId: last.modelId,
+                        usage: last.usage,
+                        translation: last.translation
+                    )
+                    working[working.count - 1] = updatedAssistant
+                    onAssistantText?(directReply)
+                    onAssistantMessageSnapshot?(updatedAssistant)
+                }
+                onMessagesUpdated?(working)
+                return IOSAgentToolEngineResult(
+                    messages: working,
+                    stepsExecuted: steps + 1,
+                    pendingApproval: nil,
+                    hitStepLimit: false
+                )
+            }
+
             // P0-a Fix C: re-derive the request params from the run bridge's
             // CURRENT exposure after every executed batch, so a tool_search
             // hit from THIS round is declared on the NEXT round (background

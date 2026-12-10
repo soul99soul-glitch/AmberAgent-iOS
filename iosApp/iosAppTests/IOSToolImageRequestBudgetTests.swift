@@ -18,12 +18,12 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
             let tool = try XCTUnwrap(message.parts.first as? UIMessagePart.Tool)
             XCTAssertEqual(tool.toolCallId, "s\(index + 1)")
             XCTAssertEqual((tool.output.first as? UIMessagePart.Text)?.text, #"{"screenshot_observation_id":"s\#(index + 1)"}"#)
-            if index < 3 {
+            if index < 4 {
                 XCTAssertFalse(tool.output.contains { $0 is UIMessagePart.Image })
                 XCTAssertEqual((tool.output.last as? UIMessagePart.Text)?.text,
                                IOSToolImageRequestBudget.placeholderText(step: index + 1))
             } else {
-                XCTAssertTrue(tool.output.last is UIMessagePart.Image, "latest two keep their screenshot")
+                XCTAssertTrue(tool.output.last is UIMessagePart.Image, "latest one keeps its screenshot")
                 XCTAssertTrue(message === messages[index], "unchanged messages are reused as-is")
             }
         }
@@ -33,7 +33,40 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
     func testCountsToolResultsNotMessagesWhenOneAssistantHoldsManySteps() throws {
         let message = assistant((1...4).map { screenshotTool(id: "s\($0)") })
         let parts = IOSToolImageRequestBudget.apply([message])[0].parts.compactMap { $0 as? UIMessagePart.Tool }
-        XCTAssertEqual(parts.map { $0.output.contains { $0 is UIMessagePart.Image } }, [false, false, true, true])
+        XCTAssertEqual(parts.map { $0.output.contains { $0 is UIMessagePart.Image } }, [false, false, false, true])
+    }
+
+    func testLatestToolResultKeepsOnlyItsNewestFrame() throws {
+        let old = screenshotTool(id: "a", imageURL: "data:image/png;base64,AAAA")
+        let newest = screenshotTool(id: "b", imageURL: "data:image/png;base64,BBBB")
+        let combined = PromptTranscript.shared.doCopyTool(
+            tool: newest, input: newest.input, output: old.output + newest.output
+        )
+        let budgeted = IOSToolImageRequestBudget.apply([assistant([combined])])
+        let output = try XCTUnwrap(budgeted.first?.parts.first as? UIMessagePart.Tool).output
+        XCTAssertEqual(output.compactMap { ($0 as? UIMessagePart.Image)?.url }, ["data:image/png;base64,BBBB"])
+    }
+
+    func testHistoricalPhoneFramesConvertToCompactTextSummaryWithAppAndOutcome() throws {
+        let step1 = UIMessagePart.Tool(
+            toolCallId: "p1",
+            toolName: "phone_observe",
+            input: "{}",
+            output: [
+                UIMessagePart.Text(text: "app=com.tencent.xin pid=42\n[1] Button 聊天", metadata: nil),
+                UIMessagePart.Text(text: #"{"outcome":"completed"}"#, metadata: nil),
+                UIMessagePart.Image(url: "data:image/jpeg;base64,AAAA", metadata: nil),
+            ],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        let step2 = screenshotTool(id: "p2")
+        let budgeted = IOSToolImageRequestBudget.apply([assistant([step1]), assistant([step2])])
+        let omittedTool = try XCTUnwrap(budgeted[0].parts.first as? UIMessagePart.Tool)
+        let summaryText = try XCTUnwrap((omittedTool.output.last as? UIMessagePart.Text)?.text)
+        XCTAssertTrue(summaryText.contains("phone_observe(com.tencent.xin, completed)"))
+        XCTAssertTrue(budgeted[1].parts.compactMap { $0 as? UIMessagePart.Tool }.first?.output.last is UIMessagePart.Image)
     }
 
     func testUserAttachedImagesAreNeverTouched() throws {
@@ -91,8 +124,8 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
         let missing = "T:" + IOSToolImageRequestBudget.missingBlobText
         XCTAssertTrue(outputs[0].hasSuffix("T:" + IOSToolImageRequestBudget.placeholderText(step: 1)))
         XCTAssertTrue(outputs[1].hasSuffix(missing))
-        XCTAssertTrue(outputs[2].hasSuffix("I:data:image/png;base64,iVBORw0KGgo="), "missing blobs do not take a kept slot")
-        XCTAssertTrue(outputs[3].hasSuffix("I:data:image/png;base64,iVBORw0KGgo="))
+        XCTAssertTrue(outputs[2].hasSuffix("T:" + IOSToolImageRequestBudget.placeholderText(step: 3)))
+        XCTAssertTrue(outputs[3].hasSuffix("I:data:image/png;base64,iVBORw0KGgo="), "missing blobs do not take the single kept slot")
         XCTAssertTrue(outputs[4].hasSuffix(missing), "a missing blob is never sent even when it is the latest")
         XCTAssertFalse(outputs.joined().contains(Self.missingBlobURL))
 
@@ -133,8 +166,7 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
         let budgeted = IOSToolImageRequestBudget.apply(messages)
         let inner = try XCTUnwrap((budgeted[0].parts[0] as? UIMessagePart.Tool)?.output.last as? UIMessagePart.Tool)
         XCTAssertEqual((inner.output.first as? UIMessagePart.Text)?.text, IOSToolImageRequestBudget.missingBlobText)
-        // The missing blob does not occupy the window: both real screenshots stay.
-        XCTAssertTrue(budgeted[1] === messages[1])
+        // The missing blob does not occupy the 1-frame window: latest real screenshot stays.
         XCTAssertTrue(budgeted[2] === messages[2])
     }
 
@@ -215,6 +247,86 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
         XCTAssertEqual(small.pixelWidth, 300)
         XCTAssertEqual(small.pixelHeight, 600)
         XCTAssertNil(IOSPhoneScreenshotEncoder.encodeForModel(Data("not an image".utf8)))
+
+        let compact = try XCTUnwrap(IOSPhoneScreenshotEncoder.encodeCompactForPhoneControl(png))
+        XCTAssertEqual(max(compact.pixelWidth, compact.pixelHeight), IOSPhoneScreenshotEncoder.compactMaxLongEdgePixels)
+        XCTAssertLessThan(compact.data.count, encoded.data.count)
+    }
+
+    // MARK: Deterministic Single-Step Short-Circuit
+
+    func testDeterministicShortCircuitHandlesUnambiguousSingleStepAndRejectsCompoundOrFailedCalls() {
+        let userMsg: (String) -> UIMessage = { text in
+            self.message(role: MessageRole.user, [UIMessagePart.Text(text: text, metadata: nil)])
+        }
+        func receipt(_ json: String) -> [UIMessagePart] { [UIMessagePart.Text(text: json, metadata: nil)] }
+        let launchReceipt = receipt(#"{"outcome":"completed","fresh_observation_available":true,"bundle_id":"com.tencent.xin","alerts":[]}"#)
+        let homeReceipt = receipt(#"{"outcome":"completed","fresh_observation_available":true,"bundle_id":"com.apple.springboard","alerts":[]}"#)
+        let swipeReceipt = receipt(#"{"outcome":"completed","fresh_observation_available":true,"bundle_id":"com.tencent.xin","alerts":[],"verification":{"status":"satisfied"}}"#)
+
+        // 1. Open App -> short-circuits cleanly
+        let launchTool = UIMessagePart.Tool(
+            toolCallId: "t1", toolName: "phone_act",
+            input: #"{"action":"launch","bundle_id":"com.tencent.xin"}"#,
+            output: launchReceipt, approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        XCTAssertEqual(
+            IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+                messages: [userMsg("打开微信")],
+                batchOutputs: [(launchTool, launchReceipt)]
+            ),
+            "已打开微信。"
+        )
+
+        // 2. Home -> short-circuits cleanly
+        let homeTool = UIMessagePart.Tool(
+            toolCallId: "t2", toolName: "phone_system",
+            input: #"{"action":"home"}"#,
+            output: homeReceipt, approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        XCTAssertEqual(
+            IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+                messages: [userMsg("回到桌面")],
+                batchOutputs: [(homeTool, homeReceipt)]
+            ),
+            "已回到桌面。"
+        )
+
+        // 3. Single explicit swipe -> short-circuits cleanly
+        let swipeTool = UIMessagePart.Tool(
+            toolCallId: "t3", toolName: "phone_act",
+            input: #"{"action":"swipe","direction":"up"}"#,
+            output: swipeReceipt, approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        XCTAssertEqual(
+            IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+                messages: [userMsg("往上滑一下")],
+                batchOutputs: [(swipeTool, swipeReceipt)]
+            ),
+            "已向上滑动。"
+        )
+
+        // 4. Compound prompt or active alert -> must NOT short-circuit
+        XCTAssertNil(
+            IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+                messages: [userMsg("打开微信然后帮我给张三发消息")],
+                batchOutputs: [(launchTool, launchReceipt)]
+            )
+        )
+        let wrongForeground = receipt(#"{"outcome":"completed","fresh_observation_available":true,"bundle_id":"com.apple.Preferences","alerts":[]}"#)
+        XCTAssertNil(IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+            messages: [userMsg("打开微信")], batchOutputs: [(launchTool, wrongForeground)]
+        ))
+        XCTAssertNil(IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+            messages: [userMsg("往下滑一下")], batchOutputs: [(swipeTool, swipeReceipt)]
+        ))
+        let alertParts = receipt(#"{"outcome":"completed","fresh_observation_available":true,"bundle_id":"com.tencent.xin","alerts":[{"text":"允许通知？"}]}"#)
+        XCTAssertNil(
+            IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+                messages: [userMsg("打开微信")],
+                batchOutputs: [(launchTool, alertParts)]
+            )
+        )
     }
 
     // MARK: Fixtures

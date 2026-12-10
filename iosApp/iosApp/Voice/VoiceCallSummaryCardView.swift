@@ -81,7 +81,9 @@ struct VoiceCallSummaryCardView: View {
                 Divider()
                     .overlay(AmberTheme.separator.opacity(0.65))
 
-                let visiblePoints = isSummaryExpanded ? card.summaryPoints : Array(card.summaryPoints.prefix(2))
+                let visiblePoints = isSummaryExpanded
+                    ? Array(card.summaryPoints.prefix(VoiceCallPostCallExtractor.maxSummaryPoints))
+                    : Array(card.summaryPoints.prefix(2))
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(Array(visiblePoints.enumerated()), id: \.offset) { _, point in
                         HStack(alignment: .firstTextBaseline, spacing: 6) {

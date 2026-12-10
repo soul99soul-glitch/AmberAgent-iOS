@@ -425,11 +425,12 @@ final class RunnerTests: XCTestCase {
 
   func source(_ request: HTTPRequest) throws -> HTTPResponse {
     let explicitDepth = request.query["max_depth"].flatMap { Int($0) }
-    let maxDepth = max(1, explicitDepth ?? Self.defaultMaxDepth)
     let maxNodes = max(1, request.query["max_nodes"].flatMap { Int($0) } ?? Self.defaultMaxNodes)
+    let isLightweight = maxNodes <= 300 && explicitDepth == nil
+    let maxDepth = max(1, explicitDepth ?? (isLightweight ? min(24, Self.defaultMaxDepth) : Self.defaultMaxDepth))
     // An explicit depth is honoured as asked: no frontier re-rooting past it.
     let extensionCalls = request.query["extension_calls"].flatMap { Int($0) }
-      ?? (explicitDepth == nil ? Self.defaultExtensionCalls : 0)
+      ?? (explicitDepth == nil && !isLightweight ? Self.defaultExtensionCalls : 0)
     let forceXCUI = request.query["backend"] == "xcui"
     let target = foreground()
 
