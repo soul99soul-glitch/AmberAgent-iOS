@@ -203,14 +203,24 @@ struct DesktopVoiceSettingsView: View {
             HStack {
                 Text("语速")
                 Spacer(minLength: 16)
-                Text("慢")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DesktopTheme.inkTertiary)
-                Slider(value: $settings.speechRate, in: 0.2...0.6, step: 0.05)
+                let profile = activeProfile
+                if profile.provider == .system {
+                    Text("慢").foregroundStyle(.secondary)
+                    Slider(value: $settings.speechRate, in: 0.2...0.6, step: 0.05)
+                        .accessibilityLabel("系统语速")
+                        .frame(maxWidth: 220)
+                    Text("快").foregroundStyle(.secondary)
+                } else {
+                    Slider(value: Binding(
+                        get: { activeProfile.clampedSpeed },
+                        set: { settings.setTtsProfileSpeed(id: profile.id, speed: $0) }
+                    ), in: 0.5...2.0, step: 0.05)
+                    .accessibilityLabel("语速")
                     .frame(maxWidth: 220)
-                Text("快")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    Text(String(format: "%.2f×", profile.clampedSpeed))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if !voiceSettings.profiles.isEmpty {
@@ -508,11 +518,16 @@ private struct DesktopTTSEngineEditorSheet: View {
                         Text(kind.desktopShortLabel).tag(kind)
                     }
                 }
-                .onChange(of: provider) { _, next in
-                    if initialProfile == nil {
+                .onChange(of: provider) { previous, next in
+                    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmedName.isEmpty || trimmedName == previous.desktopShortLabel {
                         name = next.desktopShortLabel
+                    }
+                    if initialProfile == nil {
                         baseUrl = next.defaultBaseUrl
                         model = next.defaultModel
+                    }
+                    if voiceId == previous.defaultVoiceId {
                         voiceId = next.defaultVoiceId
                     }
                     if next != .openaiCompatible {
@@ -534,11 +549,12 @@ private struct DesktopTTSEngineEditorSheet: View {
 
                 if linkedProviderId.isEmpty {
                     TextField("接口地址", text: $baseUrl, prompt: Text(provider.defaultBaseUrl))
-                    SecureField(
+                    TextField(
                         "API Key",
                         text: $apiKeyInput,
                         prompt: Text(initialProfile != nil ? "留空保持不变" : "填写 API Key")
                     )
+                    .privacySensitive()
                 }
 
                 if provider == .minimax {
@@ -556,8 +572,18 @@ private struct DesktopTTSEngineEditorSheet: View {
                 }
 
                 HStack {
-                    TextField("音色", text: $voiceId)
-                    Menu("预设") {
+                    TextField("音色编号", text: $voiceId, prompt: Text("填写自定义编号，留空使用服务商默认音色"))
+                    if !voiceId.isEmpty {
+                        Button {
+                            voiceId = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("清空音色编号")
+                        .help("清空音色编号")
+                    }
+                    Menu("选预设") {
                         ForEach(provider.voicePresets, id: \.id) { preset in
                             Button(preset.label) { voiceId = preset.id }
                         }
@@ -588,6 +614,16 @@ private struct DesktopTTSEngineEditorSheet: View {
             }
 
             HStack {
+                if let initialProfile {
+                    Button("删除声音", role: .destructive) {
+                        if settings.deleteTtsProfile(id: initialProfile.id) {
+                            dismiss()
+                        } else {
+                            errorMessage = "暂时无法删除该声音，请稍后重试。"
+                        }
+                    }
+                    .foregroundStyle(DesktopTheme.danger)
+                }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }
                 Button("保存") { save() }
@@ -614,7 +650,7 @@ private struct DesktopTTSEngineEditorSheet: View {
             linkedChatProviderId: linkedProviderId.isEmpty ? nil : linkedProviderId,
             groupId: groupId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : groupId.trimmingCharacters(in: .whitespacesAndNewlines),
             model: model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? provider.defaultModel : model.trimmingCharacters(in: .whitespacesAndNewlines),
-            voiceId: voiceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? provider.defaultVoiceId : voiceId.trimmingCharacters(in: .whitespacesAndNewlines),
+            voiceId: voiceId.trimmingCharacters(in: .whitespacesAndNewlines),
             speed: speed,
             instructions: instructions.trimmingCharacters(in: .whitespacesAndNewlines),
             streaming: true
@@ -689,6 +725,7 @@ private extension TtsProviderKind {
 
 private extension TtsEngineProfile {
     var desktopVoiceLabel: String {
+        if voiceId.isEmpty { return "默认音色" }
         if let match = provider.voicePresets.first(where: { $0.id == voiceId }) {
             return match.label
         }

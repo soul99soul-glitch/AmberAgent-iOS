@@ -136,6 +136,14 @@ final class IOSVoiceTTSTests: XCTestCase {
         XCTAssertFalse(persistedString.contains(secretKey), "Raw TTS API key must never be persisted to UserDefaults")
         XCTAssertEqual(keychainMemory[IOSCredentialSideTable.ttsApiKey(profileId: saved.id)], secretKey)
 
+        var edited = saved
+        edited.name = "我的朗读声音"
+        edited.voiceId = ""
+        let updated = try XCTUnwrap(store.upsertTtsProfile(edited, apiKey: nil))
+        XCTAssertEqual(store.activeTtsProfile().name, edited.name)
+        XCTAssertEqual(store.activeTtsProfile().voiceId, "")
+        XCTAssertEqual(store.resolvedTtsApiKey(for: updated), secretKey)
+
         // Deleting profile cleans Keychain ref and falls back active profile to system.
         store.deleteTtsProfile(id: saved.id)
         XCTAssertNil(keychainMemory[IOSCredentialSideTable.ttsApiKey(profileId: saved.id)])

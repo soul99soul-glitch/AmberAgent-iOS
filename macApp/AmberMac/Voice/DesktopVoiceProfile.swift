@@ -70,6 +70,13 @@ extension DesktopSettings {
         voiceSettings = updated
     }
 
+    func setTtsProfileSpeed(id: String, speed: Double) {
+        guard speed.isFinite, let index = voiceSettings.profiles.firstIndex(where: { $0.id == id }) else { return }
+        let clamped = min(max(speed, 0.5), 2.0)
+        guard voiceSettings.profiles[index].speed != clamped else { return }
+        voiceSettings.profiles[index].speed = clamped
+    }
+
     /// Saves or updates a cloud TTS profile. Any non-empty `apiKey` is persisted solely
     /// in the Keychain side-table (`IOSCredentialSideTable`), never in UserDefaults.
     @discardableResult

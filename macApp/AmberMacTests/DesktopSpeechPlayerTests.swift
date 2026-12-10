@@ -71,6 +71,25 @@ import XCTest
         XCTAssertEqual(backend.requests.last?.rate, 0.6)
     }
 
+    func testSystemVoiceCallUsesReadingRateAndCompletesPlayback() throws {
+        let settings = settings()
+        let backend = Backend()
+        let player = DesktopSpeechPlayer(settings: settings, backend: backend)
+        settings.speechRate = 0.35
+        var didFinish = false
+        player.beginStreamingSession(profile: settings.activeTtsProfile(), apiKey: nil, baseUrl: "") {
+            didFinish = true
+        }
+        player.feedStreamingDelta("这是一条语音通话测试。")
+        player.finishStreamingSession()
+        let request = try XCTUnwrap(backend.requests.last)
+        XCTAssertEqual(request.rate, 0.35)
+        XCTAssertFalse(didFinish)
+        backend.complete(request.id)
+        XCTAssertTrue(didFinish)
+        XCTAssertFalse(player.isSpeaking)
+    }
+
     func testUnavailableBackendFailsVisiblyWithoutLeakingDetails() {
         let backend = Backend(); backend.fails = true
         let player = DesktopSpeechPlayer(settings: settings(), backend: backend)

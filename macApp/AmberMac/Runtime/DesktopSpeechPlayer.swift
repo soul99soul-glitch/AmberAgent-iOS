@@ -347,7 +347,9 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
         let id = UUID()
         streamingSystemSpeaking = true
         let voice = settings.speechVoiceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rate = effectiveSystemRate(multiplier: activeStreamingProfile?.clampedSpeed)
+        let rate = activeStreamingProfile?.provider == .system
+            ? settings.speechRate
+            : effectiveSystemRate(multiplier: activeStreamingProfile?.clampedSpeed)
         do {
             try backend.speak(
                 DesktopSpeechRequest(

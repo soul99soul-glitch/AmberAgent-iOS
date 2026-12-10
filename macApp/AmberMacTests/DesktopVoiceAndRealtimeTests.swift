@@ -220,13 +220,13 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
     final class StubCloudTTSSynthesizer: CloudTTSSynthesizing, @unchecked Sendable {
         private let lock = NSLock()
         private var shouldFail: Bool
-        private var seenTexts: [String] = []
+        private var seenProfiles: [TtsEngineProfile] = []
 
         init(shouldFail: Bool = false) {
             self.shouldFail = shouldFail
         }
 
-        func recordedTexts() -> [String] { lock.withLock { seenTexts } }
+        func recordedProfiles() -> [TtsEngineProfile] { lock.withLock { seenProfiles } }
 
         func synthesize(
             text: String,
@@ -235,7 +235,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             resolvedBaseUrl: String
         ) async throws -> CloudTTSAudioChunk {
             let fail = lock.withLock { () -> Bool in
-                seenTexts.append(text)
+                seenProfiles.append(profile)
                 return shouldFail
             }
             if fail {
@@ -690,23 +690,28 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         let settings = makeSettings(defaults: defaults, voiceSecrets: voiceSecrets)
 
         let profile = TtsEngineProfile(
-            id: "cloud-openai-tts",
-            name: "OpenAI 语音",
-            provider: .openaiCompatible,
-            baseUrl: "https://api.openai.com/v1",
+            id: "cloud-minimax-tts",
+            name: "MiniMax 自定义声音",
+            provider: .minimax,
+            baseUrl: TtsProviderKind.minimax.defaultBaseUrl,
             apiKeyRef: nil,
             linkedChatProviderId: nil,
             groupId: nil,
-            model: "gpt-4o-mini-tts",
-            voiceId: "coral",
+            model: TtsProviderKind.minimax.defaultModel,
+            voiceId: "custom-clone-id",
             speed: 1.0,
             instructions: "",
             streaming: true
         )
         let saved = settings.upsertTtsProfile(profile, apiKey: "sk-super-secret-tts-key", activate: true)
         XCTAssertNotNil(saved)
-        XCTAssertEqual(settings.activeTtsProfile().id, "cloud-openai-tts")
+        XCTAssertEqual(settings.activeTtsProfile().id, profile.id)
         XCTAssertEqual(settings.resolvedTtsApiKey(for: try XCTUnwrap(saved)), "sk-super-secret-tts-key")
+        settings.speechRate = 0.35
+        settings.setTtsProfileSpeed(id: profile.id, speed: 1.4)
+        XCTAssertEqual(settings.speechRate, 0.35)
+        let reopened = makeSettings(defaults: defaults, voiceSecrets: voiceSecrets)
+        XCTAssertEqual(reopened.activeTtsProfile().speed, 1.4)
 
         // Verify raw API key NEVER leaks into UserDefaults.
         let storedBlob = defaults.data(forKey: DesktopSettings.voiceSettingsDefaultsKey)
@@ -718,7 +723,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         let failingSynth = StubCloudTTSSynthesizer(shouldFail: true)
         let playbackBackend = StubPlaybackBackend()
         let cloudPlayer = StreamingAudioPlayer(synthesizer: failingSynth, backend: playbackBackend, maxPrefetch: 2)
-        let player = DesktopSpeechPlayer(settings: settings, backend: systemBackend, cloudPlayer: cloudPlayer)
+        let player = DesktopSpeechPlayer(settings: reopened, backend: systemBackend, cloudPlayer: cloudPlayer)
 
         XCTAssertTrue(player.speak(text: "你好世界。这是第二句测试。", messageID: UUID()))
         for _ in 0..<50 {
@@ -726,7 +731,9 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
 
-        XCTAssertFalse(failingSynth.recordedTexts().isEmpty)
+        let synthesized = try XCTUnwrap(failingSynth.recordedProfiles().first)
+        XCTAssertEqual(synthesized.voiceId, profile.voiceId)
+        XCTAssertEqual(synthesized.speed, 1.4)
         XCTAssertFalse(systemBackend.requests.isEmpty, "Cloud TTS error must fall back to system speech backend")
         XCTAssertNotNil(player.fallbackNotice)
     }

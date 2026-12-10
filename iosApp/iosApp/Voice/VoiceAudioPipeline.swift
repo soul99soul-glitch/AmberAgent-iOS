@@ -185,6 +185,16 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     private final class EngineState: @unchecked Sendable {
         var engine: AVAudioEngine?
         var cuePlayer: AVAudioPlayer?
+
+        func stopEngine() {
+            guard let engine else { return }
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            if engine.inputNode.isVoiceProcessingEnabled {
+                try? engine.inputNode.setVoiceProcessingEnabled(false)
+            }
+            self.engine = nil
+        }
     }
     private let engineState = EngineState()
     private var isRunning = false
@@ -281,12 +291,8 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             Self.enqueueAudioWork { [self] in
                 do {
-                    if let existingEngine = engineState.engine {
-                        existingEngine.inputNode.removeTap(onBus: 0)
-                        existingEngine.stop()
-                        try? existingEngine.inputNode.setVoiceProcessingEnabled(false)
-                        engineState.engine = nil
-                    }
+                    engineState.stopEngine()
+                    tapState.lock.withLock { tapState.hasVoiceProcessing = false }
                     #if os(iOS)
                     let session = AVAudioSession.sharedInstance()
                     try Self.configureSession(session, preferSpeaker: preferSpeakerSnapshot)
@@ -298,25 +304,15 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                     #else
                     _ = preferSpeakerSnapshot
                     #endif
-                    let audioEngine = AVAudioEngine()
-                    let inputNode = audioEngine.inputNode
-                    // Hardware AEC + noise suppression via Apple Voice Processing IO.
-                    try? inputNode.setVoiceProcessingEnabled(true)
-                    // Accessing mainMixerNode ensures voice processing output reference is wired.
-                    _ = audioEngine.mainMixerNode
-                    let format = inputNode.outputFormat(forBus: 0)
-                    guard format.sampleRate > 0, format.channelCount > 0 else {
-                        #if os(macOS)
-                        throw DesktopRuntimeError.message("未检测到可用的麦克风输入设备，请检查系统声音设置。")
-                        #else
-                        throw CocoaError(.featureUnsupported)
-                        #endif
+                    let audioEngine: AVAudioEngine
+                    do {
+                        audioEngine = try startEngine(voiceProcessing: true, generation: startGeneration)
+                    } catch {
+                        // AUVoiceIO can fail on routes that support regular microphone capture.
+                        audioEngine = try startEngine(voiceProcessing: false, generation: startGeneration)
                     }
-                    audioEngine.prepare()
-                    try audioEngine.start()
-                    installInputTap(on: inputNode, format: format, generation: startGeneration)
                     tapState.lock.withLock {
-                        tapState.hasVoiceProcessing = inputNode.isVoiceProcessingEnabled
+                        tapState.hasVoiceProcessing = audioEngine.inputNode.isVoiceProcessingEnabled
                     }
                     engineState.engine = audioEngine
                     continuation.resume()
@@ -325,6 +321,32 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 }
             }
         }
+    }
+
+    private nonisolated func startEngine(voiceProcessing: Bool, generation: Int) throws -> AVAudioEngine {
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        try inputNode.setVoiceProcessingEnabled(voiceProcessing)
+        // Connect the output reference before installing the input tap.
+        _ = engine.mainMixerNode
+        let format = inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            #if os(macOS)
+            throw DesktopRuntimeError.message("未检测到可用的麦克风输入设备，请检查系统声音设置。")
+            #else
+            throw CocoaError(.featureUnsupported)
+            #endif
+        }
+        installInputTap(on: inputNode, format: format, generation: generation)
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            engine.stop()
+            throw error
+        }
+        return engine
     }
 
     func stop() {
@@ -336,17 +358,13 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         configRecoveryTask = nil
         removeObservers()
         let engineState = engineState
+        tapState.lock.withLock { tapState.hasVoiceProcessing = false }
         onInputLevelChanged?(0)
 
         Self.enqueueAudioWork {
             engineState.cuePlayer?.stop()
             engineState.cuePlayer = nil
-            if let existingEngine = engineState.engine {
-                existingEngine.inputNode.removeTap(onBus: 0)
-                existingEngine.stop()
-                try? existingEngine.inputNode.setVoiceProcessingEnabled(false)
-                engineState.engine = nil
-            }
+            engineState.stopEngine()
             #if os(iOS)
             try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(false)
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -581,16 +599,12 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
 
     private func pauseEngineForInterruption() {
         let engineState = engineState
+        tapState.lock.withLock { tapState.hasVoiceProcessing = false }
         onInputLevelChanged?(0)
         Self.enqueueAudioWork {
             engineState.cuePlayer?.stop()
             engineState.cuePlayer = nil
-            if let existingEngine = engineState.engine {
-                existingEngine.inputNode.removeTap(onBus: 0)
-                existingEngine.stop()
-                try? existingEngine.inputNode.setVoiceProcessingEnabled(false)
-                engineState.engine = nil
-            }
+            engineState.stopEngine()
         }
     }
 

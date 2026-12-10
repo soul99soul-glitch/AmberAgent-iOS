@@ -834,20 +834,24 @@ private struct TTSEngineEditorSheet: View {
                             Text(kind.shortLabel).tag(kind)
                         }
                     }
-                    .onChange(of: provider) { _, newValue in
+                    .onChange(of: provider) { previous, newValue in
                         if newValue != .openaiCompatible {
                             linkedChatProviderId = nil
                         }
-                        if initialProfile == nil {
+                        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmedName.isEmpty || trimmedName == previous.shortLabel {
                             name = newValue.shortLabel
+                        }
+                        if initialProfile == nil {
                             baseUrl = newValue.defaultBaseUrl
                             model = newValue.defaultModel
+                        }
+                        if voiceId == previous.defaultVoiceId {
                             voiceId = newValue.defaultVoiceId
                         }
                     }
 
-                    TextField("名称", text: $name)
-                        .autocorrectionDisabled()
+                    editableField("名称", text: $name, prompt: "给这个声音起个名字", capitalization: .sentences)
                 }
 
                 if provider == .openaiCompatible && !openAIChatProviders.isEmpty {
@@ -878,16 +882,13 @@ private struct TTSEngineEditorSheet: View {
 
                 Section("服务配置") {
                     if linkedChatProviderId == nil {
-                        TextField("接口地址", text: $baseUrl)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        SecureField(
-                            hasExistingStoredKey ? "已保存密钥（留空保持不变）" : "填写 API Key",
-                            text: $apiKeyInput
+                        editableField("接口地址", text: $baseUrl, prompt: provider.defaultBaseUrl, keyboard: .URL)
+                        editableField(
+                            "API Key",
+                            text: $apiKeyInput,
+                            prompt: hasExistingStoredKey ? "已保存密钥，留空保持不变" : "填写 API Key"
                         )
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                        .privacySensitive()
                     } else {
                         LabeledContent("接口地址", value: openAIChatProviders.first { $0.id == linkedChatProviderId }?.baseUrl ?? baseUrl)
                         Text("将使用所选聊天服务的地址和密钥")
@@ -896,36 +897,28 @@ private struct TTSEngineEditorSheet: View {
                     }
 
                     if provider == .minimax {
-                        TextField("Group ID（可选）", text: $groupId)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                        editableField("Group ID（可选）", text: $groupId)
                     }
                 }
 
                 Section("音色与语速") {
-                    Picker("模型", selection: $model) {
-                        ForEach(provider.modelPresets, id: \.self) { preset in
-                            Text(preset).tag(preset)
+                    editableField("模型", text: $model, prompt: provider.defaultModel) {
+                        Menu("选预设") {
+                            ForEach(provider.modelPresets, id: \.self) { preset in
+                                Button(preset) { model = preset }
+                            }
                         }
-                        if !provider.modelPresets.contains(model) && !model.isEmpty {
-                            Text(model).tag(model)
-                        }
+                        .accessibilityLabel("选择模型预设")
                     }
-                    TextField("自定义模型", text: $model)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
 
-                    Picker("音色", selection: $voiceId) {
-                        ForEach(provider.voicePresets, id: \.id) { preset in
-                            Text(preset.label).tag(preset.id)
+                    editableField("音色编号", text: $voiceId, prompt: "填写自定义编号，留空用默认音色") {
+                        Menu("选预设") {
+                            ForEach(provider.voicePresets, id: \.id) { preset in
+                                Button(preset.label) { voiceId = preset.id }
+                            }
                         }
-                        if !provider.voicePresets.contains(where: { $0.id == voiceId }) && !voiceId.isEmpty {
-                            Text(voiceId).tag(voiceId)
-                        }
+                        .accessibilityLabel("选择音色预设")
                     }
-                    TextField("自定义音色编号", text: $voiceId)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
 
                     HStack {
                         Text("语速")
@@ -937,9 +930,10 @@ private struct TTSEngineEditorSheet: View {
                     Slider(value: $speed, in: 0.5...2.0, step: 0.05)
 
                     if provider == .openaiCompatible || provider == .minimax {
-                        TextField(
+                        editableField(
                             provider == .minimax ? "情绪风格（可选）" : "语气风格（可选）",
-                            text: $instructions
+                            text: $instructions,
+                            capitalization: .sentences
                         )
                     }
                 }
@@ -949,6 +943,17 @@ private struct TTSEngineEditorSheet: View {
                         Text(validationMessage)
                             .font(.footnote)
                             .foregroundStyle(AmberTheme.accentRed)
+                    }
+                }
+                if let initialProfile {
+                    Section {
+                        Button("删除声音", role: .destructive) {
+                            if sharedSettings.deleteTtsProfile(id: initialProfile.id) {
+                                dismiss()
+                            } else {
+                                validationMessage = "暂时无法删除该声音，请稍后重试。"
+                            }
+                        }
                     }
                 }
             }
@@ -963,6 +968,44 @@ private struct TTSEngineEditorSheet: View {
                         saveProfile()
                     }
                     .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private func editableField<Accessory: View>(
+        _ title: String,
+        text: Binding<String>,
+        prompt: String = "",
+        keyboard: UIKeyboardType = .default,
+        capitalization: TextInputAutocapitalization = .never,
+        @ViewBuilder accessory: () -> Accessory = { EmptyView() }
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Spacer()
+                accessory()
+            }
+            HStack {
+                TextField(title, text: text, prompt: Text(prompt))
+                    .keyboardType(keyboard)
+                    .textInputAutocapitalization(capitalization)
+                    .autocorrectionDisabled()
+                if !text.wrappedValue.isEmpty {
+                    Button {
+                        text.wrappedValue = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("清空\(title)")
                 }
             }
         }
@@ -997,7 +1040,7 @@ private struct TTSEngineEditorSheet: View {
             linkedChatProviderId: linkedChatProviderId,
             groupId: groupId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : groupId.trimmingCharacters(in: .whitespacesAndNewlines),
             model: trimmedModel.isEmpty ? provider.defaultModel : trimmedModel,
-            voiceId: trimmedVoice.isEmpty ? provider.defaultVoiceId : trimmedVoice,
+            voiceId: trimmedVoice,
             speed: speed,
             instructions: instructions.trimmingCharacters(in: .whitespacesAndNewlines),
             streaming: true
@@ -1092,6 +1135,7 @@ private extension TtsProviderKind {
 
 private extension TtsEngineProfile {
     var voiceDisplayLabel: String {
+        if voiceId.isEmpty { return "默认音色" }
         if let match = provider.voicePresets.first(where: { $0.id == voiceId }) {
             return match.label
         }
