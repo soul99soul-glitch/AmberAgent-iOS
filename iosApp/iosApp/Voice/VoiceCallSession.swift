@@ -858,16 +858,15 @@ final class VoiceCallSession {
 
         var effectiveASRMode = asrMode
         var startupASRFallbackNotice: String? = nil
-        if !resolvedTransport.handlesFullDuplexAudio,
-           effectiveASRMode == .geminiTranscribeLive,
-           customASRFactory == nil {
-            if let config = sharedSettings.resolvedGeminiLiveConfiguration(),
-               GeminiTranscribeWireProtocol.webSocketURL(baseUrl: config.baseUrl, apiKey: config.apiKey) != nil {
-                effectiveASRMode = .geminiTranscribeLive
+        if !resolvedTransport.handlesFullDuplexAudio, effectiveASRMode == .geminiTranscribeLive {
+            if let config = sharedSettings.resolvedGeminiLiveConfiguration() {
+                if GeminiTranscribeWireProtocol.webSocketURL(baseUrl: config.baseUrl, apiKey: config.apiKey) == nil {
+                    startupASRFallbackNotice = GeminiTranscribeWireProtocol.unsupportedEndpointNotice
+                }
             } else {
-                effectiveASRMode = .onDevicePreferred
                 startupASRFallbackNotice = GeminiTranscribeWireProtocol.missingKeyNotice
             }
+            if startupASRFallbackNotice != nil { effectiveASRMode = .onDevicePreferred }
         }
 
         let requiresSpeechPermission = !resolvedTransport.handlesFullDuplexAudio && effectiveASRMode == .onDevicePreferred
@@ -947,7 +946,9 @@ final class VoiceCallSession {
         }
 
         // Setup ASR track for cascaded mode.
-        let resolvedASR = makeASRService(mode: effectiveASRMode, sharedSettings: sharedSettings)
+        let resolvedASR = startupASRFallbackNotice == nil
+            ? makeASRService(mode: effectiveASRMode, sharedSettings: sharedSettings)
+            : makeSystemASRAfterGeminiFailure()
         asrService = resolvedASR
         teardownHandle?.asrService = resolvedASR
         wireASRCallbacks()
@@ -975,6 +976,7 @@ final class VoiceCallSession {
         startDurationTimer()
         startInteractionMonitor(generation: generation)
         enterListeningState()
+        guard isActive else { return }
         if let startupASRFallbackNotice {
             showTransientFallbackNotice(startupASRFallbackNotice)
         }
@@ -2744,20 +2746,11 @@ final class VoiceCallSession {
             let perm = await self.permissionChecker.ensurePermissions(requireSpeechRecognition: true)
             guard self.callGeneration == generation, self.isActive else { return }
             guard perm.granted else {
-                let shouldAppendSummary = self.turnCount > 0
-                self.cleanupRuntimeState(
-                    appendTimelineSummary: shouldAppendSummary,
-                    durationSeconds: self.elapsedSeconds,
-                    turns: self.turnCount
-                )
-                self.failInline(
-                    message: GeminiTranscribeWireProtocol.systemUnavailableNotice,
-                    requiresSettings: perm.needsSettings
-                )
+                self.failSystemASRAfterGeminiFailure(requiresSettings: perm.needsSettings)
                 return
             }
 
-            let fallbackASR = self.customASRFactory?(.onDevicePreferred) ?? AppleStreamingASRService()
+            let fallbackASR = self.makeSystemASRAfterGeminiFailure()
             self.asrService = fallbackASR
             self.teardownHandle?.asrService = fallbackASR
             self.wireASRCallbacks()
@@ -2772,6 +2765,20 @@ final class VoiceCallSession {
                 }
             }
         }
+    }
+
+    private func makeSystemASRAfterGeminiFailure() -> any VoiceASRServiceProtocol {
+        if let customASRFactory { return customASRFactory(.onDevicePreferred) }
+        let systemASR = AppleStreamingASRService()
+        systemASR.onUnavailable = { [weak self] in
+            self?.failSystemASRAfterGeminiFailure(requiresSettings: false)
+        }
+        return systemASR
+    }
+
+    private func failSystemASRAfterGeminiFailure(requiresSettings: Bool) {
+        cleanupRuntimeState(appendTimelineSummary: turnCount > 0, durationSeconds: elapsedSeconds, turns: turnCount)
+        failInline(message: GeminiTranscribeWireProtocol.systemUnavailableNotice, requiresSettings: requiresSettings)
     }
 
     private func startDurationTimer() {

@@ -434,7 +434,12 @@ final class URLSessionGeminiLiveWebSocketClient: NSObject, GeminiLiveWebSocketTr
         guard let text = String(data: data, encoding: .utf8) else {
             throw GeminiLiveError.setupFailed("无法编码 Gemini Live 请求")
         }
-        try await task.send(.string(text))
+        do {
+            try await task.send(.string(text))
+        } catch {
+            // The setup send can fail before the receive loop reports the failed upgrade.
+            throw socketFailure(error, task: task)
+        }
     }
 
     func close() {
@@ -465,28 +470,27 @@ final class URLSessionGeminiLiveWebSocketClient: NSObject, GeminiLiveWebSocketTr
                 }
             } catch {
                 guard !isClosed, self.task === task else { return }
-                let closeCode = task.closeCode
-                let httpStatus = (task.response as? HTTPURLResponse)?.statusCode
-                let reasonData = task.closeReason
-                let reasonText = reasonData.flatMap { String(data: $0, encoding: .utf8) }?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let unrecoverableHTTP = httpStatus.map { [400, 401, 403, 404].contains($0) } ?? false
-                let recoverable = closeCode != .policyViolation && !unrecoverableHTTP && !Self.isAuthError(error)
-                var parts: [String] = []
-                if let httpStatus, httpStatus >= 400 {
-                    parts.append("HTTP \(httpStatus)")
-                }
-                if closeCode != .invalid, closeCode != .normalClosure {
-                    parts.append("WS \(closeCode.rawValue)")
-                }
-                let rawDetail = (reasonText?.isEmpty == false) ? reasonText! : error.localizedDescription
-                parts.append(rawDetail)
-                let detail = Self.redactSecrets(in: parts.joined(separator: " · "), apiKey: redactedApiKey)
+                let failure = socketFailure(error, task: task)
                 isClosed = true
-                onClosed?(detail, recoverable)
+                onClosed?(failure.localizedDescription, failure.isRecoverable)
                 return
             }
         }
+    }
+
+    private func socketFailure(_ error: Error, task: URLSessionWebSocketTask) -> GeminiLiveError {
+        let closeCode = task.closeCode
+        let httpStatus = (task.response as? HTTPURLResponse)?.statusCode
+        let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) }?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let unrecoverableHTTP = httpStatus.map { [400, 401, 403, 404].contains($0) } ?? false
+        let recoverable = closeCode != .policyViolation && !unrecoverableHTTP && !Self.isAuthError(error)
+        var parts: [String] = []
+        if let httpStatus, httpStatus >= 400 { parts.append("HTTP \(httpStatus)") }
+        if closeCode != .invalid, closeCode != .normalClosure { parts.append("WS \(closeCode.rawValue)") }
+        parts.append(reason.flatMap { $0.isEmpty ? nil : $0 } ?? error.localizedDescription)
+        let detail = Self.redactSecrets(in: parts.joined(separator: " · "), apiKey: redactedApiKey)
+        return .connectionClosed(detail, recoverable: recoverable)
     }
 
     private static func isAuthError(_ error: Error) -> Bool {

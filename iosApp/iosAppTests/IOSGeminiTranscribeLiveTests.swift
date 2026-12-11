@@ -41,6 +41,24 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         )
     }
 
+    private func makeService(
+        timing: GeminiTranscribeLiveASRService.TimingConfig,
+        webSocketFactory: @escaping @MainActor () -> MockTranscribeWebSocket
+    ) -> GeminiTranscribeLiveASRService {
+        GeminiTranscribeLiveASRService(
+            configurationProvider: {
+                IOSGeminiLiveConfiguration(
+                    providerId: IOSCredentialSideTable.geminiLiveCredentials,
+                    providerName: "Gemini Live",
+                    apiKey: "test-key",
+                    baseUrl: GeminiLiveWireProtocol.defaultApiKeyBaseUrl
+                )
+            },
+            webSocketFactory: webSocketFactory,
+            timing: timing
+        )
+    }
+
     private func makePCMBuffer(
         commonFormat: AVAudioCommonFormat,
         sampleRate: Double,
@@ -329,7 +347,110 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         XCTAssertEqual(full[0].count, 3_200)
     }
 
+    func testResamplerInterpolatesAcross44100HzTapBoundaries() throws {
+        let values: [Float] = [0, 0, -0.5, 0.5, 0, 0, 0, 0, 0]
+        func buffer(_ samples: ArraySlice<Float>) throws -> AVAudioPCMBuffer {
+            let buffer = try makePCMBuffer(commonFormat: .pcmFormatFloat32, sampleRate: 44_100, frameCount: samples.count)
+            let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+            for (index, sample) in samples.enumerated() { channel[index] = sample }
+            return buffer
+        }
+        var continuous = GeminiTranscribePCM16kChunker()
+        let expected = continuous.convertToPCM16k(try buffer(values[...]))
+        var split = GeminiTranscribePCM16kChunker()
+        var actual = split.convertToPCM16k(try buffer(values.prefix(3)))
+        actual.append(split.convertToPCM16k(try buffer(values.dropFirst(3))))
+        XCTAssertEqual(actual, expected)
+    }
+
     // MARK: - 4. Hybrid VAD Zero Double-Commit, PTT Accumulation, Echo Gate & 300ms Barge-In Pre-Roll
+
+    func testReleaseBeforeSetupFlushesAllAudioInOrderThenEndsStream() async throws {
+        let socket = MockTranscribeWebSocket()
+        let service = makeService(timing: makeFastTiming(setupTimeoutSeconds: 1)) { socket }
+        defer { service.teardown() }
+        var finals: [String] = []
+        var errors: [String] = []
+        service.onFinalTranscript = { finals.append($0) }
+        service.onError = { errors.append($0) }
+        service.setPushToTalkMode(true)
+        service.startListening(languageCode: "zh-CN")
+        let audio = try makePCMBuffer(commonFormat: .pcmFormatInt16, sampleRate: 16_000, frameCount: 2_000)
+        service.appendAudioBuffer(audio)
+        service.commitNow()
+        XCTAssertTrue(errors.isEmpty)
+        XCTAssertFalse(socket.didSendAudioStreamEnd)
+
+        try await Task.sleep(for: .milliseconds(20))
+        socket.audioSendDelay = .milliseconds(20)
+        socket.emitJSON(["setupComplete": [:]])
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(socket.sentAudioBytes, 4_000)
+        XCTAssertEqual(socket.sentMessages.count, 4)
+        XCTAssertEqual((socket.sentMessages.last?["realtimeInput"] as? [String: Any])?["audioStreamEnd"] as? Bool, true)
+
+        socket.emitJSON(["serverContent": ["inputTranscription": ["text": "第一轮"]]])
+        XCTAssertEqual(finals, ["第一轮"])
+    }
+
+    func testHybridVADWaitsForLocalSilenceAndKeepsPartialThroughEmptyFinal() async throws {
+        let socket = MockTranscribeWebSocket()
+        let service = makeService(timing: makeFastTiming(silenceSeconds: 0.02)) { socket }
+        defer { service.teardown() }
+        var finals: [String] = []
+        service.onFinalTranscript = { finals.append($0) }
+        service.startListening(languageCode: "zh-CN")
+        try await Task.sleep(for: .milliseconds(10))
+        socket.emitJSON(["setupComplete": [:]])
+        service.notifySpeechActivity(true)
+        socket.emitJSON(["serverContent": ["interimInputTranscription": ["text": "还在讲话"]]])
+        try await Task.sleep(for: .milliseconds(45))
+        XCTAssertFalse(socket.didSendAudioStreamEnd)
+        service.notifySpeechActivity(false)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(socket.didSendAudioStreamEnd)
+        socket.emitJSON(["serverContent": ["inputTranscription": [:], "turnComplete": true]])
+        XCTAssertTrue(finals.isEmpty)
+        try await Task.sleep(for: .milliseconds(90))
+        XCTAssertEqual(finals, ["还在讲话"])
+    }
+
+    func testGoAwayInSameFrameDoesNotDiscardFinalOrAnExistingHandle() async throws {
+        let first = MockTranscribeWebSocket()
+        let next = MockTranscribeWebSocket()
+        var sockets = [first, next]
+        let service = makeService(timing: makeFastTiming()) { sockets.removeFirst() }
+        defer { service.teardown() }
+        var finals: [String] = []
+        service.onFinalTranscript = { finals.append($0) }
+        service.startListening(languageCode: "zh-CN")
+        try await Task.sleep(for: .milliseconds(10))
+        first.emitJSON(["setupComplete": [:], "sessionResumptionUpdate": ["newHandle": "previous-handle"]])
+        first.emitJSON([
+            "sessionResumptionUpdate": [:],
+            "goAway": ["timeLeft": "10s"],
+            "serverContent": ["inputTranscription": ["text": "最后一句"]]
+        ])
+        XCTAssertFalse(first.closed)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(finals, ["最后一句"])
+        XCTAssertTrue(first.closed)
+        let setup = next.sentMessages.first?["setup"] as? [String: Any]
+        XCTAssertEqual((setup?["sessionResumption"] as? [String: Any])?["handle"] as? String, "previous-handle")
+    }
+
+    func testSetupSendHTTP404ImmediatelyFallsBackToSystem() async throws {
+        let socket = MockTranscribeWebSocket()
+        socket.sendError = .connectionClosed("HTTP 404 · The server rejected the upgrade", recoverable: false)
+        let service = makeService(timing: makeFastTiming()) { socket }
+        defer { service.teardown() }
+        var notices: [String] = []
+        service.onFallbackToSystemRequested = { notices.append($0) }
+        service.startListening(languageCode: "zh-CN")
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(notices, [GeminiTranscribeWireProtocol.unsupportedEndpointNotice])
+        XCTAssertTrue(socket.closed)
+    }
 
     func testHybridVADZeroDoubleCommitPTTAccumulationAndSpeakingPreRollGate() async throws {
         var sockets: [MockTranscribeWebSocket] = []
@@ -360,7 +481,7 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         // Start & complete setup
         service.startListening(languageCode: "zh-CN")
         try await Task.sleep(for: .milliseconds(20))
-        let sock = try XCTUnwrap(sockets.first)
+        var sock = try XCTUnwrap(sockets.first)
         sock.emitJSON(["setupComplete": [:]])
 
         // 4A. Path 2 (client silence -> sends audioStreamEnd -> server replies with inputTranscription + turnComplete -> commits ONCE)
@@ -388,9 +509,14 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         XCTAssertEqual(finals.count, 2, "Late server response after fallback commit must never double-commit")
 
         // 4C. PTT mode accumulates multiple inputTranscription segments until commitNow()
-        sock.resetSentLog()
+        let abandonedSocket = sock
         service.setPushToTalkMode(true)
         service.startListening(languageCode: "zh-CN")
+        sock = try XCTUnwrap(sockets.last)
+        XCTAssertTrue(abandonedSocket.closed)
+        XCTAssertFalse(sock === abandonedSocket)
+        abandonedSocket.emitJSON(["serverContent": ["inputTranscription": ["text": "下一轮开始后收到的旧定稿"]]])
+        sock.emitJSON(["setupComplete": [:]])
         sock.emitJSON(["serverContent": ["inputTranscription": ["text": "第一句"]]])
         try await Task.sleep(for: .milliseconds(70))
         XCTAssertEqual(finals.count, 2, "PTT must NOT commit early on server segment finalization")
@@ -423,8 +549,10 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         // Trigger barge-in -> flushes exact 300ms pre-roll (9,600 bytes) + subsequent live audio
         service.notifyBargeInDetected()
         service.appendAudioBuffer(chunk100ms) // +100ms (3,200 B)
-        try await Task.sleep(for: .milliseconds(30))
+        sock.emitJSON(["serverContent": ["interimInputTranscription": ["text": "我想打断一下"]]])
+        try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(sock.sentAudioBytes, 9_600 + 3_200)
+        XCTAssertFalse(sock.didSendAudioStreamEnd)
 
         service.teardown()
     }
@@ -501,6 +629,10 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
             permissionChecker: missingKeyPerm,
             audioPipeline: StubTranscribePipeline(),
             ttsPlayer: IOSTTSPlayer(),
+            asrFactory: { mode in
+                XCTAssertEqual(mode, .onDevicePreferred)
+                return StubFallbackCapableASR()
+            },
             transportFactory: { StubTranscribeTransport() },
             postCallDigestEnabled: false
         )
@@ -541,6 +673,16 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         XCTAssertEqual(validKeyPerm.requestedRequireSpeechRecognition, [false, true])
         XCTAssertEqual(capturedModes, [.geminiTranscribeLive, .onDevicePreferred])
         XCTAssertEqual(validKeySession.fallbackNotice, GeminiTranscribeWireProtocol.invalidKeyNotice)
+        validKeySession.endCall()
+
+        firstASR = nil
+        await validKeySession.startCall(viewModel: vm, sharedSettings: store)
+        validKeyPerm.granted = false
+        firstASR?.onFallbackToSystemRequested?(GeminiTranscribeWireProtocol.networkFallbackNotice)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(validKeySession.phase, .failed)
+        XCTAssertEqual(validKeySession.errorMessage, GeminiTranscribeWireProtocol.systemUnavailableNotice)
+        XCTAssertTrue(validKeySession.requiresSettingsRedirect)
         validKeySession.endCall()
 
         // Case D: Direct service 401 & 3x network drop error classification
@@ -600,6 +742,8 @@ private final class MockTranscribeWebSocket: GeminiLiveWebSocketTransporting {
     private(set) var connectedHeaders: [String: String] = [:]
     private(set) var sentMessages: [[String: Any]] = []
     private(set) var closed = false
+    var audioSendDelay: Duration?
+    var sendError: GeminiLiveError?
 
     var didSendAudioStreamEnd: Bool {
         sentMessages.contains { (($0["realtimeInput"] as? [String: Any])?["audioStreamEnd"] as? Bool) == true }
@@ -628,6 +772,10 @@ private final class MockTranscribeWebSocket: GeminiLiveWebSocketTransporting {
     }
 
     func send(jsonObject: [String: Any]) async throws {
+        if let sendError { throw sendError }
+        if let audioSendDelay, (jsonObject["realtimeInput"] as? [String: Any])?["audio"] != nil {
+            try await Task.sleep(for: audioSendDelay)
+        }
         sentMessages.append(jsonObject)
     }
 

@@ -1428,6 +1428,10 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             permissionChecker: missingPerm,
             audioPipeline: StubAudioPipeline(),
             speechPlayer: DesktopSpeechPlayer(settings: settings, backend: StubSpeechBackend()),
+            asrFactory: { mode in
+                XCTAssertEqual(mode, .onDevicePreferred)
+                return FallbackSpyASR()
+            },
             transportFactory: { StubCascadedTransport() },
             sleepPreventer: DesktopNoopSleepPreventer()
         )
@@ -1475,6 +1479,15 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         createdASRs[1].onFinalTranscript?("切回系统识别后的第一句")
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(transport.submittedTexts, ["切回系统识别后的第一句"])
+        validSession.endCall()
+
+        await validSession.startCall(workspace: workspace)
+        validPerm.granted = false
+        createdASRs.last?.onFallbackToSystemRequested?(GeminiTranscribeWireProtocol.networkFallbackNotice)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(validSession.phase, .failed)
+        XCTAssertEqual(validSession.errorMessage, GeminiTranscribeWireProtocol.systemUnavailableNotice)
+        XCTAssertTrue(validSession.requiresSettingsRedirect)
         validSession.endCall()
     }
 

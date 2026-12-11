@@ -248,7 +248,7 @@ enum GeminiTranscribeWireProtocol {
             let rawHandle = string(in: resumption, keys: ["newHandle", "new_handle"])?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let handle = (rawHandle?.isEmpty == false) ? rawHandle : nil
-            let resumable = (resumption["resumable"] as? Bool) ?? (handle != nil)
+            let resumable = (resumption["resumable"] as? Bool) ?? true
             events.append(.sessionResumptionUpdate(handle: handle, resumable: resumable))
         }
 
@@ -360,6 +360,7 @@ struct GeminiTranscribePCM16kChunker: Sendable {
     private var pendingBytes = Data()
     private var sourceSampleRate: Double = 0
     private var nextSourceFrame: Double = 0
+    private var previousSourceSample: Float = 0
 
     init(chunkDurationMs: Int = 100) {
         let clampedMs = min(max(chunkDurationMs, 40), 200)
@@ -370,6 +371,7 @@ struct GeminiTranscribePCM16kChunker: Sendable {
         pendingBytes.removeAll(keepingCapacity: true)
         sourceSampleRate = 0
         nextSourceFrame = 0
+        previousSourceSample = 0
     }
 
     /// Converts an incoming hardware buffer (Float32 / Int16 / Int32, interleaved or non-interleaved)
@@ -382,6 +384,7 @@ struct GeminiTranscribePCM16kChunker: Sendable {
         if sourceSampleRate != srcRate {
             sourceSampleRate = srcRate
             nextSourceFrame = 0
+            previousSourceSample = 0
         }
 
         let isInterleaved = buffer.format.isInterleaved
@@ -454,11 +457,12 @@ struct GeminiTranscribePCM16kChunker: Sendable {
     ) {
         let countDouble = Double(frameCount)
         while nextSourceFrame < countDouble {
-            let lowerIndex = Int(nextSourceFrame)
-            let upperIndex = min(lowerIndex + 1, frameCount - 1)
+            let lowerIndex = Int(nextSourceFrame.rounded(.down))
             let frac = Float(nextSourceFrame - Double(lowerIndex))
-            let s0 = sampleAt(lowerIndex)
-            let s1 = sampleAt(upperIndex)
+            // A fractional position at the end of the tap needs the first sample of the next tap.
+            if lowerIndex == frameCount - 1 && frac > 0 { break }
+            let s0 = lowerIndex < 0 ? previousSourceSample : sampleAt(lowerIndex)
+            let s1 = frac == 0 ? s0 : sampleAt(lowerIndex + 1)
             let interpolated = s0 + (s1 - s0) * frac
             let clamped = max(-1.0 as Float, min(1.0 as Float, interpolated))
             let scaled = clamped >= 0 ? clamped * 32767.0 : clamped * 32768.0
@@ -467,10 +471,8 @@ struct GeminiTranscribePCM16kChunker: Sendable {
             withUnsafeBytes(of: &le) { output.append(contentsOf: $0) }
             nextSourceFrame += ratio
         }
+        previousSourceSample = sampleAt(frameCount - 1)
         nextSourceFrame -= countDouble
-        if nextSourceFrame < 0 {
-            nextSourceFrame = 0
-        }
     }
 }
 
@@ -552,6 +554,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
 
     // WebSocket connection state (kept warm across turns within a call)
     private var webSocket: (any GeminiLiveWebSocketTransporting)?
+    private var outboundTask: Task<Void, Never>?
     private var connectionGeneration = 0
     private var isConnecting = false
     private var isSetupComplete = false
@@ -579,6 +582,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
     private var isSpeakingGated = false
     private var awaitingServerFinal = false
     private var isStoppingForCommit = false
+    private var hasOpenAudioStream = false
     private var utteranceToken = 0
     private var accumulatedFinal = ""
     private var interimText = ""
@@ -631,13 +635,13 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
 
         if rolloverPending || isConnectionPastMaxAge {
             performSilentRollover()
-        } else if !isSetupComplete && !isConnecting {
+        } else if !isSetupComplete && !isConnecting && reconnectTask == nil {
             connectSocket(useResumptionHandle: latestResumptionHandle != nil)
         }
     }
 
     func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard !isTornDown, !didTriggerFallback, isListening, !isStoppingForCommit else { return }
+        guard !isTornDown, !didTriggerFallback, isListening, !awaitingServerFinal else { return }
         guard buffer.frameLength > 0 else { return }
 
         if isSpeakingGated {
@@ -699,28 +703,22 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         mergeWindowTask?.cancel()
         mergeWindowTask = nil
 
-        if let trailing = chunker.flushRemaining(), isSetupComplete {
-            sendAudioChunk(trailing)
-        }
-
-        let token = utteranceToken
         awaitingServerFinal = true
-        if isSetupComplete {
-            sendAudioStreamEnd()
-            scheduleStreamEndFallback(token: token, emitEmptyErrorOnTimeout: true)
-        } else {
-            let combined = currentCombinedTranscript
-            if !combined.isEmpty {
-                commitUtteranceOnce(combined, expectedToken: token)
+        if let trailing = chunker.flushRemaining() {
+            if isSetupComplete {
+                sendAudioChunk(trailing)
             } else {
-                resetUtteranceAfterNoSpeech()
-                onError?("未识别到清晰语音，请再说一次。")
+                handshakePreRoll.append(trailing)
             }
+        }
+        if isSetupComplete {
+            requestFinalTranscript(emitEmptyErrorOnTimeout: true)
         }
     }
 
     /// Pauses PCM uplink and clears the current utterance while keeping the WebSocket warm across turns.
     func stopListening() {
+        if hasOpenAudioStream { sendAudioStreamEnd() }
         utteranceToken &+= 1
         isListening = false
         isSpeechActive = false
@@ -802,6 +800,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         isSpeakingGated = false
         isAgentSpeaking = false
         isListening = true
+        isSpeechActive = true
         isStoppingForCommit = false
         awaitingServerFinal = false
 
@@ -829,7 +828,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
 
     private var hasActiveSpeechInProgress: Bool {
         guard isListening, !isSpeakingGated else { return false }
-        return isSpeechActive || !accumulatedFinal.isEmpty || !interimText.isEmpty || awaitingServerFinal
+        return isSpeechActive || isPushToTalk || !accumulatedFinal.isEmpty || !interimText.isEmpty || awaitingServerFinal
     }
 
     private func connectSocket(useResumptionHandle: Bool) {
@@ -890,7 +889,11 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
                     in: error.localizedDescription,
                     apiKey: config.apiKey
                 )
-                self.handleSocketClosed(detail: detail, recoverable: true, generation: generation)
+                self.handleSocketClosed(
+                    detail: detail,
+                    recoverable: (error as? GeminiLiveError)?.isRecoverable ?? true,
+                    generation: generation
+                )
             }
         }
     }
@@ -933,10 +936,15 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         isConnecting = false
         isSetupComplete = false
         connectedAtUptime = nil
-        webSocket?.onMessage = nil
-        webSocket?.onClosed = nil
-        webSocket?.close()
-        webSocket = nil
+        hasOpenAudioStream = false
+        outboundTask?.cancel()
+        outboundTask = nil
+        guard let webSocket else { return }
+        connectionGeneration &+= 1
+        webSocket.onMessage = nil
+        webSocket.onClosed = nil
+        webSocket.close()
+        self.webSocket = nil
     }
 
     private func cancelConnectionTimers() {
@@ -976,15 +984,14 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
 
             case .goAway:
                 rolloverPending = true
-                if !hasActiveSpeechInProgress {
-                    performSilentRollover()
-                    return
-                }
 
             case .serverError(let code, let status, let message):
                 handleServerError(code: code, status: status, message: message, generation: generation)
                 return
             }
+        }
+        if connectionGeneration == generation, rolloverPending, !hasActiveSpeechInProgress {
+            performSilentRollover()
         }
     }
 
@@ -1009,6 +1016,9 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         } else {
             handshakePreRoll.clear()
         }
+        if awaitingServerFinal {
+            requestFinalTranscript(emitEmptyErrorOnTimeout: isStoppingForCommit)
+        }
     }
 
     private func handleInterimTranscription(_ rawText: String) {
@@ -1022,7 +1032,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         if !combined.isEmpty {
             onPartialTranscript?(combined)
         }
-        if !isPushToTalk && !awaitingServerFinal && !combined.isEmpty {
+        if !isPushToTalk && !awaitingServerFinal && !isSpeechActive && !combined.isEmpty {
             scheduleSilenceTimer(for: combined, token: utteranceToken)
         }
     }
@@ -1032,48 +1042,32 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         guard !isSpeakingGated else { return }
 
         let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleaned.isEmpty {
-            accumulatedFinal = Self.joinTranscript(accumulatedFinal, cleaned)
-        }
+        guard !cleaned.isEmpty else { return }
+        accumulatedFinal = Self.joinTranscript(accumulatedFinal, cleaned)
         interimText = ""
 
         if !accumulatedFinal.isEmpty {
             onPartialTranscript?(accumulatedFinal)
         }
 
-        if isPushToTalk {
-            if awaitingServerFinal {
-                let text = accumulatedFinal
-                if !text.isEmpty {
-                    commitUtteranceOnce(text, expectedToken: utteranceToken)
-                }
-            }
-            return
-        }
-
         if awaitingServerFinal {
-            if !accumulatedFinal.isEmpty {
-                commitUtteranceOnce(accumulatedFinal, expectedToken: utteranceToken)
-            }
+            commitUtteranceOnce(accumulatedFinal, expectedToken: utteranceToken)
             return
         }
+        guard !isPushToTalk else { return }
 
         // Hands-free Path 1: server finalized first -> 250ms merge window before committing.
         silenceTimerTask?.cancel()
         silenceTimerTask = nil
-        if !accumulatedFinal.isEmpty {
+        if !isSpeechActive {
             scheduleServerFinalMergeWindow(token: utteranceToken)
         }
     }
 
     private func handleTurnComplete() {
         guard awaitingServerFinal else { return }
-        let combined = currentCombinedTranscript
-        if !combined.isEmpty {
-            commitUtteranceOnce(combined, expectedToken: utteranceToken)
-        } else if isStoppingForCommit {
-            resetUtteranceAfterNoSpeech()
-            onError?("未识别到清晰语音，请再说一次。")
+        if !accumulatedFinal.isEmpty && interimText.isEmpty {
+            commitUtteranceOnce(accumulatedFinal, expectedToken: utteranceToken)
         }
     }
 
@@ -1090,7 +1084,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         silenceTimerTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard let self, !Task.isCancelled,
-                  self.isListening, !self.isPushToTalk, !self.awaitingServerFinal,
+                  self.isListening, !self.isPushToTalk, !self.awaitingServerFinal, !self.isSpeechActive,
                   self.utteranceToken == token else { return }
             let combined = self.currentCombinedTranscript
             guard !combined.isEmpty else { return }
@@ -1103,8 +1097,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
                 self.sendAudioChunk(trailing)
             }
             if self.isSetupComplete {
-                self.sendAudioStreamEnd()
-                self.scheduleStreamEndFallback(token: token, emitEmptyErrorOnTimeout: false)
+                self.requestFinalTranscript(emitEmptyErrorOnTimeout: false)
             } else {
                 self.commitUtteranceOnce(combined, expectedToken: token)
             }
@@ -1117,7 +1110,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         mergeWindowTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard let self, !Task.isCancelled,
-                  self.isListening, !self.isPushToTalk, !self.awaitingServerFinal,
+                  self.isListening, !self.isPushToTalk, !self.awaitingServerFinal, !self.isSpeechActive,
                   self.utteranceToken == token else { return }
             let final = self.accumulatedFinal.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !final.isEmpty else { return }
@@ -1133,11 +1126,15 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
             guard let self, !Task.isCancelled,
                   self.awaitingServerFinal,
                   self.utteranceToken == token else { return }
+            // Finals carry no utterance ID. An abandoned stream cannot share the next turn's socket.
+            self.latestResumptionHandle = nil
+            self.rolloverPending = true
             let fallbackText = self.currentCombinedTranscript
             if !fallbackText.isEmpty {
                 self.commitUtteranceOnce(fallbackText, expectedToken: token)
             } else {
                 self.resetUtteranceAfterNoSpeech()
+                self.performSilentRollover()
                 if emitEmptyErrorOnTimeout {
                     self.onError?("未识别到清晰语音，请再说一次。")
                 }
@@ -1160,10 +1157,11 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         interimText = ""
         cancelUtteranceTimers()
         chunker.reset()
+        handshakePreRoll.clear()
 
         onFinalTranscript?(finalText)
 
-        if !isTornDown && !didTriggerFallback && (rolloverPending || isConnectionPastMaxAge) {
+        if rolloverPending || isConnectionPastMaxAge {
             performSilentRollover()
         }
     }
@@ -1192,31 +1190,42 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
     // MARK: - Outbound Frames
 
     private func sendAudioChunk(_ pcm16kData: Data) {
-        guard !pcm16kData.isEmpty, isSetupComplete, let socket = webSocket else { return }
-        let generation = connectionGeneration
-        let frame = GeminiTranscribeWireProtocol.buildRealtimeAudioMessage(pcm16kData: pcm16kData)
-        Task { @MainActor [weak self, weak socket] in
-            guard let self, let socket, self.connectionGeneration == generation, !self.isTornDown else { return }
-            do {
-                try await socket.send(jsonObject: frame)
-            } catch {
-                guard self.connectionGeneration == generation, !self.isTornDown else { return }
-                self.handleSocketClosed(detail: error.localizedDescription, recoverable: true, generation: generation)
-            }
+        guard !pcm16kData.isEmpty, isSetupComplete else { return }
+        hasOpenAudioStream = true
+        enqueueFrame(GeminiTranscribeWireProtocol.buildRealtimeAudioMessage(pcm16kData: pcm16kData))
+    }
+
+    private func requestFinalTranscript(emitEmptyErrorOnTimeout: Bool) {
+        let token = utteranceToken
+        sendAudioStreamEnd { [weak self] in
+            guard let self, self.utteranceToken == token, self.awaitingServerFinal else { return }
+            self.scheduleStreamEndFallback(token: token, emitEmptyErrorOnTimeout: emitEmptyErrorOnTimeout)
         }
     }
 
-    private func sendAudioStreamEnd() {
+    private func sendAudioStreamEnd(onSent: (() -> Void)? = nil) {
+        hasOpenAudioStream = false
+        enqueueFrame(GeminiTranscribeWireProtocol.buildAudioStreamEndMessage(), onSent: onSent)
+    }
+
+    private func enqueueFrame(_ frame: [String: Any], onSent: (() -> Void)? = nil) {
         guard isSetupComplete, let socket = webSocket else { return }
         let generation = connectionGeneration
-        let frame = GeminiTranscribeWireProtocol.buildAudioStreamEndMessage()
-        Task { @MainActor [weak self, weak socket] in
-            guard let self, let socket, self.connectionGeneration == generation, !self.isTornDown else { return }
+        let previous = outboundTask
+        outboundTask = Task { @MainActor [weak self, weak socket] in
+            await previous?.value
+            guard let self, let socket, self.connectionGeneration == generation, !Task.isCancelled else { return }
             do {
                 try await socket.send(jsonObject: frame)
+                guard self.connectionGeneration == generation else { return }
+                onSent?()
             } catch {
                 guard self.connectionGeneration == generation, !self.isTornDown else { return }
-                self.handleSocketClosed(detail: error.localizedDescription, recoverable: true, generation: generation)
+                self.handleSocketClosed(
+                    detail: error.localizedDescription,
+                    recoverable: (error as? GeminiLiveError)?.isRecoverable ?? true,
+                    generation: generation
+                )
             }
         }
     }

@@ -86,6 +86,7 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
     var onPartialTranscript: ((String) -> Void)?
     var onFinalTranscript: ((String) -> Void)?
     var onError: ((String) -> Void)?
+    var onUnavailable: (() -> Void)?
 
     private var recognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -108,7 +109,11 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
         let speechRecognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
         guard let speechRecognizer, speechRecognizer.isAvailable else {
             stopListening()
-            onError?("当前设备暂不可用系统语音识别，请在设置中检查语音识别或切换云端转写。")
+            if let onUnavailable {
+                onUnavailable()
+            } else {
+                onError?("当前设备暂不可用系统语音识别，请在设置中检查语音识别或切换云端转写。")
+            }
             return
         }
         self.recognizer = speechRecognizer
