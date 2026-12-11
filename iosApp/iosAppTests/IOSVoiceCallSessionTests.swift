@@ -564,7 +564,8 @@ final class IOSVoiceCallSessionTests: XCTestCase {
             interruptionProbeDelays: [.milliseconds(20)],
             foregroundReturnProbeDelay: .milliseconds(20),
             configChangeDebounceDelay: .milliseconds(20),
-            activateAndStartOverride: {
+            configChangeBackoffDelay: .milliseconds(25),
+            activateAndStartOverride: { _ in
                 activationCount += 1
                 if activationCount == 1 {
                     // Interruption arriving during initial session/engine startup must not poison the new call.
@@ -647,6 +648,7 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         let unrelatedEngineToken = NSObject()
         let activeEngineID = ObjectIdentifier(activeEngineToken)
         var activationCount = 0
+        var inPlaceRestartCount = 0
         let engineRunning = OSAllocatedUnfairLock(initialState: true)
         let canReactivateSession = OSAllocatedUnfairLock(initialState: false)
         let foregroundActive = true
@@ -657,9 +659,15 @@ final class IOSVoiceCallSessionTests: XCTestCase {
             interruptionProbeDelays: [.milliseconds(25), .milliseconds(25)],
             foregroundReturnProbeDelay: .milliseconds(20),
             configChangeDebounceDelay: .milliseconds(20),
-            activateAndStartOverride: {
+            configChangeBackoffDelay: .milliseconds(25),
+            activateAndStartOverride: { _ in
                 activationCount += 1
                 engineRunning.withLock { $0 = true }
+            },
+            inPlaceRestartOverride: {
+                inPlaceRestartCount += 1
+                engineRunning.withLock { $0 = true }
+                return true
             },
             probeSessionReactivationOverride: { canReactivateSession.withLock { $0 } },
             engineRunningOverride: { engineRunning.withLock { $0 } },
@@ -683,15 +691,18 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         center.post(name: .AVAudioEngineConfigurationChange, object: unrelatedEngineToken)
         try? await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(activationCount, 1)
+        XCTAssertEqual(inPlaceRestartCount, 0)
         XCTAssertNil(session.activeStatusLine)
 
-        // Configuration change for the active stopped engine recovers silently without flashing interruption status.
+        // Configuration change for the active stopped engine recovers IN-PLACE without re-running
+        // setCategory/session reactivation or flashing interruption status.
         let asrStartsBeforeConfigRecovery = asr.startCount
         center.post(name: .AVAudioEngineConfigurationChange, object: activeEngineToken)
-        for _ in 0..<50 where activationCount < 2 || asr.startCount <= asrStartsBeforeConfigRecovery {
+        for _ in 0..<50 where inPlaceRestartCount < 1 || asr.startCount <= asrStartsBeforeConfigRecovery {
             try? await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertEqual(activationCount, 2)
+        XCTAssertEqual(inPlaceRestartCount, 1)
+        XCTAssertEqual(activationCount, 1)
         XCTAssertNil(session.activeStatusLine)
         XCTAssertEqual(session.phase, .listening)
 
@@ -711,19 +722,147 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(session.activeStatusLine, "音频暂时中断，等待恢复…")
         try? await Task.sleep(for: .milliseconds(70))
         XCTAssertEqual(session.activeStatusLine, "音频暂时中断，等待恢复…")
-        XCTAssertEqual(activationCount, 2)
+        XCTAssertEqual(activationCount, 1)
 
         // Even if iOS drops `.ended`, returning active when session is free recovers automatically.
         let asrStartsBeforeResume = asr.startCount
         canReactivateSession.withLock { $0 = true }
         center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
-        for _ in 0..<50 where session.activeStatusLine != nil || activationCount < 3 {
+        for _ in 0..<50 where session.activeStatusLine != nil || activationCount < 2 {
             try? await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertEqual(activationCount, 3)
+        XCTAssertEqual(activationCount, 2)
         XCTAssertNil(session.activeStatusLine)
         XCTAssertEqual(session.phase, .listening)
         XCTAssertGreaterThan(asr.startCount, asrStartsBeforeResume)
+    }
+
+    func testRapidIOUnitConfigChangeLoopDegradesVoiceProcessingThenCircuitBreaksCleanly() async throws {
+        let center = NotificationCenter()
+        let sharedSettings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let asr = StubVoiceASRService()
+        let transport = StubVoiceCallTransport()
+
+        let activeEngineToken = NSObject()
+        let activeEngineID = ObjectIdentifier(activeEngineToken)
+        var rebuildVoiceProcessingFlags: [Bool] = []
+        var inPlaceRestartCount = 0
+        let engineRunning = OSAllocatedUnfairLock(initialState: true)
+        let activeUsesVP = OSAllocatedUnfairLock(initialState: true)
+        var shouldFailEscalatedResume = false
+
+        let pipeline = VoiceAudioPipeline(
+            notificationCenter: center,
+            isAppForegroundActive: { true },
+            interruptionProbeDelays: [.milliseconds(20)],
+            foregroundReturnProbeDelay: .milliseconds(20),
+            configChangeDebounceDelay: .milliseconds(15),
+            configChangeBackoffDelay: .milliseconds(20),
+            configRecoveryWindowSeconds: 5.0,
+            activateAndStartOverride: { useVP in
+                if shouldFailEscalatedResume {
+                    throw CocoaError(.featureUnsupported)
+                }
+                rebuildVoiceProcessingFlags.append(useVP)
+                activeUsesVP.withLock { $0 = useVP }
+                engineRunning.withLock { $0 = true }
+            },
+            inPlaceRestartOverride: {
+                inPlaceRestartCount += 1
+                engineRunning.withLock { $0 = true }
+                return true
+            },
+            probeSessionReactivationOverride: { true },
+            engineRunningOverride: { engineRunning.withLock { $0 } },
+            activeEngineIDOverride: { activeEngineID },
+            hasVoiceProcessingOverride: { activeUsesVP.withLock { $0 } }
+        )
+
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline,
+            ttsPlayer: IOSTTSPlayer(),
+            asrFactory: { _ in asr },
+            transportFactory: { transport }
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        defer { session.endCall() }
+        XCTAssertEqual(rebuildVoiceProcessingFlags, [true])
+        XCTAssertFalse(pipeline.isVoiceProcessingDisabledForSession)
+
+        // 1st & 2nd rapid iounit stops: recover in-place without tearing down VPIO or re-running setCategory.
+        for expected in 1...2 {
+            engineRunning.withLock { $0 = false }
+            center.post(name: .AVAudioEngineConfigurationChange, object: activeEngineToken)
+            for _ in 0..<50 where inPlaceRestartCount < expected {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        XCTAssertEqual(inPlaceRestartCount, 2)
+        XCTAssertEqual(rebuildVoiceProcessingFlags, [true])
+        XCTAssertFalse(pipeline.isVoiceProcessingDisabledForSession)
+
+        // 3rd rapid iounit stop while VPIO is active: circuit-breaks VPIO and rebuilds ONCE with voiceProcessing = false.
+        engineRunning.withLock { $0 = false }
+        center.post(name: .AVAudioEngineConfigurationChange, object: activeEngineToken)
+        for _ in 0..<50 where rebuildVoiceProcessingFlags.count < 2 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(pipeline.isVoiceProcessingDisabledForSession)
+        XCTAssertEqual(rebuildVoiceProcessingFlags, [true, false])
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertNil(session.activeStatusLine)
+
+        // Even if non-VP stops keep firing relentlessly, the hard circuit breaker stops the storm cleanly.
+        for expected in 3...5 {
+            engineRunning.withLock { $0 = false }
+            center.post(name: .AVAudioEngineConfigurationChange, object: activeEngineToken)
+            for _ in 0..<50 where inPlaceRestartCount < expected {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        shouldFailEscalatedResume = true
+        engineRunning.withLock { $0 = false }
+        center.post(name: .AVAudioEngineConfigurationChange, object: activeEngineToken)
+        for _ in 0..<100 where session.phase != .failed {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(session.phase, .failed)
+        XCTAssertEqual(session.errorMessage, "通话音频中断后未能恢复，请重试。")
+    }
+
+    func testVoiceActivityDetectorAt48kHzAndInlineTalkBarASRErrorVisibility() async {
+        // 48 kHz iPhone microphone recording a 150 Hz male voice fundamental (~0.00625 raw ZCR)
+        // must still pass VAD after sample-rate normalization so TalkBar turns green (.hearing).
+        var vad = VoiceActivityDetector()
+        let sampleRate = 48_000.0
+        let samples: [Float] = (0..<1024).map { i in
+            Float(sin(2.0 * Double.pi * 150.0 * Double(i) / sampleRate)) * 0.09
+        }
+        let eval = vad.process(samples: samples, sampleRate: sampleRate, isAgentSpeaking: false)
+        XCTAssertTrue(eval.isSpeechFrame)
+        XCTAssertGreaterThan(eval.normalizedLevel, 0.3)
+
+        // Inline TalkBar must surface ASR errors via fallbackNotice rather than silently swallowing them.
+        let sharedSettings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: sharedSettings.defaults), sharedSettings: sharedSettings)
+        let pipeline = StubVoiceAudioPipeline()
+        let asr = StubVoiceASRService()
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline,
+            ttsPlayer: IOSTTSPlayer(),
+            asrFactory: { _ in asr },
+            transportFactory: { StubVoiceCallTransport() }
+        )
+        await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
+        defer { session.endCall() }
+
+        asr.onError?("语音识别中断：测试错误")
+        XCTAssertEqual(session.errorMessage, "语音识别中断：测试错误")
+        XCTAssertEqual(session.fallbackNotice, "语音识别中断：测试错误")
     }
 
     func testStandardVoiceCallStreamsMiniMaxProfileAndReturnsToListeningAfterPreview() async throws {

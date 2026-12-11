@@ -2662,6 +2662,7 @@ final class VoiceCallSession {
             self.resetUserUtterance()
             self.errorMessage = message
             self.errorHapticToken &+= 1
+            self.showTransientFallbackNotice(message)
             if self.interruptMode == .pushToTalk {
                 self.enterListeningState(autoStartASR: false)
             } else if self.acceptsCascadedSpeech && !self.isMuted {

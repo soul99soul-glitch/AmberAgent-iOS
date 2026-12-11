@@ -81,11 +81,14 @@ struct VoiceActivityDetector: Sendable {
         let count = Float(samples.count)
         let rms = sqrt(sumSquares / count)
         let zcr = Float(zeroCrossings) / max(1, count - 1)
+        // Normalize per-sample zero-crossing rate to the 16 kHz reference used by minVoiceZCR/maxVoiceZCR
+        // so 48 kHz iOS microphone buffers do not reject natural low/mid-pitched speech.
+        let normalizedZCR = zcr * Float(sampleRate / 16_000.0)
         let frameDuration = Double(samples.count) / sampleRate
         let normalizedLevel = min(1.0, max(0.0, (rms - 0.005) / 0.14))
 
         let threshold = isAgentSpeaking ? bargeInRmsThreshold : listeningRmsThreshold
-        let isSpeech = rms >= threshold && zcr >= minVoiceZCR && zcr <= maxVoiceZCR
+        let isSpeech = rms >= threshold && normalizedZCR >= minVoiceZCR && normalizedZCR <= maxVoiceZCR
 
         var triggered = false
         if isSpeech {
@@ -208,6 +211,8 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     private var observerTokens: [NSObjectProtocol] = []
     private var configRecoveryTask: Task<Void, Never>?
     private var recoveryID: UUID?
+    private(set) var isVoiceProcessingDisabledForSession = false
+    private var recentConfigRecoveryUptimes: [TimeInterval] = []
     #if os(iOS)
     private var interruptionProbeTask: Task<Void, Never>?
     private let notificationCenter: NotificationCenter
@@ -215,10 +220,14 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     private let interruptionProbeDelays: [Duration]
     private let foregroundReturnProbeDelay: Duration
     private let configChangeDebounceDelay: Duration
-    private let activateAndStartOverride: (@MainActor () async throws -> Void)?
+    private let configChangeBackoffDelay: Duration
+    private let configRecoveryWindowSeconds: TimeInterval
+    private let activateAndStartOverride: (@MainActor (_ useVoiceProcessing: Bool) async throws -> Void)?
+    private let inPlaceRestartOverride: (@MainActor () async throws -> Bool)?
     private let probeSessionReactivationOverride: (@Sendable () -> Bool)?
     private let engineRunningOverride: (@Sendable () -> Bool)?
     private let activeEngineIDOverride: (@Sendable () -> ObjectIdentifier?)?
+    private let hasVoiceProcessingOverride: (@Sendable () -> Bool)?
 
     init(
         notificationCenter: NotificationCenter = .default,
@@ -226,20 +235,28 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         interruptionProbeDelays: [Duration] = [.milliseconds(1_500), .milliseconds(2_500), .milliseconds(4_000)],
         foregroundReturnProbeDelay: Duration = .milliseconds(300),
         configChangeDebounceDelay: Duration = .milliseconds(150),
-        activateAndStartOverride: (@MainActor () async throws -> Void)? = nil,
+        configChangeBackoffDelay: Duration = .milliseconds(400),
+        configRecoveryWindowSeconds: TimeInterval = 6.0,
+        activateAndStartOverride: (@MainActor (_ useVoiceProcessing: Bool) async throws -> Void)? = nil,
+        inPlaceRestartOverride: (@MainActor () async throws -> Bool)? = nil,
         probeSessionReactivationOverride: (@Sendable () -> Bool)? = nil,
         engineRunningOverride: (@Sendable () -> Bool)? = nil,
-        activeEngineIDOverride: (@Sendable () -> ObjectIdentifier?)? = nil
+        activeEngineIDOverride: (@Sendable () -> ObjectIdentifier?)? = nil,
+        hasVoiceProcessingOverride: (@Sendable () -> Bool)? = nil
     ) {
         self.notificationCenter = notificationCenter
         self.isAppForegroundActive = isAppForegroundActive ?? { UIApplication.shared.applicationState == .active }
         self.interruptionProbeDelays = interruptionProbeDelays
         self.foregroundReturnProbeDelay = foregroundReturnProbeDelay
         self.configChangeDebounceDelay = configChangeDebounceDelay
+        self.configChangeBackoffDelay = configChangeBackoffDelay
+        self.configRecoveryWindowSeconds = configRecoveryWindowSeconds
         self.activateAndStartOverride = activateAndStartOverride
+        self.inPlaceRestartOverride = inPlaceRestartOverride
         self.probeSessionReactivationOverride = probeSessionReactivationOverride
         self.engineRunningOverride = engineRunningOverride
         self.activeEngineIDOverride = activeEngineIDOverride
+        self.hasVoiceProcessingOverride = hasVoiceProcessingOverride
     }
     #endif
 
@@ -267,6 +284,8 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         generation &+= 1
         let startGeneration = generation
         isInterrupted = false
+        isVoiceProcessingDisabledForSession = false
+        recentConfigRecoveryUptimes.removeAll()
         configRecoveryTask?.cancel()
         configRecoveryTask = nil
         #if os(iOS)
@@ -289,6 +308,10 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         self.isRunning = true
         installObserversIfNeeded(generation: startGeneration)
         refreshCurrentRoute()
+        #if os(iOS)
+        // Guard against an iounit configuration stop that occurred right before observers attached.
+        scheduleEngineRecoveryIfNeeded(expectedGeneration: startGeneration, changedEngineID: nil)
+        #endif
     }
 
     func resumeAfterInterruption() async throws {
@@ -338,15 +361,16 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     }
 
     private func activateSessionAndStartEngine(generation startGeneration: Int) async throws {
+        let allowVoiceProcessing = !isVoiceProcessingDisabledForSession
         #if os(iOS)
         if let activateAndStartOverride {
-            try await activateAndStartOverride()
+            try await activateAndStartOverride(allowVoiceProcessing)
             return
         }
         #endif
         let preferSpeakerSnapshot = preferSpeaker
         let engineState = engineState
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+        let fellBackFromVoiceProcessing: Bool = try await withCheckedThrowingContinuation { continuation in
             Self.enqueueAudioWork { [self] in
                 do {
                     engineState.stopEngine()
@@ -354,6 +378,9 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                     #if os(iOS)
                     let session = AVAudioSession.sharedInstance()
                     try Self.configureSession(session, preferSpeaker: preferSpeakerSnapshot)
+                    // Align speaker output clock with 48 kHz built-in mic before AUVoiceIO starts,
+                    // avoiding 44.1 kHz / 48 kHz hardware format reconfiguration loops after music playback.
+                    try? session.setPreferredSampleRate(48_000)
                     // Prevent iOS from swallowing ready tones and sensory feedback while recording.
                     try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
                     try session.setPreferredIOBufferDuration(0.02)
@@ -363,22 +390,84 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                     _ = preferSpeakerSnapshot
                     #endif
                     let audioEngine: AVAudioEngine
-                    do {
-                        audioEngine = try startEngine(voiceProcessing: true, generation: startGeneration)
-                    } catch {
-                        // AUVoiceIO can fail on routes that support regular microphone capture.
+                    var degradedFromVP = false
+                    if allowVoiceProcessing {
+                        do {
+                            audioEngine = try startEngine(voiceProcessing: true, generation: startGeneration)
+                        } catch {
+                            // AUVoiceIO can fail on routes that support regular microphone capture.
+                            degradedFromVP = true
+                            audioEngine = try startEngine(voiceProcessing: false, generation: startGeneration)
+                        }
+                    } else {
                         audioEngine = try startEngine(voiceProcessing: false, generation: startGeneration)
                     }
                     tapState.lock.withLock {
                         tapState.hasVoiceProcessing = audioEngine.inputNode.isVoiceProcessingEnabled
                     }
                     engineState.engine = audioEngine
-                    continuation.resume()
+                    continuation.resume(returning: degradedFromVP)
                 } catch {
                     continuation.resume(throwing: error)
                 }
             }
         }
+        if fellBackFromVoiceProcessing {
+            isVoiceProcessingDisabledForSession = true
+        }
+    }
+
+    /// Restarts the existing stopped `AVAudioEngine` in-place after an `AVAudioEngineConfigurationChange`
+    /// without calling `setVoiceProcessingEnabled(false)` or `AVAudioSession.setCategory(...)`, which would
+    /// otherwise undo the newly settled hardware route/clock and trigger an infinite reconfiguration loop.
+    private func restartExistingEngineInPlace(generation expectedGeneration: Int) async throws -> Bool {
+        let recovery = UUID()
+        recoveryID = recovery
+        defer { if recoveryID == recovery { recoveryID = nil } }
+        #if os(iOS)
+        if let inPlaceRestartOverride {
+            let restarted = try await inPlaceRestartOverride()
+            guard isRunning, generation == expectedGeneration, !isInterrupted else { return false }
+            if restarted { refreshCurrentRoute() }
+            return restarted
+        }
+        #endif
+        let engineState = engineState
+        let restarted: Bool = try await withCheckedThrowingContinuation { continuation in
+            Self.enqueueAudioWork { [self] in
+                guard let engine = engineState.engine else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if engine.isRunning {
+                    continuation.resume(returning: true)
+                    return
+                }
+                do {
+                    let inputNode = engine.inputNode
+                    inputNode.removeTap(onBus: 0)
+                    let format = inputNode.outputFormat(forBus: 0)
+                    guard format.sampleRate > 0, format.channelCount > 0 else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    installInputTap(on: inputNode, format: format, generation: expectedGeneration)
+                    engine.prepare()
+                    try engine.start()
+                    tapState.lock.withLock {
+                        tapState.hasVoiceProcessing = inputNode.isVoiceProcessingEnabled
+                    }
+                    continuation.resume(returning: true)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+        guard isRunning, generation == expectedGeneration, !isInterrupted else { return false }
+        if restarted {
+            refreshCurrentRoute()
+        }
+        return restarted
     }
 
     private nonisolated func startEngine(voiceProcessing: Bool, generation: Int) throws -> AVAudioEngine {
@@ -397,7 +486,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             throw CocoaError(.featureUnsupported)
             #endif
         }
-        installInputTap(on: inputNode, format: nil, generation: generation)
+        installInputTap(on: inputNode, format: format, generation: generation)
         engine.prepare()
         do {
             try engine.start()
@@ -417,6 +506,8 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         isRunning = false
         recoveryID = nil
         isInterrupted = false
+        isVoiceProcessingDisabledForSession = false
+        recentConfigRecoveryUptimes.removeAll()
         configRecoveryTask?.cancel()
         configRecoveryTask = nil
         #if os(iOS)
@@ -538,36 +629,39 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     private nonisolated func installInputTap(on inputNode: AVAudioInputNode, format: AVAudioFormat?, generation: Int) {
         let sharedState = tapState
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable [weak self] buffer, _ in
-            guard let floatData = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
-            let samples = UnsafeBufferPointer(start: floatData, count: Int(buffer.frameLength))
+            guard buffer.frameLength > 0 else { return }
+            let frameCount = Int(buffer.frameLength)
             let sampleRate = buffer.format.sampleRate
             let now = ProcessInfo.processInfo.systemUptime
 
-            let (muted, eval, shouldEmitLevel, speechChanged, shouldTriggerBargeIn): (
-                Bool, VoiceActivityDetector.Evaluation?, Bool, Bool?, Bool
-            ) = sharedState.lock.withLock {
-                if sharedState.isMuted {
-                    return (true, nil, false, nil, false)
+            let evaluationResult: (Bool, VoiceActivityDetector.Evaluation?, Bool, Bool?, Bool)?
+            if let floatData = buffer.floatChannelData?[0] {
+                let samples = UnsafeBufferPointer(start: floatData, count: frameCount)
+                evaluationResult = Self.evaluateTapSamples(samples, sampleRate: sampleRate, now: now, sharedState: sharedState)
+            } else if let int16Data = buffer.int16ChannelData?[0] {
+                var converted = [Float](repeating: 0, count: frameCount)
+                let scale: Float = 1.0 / 32768.0
+                for idx in 0..<frameCount {
+                    converted[idx] = Float(int16Data[idx]) * scale
                 }
-                let result = sharedState.vad.process(
-                    samples: samples,
-                    sampleRate: sampleRate,
-                    isAgentSpeaking: sharedState.isAgentSpeaking
-                )
-                let emitLevel = (now - sharedState.lastLevelDispatchUptime) >= 0.05
-                if emitLevel {
-                    sharedState.lastLevelDispatchUptime = now
+                evaluationResult = converted.withUnsafeBufferPointer {
+                    Self.evaluateTapSamples($0, sampleRate: sampleRate, now: now, sharedState: sharedState)
                 }
-                var speechDelta: Bool?
-                if result.isSpeechFrame != sharedState.lastSpeechState {
-                    sharedState.lastSpeechState = result.isSpeechFrame
-                    speechDelta = result.isSpeechFrame
+            } else if let int32Data = buffer.int32ChannelData?[0] {
+                var converted = [Float](repeating: 0, count: frameCount)
+                let scale: Float = 1.0 / 2147483648.0
+                for idx in 0..<frameCount {
+                    converted[idx] = Float(int32Data[idx]) * scale
                 }
-                let bargeIn = result.triggeredBargeIn && sharedState.allowAutoBargeIn
-                return (false, result, emitLevel, speechDelta, bargeIn)
+                evaluationResult = converted.withUnsafeBufferPointer {
+                    Self.evaluateTapSamples($0, sampleRate: sampleRate, now: now, sharedState: sharedState)
+                }
+            } else {
+                return
             }
 
-            guard !muted else { return }
+            guard let (muted, eval, shouldEmitLevel, speechChanged, shouldTriggerBargeIn) = evaluationResult,
+                  !muted else { return }
             let copiedBuffer = Self.copyPCMBuffer(buffer)
 
             Task { @MainActor [weak self] in
@@ -588,16 +682,56 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         }
     }
 
+    private nonisolated static func evaluateTapSamples(
+        _ samples: UnsafeBufferPointer<Float>,
+        sampleRate: Double,
+        now: TimeInterval,
+        sharedState: TapSharedState
+    ) -> (Bool, VoiceActivityDetector.Evaluation?, Bool, Bool?, Bool) {
+        sharedState.lock.withLock {
+            if sharedState.isMuted {
+                return (true, nil, false, nil, false)
+            }
+            let result = sharedState.vad.process(
+                samples: samples,
+                sampleRate: sampleRate,
+                isAgentSpeaking: sharedState.isAgentSpeaking
+            )
+            let emitLevel = (now - sharedState.lastLevelDispatchUptime) >= 0.05
+            if emitLevel {
+                sharedState.lastLevelDispatchUptime = now
+            }
+            var speechDelta: Bool?
+            if result.isSpeechFrame != sharedState.lastSpeechState {
+                sharedState.lastSpeechState = result.isSpeechFrame
+                speechDelta = result.isSpeechFrame
+            }
+            let bargeIn = result.triggeredBargeIn && sharedState.allowAutoBargeIn
+            return (false, result, emitLevel, speechDelta, bargeIn)
+        }
+    }
+
     private nonisolated static func copyPCMBuffer(_ source: AVAudioPCMBuffer) -> PCMBufferTransfer? {
         guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
             return nil
         }
         copy.frameLength = source.frameLength
         let channels = Int(source.format.channelCount)
+        let frames = Int(source.frameLength)
         if let srcFloat = source.floatChannelData, let dstFloat = copy.floatChannelData {
-            let bytes = Int(source.frameLength) * MemoryLayout<Float>.size
+            let bytes = frames * MemoryLayout<Float>.size
             for ch in 0..<channels {
                 memcpy(dstFloat[ch], srcFloat[ch], bytes)
+            }
+        } else if let srcInt16 = source.int16ChannelData, let dstInt16 = copy.int16ChannelData {
+            let bytes = frames * MemoryLayout<Int16>.size
+            for ch in 0..<channels {
+                memcpy(dstInt16[ch], srcInt16[ch], bytes)
+            }
+        } else if let srcInt32 = source.int32ChannelData, let dstInt32 = copy.int32ChannelData {
+            let bytes = frames * MemoryLayout<Int32>.size
+            for ch in 0..<channels {
+                memcpy(dstInt32[ch], srcInt32[ch], bytes)
             }
         }
         return PCMBufferTransfer(buffer: copy)
@@ -767,14 +901,21 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     }
     #endif
 
+    private static let maxInPlaceConfigRecoveriesBeforeDegradingVP = 2
+    private static let maxRapidConfigRecoveriesBeforeEscalating = 4
+
     private func scheduleEngineRecoveryIfNeeded(expectedGeneration: Int, changedEngineID: ObjectIdentifier?) {
         guard isRunning, !isInterrupted, recoveryID == nil, generation == expectedGeneration else { return }
         configRecoveryTask?.cancel()
         configRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            let now = ProcessInfo.processInfo.systemUptime
             #if os(iOS)
-            let debounce = self.configChangeDebounceDelay
+            let window = self.configRecoveryWindowSeconds
+            let hasRecentRecovery = self.recentConfigRecoveryUptimes.contains { now - $0 <= window }
+            let debounce = hasRecentRecovery ? self.configChangeBackoffDelay : self.configChangeDebounceDelay
             #else
+            let window: TimeInterval = 6.0
             let debounce: Duration = .milliseconds(150)
             #endif
             try? await Task.sleep(for: debounce)
@@ -784,8 +925,9 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             #if os(iOS)
             let runningOverride = self.engineRunningOverride
             let activeIDOverride = self.activeEngineIDOverride
+            let vpOverride = self.hasVoiceProcessingOverride
             #endif
-            let needsRestart = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let (needsRestart, activeEngineUsesVP): (Bool, Bool) = await withCheckedContinuation { continuation in
                 Self.enqueueAudioWork {
                     if let changedEngineID {
                         #if os(iOS)
@@ -794,33 +936,84 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                         let currentID = engineState.engine.map(ObjectIdentifier.init)
                         #endif
                         guard currentID == changedEngineID else {
-                            continuation.resume(returning: false)
+                            continuation.resume(returning: (false, false))
                             return
                         }
                     }
                     #if os(iOS)
+                    let usesVP = vpOverride?() ?? (engineState.engine?.inputNode.isVoiceProcessingEnabled == true)
                     if let runningOverride {
-                        continuation.resume(returning: !runningOverride())
+                        continuation.resume(returning: (!runningOverride(), usesVP))
                         return
                     }
+                    #else
+                    let usesVP = engineState.engine?.inputNode.isVoiceProcessingEnabled == true
                     #endif
-                    continuation.resume(returning: engineState.engine?.isRunning != true)
+                    continuation.resume(returning: (engineState.engine?.isRunning != true, usesVP))
                 }
             }
             guard needsRestart, !Task.isCancelled, self.isRunning, !self.isInterrupted,
                   self.recoveryID == nil, self.generation == expectedGeneration else { return }
+
+            let attemptUptime = ProcessInfo.processInfo.systemUptime
+            self.recentConfigRecoveryUptimes.removeAll { attemptUptime - $0 > window }
+            let rapidAttemptCount = self.recentConfigRecoveryUptimes.count
+
+            // Hard circuit breaker: never enter an unbounded restart storm.
+            if rapidAttemptCount >= Self.maxRapidConfigRecoveriesBeforeEscalating {
+                self.configRecoveryTask = nil
+                self.onSessionInterrupted?(true)
+                self.onSessionInterrupted?(false)
+                return
+            }
+
+            // VPIO circuit breaker: if AUVoiceIO keeps triggering configuration stops even after
+            // in-place restarts, degrade cleanly to a non-voice-processed engine for this call.
+            if rapidAttemptCount >= Self.maxInPlaceConfigRecoveriesBeforeDegradingVP,
+               !self.isVoiceProcessingDisabledForSession,
+               activeEngineUsesVP {
+                self.isVoiceProcessingDisabledForSession = true
+                self.recentConfigRecoveryUptimes = [attemptUptime]
+                do {
+                    try await self.recoverEngine(cancelConfigRecovery: false)
+                    guard !Task.isCancelled, self.isRunning, !self.isInterrupted,
+                          self.generation == expectedGeneration else { return }
+                    self.configRecoveryTask = nil
+                    self.onEngineRecovered?()
+                } catch {
+                    guard !Task.isCancelled, self.isRunning, !self.isInterrupted,
+                          self.generation == expectedGeneration else { return }
+                    self.configRecoveryTask = nil
+                    self.onSessionInterrupted?(true)
+                    self.onSessionInterrupted?(false)
+                }
+                return
+            }
+
+            self.recentConfigRecoveryUptimes.append(attemptUptime)
             do {
-                try await self.recoverEngine(cancelConfigRecovery: false)
+                let restartedInPlace = try await self.restartExistingEngineInPlace(generation: expectedGeneration)
+                if !restartedInPlace {
+                    try await self.recoverEngine(cancelConfigRecovery: false)
+                }
                 guard !Task.isCancelled, self.isRunning, !self.isInterrupted,
                       self.generation == expectedGeneration else { return }
                 self.configRecoveryTask = nil
                 self.onEngineRecovered?()
             } catch {
-                guard !Task.isCancelled, self.isRunning, !self.isInterrupted,
-                      self.generation == expectedGeneration else { return }
-                self.configRecoveryTask = nil
-                self.onSessionInterrupted?(true)
-                self.onSessionInterrupted?(false)
+                do {
+                    try await self.recoverEngine(cancelConfigRecovery: false)
+                    guard !Task.isCancelled, self.isRunning, !self.isInterrupted,
+                          self.generation == expectedGeneration else { return }
+                    self.configRecoveryTask = nil
+                    self.onEngineRecovered?()
+                } catch {
+                    guard !Task.isCancelled, self.isRunning, !self.isInterrupted,
+                          self.generation == expectedGeneration else { return }
+                    self.configRecoveryTask = nil
+                    self.onSessionInterrupted?(true)
+                    self.onSessionInterrupted?(false)
+                }
             }
         }
     }
