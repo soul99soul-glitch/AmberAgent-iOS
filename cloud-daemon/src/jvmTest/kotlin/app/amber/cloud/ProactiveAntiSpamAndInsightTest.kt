@@ -624,4 +624,225 @@ class ProactiveAntiSpamAndInsightTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `insight checkin injects recent history with hidden tags and blocks paraphrased duplicates`(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("proactive-insight-dedup").toFile()
+        val t1 = epochMsAt(2026, 12, 8, 8, 30)
+        val nowRef = AtomicReference(t1)
+        val capturedPrompts = mutableListOf<String>()
+        val modelReply = AtomicReference(
+            """{"should_send":true,"category":"cross_source","topic_key":"彩排与体检提醒A","topic_tags":["彩排","体检","13号"],"title":"彩排连轴，周日还得体检","body":"宝宝，今黑儿18点内容彩排，明晚全流程再来一遍，这周是连轴转咧。可甭忘了周日13号京东门诊体检。","followup_id":null}"""
+        )
+        val kernel = CloudAgentKernel(
+            dataDir = dir,
+            modelClient = CloudModelClient { messages, _ ->
+                capturedPrompts.add(messages.joinToString("\n") { it.toText() })
+                UIMessage.assistant(modelReply.get())
+            },
+            masterSecretOverride = "dedup-secret",
+            clockMs = { nowRef.get() },
+        )
+        try {
+            kernel.proactiveEngine.restraintGate.updateConfig(
+                heartbeatIntervalMinutes = 30,
+                nowEpochMs = t1,
+            )
+            val upsertRes = kernel.proactiveFollowupStore.upsertBatch(
+                sourceDeviceId = "ios-1",
+                incoming = listOf(
+                    ProactiveFollowupCandidate(
+                        id = "fu_rehearsal_1",
+                        kind = ProactiveFollowupCandidate.KIND_CARE_CHECKIN,
+                        subject = "13号京东门诊体检",
+                        contextHint = "周日早上空腹，这周还要连续彩排",
+                        windowStartMs = t1 - 3_600_000L,
+                        windowEndMs = t1 + 72L * 3_600_000L,
+                    )
+                ),
+                nowMs = t1,
+            )
+            assertIs<ProactiveFollowupStore.UpsertResult.Accepted>(upsertRes)
+
+            // 1. First insight at 08:30 pushes normally
+            val res1 = kernel.runProactiveCycle(nowOverrideMs = t1)
+            val pushed1 = assertIs<ProactiveRunResult.PushedAtL3>(res1.single())
+            assertEquals("彩排连轴，周日还得体检", pushed1.card.title)
+
+            // 2. 3.5 hours later (12:00): LLM paraphrases the same rehearsal + checkup topic with a brand-new topic_key
+            val t2 = t1 + 210 * 60_000L
+            nowRef.set(t2)
+            modelReply.set(
+                """{"should_send":true,"category":"timely_care","topic_key":"彩排连轴别硬扛B","topic_tags":["内容彩排","空腹体检"],"title":"彩排连轴，甭硬扛","body":"宝宝，今晚内容彩排、明早关键一夜、明晚全流程，三场连轴转。嗓子腿都省着点用，别硬扛。13号还得空腹体检呢。","followup_id":null}"""
+            )
+            val signals2 = kernel.proactiveInsightCheckinSource.pollAll(t2)
+            assertTrue(signals2.isEmpty(), "同一批彩排+13号体检换个措辞和 topic_key 后必须被隐形标签与正文去重拦下")
+            val lastPrompt = capturedPrompts.last()
+            assertTrue(lastPrompt.contains("近期已发过的洞察留言"), "Prompt 必须向模型展示近期已发过的洞察记录")
+            assertTrue(lastPrompt.contains("彩排连轴，周日还得体检"), "Prompt 必须包含刚发过的洞察标题")
+            assertTrue(lastPrompt.contains("彩排") && lastPrompt.contains("体检"), "Prompt 必须包含隐形标签锚点")
+
+            // 3. Even if LLM outputs empty topic_tags, pure unit check verifies content + prefix + anchor dedup still catches it
+            val sentRecord = ProactiveInsightCheckinSource.RecentSentInsight(
+                topicHash = "h1",
+                title = "彩排连轴，周日还得体检",
+                bodyExcerpt = "宝宝，今黑儿18点内容彩排，明晚全流程再来一遍，这周是连轴转咧。可甭忘了周日13号京东门诊体检。",
+                tags = listOf("彩排", "体检", "13号"),
+                sentAtMs = t1,
+            )
+            assertTrue(
+                ProactiveInsightCheckinSource.isNearDuplicateInsight(
+                    candidateTitle = "彩排连轴，甭硬扛",
+                    candidateBody = "宝宝，今晚内容彩排、明早关键一夜、明晚全流程，三场连轴转。嗓子腿都省着点用，别硬扛。13号还得空腹。",
+                    candidateTags = emptyList(),
+                    existing = sentRecord,
+                )
+            )
+
+            // 4. Genuine unrelated topic passes cleanly (no false positive)
+            assertFalse(
+                ProactiveInsightCheckinSource.isNearDuplicateInsight(
+                    candidateTitle = "周二航班早点定",
+                    candidateBody = "下周二早班机时间还没落定，趁今天有空顺手确认下舱位。",
+                    candidateTags = listOf("航班", "出差"),
+                    existing = sentRecord,
+                )
+            )
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `cross-day entity dedup blocks 13th checkup re-angles across 7d window without blocking distinct same-day topics`(): Unit = runBlocking {
+        // 1. extractHiddenTags captures day anchor, salient event entities, date-adjacent entities, and recentMemories phrases
+        val extracted1 = ProactiveInsightCheckinSource.extractHiddenTags(
+            llmTags = emptyList(),
+            rawTopic = "今晚连轴提醒",
+            title = "今晚连轴，13号体检别耽误",
+            body = "宝宝，今儿个18点彩排、19点还有影像专项，两场连着下来，怕是要熬到后半夜。恁那犯困乏力也得顾着点。",
+            referenceTitles = listOf("12月13日周日京东门诊体检，前一晚22点后禁食禁水，最近下午犯困乏力在吃苏糖酸镁"),
+        )
+        assertTrue("13号" in extracted1, "必须提取日期锚点 13号: $extracted1")
+        assertTrue("体检" in extracted1 && "彩排" in extracted1, "必须提取核心事件词 体检/彩排: $extracted1")
+        assertTrue(extracted1.any { it.contains("犯困乏力") }, "必须从 recentMemories 提取共现核心词 犯困乏力: $extracted1")
+
+        // 2. Real-device leak: 2 days ago (rehearsal + 13号体检) vs today (13号体检 + fasting/ID/magnesium), even with empty tags
+        val twoDaysAgo = ProactiveInsightCheckinSource.RecentSentInsight(
+            topicHash = "h_rehearsal_checkup",
+            title = "今晚连轴，13号体检别耽误",
+            bodyExcerpt = "宝宝，今儿个18点彩排、19点还有影像专项，两场连着下来，怕是要熬到后半夜。恁那犯困乏力、心里容易发急也得顾着点。",
+            tags = listOf("13号"),
+            sentAtMs = epochMsAt(2026, 12, 9, 10, 0),
+        )
+        assertTrue(
+            ProactiveInsightCheckinSource.isNearDuplicateInsight(
+                candidateTitle = "13号体检，有两样甭忘",
+                candidateBody = "宝宝，13号周日京东门诊体检，就剩两天了。头天晚上22点往后甭吃东西喝水，身份证得揣上。见着医生把下午犯困乏力、心里容易发急、在吃苏糖酸镁这几样都摆出来，别漏。",
+                candidateTags = emptyList(),
+                existing = twoDaysAgo,
+            ),
+            "同为 13号体检 换角度提醒（即便 LLM 未返回 tags）必须判为近重复拦截",
+        )
+
+        // 3. Real-device leak: weekday anchor (周日还得体检) vs date+weekday (13号周日京东门诊体检)
+        val weekdayCheckup = ProactiveInsightCheckinSource.RecentSentInsight(
+            topicHash = "h_sunday_checkup",
+            title = "彩排连轴，周日还得体检",
+            bodyExcerpt = "宝宝，今黑儿18点内容彩排，明晚全流程再来一遍，这周是连轴转咧。",
+            tags = emptyList(),
+            sentAtMs = epochMsAt(2026, 12, 8, 9, 0),
+        )
+        assertTrue(
+            ProactiveInsightCheckinSource.isNearDuplicateInsight(
+                candidateTitle = "13号体检，有两样甭忘",
+                candidateBody = "宝宝，13号周日京东门诊体检，就剩两天了。头天晚上22点往后甭吃东西喝水，身份证得揣上。",
+                candidateTags = emptyList(),
+                existing = weekdayCheckup,
+            ),
+            "共享周日锚点与体检实体词必须判为近重复拦截",
+        )
+
+        // 4. Genuine substantive change (reschedule/cancel) is NOT blocked
+        assertFalse(
+            ProactiveInsightCheckinSource.isNearDuplicateInsight(
+                candidateTitle = "13号体检改期通知",
+                candidateBody = "刚确认13号京东门诊体检改期到下周三上午了，明晚不用空腹，可以正常吃晚饭。",
+                candidateTags = listOf("13号", "体检"),
+                existing = twoDaysAgo,
+            ),
+            "明确改期/取消等实质变化不得被拦截",
+        )
+
+        // 5. Distinct topics on the SAME day (13号项目会 vs 13号妈妈生日礼物) must NOT false-positive
+        val sameDayMeeting = ProactiveInsightCheckinSource.RecentSentInsight(
+            topicHash = "h_day13_meeting",
+            title = "13号下午开项目会",
+            bodyExcerpt = "下午两点产品方案评审，记得把最新原型图和排期表带进会议室。",
+            tags = listOf("13号"),
+            sentAtMs = epochMsAt(2026, 12, 10, 10, 0),
+        )
+        assertFalse(
+            ProactiveInsightCheckinSource.isNearDuplicateInsight(
+                candidateTitle = "13号晚上给妈妈买生日礼物",
+                candidateBody = "下班顺路去商场挑条羊绒围巾，别耽误周末回家送。",
+                candidateTags = listOf("13号"),
+                existing = sameDayMeeting,
+            ),
+            "同一天但不同主题（13号开项目会 vs 13号给妈妈买生日礼物）不得误杀",
+        )
+        assertFalse(
+            ProactiveInsightCheckinSource.isNearDuplicateInsight(
+                candidateTitle = "13号晚上给妈妈买生日礼物",
+                candidateBody = "下班顺路去商场挑条羊绒围巾，别耽误周末回家送。",
+                candidateTags = emptyList(),
+                existing = sameDayMeeting.copy(tags = emptyList()),
+            ),
+            "同一天不同主题且无 tags 时同样不得误杀",
+        )
+
+        // 6. End-to-end 4-day span (> 72h, < 7d): prompt history still includes Day-1 insight and blocks Day-5 re-angle
+        val dir = Files.createTempDirectory("proactive-insight-7d-dedup").toFile()
+        val day1 = epochMsAt(2026, 12, 7, 10, 0)
+        val day5 = epochMsAt(2026, 12, 11, 10, 0) // 4 days later (> 72h, inside 7d)
+        val nowRef = AtomicReference(day1)
+        val capturedPrompts = mutableListOf<String>()
+        val modelReply = AtomicReference(
+            """{"should_send":true,"category":"cross_source","topic_key":"今晚连轴别耽误体检","topic_tags":["13号"],"title":"今晚连轴，13号体检别耽误","body":"宝宝，今儿个18点彩排、19点还有影像专项，两场连着下来，怕是要熬到后半夜。恁那犯困乏力也得顾着点。","followup_id":null}"""
+        )
+        val kernel = CloudAgentKernel(
+            dataDir = dir,
+            modelClient = CloudModelClient { messages, _ ->
+                capturedPrompts.add(messages.joinToString("\n") { it.toText() })
+                UIMessage.assistant(modelReply.get())
+            },
+            masterSecretOverride = "dedup-7d-secret",
+            clockMs = { nowRef.get() },
+        )
+        try {
+            kernel.proactiveEngine.restraintGate.updateConfig(
+                heartbeatIntervalMinutes = 30,
+                nowEpochMs = day1,
+            )
+            kernel.memoryStore.upsertMemory("12月13日周日京东门诊体检，头天晚上22点后禁食禁水，最近下午犯困乏力在吃苏糖酸镁")
+
+            val res1 = kernel.runProactiveCycle(nowOverrideMs = day1)
+            assertIs<ProactiveRunResult.PushedAtL3>(res1.single())
+
+            // 4 days later (> 72h): LLM sees the 4-day-old checkup insight in prompt history, and even if it tries again, dedup blocks it
+            nowRef.set(day5)
+            modelReply.set(
+                """{"should_send":true,"category":"unclosed_followup","topic_key":"体检空腹和身份证提醒","topic_tags":[],"title":"13号体检，有两样甭忘","body":"宝宝，13号周日京东门诊体检，就剩两天了。头天晚上22点往后甭吃东西喝水，身份证得揣上。见着医生把下午犯困乏力、心里容易发急、在吃苏糖酸镁这几样都摆出来，别漏。","followup_id":null}"""
+            )
+            val signalsDay5 = kernel.proactiveInsightCheckinSource.pollAll(day5)
+            assertTrue(signalsDay5.isEmpty(), "4 天后对同一场 13号体检 换角度提醒必须被拦下")
+            val day5Prompt = capturedPrompts.last()
+            assertTrue(day5Prompt.contains("今晚连轴，13号体检别耽误"), "7 天历史窗口必须把 4 天前的洞察注入 prompt")
+            assertTrue(day5Prompt.contains("体检"), "7 天历史记录必须携带自动提取的 体检 隐形标签")
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
 }
