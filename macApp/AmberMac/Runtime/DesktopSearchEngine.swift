@@ -57,11 +57,15 @@ enum DesktopSearchURLIdentity {
 enum DesktopSearchImageDeduplicator {
     static func deduplicate(_ images: [DesktopSearchImage], maxCount: Int = 20) -> [DesktopSearchImage] {
         var indexByKey: [String: Int] = [:]
+        var indexByFilenameKey: [String: Int] = [:]
         var output: [DesktopSearchImage] = []
         for image in images {
-            guard DesktopExaClient.isValidHTTPURL(image.url) else { continue }
-            let key = DesktopSearchURLIdentity.dedupeKey(for: image.url)
-            if let existingIndex = indexByKey[key] {
+            guard DesktopExaClient.isValidHTTPURL(image.url),
+                  !DesktopSearchImageCurator.isLowQualityImageURL(image.url) else { continue }
+            let key = DesktopSearchURLIdentity.imageDedupeKey(for: image.url)
+            let filenameKey = DesktopSearchURLIdentity.imageFilenameDedupeKey(for: image.url)
+            let matchedIndex = indexByKey[key] ?? filenameKey.flatMap { indexByFilenameKey[$0] }
+            if let existingIndex = matchedIndex {
                 var existing = output[existingIndex]
                 if (existing.alt == nil || existing.alt == existing.title), let newAlt = image.alt, !newAlt.isEmpty {
                     existing.alt = newAlt
@@ -76,8 +80,12 @@ enum DesktopSearchImageDeduplicator {
                     existing.snippet = newSnippet
                 }
                 output[existingIndex] = existing
+                indexByKey[key] = existingIndex
+                if let filenameKey { indexByFilenameKey[filenameKey] = existingIndex }
             } else {
-                indexByKey[key] = output.count
+                let nextIndex = output.count
+                indexByKey[key] = nextIndex
+                if let filenameKey { indexByFilenameKey[filenameKey] = nextIndex }
                 output.append(image)
                 if output.count >= maxCount { break }
             }

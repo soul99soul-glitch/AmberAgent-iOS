@@ -159,8 +159,11 @@ extension DesktopWorkspace {
         }
         noteConversationHistory(value, edited: !streamingCheckpoint)
         updateSummary(value)
+        let capturedWindowStartSeq = windowStartSeq(for: value.id)
         enqueue(ownerID: value.id) {
-            let saved = try await self.storage.save(value)
+            let savedWindow = try await self.storage.saveWindow(value, windowStartSeq: capturedWindowStartSeq)
+            let saved = savedWindow.conversation
+            self.applySavedWindow(savedWindow, for: value.id)
             self.durableConversationIDs.insert(value.id)
             guard let index = self.conversations.firstIndex(where: { $0.id == value.id }) else { return }
             // Keep first-match semantics from the old linear searches without paying O(N²)
@@ -186,6 +189,7 @@ extension DesktopWorkspace {
                 var reconciled = current
                 reconciled.canonicalJSON = actual.canonicalJSON
                 reconciled.unsupportedPartCount = actual.unsupportedPartCount
+                reconciled.nodeID = actual.nodeID
                 reconciled.variantIDs = actual.variantIDs
                 reconciled.editableTextPartIndex = actual.editableTextPartIndex
                 reconciled.editableText = actual.editableText
@@ -197,6 +201,7 @@ extension DesktopWorkspace {
                 reconciled.parts = actual.parts
                 if current != reconciled { self.conversations[index].messages[messageIndex] = reconciled }
             }
+            self.updateSummary(self.conversations[index])
         }
     }
 

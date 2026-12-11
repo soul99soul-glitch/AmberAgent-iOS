@@ -87,7 +87,17 @@ final class DesktopWorkspace {
     var sidebarResults: [DesktopConversationSearchResult] = []
     var isSearching = false
     var searchErrorMessage: String?
+    struct ConversationWindowState: Equatable {
+        var windowStartSeq: Int64
+        var hasOlder: Bool
+        var totalNodeCount: Int
+    }
+
     var loadingConversationIDs: Set<UUID> = []
+    var conversationWindows: [UUID: ConversationWindowState] = [:]
+    var loadingOlderConversationIDs: Set<UUID> = []
+    var isStorageReadOnlyLegacyFallback = false
+    @ObservationIgnored var olderConversationLoads: [UUID: Task<Int, Never>] = [:]
     var errorMessage: String?
     /// Active interactive chat generations by conversation ID (sorted by start order via `generationOrder`).
     static let defaultMaxConcurrentTasks = 2
@@ -767,9 +777,40 @@ final class DesktopWorkspace {
         settings.setSelectedModelReasoning(level)
     }
 
+    func windowStartSeq(for id: UUID) -> Int64 {
+        conversationWindows[id]?.windowStartSeq ?? Int64.min
+    }
+
+    func hasOlderMessages(for id: UUID) -> Bool {
+        conversationWindows[id]?.hasOlder ?? false
+    }
+
+    func isLoadingOlderMessages(for id: UUID) -> Bool {
+        loadingOlderConversationIDs.contains(id)
+    }
+
+    func applySavedWindow(_ window: DesktopConversationWindow, for id: UUID) {
+        if let existing = conversationWindows[id], existing.windowStartSeq < window.windowStartSeq {
+            // An older-page load extended the in-memory window while this save was in flight:
+            // preserve the earlier windowStartSeq & hasOlder so we never lose visibility of older rows.
+            conversationWindows[id] = ConversationWindowState(
+                windowStartSeq: existing.windowStartSeq,
+                hasOlder: existing.hasOlder,
+                totalNodeCount: max(window.totalNodeCount, conversations.first(where: { $0.id == id })?.messages.count ?? 0)
+            )
+        } else {
+            conversationWindows[id] = ConversationWindowState(
+                windowStartSeq: window.windowStartSeq,
+                hasOlder: window.hasOlder,
+                totalNodeCount: window.totalNodeCount
+            )
+        }
+    }
+
     func load() async {
         do {
             summaries = DesktopConversationSummary.ordered(try await storage.listSummaries())
+            isStorageReadOnlyLegacyFallback = await storage.isReadOnlyLegacyFallback()
             refreshSidebar()
             let botIDs = specialistBotConversationIDs
             selectedID = summaries.first(where: { !botIDs.contains($0.id) })?.id ?? summaries.first?.id
@@ -796,9 +837,10 @@ final class DesktopWorkspace {
         let task = Task {
             defer { loadingConversationIDs.remove(id); conversationLoads[id] = nil }
             do {
-                guard var value = try await storage.load(id) else {
+                guard let window = try await storage.loadHotWindow(id, minTail: 80, hardCap: 400) else {
                     throw DesktopRuntimeError.message("找不到会话文件。")
                 }
+                var value = window.conversation
                 guard let summary = summaries.first(where: { $0.id == id }),
                       !conversations.contains(where: { $0.id == id }) else { return }
                 value.title = summary.title
@@ -807,6 +849,12 @@ final class DesktopWorkspace {
                 for index in value.messages.indices where value.messages[index].state == .streaming {
                     value.messages[index].state = .cancelled
                 }
+                conversationWindows[id] = ConversationWindowState(
+                    windowStartSeq: window.windowStartSeq,
+                    hasOlder: window.hasOlder,
+                    totalNodeCount: window.totalNodeCount
+                )
+                isStorageReadOnlyLegacyFallback = await storage.isReadOnlyLegacyFallback()
                 insertLoadedConversation(value)
                 durableConversationIDs.insert(id)
                 updateSummary(value)
@@ -834,6 +882,87 @@ final class DesktopWorkspace {
     func waitUntilSelectedConversationLoaded() async {
         guard let selectedID else { return }
         await conversationLoads[selectedID]?.value
+    }
+
+    @discardableResult
+    func loadOlderMessages(for id: UUID, limit: Int = 60) async -> Int {
+        if let running = olderConversationLoads[id] { return await running.value }
+        guard let state = conversationWindows[id], state.hasOlder, state.windowStartSeq > Int64.min else { return 0 }
+        loadingOlderConversationIDs.insert(id)
+        let beforeSeq = state.windowStartSeq
+        let task = Task<Int, Never> {
+            defer {
+                loadingOlderConversationIDs.remove(id)
+                olderConversationLoads[id] = nil
+            }
+            do {
+                let page = try await storage.loadOlderMessages(id, beforeSeq: beforeSeq, limit: limit)
+                guard let index = conversations.firstIndex(where: { $0.id == id }) else { return 0 }
+                let existingIDs = Set(conversations[index].messages.map(\.id))
+                let fresh = page.messages.filter { !existingIDs.contains($0.id) }
+                if !fresh.isEmpty {
+                    conversations[index].messages.insert(contentsOf: fresh, at: 0)
+                    noteConversationHistory(conversations[index], edited: true)
+                }
+                if let currentState = conversationWindows[id] {
+                    let nextStart = page.firstSeq > Int64.min ? min(currentState.windowStartSeq, page.firstSeq) : currentState.windowStartSeq
+                    conversationWindows[id] = ConversationWindowState(
+                        windowStartSeq: nextStart,
+                        hasOlder: page.hasOlder,
+                        totalNodeCount: max(currentState.totalNodeCount, conversations[index].messages.count)
+                    )
+                }
+                return fresh.count
+            } catch {
+                recordError("加载更早消息失败，请重试。", owner: id)
+                return 0
+            }
+        }
+        olderConversationLoads[id] = task
+        return await task.value
+    }
+
+    @discardableResult
+    func ensureMessageLoaded(_ messageID: UUID, in id: UUID) async -> Bool {
+        if let loadTask = conversationLoads[id] { await loadTask.value }
+        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return false }
+        if conversations[index].messages.contains(where: { $0.id == messageID }) { return true }
+        if let running = olderConversationLoads[id] { _ = await running.value }
+        guard let currentIndex = conversations.firstIndex(where: { $0.id == id }) else { return false }
+        if conversations[currentIndex].messages.contains(where: { $0.id == messageID }) { return true }
+        guard let state = conversationWindows[id], state.hasOlder, state.windowStartSeq > Int64.min else { return false }
+        loadingOlderConversationIDs.insert(id)
+        let beforeSeq = state.windowStartSeq
+        let task = Task<Int, Never> {
+            defer {
+                loadingOlderConversationIDs.remove(id)
+                olderConversationLoads[id] = nil
+            }
+            do {
+                let page = try await storage.loadOlderMessagesUntil(id, messageID: messageID, beforeSeq: beforeSeq)
+                guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return 0 }
+                let existingIDs = Set(conversations[idx].messages.map(\.id))
+                let fresh = page.messages.filter { !existingIDs.contains($0.id) }
+                if !fresh.isEmpty {
+                    conversations[idx].messages.insert(contentsOf: fresh, at: 0)
+                    noteConversationHistory(conversations[idx], edited: true)
+                }
+                if let currentState = conversationWindows[id] {
+                    let nextStart = page.firstSeq > Int64.min ? min(currentState.windowStartSeq, page.firstSeq) : currentState.windowStartSeq
+                    conversationWindows[id] = ConversationWindowState(
+                        windowStartSeq: nextStart,
+                        hasOlder: page.hasOlder,
+                        totalNodeCount: max(currentState.totalNodeCount, conversations[idx].messages.count)
+                    )
+                }
+                return fresh.count
+            } catch {
+                return 0
+            }
+        }
+        olderConversationLoads[id] = task
+        _ = await task.value
+        return conversations.first(where: { $0.id == id })?.messages.contains(where: { $0.id == messageID }) == true
     }
 
     var normalizedSearch: String { searchText.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
@@ -897,7 +1026,10 @@ final class DesktopWorkspace {
     }
 
     func updateSummary(_ conversation: DesktopConversation) {
-        let value = DesktopConversationSummary(conversation)
+        var value = DesktopConversationSummary(conversation)
+        if let total = conversationWindows[conversation.id]?.totalNodeCount {
+            value.messageCount = max(value.messageCount, total)
+        }
         if let index = summaries.firstIndex(where: { $0.id == value.id }) {
             guard summaries[index] != value else {
                 if !normalizedSearch.isEmpty { refreshSidebar() }
@@ -927,6 +1059,10 @@ final class DesktopWorkspace {
         if contextPresentationCache?.0.owner == id { contextPresentationCache = nil }
         recentLoadedConversations.removeAll { $0 == id }
         lastStreamingCheckpoints[id] = nil
+        conversationWindows[id] = nil
+        loadingOlderConversationIDs.remove(id)
+        olderConversationLoads[id]?.cancel()
+        olderConversationLoads[id] = nil
     }
 
     private func touchLoadedConversation(_ id: UUID) {
@@ -1045,8 +1181,8 @@ final class DesktopWorkspace {
         }
         do {
             let request = try requestConfiguration()
-            return mutateBranch(messageID: messageID, request: request) { conversation, responseID in
-                try await self.storage.regenerate(conversation, messageID: messageID, responseID: responseID)
+            return mutateBranch(messageID: messageID, request: request) { conversation, windowStartSeq, responseID in
+                try await self.storage.regenerateInWindow(conversation, windowStartSeq: windowStartSeq, messageID: messageID, responseID: responseID)
             }
         } catch { recordError(error.localizedDescription, owner: selectedID); return nil }
     }
@@ -1062,8 +1198,8 @@ final class DesktopWorkspace {
         }
         do {
             let request = try requestConfiguration()
-            return mutateBranch(messageID: messageID, request: request, completion: completion) { conversation, responseID in
-                try await self.storage.editMessage(conversation, messageID: messageID,
+            return mutateBranch(messageID: messageID, request: request, completion: completion) { conversation, windowStartSeq, responseID in
+                try await self.storage.editMessageInWindow(conversation, windowStartSeq: windowStartSeq, messageID: messageID,
                     textPartIndex: message.editableTextPartIndex ?? 0, text: text, responseID: responseID)
             }
         } catch { recordError(error.localizedDescription, owner: selectedID); completion?(false); return nil }
@@ -1074,13 +1210,13 @@ final class DesktopWorkspace {
         guard let ownerConvID = selectedID,
               let deleted = selectedConversation?.messages.first(where: { $0.id == messageID }) else { return nil }
         let deletedRef = deleted.resolvedOrigin(in: ownerConvID)
-        return mutateBranch(messageID: messageID) { conversation, _ in
-            var updated = try await self.storage.deleteMessage(conversation, messageID: messageID)
+        return mutateBranch(messageID: messageID) { conversation, windowStartSeq, _ in
+            var window = try await self.storage.deleteMessageInWindow(conversation, windowStartSeq: windowStartSeq, messageID: messageID)
             var touched = false
-            for idx in updated.messages.indices {
-                if let ref = updated.messages[idx].replyTo,
+            for idx in window.conversation.messages.indices {
+                if let ref = window.conversation.messages[idx].replyTo,
                    ref.originRef == deletedRef {
-                    updated.messages[idx].replyTo = DesktopReplyTo(
+                    window.conversation.messages[idx].replyTo = DesktopReplyTo(
                         conversationId: ref.conversationId,
                         originLedgerId: ref.originLedgerId,
                         eventId: ref.eventId,
@@ -1092,12 +1228,12 @@ final class DesktopWorkspace {
                 }
             }
             if touched {
-                updated = try await self.storage.save(updated)
+                window = try await self.storage.saveWindow(window.conversation, windowStartSeq: window.windowStartSeq)
             }
             if self.pendingReplyDrafts[ownerConvID]?.originRef == deletedRef {
                 self.pendingReplyDrafts[ownerConvID] = nil
             }
-            return updated
+            return window
         }
     }
 
@@ -1158,14 +1294,14 @@ final class DesktopWorkspace {
         guard let message = selectedConversation?.messages.first(where: { $0.id == messageID }),
               message.variantIDs.indices.contains(index), message.variantIDs[index] != message.id else { return nil }
         let variantID = message.variantIDs[index]
-        return mutateBranch(messageID: messageID) { conversation, _ in
-            try await self.storage.selectVariant(conversation, messageID: messageID, variantID: variantID)
+        return mutateBranch(messageID: messageID) { conversation, windowStartSeq, _ in
+            try await self.storage.selectVariantInWindow(conversation, windowStartSeq: windowStartSeq, messageID: messageID, variantID: variantID)
         }
     }
 
     func mutateBranch(messageID: UUID, request: (DesktopProviderConfiguration, String)? = nil,
         completion: (@MainActor (Bool) -> Void)? = nil,
-        action: @escaping @MainActor (DesktopConversation, UUID) async throws -> DesktopConversation) -> Task<Void, Never>? {
+        action: @escaping @MainActor (DesktopConversation, Int64, UUID) async throws -> DesktopConversationWindow) -> Task<Void, Never>? {
         guard !isLoading, !isSelectedConversationGenerating, !isSelectedConversationMutatingBranch,
               !isManagingBackup, let owner = selectedID, !hasBackgroundWriter(owner),
               selectedConversation?.messages.contains(where: { $0.id == messageID }) == true else {
@@ -1190,7 +1326,9 @@ final class DesktopWorkspace {
                     throw DesktopRuntimeError.message("会话尚未保存成功，请导出备份并检查磁盘后重试。")
                 }
                 guard let original = conversations.first(where: { $0.id == owner }) else { return }
-                let saved = try await action(original, responseID)
+                let savedWindow = try await action(original, windowStartSeq(for: owner), responseID)
+                let saved = savedWindow.conversation
+                applySavedWindow(savedWindow, for: owner)
                 guard let index = conversations.firstIndex(where: { $0.id == owner }) else { return }
                 conversations[index].messages = saved.messages
                 if let canonical = saved.canonicalJSON { conversations[index].canonicalJSON = canonical }

@@ -14,6 +14,7 @@ kotlin {
             export(project(":ai-provider-claude"))
             export(project(":core:types"))
             export(project(":core:conversation-storage"))
+            export(project(":core:conversation-store-sqlite"))
             export(project(":core:agent-runtime"))
             export(project(":core:agent-utils"))
             export(project(":feature:tools:api"))
@@ -22,6 +23,7 @@ kotlin {
 
     compilerOptions {
         optIn.add("kotlin.uuid.ExperimentalUuidApi")
+        optIn.add("app.amber.core.storage.conversation.InternalConversationStorageApi")
     }
 
     sourceSets {
@@ -35,6 +37,7 @@ kotlin {
             api(project(":ai-provider-claude"))
             api(project(":core:types"))
             api(project(":core:conversation-storage"))
+            api(project(":core:conversation-store-sqlite"))
             api(project(":core:agent-runtime"))
             api(project(":core:agent-utils"))
             api(project(":feature:tools:api"))

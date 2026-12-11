@@ -197,7 +197,7 @@ struct DesktopSSEParser: Sendable {
             ? "/v2/events/stream?after=\(seq)&deviceState=\(deviceState)"
             : "/v2/events/stream?deviceState=\(deviceState)"
 
-        for address in connection.addrs {
+        for address in DesktopCloudClient.orderedAddresses(connection.addrs) {
             guard generation == self.generation, !Task.isCancelled else { return .failedToConnect }
             let host = address.contains(":") ? "[\(address)]" : address
             guard let url = URL(string: "https://\(host):\(connection.port)\(query)") else { continue }

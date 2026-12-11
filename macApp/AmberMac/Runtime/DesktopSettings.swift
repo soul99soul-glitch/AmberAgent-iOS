@@ -35,6 +35,32 @@ enum DesktopMessageFontFamily: String, Codable, CaseIterable, Identifiable, Send
     }
 }
 
+/// Controls whether and how the model's reasoning/thinking card is shown in the transcript.
+/// Does not disable backend model reasoning; `.hidden` only hides the UI card.
+enum DesktopThinkingDisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case hidden
+    case collapsed
+    case expanded
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .hidden: "不显示"
+        case .collapsed: "默认折叠"
+        case .expanded: "默认展开"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .hidden: "不在对话中显示思考过程卡片，不影响模型正常推理。"
+        case .collapsed: "保留思考过程入口，完成后默认收起，点击可随时展开查看。"
+        case .expanded: "思考过程默认保持展开显示。"
+        }
+    }
+}
+
 protocol DesktopCredentialStore {
     func load(id: UUID) throws -> String
     func save(_ value: String, id: UUID) throws
@@ -111,9 +137,36 @@ final class DesktopSettings {
     }
     var assistantName: String { didSet { persist() } }
     var userNickname: String { didSet { persist() } }
-    var reasoningExpandedByDefault: Bool { didSet { persist() } }
+    private var storedThinkingDisplayMode: DesktopThinkingDisplayMode
+    var thinkingDisplayMode: DesktopThinkingDisplayMode {
+        get { storedThinkingDisplayMode }
+        set {
+            guard storedThinkingDisplayMode != newValue else { return }
+            storedThinkingDisplayMode = newValue
+            if newValue == .expanded && !reasoningExpandedByDefault {
+                reasoningExpandedByDefault = true
+                return
+            } else if newValue == .collapsed && reasoningExpandedByDefault {
+                reasoningExpandedByDefault = false
+                return
+            }
+            persist()
+        }
+    }
+    var showsThinking: Bool { thinkingDisplayMode != .hidden }
+    var reasoningExpandedByDefault: Bool {
+        didSet {
+            guard !isInitializing else { return }
+            if storedThinkingDisplayMode != .hidden {
+                storedThinkingDisplayMode = reasoningExpandedByDefault ? .expanded : .collapsed
+            }
+            persist()
+        }
+    }
     /// iOS「自动展开思考」: open while the model is thinking, fold softly once the answer starts.
     var autoExpandThinking: Bool { didSet { persist() } }
+    /// Aligned with iOS: default to segmented block delivery so streaming avoids mid-markdown jitter.
+    var replyDeliveryMode: DesktopReplyDeliveryMode { didSet { persist() } }
     var automaticallyFollowGeneration: Bool { didSet { persist() } }
     /// Tool calls stay in the conversation data either way; this only hides their cards in the transcript.
     var hidesToolCalls: Bool { didSet { persist() } }
@@ -183,6 +236,8 @@ final class DesktopSettings {
         var userNickname: String?
         var reasoningExpandedByDefault: Bool?
         var autoExpandThinking: Bool?
+        var thinkingDisplayMode: DesktopThinkingDisplayMode?
+        var replyDeliveryMode: DesktopReplyDeliveryMode?
         var automaticallyFollowGeneration: Bool?
         var hidesToolCalls: Bool?
         var intelligentUIEnabled: Bool?
@@ -228,8 +283,11 @@ final class DesktopSettings {
         storedMessageFontSize = min(22, max(12, record?.messageFontSize ?? 14))
         assistantName = record?.assistantName ?? "Amber"
         userNickname = record?.userNickname ?? "你"
-        reasoningExpandedByDefault = record?.reasoningExpandedByDefault ?? false
+        let loadedReasoningExpanded = record?.reasoningExpandedByDefault ?? false
+        reasoningExpandedByDefault = loadedReasoningExpanded
+        storedThinkingDisplayMode = record?.thinkingDisplayMode ?? (loadedReasoningExpanded ? .expanded : .collapsed)
         autoExpandThinking = record?.autoExpandThinking ?? true
+        replyDeliveryMode = record?.replyDeliveryMode ?? .default
         automaticallyFollowGeneration = record?.automaticallyFollowGeneration ?? true
         hidesToolCalls = record?.hidesToolCalls ?? false
         intelligentUIEnabled = record?.intelligentUIEnabled ?? true
@@ -473,6 +531,8 @@ final class DesktopSettings {
             messageFontFamily: messageFontFamily, messageFontSize: messageFontSize,
             assistantName: assistantName, userNickname: userNickname,
             reasoningExpandedByDefault: reasoningExpandedByDefault, autoExpandThinking: autoExpandThinking,
+            thinkingDisplayMode: storedThinkingDisplayMode,
+            replyDeliveryMode: replyDeliveryMode,
             automaticallyFollowGeneration: automaticallyFollowGeneration, hidesToolCalls: hidesToolCalls,
             intelligentUIEnabled: intelligentUIEnabled, injectCurrentTimePerTurn: injectCurrentTimePerTurn,
             sendShortcut: sendShortcut, notificationsEnabled: notificationsEnabled,

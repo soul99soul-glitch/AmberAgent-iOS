@@ -300,6 +300,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         createdAt ?? parsedCanonicalCreatedAt ?? voiceCallTranscriptTimestamp
     }
     var unsupportedPartCount = 0
+    var nodeID: String? = nil
     var variantIDs: [UUID] = []
     var editableTextPartIndex: Int?
     var editableText: String?
@@ -850,6 +851,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
 
     init(id: UUID = UUID(), role: DesktopMessageRole, text: String, reasoning: String = "",
          state: DesktopMessageState = .complete, canonicalJSON: String? = nil, unsupportedPartCount: Int = 0,
+         nodeID: String? = nil,
          variantIDs: [UUID] = [], editableTextPartIndex: Int? = nil, editableText: String? = nil,
          estimatedTokens: Int? = nil, images: [DesktopMessageImage] = [], videos: [DesktopVideoMedia] = [],
          audios: [DesktopAudioMedia] = [], tools: [DesktopToolCall] = [],
@@ -870,6 +872,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         self.createdAt = createdAt
         parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)
         self.unsupportedPartCount = unsupportedPartCount
+        self.nodeID = nodeID
         self.variantIDs = variantIDs
         self.editableTextPartIndex = editableTextPartIndex
         self.editableText = editableText
@@ -887,7 +890,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, reasoning, state, canonicalJSON, unsupportedPartCount
+        case id, role, text, reasoning, state, canonicalJSON, unsupportedPartCount, nodeID
         case variantIDs, editableTextPartIndex, editableText, estimatedTokens
         case images, videos, audios, tools, parts, originRef, replyTo, reactions, botRelay
         case isHiddenFromTimeline, createdAt
@@ -905,6 +908,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt)
         parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)
         unsupportedPartCount = try container.decodeIfPresent(Int.self, forKey: .unsupportedPartCount) ?? 0
+        nodeID = try container.decodeIfPresent(String.self, forKey: .nodeID)
         variantIDs = try container.decodeIfPresent([UUID].self, forKey: .variantIDs) ?? []
         editableTextPartIndex = try container.decodeIfPresent(Int.self, forKey: .editableTextPartIndex)
         editableText = try container.decodeIfPresent(String.self, forKey: .editableText)
@@ -939,6 +943,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         try container.encode(state, forKey: .state)
         try container.encodeIfPresent(canonicalJSON, forKey: .canonicalJSON)
         try container.encode(unsupportedPartCount, forKey: .unsupportedPartCount)
+        try container.encodeIfPresent(nodeID, forKey: .nodeID)
         try container.encode(variantIDs, forKey: .variantIDs)
         try container.encodeIfPresent(editableTextPartIndex, forKey: .editableTextPartIndex)
         try container.encodeIfPresent(editableText, forKey: .editableText)
@@ -968,8 +973,10 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
             }
         }
         if !parts.isEmpty {
-            let joinedText = parts.compactMap { $0.kind == .text ? $0.text : nil }.joined()
-            if joinedText == text || text.isEmpty {
+            let textParts = parts.compactMap { $0.kind == .text ? $0.text : nil }
+            let joinedTight = textParts.joined()
+            let joinedParagraphs = textParts.joined(separator: "\n\n")
+            if joinedTight == text || joinedParagraphs == text || text.isEmpty {
                 return parts
             }
         }
@@ -1119,15 +1126,21 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
               let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return []
         }
-        return array.compactMap { item in
-            guard let url = metadataString(item, "url") else { return nil }
-            return DesktopMessageImage(
+        var seen = Set<String>()
+        var output: [DesktopMessageImage] = []
+        for item in array {
+            guard let url = metadataString(item, "url"),
+                  !DesktopSearchImageCurator.isLowQualityImageURL(url) else { continue }
+            let key = DesktopSearchURLIdentity.imageDedupeKey(for: url)
+            guard seen.insert(key).inserted else { continue }
+            output.append(DesktopMessageImage(
                 url: url,
                 name: metadataString(item, "name") ?? metadataString(item, "alt"),
                 title: metadataString(item, "title") ?? metadataString(item, "alt"),
                 sourceURL: metadataString(item, "sourceURL")
-            )
+            ))
         }
+        return output
     }
 }
 

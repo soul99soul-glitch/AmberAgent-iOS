@@ -118,6 +118,7 @@ struct TtsEngineProfile: Codable, Equatable, Identifiable, Sendable {
     /// Optional style/emotion prompt (e.g. for `gpt-4o-mini-tts`).
     var instructions: String
     var streaming: Bool
+    var miniMaxPronunciationRules: [String]? = nil
 
     static func systemDefault(speed: Double = 1.0) -> TtsEngineProfile {
         TtsEngineProfile(

@@ -6,6 +6,14 @@ enum DesktopMathSegment: Equatable {
 }
 
 enum DesktopMathTokenizer {
+    static func containsInlineFormula(_ source: String) -> Bool {
+        guard source.contains("$") || source.contains("\\(") else { return false }
+        return inline(source).contains {
+            if case .formula = $0 { return true }
+            return false
+        }
+    }
+
     static func inline(_ source: String) -> [DesktopMathSegment] {
         let chars = Array(source)
         var result: [DesktopMathSegment] = [], text = "", index = 0

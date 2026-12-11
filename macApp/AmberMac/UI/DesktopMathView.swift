@@ -122,11 +122,18 @@ struct DesktopMathTextView: View {
     var streaming = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.desktopStreamingMarkdown) private var streamingMarkdown
+    @Environment(\.desktopSegmentedBlockEntrance) private var segmentedBlockEntrance
     @State private var cache = DesktopMathTextCache()
 
     var body: some View {
         let rendered = cache.render(source: source, fontSize: fontSize, dark: scheme == .dark, streaming: streaming || streamingMarkdown)
-        rendered.text.modifier(DesktopStreamingTextModifier(text: source, active: streaming, visibleCount: rendered.visibleCount))
+        rendered.text.modifier(
+            DesktopStreamingTextModifier(
+                text: source,
+                active: streaming && !segmentedBlockEntrance,
+                visibleCount: rendered.visibleCount
+            )
+        )
     }
 }
 

@@ -694,9 +694,19 @@ final class DesktopToolPresentationCache: @unchecked Sendable {
             screenshot = CrossDeviceToolNames.processScreenshot(tool.name, output: tool.output)
             returns = DesktopPixelAgent.decodeReturnItems(tool)
             var images: [DesktopMessageImage] = [], videos = tool.videos, audios = tool.audios
-            var imageURLs = Set<String>(), videoURLs = Set(videos.map(\.url)), audioURLs = Set(audios.map(\.url))
+            let isSearchTool = DesktopSearchImageCurator.isSearchToolName(tool.name)
+            var imageKeys = Set<String>(), videoURLs = Set(videos.map(\.url)), audioURLs = Set(audios.map(\.url))
             func addImage(_ image: DesktopMessageImage) {
-                if !image.url.isEmpty, imageURLs.insert(image.url).inserted { images.append(image) }
+                let trimmed = image.url.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                if isSearchTool {
+                    guard !DesktopSearchImageCurator.isLowQualityImageURL(trimmed) else { return }
+                    let key = DesktopSearchURLIdentity.imageDedupeKey(for: trimmed)
+                    guard imageKeys.insert(key).inserted else { return }
+                } else {
+                    guard imageKeys.insert(trimmed).inserted else { return }
+                }
+                images.append(image)
             }
             for image in tool.images { addImage(image) }
             if tool.output.utf8.contains(0x5B) && tool.output.utf8.contains(0x28) {

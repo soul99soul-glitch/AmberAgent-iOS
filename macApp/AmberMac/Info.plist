@@ -11,7 +11,16 @@
 <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
-<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+<key>NSAppTransportSecurity</key>
+<dict>
+    <key>NSAllowsLocalNetworking</key><true/>
+    <!-- Amber Cloud Self uses HTTPS with the SPKI pin from the pairing link. -->
+    <key>NSExceptionDomains</key>
+    <dict>
+        <key>49.233.86.10</key>
+        <dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+    </dict>
+</dict>
 <key>NSCalendarsFullAccessUsageDescription</key><string>Amber 需要访问你的本机日历以读取、创建或修改你批准的日程。</string>
 <key>NSRemindersFullAccessUsageDescription</key><string>Amber 需要访问你的本机提醒事项以读取、创建或完成你批准的待办。</string>
 <key>NSMicrophoneUsageDescription</key><string>Amber 需要使用你的麦克风以进行实时语音通话。</string>

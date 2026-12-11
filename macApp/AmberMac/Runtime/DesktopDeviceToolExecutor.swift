@@ -954,14 +954,22 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         let limit = min(max(1, args["limit"]?.intValue ?? 5), 10)
         let sinceMs = args["sinceMs"]?.int64Value
         do {
-            let all = try await storage.loadAll()
-            let ordered = all.sorted { $0.updatedAt > $1.updatedAt }
-            var hits: [[String: Any]] = []
-            var hasMore = false
-            for conv in ordered {
-                if let sinceMs, Int64(conv.updatedAt.timeIntervalSince1970 * 1_000) < sinceMs {
+            // Use SQLite FTS5 search first so we never deserialize every conversation on disk.
+            let searchHits = try await storage.search(query)
+            var candidateIDs: [UUID] = []
+            var seenIDs: Set<UUID> = []
+            for hit in searchHits {
+                if let sinceMs, Int64(hit.updatedAt.timeIntervalSince1970 * 1_000) < sinceMs {
                     continue
                 }
+                if seenIDs.insert(hit.conversationID).inserted {
+                    candidateIDs.append(hit.conversationID)
+                }
+            }
+            var hits: [[String: Any]] = []
+            var hasMore = false
+            for convID in candidateIDs {
+                guard let conv = try await storage.load(convID) else { continue }
                 let convHits = DesktopHistoryTools.search(query: query, in: conv.messages, covered: [], limit: limit + 1)
                 for hit in convHits {
                     if hits.count >= limit {

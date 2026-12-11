@@ -483,6 +483,7 @@ private struct DesktopTTSEngineEditorSheet: View {
     @State private var voiceId: String
     @State private var speed: Double
     @State private var instructions: String
+    @State private var pronunciationDictionary: String
     @State private var errorMessage: String?
 
     init(
@@ -503,6 +504,7 @@ private struct DesktopTTSEngineEditorSheet: View {
         _voiceId = State(initialValue: initialProfile?.voiceId ?? kind.defaultVoiceId)
         _speed = State(initialValue: initialProfile?.speed ?? 1.0)
         _instructions = State(initialValue: initialProfile?.instructions ?? "")
+        _pronunciationDictionary = State(initialValue: initialProfile?.miniMaxPronunciationRules?.joined(separator: "\n") ?? "")
     }
 
     var body: some View {
@@ -603,6 +605,19 @@ private struct DesktopTTSEngineEditorSheet: View {
                     provider == .minimax ? "情绪风格（可选）" : "语气风格（可选）",
                     text: $instructions
                 )
+
+                if provider == .minimax {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("发音词典")
+                        TextEditor(text: $pronunciationDictionary)
+                            .font(.system(.body, design: .monospaced))
+                            .frame(height: 72)
+                            .accessibilityLabel("发音词典")
+                        Text("每行一条，例如「啥嘞/(sha4)(lei5)」。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
@@ -641,6 +656,17 @@ private struct DesktopTTSEngineEditorSheet: View {
             errorMessage = "请先填写声音名称"
             return
         }
+        let pronunciationRules = pronunciationDictionary
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        if provider == .minimax, pronunciationRules.contains(where: { rule in
+            let parts = rule.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            return parts.count != 2 || parts.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+        }) {
+            errorMessage = "发音词典请每行填写「词语/读音」，例如「啥嘞/(sha4)(lei5)」。"
+            return
+        }
         let profile = TtsEngineProfile(
             id: initialProfile?.id ?? UUID().uuidString.lowercased(),
             name: trimmedName,
@@ -653,7 +679,8 @@ private struct DesktopTTSEngineEditorSheet: View {
             voiceId: voiceId.trimmingCharacters(in: .whitespacesAndNewlines),
             speed: speed,
             instructions: instructions.trimmingCharacters(in: .whitespacesAndNewlines),
-            streaming: true
+            streaming: true,
+            miniMaxPronunciationRules: provider == .minimax && !pronunciationRules.isEmpty ? pronunciationRules : nil
         )
         let keyArg = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : apiKeyInput
         if onSave(profile, keyArg) {

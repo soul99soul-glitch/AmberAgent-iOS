@@ -689,7 +689,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         let voiceSecrets = DesktopMemoryVoiceSecretStore()
         let settings = makeSettings(defaults: defaults, voiceSecrets: voiceSecrets)
 
-        let profile = TtsEngineProfile(
+        var profile = TtsEngineProfile(
             id: "cloud-minimax-tts",
             name: "MiniMax 自定义声音",
             provider: .minimax,
@@ -703,6 +703,13 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             instructions: "",
             streaming: true
         )
+        let utterance = "恁搁那儿弄啥嘞？"
+        let legacyProfile = try JSONDecoder().decode(TtsEngineProfile.self, from: JSONEncoder().encode(profile))
+        XCTAssertNil(legacyProfile.miniMaxPronunciationRules)
+        XCTAssertNil(CloudTTSClient.miniMaxRequestBody(text: utterance, profile: legacyProfile)["pronunciation_dict"])
+
+        let pronunciationRules = ["啥嘞/(sha4)(lei5)"]
+        profile.miniMaxPronunciationRules = pronunciationRules
         let saved = settings.upsertTtsProfile(profile, apiKey: "sk-super-secret-tts-key", activate: true)
         XCTAssertNotNil(saved)
         XCTAssertEqual(settings.activeTtsProfile().id, profile.id)
@@ -712,6 +719,11 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         XCTAssertEqual(settings.speechRate, 0.35)
         let reopened = makeSettings(defaults: defaults, voiceSecrets: voiceSecrets)
         XCTAssertEqual(reopened.activeTtsProfile().speed, 1.4)
+        XCTAssertEqual(reopened.activeTtsProfile().miniMaxPronunciationRules, pronunciationRules)
+        let requestBody = CloudTTSClient.miniMaxRequestBody(text: utterance, profile: reopened.activeTtsProfile())
+        let pronunciationDict = requestBody["pronunciation_dict"] as? [String: [String]]
+        XCTAssertEqual(pronunciationDict?["tone"], pronunciationRules)
+        XCTAssertEqual(requestBody["text"] as? String, utterance)
 
         // Verify raw API key NEVER leaks into UserDefaults.
         let storedBlob = defaults.data(forKey: DesktopSettings.voiceSettingsDefaultsKey)

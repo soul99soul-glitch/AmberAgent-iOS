@@ -320,6 +320,10 @@ struct DesktopToolActivity: Equatable {
         value.hasPrefix("正在") ? String(value.dropFirst(2)) : value
     }
 
+    static func argumentsForStatus(_ input: String) -> [String: Any] {
+        arguments(input)
+    }
+
     private static func arguments(_ input: String) -> [String: Any] {
         guard input.utf8.count <= 16_384,
               let object = try? JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any] else { return [:] }
@@ -337,6 +341,250 @@ struct DesktopToolActivity: Equatable {
         let collapsed = IOSCredentialRedactor.redactCredentials(raw).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !collapsed.isEmpty else { return nil }
         return collapsed.count > detailLimit ? String(collapsed.prefix(detailLimit - 1)) + "…" : collapsed
+    }
+}
+
+/// Human-like single-line status copy and unique-placement arbitration for desktop transcript rows.
+enum DesktopHumanStatusPhrase {
+    enum Placement: Equatable, Sendable {
+        case none
+        case header(String)
+        case toolBar
+    }
+
+    private static let roboticExactPhrases: Set<String> = [
+        "正在使用工具", "正在使用工具…", "正在使用工具...",
+        "正在处理", "正在处理…", "正在处理...",
+        "正在生成", "正在生成…", "正在生成...",
+        "正在等待回复", "正在等待回复…", "正在等待回复...",
+        "正在执行操作", "正在执行操作…", "正在执行操作...",
+        "正在整理回复", "正在整理回复…", "正在整理回复..."
+    ]
+
+    private static let zeroInfoWaitingClauses: Set<String> = [
+        "收到", "好的", "好", "明白", "我来处理", "我正在处理",
+        "正在处理", "仍在处理", "还在处理", "正在处理中", "仍在处理中", "还在处理中",
+        "继续处理", "继续处理中", "正在继续", "正在继续处理", "仍在继续处理", "还在继续处理",
+        "正在操作", "正在操作中", "仍在操作中", "还在操作中", "继续操作", "继续操作中",
+        "继续下一步", "继续下一步操作", "正在继续下一步", "正在进行下一步",
+        "正在执行", "正在执行中", "仍在执行中", "还在执行中",
+        "请稍候", "请稍等", "稍候", "稍等", "稍等一下", "稍候片刻", "请稍等一下", "请稍候片刻",
+        "马上就好", "马上好", "一会就好", "让我继续", "我继续处理", "仍在继续", "还在继续",
+        "still working", "processing", "please wait", "working on it", "hold on", "one moment",
+        "continuing", "continuing next step"
+    ]
+
+    private static let substantiveSignalKeywords: [String] = [
+        "?", "？", "失败", "错误", "异常", "阻断", "超时", "无法", "发现", "检测到",
+        "已完成", "完成", "找到", "结果", "确认", "授权", "允许", "注意",
+        "failed", "error", "blocked", "found", "completed", "warning"
+    ]
+
+    /// Filters out robotic boilerplate phrases while preserving natural persona-generated status lines.
+    static func sanitizedPersonaPhrase(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if roboticExactPhrases.contains(trimmed) {
+            return nil
+        }
+        if trimmed.hasPrefix("已完成"), trimmed.contains("步操作") {
+            return nil
+        }
+        if trimmed.hasPrefix("正在整理回复") {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// True only when `raw` is a short zero-information waiting phrase (aligned with iOS `ChatTaskCommentaryCoalescer`).
+    static func isZeroInformationWaitingText(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 48 else { return false }
+        if trimmed.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) }) {
+            return false
+        }
+        let lower = trimmed.lowercased()
+        if substantiveSignalKeywords.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        let separators = CharacterSet(charactersIn: "，,；;。.！!…~\n\r\t")
+        let clauses = lower
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !clauses.isEmpty else { return false }
+        return clauses.allSatisfy { zeroInfoWaitingClauses.contains($0) }
+    }
+
+    /// Generates a warm, natural single-line status phrase for a tool call.
+    /// When `hidesDetails` is true (user enabled "隐藏工具调用"), keeps the copy conversational without exposing raw arguments.
+    static func livePhrase(for tool: DesktopToolCall, hidesDetails: Bool = false) -> String {
+        let activity = DesktopToolActivity(tool)
+        let detail = hidesDetails ? nil : activity.detail
+
+        switch tool.status {
+        case .pending:
+            if hidesDetails { return "等你确认一下…" }
+            let stripped = activity.title.replacingOccurrences(of: "等待确认：", with: "")
+            return "等你确认一下 · \(stripped)"
+        case .denied:
+            return hidesDetails ? "这步没有继续…" : activity.summary
+        case .running:
+            return runningPhrase(for: tool, activity: activity, detail: detail, hidesDetails: hidesDetails)
+        case .complete:
+            return completedPhrase(for: tool, activity: activity, detail: detail, hidesDetails: hidesDetails)
+        }
+    }
+
+    /// Single source of truth for where a streaming assistant row renders its live single-line status.
+    /// Guarantees at most ONE live status line per assistant message row.
+    static func resolvePlacement(
+        isStreaming: Bool,
+        isTaskStopping: Bool,
+        hidesToolCalls: Bool,
+        hasVisibleTools: Bool,
+        hasAnyToolActivity: Bool,
+        activeTools: [DesktopToolCall],
+        personaPhrase: String?,
+        hasReasoning: Bool,
+        hasVisibleReplyText: Bool,
+        isBufferingFirstSegment: Bool
+    ) -> Placement {
+        guard isStreaming else { return .none }
+        if isTaskStopping {
+            return .header("正在停止…")
+        }
+        if !hidesToolCalls && hasVisibleTools {
+            return .toolBar
+        }
+        if let activeTool = activeTools.last(where: { $0.status == .running || $0.status == .pending }) {
+            return .header(livePhrase(for: activeTool, hidesDetails: hidesToolCalls))
+        }
+        if hasAnyToolActivity {
+            if let naturalPersona = sanitizedPersonaPhrase(personaPhrase) {
+                return .header(naturalPersona)
+            }
+            return .header(hasVisibleReplyText ? "顺手收个尾…" : "理一下头绪，马上说…")
+        }
+        if let naturalPersona = sanitizedPersonaPhrase(personaPhrase) {
+            return .header(naturalPersona)
+        }
+        if isBufferingFirstSegment {
+            return .header("理一下头绪，马上说…")
+        }
+        if hasReasoning && !hasVisibleReplyText {
+            return .header("琢磨一下…")
+        }
+        return .header(hasVisibleReplyText ? "还在写着呢…" : "想一下怎么说…")
+    }
+
+    private static func runningPhrase(
+        for tool: DesktopToolCall,
+        activity: DesktopToolActivity,
+        detail: String?,
+        hidesDetails: Bool
+    ) -> String {
+        switch tool.name {
+        case "search_web", "exa_search":
+            if hidesDetails { return "正帮你去网上查着呢…" }
+            if let detail { return "去网上翻翻「\(detail)」…" }
+            return "去网上翻翻最新消息…"
+        case "scrape_web", "exa_contents":
+            if hidesDetails { return "正点开网页细看呢…" }
+            if let detail { return "点开 \(detail) 细看一眼…" }
+            return "点开网页细看一眼…"
+        case "exa_answer", "exa_find_similar":
+            if hidesDetails { return "正顺藤摸瓜查着呢…" }
+            if let detail { return "查一下「\(detail)」…" }
+            return "顺藤摸瓜查一下…"
+        case "memory_tool":
+            let args = DesktopToolActivity.argumentsForStatus(tool.input)
+            switch (args["action"] as? String)?.lowercased() {
+            case "create", "edit":
+                return "顺手记进咱们的备忘里…"
+            case "delete":
+                return "顺手整理一下旧记录…"
+            default:
+                return "翻翻咱们的记录…"
+            }
+        case "history_search", "history_fetch":
+            return "翻翻之前的聊天记录…"
+        case "workspace_file_list", "workspace_file_read":
+            if hidesDetails { return "手头翻一下资料…" }
+            if let detail { return "手头看看 \(detail)…" }
+            return "手头查一下文件…"
+        case "workspace_file_write", "workspace_artifact_delete":
+            if hidesDetails { return "手头改一下文件…" }
+            if let detail { return "动手处理一下 \(detail)…" }
+            return "手头改一下文件…"
+        case "terminal_exec":
+            return hidesDetails ? "手头查一下…" : "手头跑条命令核对一下…"
+        case "subagent_dispatch":
+            return "小队已经出发去查了…"
+        case "model_council_run":
+            return "叫上大伙一起商量一下…"
+        case "todo_add", "todo_complete", "todo_list":
+            return "翻一下待办清单…"
+        case "leave_note":
+            return "顺手记张小便签…"
+        case "plugin__apple_schedule__calendar_events", "plugin__apple_schedule__reminders",
+             "plugin__feishu_calendar__list_events", "plugin__feishu_calendar__freebusy",
+             "plugin__feishu_calendar__create_event":
+            return "翻一下日程安排…"
+        case "get_time_info":
+            return "看一眼现在几点…"
+        case "agent_soul_get", "agent_soul_update":
+            return "调整一下我的设定…"
+        case CrossDeviceToolNames.deviceList, DesktopCrossDevicePhase2ToolNames.sendToDevice,
+             CrossDeviceToolNames.deviceCall, CrossDeviceToolNames.delegateTo,
+             CrossDeviceToolNames.deviceScreenSnapshot, DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
+             CrossDeviceToolNames.deviceSendFile, CrossDeviceToolNames.handoffToDevice,
+             CrossDeviceToolNames.relaySendToDevice, CrossDeviceToolNames.relayListInbox,
+             CrossDeviceToolNames.relayReceiveItem:
+            let base = activity.title
+            return base.hasSuffix("…") ? base : "\(base)…"
+        default:
+            return hidesDetails ? "正帮你查着呢…" : "顺手核对一下…"
+        }
+    }
+
+    private static func completedPhrase(
+        for tool: DesktopToolCall,
+        activity: DesktopToolActivity,
+        detail: String?,
+        hidesDetails: Bool
+    ) -> String {
+        switch tool.name {
+        case "search_web", "exa_search":
+            if let detail { return "网上查好了 · \(detail)" }
+            return "网上查好了"
+        case "scrape_web", "exa_contents":
+            if let detail { return "网页看完了 · \(detail)" }
+            return "网页看完了"
+        case "exa_answer", "exa_find_similar":
+            if let detail { return "查到眉目了 · \(detail)" }
+            return "查到眉目了"
+        case "memory_tool":
+            let args = DesktopToolActivity.argumentsForStatus(tool.input)
+            switch (args["action"] as? String)?.lowercased() {
+            case "create", "edit": return "已经记下来了"
+            case "delete": return "旧记录理好了"
+            default: return "翻过咱们的记录了"
+            }
+        case "history_search", "history_fetch":
+            return "翻过之前的聊天了"
+        case "workspace_file_list", "workspace_file_read":
+            if let detail { return "文件看完了 · \(detail)" }
+            return "文件看完了"
+        case "workspace_file_write", "workspace_artifact_delete":
+            if let detail { return "文件改好了 · \(detail)" }
+            return "文件改好了"
+        case "terminal_exec":
+            return "命令核对完了"
+        default:
+            return hidesDetails ? "查好了" : activity.summary
+        }
     }
 }
 
@@ -368,7 +616,7 @@ struct DesktopTurnToolProgress: Equatable {
 
         if let activeTool {
             self.status = activeTool.status
-            self.headline = latestActivity.summary
+            self.headline = DesktopHumanStatusPhrase.livePhrase(for: activeTool, hidesDetails: false)
             self.englishHeadline = latestActivity.englishSummary
             let currentStep = min(completedCount + 1, stepCount)
             self.stepBadge = stepCount > 1 ? "第 \(currentStep)/\(stepCount) 步" : nil
@@ -379,20 +627,16 @@ struct DesktopTurnToolProgress: Equatable {
             self.stepBadge = stepCount > 1 ? "\(completedCount)/\(stepCount) 步" : nil
         } else if isStreaming && !hasReplyText {
             self.status = .running
-            self.headline = "正在整理回复 · \(latestActivity.summary)"
-            self.englishHeadline = "Synthesizing reply · \(latestActivity.englishSummary)"
-            self.stepBadge = stepCount > 1 ? "已完成 \(stepCount) 步" : nil
+            self.headline = "理一下头绪，马上说…"
+            self.englishHeadline = "Organizing reply · \(latestActivity.englishSummary)"
+            self.stepBadge = stepCount > 1 ? "查完 \(stepCount) 步" : nil
         } else {
             self.status = .complete
-            if stepCount == 1 {
-                self.headline = latestActivity.summary
-                self.englishHeadline = latestActivity.englishSummary
-                self.stepBadge = nil
-            } else {
-                self.headline = "已完成 \(stepCount) 步操作 · \(latestActivity.summary)"
-                self.englishHeadline = "Completed \(stepCount) steps · \(latestActivity.englishSummary)"
-                self.stepBadge = "\(stepCount) 步"
-            }
+            self.headline = DesktopHumanStatusPhrase.livePhrase(for: latestTool, hidesDetails: false)
+            self.englishHeadline = stepCount == 1
+                ? latestActivity.englishSummary
+                : "Completed \(stepCount) steps · \(latestActivity.englishSummary)"
+            self.stepBadge = stepCount > 1 ? "\(stepCount) 步" : nil
         }
     }
 }
@@ -536,7 +780,9 @@ enum DesktopTranscriptTurnGrouping {
         var mergedAudios: [DesktopAudioMedia] = []
         var mergedParts: [DesktopMessageContentPart] = []
 
-        for message in messages {
+        var seenUpfrontAck = false
+        for (messageIndex, message) in messages.enumerated() {
+            let isLastMessage = messageIndex == messages.count - 1
             let trimmedReasoning = message.reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedReasoning.isEmpty, mergedReasonings.last != trimmedReasoning {
                 mergedReasonings.append(trimmedReasoning)
@@ -549,14 +795,24 @@ enum DesktopTranscriptTurnGrouping {
                 }
             }
             let trimmedText = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedText.isEmpty {
+            let isIntermediateToolRound = !message.tools.isEmpty && !isLastMessage
+            let suppressZeroInfoIntermediateText = isIntermediateToolRound
+                && seenUpfrontAck
+                && DesktopHumanStatusPhrase.isZeroInformationWaitingText(trimmedText)
+            if !trimmedText.isEmpty && !suppressZeroInfoIntermediateText {
+                if !message.tools.isEmpty {
+                    seenUpfrontAck = true
+                }
                 mergedTexts.append(message.text)
             }
             mergedImages.append(contentsOf: message.images)
             mergedVideos.append(contentsOf: message.videos)
             mergedAudios.append(contentsOf: message.audios)
-            for part in message.parts {
+            let sourceParts = message.orderedContentParts
+            for part in sourceParts {
+                if part.kind == .reasoning { continue }
                 if part.kind == .tool && hidesToolCalls { continue }
+                if part.kind == .text, suppressZeroInfoIntermediateText { continue }
                 mergedParts.append(part)
             }
         }

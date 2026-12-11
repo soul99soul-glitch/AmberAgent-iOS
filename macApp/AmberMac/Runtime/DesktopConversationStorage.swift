@@ -6,6 +6,7 @@ actor DesktopKMPConversationStorage: DesktopConversationStorage {
     private let interactionSidecar: DesktopMessageInteractionSidecarStore
 
     init(directory: URL) {
+        DesktopConversationBlobResolver.register(directory: directory)
         repository = DesktopConversationRepository(directory: directory.path)
         interactionSidecar = DesktopMessageInteractionSidecarStore(directory: directory)
     }
@@ -30,6 +31,35 @@ actor DesktopKMPConversationStorage: DesktopConversationStorage {
         return interactionSidecar.hydrate(decoded)
     }
 
+    func loadHotWindow(_ id: UUID, minTail: Int = 80, hardCap: Int = 400) async throws -> DesktopConversationWindow? {
+        guard let json = try await repository.loadHotWindow(
+            id: id.uuidString,
+            minTail: Int32(minTail),
+            hardCap: Int32(hardCap)
+        ) else { return nil }
+        var decoded = try DesktopJSON.decode(DesktopConversationWindow.self, from: json)
+        decoded.conversation = interactionSidecar.hydrate(decoded.conversation)
+        return decoded
+    }
+
+    func loadOlderMessages(_ id: UUID, beforeSeq: Int64, limit: Int = 60) async throws -> DesktopOlderMessagesPage {
+        let json = try await repository.loadOlderMessages(
+            id: id.uuidString,
+            beforeSeq: beforeSeq,
+            limit: Int32(limit)
+        )
+        return try hydrateOlderPage(json: json, conversationID: id)
+    }
+
+    func loadOlderMessagesUntil(_ id: UUID, messageID: UUID, beforeSeq: Int64) async throws -> DesktopOlderMessagesPage {
+        let json = try await repository.loadOlderMessagesUntil(
+            id: id.uuidString,
+            messageId: messageID.uuidString,
+            beforeSeq: beforeSeq
+        )
+        return try hydrateOlderPage(json: json, conversationID: id)
+    }
+
     func save(_ conversation: DesktopConversation) async throws -> DesktopConversation {
         try interactionSidecar.record(conversation: conversation)
         var projection = conversation
@@ -37,6 +67,20 @@ actor DesktopKMPConversationStorage: DesktopConversationStorage {
         let saved = try DesktopJSON.decode(DesktopConversation.self,
             from: await repository.saveProjection(json: DesktopJSON.encode(projection), recoveryDocument: conversation.canonicalJSON))
         return interactionSidecar.hydrate(saved)
+    }
+
+    func saveWindow(_ conversation: DesktopConversation, windowStartSeq: Int64) async throws -> DesktopConversationWindow {
+        try interactionSidecar.record(conversation: conversation)
+        var projection = conversation
+        projection.canonicalJSON = nil
+        let json = try await repository.saveWindowProjection(
+            json: DesktopJSON.encode(projection),
+            windowStartSeq: windowStartSeq,
+            recoveryDocument: conversation.canonicalJSON
+        )
+        var decoded = try DesktopJSON.decode(DesktopConversationWindow.self, from: json)
+        decoded.conversation = interactionSidecar.hydrate(decoded.conversation)
+        return decoded
     }
 
     func updateMetadata(_ id: UUID, title: String?, isPinned: Bool?) async throws {
@@ -58,11 +102,31 @@ actor DesktopKMPConversationStorage: DesktopConversationStorage {
         try await repository.exportDocument(json: DesktopJSON.encode(conversation))
     }
 
+    func exportDocumentInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64) async throws -> String {
+        try await repository.exportDocumentInWindow(
+            json: DesktopJSON.encode(conversation),
+            windowStartSeq: windowStartSeq
+        )
+    }
+
     func regenerate(_ conversation: DesktopConversation, messageID: UUID, responseID: UUID) async throws -> DesktopConversation {
         try interactionSidecar.record(conversation: conversation)
         let updated = try DesktopJSON.decode(DesktopConversation.self, from: await repository.regenerate(
             json: DesktopJSON.encode(conversation), messageId: messageID.uuidString, responseId: responseID.uuidString))
         return interactionSidecar.hydrate(updated)
+    }
+
+    func regenerateInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID, responseID: UUID) async throws -> DesktopConversationWindow {
+        try interactionSidecar.record(conversation: conversation)
+        let json = try await repository.regenerateInWindow(
+            json: DesktopJSON.encode(conversation),
+            windowStartSeq: windowStartSeq,
+            messageId: messageID.uuidString,
+            responseId: responseID.uuidString
+        )
+        var decoded = try DesktopJSON.decode(DesktopConversationWindow.self, from: json)
+        decoded.conversation = interactionSidecar.hydrate(decoded.conversation)
+        return decoded
     }
 
     func editMessage(_ conversation: DesktopConversation, messageID: UUID, textPartIndex: Int, text: String, responseID: UUID) async throws -> DesktopConversation {
@@ -73,11 +137,38 @@ actor DesktopKMPConversationStorage: DesktopConversationStorage {
         return interactionSidecar.hydrate(updated)
     }
 
+    func editMessageInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID, textPartIndex: Int, text: String, responseID: UUID) async throws -> DesktopConversationWindow {
+        try interactionSidecar.record(conversation: conversation)
+        let json = try await repository.editMessageInWindow(
+            json: DesktopJSON.encode(conversation),
+            windowStartSeq: windowStartSeq,
+            messageId: messageID.uuidString,
+            textPartIndex: Int32(textPartIndex),
+            text: text,
+            responseId: responseID.uuidString
+        )
+        var decoded = try DesktopJSON.decode(DesktopConversationWindow.self, from: json)
+        decoded.conversation = interactionSidecar.hydrate(decoded.conversation)
+        return decoded
+    }
+
     func deleteMessage(_ conversation: DesktopConversation, messageID: UUID) async throws -> DesktopConversation {
         try interactionSidecar.record(conversation: conversation)
         let updated = try DesktopJSON.decode(DesktopConversation.self, from: await repository.deleteMessage(
             json: DesktopJSON.encode(conversation), messageId: messageID.uuidString))
         return interactionSidecar.hydrate(updated)
+    }
+
+    func deleteMessageInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID) async throws -> DesktopConversationWindow {
+        try interactionSidecar.record(conversation: conversation)
+        let json = try await repository.deleteMessageInWindow(
+            json: DesktopJSON.encode(conversation),
+            windowStartSeq: windowStartSeq,
+            messageId: messageID.uuidString
+        )
+        var decoded = try DesktopJSON.decode(DesktopConversationWindow.self, from: json)
+        decoded.conversation = interactionSidecar.hydrate(decoded.conversation)
+        return decoded
     }
 
     func selectVariant(_ conversation: DesktopConversation, messageID: UUID, variantID: UUID) async throws -> DesktopConversation {
@@ -87,10 +178,34 @@ actor DesktopKMPConversationStorage: DesktopConversationStorage {
         return interactionSidecar.hydrate(updated)
     }
 
+    func selectVariantInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID, variantID: UUID) async throws -> DesktopConversationWindow {
+        try interactionSidecar.record(conversation: conversation)
+        let json = try await repository.selectVariantInWindow(
+            json: DesktopJSON.encode(conversation),
+            windowStartSeq: windowStartSeq,
+            messageId: messageID.uuidString,
+            variantId: variantID.uuidString
+        )
+        var decoded = try DesktopJSON.decode(DesktopConversationWindow.self, from: json)
+        decoded.conversation = interactionSidecar.hydrate(decoded.conversation)
+        return decoded
+    }
+
     func delete(_ id: UUID) async throws {
         try await repository.delete(id: id.uuidString)
         do { try interactionSidecar.removeConversation(id) }
         catch { throw DesktopConversationDeletionError.interactionCleanupFailed }
     }
-}
 
+    func isReadOnlyLegacyFallback() async -> Bool {
+        repository.isReadOnlyLegacyFallback()
+    }
+
+    private func hydrateOlderPage(json: String, conversationID: UUID) throws -> DesktopOlderMessagesPage {
+        var page = try DesktopJSON.decode(DesktopOlderMessagesPage.self, from: json)
+        guard !page.messages.isEmpty else { return page }
+        let shell = DesktopConversation(id: conversationID, title: "", updatedAt: Date(), messages: page.messages)
+        page.messages = interactionSidecar.hydrate(shell).messages
+        return page
+    }
+}

@@ -40,6 +40,9 @@ class DesktopConversationBranchingTest {
     private fun decode(value: String): DesktopConversation = Json.decodeFromString(value)
     private fun canonical(value: DesktopConversation): Conversation = JsonInstant.decodeFromString(value.canonicalJSON!!)
 
+    private suspend fun exported(repository: DesktopConversationRepository, value: DesktopConversation): Conversation =
+        JsonInstant.decodeFromString(repository.exportDocument(Json.encodeToString(value)))
+
     @Test
     fun variantProjectionAndSelectionKeepFollowingNodesAndProviderParts(): Unit = runBlocking {
         val directory = Files.createTempDirectory("amber-desktop-select").toFile()
@@ -54,13 +57,15 @@ class DesktopConversationBranchingTest {
             assertEquals("editable", initial.messages.first().editableText)
             val selected = decode(repository.selectVariant(saved, original.currentMessages[1].id.toString(),
                 original.messageNodes[1].messages.first().id.toString()))
-            val actual = canonical(selected)
+            val actual = exported(repository, selected)
             assertEquals(original.messageNodes[1].copy(selectIndex = 0), actual.messageNodes[1])
             assertEquals(original.messageNodes.filterIndexed { index, _ -> index != 1 },
                 actual.messageNodes.filterIndexed { index, _ -> index != 1 })
             assertEquals(actual.currentMessages, DesktopProviderBridge.messages(Json.encodeToString(selected.messages)))
-            val reopened = decode(DesktopConversationRepository(directory.path).load(original.id.toString())!!)
-            assertEquals(actual, canonical(reopened))
+            val reopenedRepo = DesktopConversationRepository(directory.path)
+            val reopened = decode(reopenedRepo.load(original.id.toString())!!)
+            assertEquals(canonical(selected), canonical(reopened))
+            reopenedRepo.close()
         } finally { directory.deleteRecursively() }
     }
 
@@ -71,11 +76,14 @@ class DesktopConversationBranchingTest {
             val original = fixture()
             val repository = DesktopConversationRepository(directory.path)
             val saved = repository.save(repository.normalizeImport(JsonInstant.encodeToString(original)))
-            val result = canonical(decode(repository.deleteMessage(saved, original.currentMessages[1].id.toString())))
+            val deleted = decode(repository.deleteMessage(saved, original.currentMessages[1].id.toString()))
+            val result = exported(repository, deleted)
             assertEquals(original.messageNodes.filterIndexed { index, _ -> index != 1 }, result.messageNodes)
             assertEquals(original.title, result.title)
             assertEquals(original.isPinned, result.isPinned)
-            assertEquals(result, canonical(decode(DesktopConversationRepository(directory.path).load(original.id.toString())!!)))
+            val reopenedRepo = DesktopConversationRepository(directory.path)
+            assertEquals(canonical(deleted), canonical(decode(reopenedRepo.load(original.id.toString())!!)))
+            reopenedRepo.close()
         } finally { directory.deleteRecursively() }
     }
 
@@ -88,7 +96,7 @@ class DesktopConversationBranchingTest {
             val saved = repository.save(repository.normalizeImport(JsonInstant.encodeToString(original)))
             val responseID = "a1000000-0000-4000-8000-000000000001"
             val result = decode(repository.regenerate(saved, original.currentMessages[1].id.toString(), responseID))
-            val actual = canonical(result)
+            val actual = exported(repository, result)
             assertEquals(2, actual.messageNodes.size)
             assertEquals(original.messageNodes.first(), actual.messageNodes.first())
             assertEquals(original.messageNodes[1].id, actual.messageNodes[1].id)
@@ -98,7 +106,9 @@ class DesktopConversationBranchingTest {
             assertEquals("streaming", result.messages.last().state)
             val providerInput = DesktopProviderBridge.messages(Json.encodeToString(result.messages.dropLast(1)))
             assertEquals(listOf(original.currentMessages.first()), providerInput)
-            assertEquals(actual, canonical(decode(DesktopConversationRepository(directory.path).load(original.id.toString())!!)))
+            val reopenedRepo = DesktopConversationRepository(directory.path)
+            assertEquals(canonical(result), canonical(decode(reopenedRepo.load(original.id.toString())!!)))
+            reopenedRepo.close()
         } finally { directory.deleteRecursively() }
     }
 
@@ -112,7 +122,7 @@ class DesktopConversationBranchingTest {
             val responseID = "a2000000-0000-4000-8000-000000000002"
             val result = decode(repository.editMessage(saved, original.currentMessages.first().id.toString(), 1,
                 "edited body", responseID))
-            val actual = canonical(result)
+            val actual = exported(repository, result)
             val node = actual.messageNodes.first()
             assertEquals(2, actual.messageNodes.size)
             assertEquals(original.messageNodes.first().id, node.id)
@@ -127,7 +137,9 @@ class DesktopConversationBranchingTest {
             assertEquals(source.copy(id = edited.id, parts = expectedParts), edited)
             assertEquals(listOf(edited), DesktopProviderBridge.messages(Json.encodeToString(result.messages.dropLast(1))))
             assertEquals(responseID, result.messages.last().id)
-            assertEquals(actual, canonical(decode(DesktopConversationRepository(directory.path).load(original.id.toString())!!)))
+            val reopenedRepo = DesktopConversationRepository(directory.path)
+            assertEquals(canonical(result), canonical(decode(reopenedRepo.load(original.id.toString())!!)))
+            reopenedRepo.close()
         } finally { directory.deleteRecursively() }
     }
 
@@ -138,14 +150,14 @@ class DesktopConversationBranchingTest {
             val original = fixture()
             val repository = DesktopConversationRepository(directory.path)
             val saved = repository.save(repository.normalizeImport(JsonInstant.encodeToString(original)))
-            val file = directory.resolve("${original.id}.json")
-            val before = file.readBytes()
+            val before = repository.load(original.id.toString())!!
             val responseID = "a3000000-0000-4000-8000-000000000003"
             assertFailsWith<IllegalArgumentException> { repository.regenerate(saved, original.currentMessages.first().id.toString(), responseID) }
             assertFailsWith<IllegalArgumentException> { repository.editMessage(saved, original.currentMessages.first().id.toString(), 0, "cannot replace image", responseID) }
             assertFailsWith<IllegalArgumentException> { repository.selectVariant(saved, original.currentMessages.first().id.toString(), original.currentMessages[1].id.toString()) }
             assertFailsWith<IllegalArgumentException> { repository.regenerate(saved, original.currentMessages[1].id.toString(), original.currentMessages.first().id.toString()) }
-            kotlin.test.assertContentEquals(before, file.readBytes())
+            assertEquals(before, repository.load(original.id.toString())!!)
+            repository.close()
         } finally { directory.deleteRecursively() }
     }
 
@@ -157,14 +169,14 @@ class DesktopConversationBranchingTest {
             val repository = DesktopConversationRepository(directory.path)
             val saved = repository.save(repository.normalizeImport(JsonInstant.encodeToString(original)))
             val deleted = repository.deleteMessage(saved, original.currentMessages.first().id.toString())
-            val file = directory.resolve("${original.id}.json")
-            val before = file.readBytes()
+            val before = repository.load(original.id.toString())!!
             assertFailsWith<IllegalArgumentException> {
                 repository.regenerate(deleted, original.currentMessages[1].id.toString(),
                     "a4000000-0000-4000-8000-000000000004")
             }
-            kotlin.test.assertContentEquals(before, file.readBytes())
-            assertEquals(original.messageNodes.drop(1), canonical(decode(repository.load(original.id.toString())!!)).messageNodes)
+            assertEquals(before, repository.load(original.id.toString())!!)
+            assertEquals(original.messageNodes.drop(1), exported(repository, decode(before)).messageNodes)
+            repository.close()
         } finally { directory.deleteRecursively() }
     }
 

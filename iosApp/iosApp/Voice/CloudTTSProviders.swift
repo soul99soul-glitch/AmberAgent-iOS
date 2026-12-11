@@ -219,32 +219,7 @@ final class CloudTTSClient: CloudTTSSynthesizing, @unchecked Sendable {
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        var voiceSetting: [String: Any] = [
-            "voice_id": profile.voiceId.isEmpty ? profile.provider.defaultVoiceId : profile.voiceId,
-            "speed": profile.clampedSpeed,
-            "vol": 1.0,
-            "pitch": 0
-        ]
-        let emotion = profile.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !emotion.isEmpty, ["happy", "sad", "angry", "fearful", "disgusted", "surprised", "neutral"].contains(emotion.lowercased()) {
-            voiceSetting["emotion"] = emotion.lowercased()
-        }
-
-        let body: [String: Any] = [
-            "model": profile.model.isEmpty ? profile.provider.defaultModel : profile.model,
-            "text": text,
-            "stream": false,
-            "output_format": "hex",
-            "voice_setting": voiceSetting,
-            "audio_setting": [
-                "sample_rate": 32000,
-                "bitrate": 128000,
-                "format": "mp3",
-                "channel": 1
-            ]
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONSerialization.data(withJSONObject: Self.miniMaxRequestBody(text: text, profile: profile))
 
         let (data, response) = try await session.data(for: request)
         try validateHTTPResponse(response, data: data, apiKey: apiKey)
@@ -259,6 +234,37 @@ final class CloudTTSClient: CloudTTSSynthesizing, @unchecked Sendable {
 
         let audioBytes = try Self.decodeMiniMaxT2AResponse(data, apiKey: apiKey)
         return CloudTTSAudioChunk(data: audioBytes, formatHint: "mp3")
+    }
+
+    static func miniMaxRequestBody(text: String, profile: TtsEngineProfile) -> [String: Any] {
+        var voiceSetting: [String: Any] = [
+            "voice_id": profile.voiceId.isEmpty ? profile.provider.defaultVoiceId : profile.voiceId,
+            "speed": profile.clampedSpeed,
+            "vol": 1.0,
+            "pitch": 0
+        ]
+        let emotion = profile.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !emotion.isEmpty, ["happy", "sad", "angry", "fearful", "disgusted", "surprised", "neutral"].contains(emotion.lowercased()) {
+            voiceSetting["emotion"] = emotion.lowercased()
+        }
+
+        var body: [String: Any] = [
+            "model": profile.model.isEmpty ? profile.provider.defaultModel : profile.model,
+            "text": text,
+            "stream": false,
+            "output_format": "hex",
+            "voice_setting": voiceSetting,
+            "audio_setting": [
+                "sample_rate": 32000,
+                "bitrate": 128000,
+                "format": "mp3",
+                "channel": 1
+            ]
+        ]
+        if let rules = profile.miniMaxPronunciationRules, !rules.isEmpty {
+            body["pronunciation_dict"] = ["tone": rules]
+        }
+        return body
     }
 
     static func decodeMiniMaxT2AResponse(_ data: Data, apiKey: String? = nil) throws -> Data {

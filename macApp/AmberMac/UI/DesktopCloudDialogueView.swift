@@ -158,7 +158,9 @@ struct DesktopCloudDialogueView: View {
                                 .contextMenu { messageActions(event) }
                                 .id(event.origin)
                             }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .transaction(value: session.projection.messages.count) { $0.animation = nil }
                     }
                     .defaultScrollAnchor(.bottom)
                 }

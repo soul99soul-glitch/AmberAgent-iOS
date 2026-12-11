@@ -452,7 +452,7 @@ extension DesktopSearchEngine {
             }
         }
 
-        let deduplicatedImages = DesktopSearchImageDeduplicator.deduplicate(collectedImages, maxCount: 20)
+        let deduplicatedImages = DesktopSearchImageDeduplicator.deduplicate(collectedImages, maxCount: 12)
         var text = lines.joined(separator: "\n")
         if text.count > DesktopSearchExecutionOutput.maxOutputChars {
             let dropped = text.count - DesktopSearchExecutionOutput.maxOutputChars
@@ -610,8 +610,10 @@ extension DesktopSearchEngine {
                 let url = ns.substring(with: r)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .replacingOccurrences(of: "&amp;", with: "&")
-                let key = DesktopSearchURLIdentity.dedupeKey(for: url)
-                guard DesktopExaClient.isValidHTTPURL(url), !seen.contains(key) else { continue }
+                let key = DesktopSearchURLIdentity.imageDedupeKey(for: url)
+                guard DesktopExaClient.isValidHTTPURL(url),
+                      !DesktopSearchImageCurator.isLowQualityImageURL(url),
+                      !seen.contains(key) else { continue }
                 seen.insert(key)
                 urls.append(url)
             }

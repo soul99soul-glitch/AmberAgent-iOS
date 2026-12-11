@@ -174,7 +174,7 @@ extension DesktopWorkspace {
                 guard let conversation = conversations.first(where: { $0.id == owner }) else {
                     throw DesktopRuntimeError.message("会话已删除，无法导出。")
                 }
-                let document = try await storage.exportDocument(conversation)
+                let document = try await storage.exportDocumentInWindow(conversation, windowStartSeq: windowStartSeq(for: owner))
                 try await Task.detached { try DesktopFileIO.export(document, to: url) }.value
             } catch { recordError("导出失败，请检查目标文件夹权限并重试。", owner: owner) }
         }
@@ -189,8 +189,11 @@ extension DesktopWorkspace {
         return performFileTask { [self] in
             do {
                 _ = await flushConversationWrites()
-                guard let value = conversations.first(where: { $0.id == owner }) else {
+                guard var value = conversations.first(where: { $0.id == owner }) else {
                     throw DesktopRuntimeError.message("会话已删除，无法导出。")
+                }
+                if hasOlderMessages(for: owner), let full = try await storage.load(owner) {
+                    value = full
                 }
                 switch format {
                 case .markdown: try await DesktopConversationExport.writeMarkdown(value, to: url)
@@ -300,7 +303,9 @@ extension DesktopWorkspace {
                     latest.messages.append(DesktopMessage(id: runID, role: .assistant,
                         text: document + "\n\n已保存到会话文件：`" + path + "`。"))
                     latest.updatedAt = Date()
-                    let saved = try await storage.save(latest)
+                    let savedWindow = try await storage.saveWindow(latest, windowStartSeq: windowStartSeq(for: owner))
+                    let saved = savedWindow.conversation
+                    applySavedWindow(savedWindow, for: owner)
                     guard let index = conversations.firstIndex(where: { $0.id == owner }) else { return }
                     conversations[index].messages = saved.messages
                     if let canonical = saved.canonicalJSON { conversations[index].canonicalJSON = canonical }
@@ -334,7 +339,7 @@ extension DesktopWorkspace {
         let operation = Task<Data, Error> {
             _ = await flush()
             try Task.checkCancellation()
-            let value = try await backupCoordinator.snapshot(current: conversations)
+            let value = try await backupCoordinator.snapshot(current: conversations, windowStartSeqs: conversationWindows.mapValues(\.windowStartSeq))
             let encode = Task.detached { try DesktopBackup.encode(value, password: password) }
             return try await withTaskCancellationHandler { try await encode.value } onCancel: { encode.cancel() }
         }
@@ -354,7 +359,7 @@ extension DesktopWorkspace {
             defer { isManagingBackup = false }
             do {
                 _ = await flush()
-                let value = try await backupCoordinator.snapshot(current: conversations)
+                let value = try await backupCoordinator.snapshot(current: conversations, windowStartSeqs: conversationWindows.mapValues(\.windowStartSeq))
                 let encode = Task.detached { try DesktopBackup.encode(value, password: password) }
                 let data = try await withTaskCancellationHandler { try await encode.value } onCancel: { encode.cancel() }
                 try Task.checkCancellation()

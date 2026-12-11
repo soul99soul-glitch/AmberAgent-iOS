@@ -26,6 +26,7 @@ final class DesktopRemoteImageCache {
         return cache
     }()
     private var inFlight: [String: (UUID, Task<Decoded?, Never>)] = [:]
+    private var rejectedSearchKeys: Set<String> = []
     private var pendingCopy: UUID?
 
     private func cachedImage(for key: String) -> NSImage? {
@@ -33,18 +34,38 @@ final class DesktopRemoteImageCache {
     }
 
     func loadImage(from raw: String, request: Request? = nil) async -> NSImage? {
-        let key = await Self.cacheKey(raw: raw, request: request)
+        await loadImageInternal(from: raw, request: request, validateSearchQuality: false)
+    }
+
+    /// Loads and validates a search reference image; returns `nil` when fetch fails, decode fails,
+    /// dimensions/aspect ratio are unsuitable, or pixel sampling detects a blank/white/solid tile.
+    func loadSearchImage(from raw: String, request: Request? = nil) async -> NSImage? {
+        await loadImageInternal(from: raw, request: request, validateSearchQuality: true)
+    }
+
+    private func loadImageInternal(
+        from raw: String,
+        request: Request?,
+        validateSearchQuality: Bool
+    ) async -> NSImage? {
+        let key = await Self.cacheKey(raw: raw, request: request, searchValidated: validateSearchQuality)
         guard !Task.isCancelled else { return nil }
+        if validateSearchQuality && rejectedSearchKeys.contains(key) { return nil }
         if let cached = cachedImage(for: key) { return cached }
         if let (_, running) = inFlight[key] { return await running.value?.image }
         let token = UUID()
-        let task = Task { await Self.decode(raw: raw, request: request) }
+        let task = Task { await Self.decode(raw: raw, request: request, validateSearchQuality: validateSearchQuality) }
         inFlight[key] = (token, task)
         let result = await task.value
         if inFlight[key]?.0 == token {
             inFlight[key] = nil
             if let result, result.cost <= Self.byteLimit {
                 memoryCache.setObject(result.image, forKey: key as NSString, cost: result.cost)
+            } else if result == nil && validateSearchQuality && !Task.isCancelled {
+                if rejectedSearchKeys.count >= 512 {
+                    rejectedSearchKeys.removeAll(keepingCapacity: true)
+                }
+                rejectedSearchKeys.insert(key)
             }
         }
         return result?.image
@@ -52,16 +73,28 @@ final class DesktopRemoteImageCache {
 
     func clear() {
         memoryCache.removeAllObjects()
+        rejectedSearchKeys.removeAll()
         for (_, task) in inFlight.values { task.cancel() }
         inFlight.removeAll()
     }
 
-    @concurrent nonisolated private static func cacheKey(raw: String, request: Request?) async -> String {
+    @concurrent nonisolated private static func cacheKey(
+        raw: String,
+        request: Request?,
+        searchValidated: Bool = false
+    ) async -> String {
         let digest = SHA256.hash(data: Data(raw.utf8))
-        return Data(digest).base64EncodedString() + (request.map { ":\($0.width):\($0.height):\($0.scale):\($0.tile)" } ?? ":original")
+        let mode = searchValidated ? ":search" : ""
+        return Data(digest).base64EncodedString()
+            + mode
+            + (request.map { ":\($0.width):\($0.height):\($0.scale):\($0.tile)" } ?? ":original")
     }
 
-    @concurrent nonisolated private static func decode(raw: String, request: Request?) async -> Decoded? {
+    @concurrent nonisolated private static func decode(
+        raw: String,
+        request: Request?,
+        validateSearchQuality: Bool = false
+    ) async -> Decoded? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let data: Data
         if text.prefix(11).lowercased() == "data:image/", let comma = text.firstIndex(of: ",") {
@@ -74,6 +107,10 @@ final class DesktopRemoteImageCache {
                   let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   remote.count <= 25 * 1024 * 1024 else { return nil }
             data = remote
+        } else if text.hasPrefix(DesktopConversationBlobResolver.schemePrefix) {
+            guard let blobURL = DesktopConversationBlobResolver.resolvedFileURL(from: text),
+                  let local = try? Data(contentsOf: blobURL, options: .mappedIfSafe) else { return nil }
+            data = local
         } else {
             let url: URL
             if let parsed = URL(string: text), parsed.isFileURL { url = parsed }
@@ -86,12 +123,25 @@ final class DesktopRemoteImageCache {
         guard !Task.isCancelled, let original = NSImage(data: data), original.size.width > 0, original.size.height > 0 else { return nil }
         let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         let frames = source.map(CGImageSourceGetCount) ?? 1
-        if let request, let source, frames == 1,
+        var originalPixelSize: (width: Int, height: Int)?
+        if let source,
            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let width = props[kCGImagePropertyPixelWidth] as? Int, let height = props[kCGImagePropertyPixelHeight] as? Int,
+           let width = props[kCGImagePropertyPixelWidth] as? Int,
+           let height = props[kCGImagePropertyPixelHeight] as? Int,
            width > 0, height > 0 {
             let rotated = (5...8).contains(props[kCGImagePropertyOrientation] as? Int ?? 1)
-            let pixels = rotated ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+            originalPixelSize = rotated ? (height, width) : (width, height)
+            if validateSearchQuality,
+               !DesktopSearchImageQualityEvaluator.isAcceptableDimensions(
+                   width: originalPixelSize!.width,
+                   height: originalPixelSize!.height
+               ) {
+                return nil
+            }
+        }
+
+        if let request, let source, frames == 1, let originalPixelSize {
+            let pixels = CGSize(width: originalPixelSize.width, height: originalPixelSize.height)
             let rendered = request.tile ? CGSize(width: request.width, height: request.height)
                 : DesktopMessageImageView.fittedSize(for: original.size, maxWidth: request.width, maxHeight: request.height)
             let factor = min(1, request.scale * max(rendered.width / pixels.width, rendered.height / pixels.height))
@@ -102,11 +152,32 @@ final class DesktopRemoteImageCache {
                 kCGImageSourceThumbnailMaxPixelSize: maxPixel,
                 kCGImageSourceShouldCacheImmediately: true,
             ] as CFDictionary) {
+                if validateSearchQuality,
+                   !DesktopSearchImageQualityEvaluator.isAcceptableSearchImage(
+                       thumbnail,
+                       pixelWidth: originalPixelSize.width,
+                       pixelHeight: originalPixelSize.height
+                   ) {
+                    return nil
+                }
                 return Decoded(image: NSImage(cgImage: thumbnail, size: original.size),
                     cost: decodedCost(width: thumbnail.width, height: thumbnail.height, frames: 1))
             }
         }
         let rep = original.representations.max { Double($0.pixelsWide) * Double($0.pixelsHigh) < Double($1.pixelsWide) * Double($1.pixelsHigh) }
+        if validateSearchQuality {
+            let pw = originalPixelSize?.width ?? rep?.pixelsWide ?? Int(original.size.width.rounded())
+            let ph = originalPixelSize?.height ?? rep?.pixelsHigh ?? Int(original.size.height.rounded())
+            guard DesktopSearchImageQualityEvaluator.isAcceptableDimensions(width: pw, height: ph) else {
+                return nil
+            }
+            let cgImage = source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+                ?? original.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            if let cgImage,
+               !DesktopSearchImageQualityEvaluator.isAcceptableSearchImage(cgImage, pixelWidth: pw, pixelHeight: ph) {
+                return nil
+            }
+        }
         return Decoded(image: original, cost: max(data.count, decodedCost(width: rep?.pixelsWide ?? 0,
             height: rep?.pixelsHigh ?? 0, frames: frames)))
     }
@@ -302,6 +373,295 @@ struct DesktopMessageImageGallery: View {
                 )
             ) {
                 DesktopMessageImagePreview(images: images, initialIndex: selectedPreviewIndex ?? 0)
+            }
+        }
+    }
+}
+
+/// Compact horizontal strip + auto-collapsing summary bar for curated search reference images.
+/// Silently removes any image that fails to load, is too small, has an extreme aspect ratio,
+/// or is detected as a pure-white / blank / solid-color tile. Hides completely if 0 valid images remain.
+struct DesktopSearchReferenceImagesView: View {
+    let images: [DesktopMessageImage]
+    let isStreaming: Bool
+    let hasReplyText: Bool
+    @Binding var manualExpanded: Bool?
+    var maxWidth: CGFloat = 560
+
+    private enum LoadState {
+        case loading
+        case valid(NSImage)
+        case rejected
+    }
+
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var statesByURL: [String: LoadState] = [:]
+    @State private var hoveringHeader = false
+    @State private var selectedPreviewIndex: Int?
+
+    private static let tileWidth: CGFloat = 138
+    private static let tileHeight: CGFloat = 92
+
+    private var shouldAutoCollapse: Bool {
+        !isStreaming || hasReplyText
+    }
+
+    private var isExpanded: Bool {
+        manualExpanded ?? !shouldAutoCollapse
+    }
+
+    /// Items that are either valid or still loading (rejected items are silently stripped).
+    private var visibleEntries: [(image: DesktopMessageImage, state: LoadState)] {
+        images.compactMap { image in
+            let state = statesByURL[image.url] ?? .loading
+            if case .rejected = state { return nil }
+            return (image, state)
+        }
+    }
+
+    private var validEntries: [(image: DesktopMessageImage, nsImage: NSImage)] {
+        images.compactMap { image in
+            if case .valid(let nsImage) = statesByURL[image.url] {
+                return (image, nsImage)
+            }
+            return nil
+        }
+    }
+
+    private var hasAnyLoading: Bool {
+        images.contains {
+            if case .loading = (statesByURL[$0.url] ?? .loading) { return true }
+            return false
+        }
+    }
+
+    var body: some View {
+        let visible = visibleEntries
+        let valid = validEntries
+        Group {
+            if !visible.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    if isExpanded {
+                        expandedView(visible: visible, valid: valid)
+                    } else {
+                        collapsedBar(displayCount: hasAnyLoading ? visible.count : valid.count, valid: valid)
+                    }
+                }
+                .frame(maxWidth: maxWidth, alignment: .leading)
+                .animation(reduceMotion ? .easeInOut(duration: 0.15) : .smooth(duration: 0.22), value: isExpanded)
+                .sheet(
+                    isPresented: Binding(
+                        get: { selectedPreviewIndex != nil && !valid.isEmpty },
+                        set: { if !$0 { selectedPreviewIndex = nil } }
+                    )
+                ) {
+                    DesktopMessageImagePreview(
+                        images: valid.map(\.image),
+                        initialIndex: min(selectedPreviewIndex ?? 0, max(0, valid.count - 1))
+                    )
+                }
+            }
+        }
+        .task(id: images.map(\.url)) {
+            await loadAllImages()
+        }
+    }
+
+    private func collapsedBar(displayCount: Int, valid: [(image: DesktopMessageImage, nsImage: NSImage)]) -> some View {
+        Button {
+            toggleExpanded()
+        } label: {
+            HStack(spacing: 8) {
+                if !valid.isEmpty {
+                    HStack(spacing: -5) {
+                        ForEach(Array(valid.prefix(4).enumerated()), id: \.offset) { idx, item in
+                            Image(nsImage: item.nsImage)
+                                .resizable()
+                                .interpolation(.high)
+                                .scaledToFill()
+                                .frame(width: 20, height: 20)
+                                .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                        .stroke(DesktopTheme.paper, lineWidth: 1.25)
+                                )
+                                .zIndex(Double(4 - idx))
+                        }
+                    }
+                } else {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                }
+
+                Text("参考图片 · \(displayCount) 张")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(hoveringHeader ? DesktopTheme.ink : DesktopTheme.inkSecondary)
+                    .lineLimit(1)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(hoveringHeader ? DesktopTheme.hover : DesktopTheme.paperDeep.opacity(0.62))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(DesktopTheme.hairline, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveringHeader = $0 }
+        .help("展开查看 \(displayCount) 张参考图片")
+        .accessibilityLabel("展开参考图片，共 \(displayCount) 张")
+        .accessibilityIdentifier("search-reference-images-collapsed")
+    }
+
+    private func expandedView(
+        visible: [(image: DesktopMessageImage, state: LoadState)],
+        valid: [(image: DesktopMessageImage, nsImage: NSImage)]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                toggleExpanded()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                    Text("参考图片 · \(visible.count) 张")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(hoveringHeader ? DesktopTheme.ink : DesktopTheme.inkSecondary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveringHeader = $0 }
+            .help("收起参考图片")
+            .accessibilityLabel("收起参考图片")
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 8) {
+                    ForEach(Array(visible.enumerated()), id: \.element.image.url) { _, entry in
+                        searchTile(entry: entry, valid: valid)
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+            .frame(maxWidth: maxWidth, alignment: .leading)
+        }
+        .accessibilityIdentifier("search-reference-images-expanded")
+    }
+
+    @ViewBuilder
+    private func searchTile(
+        entry: (image: DesktopMessageImage, state: LoadState),
+        valid: [(image: DesktopMessageImage, nsImage: NSImage)]
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let caption = (entry.image.title ?? entry.image.name)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validIdx = valid.firstIndex { $0.image.url == entry.image.url }
+
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                if let validIdx {
+                    selectedPreviewIndex = validIdx
+                }
+            } label: {
+                ZStack {
+                    DesktopTheme.card
+                    switch entry.state {
+                    case .valid(let nsImage):
+                        Image(nsImage: nsImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFill()
+                            .frame(width: Self.tileWidth, height: Self.tileHeight)
+                            .clipped()
+                    case .loading:
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(DesktopTheme.paperDeep.opacity(0.75))
+                            .overlay {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .opacity(0.65)
+                            }
+                    case .rejected:
+                        EmptyView()
+                    }
+                }
+                .frame(width: Self.tileWidth, height: Self.tileHeight)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(DesktopTheme.hairlineStrong.opacity(0.85), lineWidth: 0.75))
+            }
+            .buttonStyle(.plain)
+            .disabled(validIdx == nil)
+            .help(entry.image.displayTitle)
+            .accessibilityLabel(entry.image.displayTitle)
+
+            if let caption, !caption.isEmpty {
+                Text(caption)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: Self.tileWidth, alignment: .leading)
+            }
+        }
+    }
+
+    private func toggleExpanded() {
+        let next = !isExpanded
+        if reduceMotion {
+            manualExpanded = next
+        } else {
+            withAnimation(.smooth(duration: 0.22)) {
+                manualExpanded = next
+            }
+        }
+    }
+
+    private func loadAllImages() async {
+        let urls = images.map(\.url)
+        let activeSet = Set(urls)
+        // Drop stale entries if the image list changed while keeping already-loaded ones.
+        statesByURL = statesByURL.filter { activeSet.contains($0.key) }
+        let pendingURLs = urls.filter { statesByURL[$0] == nil }
+        guard !pendingURLs.isEmpty else { return }
+        for url in pendingURLs {
+            statesByURL[url] = .loading
+        }
+        let request = DesktopRemoteImageCache.Request(
+            width: Self.tileWidth,
+            height: Self.tileHeight,
+            scale: displayScale,
+            tile: true
+        )
+        await withTaskGroup(of: (String, NSImage?).self) { group in
+            for url in pendingURLs {
+                group.addTask {
+                    let loaded = await DesktopRemoteImageCache.shared.loadSearchImage(from: url, request: request)
+                    return (url, loaded)
+                }
+            }
+            for await (url, loaded) in group {
+                guard !Task.isCancelled else { return }
+                if let loaded {
+                    statesByURL[url] = .valid(loaded)
+                } else {
+                    statesByURL[url] = .rejected
+                }
             }
         }
     }

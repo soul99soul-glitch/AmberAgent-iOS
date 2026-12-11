@@ -258,15 +258,11 @@ extension DesktopCloudClient {
         pendingCacheWrites[id]?.2.cancel()
         let token = UUID()
         let directory = cacheDirectory, destination = file(id)
-        let write = DispatchWorkItem { [weak self] in
-            let failed: Bool
-            do {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                try JSONEncoder().encode(new).write(to: destination, options: .atomic)
-                failed = false
-            } catch {
-                failed = true
-            }
+        let write = Self.makeCacheWriteWorkItem(
+            projection: new,
+            directory: directory,
+            destination: destination
+        ) { [weak self] failed in
             Task { @MainActor [weak self] in
                 guard let self, self.pendingCacheWrites[id]?.0 == token else { return }
                 self.pendingCacheWrites[id] = nil
@@ -275,6 +271,25 @@ extension DesktopCloudClient {
         }
         pendingCacheWrites[id] = (token, new, write)
         Self.cacheWriter.asyncAfter(deadline: .now() + .milliseconds(150), execute: write)
+    }
+
+    nonisolated private static func makeCacheWriteWorkItem(
+        projection: DesktopCloudDialogueProjection,
+        directory: URL,
+        destination: URL,
+        onComplete: @escaping @Sendable (Bool) -> Void
+    ) -> DispatchWorkItem {
+        DispatchWorkItem {
+            let failed: Bool
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try JSONEncoder().encode(projection).write(to: destination, options: .atomic)
+                failed = false
+            } catch {
+                failed = true
+            }
+            onComplete(failed)
+        }
     }
 
     /// The unscoped feed is the authenticated public index. Private messages are fetched only on opening their scope.

@@ -8,11 +8,49 @@ struct DesktopTranscriptFocus: Equatable {
 }
 
 @MainActor
+private final class DesktopSegmentedCommitBox {
+    private var messageID: UUID?
+    private var committedByPart: [Int: (utf16Count: Int, prefix: String)] = [:]
+
+    func committedPrefix(
+        for segment: String,
+        messageID: UUID,
+        partIndex: Int,
+        isStreaming: Bool
+    ) -> String {
+        if self.messageID != messageID {
+            self.messageID = messageID
+            committedByPart.removeAll(keepingCapacity: true)
+        }
+        guard isStreaming else {
+            committedByPart.removeValue(forKey: partIndex)
+            return segment
+        }
+        var previousCount = 0
+        if let entry = committedByPart[partIndex],
+           entry.utf16Count <= segment.utf16.count,
+           segment.hasPrefix(entry.prefix) {
+            previousCount = entry.utf16Count
+        }
+        let nextCount = DesktopSegmentedMarkdownCommitPolicy.committedUTF16Count(
+            in: segment,
+            isStreaming: true,
+            previouslyCommittedUTF16Count: previousCount
+        )
+        let prefix = DesktopSegmentedMarkdownCommitPolicy.slicedPrefix(of: segment, utf16Count: nextCount)
+        committedByPart[partIndex] = (prefix.utf16.count, prefix)
+        return prefix
+    }
+}
+
+@MainActor
 private final class DesktopTranscriptScrollBox {
     var followsBottom = true
     var userScrolling = false
     var visibleRect = CGRect.zero
     var geometry: DesktopScrollFollower.Geometry?
+    var loadingOlderInFlight = false
+    var suppressNextBottomFollow = false
 }
 
 @MainActor
@@ -33,7 +71,11 @@ private struct DesktopTranscriptScrollPositionModifier: ViewModifier {
             .scrollPosition($position)
             .onAppear {
                 controller.scrollToY = { y in
-                    position.scrollTo(y: y)
+                    var tx = Transaction()
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        position.scrollTo(y: y)
+                    }
                 }
             }
             .onDisappear {
@@ -222,6 +264,9 @@ struct DesktopTranscript: View {
             }
             ScrollView {
                 DesktopTranscriptStack(eager: isWindowed) {
+                    if workspace.hasOlderMessages(for: conversation.id) {
+                        olderMessagesHeader(anchorID: rows.first?.element.rowIdentity, proxy: proxy)
+                    }
                     ForEach(rows, id: \.element.rowIdentity) { row in
                         let index = row.offset
                         let message = row.element
@@ -276,15 +321,19 @@ struct DesktopTranscript: View {
                         let taskToken = matchedTask?.token
                         let isSupplementSelected = taskToken != nil && workspace.selectedSupplementRunID == taskToken
                         let taskStopping = taskToken.map(workspace.isTaskStopping) ?? false
-                        let status = message.state == .streaming
-                            ? matchedTask?.personaStatus ?? workspace.dialoguePersonaStatus[conversation.id] : nil
+                        let headerStatus = resolvedHeaderStatusPhrase(for: message, matchedTask: matchedTask)
+                        let activeTools = resolvedActiveTools(for: message, matchedTask: matchedTask)
+                        let hasToolActivity = resolvedHasToolActivity(for: message, matchedTask: matchedTask, activeTools: activeTools)
+                        let turnPrompt = resolvedTurnUserPrompt(for: message, at: index)
                         DesktopMessageRow(message: message, conversationID: conversation.id, settings: workspace.settings,
                             speech: workspace.speech, shelf: workspace.artifactShelf, reasoningExpansion: reasoningExpansion,
                             layoutWidth: CGFloat(max(240, layoutWidth)),
                             mutationsDisabled: isMutationsDisabled, highlighted: highlighted, followingCount: following,
                             activeTaskToken: taskToken,
-                            personaPhrase: workspace.settings.hidesToolCalls && status?.toolActive == true
-                                ? "正在使用工具…" : status?.phrase,
+                            personaPhrase: headerStatus,
+                            activeTools: activeTools,
+                            hasAnyToolActivity: hasToolActivity,
+                            turnUserPrompt: turnPrompt,
                             isSupplementTarget: isSupplementSelected,
                             isTaskStopping: taskStopping,
                             assistantDisplayName: resolvedAssistantName,
@@ -310,6 +359,28 @@ struct DesktopTranscript: View {
                                         try? await Task.sleep(for: .seconds(1.6))
                                         if !Task.isCancelled && quoteHighlightedMessageID == target.id {
                                             quoteHighlightedMessageID = nil
+                                        }
+                                    }
+                                    return true
+                                }
+                                if let targetUUID = UUID(uuidString: replyTo.eventId),
+                                   workspace.hasOlderMessages(for: conversation.id) {
+                                    let ownerID = conversation.id
+                                    scrollBox.followsBottom = false
+                                    scrollBox.suppressNextBottomFollow = true
+                                    Task { @MainActor in
+                                        if await workspace.ensureMessageLoaded(targetUUID, in: ownerID) {
+                                            withAnimation(.easeInOut(duration: 0.22)) {
+                                                proxy.scrollTo(rowID(for: targetUUID), anchor: .center)
+                                            }
+                                            quoteHighlightTask?.cancel()
+                                            quoteHighlightedMessageID = targetUUID
+                                            quoteHighlightTask = Task { @MainActor in
+                                                try? await Task.sleep(for: .seconds(1.6))
+                                                if !Task.isCancelled && quoteHighlightedMessageID == targetUUID {
+                                                    quoteHighlightedMessageID = nil
+                                                }
+                                            }
                                         }
                                     }
                                     return true
@@ -367,6 +438,11 @@ struct DesktopTranscript: View {
                 if scrollBox.userScrolling { scrollBox.followsBottom = nextNearBottom && workspace.settings.automaticallyFollowGeneration }
                 scrollBox.geometry = value
                 updateFollower(value)
+                if value.offset < 120, value.bottom > 80, !scrollBox.loadingOlderInFlight,
+                   (scrollBox.userScrolling || !nextNearBottom),
+                   workspace.hasOlderMessages(for: conversation.id) {
+                    triggerLoadOlder(anchorID: rows.first?.element.rowIdentity, proxy: proxy)
+                }
             }
             .onChange(of: windowVisible) { _, visible in
                 if !visible { follower.stop() }
@@ -394,16 +470,33 @@ struct DesktopTranscript: View {
             .onChange(of: conversation.messages.count) {
                 // Row indices shifted: the window must be re-picked now, not on the next scroll.
                 repickLiveRows()
+                if scrollBox.suppressNextBottomFollow {
+                    scrollBox.suppressNextBottomFollow = false
+                    return
+                }
                 if scrollBox.followsBottom, workspace.settings.automaticallyFollowGeneration {
-                    withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("conversation-bottom", anchor: .bottom) }
+                    follower.stop()
+                    if workspace.isSelectedConversationGenerating || conversation.messages.last?.state == .streaming {
+                        var tx = Transaction()
+                        tx.animation = nil
+                        withTransaction(tx) {
+                            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                        }
+                    } else {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                        }
+                    }
                 }
             }
             .onChange(of: conversation.id, initial: true) {
                 rowHeights = DesktopRowHeights()
                 liveRows = nil
+                scrollBox.loadingOlderInFlight = false
+                scrollBox.suppressNextBottomFollow = false
                 if let focusRequest, focusRequest.conversationID == conversation.id {
                     scrollBox.followsBottom = false
-                    proxy.scrollTo(rowID(for: focusRequest.messageID), anchor: .center)
+                    reveal(focusRequest.messageID, proxy: proxy)
                 } else {
                     scrollBox.followsBottom = workspace.settings.automaticallyFollowGeneration
                     proxy.scrollTo("conversation-bottom", anchor: .bottom)
@@ -425,7 +518,7 @@ struct DesktopTranscript: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if !nearBottom {
+                if !nearBottom && (!scrollBox.followsBottom || scrollBox.userScrolling || !workspace.isSelectedConversationGenerating) {
                     Button {
                         scrollBox.followsBottom = workspace.settings.automaticallyFollowGeneration
                         // Render everything for the jump: a placeholder streaming reply would end the scroll mid-reply.
@@ -435,15 +528,15 @@ struct DesktopTranscript: View {
                         Image(systemName: "arrow.down").font(.system(size: 13, weight: .medium))
                             .foregroundStyle(DesktopTheme.inkSecondary)
                             .frame(width: 32, height: 32)
-                            .background(DesktopTheme.card, in: Circle())
+                            .background(DesktopTheme.card.opacity(0.94), in: Circle())
                             .overlay(Circle().strokeBorder(DesktopTheme.hairlineStrong))
                             .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
                     }
                     .buttonStyle(DesktopPressButtonStyle())
                     .help("回到最新消息")
                     .accessibilityLabel("回到最新消息")
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: .infinity)
+                    .padding(.trailing, 20)
+                    .padding(.bottom, 14)
                     .transition(.scale(scale: 0.7).combined(with: .opacity))
                 }
             }
@@ -540,7 +633,8 @@ struct DesktopTranscript: View {
         return .init(message: message, width: layoutWidth, fontFamily: settings.messageFontFamily, fontSize: settings.messageFontSize,
             reasoningExpanded: reasoningExpansion[message.id], autoExpandThinking: settings.autoExpandThinking,
             reasoningExpandedByDefault: settings.reasoningExpandedByDefault, hidesToolCalls: settings.hidesToolCalls,
-            expandedTools: message.tools.filter { reasoningExpansion[tool: message.id, $0.id] }.map(\.id))
+            expandedTools: message.tools.filter { reasoningExpansion[tool: message.id, $0.id] }.map(\.id),
+            thinkingDisplayMode: settings.thinkingDisplayMode)
     }
 
     /// Rows keep their index in `conversation.messages`; multi-step assistant tool rounds coalesce into one row
@@ -591,13 +685,121 @@ struct DesktopTranscript: View {
         findFocused = false
     }
 
+    private func olderMessagesHeader(anchorID: UUID?, proxy: ScrollViewProxy) -> some View {
+        let isLoadingOlder = workspace.isLoadingOlderMessages(for: conversation.id)
+        return HStack(spacing: 6) {
+            if isLoadingOlder {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在加载更早消息…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+            } else {
+                Button {
+                    triggerLoadOlder(anchorID: anchorID, proxy: proxy)
+                } label: {
+                    Label("加载更早消息", systemImage: "arrow.up.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(DesktopTheme.card, in: Capsule())
+                        .overlay(Capsule().strokeBorder(DesktopTheme.hairline))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("load-older-messages")
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.bottom, 8)
+    }
+
+    private func triggerLoadOlder(anchorID: UUID?, proxy: ScrollViewProxy) {
+        guard !scrollBox.loadingOlderInFlight, workspace.hasOlderMessages(for: conversation.id) else { return }
+        let ownerID = conversation.id
+        scrollBox.loadingOlderInFlight = true
+        scrollBox.followsBottom = false
+        scrollBox.suppressNextBottomFollow = true
+        Task { @MainActor in
+            let added = await workspace.loadOlderMessages(for: ownerID)
+            if added > 0, let anchorID {
+                proxy.scrollTo(anchorID, anchor: .top)
+            } else {
+                scrollBox.suppressNextBottomFollow = false
+            }
+            scrollBox.loadingOlderInFlight = false
+        }
+    }
+
+    private func resolvedHeaderStatusPhrase(
+        for message: DesktopMessage,
+        matchedTask: DesktopWorkspace.ActiveGeneration?
+    ) -> String? {
+        guard message.state == .streaming else { return nil }
+        let status = matchedTask?.personaStatus ?? workspace.dialoguePersonaStatus[conversation.id]
+        if let phrase = DesktopHumanStatusPhrase.sanitizedPersonaPhrase(status?.phrase) {
+            return phrase
+        }
+        return nil
+    }
+
+    private func resolvedActiveTools(
+        for message: DesktopMessage,
+        matchedTask: DesktopWorkspace.ActiveGeneration?
+    ) -> [DesktopToolCall] {
+        if !message.tools.isEmpty { return message.tools }
+        guard message.state == .streaming else { return [] }
+        if let ownedIDs = matchedTask?.ownedMessageIDs, !ownedIDs.isEmpty {
+            let ownedSet = Set(ownedIDs)
+            return conversation.messages
+                .filter { ownedSet.contains($0.id) }
+                .flatMap(\.tools)
+        }
+        return conversation.messages.first(where: { $0.id == message.id })?.tools ?? []
+    }
+
+    private func resolvedHasToolActivity(
+        for message: DesktopMessage,
+        matchedTask: DesktopWorkspace.ActiveGeneration?,
+        activeTools: [DesktopToolCall]
+    ) -> Bool {
+        if !activeTools.isEmpty { return true }
+        let status = matchedTask?.personaStatus ?? workspace.dialoguePersonaStatus[conversation.id]
+        if status?.toolActive == true { return true }
+        if let taskToken = matchedTask?.token, workspace.activeToolHeadlines[taskToken] != nil {
+            return true
+        }
+        return false
+    }
+
+    private func resolvedTurnUserPrompt(for message: DesktopMessage, at index: Int) -> String? {
+        guard message.role == .assistant else { return nil }
+        return conversation.messages.prefix(index)
+            .last(where: { $0.role == .user && !$0.isHiddenFromTimeline })?
+            .text
+    }
+
     private func rowID(for messageID: UUID) -> UUID {
         conversation.messages.first { $0.id == messageID }?.rowIdentity ?? messageID
     }
 
     private func reveal(_ messageID: UUID, proxy: ScrollViewProxy) {
         scrollBox.followsBottom = false
-        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(rowID(for: messageID), anchor: .center) }
+        if conversation.messages.contains(where: { $0.id == messageID }) {
+            withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(rowID(for: messageID), anchor: .center) }
+            return
+        }
+        guard workspace.hasOlderMessages(for: conversation.id) else { return }
+        let ownerID = conversation.id
+        scrollBox.suppressNextBottomFollow = true
+        Task { @MainActor in
+            let found = await workspace.ensureMessageLoaded(messageID, in: ownerID)
+            if found {
+                withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(rowID(for: messageID), anchor: .center) }
+            } else {
+                scrollBox.suppressNextBottomFollow = false
+            }
+        }
     }
 
     private func requestRegeneration(_ message: DesktopMessage, followingCount count: Int) {
@@ -639,6 +841,9 @@ private struct DesktopMessageRow: View, Equatable {
     let followingCount: Int
     let activeTaskToken: UUID?
     let personaPhrase: String?
+    let activeTools: [DesktopToolCall]
+    let hasAnyToolActivity: Bool
+    let turnUserPrompt: String?
     let isSupplementTarget: Bool
     let isTaskStopping: Bool
     let assistantDisplayName: String
@@ -663,12 +868,18 @@ private struct DesktopMessageRow: View, Equatable {
     @State private var speechError: String?
     @State private var shareAnchor = DesktopShareAnchor()
     @State private var quotePreviewExpanded = false
+    @State private var segmentedCommitBox = DesktopSegmentedCommitBox()
+    @State private var segmentedEntranceSettling = false
+    @State private var segmentedSettleTask: Task<Void, Never>?
 
     init(message: DesktopMessage, conversationID: UUID, settings: DesktopSettings, speech: DesktopSpeechPlayer,
          shelf: DesktopArtifactShelf, reasoningExpansion: DesktopReasoningExpansion,
          layoutWidth: CGFloat = 680,
          mutationsDisabled: Bool, highlighted: Bool, followingCount: Int,
-         activeTaskToken: UUID? = nil, personaPhrase: String? = nil, isSupplementTarget: Bool = false, isTaskStopping: Bool = false,
+         activeTaskToken: UUID? = nil, personaPhrase: String? = nil,
+         activeTools: [DesktopToolCall] = [], hasAnyToolActivity: Bool = false,
+         turnUserPrompt: String? = nil,
+         isSupplementTarget: Bool = false, isTaskStopping: Bool = false,
          assistantDisplayName: String? = nil, specialistEmoji: String? = nil,
          collaborations: DesktopCollaborations? = nil, animatedReactionSequences: [String: Int64] = [:],
          onToggleSupplement: @escaping () -> Void = {}, onStopTask: @escaping () -> Void = {},
@@ -684,6 +895,9 @@ private struct DesktopMessageRow: View, Equatable {
         self.mutationsDisabled = mutationsDisabled; self.highlighted = highlighted
         self.followingCount = followingCount
         self.personaPhrase = personaPhrase
+        self.activeTools = activeTools
+        self.hasAnyToolActivity = hasAnyToolActivity
+        self.turnUserPrompt = turnUserPrompt
         self.activeTaskToken = activeTaskToken
         self.isSupplementTarget = isSupplementTarget
         self.isTaskStopping = isTaskStopping
@@ -708,6 +922,9 @@ private struct DesktopMessageRow: View, Equatable {
                 && lhs.mutationsDisabled == rhs.mutationsDisabled && lhs.highlighted == rhs.highlighted
                 && lhs.followingCount == rhs.followingCount
                 && lhs.personaPhrase == rhs.personaPhrase
+                && lhs.activeTools == rhs.activeTools
+                && lhs.hasAnyToolActivity == rhs.hasAnyToolActivity
+                && lhs.turnUserPrompt == rhs.turnUserPrompt
                 && lhs.activeTaskToken == rhs.activeTaskToken
                 && lhs.isSupplementTarget == rhs.isSupplementTarget
                 && lhs.isTaskStopping == rhs.isTaskStopping
@@ -737,87 +954,97 @@ private struct DesktopMessageRow: View, Equatable {
         message.orderedDisplayBlocks(streaming: message.state == .streaming)
     }
 
+    private var isSegmentedMode: Bool {
+        message.role == .assistant && settings.replyDeliveryMode == .segmentedBlocks
+    }
+
+    private var isSegmentedEntranceActive: Bool {
+        isSegmentedMode && (message.state == .streaming || segmentedEntranceSettling)
+    }
+
+    private var hasActiveToolCall: Bool {
+        activeTools.contains { $0.status == .running || $0.status == .pending }
+            || message.tools.contains { $0.status == .running || $0.status == .pending }
+    }
+
+    private func resolvedDisplaySegment(
+        _ segment: String,
+        blockIndex: Int,
+        totalBlockCount: Int,
+        textPartIndex: Int
+    ) -> String {
+        guard isSegmentedMode else { return segment }
+        let flushImmediately = DesktopSegmentedMarkdownCommitPolicy.shouldFlushTextBlockImmediately(
+            isMessageStreaming: message.state == .streaming,
+            blockIndex: blockIndex,
+            totalBlockCount: totalBlockCount,
+            hasActiveToolCall: hasActiveToolCall
+        )
+        return segmentedCommitBox.committedPrefix(
+            for: segment,
+            messageID: message.id,
+            partIndex: textPartIndex,
+            isStreaming: !flushImmediately
+        )
+    }
+
     private var hasVisibleAssistantText: Bool {
-        !message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard isSegmentedMode && message.state == .streaming else {
+            return !message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let blocks = orderedBlocks
+        var partIndex = 0
+        for (blockIndex, block) in blocks.enumerated() {
+            if case .text(let segment) = block {
+                let committed = resolvedDisplaySegment(
+                    segment,
+                    blockIndex: blockIndex,
+                    totalBlockCount: blocks.count,
+                    textPartIndex: partIndex
+                )
+                if !committed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return true
+                }
+                partIndex += 1
+            }
+        }
+        return false
+    }
+
+    private var inlineStatusPlacement: DesktopHumanStatusPhrase.Placement {
+        let bufferingFirstSegment = isSegmentedMode
+            && !hasVisibleAssistantText
+            && !message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return DesktopHumanStatusPhrase.resolvePlacement(
+            isStreaming: message.state == .streaming,
+            isTaskStopping: isTaskStopping,
+            hidesToolCalls: settings.hidesToolCalls,
+            hasVisibleTools: !message.tools.isEmpty,
+            hasAnyToolActivity: hasAnyToolActivity,
+            activeTools: activeTools,
+            personaPhrase: personaPhrase,
+            hasReasoning: !message.reasoning.isEmpty,
+            hasVisibleReplyText: hasVisibleAssistantText,
+            isBufferingFirstSegment: bufferingFirstSegment
+        )
     }
 
     var body: some View {
         VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 10) {
             if message.role != .user {
                 HStack(alignment: .center, spacing: 8) {
-                    DesktopAgentReactionMiniAvatar(size: 18, displayName: assistantDisplayName, emoji: specialistEmoji)
                     Text(roleTitle)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(DesktopTheme.inkSecondary)
                         .lineLimit(1)
                         .help(roleTitle)
-                    if message.state == .streaming {
-                        HStack(alignment: .center, spacing: 5) {
-                            DesktopPulse()
-                            Text(isTaskStopping ? "正在停止" : "正在生成")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(DesktopTheme.inkSecondary)
-                                .modifier(DesktopSoftShimmer(active: true))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(DesktopTheme.paperDeep, in: Capsule())
-                        .geometryGroup()
-
-                        if activeTaskToken != nil && !isTaskStopping {
-                            Button(action: onToggleSupplement) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: isSupplementTarget ? "checkmark.circle.fill" : "plus.bubble")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                    Text(isSupplementTarget ? "已选补充" : "补充")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                .foregroundStyle(isSupplementTarget ? DesktopTheme.accent : DesktopTheme.inkSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(
-                                    isSupplementTarget ? DesktopTheme.honeySoft : DesktopTheme.paperDeep.opacity(0.65),
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().strokeBorder(
-                                        isSupplementTarget ? DesktopTheme.accent.opacity(0.45) : DesktopTheme.hairline,
-                                        lineWidth: 0.75
-                                    )
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .help(isSupplementTarget ? "取消选中补充此任务（恢复为发送新问题）" : "选中此任务进行补充，将在下次推理边界消费")
-                            .accessibilityIdentifier("supplement-task-\(message.id.uuidString)")
-
-                            Button(action: onStopTask) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "stop.fill")
-                                        .font(.system(size: 9.5, weight: .bold))
-                                    Text("停止")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                .foregroundStyle(DesktopTheme.danger)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(DesktopTheme.danger.opacity(0.1), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .help("仅停止此任务")
-                            .accessibilityIdentifier("stop-task-\(message.id.uuidString)")
-                        }
-                    }
-                    Spacer().overlay(alignment: .leading) {
-                        if message.state == .streaming, hasVisibleAssistantText, !isTaskStopping {
-                            DesktopPacedInlineStatusText(
-                                active: true,
-                                rawStatus: personaPhrase
-                            )
+                    if message.state == .streaming && isSupplementTarget && !isTaskStopping {
+                        Text("· 补充中")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(DesktopTheme.accent)
                             .lineLimit(1)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(DesktopTheme.inkSecondary)
-                        }
                     }
+                    Spacer(minLength: 4)
                     let isReadingThisMessage = speech.isSpeaking && speech.currentMessageID == message.id
                     if hovering || menuOpen || isReadingThisMessage {
                         actionButtons
@@ -858,11 +1085,12 @@ private struct DesktopMessageRow: View, Equatable {
                 .buttonStyle(.plain)
                 .help(isUnavailable ? "原消息已不可用" : "点击定位原消息，未载入时展开预览")
             }
-            if !message.reasoning.isEmpty {
+            if settings.thinkingDisplayMode != .hidden, !message.reasoning.isEmpty {
                 DesktopReasoningCard(reasoning: message.reasoning,
                     thinking: message.state == .streaming && message.text.isEmpty,
                     streaming: message.state == .streaming,
-                    autoExpand: settings.autoExpandThinking, defaultExpanded: settings.reasoningExpandedByDefault,
+                    autoExpand: settings.thinkingDisplayMode == .collapsed && settings.autoExpandThinking,
+                    defaultExpanded: settings.thinkingDisplayMode == .expanded,
                     font: settings.messageFontFamily.swiftUIFont(size: max(12, settings.messageFontSize - 2)),
                     expanded: Binding(get: { reasoningExpansion[message.id] }, set: { reasoningExpansion[message.id] = $0 }))
             }
@@ -903,29 +1131,44 @@ private struct DesktopMessageRow: View, Equatable {
                     DesktopTurnToolProgressBar(
                         progress: progress,
                         conversationID: conversationID, messageID: message.id, collaborations: collaborations,
+                        queryContext: DesktopSearchImageCurator.extractQueryContext(
+                            from: progress.tools,
+                            userPrompt: turnUserPrompt
+                        ),
+                        maxWidth: max(280, layoutWidth),
                         expanded: Binding(
                             get: { reasoningExpansion[tool: message.id, "__turn_progress__"] },
                             set: { reasoningExpansion[tool: message.id, "__turn_progress__"] = $0 }
+                        ),
+                        searchImagesExpanded: Binding(
+                            get: { reasoningExpansion[searchImages: message.id] },
+                            set: { reasoningExpansion[searchImages: message.id] = $0 }
                         )
                     )
                     .equatable()
                 }
                 ForEach(Array(orderedBlocks.enumerated()), id: \.offset) { blockIndex, block in
-                    assistantBlockView(block, blockIndex: blockIndex)
+                    assistantBlockView(block, blockIndex: blockIndex, totalBlockCount: orderedBlocks.count)
                 }
-            }
-            if !hasVisibleAssistantText, message.state == .streaming, message.role != .user,
-               message.images.isEmpty, message.videos.isEmpty, message.audios.isEmpty,
-               message.tools.isEmpty || settings.hidesToolCalls {
-                DesktopPacedInlineStatusText(
-                    active: message.state == .streaming && !isTaskStopping,
-                    rawStatus: message.tools.isEmpty ? personaPhrase : "正在使用工具…",
-                    fallbackStatus: message.tools.isEmpty ? "正在等待回复…" : "正在使用工具…"
-                )
-                .lineLimit(1)
-                .font(.system(size: 14))
-                .foregroundStyle(DesktopTheme.inkTertiary)
-                .modifier(DesktopSoftShimmer(active: true))
+                if case .header(let statusText) = inlineStatusPlacement {
+                    HStack(alignment: .center, spacing: 8) {
+                        if !isTaskStopping {
+                            DesktopPulse()
+                        }
+                        DesktopPacedInlineStatusText(
+                            active: !isTaskStopping,
+                            rawStatus: statusText,
+                            fallbackStatus: statusText,
+                            inactiveText: "正在停止…"
+                        )
+                        .font(.system(size: max(14, settings.messageFontSize - 0.5), weight: .regular))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .modifier(DesktopSoftShimmer(active: !isTaskStopping))
+                    }
+                    .padding(.top, hasVisibleAssistantText ? 2 : 0)
+                }
             }
             if !message.reactions.isEmpty {
                 DesktopReactionPillRow(
@@ -984,6 +1227,24 @@ private struct DesktopMessageRow: View, Equatable {
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onChange(of: message.text) { copied = false }
+        .onChange(of: message.state) { oldState, newState in
+            if oldState == .streaming, newState != .streaming, isSegmentedMode {
+                segmentedEntranceSettling = true
+                segmentedSettleTask?.cancel()
+                segmentedSettleTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(reduceMotion ? 160 : 360))
+                    guard !Task.isCancelled else { return }
+                    segmentedEntranceSettling = false
+                }
+            } else if newState == .streaming {
+                segmentedSettleTask?.cancel()
+                segmentedEntranceSettling = false
+            }
+        }
+        .onDisappear {
+            segmentedSettleTask?.cancel()
+            segmentedSettleTask = nil
+        }
         .contextMenu { messageActions }
         .alert("无法朗读", isPresented: Binding(get: { speechError != nil }, set: { if !$0 { speechError = nil } })) {
             Button("好", role: .cancel) { speechError = nil }
@@ -1035,36 +1296,38 @@ private struct DesktopMessageRow: View, Equatable {
     }
 
     @ViewBuilder
-    private func assistantBlockView(_ block: DesktopMessageDisplayBlock, blockIndex: Int = 0) -> some View {
+    private func assistantBlockView(_ block: DesktopMessageDisplayBlock, blockIndex: Int = 0, totalBlockCount: Int = 1) -> some View {
         switch block {
         case .text(let segment):
             let textPartIndex = orderedBlocks.prefix(blockIndex).reduce(into: 0) { count, item in
                 if case .text = item { count += 1 }
             }
+            let displayedSegment = resolvedDisplaySegment(
+                segment,
+                blockIndex: blockIndex,
+                totalBlockCount: totalBlockCount,
+                textPartIndex: textPartIndex
+            )
+            let isTrailingBlock = blockIndex + 1 >= totalBlockCount && !hasActiveToolCall
             let bubbles = message.role == .assistant
                 ? splitExplicitAssistantBubbles(
-                    text: segment,
-                    stripIncompleteStreamingTail: message.state == .streaming
+                    text: displayedSegment,
+                    stripIncompleteStreamingTail: message.state == .streaming && isTrailingBlock
                 )
-                : [segment]
-            if bubbles.count > 1 {
+                : [displayedSegment]
+            if !bubbles.isEmpty {
+                let verticalPadding: CGFloat = bubbles.count > 1 ? 12 : 13
                 VStack(alignment: .leading, spacing: 9) {
                     ForEach(Array(bubbles.enumerated()), id: \.offset) { bubbleIndex, bubbleText in
                         assistantTextBubble(
                             bubbleText,
-                            streaming: message.state == .streaming && bubbleIndex == bubbles.count - 1,
+                            streaming: message.state == .streaming && isTrailingBlock && bubbleIndex == bubbles.count - 1,
+                            segmentedEntrance: isSegmentedEntranceActive,
                             textPartIndex: textPartIndex,
-                            verticalPadding: 12
+                            verticalPadding: verticalPadding
                         )
                     }
                 }
-            } else if let single = bubbles.first {
-                assistantTextBubble(
-                    single,
-                    streaming: message.state == .streaming,
-                    textPartIndex: textPartIndex,
-                    verticalPadding: 13
-                )
             }
         case .images(let images):
             if images.count == 1, let first = images.first {
@@ -1088,11 +1351,17 @@ private struct DesktopMessageRow: View, Equatable {
         }
     }
 
-    private func assistantTextBubble(_ text: String, streaming: Bool, textPartIndex: Int, verticalPadding: CGFloat) -> some View {
+    private func assistantTextBubble(
+        _ text: String,
+        streaming: Bool,
+        segmentedEntrance: Bool,
+        textPartIndex: Int,
+        verticalPadding: CGFloat
+    ) -> some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return DesktopMarkdown(
             text: text, fontFamily: settings.messageFontFamily, fontSize: settings.messageFontSize,
-            streaming: streaming, maxWidth: max(248, layoutWidth - 36),
+            streaming: streaming, segmentedEntrance: segmentedEntrance, maxWidth: max(248, layoutWidth - 36),
             messageID: message.id.uuidString, textPartIndex: textPartIndex, isMessageComplete: message.state == .complete
         )
         .environment(\.desktopCodePinning, codePinning)
@@ -1101,6 +1370,7 @@ private struct DesktopMessageRow: View, Equatable {
         .background(DesktopTheme.card.opacity(scheme == .dark ? 0.88 : 0.96), in: shape)
         .overlay(shape.strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
         .shadow(color: .black.opacity(scheme == .dark ? 0.16 : 0.025), radius: 8, y: 2)
+        .modifier(DesktopSegmentedBlockEntrance(enabled: segmentedEntrance))
     }
 
     private var actionButtons: some View {
@@ -1220,6 +1490,7 @@ extension DesktopMessage {
 @MainActor @Observable final class DesktopReasoningExpansion {
     private var values: [UUID: Bool] = [:]
     private var tools: Set<String> = []
+    private var searchImages: [UUID: Bool] = [:]
     subscript(id: UUID) -> Bool? {
         get { values[id] }
         set { values[id] = newValue }
@@ -1228,6 +1499,11 @@ extension DesktopMessage {
     subscript(tool messageID: UUID, toolID: String) -> Bool {
         get { tools.contains("\(messageID)/\(toolID)") }
         set { if newValue { tools.insert("\(messageID)/\(toolID)") } else { tools.remove("\(messageID)/\(toolID)") } }
+    }
+    /// Manual expand/collapse choice for search reference images (nil = auto-collapse after search).
+    subscript(searchImages messageID: UUID) -> Bool? {
+        get { searchImages[messageID] }
+        set { searchImages[messageID] = newValue }
     }
 }
 
@@ -1244,6 +1520,7 @@ extension DesktopMessage {
         let reasoningExpandedByDefault: Bool
         let hidesToolCalls: Bool
         let expandedTools: [String]
+        var thinkingDisplayMode: DesktopThinkingDisplayMode = .collapsed
     }
 
     struct Measurement: Equatable {

@@ -78,17 +78,41 @@ struct DesktopAmberMark: View {
     }
 }
 
-/// Messages rise in once, the first time they appear.
+/// Messages fade in gently once, the first time they appear (pure opacity — no vertical offset jump).
 struct DesktopRiseIn: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shown = false
     let enabled: Bool
     func body(content: Content) -> some View {
         content
             .opacity(shown || !enabled ? 1 : 0)
-            .offset(y: shown || !enabled ? 0 : 12)
             .onAppear {
                 guard enabled, !shown else { return }
-                withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { shown = true }
+                withAnimation(.easeOut(duration: reduceMotion ? 0.1 : 0.22)) { shown = true }
+            }
+    }
+}
+
+/// Restrained opacity-only entrance for newly committed blocks/bubbles in segmented delivery mode.
+/// No scale, bounce, or vertical offset so surrounding layout stays rock-solid.
+struct DesktopSegmentedBlockEntrance: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let enabled: Bool
+    @State private var visible: Bool
+
+    init(enabled: Bool) {
+        self.enabled = enabled
+        _visible = State(initialValue: !enabled)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(visible ? 1 : 0)
+            .onAppear {
+                guard enabled, !visible else { return }
+                withAnimation(.easeOut(duration: reduceMotion ? 0.1 : 0.24)) {
+                    visible = true
+                }
             }
     }
 }
@@ -254,11 +278,10 @@ struct DesktopStreamingFade: TextRenderer, Animatable {
                     let position = index
                     index += 1
                     guard position >= settled else { context.draw(glyph); continue }
-                    // Stagger across the tail so it washes in left to right rather than all at once.
+                    // Stagger across the tail with pure opacity (no vertical offset) so lines never bob while streaming.
                     let local = min(1, max(0, progress * 1.6 - Double(position - settled) / Double(tail) * 0.6))
                     var copy = context
                     copy.opacity = local
-                    copy.translateBy(x: 0, y: (1 - local) * 3)
                     copy.draw(glyph)
                 }
             }
@@ -430,9 +453,11 @@ extension DesktopReasoningCard {
     }
 }
 
-/// Follow-the-tail motor. Content may grow in bursts; the view eases toward the bottom with a critically damped
-/// spring from *its own last written offset* (never from a compensated live value), and the target only ever moves
-/// down while streaming, so estimation dips can't drag the view back. User scrolling stops it immediately.
+/// Follow-the-tail motor. Tracks the live bottom offset without fighting SwiftUI layout:
+/// - Small incremental growth (<= 44pt) snaps cleanly in one step (zero spring oscillation).
+/// - Larger segmented block arrivals glide smoothly toward the live bottom without overshooting.
+/// - Never latches a stale max target above the real bottom when heights settle/collapse.
+/// - Stops immediately when the user scrolls away.
 @MainActor final class DesktopScrollFollower {
     struct Geometry: Equatable { var offset: CGFloat; var bottom: CGFloat }
 
@@ -442,46 +467,94 @@ extension DesktopReasoningCard {
     private var timer: Timer?
     private var write: ((CGFloat) -> Void)?
     private var lastTick = Date()
+    private var snapScheduled = false
 
     func update(target newTarget: CGFloat, actual: CGFloat, following: Bool, streaming: Bool, refreshRate: Int = 120, write: @escaping (CGFloat) -> Void) {
         guard following else { stop(); return }
         self.write = write
-        // Fresh start: seed from where the view really is; monotonic only while a run is engaged.
-        if virtual == nil { virtual = actual; velocity = 0; target = newTarget }
-        else {
-            target = streaming ? max(target, newTarget) : newTarget
-            // Something else already advanced the view (anchor, explicit scroll): never write backwards from it.
-            if let current = virtual, actual > current + 0.5 { virtual = actual }
+        let clampedTarget = max(0, newTarget)
+        target = clampedTarget
+
+        let delta = clampedTarget - actual
+        // Deadband avoids subpixel layout feedback loops.
+        if abs(delta) <= 1.0 {
+            stop()
+            return
         }
-        guard timer == nil, abs(target - (virtual ?? actual)) > 0.5 else { return }
+
+        // Small single-line / incremental growth or height contraction: coalesce onto one async non-animated snap
+        // so scrollPosition is never mutated re-entrantly inside onScrollGeometryChange.
+        if delta < 0 || delta <= 44 {
+            timer?.invalidate(); timer = nil
+            virtual = clampedTarget
+            velocity = 0
+            scheduleSnap()
+            return
+        }
+
+        if virtual == nil {
+            virtual = actual
+            velocity = 0
+        } else if let current = virtual {
+            if actual > current + 1.0 { virtual = actual }
+            if current > clampedTarget { virtual = clampedTarget; velocity = 0 }
+        }
+
+        guard timer == nil, abs(target - (virtual ?? actual)) > 1.0 else { return }
         lastTick = Date()
-        let timer = Timer(timeInterval: 1.0 / Double(max(1, refreshRate)), repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+        let tickHz = Double(min(60, max(1, refreshRate)))
+        let timer = Timer(timeInterval: 1.0 / tickHz, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
     func stop() {
         timer?.invalidate(); timer = nil
+        snapScheduled = false
         virtual = nil; velocity = 0; target = 0; write = nil
+    }
+
+    private func scheduleSnap() {
+        guard !snapScheduled else { return }
+        snapScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.snapScheduled else { return }
+            self.snapScheduled = false
+            guard let write = self.write else { return }
+            let destination = self.target
+            self.virtual = destination
+            self.velocity = 0
+            write(destination)
+        }
     }
 
     private func tick() {
         guard let current = virtual, let write else { stop(); return }
         let now = Date()
-        let dt = min(1.0 / 30, max(1.0 / 240, now.timeIntervalSince(lastTick)))
+        let dt = min(1.0 / 30, max(1.0 / 120, now.timeIntervalSince(lastTick)))
         lastTick = now
-        // Critically damped: ω = 2/τ with τ ≈ 80ms — catches bursts quickly but never overshoots.
-        let omega: CGFloat = 2 / 0.08
         let distance = target - current
+        if distance <= 1.0 {
+            write(target)
+            timer?.invalidate(); timer = nil
+            virtual = target; velocity = 0
+            return
+        }
+        // Critically damped glide: ω = 2/τ with τ ≈ 70ms — smooth for large segmented blocks, never overshoots.
+        let omega: CGFloat = 2 / 0.07
         let acceleration = omega * omega * distance - 2 * omega * velocity
         velocity += acceleration * dt
         var next = current + velocity * dt
-        if (target - next) * distance < 0 { next = target; velocity = 0 }
-        if abs(target - next) < 0.5, abs(velocity) < 5 {
+        if next >= target || (target - next) * distance < 0 {
             next = target
-            write(next)
+            velocity = 0
+        }
+        if abs(target - next) <= 1.0 {
+            write(target)
             timer?.invalidate(); timer = nil
-            virtual = next; velocity = 0
+            virtual = target; velocity = 0
             return
         }
         virtual = next

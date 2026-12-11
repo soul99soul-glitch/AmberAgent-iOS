@@ -33,6 +33,7 @@ struct DesktopMultiDeviceSettingsView: View {
     @State private var screenPeekPresented = false
     @State private var screenPeekDeviceId: String?
     @State private var cloudPairingSheetPresented = false
+    @State private var cloudPairingLink = ""
     @State private var confirmsUnpairCloud = false
     @State private var localPermissionNotice: String?
     @State private var renameTargetDevice: CrossDeviceListEntry?
@@ -142,8 +143,18 @@ struct DesktopMultiDeviceSettingsView: View {
                 }
 
                 if let notice = store.notice, notice.isError {
-                    errorRetryCard(message: "连接 Amber 云端时遇到问题，请重试。") {
-                        Task { await store.refresh() }
+                    card {
+                        cloudPairingError(notice.text)
+                        if store.connection == nil {
+                            HStack(spacing: 10) {
+                                TextField("粘贴配对链接", text: $cloudPairingLink)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit { submitCloudPairingLink(store) }
+                                Button("继续") { submitCloudPairingLink(store) }
+                                    .buttonStyle(.desktopTintedPill)
+                                    .disabled(cloudPairingLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
                     }
                 }
 
@@ -165,8 +176,6 @@ struct DesktopMultiDeviceSettingsView: View {
                                     .font(.system(size: 12))
                                     .foregroundStyle(DesktopTheme.inkTertiary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                Button("粘贴配对链接") { store.pasteLinkFromClipboard() }
-                                    .buttonStyle(.desktopActionPill)
                             }
                         }
                     }
@@ -499,19 +508,21 @@ struct DesktopMultiDeviceSettingsView: View {
         }
     }
 
-    private func errorRetryCard(message: String, onRetry: @escaping () -> Void) -> some View {
-        card {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 14))
-                    .foregroundStyle(DesktopTheme.accent)
-                Text(message)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(DesktopTheme.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("重试", action: onRetry)
-                    .buttonStyle(.desktopTintedPill)
-            }
+    private func submitCloudPairingLink(_ store: DesktopCloudSelfStore) {
+        store.receivePairingLink(cloudPairingLink)
+        if store.pendingPairing != nil { cloudPairingLink = "" }
+    }
+
+    private func cloudPairingError(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(DesktopTheme.accent)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.system(size: 12.5))
+                .foregroundStyle(DesktopTheme.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -521,13 +532,22 @@ struct DesktopMultiDeviceSettingsView: View {
             Text("\(pending.name)（\(pending.addrs.joined(separator: " · "))）")
                 .font(.system(size: 12.5))
                 .foregroundStyle(DesktopTheme.inkSecondary)
+            if let notice = store.notice, notice.isError {
+                cloudPairingError(notice.text)
+            }
             HStack(spacing: 10) {
                 Button("确认连接") { Task { await store.confirmPairing() } }
                     .buttonStyle(.desktopProminent)
                     .disabled(store.isBusy)
-                Button("取消") { store.pendingPairing = nil }
+                Button("取消") {
+                    store.cancelPairing()
+                    cloudPairingLink = ""
+                }
                     .buttonStyle(.desktopActionPill)
                     .disabled(store.isBusy)
+                if store.isBusy {
+                    ProgressView("正在连接…").controlSize(.small)
+                }
             }
         }
     }

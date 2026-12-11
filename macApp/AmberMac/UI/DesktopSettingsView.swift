@@ -798,6 +798,16 @@ struct DesktopSettingsView: View {
                     .accessibilityLabel("系统提示词")
             }
             Section("聊天显示") {
+                LabeledContent("回复呈现方式") {
+                    DesktopSegmented(
+                        options: DesktopReplyDeliveryMode.allCases.map { ($0, $0.title) },
+                        selection: $settings.replyDeliveryMode
+                    )
+                    .accessibilityLabel("回复呈现方式")
+                }
+                Text(settings.replyDeliveryMode.detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
                 Picker("字体", selection: $settings.messageFontFamily) {
                     ForEach(DesktopMessageFontFamily.allCases) { Text($0.title).tag($0) }
                 }
@@ -809,9 +819,20 @@ struct DesktopSettingsView: View {
                 }
                 TextField("助手称呼", text: $settings.assistantName, prompt: Text("Amber"))
                 TextField("用户昵称", text: $settings.userNickname, prompt: Text("你"))
-                Toggle("思考时自动展开", isOn: $settings.autoExpandThinking)
-                Text("模型思考时展开思考过程，开始作答后自动收起。").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                Toggle("已完成的思考默认展开", isOn: $settings.reasoningExpandedByDefault)
+                LabeledContent("思考过程") {
+                    DesktopSegmented(
+                        options: DesktopThinkingDisplayMode.allCases.map { ($0, $0.title) },
+                        selection: $settings.thinkingDisplayMode
+                    )
+                    .accessibilityLabel("思考过程显示方式")
+                }
+                Text(settings.thinkingDisplayMode.detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                if settings.thinkingDisplayMode == .collapsed {
+                    Toggle("思考时自动展开", isOn: $settings.autoExpandThinking)
+                    Text("模型思考时展开思考过程，开始作答后自动收起。").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
+                }
                 Toggle("在对话中隐藏工具调用", isOn: $settings.hidesToolCalls)
                 Text("只影响显示；工具调用和结果仍保存在会话里，导出完整会话时会保留。")
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)

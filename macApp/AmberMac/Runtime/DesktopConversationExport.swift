@@ -250,10 +250,18 @@ extension DesktopConversationExport {
     }
 
     private static func decodedPDFImage(_ url: String) -> CGImage? {
-        guard url.hasPrefix("data:image/"), let comma = url.firstIndex(of: ","),
-              url[..<comma].hasSuffix(";base64"),
-              let data = Data(base64Encoded: String(url[url.index(after: comma)...])),
-              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let data: Data
+        if url.hasPrefix("data:image/"), let comma = url.firstIndex(of: ","),
+           url[..<comma].hasSuffix(";base64"),
+           let inline = Data(base64Encoded: String(url[url.index(after: comma)...])) {
+            data = inline
+        } else if let blobURL = DesktopConversationBlobResolver.resolvedFileURL(from: url),
+                  let local = try? Data(contentsOf: blobURL, options: .mappedIfSafe) {
+            data = local
+        } else {
+            return nil
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,

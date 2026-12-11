@@ -470,7 +470,7 @@ struct DesktopCloudSelfSettingsView: View {
             HStack(spacing: 8) {
                 if store.isBusy { ProgressView().controlSize(.small) }
                 Spacer()
-                Button("取消") { store.pendingPairing = nil }.disabled(store.isBusy)
+                Button("取消") { store.cancelPairing() }.disabled(store.isBusy)
                 Button("配对") { Task { await store.confirmPairing() } }
                     .buttonStyle(.desktopProminent).disabled(store.isBusy)
             }

@@ -4,17 +4,34 @@ import SwiftUI
 struct DesktopToolCallCard: View {
     let tool: DesktopToolCall
     @Binding var expanded: Bool
+    @State private var searchImagesExpanded: Bool?
 
     var body: some View {
         let activity = DesktopToolActivity(tool)
-        let images = tool.resolvedImages
+        let isSearchTool = DesktopSearchImageCurator.isSearchToolName(tool.name)
+        let images = isSearchTool
+            ? DesktopSearchImageCurator.curateTurnImages(
+                from: tool.resolvedImages,
+                queryContext: DesktopSearchImageCurator.extractQueryContext(from: [tool])
+            )
+            : tool.resolvedImages
         let videos = tool.resolvedVideos
         let audios = tool.resolvedAudios
         VStack(alignment: .leading, spacing: 8) {
             HeaderButton(tool: tool, activity: activity, expanded: $expanded)
 
             if !images.isEmpty {
-                DesktopMessageImageGallery(images: images, maxWidth: 480, alignment: .leading)
+                if isSearchTool {
+                    DesktopSearchReferenceImagesView(
+                        images: images,
+                        isStreaming: tool.status == .running,
+                        hasReplyText: tool.status != .running,
+                        manualExpanded: $searchImagesExpanded,
+                        maxWidth: 520
+                    )
+                } else {
+                    DesktopMessageImageGallery(images: images, maxWidth: 480, alignment: .leading)
+                }
             }
             forEachVideo(videos)
             forEachAudio(audios)
@@ -241,7 +258,10 @@ struct DesktopTurnToolProgressBar: View, Equatable {
     let conversationID: UUID
     let messageID: UUID
     let collaborations: DesktopCollaborations?
+    var queryContext: String = ""
+    var maxWidth: CGFloat = 560
     @Binding var expanded: Bool
+    @Binding var searchImagesExpanded: Bool?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
     @State private var screenshotsExpanded = false
@@ -249,6 +269,7 @@ struct DesktopTurnToolProgressBar: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.messageID == rhs.messageID && lhs.conversationID == rhs.conversationID
             && lhs.progress == rhs.progress && lhs.collaborations === rhs.collaborations
+            && lhs.queryContext == rhs.queryContext && lhs.maxWidth == rhs.maxWidth
     }
 
     private var dispatchedMember: DesktopCollaborationOutput? {
@@ -261,7 +282,18 @@ struct DesktopTurnToolProgressBar: View, Equatable {
 
     var body: some View {
         let presentations = progress.tools.map(DesktopToolPresentationCache.shared.entry(for:))
-        let allImages = presentations.filter { $0.screenshot == nil }.flatMap(\.images)
+        let searchRawImages = presentations
+            .filter { $0.screenshot == nil && DesktopSearchImageCurator.isSearchToolName($0.tool.name) }
+            .flatMap(\.images)
+        let curatedSearchImages = searchRawImages.isEmpty
+            ? []
+            : DesktopSearchImageCurator.curateTurnImages(
+                from: searchRawImages,
+                queryContext: queryContext
+            )
+        let otherToolImages = presentations
+            .filter { $0.screenshot == nil && !DesktopSearchImageCurator.isSearchToolName($0.tool.name) }
+            .flatMap(\.images)
         var seen = Set<String>()
         let shots = presentations.flatMap { entry -> [DesktopMessageImage] in
             guard let shot = entry.screenshot, !shot.isDuplicate, !entry.images.isEmpty else { return [] }
@@ -291,26 +323,26 @@ struct DesktopTurnToolProgressBar: View, Equatable {
                         rawStatus: headline,
                         inactiveText: headline
                     )
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(hovering || expanded ? DesktopTheme.ink : DesktopTheme.inkSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .layoutPriority(1)
                     if let badge = progress.stepBadge {
                         Text(badge)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(DesktopTheme.inkTertiary)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(DesktopTheme.paper.opacity(0.75), in: Capsule())
                     }
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(DesktopTheme.inkTertiary)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 26)
+                .padding(.horizontal, 11)
+                .frame(height: 30)
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(hovering || expanded ? DesktopTheme.hover : DesktopTheme.paperDeep.opacity(0.65))
@@ -331,8 +363,17 @@ struct DesktopTurnToolProgressBar: View, Equatable {
                 DesktopPixelAgentReturnCapsule(items: group.items)
             }
 
-            if !allImages.isEmpty {
-                DesktopMessageImageGallery(images: allImages, maxWidth: 480, alignment: .leading)
+            if !curatedSearchImages.isEmpty {
+                DesktopSearchReferenceImagesView(
+                    images: curatedSearchImages,
+                    isStreaming: progress.isStreaming,
+                    hasReplyText: progress.hasReplyText,
+                    manualExpanded: $searchImagesExpanded,
+                    maxWidth: maxWidth
+                )
+            }
+            if !otherToolImages.isEmpty {
+                DesktopMessageImageGallery(images: otherToolImages, maxWidth: min(480, maxWidth), alignment: .leading)
             }
             if !shots.isEmpty {
                 DisclosureGroup(isExpanded: $screenshotsExpanded) {

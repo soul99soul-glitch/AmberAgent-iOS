@@ -116,6 +116,51 @@ final class DesktopCloudSelfTests: XCTestCase {
         XCTAssertNil(DesktopCloudPairingPayload.parse(try! link(noAddresses)))
     }
 
+    @MainActor func testCancelPairingClearsErrorAndAcceptsReplacementLink() throws {
+        let (store, _, _) = makePairedStore()
+        store.receivePairingLink(try link(payload))
+        store.receivePairingLink("invalid")
+        XCTAssertNotNil(store.pendingPairing)
+        XCTAssertEqual(store.notice?.isError, true)
+
+        store.cancelPairing()
+        XCTAssertNil(store.pendingPairing)
+        XCTAssertNil(store.notice)
+
+        var replacement = payload
+        replacement.addrs = ["49.233.86.10"]
+        replacement.s = "replacement-secret"
+        store.receivePairingLink(try link(replacement))
+        XCTAssertEqual(store.pendingPairing, replacement)
+        XCTAssertNil(store.notice)
+    }
+
+    func testPairingPrefersPublicAddressesAndPreservesFallbackOrder() {
+        let local = ["VM-0-5-ubuntu.LOCAL", "10.0.0.12", "172.16.0.4", "172.31.255.255", "192.168.0.12", "169.254.0.12"]
+        let publicAddresses = ["49.233.86.10", "amber.example", "172.32.0.4"]
+        XCTAssertEqual(
+            DesktopCloudClient.orderedAddresses([local[0]] + publicAddresses + local.dropFirst()),
+            publicAddresses + local
+        )
+    }
+
+    func testPairingResponseDecodesManagementBootstrap() throws {
+        let data = Data("""
+            {"deviceId":"mac-1","token":"test-token","gatewayId":"cloud-1","gatewayName":"Cloud",
+             "bootstrap":{"version":1,"activeRules":[],
+               "configuration":{"gatewayId":"cloud-1","revision":3,"model":{"provider":"openai"},
+                 "search":{"sources":["bing"]},"credentials":{"modelApiKey":{"configured":true}}},
+               "importKey":{"version":1,"gatewayId":"cloud-1","deviceId":"mac-1","kid":"test-kid",
+                 "publicJwk":{"kty":"RSA","e":"AQAB","n":"test"},
+                 "publicKeySpkiDerBase64":"test","serverTime":1760000000}}}
+            """.utf8)
+        let response = try JSONDecoder().decode(DesktopCloudClient.PairResponse.self, from: data)
+        XCTAssertEqual(response.bootstrap?.configuration?.revision, 3)
+        XCTAssertEqual(response.bootstrap?.activeRules, [])
+        XCTAssertEqual(response.bootstrap?.importKey?.deviceId, response.deviceId)
+        XCTAssertNil(response.bootstrap?.encryptedConfigJwe)
+    }
+
     // MARK: response mapping
 
     func testResponseErrorMapping() {

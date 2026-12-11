@@ -139,7 +139,7 @@ import Observation
     @ObservationIgnored var activeOrchestrationsByConversation: [String: DesktopOrchestrationCard] = [:]
     @ObservationIgnored var localScreenRecorder: DesktopScreenRecorder = DesktopScreenRecorder()
     @ObservationIgnored var activeCloudToken: String? = nil
-    var pendingPairing: DesktopCloudPairingPayload?
+    private(set) var pendingPairing: DesktopCloudPairingPayload?
     var notice: Notice?
 
     let deviceToolConsent: DesktopDeviceToolConsentStore
@@ -376,8 +376,13 @@ import Observation
 
     /// Deep link or paste entry. Pairing still needs an explicit fingerprint confirmation.
     func receivePairingLink(_ link: String) {
+        guard !isBusy else { return }
+        guard !link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            notice = Notice(text: "请粘贴云端生成的配对链接", isError: true)
+            return
+        }
         guard let payload = DesktopCloudPairingPayload.parse(link) else {
-            notice = Notice(text: "配对链接无效，请在云端重新运行 amber-cli pair", isError: true)
+            notice = Notice(text: "配对链接无效，请复制云端生成的完整链接", isError: true)
             return
         }
         pendingPairing = payload
@@ -385,12 +390,26 @@ import Observation
     }
 
     func pasteLinkFromClipboard() {
-        receivePairingLink(NSPasteboard.general.string(forType: .string) ?? "")
+        guard !isBusy else { return }
+        let pasteboard = NSPasteboard.general
+        let link = pasteboard.string(forType: .string) ?? pasteboard.string(forType: .URL) ?? ""
+        guard !link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            notice = Notice(text: "剪贴板里没有配对链接，可在下方粘贴链接", isError: true)
+            return
+        }
+        receivePairingLink(link)
+    }
+
+    func cancelPairing() {
+        guard !isBusy else { return }
+        pendingPairing = nil
+        notice = nil
     }
 
     func confirmPairing() async {
         guard let payload = pendingPairing, !isBusy else { return }
         isBusy = true
+        notice = nil
         defer { isBusy = false }
         let pairingClient = DesktopCloudClient(addrs: payload.addrs, port: payload.port, fingerprint: payload.fp, token: nil)
         do {

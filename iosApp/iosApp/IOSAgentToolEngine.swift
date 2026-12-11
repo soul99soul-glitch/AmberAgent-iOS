@@ -930,6 +930,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 )
             }
 
+            #if os(iOS)
             // Deterministic short-circuit for unambiguous single-step phone control actions
             // after the first tool batch confirms the requested effect.
             if steps == 0, !configuration.resumesWorker, !batchResult.guardStopped, !Task.isCancelled,
@@ -963,6 +964,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                     hitStepLimit: false
                 )
             }
+            #endif
 
             // P0-a Fix C: re-derive the request params from the run bridge's
             // CURRENT exposure after every executed batch, so a tool_search

@@ -192,7 +192,7 @@ enum DesktopCloudError: LocalizedError, Equatable {
 
 /// Trust is the SPKI SHA-256 from the pairing link, never the system trust store (the certificate is
 /// self-signed). Pinning the key rather than an address keeps working when the host's IP changes.
-final class DesktopCloudPinningDelegate: NSObject, URLSessionDelegate, Sendable {
+final class DesktopCloudPinningDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     let fingerprint: String
 
     /// DER prefix of an EC P-256 SubjectPublicKeyInfo; followed by the 65-byte uncompressed point.
@@ -217,6 +217,18 @@ final class DesktopCloudPinningDelegate: NSObject, URLSessionDelegate, Sendable 
         return (.useCredential, URLCredential(trust: trust))
     }
 
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        guard let origin = response.url, let target = request.url,
+              target.scheme == "https", origin.host == target.host,
+              (origin.port ?? 443) == (target.port ?? 443) else { return nil }
+        return request
+    }
+
     static func spkiFingerprint(of certificate: SecCertificate) -> String? {
         guard let key = SecCertificateCopyKey(certificate),
               let raw = SecKeyCopyExternalRepresentation(key, nil) as Data?,
@@ -237,7 +249,7 @@ actor DesktopCloudClient {
     private var preferredAddress: String?
 
     init(addrs: [String], port: Int, fingerprint: String, token: String?, protocolClasses: [AnyClass]? = nil) {
-        self.addrs = addrs
+        self.addrs = Self.orderedAddresses(addrs)
         self.port = port
         self.token = token
         func makeSession(timeout: TimeInterval) -> URLSession {
@@ -250,6 +262,31 @@ actor DesktopCloudClient {
         session = makeSession(timeout: 5)
         slowSession = makeSession(timeout: 25)
         longPollSession = makeSession(timeout: 35)
+    }
+
+    static func orderedAddresses(_ addresses: [String]) -> [String] {
+        var publicAddresses: [String] = []
+        var localAddresses: [String] = []
+        for address in addresses {
+            if isLocalAddress(address) {
+                localAddresses.append(address)
+            } else {
+                publicAddresses.append(address)
+            }
+        }
+        return publicAddresses + localAddresses
+    }
+
+    private static func isLocalAddress(_ address: String) -> Bool {
+        let host = address.lowercased()
+        if host.hasSuffix(".local") || host.hasSuffix(".local.") { return true }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        let octets = parts.compactMap { UInt8($0) }
+        guard parts.count == 4, octets.count == 4 else { return false }
+        switch (octets[0], octets[1]) {
+        case (10, _), (127, _), (172, 16...31), (192, 168), (169, 254): return true
+        default: return false
+        }
     }
 
     deinit {

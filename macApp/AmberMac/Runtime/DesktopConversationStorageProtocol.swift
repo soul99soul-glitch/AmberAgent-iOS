@@ -4,21 +4,44 @@ enum DesktopConversationDeletionError: Error {
     case interactionCleanupFailed
 }
 
+struct DesktopConversationWindow: Codable, Equatable, Sendable {
+    var conversation: DesktopConversation
+    var windowStartSeq: Int64
+    var hasOlder: Bool
+    var totalNodeCount: Int
+}
+
+struct DesktopOlderMessagesPage: Codable, Equatable, Sendable {
+    var messages: [DesktopMessage]
+    var firstSeq: Int64
+    var hasOlder: Bool
+}
+
 protocol DesktopConversationStorage: Sendable {
     func loadAll() async throws -> [DesktopConversation]
     func listSummaries() async throws -> [DesktopConversationSummary]
     func search(_ query: String) async throws -> [DesktopConversationSearchResult]
     func load(_ id: UUID) async throws -> DesktopConversation?
+    func loadHotWindow(_ id: UUID, minTail: Int, hardCap: Int) async throws -> DesktopConversationWindow?
+    func loadOlderMessages(_ id: UUID, beforeSeq: Int64, limit: Int) async throws -> DesktopOlderMessagesPage
+    func loadOlderMessagesUntil(_ id: UUID, messageID: UUID, beforeSeq: Int64) async throws -> DesktopOlderMessagesPage
     func save(_ conversation: DesktopConversation) async throws -> DesktopConversation
+    func saveWindow(_ conversation: DesktopConversation, windowStartSeq: Int64) async throws -> DesktopConversationWindow
     func updateMetadata(_ id: UUID, title: String?, isPinned: Bool?) async throws
     func normalizeImport(_ document: String) async throws -> DesktopConversation
     func remapMemoryCitations(_ conversation: DesktopConversation, mapping: [Int: Int]) async throws -> DesktopConversation
     func exportDocument(_ conversation: DesktopConversation) async throws -> String
+    func exportDocumentInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64) async throws -> String
     func regenerate(_ conversation: DesktopConversation, messageID: UUID, responseID: UUID) async throws -> DesktopConversation
+    func regenerateInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID, responseID: UUID) async throws -> DesktopConversationWindow
     func editMessage(_ conversation: DesktopConversation, messageID: UUID, textPartIndex: Int, text: String, responseID: UUID) async throws -> DesktopConversation
+    func editMessageInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID, textPartIndex: Int, text: String, responseID: UUID) async throws -> DesktopConversationWindow
     func deleteMessage(_ conversation: DesktopConversation, messageID: UUID) async throws -> DesktopConversation
+    func deleteMessageInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID) async throws -> DesktopConversationWindow
     func selectVariant(_ conversation: DesktopConversation, messageID: UUID, variantID: UUID) async throws -> DesktopConversation
+    func selectVariantInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID, variantID: UUID) async throws -> DesktopConversationWindow
     func delete(_ id: UUID) async throws
+    func isReadOnlyLegacyFallback() async -> Bool
 }
 
 extension DesktopConversationStorage {
@@ -33,6 +56,60 @@ extension DesktopConversationStorage {
     func load(_ id: UUID) async throws -> DesktopConversation? {
         try await loadAll().first { $0.id == id }
     }
+
+    func loadHotWindow(_ id: UUID, minTail: Int = 80, hardCap: Int = 400) async throws -> DesktopConversationWindow? {
+        guard let full = try await load(id) else { return nil }
+        return DesktopConversationWindow(
+            conversation: full,
+            windowStartSeq: Int64.min,
+            hasOlder: false,
+            totalNodeCount: full.messages.count
+        )
+    }
+
+    func loadOlderMessages(_ id: UUID, beforeSeq: Int64, limit: Int = 60) async throws -> DesktopOlderMessagesPage {
+        DesktopOlderMessagesPage(messages: [], firstSeq: Int64.min, hasOlder: false)
+    }
+
+    func loadOlderMessagesUntil(_ id: UUID, messageID: UUID, beforeSeq: Int64) async throws -> DesktopOlderMessagesPage {
+        DesktopOlderMessagesPage(messages: [], firstSeq: Int64.min, hasOlder: false)
+    }
+
+    func saveWindow(_ conversation: DesktopConversation, windowStartSeq: Int64) async throws -> DesktopConversationWindow {
+        let saved = try await save(conversation)
+        return DesktopConversationWindow(
+            conversation: saved,
+            windowStartSeq: Int64.min,
+            hasOlder: false,
+            totalNodeCount: saved.messages.count
+        )
+    }
+
+    func exportDocumentInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64) async throws -> String {
+        try await exportDocument(conversation)
+    }
+
+    func regenerateInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID, responseID: UUID) async throws -> DesktopConversationWindow {
+        let updated = try await regenerate(conversation, messageID: messageID, responseID: responseID)
+        return DesktopConversationWindow(conversation: updated, windowStartSeq: Int64.min, hasOlder: false, totalNodeCount: updated.messages.count)
+    }
+
+    func editMessageInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID, textPartIndex: Int, text: String, responseID: UUID) async throws -> DesktopConversationWindow {
+        let updated = try await editMessage(conversation, messageID: messageID, textPartIndex: textPartIndex, text: text, responseID: responseID)
+        return DesktopConversationWindow(conversation: updated, windowStartSeq: Int64.min, hasOlder: false, totalNodeCount: updated.messages.count)
+    }
+
+    func deleteMessageInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID) async throws -> DesktopConversationWindow {
+        let updated = try await deleteMessage(conversation, messageID: messageID)
+        return DesktopConversationWindow(conversation: updated, windowStartSeq: Int64.min, hasOlder: false, totalNodeCount: updated.messages.count)
+    }
+
+    func selectVariantInWindow(_ conversation: DesktopConversation, windowStartSeq: Int64, messageID: UUID, variantID: UUID) async throws -> DesktopConversationWindow {
+        let updated = try await selectVariant(conversation, messageID: messageID, variantID: variantID)
+        return DesktopConversationWindow(conversation: updated, windowStartSeq: Int64.min, hasOlder: false, totalNodeCount: updated.messages.count)
+    }
+
+    func isReadOnlyLegacyFallback() async -> Bool { false }
 
     func updateMetadata(_ id: UUID, title: String?, isPinned: Bool?) async throws {
         throw DesktopRuntimeError.message("当前存储不支持更新会话信息。")

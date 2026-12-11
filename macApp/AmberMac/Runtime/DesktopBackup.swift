@@ -12,6 +12,7 @@ struct DesktopBackupPayload: Codable, Sendable {
         let assistantName: String
         let userNickname: String
         let reasoningExpandedByDefault: Bool
+        let thinkingDisplayMode: DesktopThinkingDisplayMode?
         let automaticallyFollowGeneration: Bool
         let notificationsEnabled: Bool?
         let selectedProviderID: UUID?
@@ -22,6 +23,7 @@ struct DesktopBackupPayload: Codable, Sendable {
             messageFontFamily = settings.messageFontFamily; messageFontSize = settings.messageFontSize
             assistantName = settings.assistantName; userNickname = settings.userNickname
             reasoningExpandedByDefault = settings.reasoningExpandedByDefault
+            thinkingDisplayMode = settings.thinkingDisplayMode
             automaticallyFollowGeneration = settings.automaticallyFollowGeneration
             notificationsEnabled = settings.notificationsEnabled
             selectedProviderID = settings.selectedProviderID; auxiliaryModelIDs = settings.auxiliaryModelIDs
@@ -213,7 +215,7 @@ struct DesktopBackupRestoreResult: Sendable {
         self.artifactShelf = artifactShelf
     }
 
-    func snapshot(current: [DesktopConversation]) async throws -> DesktopBackupPayload {
+    func snapshot(current: [DesktopConversation], windowStartSeqs: [UUID: Int64] = [:]) async throws -> DesktopBackupPayload {
         let templates = settings.providers.filter { $0.authMode == .apiKey && $0.models.allSatisfy { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
         let templateIDs = Set(templates.map(\.id))
         var value = DesktopBackupPayload(providers: settings.providers.filter { !templateIDs.contains($0.id) },
@@ -231,7 +233,12 @@ struct DesktopBackupRestoreResult: Sendable {
             guard let conversation = loaded else {
                 throw DesktopRuntimeError.message("备份期间会话文件已消失，请重新备份。")
             }
-            let document = try await storage.exportDocument(conversation)
+            let document: String
+            if currentByID[id] != nil {
+                document = try await storage.exportDocumentInWindow(conversation, windowStartSeq: windowStartSeqs[id] ?? Int64.min)
+            } else {
+                document = try await storage.exportDocument(conversation)
+            }
             var attachments: [DesktopBackupPayload.File] = []
             // A folder the user opened holds their own files: it is not Amber's to copy into a backup.
             for entry in files.isExternal(id) ? [] : try await files.list(conversationID: id) {

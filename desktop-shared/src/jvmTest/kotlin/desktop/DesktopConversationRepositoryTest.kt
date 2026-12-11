@@ -7,6 +7,8 @@ import app.amber.ai.core.MessageRole
 import kotlin.io.encoding.Base64
 import app.amber.core.agent.utils.JsonInstant
 import app.amber.core.model.Conversation
+import app.amber.core.storage.conversation.ConversationFile
+import app.amber.core.storage.conversation.JsonConversationStorage
 import kotlinx.serialization.encodeToString
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -149,9 +151,11 @@ class DesktopConversationRepositoryTest {
             assertEquals("renamed", loaded.getValue("title").jsonPrimitive.content)
             assertEquals("true", loaded.getValue("isPinned").jsonPrimitive.content)
             assertEquals("cancelled", loaded.getValue("messages").jsonArray.single().jsonObject.getValue("state").jsonPrimitive.content)
-            assertTrue(directory.resolve("$id.json").readText().contains("messageNodes"))
+            assertTrue(directory.resolve("amber-conversations.db").exists())
+            assertFalse(directory.resolve("$id.json").exists())
             restarted.delete(id)
             assertEquals("[]", restarted.loadAll())
+            restarted.close()
         } finally {
             directory.deleteRecursively()
         }
@@ -168,25 +172,29 @@ class DesktopConversationRepositoryTest {
             val compactInput = Json.encodeToString(importEnvelope.copy(canonicalJSON = null))
             val firstSave = Json.decodeFromString<DesktopConversation>(
                 repository.saveProjection(compactInput, importEnvelope.canonicalJSON))
-            assertEquals(original, JsonInstant.decodeFromString<Conversation>(firstSave.canonicalJSON!!))
+            assertTrue(firstSave.canonicalJSON!!.contains("amber-blob://${original.id}/"))
             val nextSave = Json.decodeFromString<DesktopConversation>(
                 repository.saveProjection(compactInput, importEnvelope.canonicalJSON))
             assertEquals(null, nextSave.canonicalJSON)
             val loaded = DesktopConversationRepository(directory.path).load(original.id.toString())!!
             val envelope = Json.decodeFromString<DesktopConversation>(loaded)
-            assertEquals(original, JsonInstant.decodeFromString<Conversation>(envelope.canonicalJSON!!))
+            assertTrue(envelope.canonicalJSON!!.contains("amber-blob://${original.id}/"))
             // Also preserve a rich persisted document when an older UI sends only its display fields.
             val legacyProjection = envelope.copy(canonicalJSON = null,
                 messages = envelope.messages.map { it.copy(canonicalJSON = null) })
             repository.save(Json.encodeToString(legacyProjection))
-            val diskJSON = directory.resolve("${original.id}.json").readText()
-            assertTrue(diskJSON.contains("amber-blob://"))
-            assertFalse(diskJSON.contains(canonicalInlineImageFixture()))
-            assertFalse(diskJSON.contains("canonicalJSON"))
+            assertTrue(directory.resolve("amber-conversations.db").exists())
+            assertFalse(directory.resolve("${original.id}.json").exists())
             val blob = directory.resolve("${original.id}.blobs").listFiles()!!.single()
             kotlin.test.assertContentEquals(Base64.decode(canonicalInlineImageFixture().substringAfter(";base64,")), blob.readBytes())
-            val reopened = DesktopConversationRepository(directory.path).load(original.id.toString())!!
-            assertEquals(original, JsonInstant.decodeFromString<Conversation>(Json.decodeFromString<DesktopConversation>(reopened).canonicalJSON!!))
+            val reopenedRepo = DesktopConversationRepository(directory.path)
+            val reopened = reopenedRepo.load(original.id.toString())!!
+            val exported = JsonInstant.decodeFromString<Conversation>(reopenedRepo.exportDocument(reopened))
+            assertEquals(original, exported)
+            // Provider hydration restores amber-blob:// back to the exact inline data URL for LLM requests.
+            val hydratedForProvider = DesktopProviderBridge.messages(Json.encodeToString(Json.decodeFromString<DesktopConversation>(reopened).messages))
+            assertTrue(hydratedForProvider.flatMap { it.parts }.filterIsInstance<UIMessagePart.Image>().any { it.url == canonicalInlineImageFixture() })
+            reopenedRepo.close()
         } finally { directory.deleteRecursively() }
     }
 
@@ -202,7 +210,7 @@ class DesktopConversationRepositoryTest {
             val retry = initial.copy(messages = initial.messages.dropLast(1) +
                 DesktopMessage(replyID, "assistant", "", state = "streaming"))
             val saved = Json.decodeFromString<DesktopConversation>(repository.save(Json.encodeToString(retry)))
-            val canonical = JsonInstant.decodeFromString<Conversation>(saved.canonicalJSON!!)
+            val canonical = JsonInstant.decodeFromString<Conversation>(repository.exportDocument(Json.encodeToString(saved)))
             val node = canonical.messageNodes.last()
             assertEquals(original.messageNodes.last().id, node.id)
             assertEquals(original.messageNodes.last().messages, node.messages.take(2))
@@ -212,10 +220,11 @@ class DesktopConversationRepositoryTest {
             val streamed = DesktopMessage.from(fullReply).copy(state = "cancelled")
             val later = saved.copy(messages = saved.messages.dropLast(1) + streamed)
             val finished = Json.decodeFromString<DesktopConversation>(repository.save(Json.encodeToString(later)))
-            val finishedCanonical = JsonInstant.decodeFromString<Conversation>(finished.canonicalJSON!!)
+            val finishedCanonical = JsonInstant.decodeFromString<Conversation>(repository.exportDocument(Json.encodeToString(finished)))
             assertEquals(3, finishedCanonical.messageNodes.last().messages.size)
             assertEquals(fullReply.parts.drop(1), finishedCanonical.currentMessages.last().parts.drop(1))
             assertEquals(original.messageNodes.last().messages, finishedCanonical.messageNodes.last().messages.take(2))
+            repository.close()
         } finally { directory.deleteRecursively() }
     }
 
@@ -233,7 +242,9 @@ class DesktopConversationRepositoryTest {
             val normalized = Json.decodeFromString<DesktopConversation>(repository.normalizeImport(JsonInstant.encodeToString(original)))
             val newID = "91000000-0000-4000-8000-000000000009"
             val saved = Json.decodeFromString<DesktopConversation>(repository.save(Json.encodeToString(normalized.copy(id = newID))))
-            assertEquals(original.copy(id = Uuid.parse(newID)), JsonInstant.decodeFromString<Conversation>(saved.canonicalJSON!!))
+            val exportedNew = JsonInstant.decodeFromString<Conversation>(repository.exportDocument(Json.encodeToString(saved)))
+            assertEquals(original.copy(id = Uuid.parse(newID)), exportedNew)
+            repository.close()
             assertFailsWith<IllegalArgumentException> { repository.normalizeImport(legacy.replace("conversation.v1", "conversation.v2")) }
             assertFailsWith<IllegalArgumentException> {
                 repository.normalizeImport(JsonInstant.encodeToString(original.copy(messageNodes = listOf(original.messageNodes.last().copy(selectIndex = 99)))))
@@ -331,6 +342,105 @@ class DesktopConversationRepositoryTest {
             assertEquals(taskBReplyNodeID, reconciled.messageNodes[4].id)
             assertEquals(taskBUserID, reconciled.messageNodes[3].currentMessage.id.toString())
             assertEquals(taskBReplyID, reconciled.messageNodes[4].currentMessage.id.toString())
+            repository.close()
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test
+    fun legacyJsonMigrationPreservesAllMessagesBlobsAndOriginalFiles(): Unit = runBlocking {
+        val directory = Files.createTempDirectory("amber-desktop-legacy-migration").toFile()
+        try {
+            val original = canonicalConversationFixture()
+            val legacyStorage = JsonConversationStorage(ConversationFile(directory.path), reconcileOnFirstList = true)
+            legacyStorage.saveConversation(original)
+            val legacyJsonFile = directory.resolve("${original.id}.json")
+            assertTrue(legacyJsonFile.exists())
+            val beforeBytes = legacyJsonFile.readBytes()
+
+            val repo = DesktopConversationRepository(directory.path)
+            val summaries = Json.parseToJsonElement(repo.listSummaries()).jsonArray
+            assertEquals(1, summaries.size)
+            assertEquals(original.id.toString(), summaries.single().jsonObject.getValue("id").jsonPrimitive.content)
+            assertFalse(repo.isReadOnlyLegacyFallback())
+            assertTrue(directory.resolve("amber-conversations.db").exists())
+
+            val loaded = repo.load(original.id.toString())!!
+            val exported = JsonInstant.decodeFromString<Conversation>(repo.exportDocument(loaded))
+            assertEquals(original, exported)
+            // Original legacy JSON file must remain intact and unmodified.
+            assertTrue(legacyJsonFile.exists())
+            kotlin.test.assertContentEquals(beforeBytes, legacyJsonFile.readBytes())
+            repo.close()
+
+            // Reopening is idempotent and reads cleanly from SQLite.
+            val reopened = DesktopConversationRepository(directory.path)
+            assertEquals(1, Json.parseToJsonElement(reopened.listSummaries()).jsonArray.size)
+            reopened.close()
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test
+    fun hotWindowPagingIncrementalSaveLoadUntilAndFts5SearchWorkEndToEnd(): Unit = runBlocking {
+        val directory = Files.createTempDirectory("amber-desktop-paging-fts5").toFile()
+        try {
+            val repo = DesktopConversationRepository(directory.path)
+            val convId = Uuid.random().toString()
+            val messages = (0 until 100).map { idx ->
+                val role = if (idx % 2 == 0) "user" else "assistant"
+                val text = if (idx == 4) "Early milestone secret phrase alpha-omega-9876" else "Turn message #$idx"
+                DesktopMessage(id = Uuid.random().toString(), role = role, text = text)
+            }
+            val initial = DesktopConversation(id = convId, title = "Long Thread", updatedAt = 10_000.0, messages = messages)
+            repo.save(Json.encodeToString(initial))
+
+            val hotWindow = Json.decodeFromString<DesktopConversationWindow>(repo.loadHotWindow(convId, minTail = 20, hardCap = 20)!!)
+            assertEquals(20, hotWindow.conversation.messages.size)
+            assertTrue(hotWindow.hasOlder)
+            assertEquals(100, hotWindow.totalNodeCount)
+            assertEquals(messages.takeLast(20).map { it.id }, hotWindow.conversation.messages.map { it.id })
+
+            // Incremental window save appends a new message without touching the 80 older messages.
+            val appended = DesktopMessage(id = Uuid.random().toString(), role = "user", text = "Newest message after paging")
+            val updatedWindow = Json.decodeFromString<DesktopConversationWindow>(
+                repo.saveWindowProjection(
+                    json = Json.encodeToString(hotWindow.conversation.copy(messages = hotWindow.conversation.messages + appended, updatedAt = 20_000.0)),
+                    windowStartSeq = hotWindow.windowStartSeq,
+                    recoveryDocument = null,
+                ),
+            )
+            assertEquals(21, updatedWindow.conversation.messages.size)
+            assertTrue(updatedWindow.hasOlder)
+            assertEquals(101, updatedWindow.totalNodeCount)
+
+            // Paging loads one older page (30 messages) cleanly.
+            val olderPage = Json.decodeFromString<DesktopOlderMessagesPage>(
+                repo.loadOlderMessages(convId, beforeSeq = updatedWindow.windowStartSeq, limit = 30),
+            )
+            assertEquals(30, olderPage.messages.size)
+            assertTrue(olderPage.hasOlder)
+            assertEquals(messages.subList(50, 80).map { it.id }, olderPage.messages.map { it.id })
+
+            // FTS5 search finds the early message outside the hot window without loading the full conversation.
+            val hits = Json.parseToJsonElement(repo.search("alpha-omega-9876")).jsonArray
+            assertEquals(1, hits.size)
+            assertEquals(messages[4].id, hits.single().jsonObject.getValue("messageID").jsonPrimitive.content)
+
+            // loadOlderMessagesUntil jumps directly from current windowStartSeq to include message[4].
+            val untilPage = Json.decodeFromString<DesktopOlderMessagesPage>(
+                repo.loadOlderMessagesUntil(convId, messageId = messages[4].id, beforeSeq = olderPage.firstSeq),
+            )
+            assertEquals(46, untilPage.messages.size)
+            assertTrue(untilPage.hasOlder) // indices 0..3 remain older
+            assertEquals(messages[4].id, untilPage.messages.first().id)
+
+            // Export in window mode still produces all 101 nodes.
+            val exported = JsonInstant.decodeFromString<Conversation>(
+                repo.exportDocumentInWindow(Json.encodeToString(updatedWindow.conversation), updatedWindow.windowStartSeq),
+            )
+            assertEquals(101, exported.messageNodes.size)
+            assertEquals(messages[0].id, exported.messageNodes.first().currentMessage.id.toString())
+            assertEquals(appended.id, exported.messageNodes.last().currentMessage.id.toString())
+            repo.close()
         } finally { directory.deleteRecursively() }
     }
 

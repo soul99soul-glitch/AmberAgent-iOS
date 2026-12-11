@@ -26,146 +26,17 @@ struct DesktopComposer: View {
                 )
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             } else {
-            VStack(alignment: .leading, spacing: 10) {
-                if !workspace.selectedConversationActiveTasks.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                if workspace.selectedConversationActiveTasks.count >= 2 {
                     activeTasksBar
                 }
                 if !workspace.selectedQueuedMessages.isEmpty {
                     queuedInstructions
                 }
-                if !workspace.pendingAttachments.isEmpty {
-                    attachmentList
-                }
-                if let pendingReply = workspace.pendingReplyTo {
-                    HStack(alignment: .center, spacing: 8) {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(DesktopTheme.accent)
-                            .frame(width: 3, height: 28)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(pendingReply.role == "user" ? "引用你的原消息" : "引用 Amber 的回复")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(DesktopTheme.inkSecondary)
-                            Text(pendingReply.preview.isEmpty ? "原消息不可用" : pendingReply.preview)
-                                .font(.system(size: 12))
-                                .foregroundStyle(DesktopTheme.inkTertiary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 8)
-                        Button {
-                            workspace.cancelReplyDraft()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(DesktopTheme.inkTertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("取消引用")
-                        .accessibilityLabel("取消引用")
-                        .accessibilityIdentifier("cancel-reply-draft")
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(DesktopTheme.paperSide, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
-                    .accessibilityIdentifier("composer-reply-draft-bar")
-                }
                 if !matchingSlashCommands.isEmpty || showsBoostSlashCommand {
                     slashCommandBar
                 }
-                if workspace.isReadingAttachments {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text("正在读取附件…")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(DesktopTheme.inkSecondary)
-                    .padding(.horizontal, 12)
-                }
-                if !optionBadges.isEmpty { composerBadges }
-                HStack(alignment: .bottom, spacing: 7) {
-                    optionsButton
-                    TextField("", text: $workspace.draft, prompt: Text(placeholder).foregroundStyle(DesktopTheme.inkTertiary), axis: .vertical)
-                        .font(.system(size: 15))
-                        .foregroundStyle(DesktopTheme.ink)
-                        .lineSpacing(4)
-                        .textFieldStyle(.plain)
-                        .lineLimit(1...8)
-                        .focused($inputFocused)
-                        .accessibilityIdentifier("message-input")
-                        .onKeyPress(.return, phases: .down) { event in
-                            // ⌘Return always sends (button shortcut). Here: the configured send key, otherwise a newline.
-                            guard !event.modifiers.contains(.command),
-                                  let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
-                                  !editor.hasMarkedText() else { return .ignored }
-                            let shift = event.modifiers.contains(.shift)
-                            let sends = switch workspace.settings.sendShortcut {
-                            case .commandReturn: false
-                            case .returnKey: !shift
-                            case .shiftReturn: shift
-                            }
-                            if sends {
-                                if workspace.toggleBoostFromDraft() { inputFocused = true; return .handled }
-                                if !sendDisabled { submit() }
-                                return .handled
-                            }
-                            editor.insertText("\n", replacementRange: editor.selectedRange())
-                            return .handled
-                        }
-                        .padding(.vertical, 7)
-                        .frame(minHeight: 32, alignment: .leading)
-                        .help(footerHintText + " · / 斜杠指令 · ⌘K 命令面板")
-                        .onPasteCommand(of: [.image, .fileURL]) { _ in pasteAttachments() }
-                    modelAndThinking
-                    if workspace.isSelectedConversationMutatingBranch {
-                        ProgressView().controlSize(.small)
-                            .help("正在保存…")
-                            .accessibilityLabel("正在保存")
-                    } else {
-                        if workspace.isSelectedConversationGenerating {
-                            Button { workspace.stop() } label: {
-                                RoundedRectangle(cornerRadius: 2).fill(DesktopTheme.inkSecondary).frame(width: 10, height: 10)
-                                    .frame(width: 32, height: 32)
-                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairlineStrong))
-                            }
-                            .buttonStyle(DesktopPressButtonStyle())
-                            .transition(.scale(scale: 0.6).combined(with: .opacity))
-                            .help(workspace.selectedSupplementTask.map { "停止任务「\($0.title)」" } ?? "停止当前生成")
-                            .accessibilityLabel("停止生成")
-                            .keyboardShortcut(".", modifiers: .command)
-                        }
-                        Button {
-                            Task { await workspace.voiceCall.startCall(workspace: workspace) }
-                        } label: {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(DesktopTheme.inkSecondary)
-                                .frame(width: 30, height: 32)
-                        }
-                        .buttonStyle(DesktopPressButtonStyle())
-                        .help("发起语音通话（\(workspace.settings.voiceSettings.callEngineMode.title)）")
-                        .accessibilityLabel("发起语音通话")
-                        .accessibilityIdentifier("start-voice-call")
-
-                        Button { submit() } label: {
-                            DesktopSendGlyph(enabled: !sendDisabled, glint: workspace.draft.trimmingCharacters(in: .whitespacesAndNewlines) == "琥珀")
-                        }
-                        .buttonStyle(DesktopPressButtonStyle())
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
-                        .disabled(sendDisabled)
-                        .help(sendHelpText)
-                        .accessibilityLabel(workspace.selectedSupplementTask != nil ? "发送任务补充" : (workspace.composerMode == .chat ? "发送消息" : "发起\(workspace.composerMode.title)"))
-                        .keyboardShortcut(.return, modifiers: .command)
-                    }
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 6)
-                .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 22))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 22)
-                        .strokeBorder(inputFocused || fileDropTargeted ? DesktopTheme.honeyEdge : DesktopTheme.hairlineStrong)
-                        .allowsHitTesting(false)
-                }
-                .animation(.spring(response: 0.32, dampingFraction: 0.8), value: workspace.isSelectedConversationGenerating)
+                twoLayerComposerTray
             }
             .dropDestination(for: URL.self) { urls, _ in
                 workspace.dropFiles(urls)
@@ -355,7 +226,7 @@ struct DesktopComposer: View {
                     DesktopPacedInlineStatusText(
                         active: !isStopping,
                         rawStatus: toolHeadline.map { "· \($0)" },
-                        fallbackStatus: "· 正在处理…",
+                        fallbackStatus: "· 正在琢磨…",
                         inactiveText: "· 正在停止…"
                     )
                     .font(.system(size: 11.5))
@@ -422,7 +293,6 @@ struct DesktopComposer: View {
         if workspace.composerMode == .chat { workspace.send() } else { workspace.sendCollaboration() }
     }
 
-    /// Chat / 模型议会 / 子代理 — chosen per send, right beside the tools switch.
     private enum ToolPolicy: String, CaseIterable {
         case off = "关闭"
         case ask = "需要时询问"
@@ -432,9 +302,18 @@ struct DesktopComposer: View {
         var shortTitle: String {
             switch self {
             case .off: "工具关闭"
-            case .ask: "工具询问"
-            case .ordinary: "工具自动批准"
+            case .ask: "需确认"
+            case .ordinary: "自动批准"
             case .automatic: "工具全自动"
+            }
+        }
+
+        var symbolName: String {
+            switch self {
+            case .off: "nosign"
+            case .ask: "shield"
+            case .ordinary: "checkmark.shield"
+            case .automatic: "exclamationmark.shield"
             }
         }
     }
@@ -455,30 +334,321 @@ struct DesktopComposer: View {
         tasks.toolsEnabled = policy != .off
     }
 
-    private var optionBadges: [String] {
-        var badges: [String] = []
-        if toolPolicy != .off { badges.append(toolPolicy.shortTitle) }
-        if workspace.plugins.isCoreEnabled(.collaborations) {
-            if workspace.agentTasks.subagentsEnabled { badges.append("子代理") }
-            if workspace.composerMode != .chat { badges.append(workspace.composerMode.title) }
-        }
-        if workspace.isBoostActive { badges.append("Boost") }
-        return badges
+    private var hasDraftInput: Bool {
+        !workspace.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !workspace.pendingAttachments.isEmpty
     }
 
-    private var composerBadges: some View {
-        HStack(spacing: 5) {
-            ForEach(optionBadges, id: \.self) { badge in
-                Text(badge)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(badge == ToolPolicy.automatic.shortTitle ? DesktopTheme.danger : DesktopTheme.accentInk)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(DesktopTheme.honeySoft, in: Capsule())
+    private var showsStopPrimaryAction: Bool {
+        workspace.isSelectedConversationGenerating && !hasDraftInput
+    }
+
+    // MARK: - Two-Layer Desktop Composer Tray
+
+    private var twoLayerComposerTray: some View {
+        let outerShape = RoundedRectangle(cornerRadius: 21, style: .continuous)
+        return VStack(spacing: 0) {
+            upperInputCard
+                .padding(.top, 3)
+                .padding(.horizontal, 3)
+            lowerStatusFooterBar
+        }
+        .background(DesktopTheme.paperSide.opacity(scheme == .dark ? 0.92 : 0.85), in: outerShape)
+        .overlay {
+            outerShape
+                .strokeBorder(
+                    inputFocused || fileDropTargeted ? DesktopTheme.honeyEdge : DesktopTheme.hairlineStrong,
+                    lineWidth: inputFocused || fileDropTargeted ? 1 : 0.75
+                )
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(scheme == .dark ? 0.22 : 0.035), radius: 10, y: 2)
+    }
+
+    private var upperInputCard: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let hasHeaderContent = !workspace.pendingAttachments.isEmpty || workspace.pendingReplyTo != nil || workspace.isReadingAttachments
+        return VStack(alignment: .leading, spacing: 0) {
+            if !workspace.pendingAttachments.isEmpty {
+                attachmentList
+                    .padding(.horizontal, 12)
+                    .padding(.top, 11)
+                    .padding(.bottom, 2)
+            }
+            if workspace.isReadingAttachments {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("正在读取附件…")
+                }
+                .font(.caption)
+                .foregroundStyle(DesktopTheme.inkSecondary)
+                .padding(.horizontal, 14)
+                .padding(.top, workspace.pendingAttachments.isEmpty ? 10 : 4)
+            }
+            if let pendingReply = workspace.pendingReplyTo {
+                pendingReplyBar(pendingReply)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+            }
+            TextField("", text: $workspace.draft, prompt: Text(placeholder).foregroundStyle(DesktopTheme.inkTertiary), axis: .vertical)
+                .font(.system(size: 14.5))
+                .foregroundStyle(DesktopTheme.ink)
+                .lineSpacing(4)
+                .textFieldStyle(.plain)
+                .lineLimit(1...8)
+                .focused($inputFocused)
+                .accessibilityIdentifier("message-input")
+                .onKeyPress(.return, phases: .down) { event in
+                    // ⌘Return always sends (button shortcut). Here: the configured send key, otherwise a newline.
+                    guard !event.modifiers.contains(.command),
+                          let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
+                          !editor.hasMarkedText() else { return .ignored }
+                    let shift = event.modifiers.contains(.shift)
+                    let sends = switch workspace.settings.sendShortcut {
+                    case .commandReturn: false
+                    case .returnKey: !shift
+                    case .shiftReturn: shift
+                    }
+                    if sends {
+                        if workspace.toggleBoostFromDraft() { inputFocused = true; return .handled }
+                        if !sendDisabled { submit() }
+                        return .handled
+                    }
+                    editor.insertText("\n", replacementRange: editor.selectedRange())
+                    return .handled
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, hasHeaderContent ? 8 : 13)
+                .padding(.bottom, 8)
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .topLeading)
+                .help(footerHintText + " · / 斜杠指令 · ⌘K 命令面板")
+                .onPasteCommand(of: [.image, .fileURL]) { _ in pasteAttachments() }
+
+            HStack(alignment: .center, spacing: 8) {
+                optionsButton
+                if workspace.plugins.isCoreEnabled(.collaborations), workspace.composerMode != .chat {
+                    Button {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            workspace.composerMode = .chat
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: workspace.composerMode.symbol)
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text(workspace.composerMode.title)
+                                .font(.system(size: 11.5, weight: .medium))
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .opacity(0.7)
+                        }
+                        .foregroundStyle(DesktopTheme.accentInk)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(DesktopTheme.honeySoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.6))
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击切回普通对话")
+                }
+                if workspace.isBoostActive {
+                    Button {
+                        workspace.toggleBoost()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "flame.fill")
+                                .font(.system(size: 10, weight: .medium))
+                            Text("Boost")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(DesktopTheme.accentInk)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(DesktopTheme.honeySoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.6))
+                    }
+                    .buttonStyle(.plain)
+                    .help("DeepSeek Boost 已开启，点击关闭")
+                }
+                Spacer(minLength: 8)
+                if workspace.isSelectedConversationMutatingBranch {
+                    ProgressView().controlSize(.small)
+                        .frame(width: 30, height: 30)
+                        .help("正在保存…")
+                        .accessibilityLabel("正在保存")
+                } else {
+                    voiceCallButton
+                    primarySendOrStopButton
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
+            .padding(.top, 2)
+            .animation(.easeOut(duration: 0.16), value: showsStopPrimaryAction)
+        }
+        .background(DesktopTheme.card, in: cardShape)
+        .overlay {
+            cardShape
+                .strokeBorder(DesktopTheme.hairline, lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func pendingReplyBar(_ pendingReply: DesktopReplyTo) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(DesktopTheme.accent)
+                .frame(width: 3, height: 26)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(pendingReply.role == "user" ? "引用你的原消息" : "引用 Amber 的回复")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                Text(pendingReply.preview.isEmpty ? "原消息不可用" : pendingReply.preview)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button {
+                workspace.cancelReplyDraft()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+            }
+            .buttonStyle(.plain)
+            .help("取消引用")
+            .accessibilityLabel("取消引用")
+            .accessibilityIdentifier("cancel-reply-draft")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(DesktopTheme.paperSide, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+        .accessibilityIdentifier("composer-reply-draft-bar")
+    }
+
+    private var voiceCallButton: some View {
+        Button {
+            Task { await workspace.voiceCall.startCall(workspace: workspace) }
+        } label: {
+            Image(systemName: "waveform")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(DesktopTheme.inkSecondary)
+                .frame(width: 30, height: 30)
+                .background(DesktopTheme.paperSide, in: Circle())
+                .overlay(Circle().strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+        }
+        .buttonStyle(DesktopPressButtonStyle())
+        .help("发起语音通话（\(workspace.settings.voiceSettings.callEngineMode.title)）")
+        .accessibilityLabel("发起语音通话")
+        .accessibilityIdentifier("start-voice-call")
+    }
+
+    @ViewBuilder
+    private var primarySendOrStopButton: some View {
+        if showsStopPrimaryAction {
+            Button { workspace.stop() } label: {
+                RoundedRectangle(cornerRadius: 2.2, style: .continuous)
+                    .fill(DesktopTheme.paper)
+                    .frame(width: 9.5, height: 9.5)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(DesktopTheme.ink))
+            }
+            .buttonStyle(DesktopPressButtonStyle())
+            .help(workspace.selectedSupplementTask.map { "停止任务「\($0.title)」 ⌘." } ?? "停止当前生成 ⌘.")
+            .accessibilityLabel("停止生成")
+            .accessibilityIdentifier("stop-generation")
+            .keyboardShortcut(".", modifiers: .command)
+        } else {
+            Button { submit() } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(!sendDisabled ? DesktopTheme.paper : DesktopTheme.inkTertiary.opacity(0.65))
+                    .frame(width: 30, height: 30)
+                    .background(
+                        Circle().fill(!sendDisabled ? DesktopTheme.ink : DesktopTheme.paperDeep)
+                    )
+            }
+            .buttonStyle(DesktopPressButtonStyle())
+            .disabled(sendDisabled)
+            .help(sendHelpText)
+            .accessibilityLabel(workspace.selectedSupplementTask != nil ? "发送任务补充" : (workspace.composerMode == .chat ? "发送消息" : "发起\(workspace.composerMode.title)"))
+            .accessibilityIdentifier("send-message")
+            .keyboardShortcut(.return, modifiers: .command)
+            .background {
+                if workspace.isSelectedConversationGenerating {
+                    Button("") { workspace.stop() }
+                        .keyboardShortcut(".", modifiers: .command)
+                        .frame(width: 0, height: 0)
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                }
             }
         }
-        .padding(.leading, 12)
-        .accessibilityElement(children: .combine)
+    }
+
+    private var lowerStatusFooterBar: some View {
+        HStack(alignment: .center, spacing: 10) {
+            toolPolicyFooterMenu
+            if workspace.plugins.isCoreEnabled(.collaborations), workspace.agentTasks.subagentsEnabled {
+                Text("· 子代理")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .lineLimit(1)
+                    .help("允许主助手按需委派子代理协作")
+            }
+            Spacer(minLength: 12)
+            HStack(alignment: .center, spacing: 10) {
+                inlineModelPicker
+                if workspace.isThinkingLevelAvailable {
+                    thinkingLevelMenu
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 34)
+    }
+
+    private var toolPolicyFooterMenu: some View {
+        let isFullAuto = toolPolicy == .automatic
+        let tint: Color = isFullAuto ? DesktopTheme.accent : (toolPolicy == .off ? DesktopTheme.inkTertiary : DesktopTheme.inkSecondary)
+        return Menu {
+            Picker("工具权限", selection: Binding(
+                get: { toolPolicy },
+                set: { policy in
+                    if policy == .automatic && toolPolicy != .automatic {
+                        confirmingFullAutomation = true
+                    } else {
+                        setToolPolicy(policy)
+                    }
+                }
+            )) {
+                ForEach(ToolPolicy.allCases, id: \.self) { policy in
+                    Text(policy.rawValue).tag(policy)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 4.5) {
+                Image(systemName: toolPolicy.symbolName)
+                    .font(.system(size: 11.5, weight: .medium))
+                Text(toolPolicy.shortTitle)
+                    .font(.system(size: 12, weight: isFullAuto ? .medium : .regular))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .opacity(0.7)
+            }
+            .foregroundStyle(tint)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .tint(tint)
+        .disabled(workspace.isSelectedConversationMutatingBranch)
+        .help("工具执行权限：\(toolPolicy.rawValue)（点击切换）")
+        .accessibilityLabel("工具执行权限")
+        .accessibilityValue(toolPolicy.rawValue)
+        .accessibilityIdentifier("composer-tool-policy")
     }
 
     private var optionsButton: some View {
@@ -486,12 +656,22 @@ struct DesktopComposer: View {
             optionsPresented.toggle()
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 15, weight: .medium))
+                .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(optionsPresented ? DesktopTheme.accentInk : DesktopTheme.inkSecondary)
-                .frame(width: 33, height: 32)
+                .frame(width: 30, height: 30)
+                .background(
+                    optionsPresented ? DesktopTheme.honeySoft : DesktopTheme.paperSide,
+                    in: Circle()
+                )
+                .overlay(
+                    Circle().strokeBorder(
+                        optionsPresented ? DesktopTheme.honeyEdge : DesktopTheme.hairline,
+                        lineWidth: 0.75
+                    )
+                )
         }
-        .buttonStyle(DesktopQuietButtonStyle())
-        .help("附件和对话选项")
+        .buttonStyle(DesktopPressButtonStyle())
+        .help("添加附件、插件指令与对话选项")
         .accessibilityLabel("附件和对话选项")
         .accessibilityIdentifier("composer-options")
         .popover(isPresented: $optionsPresented, arrowEdge: .top) {
@@ -509,21 +689,18 @@ struct DesktopComposer: View {
             }
             .disabled(!workspace.canAcceptAttachments || workspace.isReadingAttachments)
             .help(workspace.selectedSupplementTask != nil ? "补充运行中任务仅支持纯文本" : "添加图片、PDF、文档或代码文件")
-            Divider()
-            Picker("工具", selection: Binding(
-                get: { toolPolicy },
-                set: { policy in
-                    if policy == .automatic && toolPolicy != .automatic {
-                        optionsPresented = false
-                        confirmingFullAutomation = true
-                    } else {
-                        setToolPolicy(policy)
+            if !workspace.plugins.activeSlashCommands.isEmpty || workspace.isBoostAvailable {
+                Button {
+                    optionsPresented = false
+                    if workspace.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        workspace.draft = "/"
                     }
+                    inputFocused = true
+                } label: {
+                    Label("斜杠指令…", systemImage: "bolt.horizontal")
                 }
-            )) {
-                ForEach(ToolPolicy.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
-            .disabled(workspace.isSelectedConversationMutatingBranch)
+            Divider()
             if workspace.plugins.isCoreEnabled(.collaborations) {
                 @Bindable var tasks = workspace.agentTasks
                 Toggle("允许子代理", isOn: $tasks.subagentsEnabled)
@@ -557,26 +734,9 @@ struct DesktopComposer: View {
             .help("⌘K")
         }
         .padding(15)
-        .frame(width: 254)
+        .frame(width: 248)
         .background(DesktopTheme.card)
         .buttonStyle(.borderless)
-    }
-
-    private var modelAndThinking: some View {
-        HStack(spacing: 0) {
-            inlineModelPicker
-            if workspace.isThinkingLevelAvailable {
-                Rectangle()
-                    .fill(DesktopTheme.hairlineStrong)
-                    .frame(width: 1, height: 13)
-                    .accessibilityHidden(true)
-                thinkingLevelMenu
-            }
-        }
-        .padding(.horizontal, 3)
-        .frame(height: 32)
-        .background(DesktopTheme.paperSide, in: Capsule())
-        .overlay { Capsule().strokeBorder(DesktopTheme.hairline).allowsHitTesting(false) }
     }
 
     private var modeMenu: some View {
@@ -618,7 +778,9 @@ struct DesktopComposer: View {
     }
 
     private var inlineModelPicker: some View {
-        Menu {
+        let currentModel = workspace.settings.selectedProvider?.selectedModel
+        let compactName = DesktopComposerModelPresentation.compactDisplayName(for: currentModel)
+        return Menu {
             Picker("服务商与模型", selection: Binding(
                 get: { workspace.settings.selectedModelID },
                 set: { if let id = $0 { workspace.settings.selectModel(id) } })) {
@@ -635,61 +797,72 @@ struct DesktopComposer: View {
             Divider()
             SettingsLink { Label("管理服务商…", systemImage: "slider.horizontal.3") }
         } label: {
-            Text(workspace.settings.selectedProvider?.selectedModel?.displayName ?? "选择模型")
-                .font(.system(size: 12, design: .monospaced))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 132)
-                .foregroundStyle(DesktopTheme.inkTertiary)
-                .padding(.horizontal, 8)
-                .frame(height: 26)
+            HStack(spacing: 5) {
+                Image(systemName: currentModel?.isRoutingGroup == true ? "point.3.connected.trianglepath.dotted" : "sparkle")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(DesktopTheme.accent.opacity(0.88))
+                Text(compactName)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 220, alignment: .leading)
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+            }
+            .frame(height: 24)
+            .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
-        .menuIndicator(.visible)
+        .menuIndicator(.hidden)
         .fixedSize()
-        .tint(DesktopTheme.inkTertiary)
+        .tint(DesktopTheme.inkSecondary)
         .help(inlineModelHelpText)
         .accessibilityLabel("选择模型")
-        .accessibilityValue(workspace.settings.selectedProvider?.selectedModel?.displayName ?? "未选择")
+        .accessibilityValue(currentModel?.displayName ?? "未选择")
         .accessibilityIdentifier("composer-model")
     }
 
     private var inlineModelHelpText: String {
         if let provider = workspace.settings.selectedProvider,
            let model = provider.selectedModel {
-            return "当前服务商与模型：\(provider.name) · \(model.displayName)（点击切换模型或管理服务商）"
+            return "当前服务商与模型：\(provider.name) · \(model.displayName)（\(model.modelID)）· 点击切换"
         }
         return "快速切换当前对话模型"
     }
 
     private var thinkingLevelMenu: some View {
-        let active = workspace.selectedThinkingLevel.isEnabled
+        let level = workspace.selectedThinkingLevel
+        let active = level.isEnabled
+        let label = DesktopComposerModelPresentation.compactThinkingLabel(for: level)
+        let bars = DesktopComposerModelPresentation.thinkingSignalBars(for: level)
         return Menu {
             Picker("思考等级", selection: Binding(
                 get: { workspace.selectedThinkingLevel },
                 set: { workspace.setThinkingLevel($0) }
             )) {
-                ForEach(workspace.supportedThinkingLevels) { level in
-                    Text("\(level.rawValue)  ·  \(level.title)").tag(level)
+                ForEach(workspace.supportedThinkingLevels) { option in
+                    Text("\(DesktopComposerModelPresentation.compactThinkingLabel(for: option))  ·  \(option.title)").tag(option)
                 }
             }
             .pickerStyle(.inline)
         } label: {
-            Text(workspace.selectedThinkingLevel.rawValue)
-                .font(.system(size: 12, weight: active ? .medium : .regular, design: .monospaced))
-                .lineLimit(1)
-                .foregroundStyle(active ? DesktopTheme.accentInk : DesktopTheme.inkTertiary)
-                .padding(.horizontal, 7)
-                .frame(height: 26)
+            HStack(spacing: 5) {
+                Text(label)
+                    .font(.system(size: 12, weight: active ? .medium : .regular))
+                    .lineLimit(1)
+                    .foregroundStyle(active ? DesktopTheme.inkSecondary : DesktopTheme.inkTertiary)
+                DesktopThinkingSignalBars(litCount: bars, active: active)
+            }
+            .frame(height: 24)
+            .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .tint(active ? DesktopTheme.accentInk : DesktopTheme.inkTertiary)
+        .tint(active ? DesktopTheme.inkSecondary : DesktopTheme.inkTertiary)
         .disabled(workspace.isSelectedConversationGenerating || workspace.isSelectedConversationMutatingBranch)
         .help(thinkingLevelHelpText)
         .accessibilityLabel("思考等级")
-        .accessibilityValue(workspace.selectedThinkingLevel.rawValue)
+        .accessibilityValue(level.rawValue)
         .accessibilityIdentifier("composer-thinking")
     }
 
@@ -716,9 +889,7 @@ struct DesktopComposer: View {
                     attachmentChip(attachment)
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.top, 4)
-            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: workspace.pendingAttachments.map(\.id))
+            .animation(.easeOut(duration: 0.18), value: workspace.pendingAttachments.map(\.id))
         }
         .scrollIndicators(.hidden)
     }
@@ -812,27 +983,64 @@ struct DesktopComposer: View {
         .padding(16).frame(width: 420, height: 320)
     }
 
+    @ViewBuilder
     private func attachmentChip(_ attachment: DesktopImportedDocument) -> some View {
-        HStack(spacing: 6) {
-            Button { previewedAttachment = attachment } label: {
-                HStack(spacing: 6) {
-                    DesktopAttachmentThumbnail(document: attachment)
-                    Text(attachment.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 240)
+        if let thumbData = attachment.image?.thumbnailData, let nsImage = NSImage(data: thumbData) {
+            ZStack(alignment: .topTrailing) {
+                Button { previewedAttachment = attachment } label: {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 54, height: 54)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 0.75)
+                        )
                 }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("预览附件 \(attachment.name)")
-            Button { workspace.removeAttachment(attachment.id) } label: { Image(systemName: "xmark.circle.fill") }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
+                .accessibilityLabel("预览附件 \(attachment.name)")
+
+                Button { workspace.removeAttachment(attachment.id) } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.white)
+                        .frame(width: 17, height: 17)
+                        .background(Color.black.opacity(0.68), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(3.5)
                 .accessibilityLabel("移除附件 \(attachment.name)")
+            }
+            .transition(.opacity)
+            .help(attachment.name)
+        } else {
+            HStack(spacing: 6) {
+                Button { previewedAttachment = attachment } label: {
+                    HStack(spacing: 6) {
+                        DesktopAttachmentThumbnail(document: attachment)
+                        Text(attachment.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 200)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("预览附件 \(attachment.name)")
+                Button { workspace.removeAttachment(attachment.id) } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("移除附件 \(attachment.name)")
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(DesktopTheme.inkSecondary)
+            .padding(.leading, 8).padding(.trailing, 6)
+            .frame(height: 32)
+            .background(DesktopTheme.paperSide, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+            .transition(.opacity)
+            .help(attachment.name)
         }
-        .font(.system(size: 12))
-        .foregroundStyle(DesktopTheme.inkSecondary)
-        .padding(.leading, 8).padding(.trailing, 6)
-        .frame(height: 28)
-        .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 6))
-        .transition(.scale(scale: 0.85, anchor: .leading).combined(with: .opacity))
-        .help(attachment.name)
     }
 
     private func pasteAttachments() {
@@ -868,5 +1076,26 @@ struct DesktopComposer: View {
             NSEvent.removeMonitor(monitor)
             pasteKeyMonitor = nil
         }
+    }
+}
+
+/// Delicate 4-bar ascending signal meter beside the thinking-level label in the composer footer.
+private struct DesktopThinkingSignalBars: View {
+    let litCount: Int
+    let active: Bool
+
+    private static let heights: [CGFloat] = [4, 6.5, 9, 11.5]
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 1.8) {
+            ForEach(0..<4, id: \.self) { idx in
+                let isLit = active && idx < litCount
+                RoundedRectangle(cornerRadius: 0.8, style: .continuous)
+                    .fill(isLit ? DesktopTheme.inkSecondary : DesktopTheme.hairlineStrong)
+                    .frame(width: 2, height: Self.heights[idx])
+            }
+        }
+        .frame(height: 12, alignment: .bottom)
+        .accessibilityHidden(true)
     }
 }

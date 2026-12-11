@@ -61,26 +61,143 @@ final class DesktopToolActivityTests: XCTestCase {
         let step1Running = DesktopToolCall(id: "t1", name: "search_web", input: #"{"query":"swift actor"}"#, status: .running)
         let p1 = try XCTUnwrap(DesktopTurnToolProgress(tools: [step1Running], isStreaming: true, hasReplyText: false))
         XCTAssertEqual(p1.status, .running)
-        XCTAssertEqual(p1.headline, "正在搜索网页 · swift actor")
+        XCTAssertEqual(p1.headline, "去网上翻翻「swift actor」…")
         XCTAssertNil(p1.stepBadge)
 
         let step1Done = DesktopToolCall(id: "t1", name: "search_web", input: #"{"query":"swift actor"}"#, status: .complete)
         let step2Running = DesktopToolCall(id: "t2", name: "scrape_web", input: #"{"url":"https://developer.apple.com/swift"}"#, status: .running)
         let p2 = try XCTUnwrap(DesktopTurnToolProgress(tools: [step1Done, step2Running], isStreaming: true, hasReplyText: false))
         XCTAssertEqual(p2.status, .running)
-        XCTAssertEqual(p2.headline, "正在读取网页 · developer.apple.com")
+        XCTAssertEqual(p2.headline, "点开 developer.apple.com 细看一眼…")
         XCTAssertEqual(p2.stepBadge, "第 2/2 步")
 
         let step2Done = DesktopToolCall(id: "t2", name: "scrape_web", input: #"{"url":"https://developer.apple.com/swift"}"#, status: .complete)
         let p3 = try XCTUnwrap(DesktopTurnToolProgress(tools: [step1Done, step2Done], isStreaming: true, hasReplyText: false))
         XCTAssertEqual(p3.status, .running)
-        XCTAssertEqual(p3.headline, "正在整理回复 · 已读取网页 · developer.apple.com")
-        XCTAssertEqual(p3.stepBadge, "已完成 2 步")
+        XCTAssertEqual(p3.headline, "理一下头绪，马上说…")
+        XCTAssertEqual(p3.stepBadge, "查完 2 步")
 
         let p4 = try XCTUnwrap(DesktopTurnToolProgress(tools: [step1Done, step2Done], isStreaming: false, hasReplyText: true))
         XCTAssertEqual(p4.status, .complete)
-        XCTAssertEqual(p4.headline, "已完成 2 步操作 · 已读取网页 · developer.apple.com")
+        XCTAssertEqual(p4.headline, "网页看完了 · developer.apple.com")
         XCTAssertEqual(p4.stepBadge, "2 步")
+        XCTAssertFalse(p4.headline.contains("已完成"))
+    }
+
+    func testUniqueInlineStatusPlacementAndHumanStatusCopy() {
+        let searchRunning = DesktopToolCall(id: "s1", name: "search_web", input: #"{"query":"TGA 2026"}"#, status: .running)
+        let memoryRunning = DesktopToolCall(id: "m1", name: "memory_tool", input: #"{"action":"search"}"#, status: .running)
+
+        // When tool bar is visible, header stays silent so status is never duplicated.
+        let withVisibleToolBar = DesktopHumanStatusPhrase.resolvePlacement(
+            isStreaming: true,
+            isTaskStopping: false,
+            hidesToolCalls: false,
+            hasVisibleTools: true,
+            hasAnyToolActivity: true,
+            activeTools: [searchRunning],
+            personaPhrase: "正在查资料",
+            hasReasoning: true,
+            hasVisibleReplyText: false,
+            isBufferingFirstSegment: false
+        )
+        XCTAssertEqual(withVisibleToolBar, .toolBar)
+
+        // When hidesToolCalls is enabled, header shows natural human copy (never robotic "正在使用工具…").
+        let hiddenTools = DesktopHumanStatusPhrase.resolvePlacement(
+            isStreaming: true,
+            isTaskStopping: false,
+            hidesToolCalls: true,
+            hasVisibleTools: false,
+            hasAnyToolActivity: true,
+            activeTools: [searchRunning],
+            personaPhrase: nil,
+            hasReasoning: false,
+            hasVisibleReplyText: false,
+            isBufferingFirstSegment: false
+        )
+        XCTAssertEqual(hiddenTools, .header("正帮你去网上查着呢…"))
+
+        let hiddenMemory = DesktopHumanStatusPhrase.resolvePlacement(
+            isStreaming: true,
+            isTaskStopping: false,
+            hidesToolCalls: true,
+            hasVisibleTools: false,
+            hasAnyToolActivity: true,
+            activeTools: [memoryRunning],
+            personaPhrase: nil,
+            hasReasoning: false,
+            hasVisibleReplyText: false,
+            isBufferingFirstSegment: false
+        )
+        XCTAssertEqual(hiddenMemory, .header("翻翻咱们的记录…"))
+
+        // Natural persona phrase is preserved; robotic boilerplate is filtered out.
+        XCTAssertEqual(DesktopHumanStatusPhrase.sanitizedPersonaPhrase("朕先替你瞧瞧去…"), "朕先替你瞧瞧去…")
+        XCTAssertNil(DesktopHumanStatusPhrase.sanitizedPersonaPhrase("正在使用工具…"))
+        XCTAssertNil(DesktopHumanStatusPhrase.sanitizedPersonaPhrase("已完成 3 步操作…"))
+
+        let withPersona = DesktopHumanStatusPhrase.resolvePlacement(
+            isStreaming: true,
+            isTaskStopping: false,
+            hidesToolCalls: false,
+            hasVisibleTools: false,
+            hasAnyToolActivity: false,
+            activeTools: [],
+            personaPhrase: "朕先替你瞧瞧去…",
+            hasReasoning: false,
+            hasVisibleReplyText: false,
+            isBufferingFirstSegment: false
+        )
+        XCTAssertEqual(withPersona, .header("朕先替你瞧瞧去…"))
+
+        // Non-streaming shows nothing.
+        let finished = DesktopHumanStatusPhrase.resolvePlacement(
+            isStreaming: false,
+            isTaskStopping: false,
+            hidesToolCalls: false,
+            hasVisibleTools: false,
+            hasAnyToolActivity: false,
+            activeTools: [],
+            personaPhrase: "朕先替你瞧瞧去…",
+            hasReasoning: false,
+            hasVisibleReplyText: true,
+            isBufferingFirstSegment: false
+        )
+        XCTAssertEqual(finished, .none)
+    }
+
+    func testMultiRoundTurnPreservesUpfrontAckAndSuppressesZeroInfoFiller() {
+        let round1Ack = DesktopMessage(
+            role: .assistant,
+            text: "行，我这就去翻翻今年 TGA 终榜。",
+            tools: [DesktopToolCall(id: "t1", name: "search_web", input: #"{"query":"TGA 2026"}"#, status: .complete)]
+        )
+        let round2Filler = DesktopMessage(
+            role: .assistant,
+            text: "正在处理，请稍候",
+            tools: [DesktopToolCall(id: "t2", name: "scrape_web", input: #"{"url":"https://example.com"}"#, status: .complete)]
+        )
+        let round3Final = DesktopMessage(
+            role: .assistant,
+            text: "年度最佳游戏是《GTA6》。",
+            state: .complete
+        )
+
+        let projected = DesktopTranscriptTurnGrouping.projectRows(
+            messages: [round1Ack, round2Filler, round3Final],
+            hidesToolCalls: false
+        )
+        XCTAssertEqual(projected.count, 1)
+        let merged = projected[0].element
+        XCTAssertTrue(merged.text.contains("行，我这就去翻翻今年 TGA 终榜。"))
+        XCTAssertFalse(merged.text.contains("正在处理，请稍候"))
+        XCTAssertTrue(merged.text.contains("年度最佳游戏是《GTA6》。"))
+        let textBlocks = merged.orderedDisplayBlocks().compactMap { block -> String? in
+            if case .text(let s) = block { return s }
+            return nil
+        }
+        XCTAssertEqual(textBlocks, ["行，我这就去翻翻今年 TGA 终榜。", "年度最佳游戏是《GTA6》。"])
     }
 
     func testTranscriptTurnGroupingCoalescesMultiStepAssistantTurnsAndSeparatesConcurrentTasks() {

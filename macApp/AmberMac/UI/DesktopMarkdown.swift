@@ -17,6 +17,7 @@ struct DesktopCodePinning: Equatable {
 extension EnvironmentValues {
     @Entry var desktopCodePinning: DesktopCodePinning?
     @Entry var desktopStreamingMarkdown = false
+    @Entry var desktopSegmentedBlockEntrance = false
 }
 
 struct DesktopMarkdown: View {
@@ -25,6 +26,8 @@ struct DesktopMarkdown: View {
     var fontSize: Double = 15
     /// While true, newly arrived text fades in and growth glides instead of snapping.
     var streaming = false
+    /// While true (segmented reply delivery), each newly committed block fades in gently with opacity only.
+    var segmentedEntrance = false
     var maxWidth: CGFloat = 520
     var messageID: String? = nil
     var textPartIndex: Int = 0
@@ -33,7 +36,9 @@ struct DesktopMarkdown: View {
     @State private var cache = DesktopMarkdownCache()
 
     var body: some View {
-        content.environment(\.desktopStreamingMarkdown, streaming)
+        content
+            .environment(\.desktopStreamingMarkdown, streaming)
+            .environment(\.desktopSegmentedBlockEntrance, segmentedEntrance)
     }
 
     @ViewBuilder private var content: some View {
@@ -50,7 +55,8 @@ struct DesktopMarkdown: View {
                 blocks: blocks,
                 fontFamily: fontFamily,
                 fontSize: fontSize,
-                streaming: streaming,
+                streaming: streaming && !segmentedEntrance,
+                segmentedEntrance: segmentedEntrance,
                 maxWidth: maxWidth
             )
             .font(fontFamily.swiftUIFont(size: fontSize))
@@ -66,7 +72,8 @@ struct DesktopMarkdown: View {
                 blocks: DesktopMarkdownParser.parse(subtext, streaming: isTail),
                 fontFamily: fontFamily,
                 fontSize: fontSize,
-                streaming: isTail,
+                streaming: isTail && !segmentedEntrance,
+                segmentedEntrance: segmentedEntrance,
                 maxWidth: maxWidth
             )
             .font(fontFamily.swiftUIFont(size: fontSize))
@@ -203,27 +210,446 @@ private final class DesktopMarkdownCache {
     }
 }
 
+/// Groups contiguous prose-like Markdown blocks (paragraphs, headings, lists without inline math formulas)
+/// into a single native selectable rich-text run so macOS users can drag-select freely across paragraphs and lists.
+enum DesktopMarkdownRenderGroup: Equatable {
+    case selectableProse([DesktopMarkdownBlock])
+    case single(DesktopMarkdownBlock)
+
+    static func isMergeableProse(_ block: DesktopMarkdownBlock) -> Bool {
+        switch block {
+        case .paragraph(let text):
+            return !DesktopMathTokenizer.containsInlineFormula(text)
+        case .heading(let text, _):
+            return !DesktopMathTokenizer.containsInlineFormula(text)
+        case .list(let items):
+            return !items.contains { DesktopMathTokenizer.containsInlineFormula($0.text) }
+        default:
+            return false
+        }
+    }
+
+    static func group(_ blocks: [DesktopMarkdownBlock]) -> [DesktopMarkdownRenderGroup] {
+        var groups: [DesktopMarkdownRenderGroup] = []
+        var pendingProse: [DesktopMarkdownBlock] = []
+        func flushProse() {
+            guard !pendingProse.isEmpty else { return }
+            groups.append(.selectableProse(pendingProse))
+            pendingProse.removeAll(keepingCapacity: true)
+        }
+        for block in blocks {
+            if isMergeableProse(block) {
+                pendingProse.append(block)
+            } else {
+                flushProse()
+                groups.append(.single(block))
+            }
+        }
+        flushProse()
+        return groups
+    }
+}
+
 private struct DesktopMarkdownBlocks: View {
     let blocks: [DesktopMarkdownBlock]
     let fontFamily: DesktopMessageFontFamily
     let fontSize: Double
     var streaming = false
+    var segmentedEntrance = false
     var maxWidth: CGFloat = 520
+    var secondaryInk = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let groups = DesktopMarkdownRenderGroup.group(blocks)
         VStack(alignment: .leading, spacing: 20) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                // Settled blocks compare equal and keep their rendering while the reply grows; only the tail changes.
-                DesktopMarkdownBlockView(
-                    block: block,
-                    fontFamily: fontFamily,
-                    fontSize: fontSize,
-                    tail: streaming && index == blocks.count - 1,
-                    maxWidth: maxWidth
-                )
-                .equatable()
+            ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+                let isTail = streaming && index == groups.count - 1
+                switch group {
+                case .selectableProse(let proseBlocks):
+                    DesktopSelectableProseBlockView(
+                        blocks: proseBlocks,
+                        fontFamily: fontFamily,
+                        fontSize: fontSize,
+                        maxWidth: maxWidth,
+                        secondaryInk: secondaryInk
+                    )
+                    .equatable()
+                    .modifier(DesktopSegmentedBlockEntrance(enabled: segmentedEntrance))
+                case .single(let block):
+                    // Settled blocks compare equal and keep their rendering while the reply grows; only the tail changes.
+                    DesktopMarkdownBlockView(
+                        block: block,
+                        fontFamily: fontFamily,
+                        fontSize: fontSize,
+                        tail: isTail,
+                        maxWidth: maxWidth
+                    )
+                    .equatable()
+                    .modifier(DesktopSegmentedBlockEntrance(enabled: segmentedEntrance))
+                }
             }
+        }
+    }
+}
+
+private struct DesktopSelectableProseBlockView: View, Equatable {
+    let blocks: [DesktopMarkdownBlock]
+    let fontFamily: DesktopMessageFontFamily
+    let fontSize: Double
+    let maxWidth: CGFloat
+    let secondaryInk: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.blocks == rhs.blocks
+            && lhs.fontFamily == rhs.fontFamily
+            && lhs.fontSize == rhs.fontSize
+            && lhs.maxWidth == rhs.maxWidth
+            && lhs.secondaryInk == rhs.secondaryInk
+    }
+
+    var body: some View {
+        DesktopSelectableRichTextView(
+            blocks: blocks,
+            fontFamily: fontFamily,
+            fontSize: fontSize,
+            maxWidth: maxWidth,
+            isDark: scheme == .dark,
+            secondaryInk: secondaryInk
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Read-only, non-scrolling NSTextView that forwards scroll wheel events to the enclosing SwiftUI ScrollView
+/// so drag-selection spans freely across paragraphs, headings, and lists without interfering with scrolling.
+private final class DesktopReadOnlyMarkdownTextView: NSTextView {
+    override func scrollWheel(with event: NSEvent) {
+        nextResponder?.scrollWheel(with: event)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if let container = textContainer, abs(container.containerSize.width - newSize.width) > 0.5, newSize.width > 1 {
+            container.containerSize = NSSize(width: newSize.width, height: CGFloat.greatestFiniteMagnitude)
+        }
+    }
+}
+
+private struct DesktopSelectableRichTextView: NSViewRepresentable {
+    let blocks: [DesktopMarkdownBlock]
+    let fontFamily: DesktopMessageFontFamily
+    let fontSize: Double
+    let maxWidth: CGFloat
+    let isDark: Bool
+    let secondaryInk: Bool
+
+    struct RenderKey: Equatable {
+        let blocks: [DesktopMarkdownBlock]
+        let fontFamily: DesktopMessageFontFamily
+        let fontSize: Double
+        let isDark: Bool
+        let secondaryInk: Bool
+    }
+
+    final class Coordinator {
+        var lastKey: RenderKey?
+        var lastMeasuredWidth: CGFloat = 0
+        var lastMeasuredHeight: CGFloat = 0
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> DesktopReadOnlyMarkdownTextView {
+        let storage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: max(120, maxWidth), height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        container.lineFragmentPadding = 0
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+
+        let textView = DesktopReadOnlyMarkdownTextView(frame: .zero, textContainer: container)
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = true
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        textView.textContainerInset = .zero
+        textView.isVerticallyResizable = false
+        textView.isHorizontallyResizable = false
+        textView.allowsUndo = false
+        textView.usesFindBar = false
+        textView.importsGraphics = false
+        textView.isAutomaticLinkDetectionEnabled = false
+        textView.isAutomaticDataDetectionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        textView.setContentHuggingPriority(.required, for: .vertical)
+        return textView
+    }
+
+    func updateNSView(_ textView: DesktopReadOnlyMarkdownTextView, context: Context) {
+        let key = RenderKey(
+            blocks: blocks,
+            fontFamily: fontFamily,
+            fontSize: fontSize,
+            isDark: isDark,
+            secondaryInk: secondaryInk
+        )
+        let linkColor = DesktopMarkdownAttributedBuilder.accentColor(isDark: isDark)
+        textView.linkTextAttributes = [
+            .foregroundColor: linkColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .cursor: NSCursor.pointingHand
+        ]
+        guard context.coordinator.lastKey != key else { return }
+        context.coordinator.lastKey = key
+        context.coordinator.lastMeasuredWidth = 0
+
+        let previousRange = textView.selectedRange()
+        let hadSelection = previousRange.length > 0 && textView.window?.firstResponder === textView
+        let attributed = DesktopMarkdownAttributedBuilder.build(
+            blocks: blocks,
+            fontFamily: fontFamily,
+            fontSize: fontSize,
+            isDark: isDark,
+            secondaryInk: secondaryInk
+        )
+        textView.textStorage?.setAttributedString(attributed)
+        if hadSelection {
+            let maxLen = attributed.length
+            let safeLoc = min(previousRange.location, maxLen)
+            let safeLen = min(previousRange.length, max(0, maxLen - safeLoc))
+            if safeLen > 0 {
+                textView.setSelectedRange(NSRange(location: safeLoc, length: safeLen))
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: DesktopReadOnlyMarkdownTextView, context: Context) -> CGSize? {
+        let proposedWidth = proposal.width ?? maxWidth
+        let width = max(120, proposedWidth.isFinite ? proposedWidth : maxWidth)
+        if abs(context.coordinator.lastMeasuredWidth - width) < 0.5, context.coordinator.lastMeasuredHeight > 0 {
+            return CGSize(width: width, height: context.coordinator.lastMeasuredHeight)
+        }
+        guard let container = nsView.textContainer, let layoutManager = nsView.layoutManager else {
+            return CGSize(width: width, height: ceil(fontSize * 1.5))
+        }
+        container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        layoutManager.ensureLayout(for: container)
+        let used = layoutManager.usedRect(for: container)
+        let height = max(ceil(used.height) + 1, ceil(fontSize * 1.35))
+        context.coordinator.lastMeasuredWidth = width
+        context.coordinator.lastMeasuredHeight = height
+        return CGSize(width: width, height: height)
+    }
+}
+
+enum DesktopMarkdownAttributedBuilder {
+    static func color(_ hex: UInt32, alpha: CGFloat = 1) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+            green: CGFloat((hex >> 8) & 0xFF) / 255,
+            blue: CGFloat(hex & 0xFF) / 255,
+            alpha: alpha
+        )
+    }
+
+    static func inkColor(isDark: Bool, secondary: Bool = false) -> NSColor {
+        if secondary { return color(isDark ? 0xC6C2B8 : 0x45433D) }
+        return color(isDark ? 0xF0EDE6 : 0x191815)
+    }
+
+    static func tertiaryColor(isDark: Bool) -> NSColor {
+        color(isDark ? 0x9E998E : 0x68645C)
+    }
+
+    static func accentColor(isDark: Bool) -> NSColor {
+        color(isDark ? 0xDAA972 : 0xA65E26)
+    }
+
+    static func inlineCodeBackground(isDark: Bool) -> NSColor {
+        color(isDark ? 0x2A2722 : 0xEFECE3)
+    }
+
+    static func songtiFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        let name: String = switch weight {
+        case .semibold, .bold, .heavy, .black:
+            "STSongti-SC-Bold"
+        default:
+            "STSongti-SC-Regular"
+        }
+        if let font = NSFont(name: name, size: size) {
+            return font
+        }
+        if let fallback = NSFont(name: "Songti SC", size: size) {
+            if weight.rawValue >= NSFont.Weight.medium.rawValue {
+                return NSFontManager.shared.convert(fallback, toHaveTrait: .boldFontMask)
+            }
+            return fallback
+        }
+        return NSFont.systemFont(ofSize: size, weight: weight)
+    }
+
+    static func build(
+        blocks: [DesktopMarkdownBlock],
+        fontFamily: DesktopMessageFontFamily,
+        fontSize: Double,
+        isDark: Bool,
+        secondaryInk: Bool = false
+    ) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let baseInk = inkColor(isDark: isDark, secondary: secondaryInk)
+        let tertiary = tertiaryColor(isDark: isDark)
+        let accent = accentColor(isDark: isDark)
+        let codeBg = inlineCodeBackground(isDark: isDark)
+
+        for (blockIndex, block) in blocks.enumerated() {
+            let hasMoreBlocks = blockIndex + 1 < blocks.count
+            if blockIndex > 0 {
+                result.append(NSAttributedString(string: "\n"))
+            }
+            switch block {
+            case .paragraph(let text):
+                let baseFont = fontFamily.nsFont(size: fontSize, weight: .regular)
+                let lines = text.components(separatedBy: "\n")
+                for (lineIndex, line) in lines.enumerated() {
+                    if lineIndex > 0 {
+                        result.append(NSAttributedString(string: "\n"))
+                    }
+                    let isLastLine = lineIndex + 1 == lines.count
+                    let style = NSMutableParagraphStyle()
+                    style.lineSpacing = CGFloat(fontSize * 0.5)
+                    style.paragraphSpacing = (isLastLine && hasMoreBlocks) ? 14 : 0
+                    appendInlineMarkdown(
+                        line,
+                        baseFont: baseFont,
+                        baseColor: baseInk,
+                        paragraphStyle: style,
+                        accentColor: accent,
+                        codeBackground: codeBg,
+                        into: result
+                    )
+                }
+
+            case .heading(let text, let level):
+                let headingSize = CGFloat(fontSize + (level == 1 ? 8 : level == 2 ? 5 : 2))
+                let weight: NSFont.Weight = level <= 2 ? .semibold : .medium
+                let headingFont = songtiFont(size: headingSize, weight: weight)
+                let style = NSMutableParagraphStyle()
+                style.lineSpacing = CGFloat(fontSize * 0.3)
+                style.paragraphSpacingBefore = blockIndex > 0 ? (level <= 2 ? 12 : 6) : 0
+                style.paragraphSpacing = hasMoreBlocks ? 10 : 0
+                appendInlineMarkdown(
+                    text,
+                    baseFont: headingFont,
+                    baseColor: baseInk,
+                    paragraphStyle: style,
+                    accentColor: accent,
+                    codeBackground: codeBg,
+                    into: result
+                )
+
+            case .list(let items):
+                let markerWidth = CGFloat(items.map { $0.marker.count }.max() ?? 1) * CGFloat(fontSize) * 0.6 + 12
+                let bodyFont = fontFamily.nsFont(size: fontSize, weight: .regular)
+                for (itemIndex, item) in items.enumerated() {
+                    if itemIndex > 0 {
+                        result.append(NSAttributedString(string: "\n"))
+                    }
+                    let isLastItem = itemIndex + 1 == items.count
+                    let indentBase = CGFloat(item.level) * 18
+                    let textIndent = indentBase + markerWidth
+                    let displayMarker = (item.marker == "•" || item.marker == "-" || item.marker == "*") ? "·" : item.marker
+                    let markerFont: NSFont = item.marker.first?.isNumber == true
+                        ? songtiFont(size: CGFloat(fontSize), weight: .medium)
+                        : NSFont.systemFont(ofSize: CGFloat(fontSize + 3), weight: .bold)
+                    let itemLines = item.text.components(separatedBy: "\n")
+                    for (lineIndex, line) in itemLines.enumerated() {
+                        let isLastLine = lineIndex + 1 == itemLines.count
+                        let lineStyle = NSMutableParagraphStyle()
+                        lineStyle.lineSpacing = CGFloat(fontSize * 0.45)
+                        lineStyle.firstLineHeadIndent = lineIndex == 0 ? indentBase : textIndent
+                        lineStyle.headIndent = textIndent
+                        lineStyle.tabStops = [NSTextTab(textAlignment: .left, location: textIndent)]
+                        lineStyle.paragraphSpacing = isLastLine ? (isLastItem ? (hasMoreBlocks ? 14 : 0) : 7) : 0
+                        if lineIndex == 0 {
+                            result.append(NSAttributedString(
+                                string: "\(displayMarker)\t",
+                                attributes: [
+                                    .font: markerFont,
+                                    .foregroundColor: tertiary,
+                                    .paragraphStyle: lineStyle
+                                ]
+                            ))
+                        } else {
+                            result.append(NSAttributedString(string: "\n"))
+                        }
+                        appendInlineMarkdown(
+                            line,
+                            baseFont: bodyFont,
+                            baseColor: baseInk,
+                            paragraphStyle: lineStyle,
+                            accentColor: accent,
+                            codeBackground: codeBg,
+                            into: result
+                        )
+                    }
+                }
+
+            default:
+                break
+            }
+        }
+        return result
+    }
+
+    private static func appendInlineMarkdown(
+        _ source: String,
+        baseFont: NSFont,
+        baseColor: NSColor,
+        paragraphStyle: NSParagraphStyle,
+        accentColor: NSColor,
+        codeBackground: NSColor,
+        into output: NSMutableAttributedString
+    ) {
+        let parsed = DesktopMarkdownInline.parse(source)
+        let manager = NSFontManager.shared
+        for run in parsed.runs {
+            let chunk = String(parsed[run.range].characters)
+            guard !chunk.isEmpty else { continue }
+            var attrs: [NSAttributedString.Key: Any] = [
+                .foregroundColor: baseColor,
+                .paragraphStyle: paragraphStyle
+            ]
+            var resolvedFont = baseFont
+            if let intent = run.inlinePresentationIntent {
+                if intent.contains(.code) {
+                    resolvedFont = NSFont.monospacedSystemFont(ofSize: max(10, baseFont.pointSize - 1), weight: .regular)
+                    attrs[.backgroundColor] = codeBackground
+                } else {
+                    if intent.contains(.stronglyEmphasized) {
+                        resolvedFont = manager.convert(resolvedFont, toHaveTrait: .boldFontMask)
+                    }
+                    if intent.contains(.emphasized) {
+                        resolvedFont = manager.convert(resolvedFont, toHaveTrait: .italicFontMask)
+                    }
+                }
+                if intent.contains(.strikethrough) {
+                    attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                }
+            }
+            if let link = run.link {
+                attrs[.link] = link
+                attrs[.foregroundColor] = accentColor
+                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            }
+            attrs[.font] = resolvedFont
+            output.append(NSAttributedString(string: chunk, attributes: attrs))
         }
     }
 }
@@ -264,7 +690,7 @@ private struct DesktopMarkdownBlockView: View, Equatable {
         case .list(let items):
             DesktopMarkdownList(items: items, fontFamily: fontFamily, fontSize: fontSize, streaming: tail)
         case .quote(let blocks):
-            DesktopMarkdownBlocks(blocks: blocks, fontFamily: .serif, fontSize: fontSize + 1, maxWidth: max(180, maxWidth - 24))
+            DesktopMarkdownBlocks(blocks: blocks, fontFamily: .serif, fontSize: fontSize + 1, maxWidth: max(180, maxWidth - 24), secondaryInk: true)
                 .foregroundStyle(DesktopTheme.inkSecondary)
                 .padding(.leading, 18)
                 .padding(.vertical, 2)

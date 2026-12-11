@@ -17,8 +17,11 @@ import app.amber.core.model.Conversation
 import app.amber.core.model.DEFAULT_ASSISTANT_ID
 import app.amber.core.model.MessageNode
 import app.amber.core.model.toMessageNode
+import app.amber.core.storage.conversation.BLOB_URL_SCHEME
+import app.amber.core.storage.conversation.ConversationBlobCodec
 import app.amber.core.storage.conversation.ConversationFile
-import app.amber.core.storage.conversation.JsonConversationStorage
+import app.amber.core.storage.conversation.sqlite.SqliteConversationStorage
+import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -380,6 +383,21 @@ internal data class DesktopConversation(
     }
 }
 
+@Serializable
+internal data class DesktopConversationWindow(
+    val conversation: DesktopConversation,
+    val windowStartSeq: Long,
+    val hasOlder: Boolean,
+    val totalNodeCount: Int,
+)
+
+@Serializable
+internal data class DesktopOlderMessagesPage(
+    val messages: List<DesktopMessage>,
+    val firstSeq: Long,
+    val hasOlder: Boolean,
+)
+
 private fun Conversation.validateDesktopSelection() {
     require(messageNodes.all { it.selectIndex in it.messages.indices }) { "Conversation has an invalid selected message variant" }
 }
@@ -542,8 +560,26 @@ object DesktopProviderBridge {
     private val catalogOpenAI by lazy { OpenAIKmpProvider() }
     private val catalogClaude by lazy { ClaudeKmpProvider() }
 
+    @Volatile
+    private var blobBaseDirectory: String? = null
+
+    fun registerBlobDirectory(directory: String) {
+        if (directory.isNotBlank()) {
+            blobBaseDirectory = directory
+        }
+    }
+
     @Throws(Throwable::class)
-    fun messages(json: String): List<UIMessage> = desktopJson.decodeFromString<List<DesktopMessage>>(json).map { it.toMessage() }
+    fun messages(json: String): List<UIMessage> {
+        val decoded = desktopJson.decodeFromString<List<DesktopMessage>>(json).map { it.toMessage() }
+        if (!json.contains(BLOB_URL_SCHEME)) return decoded
+        val dir = blobBaseDirectory ?: return decoded
+        val codec = ConversationBlobCodec(ConversationFile(dir))
+        val fallbackConvId = Uuid.NIL
+        return decoded.map { message ->
+            codec.resolveNode(fallbackConvId, message.toMessageNode(), failOnUnreadable = false).node.currentMessage
+        }
+    }
 
     @Throws(Throwable::class)
     fun userMessage(id: String, text: String, attachmentsJSON: String): String =
@@ -559,10 +595,23 @@ object DesktopProviderBridge {
     }
 }
 
-/** macOS stores canonical KMP documents; the envelope is only a Swift display projection. */
-class DesktopConversationRepository(directory: String) {
+/** macOS stores canonical KMP documents in shared SQLite WAL storage; the envelope is only a Swift display projection. */
+class DesktopConversationRepository(private val directory: String) {
+    private val baseDir = ConversationFile(directory)
+    private val blobCodec by lazy { ConversationBlobCodec(baseDir) }
     private val storage by lazy {
-        JsonConversationStorage(ConversationFile(directory), reconcileOnFirstList = true)
+        SqliteConversationStorage(baseDir = baseDir, lazyBlobHydration = true)
+    }
+
+    init {
+        DesktopProviderBridge.registerBlobDirectory(directory)
+    }
+
+    fun isReadOnlyLegacyFallback(): Boolean = storage.isReadOnlyLegacyFallback
+
+    @Throws(Throwable::class)
+    suspend fun close() = withContext(Dispatchers.Default) {
+        storage.close()
     }
 
     @Throws(Throwable::class)
@@ -600,11 +649,107 @@ class DesktopConversationRepository(directory: String) {
     }
 
     @Throws(Throwable::class)
+    suspend fun loadHotWindow(id: String, minTail: Int = 80, hardCap: Int = 400): String? = withContext(Dispatchers.Default) {
+        val window = storage.loadHotWindow(Uuid.parse(id), minTail = minTail, hardCap = hardCap)
+            ?: return@withContext null
+        desktopJson.encodeToString(
+            DesktopConversationWindow(
+                conversation = DesktopConversation.from(window.conversation, includeCanonical = false),
+                windowStartSeq = window.windowStartSeq,
+                hasOlder = window.hasOlder,
+                totalNodeCount = window.totalNodeCount,
+            ),
+        )
+    }
+
+    @Throws(Throwable::class)
+    suspend fun loadOlderMessages(id: String, beforeSeq: Long, limit: Int = 60): String = withContext(Dispatchers.Default) {
+        val page = storage.loadOlderNodes(Uuid.parse(id), beforeSeq = beforeSeq, limit = limit)
+        desktopJson.encodeToString(
+            DesktopOlderMessagesPage(
+                messages = page.nodes.map { DesktopMessage.from(it.currentMessage, it) },
+                firstSeq = page.firstSeq,
+                hasOlder = page.hasOlder,
+            ),
+        )
+    }
+
+    @Throws(Throwable::class)
+    suspend fun loadOlderMessagesUntil(id: String, messageId: String, beforeSeq: Long): String = withContext(Dispatchers.Default) {
+        if (beforeSeq == Long.MIN_VALUE) {
+            return@withContext desktopJson.encodeToString(
+                DesktopOlderMessagesPage(messages = emptyList(), firstSeq = Long.MIN_VALUE, hasOlder = false),
+            )
+        }
+        val convId = Uuid.parse(id)
+        val matched = storage.fetchNodesByMessageId(convId, listOf(messageId))
+        val targetSeq = matched.firstOrNull()?.first
+        if (targetSeq == null || targetSeq >= beforeSeq) {
+            return@withContext desktopJson.encodeToString(
+                DesktopOlderMessagesPage(messages = emptyList(), firstSeq = beforeSeq, hasOlder = false),
+            )
+        }
+        val pairs = storage.nodesInSeqRange(convId, fromSeq = targetSeq, toSeq = beforeSeq - 1L, limit = 5_000)
+        val firstSeq = pairs.firstOrNull()?.first ?: beforeSeq
+        val hasOlder = if (pairs.isEmpty() || firstSeq == Long.MIN_VALUE) {
+            false
+        } else {
+            storage.countAndFirstSeqInRange(convId, Long.MIN_VALUE, firstSeq - 1L).first > 0L
+        }
+        desktopJson.encodeToString(
+            DesktopOlderMessagesPage(
+                messages = pairs.map { (_, node) -> DesktopMessage.from(node.currentMessage, node) },
+                firstSeq = firstSeq,
+                hasOlder = hasOlder,
+            ),
+        )
+    }
+
+    @Throws(Throwable::class)
     suspend fun save(json: String): String = saveEnvelope(json, compactProjection = false)
 
     @Throws(Throwable::class)
     suspend fun saveProjection(json: String, recoveryDocument: String?): String =
         saveEnvelope(json, compactProjection = true, recoveryDocument = recoveryDocument)
+
+    @Throws(Throwable::class)
+    suspend fun saveWindowProjection(
+        json: String,
+        windowStartSeq: Long,
+        recoveryDocument: String?,
+    ): String = withContext(Dispatchers.Default) {
+        val envelope = desktopJson.decodeFromString<DesktopConversation>(json)
+        val convId = Uuid.parse(envelope.id)
+        val existing = loadExistingForWindow(convId, windowStartSeq)
+        val effectiveEnvelope = if (existing == null && recoveryDocument != null) {
+            envelope.copy(canonicalJSON = recoveryDocument)
+        } else envelope
+        val incoming = effectiveEnvelope.toConversation(existing)
+        val effectiveWindowStartSeq = if (existing == null) Long.MIN_VALUE else windowStartSeq
+        val savedWindow = storage.saveWindow(incoming, windowStartSeq = effectiveWindowStartSeq)
+        desktopJson.encodeToString(
+            DesktopConversationWindow(
+                conversation = DesktopConversation.from(savedWindow.conversation, includeCanonical = false),
+                windowStartSeq = savedWindow.windowStartSeq,
+                hasOlder = savedWindow.hasOlder,
+                totalNodeCount = savedWindow.totalNodeCount,
+            ),
+        )
+    }
+
+    private suspend fun loadExistingForWindow(convId: Uuid, windowStartSeq: Long): Conversation? {
+        if (windowStartSeq == Long.MIN_VALUE) {
+            return storage.loadConversation(convId)
+        }
+        val headerWindow = storage.loadHotWindow(convId, minTail = 1, hardCap = 1) ?: return null
+        val windowNodes = storage.nodesInSeqRange(
+            id = convId,
+            fromSeq = windowStartSeq,
+            toSeq = Long.MAX_VALUE,
+            limit = Int.MAX_VALUE,
+        ).map { it.second }
+        return headerWindow.conversation.copy(messageNodes = windowNodes)
+    }
 
     private suspend fun saveEnvelope(
         json: String,
@@ -624,20 +769,71 @@ class DesktopConversationRepository(directory: String) {
 
     @Throws(Throwable::class)
     suspend fun regenerate(json: String, messageId: String, responseId: String): String = changeConversation(json) { current ->
+        applyRegenerate(current, messageId, responseId, hasPrecedingUserOutsideWindow = false)
+    }
+
+    @Throws(Throwable::class)
+    suspend fun regenerateInWindow(
+        json: String,
+        windowStartSeq: Long,
+        messageId: String,
+        responseId: String,
+    ): String = changeConversationWindow(json, windowStartSeq) { current, convId ->
+        val index = current.selectedNodeIndex(messageId)
+        val hasUserInWindow = current.messageNodes.take(index).any { it.currentMessage.role == MessageRole.USER }
+        val hasUserBeforeWindow = if (!hasUserInWindow && windowStartSeq > Long.MIN_VALUE) {
+            storage.nodesInSeqRange(convId, Long.MIN_VALUE, windowStartSeq - 1L, limit = 5_000)
+                .any { (_, node) -> node.currentMessage.role == MessageRole.USER }
+        } else {
+            false
+        }
+        applyRegenerate(current, messageId, responseId, hasPrecedingUserOutsideWindow = hasUserBeforeWindow)
+    }
+
+    private fun applyRegenerate(
+        current: Conversation,
+        messageId: String,
+        responseId: String,
+        hasPrecedingUserOutsideWindow: Boolean,
+    ): Conversation {
         val index = current.selectedNodeIndex(messageId)
         val node = current.messageNodes[index]
         require(node.currentMessage.role == MessageRole.ASSISTANT) { "Only assistant replies can be regenerated" }
-        require(current.messageNodes.take(index).any { it.currentMessage.role == MessageRole.USER }) {
+        require(
+            hasPrecedingUserOutsideWindow ||
+                current.messageNodes.take(index).any { it.currentMessage.role == MessageRole.USER },
+        ) {
             "Regeneration requires a preceding user message"
         }
         val response = current.newAssistant(responseId)
-        current.copy(messageNodes = current.messageNodes.take(index) + node.copy(
+        return current.copy(messageNodes = current.messageNodes.take(index) + node.copy(
             messages = node.messages + response, selectIndex = node.messages.size,
         ), updateAt = Clock.System.now())
     }
 
     @Throws(Throwable::class)
-    suspend fun editMessage(json: String, messageId: String, textPartIndex: Int, text: String, responseId: String): String = changeConversation(json) { current ->
+    suspend fun editMessage(json: String, messageId: String, textPartIndex: Int, text: String, responseId: String): String =
+        changeConversation(json) { current -> applyEditMessage(current, messageId, textPartIndex, text, responseId) }
+
+    @Throws(Throwable::class)
+    suspend fun editMessageInWindow(
+        json: String,
+        windowStartSeq: Long,
+        messageId: String,
+        textPartIndex: Int,
+        text: String,
+        responseId: String,
+    ): String = changeConversationWindow(json, windowStartSeq) { current, _ ->
+        applyEditMessage(current, messageId, textPartIndex, text, responseId)
+    }
+
+    private fun applyEditMessage(
+        current: Conversation,
+        messageId: String,
+        textPartIndex: Int,
+        text: String,
+        responseId: String,
+    ): Conversation {
         val index = current.selectedNodeIndex(messageId)
         val node = current.messageNodes[index]
         val selected = node.currentMessage
@@ -648,25 +844,49 @@ class DesktopConversationRepository(directory: String) {
         val edited = selected.copy(id = Uuid.random(), parts = editedParts)
         val editedNode = node.copy(messages = node.messages + edited, selectIndex = node.messages.size)
         val response = current.newAssistant(responseId)
-        current.copy(messageNodes = current.messageNodes.take(index) + editedNode + response.toMessageNode(),
+        return current.copy(messageNodes = current.messageNodes.take(index) + editedNode + response.toMessageNode(),
             updateAt = Clock.System.now())
     }
 
     @Throws(Throwable::class)
     suspend fun deleteMessage(json: String, messageId: String): String = changeConversation(json) { current ->
+        applyDeleteMessage(current, messageId)
+    }
+
+    @Throws(Throwable::class)
+    suspend fun deleteMessageInWindow(json: String, windowStartSeq: Long, messageId: String): String =
+        changeConversationWindow(json, windowStartSeq) { current, _ ->
+            applyDeleteMessage(current, messageId)
+        }
+
+    private fun applyDeleteMessage(current: Conversation, messageId: String): Conversation {
         val index = current.selectedNodeIndex(messageId)
-        current.copy(messageNodes = current.messageNodes.filterIndexed { position, _ -> position != index },
+        return current.copy(messageNodes = current.messageNodes.filterIndexed { position, _ -> position != index },
             updateAt = Clock.System.now())
     }
 
     @Throws(Throwable::class)
     suspend fun selectVariant(json: String, messageId: String, variantId: String): String = changeConversation(json) { current ->
+        applySelectVariant(current, messageId, variantId)
+    }
+
+    @Throws(Throwable::class)
+    suspend fun selectVariantInWindow(
+        json: String,
+        windowStartSeq: Long,
+        messageId: String,
+        variantId: String,
+    ): String = changeConversationWindow(json, windowStartSeq) { current, _ ->
+        applySelectVariant(current, messageId, variantId)
+    }
+
+    private fun applySelectVariant(current: Conversation, messageId: String, variantId: String): Conversation {
         val index = current.selectedNodeIndex(messageId)
         val node = current.messageNodes[index]
         val target = Uuid.parse(variantId)
         val selected = node.messages.indexOfFirst { it.id == target }
         require(selected >= 0) { "Message variant does not belong to this node" }
-        if (selected == node.selectIndex) current else current.copy(
+        return if (selected == node.selectIndex) current else current.copy(
             messageNodes = current.messageNodes.toMutableList().also { it[index] = node.copy(selectIndex = selected) },
             updateAt = Clock.System.now(),
         )
@@ -680,15 +900,53 @@ class DesktopConversationRepository(directory: String) {
         desktopJson.encodeToString(DesktopConversation.from(actual))
     }
 
-    @Throws(Throwable::class)
-    suspend fun exportDocument(json: String): String = withContext(Dispatchers.Default) {
+    private suspend fun changeConversationWindow(
+        json: String,
+        windowStartSeq: Long,
+        change: suspend (Conversation, Uuid) -> Conversation,
+    ): String = withContext(Dispatchers.Default) {
         val envelope = desktopJson.decodeFromString<DesktopConversation>(json)
+        val convId = Uuid.parse(envelope.id)
+        val existing = loadExistingForWindow(convId, windowStartSeq)
+        val current = envelope.toConversation(existing)
+        val changed = change(current, convId)
+        val effectiveWindowStartSeq = if (existing == null) Long.MIN_VALUE else windowStartSeq
+        val savedWindow = storage.saveWindow(changed, windowStartSeq = effectiveWindowStartSeq)
+        desktopJson.encodeToString(
+            DesktopConversationWindow(
+                conversation = DesktopConversation.from(savedWindow.conversation, includeCanonical = false),
+                windowStartSeq = savedWindow.windowStartSeq,
+                hasOlder = savedWindow.hasOlder,
+                totalNodeCount = savedWindow.totalNodeCount,
+            ),
+        )
+    }
+
+    @Throws(Throwable::class)
+    suspend fun exportDocument(json: String): String = exportDocumentInWindow(json, Long.MIN_VALUE)
+
+    @Throws(Throwable::class)
+    suspend fun exportDocumentInWindow(json: String, windowStartSeq: Long): String = withContext(Dispatchers.Default) {
+        val envelope = desktopJson.decodeFromString<DesktopConversation>(json)
+        val convId = Uuid.parse(envelope.id)
         // A failed disk save must still allow a backup of the complete in-memory snapshot.
-        val existing = runCatching { storage.loadConversation(Uuid.parse(envelope.id)) }.getOrElse {
+        val existing = runCatching { loadExistingForWindow(convId, windowStartSeq) }.getOrElse {
             if (it is CancellationException) throw it
             null
         }
-        val exported = envelope.toConversation(existing).copy(title = envelope.title, isPinned = envelope.isPinned)
+        val windowMerged = envelope.toConversation(existing).copy(title = envelope.title, isPinned = envelope.isPinned)
+        val fullNodes = if (windowStartSeq > Long.MIN_VALUE && existing != null) {
+            val earlier = runCatching {
+                storage.nodesInSeqRange(convId, Long.MIN_VALUE, windowStartSeq - 1L, limit = Int.MAX_VALUE).map { it.second }
+            }.getOrElse {
+                if (it is CancellationException) throw it
+                emptyList()
+            }
+            earlier + windowMerged.messageNodes
+        } else {
+            windowMerged.messageNodes
+        }
+        val exported = blobCodec.resolve(windowMerged.copy(messageNodes = fullNodes), failOnUnreadable = false).conversation
         JsonInstant.encodeToString(exported)
     }
 
