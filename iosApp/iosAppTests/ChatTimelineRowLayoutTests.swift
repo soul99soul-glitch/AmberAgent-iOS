@@ -461,4 +461,156 @@ final class ChatTimelineRowLayoutTests: ChatNativeTimelineReplayTestCase {
         XCTAssertEqual(recollapsedStack.height, 44, accuracy: 1.0)
         XCTAssertEqual(scrollView.contentSize.height, collapsedContentHeight, accuracy: 2.0)
     }
+
+    func testVoiceCallSummaryCardExpandsAndCollapsesWithoutBottomClipping() throws {
+        ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
+        var toggleSummary: (() -> Void)?
+        VoiceCallSummaryCardView.onExpansionToggleAvailableForTesting = { callId, toggle in
+            if callId == "call-layout-bottom" {
+                toggleSummary = toggle
+            }
+        }
+        defer {
+            VoiceCallSummaryCardView.onExpansionToggleAvailableForTesting = nil
+            ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
+        }
+
+        let sharedSettings = IOSSharedSettingsStore(
+            userDefaults: UserDefaults(suiteName: "VoiceSummaryCardLayout-\(UUID().uuidString)")!
+        )
+        let workspaceStore = IOSWorkspaceStore(
+            baseDirectory: FileManager.default.temporaryDirectory
+                .appendingPathComponent("VoiceSummaryCardLayout-\(UUID().uuidString)", isDirectory: true)
+        )
+        let model = HarnessModel()
+        let composerInset: CGFloat = 116
+        let callID = "call-layout-bottom"
+        let cardMessageID = KotlinUuid.companion.random()
+
+        func makeSummaryMessage(summaryPoints: [String], todos: [String], memories: [String]) -> UIMessage {
+            let metadata = ChatVoiceCallMetadata.makeSummaryCardMetadata(
+                callId: callID,
+                durationSeconds: 325,
+                turnCount: 14,
+                previewLines: [
+                    VoiceCallSummaryPreviewLine(speaker: .user, text: "帮我梳理下周的联调排期"),
+                    VoiceCallSummaryPreviewLine(speaker: .assistant, text: "好的，已经按优先级整理好了。")
+                ],
+                summaryPoints: summaryPoints,
+                extractedTodos: todos,
+                extractedMemories: memories
+            )
+            return UIMessage(
+                id: cardMessageID,
+                role: .assistant,
+                parts: [IosToolOutputJsonBridge.shared.textPart(text: "语音通话 · 05:25", metadata: metadata)],
+                annotations: [],
+                createdAt: chatNowLocalDateTime(),
+                finishedAt: chatNowLocalDateTime(),
+                modelId: nil,
+                usage: nil,
+                translation: nil
+            )
+        }
+
+        let initialCardMsg = makeSummaryMessage(
+            summaryPoints: [
+                "确认下周三前完成真机语音纪要卡片展开与滚动边界验证，确保不会钻到浮层输入栏下面。",
+                "梳理跨端任务同步与推送策略，保留各端独立发布节奏并优先补齐真机实测证据。",
+                "周四下午与团队核对语音通话后台保活、断连重连及纪要提炼准确率指标，整理复盘清单。",
+                "将会议待办自动归档到项目清单，并记录当前 iPhone 18 Pro 测试基线与版本信息。",
+                "补充布局回归用例覆盖长纪要要点多行折行、待办与记忆标签展开及收起恢复全链路。"
+            ],
+            todos: ["周三前完成 iPhone 真机通话纪要展开验收", "整理跨端语音保活复盘文档"],
+            memories: ["偏好克制简洁的卡片排版与零遮挡底部留白"]
+        )
+        let cardHexID = cardMessageID.toHexDashString()
+
+        model.messages = longConversation(turns: 5) + [initialCardMsg]
+        model.send(.initialLoad)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let host = UIHostingController(rootView: ComposerInsetTimelineHarness(
+            model: model,
+            composerBottomInset: composerInset,
+            displaySetting: sharedSettings.displaySetting,
+            generativeUiSetting: sharedSettings.snapshot.agentRuntime.generativeUi,
+            workspaceStore: workspaceStore
+        ))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            window.windowScene = nil
+            previousWindow?.makeKey()
+        }
+
+        XCTAssertTrue(pumpUntil(timeout: 4.0) {
+            toggleSummary != nil && ChatTimelineRowLayoutInvalidation.placedRowBounds[cardHexID] != nil
+        })
+        pump(seconds: 0.2)
+        host.view.layoutIfNeeded()
+
+        let scrollView = try XCTUnwrap(Fixture.findScrollView(in: host.view))
+        XCTAssertGreaterThanOrEqual(scrollView.adjustedContentInset.bottom, composerInset)
+
+        func rowAllocatedFrame() throws -> CGRect {
+            let bounds = try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[cardHexID])
+            return CGRect(x: 16 + bounds.minX, y: 12 + bounds.minY, width: bounds.width, height: bounds.height)
+        }
+
+        func scrollToMaximumBottomAndLayout() {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            scrollView.layoutIfNeeded()
+            let maxOffsetY = max(
+                -scrollView.adjustedContentInset.top,
+                scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
+            )
+            scrollView.setContentOffset(CGPoint(x: 0, y: maxOffsetY), animated: false)
+            scrollView.layoutIfNeeded()
+        }
+
+        func visibleBottomAboveComposer() -> CGFloat {
+            scrollView.contentOffset.y + scrollView.bounds.height - scrollView.adjustedContentInset.bottom
+        }
+
+        let collapsedRow = try rowAllocatedFrame()
+        let collapsedContentHeight = scrollView.contentSize.height
+
+        try XCTUnwrap(toggleSummary)()
+        pump(seconds: 0.45)
+        host.view.layoutIfNeeded()
+        scrollView.layoutIfNeeded()
+
+        let expandedRow = try rowAllocatedFrame()
+        let growth = expandedRow.height - collapsedRow.height
+        XCTAssertGreaterThan(growth, 80, "展开多条长通话纪要后，行高必须显著增长")
+        XCTAssertEqual(
+            scrollView.contentSize.height - collapsedContentHeight,
+            growth,
+            accuracy: 2.0,
+            "UIScrollView.contentSize.height 必须同步增长，避免卡片钻入底部输入框后方"
+        )
+
+        scrollToMaximumBottomAndLayout()
+        XCTAssertLessThanOrEqual(
+            expandedRow.maxY,
+            visibleBottomAboveComposer() + 0.5,
+            "展开后的底部通话纪要卡片必须能完整滚出到输入栏之上"
+        )
+
+        try XCTUnwrap(toggleSummary)()
+        pump(seconds: 0.45)
+        host.view.layoutIfNeeded()
+        scrollView.layoutIfNeeded()
+
+        let recollapsedRow = try rowAllocatedFrame()
+        XCTAssertEqual(recollapsedRow.height, collapsedRow.height, accuracy: 1.0)
+        XCTAssertEqual(scrollView.contentSize.height, collapsedContentHeight, accuracy: 2.0)
+    }
 }

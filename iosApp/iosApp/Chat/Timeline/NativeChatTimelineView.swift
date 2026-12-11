@@ -70,6 +70,7 @@ struct NativeChatTimelineView: View {
     private var projectionCache: NativeTimelineProjectionCache { timelineUpdates?.projectionCache ?? fallbackProjectionCache }
     @State private var scrollDriver = NativeTimelineScrollDriver()
     @State private var timelineGrowth = ChatTimelineGrowth()
+    @State private var expandedVoiceSummaries: Set<String> = []
     @State private var turnStage: ChatTurnStage?
     @State private var turnStageMetrics = ChatTurnStageMetrics()
     @State private var nativeScrollFallbackReason: NativeTimelineScrollFallbackReason?
@@ -382,6 +383,9 @@ struct NativeChatTimelineView: View {
                 .environment(\.chatTimelineGrowth, timelineGrowth)
                 .environment(\.chatLocalReplyNavigation, chunkCallbacks)
                 .environment(workspaceStore)
+                .onPreferenceChange(ExpandedVoiceSummariesKey.self) { ids in
+                    if expandedVoiceSummaries != ids { expandedVoiceSummaries = ids }
+                }
                 .modifier(ChatTimelineGrowthModifier(growth: timelineGrowth))
                 .onGeometryChange(for: String?.self) { _ in
                     firstHistoryMessageEntry?.messageId
@@ -905,6 +909,13 @@ struct NativeChatTimelineView: View {
         for chunk in chunks {
             hash.combine(chunk.id)
             hash.combine(chunk.signature)
+            if !expandedVoiceSummaries.isEmpty {
+                for entry in chunk.entries {
+                    if let card = entry.voiceCallCard, expandedVoiceSummaries.contains(card.callId) {
+                        hash.combine(entry.id)
+                    }
+                }
+            }
             orderedIDs.append(contentsOf: chunk.orderedMessageIDs)
             if chunk.observesGenerationState { observesGen = true }
             if chunk.observesIndependentTaskMode { observesIndep = true }
@@ -1426,6 +1437,9 @@ struct NativeChatTimelineView: View {
             hash.combine(entry.id == firstEntryID)
             hash.combine(entry.id == historyLoadTriggerID)
             hash.combine(historyBoundaryIDs.contains(entry.id))
+            if let card = entry.voiceCallCard {
+                hash.combine(expandedVoiceSummaries.contains(card.callId))
+            }
             let messageID = entry.messageId
             hash.combine(messageID != nil && messageID == turnStageAnchorID)
             let highlighted = highlightedMessageAnchor?.conversationID == currentConversationID &&

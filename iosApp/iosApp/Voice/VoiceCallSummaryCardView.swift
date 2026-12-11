@@ -11,13 +11,33 @@ struct VoiceCallTranscriptSheetTarget: Identifiable, Equatable, Sendable {
 /// Compact timeline card rendered at the end of a voice call, replacing per-turn spoken bubbles
 /// with call duration, turn count, collapsible post-call summary bullets (or 2-line preview),
 /// extracted todo/memory badges, and tap-to-open full transcript detail.
+struct ExpandedVoiceSummariesKey: PreferenceKey {
+    static let defaultValue: Set<String> = []
+
+    static func reduce(value: inout Set<String>, nextValue: () -> Set<String>) {
+        value.formUnion(nextValue())
+    }
+}
+
 struct VoiceCallSummaryCardView: View {
     let card: VoiceCallSummaryCardModel
     let onTap: () -> Void
+    var onExpansionChange: (() -> Void)? = nil
+
+    #if DEBUG
+    static var onExpansionToggleAvailableForTesting: ((String, @escaping () -> Void) -> Void)?
+    #endif
 
     @Environment(\.chatAgentDisplayNameOverride) private var agentDisplayNameOverride
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isSummaryExpanded = false
+
+    private func toggleSummaryExpansion() {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+            isSummaryExpanded.toggle()
+            onExpansionChange?()
+        }
+    }
 
     private var resolvedAgentName: String {
         let base = agentDisplayNameOverride ?? AgentSoulStore.shared.displayName
@@ -150,9 +170,7 @@ struct VoiceCallSummaryCardView: View {
                         Spacer(minLength: 4)
 
                         Button {
-                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
-                                isSummaryExpanded.toggle()
-                            }
+                            toggleSummaryExpansion()
                         } label: {
                             HStack(spacing: 3) {
                                 Text(isSummaryExpanded ? "收起要点" : "展开纪要")
@@ -164,6 +182,11 @@ struct VoiceCallSummaryCardView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("chat.voiceCall.summaryCard.toggleExpand")
+                        #if DEBUG
+                        .onAppear {
+                            Self.onExpansionToggleAvailableForTesting?(card.callId, toggleSummaryExpansion)
+                        }
+                        #endif
                     }
                 }
             } else if !card.previewLines.isEmpty {
@@ -205,6 +228,7 @@ struct VoiceCallSummaryCardView: View {
                 .stroke(AmberTheme.borderSoft, lineWidth: 0.75)
         )
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .preference(key: ExpandedVoiceSummariesKey.self, value: isSummaryExpanded ? [card.callId] : [])
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.voiceCall.summaryCard")
     }

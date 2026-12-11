@@ -351,6 +351,7 @@ private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
             lhs.displayTexts == rhs.displayTexts &&
             lhs.mailboxSender == rhs.mailboxSender &&
             lhs.mailboxPixelNickname == rhs.mailboxPixelNickname &&
+            lhs.voiceCallCard == rhs.voiceCallCard &&
             lhs.crossDeviceCard == rhs.crossDeviceCard &&
             lhs.contentIdentity.matches(rhs.message) &&
             lhs.isAssistantContinuation == rhs.isAssistantContinuation &&
@@ -754,7 +755,10 @@ private struct MessageBubbleStatefulContent: View {
             } else if let voiceCallCard {
                 VoiceCallSummaryCardView(
                     card: voiceCallCard,
-                    onTap: { onOpenVoiceCallTranscript?(voiceCallCard) }
+                    onTap: { onOpenVoiceCallTranscript?(voiceCallCard) },
+                    onExpansionChange: {
+                        ChatTimelineRowLayoutInvalidation.markRowDirty(messageHexID)
+                    }
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contextMenu { messageActions }
