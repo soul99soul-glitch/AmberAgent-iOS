@@ -103,7 +103,8 @@ enum DesktopCodexRealtimePromptBuilder {
             - 收到主脑回传的结果后，立即用 1–3 句自然口语提炼重点播报；如果主脑提示权限未开启、需要确认或执行受阻/失败，必须第一时间如实口头告知用户，并提醒按文字记录中的步骤处理。
             """
         ]
-        if let soul = soulMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines), !soul.isEmpty {
+        if let soul = soulMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !DesktopAgentSoulStore.matchesFrozenFactoryDefault(soul) {
             sections.append("【人设要点（精简）】\n\(String(soul.prefix(600)))")
         }
         return sections.joined(separator: "\n\n")

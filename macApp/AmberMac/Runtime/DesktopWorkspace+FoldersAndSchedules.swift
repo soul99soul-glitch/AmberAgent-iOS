@@ -577,7 +577,8 @@ extension DesktopWorkspace {
         let run: DesktopGeneration
         do {
             let messages = try requestMessages(history, conversationID: conversationID,
-                configuration: request.0)
+                configuration: request.0, toolsEnabled: task.toolsEnabled, subagentsEnabled: task.subagentsEnabled,
+                schedulingAllowed: false, interactiveToolsAllowed: false)
             run = try provider.start(configuration: request.0, apiKey: request.1, messages: messages, responseID: reply.id,
                 context: DesktopRunContext(conversationID: conversationID, toolsEnabled: task.toolsEnabled,
                     subagentsEnabled: task.subagentsEnabled, approvalPolicy: task.approval.policy,

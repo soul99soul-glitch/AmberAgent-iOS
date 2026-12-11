@@ -110,13 +110,11 @@ import XCTest
 
         let lastUser = try XCTUnwrap(first.lastIndex(where: { $0.role == .user }))
         XCTAssertEqual(lastUser, first.count - 1)
-        XCTAssertEqual(first[lastUser].text, "再想想咖啡的事")
-        // Recall travels as a user turn: on the Claude path a `.system` recall would be flattened into the
-        // top-level system prompt and rewrite the cached prefix.
-        let recall = first[lastUser - 1]
-        XCTAssertEqual(recall.role, .user)
-        XCTAssertTrue(recall.text.contains("memory-context"))
-        XCTAssertTrue(recall.text.contains("拿铁"))
+        XCTAssertEqual(first[lastUser - 1].role, .assistant, "v2 folds recall into the triggering user turn with zero consecutive user roles")
+        XCTAssertTrue(first[lastUser].text.contains("memory-context"))
+        XCTAssertTrue(first[lastUser].text.contains("拿铁"))
+        XCTAssertTrue(first[lastUser].text.hasSuffix("再想想咖啡的事"))
+        XCTAssertEqual(first[lastUser].parts.last?.text, "再想想咖啡的事")
 
         // A second turn with unrelated wording keeps the system prefix byte-identical.
         provider.runs[0].yield(.snapshot(text: "好的", reasoning: ""))
@@ -126,7 +124,7 @@ import XCTest
         workspace.send()
         let second = try await waitForRequest(provider, count: 2)
         XCTAssertEqual(try XCTUnwrap(second.first).text, system.text)
-        XCTAssertFalse(second[second.count - 2].text.contains("拿铁"))
+        XCTAssertFalse(try XCTUnwrap(second.last(where: { $0.role == .user })).text.contains("拿铁"))
         workspace.stop()
         _ = await workspace.flush()
     }

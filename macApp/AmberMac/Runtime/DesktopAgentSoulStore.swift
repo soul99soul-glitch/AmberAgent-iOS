@@ -38,7 +38,7 @@ struct DesktopAgentSoulDraft: Codable, Equatable, Sendable {
 /// adoption so two-way `/v2/soul` sync never loops or truncates remote content.
 @MainActor @Observable
 final class DesktopAgentSoulStore {
-    static let defaultDisplayName = "Amber"
+    nonisolated static let defaultDisplayName = "Amber"
     static let maxHistory = 8
     static let maxDisplayNameChars = 64
     static let maxTaglineChars = 200
@@ -55,7 +55,64 @@ final class DesktopAgentSoulStore {
         var isDefault: Bool
     }
 
-    static let immutableHostDisciplinePrompt = """
+    /// Active default renderer version (Phase 1 defaults to `.v2`, retaining `.v1` rollback).
+    nonisolated static let activePromptRendererVersion: DesktopPromptRendererVersion = DesktopSoulPromptV2Catalog.defaultRendererVersion
+
+    /// Pure read-only resolution of the dual-custom conflict priority matrix:
+    /// 1. Explicit reset to default (highest priority)
+    /// 2. Explicit C-SOUL custom persona (+ optional independent local-only legacy supplement, never pushed to cloud)
+    /// 3. Pure legacy custom system prompt (preserves original local scope without cloud push)
+    /// 4. Factory default / frozen snapshot (renders v2 default persona)
+    enum PersonaResolution: Equatable, Sendable {
+        case explicitResetToDefault
+        case explicitCustomSoul(localSupplement: String?)
+        case legacyCustomOnly(String)
+        case factoryDefault
+    }
+
+    private nonisolated static let localDefaultResetSource = "macos_local_default_reset"
+
+    nonisolated static func resolvePersona(
+        state: AmberControl.SoulState,
+        legacySystemPrompt: String
+    ) -> PersonaResolution {
+        let trimmedLegacy = legacySystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasIndependentLegacy = !trimmedLegacy.isEmpty && !matchesFrozenFactoryDefault(trimmedLegacy)
+
+        // Priority 1: explicit reset to default supersedes stale legacy custom prompt.
+        let isFactoryDefault = isFactoryDefaultState(state)
+        if state.isDefault && isFactoryDefault && normalizeForFactoryDefaultMatch(state.soulMarkdown).isEmpty
+            && (state.revision > 0 || !state.history.isEmpty || state.source == localDefaultResetSource) {
+            return .explicitResetToDefault
+        }
+
+        // Priority 2: explicit custom C-SOUL is primary; independent non-duplicate legacy custom becomes local-only supplement.
+        if !isFactoryDefault {
+            let supplement: String?
+            if hasIndependentLegacy &&
+                normalizeForFactoryDefaultMatch(trimmedLegacy) != normalizeForFactoryDefaultMatch(state.soulMarkdown) {
+                supplement = trimmedLegacy
+            } else {
+                supplement = nil
+            }
+            return .explicitCustomSoul(localSupplement: supplement)
+        }
+
+        // Priority 3: pure legacy custom (no custom C-SOUL) preserves original scope without cloud sync.
+        if hasIndependentLegacy {
+            return .legacyCustomOnly(trimmedLegacy)
+        }
+
+        // Priority 4: factory default or frozen historical snapshot renders v2 default persona.
+        return .factoryDefault
+    }
+
+    /// Runtime renderer switch for this store. Purely in-memory and read-only: switching never writes
+    /// `agent_soul.json`, `SOUL.md`, `UserDefaults`, or triggers remote `PUT /v2/soul`.
+    @ObservationIgnored var promptRendererVersion: DesktopPromptRendererVersion = DesktopSoulPromptV2Catalog.defaultRendererVersion
+
+    /// v1 immutable host discipline (Layer 1).
+    nonisolated static let hostCoreDisciplineV1 = """
     <host-core-discipline>
     宿主底层执行守则（系统自动保留，与角色人设互不冲突）：
     - 诚实执行：凡涉及现实操作、外部查询或后台任务，必须依赖真实工具与任务回执，绝不捏造未发生的执行过程或结果。
@@ -64,11 +121,75 @@ final class DesktopAgentSoulStore {
     </host-core-discipline>
     """
 
-    static let selfUpdateToolGuidance = """
+    /// v1 default persona template supporting `{display_name}` substitution.
+    nonisolated static let defaultPersonaSoulTemplateV1 =
+        "当前形象人设：你是 {display_name}，主人的跨端个人 AI 智能体与常驻伙伴。保持自然、简洁、可靠、实事求是。"
+
+    /// v1 soul operating/self-update guidance (Layer 4A equivalent in v1).
+    nonisolated static let operatingGuideV1 = """
     形象人设自更新规则：
     - 当用户要求更换人设、性格、称呼、角色扮演身份或口吻（或要求恢复默认人设）时，你拥有且必须直接调用 `agent_soul_update` 持久更新全端共享的形象人设（更新前可按需调用 `agent_soul_get` 读取当前设定）。
     - 底层诚实执行守则由系统自动保留，与角色人设调整互不冲突，绝不要声称无法修改 `SOUL.md`。
     """
+
+    /// Legacy compatibility aliases preserved for existing callers (`DesktopSpecialistBotStore`, tests).
+    nonisolated static let immutableHostDisciplinePrompt = hostCoreDisciplineV1
+    nonisolated static let selfUpdateToolGuidance = operatingGuideV1
+
+    /// Frozen historical macOS factory default snapshots (hardcoded literals; never derived from mutable templates).
+    nonisolated static let frozenFactoryDefaultMirrorSnapshotV1 = ""
+    nonisolated static let frozenFactoryDefaultPersonaSnapshotV1 =
+        "当前形象人设：你是 Amber，主人的跨端个人 AI 智能体与常驻伙伴。保持自然、简洁、可靠、实事求是。"
+    nonisolated static let frozenFactoryDefaultSoulSnapshots: [String] = [
+        frozenFactoryDefaultMirrorSnapshotV1,
+        frozenFactoryDefaultPersonaSnapshotV1
+    ]
+
+    nonisolated static func resolvedDisplayName(_ raw: String?) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? defaultDisplayName : trimmed
+    }
+
+    nonisolated static func renderDisplayNameTemplate(_ template: String, displayName: String = defaultDisplayName) -> String {
+        template.replacingOccurrences(of: "{display_name}", with: resolvedDisplayName(displayName))
+    }
+
+    /// Normalizes only CRLF/CR line endings and leading/trailing whitespace for exact factory-default comparison.
+    nonisolated static func normalizeForFactoryDefaultMatch(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Pure read-only matcher against frozen macOS historical factory default snapshots.
+    /// Any single-character divergence from a frozen snapshot is treated as custom.
+    nonisolated static func matchesFrozenFactoryDefault(_ text: String) -> Bool {
+        let normalized = normalizeForFactoryDefaultMatch(text)
+        return frozenFactoryDefaultSoulSnapshots.contains { snapshot in
+            normalized == normalizeForFactoryDefaultMatch(snapshot)
+        }
+    }
+
+    /// Pure read-only check for whether a persisted `SoulState` represents an unmodified factory default persona.
+    /// Never writes settings, mirrors `SOUL.md`, or triggers remote `PUT /v2/soul`.
+    nonisolated static func isFactoryDefaultState(_ state: AmberControl.SoulState) -> Bool {
+        let name = state.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tagline = state.tagline.trimmingCharacters(in: .whitespacesAndNewlines)
+        let addressing = state.userAddressing.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preset = state.avatarPresetId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (name.isEmpty || name == defaultDisplayName),
+              tagline.isEmpty,
+              addressing.isEmpty,
+              preset.isEmpty else {
+            return false
+        }
+        return matchesFrozenFactoryDefault(state.soulMarkdown)
+    }
+
+    /// Pure read-only view of whether the current in-memory state matches a frozen factory default.
+    var isFactoryDefaultPersona: Bool {
+        Self.isFactoryDefaultState(state)
+    }
 
     private(set) var state: AmberControl.SoulState
     private(set) var conflictBackup: DesktopAgentSoulDraft?
@@ -286,6 +407,14 @@ final class DesktopAgentSoulStore {
             avatarPresetId: nextIsDefault ? "" : nextAvatarPresetId,
             isDefault: nextIsDefault
         )
+        if resetRequested, emitLocalMutation, content == currentContent,
+           current.revision == 0, current.history.isEmpty, current.source != Self.localDefaultResetSource {
+            // A local legacy prompt may still be active even though shared Soul already has default content.
+            var localReset = current
+            localReset.source = Self.localDefaultResetSource
+            try persist(localReset)
+            return localReset
+        }
         return try commit(content, source: resolvedSource, updatedAtMs: request.updatedAtMs, emitLocalMutation: emitLocalMutation)
     }
 
@@ -348,19 +477,54 @@ final class DesktopAgentSoulStore {
         try persist(remote)
     }
 
-    func systemPromptContext() -> String {
-        [
-            Self.immutableHostDisciplinePrompt,
-            rolePersonaBlock(),
-            Self.selfUpdateToolGuidance
-        ].joined(separator: "\n\n")
+    func systemPromptContext(
+        version: DesktopPromptRendererVersion? = nil,
+        legacySystemPrompt: String = "",
+        enabledCapabilityDomains: [String] = [],
+        includeOperatingGuide: Bool = true
+    ) -> String {
+        let resolvedVersion = version ?? promptRendererVersion
+        switch resolvedVersion {
+        case .v1:
+            return [
+                Self.hostCoreDisciplineV1,
+                rolePersonaBlock(version: .v1),
+                Self.operatingGuideV1
+            ].joined(separator: "\n\n")
+        case .v2:
+            var sections: [String] = [
+                DesktopSoulPromptV2Catalog.hostCoreDiscipline.trimmingCharacters(in: .newlines),
+                rolePersonaBlock(version: .v2, legacySystemPrompt: legacySystemPrompt)
+            ]
+            if includeOperatingGuide {
+                sections.append(
+                    DesktopSoulPromptV2Catalog.renderOperatingGuide(
+                        enabledCapabilityDomains: enabledCapabilityDomains
+                    )
+                )
+            }
+            return sections.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        }
     }
 
-    func rolePersonaBlock() -> String {
+    func rolePersonaBlock(
+        version: DesktopPromptRendererVersion? = nil,
+        legacySystemPrompt: String = ""
+    ) -> String {
+        let resolvedVersion = version ?? promptRendererVersion
+        switch resolvedVersion {
+        case .v1:
+            return rolePersonaBlockV1()
+        case .v2:
+            return rolePersonaBlockV2(legacySystemPrompt: legacySystemPrompt)
+        }
+    }
+
+    private func rolePersonaBlockV1() -> String {
         if state.isDefault {
             var lines = [
                 #"<agent-soul is_default="true" revision="\#(state.revision)">"#,
-                "当前形象人设：你是 Amber，主人的跨端个人 AI 智能体与常驻伙伴。保持自然、简洁、可靠、实事求是。"
+                Self.renderDisplayNameTemplate(Self.defaultPersonaSoulTemplateV1, displayName: state.displayName)
             ]
             if !state.userAddressing.isEmpty {
                 lines.append("- 对用户的称呼：\(state.userAddressing)")
@@ -384,6 +548,65 @@ final class DesktopAgentSoulStore {
         }
         lines.append("</agent-soul>")
         return lines.joined(separator: "\n")
+    }
+
+    private func rolePersonaBlockV2(legacySystemPrompt: String) -> String {
+        switch Self.resolvePersona(state: state, legacySystemPrompt: legacySystemPrompt) {
+        case .explicitResetToDefault, .factoryDefault:
+            return DesktopSoulPromptV2Catalog.renderDefaultPersonaSoul(
+                displayName: state.displayName,
+                revision: String(state.revision)
+            ).trimmingCharacters(in: .newlines)
+
+        case .explicitCustomSoul(let localSupplement):
+            let resolvedName = Self.resolvedDisplayName(state.displayName)
+            var lines: [String] = [
+                #"<agent-soul is_default="false" revision="\#(state.revision)">"#,
+                "- 名字/自称：\(resolvedName)"
+            ]
+            if !state.userAddressing.isEmpty {
+                lines.append("- 对用户的称呼：\(state.userAddressing)")
+            }
+            if !state.tagline.isEmpty {
+                lines.append("- 一句话签名：\(state.tagline)")
+            }
+            let trimmedMarkdown = state.soulMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedMarkdown.isEmpty && !Self.matchesFrozenFactoryDefault(trimmedMarkdown) {
+                lines.append(trimmedMarkdown)
+            } else {
+                // Only metadata (name/addressing/tagline/avatar) was customized; strip any frozen factory body and
+                // inherit the clean v2 default persona body with `{display_name}` applied.
+                let bodyLines = DesktopSoulPromptV2Catalog.renderDefaultPersonaSoul(
+                    displayName: resolvedName,
+                    revision: String(state.revision)
+                )
+                .components(separatedBy: "\n")
+                .filter { line in
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    return !trimmed.isEmpty && !trimmed.hasPrefix("<agent-soul") && trimmed != "</agent-soul>"
+                }
+                lines.append(contentsOf: bodyLines)
+            }
+            lines.append("</agent-soul>")
+            var sections = [lines.joined(separator: "\n")]
+            if let localSupplement, !localSupplement.isEmpty {
+                sections.append(
+                    """
+                    <local-custom-supplement scope="local_only">
+                    \(localSupplement)
+                    </local-custom-supplement>
+                    """
+                )
+            }
+            return sections.joined(separator: "\n\n")
+
+        case .legacyCustomOnly(let legacyCustom):
+            return """
+            <legacy-custom-prompt scope="local_only">
+            \(legacyCustom)
+            </legacy-custom-prompt>
+            """
+        }
     }
 
     func executeTool(name: String, arguments: [String: Any]) throws -> String {
@@ -424,7 +647,7 @@ final class DesktopAgentSoulStore {
             if !reset && displayName == nil && tagline == nil && soulMarkdown == nil && userAddressing == nil && avatarPresetId == nil {
                 throw DesktopRuntimeError.message("请提供 display_name、tagline、soul_markdown、user_addressing、avatar_preset_id 之一，或设置 reset_to_default=true。")
             }
-            let beforeRevision = state.revision
+            let before = state
             let updated = try put(
                 AmberControl.SoulPutRequest(
                     displayName: displayName,
@@ -439,7 +662,7 @@ final class DesktopAgentSoulStore {
             )
             return try Self.encodeJSON([
                 "ok": true,
-                "changed": updated.revision != beforeRevision,
+                "changed": updated != before,
                 "revision": updated.revision,
                 "updatedAtMs": updated.updatedAtMs,
                 "displayName": updated.displayName,
@@ -469,7 +692,7 @@ final class DesktopAgentSoulStore {
         }
         let legacyRaw = (knowledge?.soulMarkdown ?? (try? String(contentsOf: directory.appendingPathComponent("SOUL.md"), encoding: .utf8)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let defaultMirror = Self.renderMirrorMarkdown(AmberControl.SoulState()).trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultMirror = Self.frozenFactoryDefaultMirrorSnapshotV1
         let initial: AmberControl.SoulState
         if !legacyRaw.isEmpty, legacyRaw != defaultMirror {
             initial = AmberControl.SoulState(
@@ -477,7 +700,7 @@ final class DesktopAgentSoulStore {
                 updatedAtMs: clockMs(),
                 displayName: Self.defaultDisplayName,
                 tagline: "",
-                soulMarkdown: Self.sanitizeMultiline(legacyRaw, maxChars: Self.maxMarkdownChars),
+                soulMarkdown: DesktopHistoryRedaction.redact(Self.normalizeForFactoryDefaultMatch(legacyRaw)),
                 isDefault: false,
                 source: "legacy_migration",
                 history: []

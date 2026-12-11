@@ -476,19 +476,23 @@ final class DesktopSpecialistBotStore {
     }
 
     /// Builds the isolated system prompt for a Specialist Bot conversation.
-    /// Keeps `<host-core-discipline>` intact while completely replacing the main persona's `<agent-soul>`.
+    /// Keeps `<host-core-discipline>` (Layer 1) intact while completely replacing the main persona's
+    /// `<agent-soul>` and never inheriting main-session Layer 4A `<operating-guide>`.
     static func buildSystemPrompt(
         for bot: DesktopSpecialistBot,
-        mainPersonaName: String = DesktopAgentSoulStore.defaultDisplayName
+        version: DesktopPromptRendererVersion = DesktopSoulPromptV2Catalog.defaultRendererVersion
     ) -> String {
-        let safeMain = mainPersonaName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? DesktopAgentSoulStore.defaultDisplayName
-            : mainPersonaName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let layer1: String = switch version {
+        case .v1:
+            DesktopAgentSoulStore.hostCoreDisciplineV1
+        case .v2:
+            DesktopSoulPromptV2Catalog.hostCoreDiscipline.trimmingCharacters(in: .newlines)
+        }
         var lines: [String] = [
-            DesktopAgentSoulStore.immutableHostDisciplinePrompt,
+            layer1,
             "",
             "**专职 Bot 身份与职责（Specialist Bot）**",
-            "- 你是专职小 Bot「\(bot.name)」（头像标识：\(bot.avatarEmoji)，bot_id：\(bot.id)），与用户的主化身「\(safeMain)」协同工作，但拥有独立的对话流与职责边界。"
+            "- 你是专职小 Bot「\(bot.name)」（头像标识：\(bot.avatarEmoji)，bot_id：\(bot.id)），与用户的主化身协同工作，但拥有独立的对话流与职责边界。"
         ]
         let trimmedTagline = bot.tagline.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedTagline.isEmpty {
@@ -499,7 +503,7 @@ final class DesktopSpecialistBotStore {
         lines.append(bot.rolePrompt.trimmingCharacters(in: .whitespacesAndNewlines))
         lines.append("</specialist_bot_instructions>")
         lines.append("- 你默认共享全局核心记忆、当前模型和完整工具能力；底层诚实执行守则始终生效，不虚构未执行的工具结果。")
-        lines.append("- 如需与其他专职 Bot 配合，可调用 `bot_list` 查看成员并用 `bot_send_message` 协作；如需向主化身「\(safeMain)」汇报，可调用 `bot_send_message(target=\"main\", ...)`。你无权创建新的专职 Bot，也不要修改主化身人设。")
+        lines.append("- 如需与其他专职 Bot 配合，可调用 `bot_list` 查看成员并用 `bot_send_message` 协作；如需向主化身汇报，可调用 `bot_send_message(target=\"main\", ...)`。你无权创建新的专职 Bot，也不要修改主化身人设。")
         return lines.joined(separator: "\n")
     }
 }

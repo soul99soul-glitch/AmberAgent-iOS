@@ -791,25 +791,27 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             transportFactory: { transport }
         )
 
-        // Before call starts: spoken prompt must NOT be injected.
+        // Before call starts: spoken prompt must NOT be injected in system or Layer 5 user envelope.
         let beforeMessages = try workspace.requestMessages(
             [DesktopMessage(role: .user, text: "你好")],
             conversationID: convID,
             configuration: try XCTUnwrap(settings.selectedProvider)
         )
-        XCTAssertFalse(beforeMessages.first?.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) ?? false)
+        XCTAssertFalse(beforeMessages.contains { $0.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) })
 
         await session.startCall(workspace: workspace)
         XCTAssertEqual(session.phase, .listening)
         XCTAssertTrue(pipeline.started)
 
-        // During active call: spoken prompt IS injected for this conversation.
+        // During active call: spoken prompt IS injected in Layer 5 user envelope while static system prefix stays byte-identical.
         let duringMessages = try workspace.requestMessages(
             [DesktopMessage(role: .user, text: "你好")],
             conversationID: convID,
             configuration: try XCTUnwrap(settings.selectedProvider)
         )
-        XCTAssertTrue(duringMessages.first?.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) ?? false)
+        XCTAssertEqual(duringMessages.first?.text, beforeMessages.first?.text)
+        XCTAssertFalse(duringMessages.first?.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) ?? false)
+        XCTAssertTrue(duringMessages.last(where: { $0.role == .user })?.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) ?? false)
 
         // User speaks -> thinking -> acting -> speaking.
         session.handleCommittedUserTranscript("帮我查一下今天日程")
@@ -843,7 +845,8 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             conversationID: convID,
             configuration: try XCTUnwrap(settings.selectedProvider)
         )
-        XCTAssertFalse(afterMessages.first?.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) ?? false)
+        XCTAssertEqual(afterMessages.first?.text, beforeMessages.first?.text)
+        XCTAssertFalse(afterMessages.contains { $0.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) })
     }
 
     func testVoiceToolHangupCannotEndRedialedCallOrAnotherConversation() async throws {
@@ -1003,6 +1006,10 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         let instructions = DesktopCodexRealtimePromptBuilder.buildInstructions(agentName: "Amber")
         XCTAssertTrue(instructions.contains("不要假装正在看屏幕"))
         XCTAssertTrue(instructions.contains("第一时间如实口头告知用户"))
+        let frozen = DesktopAgentSoulStore.frozenFactoryDefaultPersonaSnapshotV1
+        XCTAssertEqual(DesktopCodexRealtimePromptBuilder.buildInstructions(agentName: "Amber", soulMarkdown: frozen), instructions)
+        let edited = frozen + "！"
+        XCTAssertTrue(DesktopCodexRealtimePromptBuilder.buildInstructions(agentName: "Amber", soulMarkdown: edited).contains(edited))
         XCTAssertEqual(
             CodexRealtimeErrorLocalizer.localizeServerError(code: "invalid_request_error", rawMessage: "Invalid value: 'delegation.context_append'"),
             "实时语音服务未接受这次请求，请重试。"

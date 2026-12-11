@@ -1431,31 +1431,352 @@ final class DesktopWorkspace {
         } catch { recordError(error.localizedDescription, owner: conversation.id) }
     }
 
-    /// History as the model sees it: compaction applied, a turn-invariant system prefix, memories recalled
-    /// for the newest user text right before it, then a deterministic budget fit.
+    /// Active prompt renderer version for this workspace (defaults to `.v2`, switchable back to `.v1`
+    /// purely in-memory with zero disk writes, `SOUL.md` mirror mutations, `UserDefaults` writes, or remote `PUT /v2/soul`).
+    var promptRendererVersion: DesktopPromptRendererVersion {
+        get { agentSoul.promptRendererVersion }
+        set { agentSoul.promptRendererVersion = newValue }
+    }
+
+    /// Enabled capability domains advertised inside Layer 4A `<operating-guide>` for the main session.
+    /// Strictly filtered by current session permissions so disabled capabilities are never advertised.
+    private func enabledCapabilityDomains(
+        toolsEnabled: Bool, subagentsEnabled: Bool, schedulingAllowed: Bool,
+        interactiveToolsAllowed: Bool
+    ) -> [String] {
+        var domains: [String] = []
+        if toolsEnabled {
+            domains.append("工作区")
+            if plugins.isCoreEnabled(.knowledge) {
+                domains.append("记忆与技能")
+            }
+            if schedulingAllowed && scheduler != nil && plugins.isCoreEnabled(.taskBoard) {
+                domains.append("定时任务")
+            }
+            if interactiveToolsAllowed && cloudSelf?.connection != nil {
+                domains.append("跨端")
+            }
+            if plugins.isCoreEnabled(.imageGeneration) {
+                domains.append("媒体")
+            }
+            if !plugins.activeToolDeclarations.isEmpty {
+                domains.append("扩展插件")
+            }
+        }
+        if interactiveToolsAllowed {
+            domains.append("语音")
+        }
+        if subagentsEnabled && plugins.isCoreEnabled(.collaborations) {
+            domains.append("后台并发")
+        }
+        if settings.intelligentUIEnabled {
+            domains.append("智能交互卡")
+        }
+        return domains
+    }
+
+    /// Folds Layer 5 transient dynamic blocks as leading independent text parts into an outbound copy of
+    /// a real `.user` message (before user original text and attachments), preserving `id`, `text`, `parts`,
+    /// `canonicalJSON` attachments, and media arrays without mutating stored conversation history.
+    static func foldingDynamicLeadingParts(
+        _ leadingParts: [String],
+        into message: DesktopMessage
+    ) throws -> DesktopMessage {
+        let nonEmpty = leadingParts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !nonEmpty.isEmpty else { return message }
+        var target = message
+        let originalText = target.text
+        // Some providers concatenate text parts without separators.
+        let wireParts = nonEmpty.map { $0 + "\n\n" }
+
+        let existingParts: [DesktopMessageContentPart]
+        if !target.parts.isEmpty {
+            existingParts = target.parts
+        } else {
+            var materialized: [DesktopMessageContentPart] = []
+            if !target.reasoning.isEmpty {
+                materialized.append(.reasoning(target.reasoning))
+            }
+            if !originalText.isEmpty {
+                materialized.append(.text(originalText))
+            }
+            materialized.append(contentsOf: target.images.map { .image($0) })
+            materialized.append(contentsOf: target.videos.map { .video($0) })
+            materialized.append(contentsOf: target.audios.map { .audio($0) })
+            existingParts = materialized
+        }
+        target.parts = wireParts.map { .text($0) } + existingParts
+
+        if let canonical = target.canonicalJSON {
+            guard var document = try JSONSerialization.jsonObject(with: Data(canonical.utf8)) as? [String: Any],
+                  var canonicalParts = document["parts"] as? [[String: Any]] else {
+                throw DesktopRuntimeError.message("无法读取用户消息的规范内容。")
+            }
+            let prepended: [[String: Any]] = wireParts.map { ["type": "text", "text": $0] }
+            canonicalParts.insert(contentsOf: prepended, at: 0)
+            document["parts"] = canonicalParts
+            target.canonicalJSON = String(decoding: try JSONSerialization.data(withJSONObject: document), as: UTF8.self)
+        }
+
+        target.text = (nonEmpty + (originalText.isEmpty ? [] : [originalText])).joined(separator: "\n\n")
+        // Clear any stale pre-fold token cache on the outbound copy so budget checks reflect folded parts.
+        target.estimatedTokens = nil
+        return target
+    }
+
+    /// History as the model sees it: compaction applied, a turn-invariant system prefix, dynamic context
+    /// folded into the triggering user turn (v2) or legacy v1 format, then a deterministic budget fit.
     func requestMessages(_ history: [DesktopMessage], conversationID: UUID,
                                  configuration: DesktopProviderConfiguration,
                                  continuityContext: String = "",
                                  roundtripSystemPrompt: String = "",
+                                 transientUserPrompt: String = "",
+                                 toolsEnabled: Bool? = nil,
+                                 subagentsEnabled: Bool? = nil,
+                                 schedulingAllowed: Bool = true,
+                                 interactiveToolsAllowed: Bool? = nil,
                                  now: Date = Date(),
-                                 timeZone: TimeZone = .current) throws -> [DesktopMessage] {
+                                 timeZone: TimeZone = .current,
+                                 rendererVersion: DesktopPromptRendererVersion? = nil,
+                                 activeProceduralRules: [DesktopProceduralRule]? = nil) throws -> [DesktopMessage] {
+        let effectiveVersion = rendererVersion ?? promptRendererVersion
+        let eventPrompt = transientUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch effectiveVersion {
+        case .v1:
+            let legacyHistory = eventPrompt.isEmpty ? history : history + [DesktopMessage(role: .user, text: eventPrompt)]
+            return try requestMessagesV1(
+                legacyHistory,
+                conversationID: conversationID,
+                configuration: configuration,
+                continuityContext: continuityContext,
+                roundtripSystemPrompt: roundtripSystemPrompt,
+                now: now,
+                timeZone: timeZone
+            )
+        case .v2:
+            return try requestMessagesV2(
+                history,
+                conversationID: conversationID,
+                configuration: configuration,
+                continuityContext: continuityContext,
+                roundtripSystemPrompt: roundtripSystemPrompt,
+                eventPrompt: eventPrompt,
+                toolsEnabled: toolsEnabled ?? agentTasks.toolsEnabled,
+                subagentsEnabled: subagentsEnabled ?? agentTasks.subagentsEnabled,
+                schedulingAllowed: schedulingAllowed,
+                interactiveToolsAllowed: interactiveToolsAllowed ?? (toolsEnabled ?? agentTasks.toolsEnabled),
+                now: now,
+                timeZone: timeZone,
+                activeProceduralRules: activeProceduralRules ?? cloudSelf?.rules ?? []
+            )
+        }
+    }
+
+    private func requestMessagesV2(_ history: [DesktopMessage], conversationID: UUID,
+                                   configuration: DesktopProviderConfiguration,
+                                   continuityContext: String,
+                                   roundtripSystemPrompt: String,
+                                   eventPrompt: String,
+                                   toolsEnabled: Bool,
+                                   subagentsEnabled: Bool,
+                                   schedulingAllowed: Bool,
+                                   interactiveToolsAllowed: Bool,
+                                   now: Date,
+                                   timeZone: TimeZone,
+                                   activeProceduralRules: [DesktopProceduralRule]) throws -> [DesktopMessage] {
+        let model = configuration.selectedModel
+        let knowledgeEnabled = plugins.isCoreEnabled(.knowledge)
+        let nowMs = Int64((now.timeIntervalSince1970 * 1_000).rounded())
+        let modelHistory = history.filter { !$0.isVoiceCallSummary }
+        let preparedHistory = insights.prepare(messages: modelHistory, conversationID: conversationID)
+        let triggeringIndex = eventPrompt.isEmpty ? preparedHistory.lastIndex(where: { $0.role == .user }) : nil
+        let triggeringUser = triggeringIndex.map { preparedHistory[$0] }
+
+        // Audience-isolated, query-independent, deterministically ID-sorted static Core Memory snapshot.
+        let coreSnapshot = knowledgeEnabled
+            ? try knowledge.staticCoreMemorySnapshot(allowGlobalMemory: true, includeLocalOnly: true, now: nowMs)
+            : DesktopKnowledgeStore.StaticCoreMemorySnapshot(version: 0, recordIDs: [], prompt: "")
+
+        let stableSystem: String
+        if let specialistBot = specialistBots.find(conversationID: conversationID) {
+            // Isolation before assembly: Specialist Bot inherits ONLY Layer 1 + its own instructions
+            // (plus audience-isolated global Core Memory / enabled skills / workspace folder).
+            // Never inherits main `<agent-soul>`, main `settings.systemPrompt`, or main Layer 4A `<operating-guide>`.
+            let botPrompt = DesktopSpecialistBotStore.buildSystemPrompt(
+                for: specialistBot,
+                version: .v2
+            )
+            let skillsCatalog = knowledgeEnabled ? try knowledge.enabledSkillsContext() : ""
+            stableSystem = [
+                botPrompt,
+                coreSnapshot.prompt,
+                skillsCatalog,
+                workspaceContext(conversationID) ?? "",
+                DesktopDeepSeekBoost.systemSuffix(enabled: boost.isEnabled(conversationID), configuration: configuration)
+            ].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        } else {
+            // Layer 1: Immutable host core discipline
+            let layer1 = DesktopSoulPromptV2Catalog.hostCoreDiscipline.trimmingCharacters(in: .newlines)
+            // Layer 2: Active user procedural rules sorted stably by `id`
+            let layer2 = DesktopSoulPromptV2Catalog.renderLayer2ProceduralRules(
+                activeProceduralRules,
+                conversationID: conversationID
+            )
+            // Layer 3: Pure `<agent-soul>` (dual-custom priority matrix) + static Core Memory data slot
+            let layer3Persona = agentSoul.rolePersonaBlock(version: .v2, legacySystemPrompt: settings.systemPrompt)
+            let layer3 = [layer3Persona, coreSnapshot.prompt].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            // Layer 4A: Universal operating guide with permission-filtered capability domains
+            let layer4A = DesktopSoulPromptV2Catalog.renderOperatingGuide(
+                enabledCapabilityDomains: enabledCapabilityDomains(
+                    toolsEnabled: toolsEnabled, subagentsEnabled: subagentsEnabled,
+                    schedulingAllowed: schedulingAllowed, interactiveToolsAllowed: interactiveToolsAllowed
+                )
+            )
+            // Layer 4B: Session-stable conditional capability modules (zero bloat in casual chat)
+            var layer4BModules: [String] = []
+            if subagentsEnabled && plugins.isCoreEnabled(.collaborations) {
+                layer4BModules.append(DesktopSoulPromptV2Catalog.delegationModule.trimmingCharacters(in: .newlines))
+            }
+            if interactiveToolsAllowed {
+                layer4BModules.append(DesktopSoulPromptV2Catalog.voiceBoundaryModule.trimmingCharacters(in: .newlines))
+            }
+            if toolsEnabled, let workspaceDirPrompt = workspaceContext(conversationID), !workspaceDirPrompt.isEmpty {
+                layer4BModules.append(workspaceDirPrompt)
+            }
+            if toolsEnabled && knowledgeEnabled {
+                let skillsCatalog = try knowledge.enabledSkillsContext()
+                if !skillsCatalog.isEmpty {
+                    layer4BModules.append(skillsCatalog)
+                }
+            }
+            if toolsEnabled && interactiveToolsAllowed && !specialistBots.bots.isEmpty {
+                layer4BModules.append(DesktopBotCollaborationCoordinator.mainSessionGuidance)
+            }
+            if settings.intelligentUIEnabled, let triggeringIndex, let triggeringUser {
+                let previousAssistant = preparedHistory[..<triggeringIndex].last(where: { $0.role == .assistant })
+                if DesktopIntelligentUIRequestPolicy.needsCapabilityPrompt(user: triggeringUser, previousAssistant: previousAssistant) {
+                    layer4BModules.append(DesktopIntelligentUIRequestPolicy.systemPrompt(enabled: true))
+                }
+            }
+            let boostSuffix = DesktopDeepSeekBoost.systemSuffix(
+                enabled: boost.isEnabled(conversationID),
+                configuration: configuration
+            )
+            if !boostSuffix.isEmpty {
+                layer4BModules.append(boostSuffix)
+            }
+            let layer4B = layer4BModules.joined(separator: "\n\n")
+            stableSystem = [layer1, layer2, layer3, layer4A, layer4B]
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n\n")
+        }
+
+        // Layer 5 dynamic envelope (computed BEFORE budget fitting so quotes and transient context
+        // are always covered by the final window budget). Dynamic runtime states (`voiceCallPrompt`,
+        // `roundtripSystemPrompt`) live here instead of mutating the stable system prefix.
+        let timePart = settings.injectCurrentTimePerTurn ? DesktopCurrentTime.tag(now: now, timeZone: timeZone) : ""
+        let voiceCallPart = VoiceCallRuntimeRegistry.shared.isActive(
+            forConversationId: conversationID.uuidString.lowercased()
+        ) ? VoiceCallPromptPolicy.spokenStylePrompt : ""
+        let roundtripPart = roundtripSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let continuityPart = continuityContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recallPart = knowledgeEnabled && triggeringUser != nil
+            ? try knowledge.requestMemoryContext(
+                query: triggeringUser?.text ?? "",
+                excludingIDs: coreSnapshot.recordIDs,
+                now: nowMs
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        let quotePart: String
+        if let replyTo = triggeringUser?.replyTo,
+           !replyTo.unavailable,
+           !replyTo.preview.isEmpty {
+            let context = try DesktopJSON.encode(["role": replyTo.role, "preview": replyTo.preview])
+            quotePart = "引用的消息：\(context)"
+        } else {
+            quotePart = ""
+        }
+
+        let dynamicLeadingParts = [
+            timePart,
+            voiceCallPart,
+            roundtripPart,
+            continuityPart,
+            recallPart,
+            quotePart
+        ].filter { !$0.isEmpty }
+
+        var messages = preparedHistory
+        if let triggeringIndex {
+            messages[triggeringIndex] = try Self.foldingDynamicLeadingParts(
+                dynamicLeadingParts, into: messages[triggeringIndex]
+            )
+        } else {
+            let eventParts = [voiceCallPart, roundtripPart, continuityPart, eventPrompt].filter { !$0.isEmpty }
+            if !eventParts.isEmpty {
+                if let last = messages.indices.last, messages[last].role == .user {
+                    messages[last] = try Self.foldingDynamicLeadingParts(eventParts, into: messages[last])
+                } else {
+                    let event = DesktopMessage(role: .user, text: eventParts.joined(separator: "\n\n"),
+                                               parts: eventParts.dropLast().map { .text($0 + "\n\n") }
+                                                   + [.text(eventParts[eventParts.count - 1])])
+                    if eventPrompt.isEmpty {
+                        let insertIndex = messages.prefix(while: { $0.role == .system }).count
+                        messages.insert(event, at: insertIndex)
+                    } else {
+                        messages.append(event)
+                    }
+                }
+            }
+        }
+        if !stableSystem.isEmpty {
+            messages.insert(DesktopMessage(role: .system, text: stableSystem), at: 0)
+        }
+        let fit = DesktopContextBudget.fitting(messages, model: model)
+        contextPrefixFingerprints[conversationID] = DesktopContextBudget.prefixFingerprint(fit.messages)
+        contextNotices[conversationID] = fit.trimmed
+            ? "本轮已省略最早的 \(fit.droppedCount) 条消息以满足模型窗口；原消息仍完整保留在会话中。"
+            : nil
+        return fit.messages
+    }
+
+    private func requestMessagesV1(_ history: [DesktopMessage], conversationID: UUID,
+                                   configuration: DesktopProviderConfiguration,
+                                   continuityContext: String,
+                                   roundtripSystemPrompt: String,
+                                   now: Date,
+                                   timeZone: TimeZone) throws -> [DesktopMessage] {
         let model = configuration.selectedModel
         let knowledgeEnabled = plugins.isCoreEnabled(.knowledge)
         let residentTodoNotesGuidance = agentTasks.toolsEnabled
             ? [DesktopPersonalTodoTools.systemGuidance, DesktopLeaveNoteTool.systemGuidance].joined(separator: "\n\n")
             : ""
         let stableContext: String
+        let legacyPrompt: String
+        let mainSessionPrompts: [String]
         if let specialistBot = specialistBots.find(conversationID: conversationID) {
             let botPrompt = DesktopSpecialistBotStore.buildSystemPrompt(
                 for: specialistBot,
-                mainPersonaName: agentSoul.displayName
+                version: .v1
             )
             let skillsCatalog = knowledgeEnabled ? try knowledge.enabledSkillsContext() : ""
-            stableContext = [botPrompt, skillsCatalog, residentTodoNotesGuidance].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            stableContext = [botPrompt, skillsCatalog].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            legacyPrompt = ""
+            mainSessionPrompts = []
         } else {
-            let mainStable = knowledgeEnabled ? try knowledge.stableContext() : agentSoul.systemPromptContext()
+            let mainStable = knowledgeEnabled
+                ? try knowledge.stableContext(version: .v1)
+                : agentSoul.systemPromptContext(version: .v1)
             let botGuidance = agentTasks.toolsEnabled ? DesktopBotCollaborationCoordinator.mainSessionGuidance : ""
             stableContext = [mainStable, botGuidance, residentTodoNotesGuidance].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            legacyPrompt = settings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            mainSessionPrompts = [
+                DesktopIntelligentUIRequestPolicy.systemPrompt(enabled: settings.intelligentUIEnabled),
+                DESKTOP_CONVERSATIONAL_PROGRESS_PROMPT,
+                ASSISTANT_BUBBLE_SPLIT_PROMPT
+            ]
         }
         let memoryContext = knowledgeEnabled
             ? try knowledge.requestMemoryContext(query: history.last(where: { $0.role == .user })?.text ?? "")
@@ -1463,13 +1784,10 @@ final class DesktopWorkspace {
         let voiceCallPrompt = VoiceCallRuntimeRegistry.shared.isActive(
             forConversationId: conversationID.uuidString.lowercased()
         ) ? VoiceCallPromptPolicy.spokenStylePrompt : ""
-        let stableSystem = [settings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines), stableContext,
-                            workspaceContext(conversationID) ?? "",
-                            DesktopIntelligentUIRequestPolicy.systemPrompt(enabled: settings.intelligentUIEnabled),
-                            ASSISTANT_BUBBLE_SPLIT_PROMPT,
-                            voiceCallPrompt,
-                            roundtripSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
-                            DesktopDeepSeekBoost.systemSuffix(enabled: boost.isEnabled(conversationID), configuration: configuration)]
+        let stableSystem = ([legacyPrompt, stableContext, workspaceContext(conversationID) ?? ""]
+            + mainSessionPrompts
+            + [voiceCallPrompt, roundtripSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+               DesktopDeepSeekBoost.systemSuffix(enabled: boost.isEnabled(conversationID), configuration: configuration)])
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
         // The budget has to measure the whole request, but trimming may only touch turns: fit the history first
         // and pass the prefix and recall as overhead, so the system block can never be dropped.
@@ -1526,3 +1844,10 @@ final class DesktopWorkspace {
     }
 
 }
+
+/// Aligned with iOS `ChatGenerationRequestBuilder` (`conversationalProgress`):
+/// natural single-sentence upfront acknowledgment before tool calls, milestone progress updates only on meaningful shifts,
+/// and direct delivery in the final answer without robotic customer-service phrasing.
+let DESKTOP_CONVERSATIONAL_PROGRESS_PROMPT = """
+无需调用工具的闲聊、寒暄或可直接回答的问题，在同一轮直接自然作答，不要拆成“先应一声、再答一遍”的两段。凡是需要调用工具或多步处理的请求（如搜索、查网页、查日程、读写文件或记忆、执行命令、跨设备操作等），要调用工具时在同轮调用，绝不能在首轮静默只发 tool_calls：首轮发出 tool_calls 的同时，必须先输出简短自然的一句口语回应（严格控制在 1 句以内），按你当前的形象人设（Soul）性格与称呼（默认则以亲切利落的朋友口吻）顺手把事应下来；严禁复读用户原话，严禁“收到您的请求”“正在为您处理”“好的，我将为您……”等客服腔或汇报体。凡是需要调工具或展开说明的请求，必须在同一响应里立刻附带 tool_calls 或紧接输出完整内容，严禁只回一句“先去查/先去看看”就结束本轮。后续第 2 轮起的连续工具调用轮次：同一阶段内的常规工具调用直接静默发出 tool_calls（界面已有单行状态实时显示进度），不要每次调用工具或几字一句都冒泡刷屏；只有出现阶段变化、关键实际发现、方向调整、遇到阻塞或需要用户拍板决定等有意义节点时，才把同一阶段的说明聚合成完整意思自然输出一条中途进度正文。工具执行完毕给出最终答复时，在新一轮直接自然交付结果与正文，不要重复开场寒暄或再来一遍客套汇报；若刚通过 agent_soul_update 切换了角色设定，立即以新身份和口吻说话。只陈述真实进展，不要声称尚未完成的操作已完成。
+"""

@@ -493,9 +493,6 @@ extension DesktopWorkspace {
            let anchorIndex = providerHistory.firstIndex(where: { $0.id == anchor }) {
             providerHistory = Array(providerHistory[...anchorIndex])
         }
-        if let transientUserPrompt, !transientUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            providerHistory.append(DesktopMessage(role: .user, text: transientUserPrompt))
-        }
         let hasCompaction = insights.checkpoint(for: conversations[index]) != nil
         let continuity = if let roundtripId {
             DesktopPendingRoundtripReply.record(for: roundtripId, defaults: cloudSelf?.defaults ?? .standard)?.continuity
@@ -508,13 +505,19 @@ extension DesktopWorkspace {
         let roundtripPrompt = roundtripId != nil
             ? Self.crossDeviceRoundtripSystemPrompt(sourceDeviceName: roundtripSourceDeviceName ?? "另一台设备")
             : ""
+        let effectiveToolsEnabled = !disableTools && agentTasks.toolsEnabled
+        let effectiveSubagentsEnabled = !disableTools && agentTasks.subagentsEnabled
         do {
             providerHistory = try requestMessages(
                 providerHistory,
                 conversationID: conversationID,
                 configuration: configuration,
                 continuityContext: continuityContext,
-                roundtripSystemPrompt: roundtripPrompt
+                roundtripSystemPrompt: roundtripPrompt,
+                transientUserPrompt: transientUserPrompt ?? "",
+                toolsEnabled: effectiveToolsEnabled,
+                subagentsEnabled: effectiveSubagentsEnabled,
+                interactiveToolsAllowed: !disableTools
             )
         } catch {
             if let greetId = autoGreetContinuityId {
@@ -537,8 +540,6 @@ extension DesktopWorkspace {
             conversationErrors[conversationID] = nil
         }
         let token = UUID()
-        let effectiveToolsEnabled = !disableTools && agentTasks.toolsEnabled
-        let effectiveSubagentsEnabled = !disableTools && agentTasks.subagentsEnabled
         let usesTools = effectiveToolsEnabled || effectiveSubagentsEnabled
         generatingTaskIDs.insert(token)
         stoppingTaskIDs.remove(token)

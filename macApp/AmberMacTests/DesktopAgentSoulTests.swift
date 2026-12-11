@@ -107,10 +107,12 @@ final class DesktopAgentSoulTests: XCTestCase {
 
         // System prompt decouples immutable host discipline from mutable persona and never uses banned wording
         let prompt = try knowledge.stableContext()
-        XCTAssertTrue(prompt.contains("<host-core-discipline>"))
+        XCTAssertTrue(prompt.contains(#"<host-core-discipline authority="1" immutable="true">"#))
         XCTAssertTrue(prompt.contains("<agent-soul is_default=\"false\" revision=\"1\">"))
-        XCTAssertTrue(prompt.contains("agent_soul_update"))
         XCTAssertFalse(prompt.contains("化身"))
+        let promptV1 = try knowledge.stableContext(version: .v1)
+        XCTAssertTrue(promptV1.contains("<host-core-discipline>"))
+        XCTAssertTrue(promptV1.contains("agent_soul_update"))
 
         // 10 updates cap history at 8 snapshots with monotonic revisions
         for index in 1...10 {

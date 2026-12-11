@@ -244,7 +244,8 @@ extension DesktopWorkspace {
 
             let run: DesktopGeneration
             do {
-                let messages = try requestMessages(history, conversationID: conversationID, configuration: request.0)
+                let messages = try requestMessages(history, conversationID: conversationID, configuration: request.0,
+                    schedulingAllowed: false, interactiveToolsAllowed: false)
                 run = try provider.start(
                     configuration: request.0,
                     apiKey: request.1,

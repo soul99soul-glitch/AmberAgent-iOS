@@ -146,6 +146,21 @@ enum DesktopIntelligentUIRequestPolicy {
         return IOSIntelligentUIProtocol.capabilityPrompt
     }
 
+    static func needsCapabilityPrompt(user: DesktopMessage, previousAssistant: DesktopMessage?) -> Bool {
+        if DesktopIntelligentUISubmission.decodeFromCanonicalJSON(user.canonicalJSON) != nil {
+            return true
+        }
+        let request = user.text.lowercased()
+        if ["任务卡", "交互表单", "复习卡片", "闪卡", "flashcards", "interactive form"].contains(where: request.contains) {
+            return true
+        }
+        guard let previousAssistant, previousAssistant.state == .complete else { return false }
+        return IOSIntelligentUIProtocol.parse(previousAssistant.text, isStreaming: false).contains {
+            if case .card = $0 { return true }
+            return false
+        }
+    }
+
     static func isExplicitContinuationRequest(_ text: String) -> Bool {
         let intent = text
             .trimmingCharacters(in: .whitespacesAndNewlines)

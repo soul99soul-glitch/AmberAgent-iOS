@@ -525,12 +525,16 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         XCTAssertEqual(active.sourceDeviceName, "小米 15")
         XCTAssertTrue(active.autoGreeted)
         // Second call carries only the new handoff block, never stacking two <cross-device-continuity> blocks
-        let secondCallBlocks = provider.calls[1].messages.filter {
-            $0.text.hasPrefix("<cross-device-continuity>\n") && $0.text.hasSuffix("\n</cross-device-continuity>")
+        let secondCall = try XCTUnwrap(provider.calls.dropFirst().first)
+        let secondCallBlocks = secondCall.messages.flatMap { message in
+            message.parts.isEmpty ? [message.text] : message.parts.compactMap(\.text)
+        }.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
+            $0.hasPrefix("<cross-device-continuity>\n") && $0.hasSuffix("\n</cross-device-continuity>")
         }
         XCTAssertEqual(secondCallBlocks.count, 1)
-        XCTAssertTrue(secondCallBlocks[0].text.contains("小米 15"))
-        XCTAssertFalse(secondCallBlocks[0].text.contains("iPhone 18 Pro"))
+        let block = try XCTUnwrap(secondCallBlocks.first)
+        XCTAssertTrue(block.contains("小米 15"))
+        XCTAssertFalse(block.contains("iPhone 18 Pro"))
     }
 
     // MARK: - 8. Unified Roundtrip: Tool Convergence & Roundtrip Tool Isolation (§2 & §4.1)
@@ -892,9 +896,13 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         XCTAssertEqual(call.messages.last(where: { $0.role == .user })?.id, incomingUser.id)
         XCTAssertTrue(call.messages.last(where: { $0.role == .user })?.text.hasSuffix(incomingUser.text) == true)
         XCTAssertFalse(call.messages.contains(where: { $0.text == "这条是之后发送的新消息" }))
-        XCTAssertTrue(call.messages.contains(where: {
-            $0.role == .system && $0.text.contains("[internal:cross_device_roundtrip]") && $0.text.contains("小米 15")
+        // V2 moves dynamic roundtrip state out of the turn-invariant `.system` prefix into Layer 5 on the triggering `.user` turn.
+        XCTAssertFalse(call.messages.contains(where: {
+            $0.role == .system && $0.text.contains("[internal:cross_device_roundtrip]")
         }))
+        XCTAssertTrue(call.messages.last(where: { $0.role == .user }).map {
+            $0.text.contains("[internal:cross_device_roundtrip]") && $0.text.contains("小米 15")
+        } ?? false)
 
         // 3) Terminal auto-return posted `return_result` with autoReturn=false and matching roundtripId
         XCTAssertEqual(postedReturns.count, 1)

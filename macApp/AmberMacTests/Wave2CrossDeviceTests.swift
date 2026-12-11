@@ -252,13 +252,14 @@ final class Wave2CrossDeviceTests: XCTestCase {
         ]
         let block = DesktopContinuityPromptBuilder.renderContextBlock(record: record)
         let prepared = try workspace.requestMessages(nextTurnHistory, conversationID: convID, configuration: config, continuityContext: block)
-        let injected = prepared.first { $0.role == .user && $0.text.contains("<cross-device-continuity>") }
-        let injectedText = try XCTUnwrap(injected?.text)
-        XCTAssertTrue(injectedText.contains("iPhone 18"))
-        XCTAssertTrue(injectedText.contains("刚完成 3 个模块的提纲梳理"))
-        XCTAssertTrue(injectedText.contains("release-notes.md"))
-        XCTAssertTrue(injectedText.contains("memoryRev=18, soulRev=4"))
-        XCTAssertLessThanOrEqual(injectedText.count, DesktopContinuityPromptBuilder.maxBlockChars)
+        let injected = try XCTUnwrap(prepared.last(where: { $0.role == .user }))
+        let continuityPart = try XCTUnwrap(injected.parts.first(where: { ($0.text ?? "").contains("<cross-device-continuity>") })?.text)
+        XCTAssertTrue(continuityPart.contains("iPhone 18"))
+        XCTAssertTrue(continuityPart.contains("刚完成 3 个模块的提纲梳理"))
+        XCTAssertTrue(continuityPart.contains("release-notes.md"))
+        XCTAssertTrue(continuityPart.contains("memoryRev=18, soulRev=4"))
+        XCTAssertLessThanOrEqual(continuityPart.count, DesktopContinuityPromptBuilder.maxBlockChars)
+        XCTAssertEqual(injected.parts.last?.text, "继续帮我补全回滚步骤")
 
         // Continuity stays active across every subsequent turn; compact mode caps at 800 chars.
         XCTAssertNotNil(workspace.activeContinuityContext(for: convID))

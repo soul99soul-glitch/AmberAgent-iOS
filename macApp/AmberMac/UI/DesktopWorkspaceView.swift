@@ -207,13 +207,15 @@ struct DesktopWorkspaceView: View {
             DesktopImageGenerationView(workspace: workspace, ownerID: owner.id)
         }
         .sheet(isPresented: $agentSoulPresented) {
-            DesktopAgentSoulSheet(soulStore: workspace.agentSoul, cloudSelf: workspace.cloudSelf)
+            DesktopAgentSoulSheet(soulStore: workspace.agentSoul, cloudSelf: workspace.cloudSelf,
+                                  legacySystemPrompt: workspace.settings.systemPrompt)
         }
         .sheet(isPresented: $knowledgePresented) {
             DesktopKnowledgeView(
                 store: workspace.knowledge,
                 soulStore: workspace.agentSoul,
                 cloudSelf: workspace.cloudSelf,
+                legacySystemPrompt: workspace.settings.systemPrompt,
                 conversationIDs: Set(workspace.summaries.map(\.id))
             ) { conversationID, messageID in
                 transcriptFocus = messageID.map { DesktopTranscriptFocus(conversationID: conversationID, messageID: $0) }

@@ -259,7 +259,8 @@ final class DesktopAssistantBubbleSplitAndPacingTests: XCTestCase {
 
         let mainReq = try workspace.requestMessages(mainConv.messages, conversationID: mainConv.id, configuration: config)
         let mainSystem = try XCTUnwrap(mainReq.first(where: { $0.role == .system })?.text)
-        XCTAssertTrue(mainSystem.contains(ASSISTANT_BUBBLE_SPLIT_PROMPT))
+        XCTAssertTrue(mainSystem.contains("<operating-guide>"))
+        XCTAssertTrue(mainSystem.contains(ASSISTANT_BUBBLE_SPLIT_TAG))
 
         let bot = try workspace.createSpecialistBot(name: "日报助手", rolePrompt: "整理日报", selectImmediately: false)
         let botReq = try workspace.requestMessages(
@@ -268,7 +269,13 @@ final class DesktopAssistantBubbleSplitAndPacingTests: XCTestCase {
             configuration: config
         )
         let botSystem = try XCTUnwrap(botReq.first(where: { $0.role == .system })?.text)
-        XCTAssertTrue(botSystem.contains(ASSISTANT_BUBBLE_SPLIT_PROMPT))
+        XCTAssertFalse(botSystem.contains("<operating-guide>"))
+
+        // V1 rollback retains legacy ASSISTANT_BUBBLE_SPLIT_PROMPT for both sessions.
+        let mainReqV1 = try workspace.requestMessages(mainConv.messages, conversationID: mainConv.id, configuration: config, rendererVersion: .v1)
+        let botReqV1 = try workspace.requestMessages([DesktopMessage(role: .user, text: "写今天日报")], conversationID: bot.conversationID, configuration: config, rendererVersion: .v1)
+        XCTAssertTrue(try XCTUnwrap(mainReqV1.first(where: { $0.role == .system })?.text).contains(ASSISTANT_BUBBLE_SPLIT_PROMPT))
+        XCTAssertTrue(try XCTUnwrap(botReqV1.first(where: { $0.role == .system })?.text).contains(ASSISTANT_BUBBLE_SPLIT_PROMPT))
     }
 
     // MARK: - 3. Single-Line Inline Status 3s Leading+Trailing Pacing

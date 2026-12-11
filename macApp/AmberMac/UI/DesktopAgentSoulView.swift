@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 struct DesktopAgentSoulSheet: View {
     @Bindable var soulStore: DesktopAgentSoulStore
     var cloudSelf: DesktopCloudSelfStore?
+    var legacySystemPrompt = ""
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var hasUnsavedChanges = false
@@ -37,6 +38,7 @@ struct DesktopAgentSoulSheet: View {
             DesktopAgentSoulEditorView(
                 soulStore: soulStore,
                 cloudSelf: cloudSelf,
+                legacySystemPrompt: legacySystemPrompt,
                 hasUnsavedChanges: $hasUnsavedChanges
             )
         }
@@ -56,6 +58,7 @@ struct DesktopAgentSoulSheet: View {
 struct DesktopAgentSoulEditorView: View {
     @Bindable var soulStore: DesktopAgentSoulStore
     var cloudSelf: DesktopCloudSelfStore?
+    var legacySystemPrompt: String
     @Binding var hasUnsavedChanges: Bool
 
     @Environment(\.colorScheme) private var colorScheme
@@ -70,10 +73,12 @@ struct DesktopAgentSoulEditorView: View {
     init(
         soulStore: DesktopAgentSoulStore,
         cloudSelf: DesktopCloudSelfStore? = nil,
+        legacySystemPrompt: String = "",
         hasUnsavedChanges: Binding<Bool> = .constant(false)
     ) {
         self.soulStore = soulStore
         self.cloudSelf = cloudSelf
+        self.legacySystemPrompt = legacySystemPrompt
         self._hasUnsavedChanges = hasUnsavedChanges
     }
 
@@ -167,7 +172,7 @@ struct DesktopAgentSoulEditorView: View {
                 .controlSize(.small)
                 .disabled(cloud.isSoulSyncing)
             }
-            if !soulStore.isDefault {
+            if !soulStore.isDefault || hasLegacyPersona {
                 Button("恢复默认") { confirmsReset = true }
                     .controlSize(.small)
             }
@@ -175,6 +180,15 @@ struct DesktopAgentSoulEditorView: View {
         .padding(14)
         .background(DesktopTheme.raised(colorScheme), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DesktopTheme.border(colorScheme)))
+    }
+
+    private var hasLegacyPersona: Bool {
+        if case .legacyCustomOnly = DesktopAgentSoulStore.resolvePersona(
+            state: soulStore.state, legacySystemPrompt: legacySystemPrompt
+        ) {
+            return true
+        }
+        return false
     }
 
     private func cloudSyncBadge(_ cloud: DesktopCloudSelfStore) -> some View {

@@ -10,6 +10,9 @@ enum DesktopContextBudget {
     /// Headroom kept for the reply when the model has no explicit output cap.
     static let defaultOutputReserve = 8_192
     private static let minimumBudget = 1_024
+    // Match the media estimates used by the KMP DesktopMessage projection.
+    private static let imageTokens = 1_600
+    private static let audioVideoTokens = 1_125
 
     struct Fit: Equatable, Sendable {
         let messages: [DesktopMessage]
@@ -18,9 +21,76 @@ enum DesktopContextBudget {
         var trimmed: Bool { droppedCount > 0 }
     }
 
-    /// Token estimate for a request; `extraText` carries the system prompt and the current draft.
+    /// Token estimate for a request; `extraText` carries the system prompt, dynamic envelope, and/or draft.
     static func estimate<S: Sequence>(_ messages: S, extraText: String = "") -> Int where S.Element == DesktopMessage {
-        messages.reduce(0) { $0 + ($1.estimatedTokens ?? textTokens($1.text + $1.reasoning)) + 4 } + textTokens(extraText)
+        messages.reduce(0) { $0 + messageTokens($1) + 4 } + textTokens(extraText)
+    }
+
+    /// Estimates tokens for one message, accounting for `canonicalJSON` parts and media attachments when
+    /// a precomputed `estimatedTokens` value is absent.
+    static func messageTokens(_ message: DesktopMessage) -> Int {
+        if let estimated = message.estimatedTokens {
+            return estimated
+        }
+        let baseTextTokens = textTokens(message.text + message.reasoning)
+        if message.canonicalJSON == nil,
+           message.parts.isEmpty,
+           message.images.isEmpty,
+           message.videos.isEmpty,
+           message.audios.isEmpty {
+            return baseTextTokens
+        }
+        var extraMediaTokens = 0
+        var structuredTextTokens = 0
+        if let canonical = message.canonicalJSON,
+           let data = canonical.data(using: .utf8),
+           let document = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let canonicalParts = document["parts"] as? [[String: Any]] {
+            for part in canonicalParts {
+                let type = (part["type"] as? String ?? "").lowercased()
+                switch type {
+                case "text", "reasoning":
+                    let value = (part["text"] as? String) ?? (part["reasoning"] as? String) ?? ""
+                    structuredTextTokens += textTokens(value)
+                case "image":
+                    extraMediaTokens += imageTokens
+                case "video", "audio":
+                    extraMediaTokens += audioVideoTokens
+                case "file", "document":
+                    extraMediaTokens += 256
+                    if let text = part["text"] as? String, !text.isEmpty {
+                        structuredTextTokens += textTokens(text)
+                    }
+                case "tool", "tool_call", "tool_result":
+                    let input = part["input"] as? String ?? ""
+                    let output = part["output"] as? String ?? ""
+                    structuredTextTokens += textTokens(input + output)
+                default:
+                    extraMediaTokens += 64
+                }
+            }
+            return max(baseTextTokens, structuredTextTokens) + extraMediaTokens
+        }
+        if !message.parts.isEmpty {
+            for part in message.parts {
+                switch part.kind {
+                case .text, .reasoning:
+                    structuredTextTokens += textTokens(part.text ?? "")
+                case .image:
+                    extraMediaTokens += imageTokens
+                case .video, .audio:
+                    extraMediaTokens += audioVideoTokens
+                case .tool:
+                    if let tool = part.tool {
+                        structuredTextTokens += textTokens(tool.input + tool.output)
+                    }
+                }
+            }
+            return max(baseTextTokens, structuredTextTokens) + extraMediaTokens
+        }
+        extraMediaTokens = message.images.count * imageTokens
+            + (message.videos.count + message.audios.count) * audioVideoTokens
+        return baseTextTokens + extraMediaTokens
     }
 
     /// The prompt budget for a model: its window minus the reply headroom it may use. The reserve never
@@ -61,16 +131,17 @@ enum DesktopContextBudget {
         guard var start = userStarts.first, let lastUser = userStarts.last else {
             return Fit(messages: messages, droppedCount: 0)
         }
+        let pinned = messages[..<start]
+        let pinnedTokens = estimate(pinned, extraText: extraText)
         var dropped = 0
         for candidate in userStarts where candidate > start {
-            guard estimate(messages[start...], extraText: extraText) > budget else { break }
+            guard pinnedTokens + estimate(messages[start...]) > budget else { break }
             guard candidate <= lastUser else { break }
             dropped += candidate - start
             start = candidate
         }
         guard dropped > 0 else { return Fit(messages: messages, droppedCount: 0) }
         // Everything before the first user turn is the pinned system block; it is kept verbatim.
-        let pinned = messages[..<userStarts[0]]
         return Fit(messages: Array(pinned) + Array(messages[start...]), droppedCount: dropped)
     }
 

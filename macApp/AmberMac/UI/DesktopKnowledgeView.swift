@@ -6,6 +6,7 @@ struct DesktopKnowledgeView: View {
     @Bindable var store: DesktopKnowledgeStore
     var soulStore: DesktopAgentSoulStore? = nil
     var cloudSelf: DesktopCloudSelfStore? = nil
+    var legacySystemPrompt = ""
     let conversationIDs: Set<UUID>
     let onOpenSource: (UUID, UUID?) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -166,6 +167,7 @@ struct DesktopKnowledgeView: View {
             DesktopAgentSoulEditorView(
                 soulStore: soulStore,
                 cloudSelf: cloudSelf,
+                legacySystemPrompt: legacySystemPrompt,
                 hasUnsavedChanges: $soulEditorUnsaved
             )
         } else {

@@ -207,8 +207,9 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         )
         let botSystem = try XCTUnwrap(botMessages.first(where: { $0.role == .system })?.text)
         XCTAssertTrue(botSystem.contains("只分析银行卡返现与优惠活动"))
-        XCTAssertTrue(botSystem.contains("<host-core-discipline>"))
+        XCTAssertTrue(botSystem.contains("<host-core-discipline"))
         XCTAssertFalse(botSystem.contains("<agent-soul"), "Main persona <agent-soul> must be isolated from specialist bot")
+        XCTAssertFalse(botSystem.contains("<operating-guide>"), "Main Layer 4A <operating-guide> must be isolated from specialist bot")
         XCTAssertFalse(botSystem.contains("朕乃宋太祖"))
         XCTAssertTrue(botMessages.contains(where: { $0.text.contains("用户常住上海，偏好简洁回答") }),
                       "Global Core Memory must be shared with specialist bot")
