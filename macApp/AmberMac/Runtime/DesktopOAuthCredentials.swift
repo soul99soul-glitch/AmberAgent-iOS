@@ -45,4 +45,6 @@ enum IOSCredentialSideTable {
     static func voiceAsrApiKey() -> String {
         "voice.asr.apiKey"
     }
+
+    static let geminiLiveCredentials = "voice.geminiLive.credentials"
 }

@@ -89,6 +89,8 @@ targets:
       - path: ../iosApp/iosApp/Voice/StreamingAudioPlayer.swift
       - path: ../iosApp/iosApp/Voice/VoiceCallState.swift
       - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
+      - path: ../iosApp/iosApp/Voice/GeminiLiveVoiceTransport.swift
+      - path: ../iosApp/iosApp/Voice/GeminiTranscribeLiveASRService.swift
       - path: ../iosApp/iosApp/Voice/TtsEngineProfile.swift
       - path: ../iosApp/iosApp/Voice/VoiceAudioPipeline.swift
       - path: ../iosApp/iosApp/Voice/CodexRealtimeSignalingClient.swift
@@ -228,6 +230,8 @@ targets:
       - path: ../iosApp/iosApp/Voice/StreamingAudioPlayer.swift
       - path: ../iosApp/iosApp/Voice/VoiceCallState.swift
       - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
+      - path: ../iosApp/iosApp/Voice/GeminiLiveVoiceTransport.swift
+      - path: ../iosApp/iosApp/Voice/GeminiTranscribeLiveASRService.swift
       - path: ../iosApp/iosApp/Voice/TtsEngineProfile.swift
       - path: ../iosApp/iosApp/Voice/VoiceAudioPipeline.swift
       - path: ../iosApp/iosApp/Voice/CodexRealtimeSignalingClient.swift

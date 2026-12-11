@@ -170,20 +170,37 @@ enum IOSVoiceCallInterruptMode: String, Codable, CaseIterable, Identifiable, Sen
 /// Speech recognition track during voice calls.
 enum IOSVoiceASRMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case onDevicePreferred = "on_device_preferred"
+    case geminiTranscribeLive = "gemini_transcribe_live"
     case cloudOpenAI = "cloud_openai"
 
     var id: String { rawValue }
 
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? Self.onDevicePreferred.rawValue
+        self = Self(rawValue: raw) ?? .onDevicePreferred
+    }
+
+    static func selectableCases(current: IOSVoiceASRMode) -> [IOSVoiceASRMode] {
+        var cases: [IOSVoiceASRMode] = [.onDevicePreferred, .geminiTranscribeLive]
+        if current == .cloudOpenAI {
+            cases.append(.cloudOpenAI)
+        }
+        return cases
+    }
+
     var title: String {
         switch self {
-        case .onDevicePreferred: "系统实时识别（端侧优先）"
+        case .onDevicePreferred: "系统识别"
+        case .geminiTranscribeLive: "Gemini Transcribe Live 1"
         case .cloudOpenAI: "云端高精度转写（Whisper）"
         }
     }
 
     var detail: String {
         switch self {
-        case .onDevicePreferred: "零费用、零首字延迟，支持实时字幕与离线优先"
+        case .onDevicePreferred: "本机实时识别，默认"
+        case .geminiTranscribeLive: "高精度多语种流式识别"
         case .cloudOpenAI: "停顿切段后上传 /v1/audio/transcriptions，中英混读更准"
         }
     }
@@ -377,6 +394,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
     var cloudAsrLinkedProviderId: String? = nil
     var cloudAsrApiKeyRef: String? = nil
     var showLiveTranscriptInCall: Bool = true
+    var customVocabulary: [String] = []
 
     enum CodingKeys: String, CodingKey {
         case activeTtsProfileId
@@ -393,6 +411,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         case cloudAsrLinkedProviderId
         case cloudAsrApiKeyRef
         case showLiveTranscriptInCall
+        case customVocabulary
     }
 
     init(
@@ -409,7 +428,8 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         cloudAsrModel: String = "whisper-1",
         cloudAsrLinkedProviderId: String? = nil,
         cloudAsrApiKeyRef: String? = nil,
-        showLiveTranscriptInCall: Bool = true
+        showLiveTranscriptInCall: Bool = true,
+        customVocabulary: [String] = []
     ) {
         self.activeTtsProfileId = activeTtsProfileId
         self.systemSpeechSpeed = systemSpeechSpeed
@@ -425,6 +445,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         self.cloudAsrLinkedProviderId = cloudAsrLinkedProviderId
         self.cloudAsrApiKeyRef = cloudAsrApiKeyRef
         self.showLiveTranscriptInCall = showLiveTranscriptInCall
+        self.customVocabulary = customVocabulary
     }
 
     init(from decoder: Decoder) throws {
@@ -443,6 +464,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         cloudAsrLinkedProviderId = try container.decodeIfPresent(String.self, forKey: .cloudAsrLinkedProviderId)
         cloudAsrApiKeyRef = try container.decodeIfPresent(String.self, forKey: .cloudAsrApiKeyRef)
         showLiveTranscriptInCall = try container.decodeIfPresent(Bool.self, forKey: .showLiveTranscriptInCall) ?? true
+        customVocabulary = try container.decodeIfPresent([String].self, forKey: .customVocabulary) ?? []
     }
 }
 

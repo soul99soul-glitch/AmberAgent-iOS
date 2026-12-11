@@ -214,6 +214,7 @@ final class DesktopSettings {
             if !isInitializing { persistVoiceSettings() }
         }
     }
+    var voiceCredentialRevision = 0
     private(set) var auxiliaryModelIDs: [String: UUID]
     private(set) var settingsRecoveryMessage: String?
     private(set) var hasSettingsRecoveryCopy: Bool

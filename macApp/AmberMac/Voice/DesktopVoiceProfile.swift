@@ -8,6 +8,12 @@ typealias DesktopCodexVoiceAuthSlot = IOSCodexVoiceAuthSlot
 typealias DesktopCodexVoiceAccountSummary = IOSCodexVoiceAccountSummary
 typealias DesktopOpenAICompatibleProviderSummary = IOSOpenAICompatibleProviderSummary
 typealias DesktopVoiceSettings = IOSVoiceSettings
+typealias DesktopGeminiLiveConfiguration = IOSGeminiLiveConfiguration
+
+private struct DesktopGeminiLiveCredentials: Codable {
+    let apiKey: String
+    let baseUrl: String
+}
 
 /// Keychain secret store seam for TTS/ASR keys so tests never hit the system Keychain.
 protocol DesktopVoiceSecretStore: Sendable {
@@ -263,6 +269,69 @@ extension DesktopSettings {
                 }
             }
             return "ChatGPT"
+        }
+        return nil
+    }
+
+    func saveGeminiLiveConfiguration(apiKey: String, baseUrl: String = GeminiLiveWireProtocol.defaultApiKeyBaseUrl) throws {
+        let input = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = trimmedBase.isEmpty ? GeminiLiveWireProtocol.defaultApiKeyBaseUrl : trimmedBase
+        guard GeminiLiveWireProtocol.webSocketURL(baseUrl: endpoint, apiKey: "") != nil else {
+            throw GeminiLiveError.invalidEndpoint
+        }
+        let existing = resolvedGeminiLiveConfiguration()
+        let key = input.isEmpty && endpoint == existing?.baseUrl ? (existing?.apiKey ?? "") : input
+        guard !key.isEmpty, !DesktopHistoryRedaction.isPlaceholderCredential(key) else {
+            throw GeminiLiveError.missingConfiguration
+        }
+        let data = try JSONEncoder().encode(DesktopGeminiLiveCredentials(apiKey: key, baseUrl: endpoint))
+        guard voiceSecrets.store(
+            key: IOSCredentialSideTable.geminiLiveCredentials,
+            value: String(decoding: data, as: UTF8.self)
+        ) else {
+            throw GeminiLiveError.credentialSaveFailed
+        }
+        voiceCredentialRevision &+= 1
+    }
+
+    /// Resolves the Gemini API Key & Base URL for Gemini Live / Gemini Transcribe Live 1.
+    /// Priority: dedicated voice Keychain slot -> configured Google Gemini API-key chat provider.
+    func resolvedGeminiLiveConfiguration() -> DesktopGeminiLiveConfiguration? {
+        let _ = voiceCredentialRevision
+        if let raw = voiceSecrets.load(key: IOSCredentialSideTable.geminiLiveCredentials),
+           let credentials = try? JSONDecoder().decode(DesktopGeminiLiveCredentials.self, from: Data(raw.utf8)) {
+            let trimmedKey = credentials.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty, !DesktopHistoryRedaction.isPlaceholderCredential(trimmedKey) {
+                let rawBase = credentials.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                let baseUrl = rawBase.isEmpty ? GeminiLiveWireProtocol.defaultApiKeyBaseUrl : rawBase
+                return DesktopGeminiLiveConfiguration(
+                    providerId: IOSCredentialSideTable.geminiLiveCredentials,
+                    providerName: "Gemini Live",
+                    apiKey: trimmedKey,
+                    baseUrl: baseUrl
+                )
+            }
+        }
+
+        let geminiProviders = providers.filter { $0.kind == .gemini && $0.authMode == .apiKey }
+        let ordered = geminiProviders.sorted { lhs, rhs in
+            if lhs.id == selectedProviderID { return true }
+            if rhs.id == selectedProviderID { return false }
+            return lhs.models.contains(where: \.enabled) && !rhs.models.contains(where: \.enabled)
+        }
+        for provider in ordered {
+            let rawKey = (try? apiKey(for: provider.id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !rawKey.isEmpty, !DesktopHistoryRedaction.isPlaceholderCredential(rawKey) else { continue }
+            let rawBase = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseUrl = rawBase.isEmpty ? GeminiLiveWireProtocol.defaultApiKeyBaseUrl : rawBase
+            let name = provider.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return DesktopGeminiLiveConfiguration(
+                providerId: provider.id.uuidString.lowercased(),
+                providerName: name.isEmpty ? "Google Gemini" : name,
+                apiKey: rawKey,
+                baseUrl: baseUrl
+            )
         }
         return nil
     }

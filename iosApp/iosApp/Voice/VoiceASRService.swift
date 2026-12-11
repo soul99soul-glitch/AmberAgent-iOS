@@ -39,19 +39,44 @@ enum WAVAudioEncoder {
     }
 }
 
-/// Unified ASR interface supporting both Track 1 (Apple `SFSpeechRecognizer` streaming)
-/// and Track 2 (Cloud OpenAI-compatible `/v1/audio/transcriptions`).
+/// Unified ASR interface supporting Apple `SFSpeechRecognizer` streaming,
+/// Gemini Transcribe Live 1 WebSocket streaming, and Cloud OpenAI-compatible `/v1/audio/transcriptions`.
 @MainActor
 protocol VoiceASRServiceProtocol: AnyObject {
     var onPartialTranscript: ((String) -> Void)? { get set }
     var onFinalTranscript: ((String) -> Void)? { get set }
     var onError: ((String) -> Void)? { get set }
+    var onFallbackToSystemRequested: ((String) -> Void)? { get set }
+    var usesPreRollBargeIn: Bool { get }
 
     func startListening(languageCode: String)
     func appendAudioBuffer(_ buffer: AVAudioPCMBuffer)
     func notifySpeechActivity(_ isSpeaking: Bool)
     func commitNow()
     func stopListening()
+    func teardown()
+    func setPushToTalkMode(_ enabled: Bool)
+    func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool)
+    func notifyBargeInDetected()
+}
+
+extension VoiceASRServiceProtocol {
+    var onFallbackToSystemRequested: ((String) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var usesPreRollBargeIn: Bool { false }
+
+    func teardown() {
+        stopListening()
+    }
+
+    func setPushToTalkMode(_ enabled: Bool) {}
+
+    func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool) {}
+
+    func notifyBargeInDetected() {}
 }
 
 // MARK: - Track 1: Apple Native Streaming ASR (On-Device Preferred)

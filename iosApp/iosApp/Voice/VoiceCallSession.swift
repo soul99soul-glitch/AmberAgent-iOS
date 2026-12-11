@@ -504,7 +504,7 @@ private final class VoiceCallTeardownHandle: @unchecked Sendable {
     func teardown() {
         removeAudioInterruptionObserver()
         endReconnectBackgroundTask()
-        asrService?.stopListening()
+        asrService?.teardown()
         asrService = nil
         transport?.stop()
         transport = nil
@@ -856,13 +856,29 @@ final class VoiceCallSession {
             self.executionTargetLabel = "极速 · \(targetSuffix)"
         }
 
-        let requiresSpeechPermission = !resolvedTransport.handlesFullDuplexAudio && asrMode == .onDevicePreferred
+        var effectiveASRMode = asrMode
+        var startupASRFallbackNotice: String? = nil
+        if !resolvedTransport.handlesFullDuplexAudio,
+           effectiveASRMode == .geminiTranscribeLive,
+           customASRFactory == nil {
+            if let config = sharedSettings.resolvedGeminiLiveConfiguration(),
+               GeminiTranscribeWireProtocol.webSocketURL(baseUrl: config.baseUrl, apiKey: config.apiKey) != nil {
+                effectiveASRMode = .geminiTranscribeLive
+            } else {
+                effectiveASRMode = .onDevicePreferred
+                startupASRFallbackNotice = GeminiTranscribeWireProtocol.missingKeyNotice
+            }
+        }
+
+        let requiresSpeechPermission = !resolvedTransport.handlesFullDuplexAudio && effectiveASRMode == .onDevicePreferred
         let perm = await permissionChecker.ensurePermissions(requireSpeechRecognition: requiresSpeechPermission)
         guard callGeneration == generation, phase == .connecting else { return }
         guard perm.granted else {
             activeCallUsesFullDuplexAudio = false
             failInline(
-                message: perm.message ?? "缺少语音通话所需权限",
+                message: startupASRFallbackNotice != nil
+                    ? GeminiTranscribeWireProtocol.systemUnavailableNotice
+                    : (perm.message ?? "缺少语音通话所需权限"),
                 requiresSettings: perm.needsSettings
             )
             return
@@ -931,7 +947,7 @@ final class VoiceCallSession {
         }
 
         // Setup ASR track for cascaded mode.
-        let resolvedASR = makeASRService(mode: asrMode, sharedSettings: sharedSettings)
+        let resolvedASR = makeASRService(mode: effectiveASRMode, sharedSettings: sharedSettings)
         asrService = resolvedASR
         teardownHandle?.asrService = resolvedASR
         wireASRCallbacks()
@@ -959,6 +975,9 @@ final class VoiceCallSession {
         startDurationTimer()
         startInteractionMonitor(generation: generation)
         enterListeningState()
+        if let startupASRFallbackNotice {
+            showTransientFallbackNotice(startupASRFallbackNotice)
+        }
         readyHapticToken &+= 1
         if resumeAudioAfterStart {
             resumeAudioAfterStart = false
@@ -1086,6 +1105,7 @@ final class VoiceCallSession {
             updated.callInterruptMode = mode
             store.voiceSettings = updated
         }
+        asrService?.setPushToTalkMode(mode == .pushToTalk)
         updatePipelineSpeakingGate()
         updateSpeakingASR()
         if phase.acceptsUserSpeech && mode != .pushToTalk && !isMuted {
@@ -1379,6 +1399,7 @@ final class VoiceCallSession {
         asrRestartTask?.cancel()
         detectedBargeIn = false
         resetUserUtterance()
+        asrService?.setPushToTalkMode(interruptMode == .pushToTalk || isPushToTalkActive)
         asrService?.startListening(languageCode: speechLanguageCode)
     }
 
@@ -2505,10 +2526,10 @@ final class VoiceCallSession {
     }
 
     private func updatePipelineSpeakingGate() {
-        audioPipeline.setAgentSpeaking(
-            phase == .speaking || isSpeakingInteractionPrompt,
-            allowAutoBargeIn: allowsAutomaticBargeIn && !isSpeakingInteractionPrompt
-        )
+        let isSpeaking = phase == .speaking || isSpeakingInteractionPrompt
+        let allowAuto = allowsAutomaticBargeIn && !isSpeakingInteractionPrompt
+        audioPipeline.setAgentSpeaking(isSpeaking, allowAutoBargeIn: allowAuto)
+        asrService?.setAgentSpeaking(isSpeaking, allowAutoBargeIn: allowAuto)
     }
 
     private var allowsAutomaticBargeIn: Bool {
@@ -2523,6 +2544,21 @@ final class VoiceCallSession {
         switch mode {
         case .onDevicePreferred:
             return AppleStreamingASRService()
+        case .geminiTranscribeLive:
+            let soulAddressing = AgentSoulStore.shared.userAddressing.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayNickname = sharedSettings.displaySetting.userNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+            let extraTerms = [displayNickname].filter { !$0.isEmpty } + sharedSettings.voiceSettings.customVocabulary
+            let vocabulary = GeminiTranscribeCustomVocabularyBuilder.build(
+                agentDisplayName: agentDisplayName,
+                userNickname: soulAddressing.isEmpty ? displayNickname : soulAddressing,
+                extraTerms: extraTerms
+            )
+            return GeminiTranscribeLiveASRService(
+                configurationProvider: { [weak sharedSettings] in
+                    sharedSettings?.resolvedGeminiLiveConfiguration()
+                },
+                customVocabulary: vocabulary
+            )
         case .cloudOpenAI:
             return CloudWhisperASRService { [weak sharedSettings] in
                 sharedSettings?.resolvedCloudAsrConfiguration() ?? ("https://api.openai.com/v1", nil, "whisper-1")
@@ -2557,6 +2593,10 @@ final class VoiceCallSession {
         audioPipeline.onBargeInDetected = { [weak self] in
             guard let self, self.isSpeakingASRActive else { return }
             self.detectedBargeIn = true
+            if self.asrService?.usesPreRollBargeIn == true {
+                self.asrService?.notifyBargeInDetected()
+                self.interruptAndListen(startASRNatively: false)
+            }
         }
         audioPipeline.onRouteChanged = { [weak self] route in
             guard let self else { return }
@@ -2686,6 +2726,52 @@ final class VoiceCallSession {
                 }
             }
         }
+        asrService?.onFallbackToSystemRequested = { [weak self] notice in
+            guard let self, self.callGeneration == generation, self.isActive else { return }
+            self.handleASRFallbackToSystemRequested(notice: notice, generation: generation)
+        }
+    }
+
+    private func handleASRFallbackToSystemRequested(notice: String, generation: Int) {
+        asrRestartTask?.cancel()
+        asrRestartTask = nil
+        asrService?.teardown()
+        asrService = nil
+        teardownHandle?.asrService = nil
+
+        Task { @MainActor [weak self] in
+            guard let self, self.callGeneration == generation, self.isActive else { return }
+            let perm = await self.permissionChecker.ensurePermissions(requireSpeechRecognition: true)
+            guard self.callGeneration == generation, self.isActive else { return }
+            guard perm.granted else {
+                let shouldAppendSummary = self.turnCount > 0
+                self.cleanupRuntimeState(
+                    appendTimelineSummary: shouldAppendSummary,
+                    durationSeconds: self.elapsedSeconds,
+                    turns: self.turnCount
+                )
+                self.failInline(
+                    message: GeminiTranscribeWireProtocol.systemUnavailableNotice,
+                    requiresSettings: perm.needsSettings
+                )
+                return
+            }
+
+            let fallbackASR = self.customASRFactory?(.onDevicePreferred) ?? AppleStreamingASRService()
+            self.asrService = fallbackASR
+            self.teardownHandle?.asrService = fallbackASR
+            self.wireASRCallbacks()
+            self.showTransientFallbackNotice(notice)
+
+            if !self.isMuted && !self.isAudioSessionInterrupted && !self.isSpeakingInteractionPrompt {
+                if self.phase == .speaking {
+                    self.isSpeakingASRActive = false
+                    self.updateSpeakingASR()
+                } else if self.acceptsCascadedSpeech && (self.interruptMode != .pushToTalk || self.isPushToTalkActive) {
+                    self.startASR()
+                }
+            }
+        }
     }
 
     private func startDurationTimer() {
@@ -2748,7 +2834,7 @@ final class VoiceCallSession {
         realtimeAcknowledgementBuffer = ""
         isPushToTalkActive = false
         callStartedAt = nil
-        asrService?.stopListening()
+        asrService?.teardown()
         asrService = nil
         (transport ?? reconnectingTransport)?.stop()
         transport = nil

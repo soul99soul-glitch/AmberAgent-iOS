@@ -1339,4 +1339,148 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         XCTAssertFalse(spy.isActive)
     }
 
+    // MARK: - Gemini Transcribe Live 1 (macOS Credential Reuse, Permission Gating & Fallback)
+
+    func testDesktopGeminiLiveConfigurationPriorityAndPersistence() throws {
+        let credentials = DesktopMemoryCredentials()
+        let voiceSecrets = DesktopMemoryVoiceSecretStore()
+        let settings = makeSettings(credentials: credentials, voiceSecrets: voiceSecrets)
+
+        XCTAssertNil(settings.resolvedGeminiLiveConfiguration())
+
+        // 1. Falls back to configured Google Gemini API-key chat provider
+        let geminiProvider = DesktopProviderConfiguration(
+            name: "Google Gemini",
+            kind: .gemini,
+            baseURL: "https://generativelanguage.googleapis.com/v1beta",
+            modelID: "gemini-2.5-flash"
+        )
+        let oauthProvider = DesktopProviderConfiguration(
+            name: "Antigravity OAuth",
+            kind: .gemini,
+            baseURL: "https://cloudcode-pa.googleapis.com",
+            models: [DesktopModelConfiguration(modelID: "gemini-2.5-pro")],
+            authMode: .antigravityOAuth
+        )
+        try settings.saveProvider(oauthProvider, apiKey: "oauth-ignored-key")
+        try settings.saveProvider(geminiProvider, apiKey: "chat-gemini-mac-key")
+
+        let fromChat = try XCTUnwrap(settings.resolvedGeminiLiveConfiguration())
+        XCTAssertEqual(fromChat.apiKey, "chat-gemini-mac-key")
+        XCTAssertEqual(fromChat.providerName, "Google Gemini")
+
+        // 2. Dedicated voice Keychain slot takes priority over chat provider
+        try settings.saveGeminiLiveConfiguration(
+            apiKey: "dedicated-mac-voice-key",
+            baseUrl: "https://relay.mac.example.com/v1beta"
+        )
+        let fromVoiceSlot = try XCTUnwrap(settings.resolvedGeminiLiveConfiguration())
+        XCTAssertEqual(fromVoiceSlot.providerId, IOSCredentialSideTable.geminiLiveCredentials)
+        XCTAssertEqual(fromVoiceSlot.apiKey, "dedicated-mac-voice-key")
+        XCTAssertEqual(fromVoiceSlot.baseUrl, "https://relay.mac.example.com/v1beta")
+    }
+
+    func testDesktopVoiceCallSessionGeminiTranscribeFallbackAndPermissionGating() async throws {
+        @MainActor
+        final class RecordingDesktopPermissionChecker: DesktopVoiceCallPermissionChecking {
+            var requestedSpeechRecognition: [Bool] = []
+            var granted = true
+            func ensurePermissions(requireSpeechRecognition: Bool) async -> (granted: Bool, message: String?, needsSettings: Bool) {
+                requestedSpeechRecognition.append(requireSpeechRecognition)
+                return (granted, granted ? nil : "缺少权限", !granted)
+            }
+            func openSystemSettings() {}
+        }
+
+        @MainActor
+        final class FallbackSpyASR: VoiceASRServiceProtocol {
+            var onPartialTranscript: ((String) -> Void)?
+            var onFinalTranscript: ((String) -> Void)?
+            var onError: ((String) -> Void)?
+            var onFallbackToSystemRequested: ((String) -> Void)?
+            var startCount = 0
+            var teardownCount = 0
+            func startListening(languageCode: String) { startCount += 1 }
+            func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {}
+            func notifySpeechActivity(_ isSpeaking: Bool) {}
+            func commitNow() {}
+            func stopListening() {}
+            func teardown() { teardownCount += 1 }
+        }
+
+        let settings = makeSettings()
+        var voicePrefs = settings.voiceSettings
+        voicePrefs.callEngineMode = .cascaded
+        voicePrefs.asrMode = .geminiTranscribeLive
+        settings.voiceSettings = voicePrefs
+
+        let conversation = DesktopConversation(title: "Gemini Transcribe 测试")
+        let workspace = DesktopWorkspace(
+            settings: settings,
+            storage: DesktopMemoryConversationStorage([conversation]),
+            provider: StubTextProvider(),
+            initialConversations: [conversation]
+        )
+
+        // Case 1: Missing Key -> auto-downgrades to system ASR, requests speech permission, shows notice, preserves preference
+        let missingPerm = RecordingDesktopPermissionChecker()
+        let missingSession = DesktopVoiceCallSession(
+            permissionChecker: missingPerm,
+            audioPipeline: StubAudioPipeline(),
+            speechPlayer: DesktopSpeechPlayer(settings: settings, backend: StubSpeechBackend()),
+            transportFactory: { StubCascadedTransport() },
+            sleepPreventer: DesktopNoopSleepPreventer()
+        )
+        await missingSession.startCall(workspace: workspace)
+        XCTAssertEqual(missingSession.phase, .listening)
+        XCTAssertEqual(missingPerm.requestedSpeechRecognition, [true])
+        XCTAssertEqual(missingSession.fallbackNotice, GeminiTranscribeWireProtocol.missingKeyNotice)
+        XCTAssertEqual(settings.voiceSettings.asrMode, .geminiTranscribeLive)
+        missingSession.endCall()
+
+        // Case 2: Valid Key -> skips SFSpeechRecognizer permission, and handles runtime fallback seamlessly
+        try settings.saveGeminiLiveConfiguration(apiKey: "valid-mac-gemini-key")
+        let validPerm = RecordingDesktopPermissionChecker()
+        var createdModes: [IOSVoiceASRMode] = []
+        var createdASRs: [FallbackSpyASR] = []
+        let transport = StubCascadedTransport()
+        let validSession = DesktopVoiceCallSession(
+            permissionChecker: validPerm,
+            audioPipeline: StubAudioPipeline(),
+            speechPlayer: DesktopSpeechPlayer(settings: settings, backend: StubSpeechBackend()),
+            asrFactory: { mode in
+                createdModes.append(mode)
+                let spy = FallbackSpyASR()
+                createdASRs.append(spy)
+                return spy
+            },
+            transportFactory: { transport },
+            sleepPreventer: DesktopNoopSleepPreventer()
+        )
+        await validSession.startCall(workspace: workspace)
+        XCTAssertEqual(validSession.phase, .listening)
+        XCTAssertEqual(validPerm.requestedSpeechRecognition, [false])
+        XCTAssertEqual(createdModes, [.geminiTranscribeLive])
+
+        // Trigger runtime 401 fallback -> tears down Gemini ASR, swaps to system ASR, and processes next turn cleanly
+        createdASRs[0].onFallbackToSystemRequested?(GeminiTranscribeWireProtocol.invalidKeyNotice)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(createdASRs[0].teardownCount, 1)
+        XCTAssertEqual(validPerm.requestedSpeechRecognition, [false, true])
+        XCTAssertEqual(createdModes, [.geminiTranscribeLive, .onDevicePreferred])
+        XCTAssertEqual(validSession.fallbackNotice, GeminiTranscribeWireProtocol.invalidKeyNotice)
+        XCTAssertEqual(createdASRs.count, 2)
+        XCTAssertEqual(createdASRs[1].startCount, 1)
+
+        createdASRs[1].onFinalTranscript?("切回系统识别后的第一句")
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(transport.submittedTexts, ["切回系统识别后的第一句"])
+        validSession.endCall()
+    }
+
+}
+
+private final class DesktopNoopSleepPreventer: DesktopVoiceCallSleepPreventing, @unchecked Sendable {
+    func begin() {}
+    func end() {}
 }

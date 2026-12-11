@@ -14,6 +14,7 @@ struct TTSSettingsView: View {
     @State private var profileDeletionFailed = false
     @State private var showCodexVoiceLoginSheet = false
     @State private var signedInCodexAccount: IOSCodexVoiceAccountSummary?
+    @State private var isEditingInlineGeminiASRKey = false
 
     private var selectedLanguage: IOSAppLanguage {
         IOSAppLanguage(storedValue: appLanguage)
@@ -523,7 +524,12 @@ struct TTSSettingsView: View {
     // MARK: - Group 3: 通话偏好
 
     private var callPreferencesSection: some View {
-        VStack(spacing: 0) {
+        let geminiConfig = sharedSettings.resolvedGeminiLiveConfiguration()
+        let showsTopGeminiKeyField = voiceSettings.callEngineMode == .geminiLive
+        let isGeminiTranscribeSelected = voiceSettings.asrMode == .geminiTranscribeLive
+        let showsInlineGeminiASRKey = isGeminiTranscribeSelected && !showsTopGeminiKeyField && (geminiConfig == nil || isEditingInlineGeminiASRKey)
+
+        return VStack(spacing: 0) {
             AmberSectionLabel(text: "通话偏好")
 
             AmberFormGroup {
@@ -552,19 +558,41 @@ struct TTSSettingsView: View {
                     title: "语音识别",
                     value: voiceSettings.asrMode.shortLabel
                 ) {
-                    ForEach(IOSVoiceASRMode.allCases) { mode in
+                    ForEach(IOSVoiceASRMode.selectableCases(current: voiceSettings.asrMode)) { mode in
                         Button {
                             var updated = voiceSettings
                             updated.asrMode = mode
                             sharedSettings.voiceSettings = updated
+                            if mode != .geminiTranscribeLive {
+                                isEditingInlineGeminiASRKey = false
+                            }
                         } label: {
                             if voiceSettings.asrMode == mode {
                                 Label(mode.shortLabel, systemImage: "checkmark")
                             } else {
                                 Text(mode.shortLabel)
                             }
+                            Text(mode.detail)
                         }
                     }
+                }
+
+                if showsInlineGeminiASRKey {
+                    TTSSettingsDivider()
+                    GeminiLiveConnectionFields(
+                        sharedSettings: sharedSettings,
+                        configuration: geminiConfig,
+                        onEditingChanged: { editing in
+                            isEditingInlineGeminiASRKey = editing
+                        }
+                    )
+                } else if isGeminiTranscribeSelected, let geminiConfig {
+                    Text(geminiKeyReuseHint(for: geminiConfig))
+                        .font(.caption)
+                        .foregroundStyle(AmberTheme.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
                 }
 
                 TTSSettingsDivider()
@@ -593,6 +621,13 @@ struct TTSSettingsView: View {
                 .padding(.vertical, 4)
             }
         }
+    }
+
+    private func geminiKeyReuseHint(for config: IOSGeminiLiveConfiguration) -> String {
+        if config.providerId == IOSCredentialSideTable.geminiLiveCredentials {
+            return "已复用 Gemini API Key"
+        }
+        return "已复用「\(config.providerName)」密钥"
     }
 
     // MARK: - Legacy Saved Records
@@ -647,6 +682,7 @@ struct TTSSettingsView: View {
 
 private struct GeminiLiveConnectionFields: View {
     let sharedSettings: IOSSharedSettingsStore
+    var onEditingChanged: ((Bool) -> Void)? = nil
 
     private enum Field: Hashable { case apiKey, endpoint }
     @FocusState private var focusedField: Field?
@@ -655,9 +691,15 @@ private struct GeminiLiveConnectionFields: View {
     @State private var keyWasEdited = false
     @State private var showsAddress = false
     @State private var saveError: String?
+    @State private var debounceSaveTask: Task<Void, Never>?
 
-    init(sharedSettings: IOSSharedSettingsStore, configuration: IOSGeminiLiveConfiguration?) {
+    init(
+        sharedSettings: IOSSharedSettingsStore,
+        configuration: IOSGeminiLiveConfiguration?,
+        onEditingChanged: ((Bool) -> Void)? = nil
+    ) {
         self.sharedSettings = sharedSettings
+        self.onEditingChanged = onEditingChanged
         _apiKey = State(initialValue: configuration?.apiKey ?? "")
         _baseUrl = State(initialValue: configuration?.baseUrl ?? IOSGeminiConstants.apiKeyDefaultBaseUrl)
     }
@@ -674,6 +716,8 @@ private struct GeminiLiveConnectionFields: View {
                     set: { value in
                         apiKey = value
                         keyWasEdited = true
+                        onEditingChanged?(true)
+                        scheduleDebouncedSave()
                     }
                 ))
                 .keyboardType(.asciiCapable)
@@ -697,7 +741,14 @@ private struct GeminiLiveConnectionFields: View {
 
             DisclosureGroup("高级地址", isExpanded: $showsAddress) {
                 VStack(alignment: .leading, spacing: 6) {
-                    TextField("接口地址", text: $baseUrl)
+                    TextField("接口地址", text: Binding(
+                        get: { baseUrl },
+                        set: { value in
+                            baseUrl = value
+                            onEditingChanged?(true)
+                            scheduleDebouncedSave()
+                        }
+                    ))
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -732,16 +783,37 @@ private struct GeminiLiveConnectionFields: View {
             }
         }
         .onSubmit {
+            debounceSaveTask?.cancel()
             saveIfEdited()
             focusedField = nil
+            onEditingChanged?(false)
         }
         .onChange(of: focusedField) { _, field in
-            if field == nil { saveIfEdited() }
+            if field == nil {
+                debounceSaveTask?.cancel()
+                saveIfEdited()
+                onEditingChanged?(false)
+            } else {
+                onEditingChanged?(true)
+            }
         }
         .onChange(of: showsAddress) { _, expanded in
             if !expanded, focusedField == .endpoint { focusedField = nil }
         }
-        .onDisappear(perform: saveIfEdited)
+        .onDisappear {
+            debounceSaveTask?.cancel()
+            saveIfEdited()
+            onEditingChanged?(false)
+        }
+    }
+
+    private func scheduleDebouncedSave() {
+        debounceSaveTask?.cancel()
+        debounceSaveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            saveIfEdited()
+        }
     }
 
     private func saveIfEdited() {
@@ -750,8 +822,9 @@ private struct GeminiLiveConnectionFields: View {
         let endpoint = baseUrl.nilIfBlank ?? IOSGeminiConstants.apiKeyDefaultBaseUrl
         let input = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard endpoint != savedEndpoint || (keyWasEdited && !input.isEmpty && input != saved?.apiKey) else {
-            apiKey = saved?.apiKey ?? ""
-            keyWasEdited = false
+            if !keyWasEdited {
+                apiKey = saved?.apiKey ?? ""
+            }
             saveError = nil
             return
         }
@@ -1117,6 +1190,7 @@ private extension IOSVoiceASRMode {
     var shortLabel: String {
         switch self {
         case .onDevicePreferred: "系统识别"
+        case .geminiTranscribeLive: "Gemini Transcribe Live 1"
         case .cloudOpenAI: "云端识别"
         }
     }

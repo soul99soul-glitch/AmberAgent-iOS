@@ -65,6 +65,7 @@ enum GeminiLiveServerEvent: Equatable, Sendable {
 // MARK: - Wire Protocol (Strictly Gemini Live v1beta BidiGenerateContent; zero deprecated `media` field)
 
 enum GeminiLiveWireProtocol {
+    static let defaultApiKeyBaseUrl = "https://generativelanguage.googleapis.com/v1beta"
     static let defaultModelId = GeminiLiveModel.standard.rawValue
     static let inputAudioMimeType = "audio/pcm;rate=16000"
     static let inputSampleRate: Double = 16_000
@@ -75,7 +76,7 @@ enum GeminiLiveWireProtocol {
     /// Converts an official or custom proxy Gemini HTTP(S)/WS(S) Base URL into the BidiGenerateContent WebSocket URL.
     static func webSocketURL(baseUrl: String, apiKey: String) -> URL? {
         let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveBase = trimmedBase.isEmpty ? IOSGeminiConstants.apiKeyDefaultBaseUrl : trimmedBase
+        let effectiveBase = trimmedBase.isEmpty ? defaultApiKeyBaseUrl : trimmedBase
         guard var components = URLComponents(string: effectiveBase),
               let scheme = components.scheme?.lowercased(),
               let host = components.host, !host.isEmpty, components.user == nil, components.password == nil else {
@@ -339,7 +340,9 @@ enum GeminiLiveWireProtocol {
            let calls = toolCall["functionCalls"] as? [[String: Any]] {
             let parsedCalls: [GeminiLiveFunctionCall] = calls.compactMap { raw in
                 guard let name = raw["name"] as? String, !name.isEmpty,
-                      let id = (raw["id"] as? String)?.nilIfBlank else { return nil }
+                      let rawId = (raw["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawId.isEmpty else { return nil }
+                let id = rawId
                 let args = raw["args"] as? [String: Any] ?? [:]
                 let task = (args["task"] as? String)
                     ?? (args["prompt"] as? String)
@@ -394,10 +397,13 @@ final class URLSessionGeminiLiveWebSocketClient: NSObject, GeminiLiveWebSocketTr
     private var task: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var isClosed = false
+    private var redactedApiKey: String?
 
     func connect(url: URL, headers: [String: String]) async throws {
         close()
         isClosed = false
+        redactedApiKey = headers["x-goog-api-key"]
+            ?? URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name.lowercased() == "key" })?.value
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
@@ -439,6 +445,7 @@ final class URLSessionGeminiLiveWebSocketClient: NSObject, GeminiLiveWebSocketTr
         task = nil
         session?.invalidateAndCancel()
         session = nil
+        redactedApiKey = nil
     }
 
     private func receiveLoop(task: URLSessionWebSocketTask) async {
@@ -459,13 +466,22 @@ final class URLSessionGeminiLiveWebSocketClient: NSObject, GeminiLiveWebSocketTr
             } catch {
                 guard !isClosed, self.task === task else { return }
                 let closeCode = task.closeCode
+                let httpStatus = (task.response as? HTTPURLResponse)?.statusCode
                 let reasonData = task.closeReason
                 let reasonText = reasonData.flatMap { String(data: $0, encoding: .utf8) }?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                let recoverable = closeCode != .policyViolation && !Self.isAuthError(error)
-                let detail = (reasonText?.isEmpty == false)
-                    ? reasonText!
-                    : error.localizedDescription
+                let unrecoverableHTTP = httpStatus.map { [400, 401, 403, 404].contains($0) } ?? false
+                let recoverable = closeCode != .policyViolation && !unrecoverableHTTP && !Self.isAuthError(error)
+                var parts: [String] = []
+                if let httpStatus, httpStatus >= 400 {
+                    parts.append("HTTP \(httpStatus)")
+                }
+                if closeCode != .invalid, closeCode != .normalClosure {
+                    parts.append("WS \(closeCode.rawValue)")
+                }
+                let rawDetail = (reasonText?.isEmpty == false) ? reasonText! : error.localizedDescription
+                parts.append(rawDetail)
+                let detail = Self.redactSecrets(in: parts.joined(separator: " · "), apiKey: redactedApiKey)
                 isClosed = true
                 onClosed?(detail, recoverable)
                 return
@@ -476,6 +492,18 @@ final class URLSessionGeminiLiveWebSocketClient: NSObject, GeminiLiveWebSocketTr
     private static func isAuthError(_ error: Error) -> Bool {
         let text = error.localizedDescription.lowercased()
         return text.contains("401") || text.contains("403") || text.contains("api key")
+    }
+
+    private static func redactSecrets(in text: String, apiKey: String?) -> String {
+        var sanitized = text
+        if let apiKey, !apiKey.isEmpty {
+            sanitized = sanitized.replacingOccurrences(of: apiKey, with: "••••")
+        }
+        if let regex = try? NSRegularExpression(pattern: #"([?&]key=)[^&\s]+"#, options: .caseInsensitive) {
+            let range = NSRange(sanitized.startIndex..., in: sanitized)
+            sanitized = regex.stringByReplacingMatches(in: sanitized, range: range, withTemplate: "$1••••")
+        }
+        return sanitized
     }
 }
 
