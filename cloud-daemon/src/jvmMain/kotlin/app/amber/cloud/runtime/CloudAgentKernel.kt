@@ -1,6 +1,7 @@
 package app.amber.cloud.runtime
 
 import app.amber.ai.core.MessageRole
+import app.amber.core.settings.PromptRendererVersion
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
@@ -315,6 +316,7 @@ class CloudAgentKernel(
         zoneIdProvider = { timezone },
         clockMs = clockMs,
         attachmentParts = dialogueAttachmentContent::forWorker,
+        rendererVersionProvider = ::promptRendererVersion,
     )
     val router: CloudRouter
     private val routerIngress by lazy { CloudRouterIngress(this) }
@@ -710,15 +712,12 @@ class CloudAgentKernel(
                 contextMessages = { input -> routerIngress.contextMessages(input) },
                 zoneIdProvider = { timezone },
                 clockMs = clockMs,
-                connectedDevicesProvider = {
-                    val devices = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
-                    gatewayState.deviceToolMailbox.renderConnectedDevicesTail(devices)
-                },
                 isHubIsolated = { convId -> supertagStore.conversationHub(convId) != null },
                 mailQuoteSource = { receipt, destination ->
                     if (destination != (configurationManager?.snapshot()?.model ?: modelClient).mailDestination) null
                     else gatewayState.deviceToolMailbox.authorizedMailQuoteSource(receipt, destination)
                 },
+                rendererVersionProvider = ::promptRendererVersion,
             )
         }
         // Wire gateway decision callbacks into the kernel (V2 Worker approvals must precede V1)
@@ -735,6 +734,14 @@ class CloudAgentKernel(
         // Defect #2: Cold-start recovery wipes any leftover ephemeral secrets
         vault.wipeAllPendingToolArgs()
     }
+
+    @Volatile
+    var promptRendererVersionOverride: app.amber.core.settings.PromptRendererVersion? = null
+
+    fun promptRendererVersion(): app.amber.core.settings.PromptRendererVersion =
+        promptRendererVersionOverride
+            ?: configurationManager?.promptRendererVersion()
+            ?: app.amber.core.settings.SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION
 
     private suspend fun logicalConversationMemoryMode(id: String): ConversationMemoryMode? {
         val stored = runCatching { Uuid.parse(id) }.getOrNull()?.let { conversationStorage.loadConversation(it) }
@@ -1321,14 +1328,21 @@ class CloudAgentKernel(
             contextWindowTokens = contextWindowTokens,
         )
 
-        val recalledMemories = if (existing.memoryMode != ConversationMemoryMode.ENABLED) emptyList() else if (message.scope == ConversationScope.DIRECT && message.senderRole == SenderRole.OWNER) {
-            memoryStore.recallForPrompt(message.text, agentId = memoryAgentId, memoryPolicy = profile?.memoryPolicy ?: AgentMemoryPolicy.SHARED_WITH_GLOBAL)
+        val isSpecialist = profile != null && profile.id != MAIN_AGENT_ID
+        val promptMemoryPolicy = if (isSpecialist) AgentMemoryPolicy.HUB_ISOLATED
+            else profile?.memoryPolicy ?: AgentMemoryPolicy.SHARED_WITH_GLOBAL
+        val rendererVersion = promptRendererVersion()
+        val recalledMemories = if (existing.memoryMode != ConversationMemoryMode.ENABLED) emptyList() else if (isSpecialist || (message.scope == ConversationScope.DIRECT && message.senderRole == SenderRole.OWNER)) {
+            memoryStore.recallForPrompt(
+                message.text, agentId = memoryAgentId, memoryPolicy = promptMemoryPolicy,
+                stableCoreForPrompt = rendererVersion == PromptRendererVersion.V2,
+            )
         } else {
             // In group chats, shield CORE personal memories from non-owner prompts
             memoryStore.recallForPrompt(message.text).filter { it.scope != MemoryScope.CORE }
         }
 
-        val activeRules = if ((profile?.memoryPolicy ?: AgentMemoryPolicy.SHARED_WITH_GLOBAL) == AgentMemoryPolicy.HUB_ISOLATED) {
+        val activeRules = if (promptMemoryPolicy == AgentMemoryPolicy.HUB_ISOLATED) {
             emptyList()
         } else {
             proceduralRuleStore.selectActiveForInjection(
@@ -1344,20 +1358,6 @@ class CloudAgentKernel(
             )
         } else null
 
-        // Defect #7: Prepare request messages with pinned SYSTEM message and dynamic memory on tail
-        val preparedMessages = contextManager.prepareRequestMessages(
-            systemPrompt = soulStore.renderDirectSystemPrompt(
-                memoryPolicy = profile?.memoryPolicy ?: AgentMemoryPolicy.SHARED_WITH_GLOBAL,
-                extraInstructions = profile?.instructions.orEmpty(),
-                activeRules = activeRules,
-            ),
-            memories = recalledMemories,
-            conversationId = convId.toString(),
-            historyMessages = currentMessages,
-            tokenBudget = contextWindowTokens,
-            devicePresenceSummary = devicePresenceSummary,
-        )
-
         val executionScope = if (message.senderRole == SenderRole.OWNER && (profile == null || profile.id == MAIN_AGENT_ID)) {
             ExecutionScope.MAIN_AGENT
         } else {
@@ -1369,6 +1369,23 @@ class CloudAgentKernel(
             CloudPrincipal.ExternalCaller(message.channel.wireName, message.senderId)
         }
         val availableTools = toolRegistry.declaredTools(executionScope, turnPrincipal).filter { profile == null || it.name in agentRegistry.effectiveTools(profile) }
+
+        // Defect #7 & full window budget: authoritative current-turn SYSTEM prefix + tool schemas + Layer 5 dynamic envelope.
+        val preparedMessages = contextManager.prepareRequestMessages(
+            systemPrompt = soulStore.renderDirectSystemPrompt(
+                memoryPolicy = promptMemoryPolicy,
+                extraInstructions = profile?.instructions.orEmpty(),
+                activeRules = activeRules,
+                rendererVersion = rendererVersion,
+            ),
+            memories = recalledMemories,
+            conversationId = convId.toString(),
+            historyMessages = currentMessages,
+            tokenBudget = contextWindowTokens,
+            devicePresenceSummary = devicePresenceSummary,
+            tools = availableTools,
+            rendererVersion = rendererVersion,
+        )
         val assistantReply = modelClient.generateReply(preparedMessages, availableTools)
 
         val toolCalls = assistantReply.getTools()

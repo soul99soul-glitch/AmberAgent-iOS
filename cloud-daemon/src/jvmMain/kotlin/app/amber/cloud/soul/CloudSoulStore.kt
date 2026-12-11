@@ -6,6 +6,8 @@ import app.amber.cloud.rules.ProceduralRuleRecord
 import app.amber.cloud.runtime.CloudMemoryStore
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.security.PlaceholderCredentialException
+import app.amber.core.settings.PromptRendererVersion
+import app.amber.core.settings.SoulPromptV2Catalog
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -263,29 +265,97 @@ class CloudSoulStore(
     fun renderRouterSystemPrompt(
         routerInstructions: String,
         activeRules: List<ProceduralRuleRecord> = emptyList(),
-    ): String = AuthorityPromptAssembler.assembleSystemPrompt(
-        hostDisciplinePrompt = IMMUTABLE_HOST_DISCIPLINE_PROMPT,
-        activeRules = activeRules,
-        soulBlock = renderRolePersonaBlock(AgentMemoryPolicy.SHARED_WITH_GLOBAL),
-        extraBlocks = listOf(ROUTER_SOUL_TOOL_GUIDANCE, routerInstructions),
-    )
+        rendererVersion: PromptRendererVersion = SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION,
+        memoryPolicy: AgentMemoryPolicy = AgentMemoryPolicy.SHARED_WITH_GLOBAL,
+    ): String {
+        val isolatedRules = if (memoryPolicy == AgentMemoryPolicy.HUB_ISOLATED) emptyList() else activeRules
+        val extraBlocks = if (memoryPolicy == AgentMemoryPolicy.HUB_ISOLATED) listOf(routerInstructions)
+            else listOf(ROUTER_SOUL_TOOL_GUIDANCE, routerInstructions)
+        return when (rendererVersion) {
+            PromptRendererVersion.V1 -> AuthorityPromptAssembler.assembleSystemPrompt(
+                hostDisciplinePrompt = IMMUTABLE_HOST_DISCIPLINE_PROMPT,
+                activeRules = isolatedRules,
+                soulBlock = renderRolePersonaBlock(memoryPolicy, rendererVersion = PromptRendererVersion.V1),
+                extraBlocks = extraBlocks,
+            )
+            PromptRendererVersion.V2 -> AuthorityPromptAssembler.assembleSystemPromptV2(
+                hostDisciplinePrompt = V2_CLOUD_HOST_DISCIPLINE_PROMPT,
+                activeRules = isolatedRules,
+                soulBlock = renderRolePersonaBlock(memoryPolicy, rendererVersion = PromptRendererVersion.V2),
+                extraBlocks = extraBlocks,
+            )
+        }
+    }
 
     fun renderDirectSystemPrompt(
         memoryPolicy: AgentMemoryPolicy = AgentMemoryPolicy.SHARED_WITH_GLOBAL,
         extraInstructions: String = "",
         activeRules: List<ProceduralRuleRecord> = emptyList(),
-    ): String = AuthorityPromptAssembler.assembleSystemPrompt(
-        hostDisciplinePrompt = IMMUTABLE_HOST_DISCIPLINE_PROMPT,
-        activeRules = if (memoryPolicy == AgentMemoryPolicy.HUB_ISOLATED) emptyList() else activeRules,
-        soulBlock = renderRolePersonaBlock(memoryPolicy),
-        extraBlocks = listOfNotNull(extraInstructions.takeIf { it.isNotBlank() }),
-    )
+        rendererVersion: PromptRendererVersion = SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION,
+    ): String {
+        // Isolation ALWAYS precedes prompt assembly.
+        val isolatedRules = if (memoryPolicy == AgentMemoryPolicy.HUB_ISOLATED) emptyList() else activeRules
+        return when (rendererVersion) {
+            PromptRendererVersion.V1 -> AuthorityPromptAssembler.assembleSystemPrompt(
+                hostDisciplinePrompt = IMMUTABLE_HOST_DISCIPLINE_PROMPT,
+                activeRules = isolatedRules,
+                soulBlock = renderRolePersonaBlock(memoryPolicy, rendererVersion = PromptRendererVersion.V1),
+                extraBlocks = listOfNotNull(extraInstructions.takeIf { it.isNotBlank() }),
+            )
+            PromptRendererVersion.V2 -> AuthorityPromptAssembler.assembleSystemPromptV2(
+                hostDisciplinePrompt = V2_CLOUD_HOST_DISCIPLINE_PROMPT,
+                activeRules = isolatedRules,
+                soulBlock = renderRolePersonaBlock(memoryPolicy, rendererVersion = PromptRendererVersion.V2),
+                extraBlocks = listOfNotNull(extraInstructions.takeIf { it.isNotBlank() }),
+            )
+        }
+    }
 
-    fun renderRolePersonaBlock(memoryPolicy: AgentMemoryPolicy = AgentMemoryPolicy.SHARED_WITH_GLOBAL): String {
+    fun renderRolePersonaBlock(
+        memoryPolicy: AgentMemoryPolicy = AgentMemoryPolicy.SHARED_WITH_GLOBAL,
+        rendererVersion: PromptRendererVersion = SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION,
+    ): String {
         if (memoryPolicy == AgentMemoryPolicy.HUB_ISOLATED) {
             return "你是受管独立记忆智能体，保持简洁、可靠、实事求是。"
         }
         val state = cached
+        if (rendererVersion == PromptRendererVersion.V2) {
+            val isEffectiveDefault = state.isDefault || (
+                state.displayName == DEFAULT_DISPLAY_NAME &&
+                    state.tagline.isBlank() &&
+                    state.userAddressing.isBlank() &&
+                    SoulPromptV2Catalog.isFactoryDefaultOrBlankSoul(state.soulMarkdown)
+                )
+            return if (isEffectiveDefault) {
+                val base = SoulPromptV2Catalog.renderDefaultPersonaSoulV2(
+                    displayName = state.displayName.ifBlank { DEFAULT_DISPLAY_NAME },
+                    revision = state.revision.toString(),
+                ).trim()
+                if (state.userAddressing.isNotBlank()) {
+                    base.replace(
+                        "</agent-soul>",
+                        "- 对用户的称呼：${state.userAddressing}\n</agent-soul>",
+                    )
+                } else {
+                    base
+                }
+            } else {
+                buildString {
+                    append("<agent-soul is_default=\"false\" revision=\"").append(state.revision).append("\">\n")
+                    append("- 名字/自称：").append(state.displayName).append('\n')
+                    if (state.userAddressing.isNotBlank()) {
+                        append("- 对用户的称呼：").append(state.userAddressing).append('\n')
+                    }
+                    if (state.tagline.isNotBlank()) {
+                        append("- 一句话签名：").append(state.tagline).append('\n')
+                    }
+                    if (state.soulMarkdown.isNotBlank()) {
+                        append(state.soulMarkdown).append('\n')
+                    }
+                    append("</agent-soul>")
+                }
+            }
+        }
         return if (state.isDefault) {
             buildString {
                 append("<agent-soul is_default=\"true\" revision=\"").append(state.revision).append("\">\n")
@@ -327,7 +397,7 @@ class CloudSoulStore(
         val defaultMirror = renderMirrorMarkdown(SoulStateDto()).trim()
         val initial = if (
             legacyText.isNotEmpty() &&
-            legacyText != CloudMemoryStore.DEFAULT_SOUL_MARKDOWN.trim() &&
+            !SoulPromptV2Catalog.isFrozenFactoryDefaultSoul(legacyText) &&
             legacyText != defaultMirror
         ) {
             SoulStateDto(
@@ -448,6 +518,12 @@ class CloudSoulStore(
 - 审批与沙箱边界：遵守工具域隔离；高风险操作必须等待主人在已配对且已解锁的原生 App 前台核对批准。
 </host-core-discipline>
 """
+
+        val V2_CLOUD_HOST_DISCIPLINE_PROMPT: String =
+            SoulPromptV2Catalog.HOST_CORE_DISCIPLINE.trim().replace(
+                "</host-core-discipline>",
+                "6. 云端前台审批边界：高风险操作必须等待主人在已配对且已解锁的原生 App 前台核对批准；未知工具默认按 L3 收紧。\n</host-core-discipline>",
+            )
 
         const val ROUTER_SOUL_TOOL_GUIDANCE = """
 形象人设自更新规则：

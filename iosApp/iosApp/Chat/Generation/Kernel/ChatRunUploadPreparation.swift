@@ -75,10 +75,16 @@ final class ChatRunUploadPreparation {
             ?? bindings.messagesByInjectingRuntimeContext(messages)
         if let roundtripPrompt = crossDeviceRoundtripSystemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
            !roundtripPrompt.isEmpty {
-            result = [PromptTranscript.shared.sectionMessage(
+            let section = PromptTranscript.shared.sectionMessage(
                 name: "crossDeviceRoundtrip",
                 text: roundtripPrompt
-            )] + result
+            )
+            if IOSPromptRendererSettings.currentVersion() == .v2 {
+                let insertIdx = result.firstIndex { $0.role != MessageRole.system } ?? result.endIndex
+                result.insert(section, at: insertIdx)
+            } else {
+                result = [section] + result
+            }
         }
         guard let conversationId else { return result }
         let continuity = if crossDeviceRoundtripSystemPrompt != nil {
@@ -88,9 +94,16 @@ final class ChatRunUploadPreparation {
         }
         guard let continuity else { return result }
         let isCompacted = IOSContextCompactionCoordinator.shared.hasCompletedCompaction(conversationId: conversationId)
+        let continuityBlock = continuity.renderSystemContextBlock(compact: isCompacted)
+        if IOSPromptRendererSettings.currentVersion() == .v2 {
+            return ChatRuntimeContextBuilder.foldingDynamicEnvelope(
+                into: result,
+                sections: [continuityBlock]
+            )
+        }
         return [PromptTranscript.shared.sectionMessage(
             name: "crossDeviceContinuity",
-            text: continuity.renderSystemContextBlock(compact: isCompacted)
+            text: continuityBlock
         )] + result
     }
 

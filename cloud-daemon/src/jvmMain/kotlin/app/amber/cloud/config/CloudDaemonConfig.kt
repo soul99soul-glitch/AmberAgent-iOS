@@ -21,6 +21,8 @@ import app.amber.cloud.proactive.QuietHoursConfig
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.security.EnvelopeCredentialVault
 import app.amber.cloud.security.PlaceholderCredentialException
+import app.amber.core.settings.PromptRendererVersion
+import app.amber.core.settings.SoulPromptV2Catalog
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import kotlinx.serialization.Serializable
@@ -72,6 +74,7 @@ data class CloudDaemonConfig(
     val hmsProjectId: String = "",
     val hmsCategory: String = HmsConfig.DEFAULT_CATEGORY,
     val timezone: String = DEFAULT_TIMEZONE,
+    val promptRendererVersion: PromptRendererVersion = SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION,
 ) {
     fun resolveZoneId(): ZoneId = parseZoneIdOrDefault(timezone)
 

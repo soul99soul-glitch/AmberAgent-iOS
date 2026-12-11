@@ -18,6 +18,23 @@ import kotlinx.serialization.json.jsonPrimitive
 
 const val PROMPT_SECTION_METADATA = "amber_prompt_section"
 const val PROCEDURAL_RULES_SECTION = "proceduralRules"
+const val HOST_CORE_DISCIPLINE_SECTION = "hostCoreDiscipline"
+const val PROMPT_TRANSCRIPT_EPOCH_V1 = 1
+const val PROMPT_TRANSCRIPT_EPOCH_V2 = 2
+val DEPRECATED_V1_PROMPT_SECTIONS: Set<String> = setOf(
+    "soul",
+    "staticRiskTable",
+    "conversationalProgress",
+    "memory",
+    "pairedCloudDigest",
+    "recentEpisodes",
+    "crossDeviceContinuity",
+)
+private val LIVE_ONLY_SECTIONS = setOf(
+    PROCEDURAL_RULES_SECTION, "coreMemory", "agentSoul", "soul", "system", "memory",
+    "pairedCloudDigest", "recentEpisodes", "crossDeviceContinuity", "scheduledWake", "taskUi",
+    "delegation", "voiceBoundary", "chatMedia", "shortcutAuthoring", "workspace", "voiceCall",
+)
 private const val PROMPT_EVENT_METADATA = "amber_prompt_transition_v1"
 
 /** Only declarations cross the persistence boundary; executable closures never do. */
@@ -31,6 +48,7 @@ data class PromptTranscriptEvent(
     val toolsAdded: List<PromptToolDeclaration> = emptyList(),
     val toolsRemoved: List<String> = emptyList(),
     val sectionMetadata: Map<String, JsonObject> = emptyMap(),
+    val epoch: Int = PROMPT_TRANSCRIPT_EPOCH_V1,
 )
 
 data class PromptTranscriptRequest(val messages: List<UIMessage>, val pendingEvent: PromptTranscriptEvent?)
@@ -138,35 +156,49 @@ object PromptTranscript {
             state.tools.clear()
             declarations(tools).forEach { state.tools[it.name] = it }
         }
+        val desiredEpoch = desired.epoch
         val conversation = preparedMessages.filter { it.role != MessageRole.SYSTEM }
         val canonical = canonicalMessages.filter { it.role != MessageRole.SYSTEM }
         val retainedIds = conversation.mapTo(mutableSetOf()) { it.id }
         val firstRetained = canonical.indexOfFirst { it.id in retainedIds }.let { if (it < 0) canonical.size else it }
-        val earlier = canonical.take(firstRetained).mapNotNull(::event)
+        val events = canonical.mapIndexedNotNull { index, item -> event(item)?.let { Triple(index, item.id, it) } }
+        val currentEvents = events.drop(events.indexOfLast { (_, _, update) -> update.epoch != desiredEpoch } + 1)
+        val earlier = currentEvents.takeWhile { (index) -> index < firstRetained }.map { it.third }
+        val retainedEvents = currentEvents.asSequence().filter { (_, id) -> id in retainedIds }
+            .associate { (_, id, update) -> id to update }
+
         val before = replay(earlier)
-        val retainedEvents = canonical.drop(firstRetained).filter { it.id in retainedIds }
-            .mapNotNull { message -> event(message)?.let { message.id to it } }.toMap()
         val firstInitial = conversation.firstOrNull { retainedEvents[it.id]?.initial == true }
         val baseline = before ?: firstInitial?.let { replay(listOf(retainedEvents.getValue(it.id))) }
 
-        // Old sessions, imported partial transcripts, or a new branch without a baseline start
-        // a new cache epoch. Never pretend a delta is a complete prompt.
-        if (baseline == null) {
+        // Old sessions, imported partial transcripts, renderer epoch transitions, or a new branch
+        // without a baseline start a new cache epoch. Never pretend a delta is a complete prompt.
+        if (baseline == null || baseline.epoch != desiredEpoch) {
             val initial = desired.checkpoint()
             return PromptTranscriptRequest(listOf(message(initial)) + conversation, initial)
         }
         val state = baseline.copyState()
         val output = mutableListOf<UIMessage>()
         fun appendHistoricalEvent(event: PromptTranscriptEvent) {
-            // Revocation applies to the entire outgoing request, including replayed system messages.
-            val previous = event.sections[PROCEDURAL_RULES_SECTION]
-            if (previous == null || previous == desired.sections[PROCEDURAL_RULES_SECTION]) {
+            var filteredSections = event.sections
+            var filteredMeta = event.sectionMetadata
+            if (desiredEpoch >= PROMPT_TRANSCRIPT_EPOCH_V2) {
+                filteredSections = filteredSections.filterKeys { it !in DEPRECATED_V1_PROMPT_SECTIONS }
+                filteredMeta = filteredMeta.filterKeys { it !in DEPRECATED_V1_PROMPT_SECTIONS }
+            }
+            // Revoked memory, persona, rules and modules must not reappear in the wire history.
+            val staleSections = filteredSections.keys.filter { key ->
+                key in LIVE_ONLY_SECTIONS && (filteredSections[key] != desired.sections[key] ||
+                    filteredMeta[key] != desired.metadata[key])
+            }
+            filteredSections = filteredSections - staleSections
+            filteredMeta = filteredMeta - staleSections
+            if (filteredSections == event.sections && filteredMeta == event.sectionMetadata) {
                 output += message(event)
                 return
             }
-            val remaining = event.sections - PROCEDURAL_RULES_SECTION
-            if (event.initial || remaining.isNotEmpty() || event.toolsAdded.isNotEmpty() || event.toolsRemoved.isNotEmpty()) {
-                output += message(event.copy(sections = remaining, sectionMetadata = event.sectionMetadata - PROCEDURAL_RULES_SECTION))
+            if (event.initial || filteredSections.isNotEmpty() || event.toolsAdded.isNotEmpty() || event.toolsRemoved.isNotEmpty()) {
+                output += message(event.copy(sections = filteredSections, sectionMetadata = filteredMeta))
             }
         }
         appendHistoricalEvent(baseline.checkpoint())
@@ -246,7 +278,6 @@ object PromptTranscript {
         val system = messages.filter { it.role == MessageRole.SYSTEM }
         // Handoff input may already contain transitions. Ordinary fresh fragments (including
         // a guard instruction prepended before the checkpoint) override their named sections.
-        val state = replay(system.mapNotNull(::event)) ?: State()
         val sections = linkedMapOf<String, MutableList<String>>()
         val metadata = linkedMapOf<String, JsonObject>()
         system.filter { event(it) == null }.forEach { message ->
@@ -262,6 +293,18 @@ object PromptTranscript {
                 }
             }
         }
+        val state = when {
+            HOST_CORE_DISCIPLINE_SECTION in sections -> State(epoch = PROMPT_TRANSCRIPT_EPOCH_V2)
+            "staticRiskTable" in sections -> State()
+            else -> replay(system.mapNotNull(::event)) ?: State()
+        }
+        if (state.epoch == PROMPT_TRANSCRIPT_EPOCH_V2) {
+            DEPRECATED_V1_PROMPT_SECTIONS.forEach { deprecated ->
+                state.sections.remove(deprecated)
+                state.metadata.remove(deprecated)
+                sections.remove(deprecated)
+            }
+        }
         sections.forEach { (name, text) ->
             state.sections[name] = text.joinToString("\n\n")
             state.metadata[name] = metadata.getValue(name)
@@ -272,7 +315,7 @@ object PromptTranscript {
     private fun replay(events: List<PromptTranscriptEvent>): State? {
         var state: State? = null
         events.forEach { event ->
-            if (event.initial) state = State()
+            if (event.initial) state = State(epoch = event.epoch)
             state?.apply(event)
         }
         return state
@@ -282,9 +325,11 @@ object PromptTranscript {
         val sections: LinkedHashMap<String, String> = linkedMapOf(),
         val tools: LinkedHashMap<String, PromptToolDeclaration> = linkedMapOf(),
         val metadata: LinkedHashMap<String, JsonObject> = linkedMapOf(),
+        var epoch: Int = PROMPT_TRANSCRIPT_EPOCH_V1,
     ) {
-        fun copyState() = State(LinkedHashMap(sections), LinkedHashMap(tools), LinkedHashMap(metadata))
+        fun copyState() = State(LinkedHashMap(sections), LinkedHashMap(tools), LinkedHashMap(metadata), epoch)
         fun apply(event: PromptTranscriptEvent) {
+            epoch = event.epoch
             event.sections.forEach { (key, value) ->
                 if (value == null) {
                     sections.remove(key)
@@ -297,7 +342,13 @@ object PromptTranscript {
             event.toolsRemoved.forEach(tools::remove)
             event.toolsAdded.forEach { tools[it.name] = it }
         }
-        fun checkpoint() = PromptTranscriptEvent(true, sections, tools.values.toList(), sectionMetadata = metadata)
+        fun checkpoint() = PromptTranscriptEvent(
+            initial = true,
+            sections = LinkedHashMap(sections),
+            toolsAdded = tools.values.toList(),
+            sectionMetadata = LinkedHashMap(metadata),
+            epoch = epoch,
+        )
         fun diff(next: State): PromptTranscriptEvent? {
             val changed = linkedMapOf<String, String?>()
             sections.keys.filter { it !in next.sections }.forEach { changed[it] = null }
@@ -307,8 +358,13 @@ object PromptTranscript {
             val added = next.tools.values.filter { tools[it.name] != it }
             val removed = tools.values.filter { next.tools[it.name] != it }.map { it.name }
             return if (changed.isEmpty() && added.isEmpty() && removed.isEmpty()) null
-            else PromptTranscriptEvent(sections = changed, toolsAdded = added, toolsRemoved = removed,
-                sectionMetadata = next.metadata.filterKeys { it in changed })
+            else PromptTranscriptEvent(
+                sections = changed,
+                toolsAdded = added,
+                toolsRemoved = removed,
+                sectionMetadata = next.metadata.filterKeys { it in changed },
+                epoch = next.epoch,
+            )
         }
     }
 

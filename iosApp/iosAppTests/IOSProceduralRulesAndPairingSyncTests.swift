@@ -281,14 +281,33 @@ struct IOSProceduralRulesAndPairingSyncTests {
             memoryRecallOverride: recallOverride
         )
         let combinedSystem = injected.first(where: { $0.role == MessageRole.system })?.toText() ?? ""
-        let t1 = try #require(combinedSystem.range(of: IOSAuthorityPromptAssembler.staticRiskTableTag))
+        let t1 = try #require(combinedSystem.range(of: "<host-core-discipline authority=\"1\" immutable=\"true\">"))
         let t2 = try #require(combinedSystem.range(of: IOSAuthorityPromptAssembler.confirmedRulesTag))
-        let t3 = try #require(combinedSystem.range(of: "<agents_md>"))
-        let t4 = try #require(combinedSystem.range(of: "<memory-context>"))
+        let t3 = try #require(combinedSystem.range(of: "<agent-soul"))
         #expect(t1.lowerBound < t2.lowerBound)
         #expect(t2.lowerBound < t3.lowerBound)
-        #expect(t3.lowerBound < t4.lowerBound)
+        let lastUserText = injected.last(where: { $0.role == MessageRole.user })?.toText() ?? ""
+        #expect(lastUserText.contains("<memory-context>"))
+        #expect(!combinedSystem.contains("<memory-context>"))
         #expect(ruleStore.activeRules.first?.hitCount == 1)
+
+        // Explicit V1 rollback preserves the legacy 4-tier system block ordering.
+        var v1Builder = builder
+        v1Builder.promptRendererVersion = .v1
+        v1Builder.recordRuleHits = false
+        let injectedV1 = v1Builder.injectingRuntimeContext(
+            into: [UIMessage.companion.user(prompt: "帮我检查一下今天的 PR")],
+            coalesceSystemMessages: true,
+            memoryRecallOverride: recallOverride
+        )
+        let combinedSystemV1 = injectedV1.first(where: { $0.role == MessageRole.system })?.toText() ?? ""
+        let v1t1 = try #require(combinedSystemV1.range(of: IOSAuthorityPromptAssembler.staticRiskTableTag))
+        let v1t2 = try #require(combinedSystemV1.range(of: IOSAuthorityPromptAssembler.confirmedRulesTag))
+        let v1t3 = try #require(combinedSystemV1.range(of: "<agents_md>"))
+        let v1t4 = try #require(combinedSystemV1.range(of: "<memory-context>"))
+        #expect(v1t1.lowerBound < v1t2.lowerBound)
+        #expect(v1t2.lowerBound < v1t3.lowerBound)
+        #expect(v1t3.lowerBound < v1t4.lowerBound)
 
         let isolatedID = UUID().uuidString
         let hub = AmberHubItem(title: "Isolated", memoryPolicy: .hubIsolated, conversationIds: [isolatedID])

@@ -79,12 +79,16 @@ class TurnPrivacyState(privateSource: Boolean = false, val mailDestination: Stri
 }
 
 /**
- * Ephemerally appends `<connected-devices>...</connected-devices>` to the last [MessageRole.USER] message
+ * Ephemerally attaches `<connected-devices>...</connected-devices>` to the last [MessageRole.USER] message
  * without touching any [MessageRole.SYSTEM] prefix or mutating stored history.
+ *
+ * In V2, prepends as a leading text part BEFORE the user's original text/attachments.
  */
 fun appendConnectedDevicesToLastUserMessage(
     messages: List<UIMessage>,
     connectedDevicesBlock: String?,
+    rendererVersion: app.amber.core.settings.PromptRendererVersion =
+        app.amber.core.settings.SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION,
 ): List<UIMessage> {
     val block = connectedDevicesBlock?.trim()?.takeIf { it.isNotEmpty() } ?: return messages
     val lastUserIdx = messages.indexOfLast { it.role == MessageRole.USER }
@@ -94,9 +98,20 @@ fun appendConnectedDevicesToLastUserMessage(
         return messages
     }
     return messages.toMutableList().apply {
-        this[lastUserIdx] = target.copy(
-            parts = target.parts + UIMessagePart.Text("\n\n$block"),
-        )
+        this[lastUserIdx] = if (rendererVersion == app.amber.core.settings.PromptRendererVersion.V2) {
+            val part = UIMessagePart.Text(
+                text = "$block\n\n",
+                metadata = JsonObject(
+                    mapOf(
+                        app.amber.core.settings.SoulPromptV2Catalog.DYNAMIC_ENVELOPE_METADATA_KEY to
+                            JsonPrimitive(app.amber.core.settings.SoulPromptV2Catalog.DYNAMIC_ENVELOPE_METADATA_VALUE),
+                    )
+                ),
+            )
+            target.copy(parts = listOf(part) + target.parts)
+        } else {
+            target.copy(parts = target.parts + UIMessagePart.Text("\n\n$block"))
+        }
     }
 }
 

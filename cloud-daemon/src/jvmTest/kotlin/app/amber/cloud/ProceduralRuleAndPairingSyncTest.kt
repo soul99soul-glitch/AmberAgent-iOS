@@ -277,15 +277,15 @@ class ProceduralRuleAndPairingSyncTest {
 
             val msgs = capturedMessages.last()
             val systemPrompt = msgs.first().toText()
-            val idxRisk = systemPrompt.indexOf("<static-risk-table authority=\"1\"")
+            val idxLayer1 = systemPrompt.indexOf("<host-core-discipline authority=\"1\" immutable=\"true\">")
             val idxRules = systemPrompt.indexOf("<confirmed-procedural-rules authority=\"2\">")
             val idxSoul = systemPrompt.indexOf("<agent-soul")
-            val idxCoreEpisode = systemPrompt.indexOf("<core-memory>")
+            val idxCoreEpisode = systemPrompt.indexOf("<core-memory")
 
-            assertTrue(idxRisk >= 0, "缺少 Layer 1 静态风险表")
-            assertTrue(idxRules > idxRisk, "Layer 2 确认规则必须排在 Layer 1 静态风险表之后")
+            assertTrue(idxLayer1 >= 0, "缺少 Layer 1 宿主守则与风险分层")
+            assertTrue(idxRules > idxLayer1, "Layer 2 确认规则必须排在 Layer 1 之后")
             assertTrue(idxSoul > idxRules, "Layer 3 C-SOUL-V1 必须排在 Layer 2 确认规则之后")
-            assertTrue(idxCoreEpisode > idxSoul, "Layer 4 Episode 核心记忆必须排在 Layer 3 C-SOUL-V1 之后")
+            assertTrue(idxCoreEpisode > idxSoul, "Layer 4 核心记忆资料槽必须排在 Layer 3 C-SOUL-V1 之后")
 
             val lastUserPrompt = msgs.last().toText()
             assertContains(lastUserPrompt, "<memory-context>")

@@ -85,6 +85,8 @@ class CloudConfigurationManager internal constructor(
     }
     fun snapshot(): RuntimeConfigurationSnapshot = active.get()
 
+    fun promptRendererVersion(): app.amber.core.settings.PromptRendererVersion = bootstrap.promptRendererVersion
+
     @Synchronized fun view(device: PairedDevice): ConfigurationView {
         requireManagementDevice(device)
         fun configured(name: String) = ConfiguredCredential(!keys[KEY_NAMES.getValue(name)].isNullOrBlank())

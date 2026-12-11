@@ -118,13 +118,15 @@ class CloudCurrentTimeInjectionTest {
             assertEquals("昨晚好，准备睡了", firstReq[1].toText())
             assertEquals("昨晚好，准备睡了", secondReq[1].toText())
 
-            // 3. Final USER message carries both <memory-context> and accurate <current-time>
+            // 3. Final USER message carries both <memory-context> and accurate <current-time> BEFORE original user text (V2 Layer 5)
             val firstLast = firstReq.last().toText()
             val secondLast = secondReq.last().toText()
             assertTrue(firstLast.contains("<memory-context>"))
-            assertTrue(firstLast.endsWith("<current-time>2026-11-28 23:55 +08:00 (Asia/Shanghai, Saturday)</current-time>"))
+            assertTrue(firstLast.contains("<current-time>2026-11-28 23:55 +08:00 (Asia/Shanghai, Saturday)</current-time>"))
+            assertTrue(firstLast.endsWith("早安，现在几点啦？"), "V2 Layer 5 keeps original user prompt at the tail")
             assertTrue(secondLast.contains("<memory-context>"))
-            assertTrue(secondLast.endsWith("<current-time>2026-11-29 10:34 +08:00 (Asia/Shanghai, Sunday)</current-time>"))
+            assertTrue(secondLast.contains("<current-time>2026-11-29 10:34 +08:00 (Asia/Shanghai, Sunday)</current-time>"))
+            assertTrue(secondLast.endsWith("早安，现在几点啦？"))
 
             // 4. Input history objects are never mutated
             assertTrue(history.none { it.toText().contains("<current-time>") })
@@ -150,9 +152,10 @@ class CloudCurrentTimeInjectionTest {
             )
             assertEquals("sys", req.first().toText())
             assertTrue(
-                req.last().toText().endsWith("<current-time>2026-11-28 21:34 -05:00 (America/New_York, Saturday)</current-time>"),
+                req.last().toText().contains("<current-time>2026-11-28 21:34 -05:00 (America/New_York, Saturday)</current-time>"),
                 "got: ${req.last().toText()}",
             )
+            assertTrue(req.last().toText().endsWith("what time is it?"))
         } finally {
             dir.deleteRecursively()
         }
@@ -207,9 +210,10 @@ class CloudCurrentTimeInjectionTest {
             assertEquals(req1.first().toText(), req2.first().toText(), "Worker SYSTEM prompt must remain byte-identical")
             assertFalse(req1.first().toText().contains("<current-time>"))
             assertEquals(anchor.toText(), req1[1].toText(), "anchor stays untouched when a newer USER event exists")
-            assertTrue(req1.last().toText().endsWith("<current-time>2026-11-29 00:55 +09:00 (Asia/Tokyo, Sunday)</current-time>"))
-            assertTrue(reqNoMgr.last().toText().endsWith("<current-time>2026-11-29 00:55 +09:00 (Asia/Tokyo, Sunday)</current-time>"))
-            assertTrue(req2.last().toText().endsWith("<current-time>2026-11-29 11:34 +09:00 (Asia/Tokyo, Sunday)</current-time>"))
+            assertTrue(req1.last().toText().contains("<current-time>2026-11-29 00:55 +09:00 (Asia/Tokyo, Sunday)</current-time>"))
+            assertTrue(req1.last().toText().endsWith("【任务事件 steer】继续核查"))
+            assertTrue(reqNoMgr.last().toText().contains("<current-time>2026-11-29 00:55 +09:00 (Asia/Tokyo, Sunday)</current-time>"))
+            assertTrue(req2.last().toText().contains("<current-time>2026-11-29 11:34 +09:00 (Asia/Tokyo, Sunday)</current-time>"))
             assertTrue(historyWithEvent.none { it.toText().contains("<current-time>") })
 
             // 2. No USER message in history -> graceful no-op
@@ -299,11 +303,12 @@ class CloudCurrentTimeInjectionTest {
             val routerReq = routerRequests.single()
             assertFalse(routerReq.first().toText().contains("<current-time>"))
             assertEquals(1, routerReq.count { it.toText().contains("<current-time>") })
-            assertTrue(routerReq.last().toText().endsWith(expectedTag))
+            assertTrue(routerReq.last().toText().contains(expectedTag))
+            assertTrue(routerReq.last().toText().endsWith("早安，帮我看看今天日程"))
 
             val feedbackReq = feedbackRequests.single()
             assertFalse(feedbackReq.first().toText().contains("<current-time>"))
-            assertTrue(feedbackReq.last().toText().endsWith(expectedTag))
+            assertTrue(feedbackReq.last().toText().contains(expectedTag))
 
             // Persisted primary conversation stays clean
             val stored = kernel.conversationStorage.loadConversation(app.amber.cloud.channel.PRIMARY_CONVERSATION_ID)!!
@@ -356,7 +361,8 @@ class CloudCurrentTimeInjectionTest {
             assertEquals("router-sys", activeReq.first().toText())
             assertEquals("上一轮问题", activeReq[1].toText(), "earlier cached USER turn must not be modified")
             assertEquals(1, activeReq.count { it.toText().contains("<current-time>") })
-            assertTrue(activeReq.last().toText().endsWith(expectedTag))
+            assertTrue(activeReq.last().toText().contains(expectedTag))
+            assertTrue(activeReq.last().toText().endsWith("还有进展吗"))
 
             // Direct Agent handleInbound also injects <current-time> via prepareRequestMessages without mutating storage
             val directReqs = CopyOnWriteArrayList<List<UIMessage>>()
@@ -387,7 +393,8 @@ class CloudCurrentTimeInjectionTest {
                 )
                 val directReq = directReqs.first()
                 assertFalse(directReq.first().toText().contains("<current-time>"))
-                assertTrue(directReq.last().toText().endsWith("<current-time>2026-11-29 02:34 +00:00 (UTC, Sunday)</current-time>"))
+                assertTrue(directReq.last().toText().contains("<current-time>2026-11-29 02:34 +00:00 (UTC, Sunday)</current-time>"))
+                assertTrue(directReq.last().toText().endsWith("现在几点"))
             } finally {
                 directKernel.router.awaitIdle(includeWorkers = true)
                 directKernel.nativeDialogue.closeAndJoin()

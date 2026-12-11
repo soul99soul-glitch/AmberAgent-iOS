@@ -295,6 +295,7 @@ final class AgentSoulStore {
     private(set) var syncedGatewayId: String?
     private(set) var originGatewayId: String?
     private(set) var conflictBackup: AgentSoulDraft?
+    private(set) var wasExplicitlyResetToDefault: Bool
 
     var syncedRevision: Int64 { lastSyncedRevision }
 
@@ -338,6 +339,7 @@ final class AgentSoulStore {
         static let gatewaySyncStates = "app.amber.ios.agentSoul.gatewaySyncStates"
         static let conflictBackup = "app.amber.ios.agentSoul.conflictBackup"
         static let rejectedSeedGateway = "app.amber.ios.agentSoul.rejectedSeedGateway"
+        static let wasExplicitlyResetToDefault = "app.amber.ios.agentSoul.wasExplicitlyResetToDefault"
     }
 
     /// - Parameters:
@@ -409,13 +411,7 @@ final class AgentSoulStore {
         } else {
             self.snapshots = []
         }
-        // 首次启动：把已存在的 soul markdown 认作当前正文，避免主页显示空。
-        if self.soulPrompt.isEmpty,
-           let legacy = settingsStore?.snapshot.agentRuntime.agentSoulMarkdown
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !legacy.isEmpty {
-            self.soulPrompt = legacy
-        }
+        self.wasExplicitlyResetToDefault = userDefaults.bool(forKey: Keys.wasExplicitlyResetToDefault)
     }
 
     nonisolated static func resolvedAvatarPreset(for presetId: String) -> AmberPersonaPreset {
@@ -528,6 +524,7 @@ final class AgentSoulStore {
         soulPrompt = soul
         userAddressing = addressingValue
         avatarPresetId = presetValue
+        wasExplicitlyResetToDefault = false
         updatedAtMs = Self.nowMs()
         source = newSource
         originGatewayId = syncedGatewayId ?? originGatewayId
@@ -570,6 +567,7 @@ final class AgentSoulStore {
         soulPrompt = snapshot.soulPrompt
         userAddressing = snapshot.userAddressing
         avatarPresetId = snapshot.avatarPresetId
+        wasExplicitlyResetToDefault = false
         updatedAtMs = Self.nowMs()
         source = .manual
         originGatewayId = syncedGatewayId ?? originGatewayId
@@ -584,22 +582,30 @@ final class AgentSoulStore {
     /// 恢复默认 Amber：清空称呼/签名/设定/对用户称呼/预设头像，并保留一次可回退的快照。
     @discardableResult
     func resetToDefault() -> Bool {
-        guard !isDefault else { return false }
-        pushSnapshot(summary: "恢复默认前自动保存")
+        guard !isDefault || !wasExplicitlyResetToDefault else { return false }
+        let wasAlreadyDefault = isDefault
+        if !wasAlreadyDefault {
+            pushSnapshot(summary: "恢复默认前自动保存")
+        }
         let previousPreset = avatarPresetId
         displayName = Self.defaultDisplayName
         tagline = ""
         soulPrompt = ""
         userAddressing = ""
         avatarPresetId = ""
+        wasExplicitlyResetToDefault = true
         updatedAtMs = Self.nowMs()
         source = .manual
         originGatewayId = syncedGatewayId ?? originGatewayId
-        markPendingPushIfPaired(source: "ios_ui")
+        if !wasAlreadyDefault {
+            markPendingPushIfPaired(source: "ios_ui")
+        }
         persist()
-        publishSystemPrompt()
+        if !wasAlreadyDefault { publishSystemPrompt() }
         applyAvatarPresetToUI(previous: previousPreset, next: "")
-        localMutationHandler?(self, "ios_ui")
+        if !wasAlreadyDefault {
+            localMutationHandler?(self, "ios_ui")
+        }
         return true
     }
 
@@ -643,6 +649,7 @@ final class AgentSoulStore {
         soulPrompt = backup.soulPrompt
         userAddressing = backup.userAddressing
         avatarPresetId = backup.avatarPresetId
+        wasExplicitlyResetToDefault = false
         updatedAtMs = Self.nowMs()
         source = .manual
         originGatewayId = syncedGatewayId ?? originGatewayId
@@ -880,12 +887,18 @@ final class AgentSoulStore {
         if soulPrompt != resolvedSoul { soulPrompt = resolvedSoul }
         if userAddressing != resolvedAddressing { userAddressing = resolvedAddressing }
         if avatarPresetId != resolvedAvatarPresetId { avatarPresetId = resolvedAvatarPresetId }
+        let previousReset = wasExplicitlyResetToDefault
+        if !remote.isDefault {
+            wasExplicitlyResetToDefault = false
+        } else if remote.revision > 0, remote.source != "default" {
+            wasExplicitlyResetToDefault = true
+        }
         let resolvedUpdatedAtMs = remote.updatedAtMs > 0 ? remote.updatedAtMs : Self.nowMs()
         if contentChanged || (remote.updatedAtMs > 0 && updatedAtMs != remote.updatedAtMs) {
             updatedAtMs = resolvedUpdatedAtMs
         }
         if source != resolvedSource { source = resolvedSource }
-        var metadataChanged = false
+        var metadataChanged = previousReset != wasExplicitlyResetToDefault
         if clearPending && (pendingPush || pendingPushSource != nil) {
             pendingPush = false
             pendingPushSource = nil
@@ -1036,6 +1049,7 @@ final class AgentSoulStore {
         if let data = try? JSONEncoder().encode(snapshots) {
             defaults.set(data, forKey: Keys.snapshots)
         }
+        defaults.set(wasExplicitlyResetToDefault, forKey: Keys.wasExplicitlyResetToDefault)
     }
 
     private func publishSystemPrompt() {

@@ -29,11 +29,13 @@ object AuthorityPromptAssembler {
     }
 
     fun renderConfirmedRulesBlock(rules: List<ProceduralRuleRecord>): String {
-        val activeOnly = rules.filter { it.status == ProceduralRuleStatus.ACTIVE }
+        val activeOnly = rules
+            .filter { it.status == ProceduralRuleStatus.ACTIVE }
+            .sortedBy { it.id }
         if (activeOnly.isEmpty()) return ""
         return buildString {
             append("<confirmed-procedural-rules authority=\"2\">\n")
-            append("以下为用户显式确认生效的执行规则（优先级低于 <static-risk-table>，不得放宽 L1–L3 风险审批；高于 C-SOUL-V1 风格与 Episode 召回）：\n")
+            append("以下为用户显式确认生效的执行规则（优先级低于 Layer 1 宿主守则与风险表，不得放宽 L1–L3 风险审批；高于 C-SOUL-V1 风格与 Episode 召回）：\n")
             activeOnly.forEach { rule ->
                 val title = promptText(rule.title)
                 val instruction = promptText(rule.instruction)
@@ -58,7 +60,7 @@ object AuthorityPromptAssembler {
         append("\n\n")
         append(renderStaticRiskTableBlock())
 
-        // Tier 2: User-confirmed active procedural rules (strictly status == ACTIVE)
+        // Tier 2: User-confirmed active procedural rules (strictly status == ACTIVE, id-sorted)
         val rulesBlock = renderConfirmedRulesBlock(activeRules)
         if (rulesBlock.isNotEmpty()) {
             append("\n\n")
@@ -70,6 +72,39 @@ object AuthorityPromptAssembler {
         append(soulBlock.trim())
 
         // Additional runtime instructions (router/worker instructions)
+        for (extra in extraBlocks) {
+            val trimmed = extra.trim()
+            if (trimmed.isNotEmpty()) {
+                append("\n\n")
+                append(trimmed)
+            }
+        }
+    }
+
+    /**
+     * V2 system prompt assembly:
+     * - Layer 1: Unified `<host-core-discipline authority="1" immutable="true">` (already carries L1–L3 risk tiering)
+     * - Layer 2: User-confirmed active procedural rules (strictly `ACTIVE` only, deterministically sorted by `id`)
+     * - Layer 3: Pure `<agent-soul>` (or isolated persona for `HUB_ISOLATED`)
+     * - Extra blocks: Cloud Router `dispatch_work` protocol / Worker instructions (never overwritten by device Layer 4A)
+     */
+    fun assembleSystemPromptV2(
+        hostDisciplinePrompt: String,
+        activeRules: List<ProceduralRuleRecord>,
+        soulBlock: String,
+        extraBlocks: List<String> = emptyList(),
+    ): String = buildString {
+        append(hostDisciplinePrompt.trim())
+
+        val rulesBlock = renderConfirmedRulesBlock(activeRules)
+        if (rulesBlock.isNotEmpty()) {
+            append("\n\n")
+            append(rulesBlock)
+        }
+
+        append("\n\n")
+        append(soulBlock.trim())
+
         for (extra in extraBlocks) {
             val trimmed = extra.trim()
             if (trimmed.isNotEmpty()) {

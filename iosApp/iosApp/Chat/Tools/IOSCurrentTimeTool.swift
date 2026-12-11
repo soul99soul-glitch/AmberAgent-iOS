@@ -128,8 +128,18 @@ enum IOSCurrentTimeContextInjector {
             return messages
         }
         let target = messages[targetIndex]
-        if let firstText = target.parts.first as? UIMessagePart.Text,
-           IosToolOutputJsonBridge.shared.metadataString(part: firstText, key: metadataKey) == "1" {
+        let alreadyHasCurrentTime = target.parts.contains { part in
+            guard let textPart = part as? UIMessagePart.Text else { return false }
+            if IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: metadataKey) == "1" {
+                return true
+            }
+            return IosToolOutputJsonBridge.shared.metadataString(
+                part: textPart,
+                key: SoulPromptV2Catalog.shared.DYNAMIC_ENVELOPE_METADATA_KEY
+            ) == SoulPromptV2Catalog.shared.DYNAMIC_ENVELOPE_METADATA_VALUE
+                && textPart.text.contains("<current_time>")
+        }
+        if alreadyHasCurrentTime {
             return messages
         }
         let timeTagPart = IosToolOutputJsonBridge.shared.mergeTextMetadata(

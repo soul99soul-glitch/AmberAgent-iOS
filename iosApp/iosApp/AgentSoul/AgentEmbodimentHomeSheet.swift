@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+@preconcurrency import Shared
 
 // MARK: - Arquiel Design v2.5 · Agent 形象人设视觉令牌（自适应暖纸与深浅色主题）
 
@@ -725,7 +726,9 @@ struct AgentEmbodimentHomeSheet: View {
         let hasDefaultInSnapshots = soul.snapshots.contains {
             $0.displayName == AgentSoulStore.defaultDisplayName && $0.soulPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        let showDefaultFallbackRow = !soul.isDefault && !hasDefaultInSnapshots
+        let hasLocalLegacySoul = !soul.wasExplicitlyResetToDefault
+            && !SoulPromptV2Catalog.shared.isFactoryDefaultOrBlankSoul(value: sharedSettings.agentRuntime.agentSoulMarkdown)
+        let showDefaultFallbackRow = hasLocalLegacySoul || (!soul.isDefault && !hasDefaultInSnapshots)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack {

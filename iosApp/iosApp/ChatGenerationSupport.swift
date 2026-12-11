@@ -222,10 +222,18 @@ struct IOSGenerativeUiRequestPlan {
 }
 
 enum IOSIntelligentUIRequestPolicy {
+    private static func currentRequestText(_ user: UIMessage) -> String {
+        ChatRuntimeContextBuilder.realUserText(of: user).replacingOccurrences(
+            of: #"(?s)```.*?(?:```|\z)|~~~.*?(?:~~~|\z)|`[^`]*`"#,
+            with: "",
+            options: .regularExpression
+        )
+    }
+
     static func prefersNativeUI(in messages: [UIMessage], expectsSlides: Bool) -> Bool {
         guard let user = messages.last(where: { $0.role == .user }) else { return false }
         let parts = user.parts.compactMap { $0 as? UIMessagePart.Text }
-        let text = parts.map(\.text).joined(separator: "\n")
+        let text = currentRequestText(user)
         // Production receipts carry a frozen goal and inputs, not a new media request.
         if parts.contains(where: {
             IosToolOutputJsonBridge.shared.metadataString(part: $0, key: IOSIntelligentUISubmission.metadataKey) != nil
@@ -237,7 +245,16 @@ enum IOSIntelligentUIRequestPolicy {
         guard text.range(of: artifact, options: .regularExpression) == nil else { return false }
         let refusal = #"(?i)(不要|不用|不需要|无需|别用|不使用)(使用|用)?\s*(智能\s*ui|intelligent\s*ui|task-ui)|(without|no|don't\s+use|do\s+not\s+use)\s+(intelligent\s*ui|task-ui)"#
         guard text.range(of: refusal, options: .regularExpression) == nil else { return false }
-        return text.range(of: #"(?i)智能\s*ui|intelligent\s*ui|task-ui"#, options: .regularExpression) != nil
+        return text.range(of: #"(?i)(?:使用|用|生成|制作|use|create|build)\s*(?:an?\s+)?(?:智能\s*ui|intelligent\s*ui|task-ui)"#,
+                          options: .regularExpression) != nil
+    }
+
+    static func wantsAdaptiveGuidance(in messages: [UIMessage]) -> Bool {
+        guard let user = messages.last(where: { $0.role == .user }) else { return false }
+        return currentRequestText(user).range(
+            of: #"让我(?:选择|填写)|帮我(?:练习|记忆)|翻卡|做选择题|(?i:let me (?:choose|fill in)|quiz me|flashcards)"#,
+            options: .regularExpression
+        ) != nil
     }
 
     static func prompt(
@@ -280,12 +297,18 @@ enum IOSGenerativeUiRequestPolicy {
             messages: messages,
             hasImageGenTool: hasImageGenTool
         )
-        let prompt = [basePrompt, routePrompt, taskPrompt]
+        let prompt = [basePrompt, routePrompt]
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n")
+        var parts: [UIMessagePart] = prompt.isEmpty ? [] : [UIMessagePart.Text(text: prompt, metadata: nil)]
+        if !taskPrompt.isEmpty,
+           IOSPromptRendererSettings.currentVersion() == .v1 || prefersNativeUI
+            || IOSIntelligentUIRequestPolicy.wantsAdaptiveGuidance(in: messages) {
+            parts += PromptTranscript.shared.sectionMessage(name: "taskUi", text: taskPrompt).parts
+        }
         return IOSGenerativeUiRequestPlan(
             params: params,
-            uploadMessages: prompt.isEmpty ? messages : [systemMessage(prompt)] + messages,
+            uploadMessages: parts.isEmpty ? messages : [systemMessage(parts: parts)] + messages,
             requirement: prefersNativeUI ? .none : IOSGenerativeUiRequirement(sharedRequirement)
         )
     }
@@ -449,10 +472,14 @@ enum IOSGenerativeUiRequestPolicy {
     }
 
     fileprivate static func systemMessage(_ prompt: String) -> UIMessage {
+        systemMessage(parts: [UIMessagePart.Text(text: prompt, metadata: nil)])
+    }
+
+    private static func systemMessage(parts: [UIMessagePart]) -> UIMessage {
         UIMessage(
             id: KotlinUuid.companion.random(),
             role: MessageRole.system,
-            parts: [UIMessagePart.Text(text: prompt, metadata: nil)],
+            parts: parts,
             annotations: [],
             createdAt: chatNowLocalDateTime(),
             finishedAt: nil,

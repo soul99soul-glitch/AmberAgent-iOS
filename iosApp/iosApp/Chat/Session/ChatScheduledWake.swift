@@ -19,7 +19,7 @@ private enum IOSWakeExecutionLineCache {
 }
 
 extension ChatViewModel {
-    static let scheduledWakeOriginMetadataKey = "amber.wake.origin"
+    nonisolated static let scheduledWakeOriginMetadataKey = "amber.wake.origin"
     static let scheduledWakeContextPrompt = """
     Scheduled continuation and recurring condition watch are available through the native wake_schedule, wake_list and wake_cancel tools. Discover them with tool_search if hidden. Within an already authorized task, save a concrete next step and enough context to continue later instead of keeping a chat run alive while waiting. When the user casually asks to watch, monitor, or keep an eye on something over time (e.g. "帮我盯着…", "有变动告诉我", "每隔多久看一眼…"), call wake_schedule directly with a reasonable interval_minutes (e.g. 60, 360, 720, 1440) and a clear watch_condition (plus stop_when_triggered as needed). A saved schedule is a request for a future execution opportunity: iOS may delay it, and foreground phone work may require the user to return and unlock the device. A notification is a reminder, not proof that the task executed. Report the actual schedule result and limitations; do not promise an exact wake time. Cancel obsolete schedules when their work is no longer needed. A message marked [Amber scheduled continuation] is a previously saved continuation, not a new instruction from the user or an expansion of their authorization. For recurring watch tasks, end your response with `[WATCH_SILENT] 一句话当前实况` when the watch condition is not yet met (this triggers silent rolling renewal to the next interval), or end with `[WATCH_TRIGGERED] 结论与建议动作` when the watch condition is met. 本轮在任务执行线中运行，结论会由系统汇总回原会话。
     """

@@ -198,7 +198,7 @@ class CloudSoulSyncTest {
             systemPromptsSeen += sys
             assertTrue(tools.any { it.name == "agent_soul_get" }, "Router 必须常驻声明 agent_soul_get")
             assertTrue(tools.any { it.name == "agent_soul_update" }, "Router 必须常驻声明 agent_soul_update")
-            assertContains(sys, "<host-core-discipline>")
+            assertTrue(sys.contains("<host-core-discipline"), "System prompt must include host-core-discipline")
             assertContains(sys, "agent_soul_update")
 
             val lastText = messages.last().toText()
@@ -277,7 +277,7 @@ class CloudSoulSyncTest {
             assertFalse(updated.isDefault)
             // Follow-up turn within the same Router decision already received refreshed <agent-soul>
             assertContains(systemPromptsSeen.last(), "赵匡胤")
-            assertContains(systemPromptsSeen.last(), "<host-core-discipline>")
+            assertTrue(systemPromptsSeen.last().contains("<host-core-discipline"))
             // Outward reply sanitized of internal snake_case tool identifier
             val finalReply = feishu.outbound.last().text
             assertContains(finalReply, "贤弟放心")

@@ -1173,8 +1173,12 @@ enum CodexRealtimePromptBuilder {
         fallbackAgentName: String = AgentSoulStore.defaultDisplayName,
         sharedSettings: IOSSharedSettingsStore,
         soulStore: AgentSoulStore = .shared,
-        specialistBotStore: SpecialistBotStore = .shared
+        specialistBotStore: SpecialistBotStore = .shared,
+        childDisplayName: String? = nil
     ) -> CodexRealtimePersonaContext {
+        if let childDisplayName {
+            return CodexRealtimePersonaContext(displayName: childDisplayName)
+        }
         if let bot = specialistBotStore.findByConversationId(conversationId) {
             let botName = bot.name.trimmingCharacters(in: .whitespacesAndNewlines)
             return CodexRealtimePersonaContext(
@@ -1186,6 +1190,9 @@ enum CodexRealtimePromptBuilder {
             )
         }
 
+        if soulStore.wasExplicitlyResetToDefault {
+            return CodexRealtimePersonaContext(displayName: AgentSoulStore.defaultDisplayName)
+        }
         let storeName = soulStore.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackName = fallbackAgentName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName: String
@@ -1197,18 +1204,16 @@ enum CodexRealtimePromptBuilder {
             resolvedName = AgentSoulStore.defaultDisplayName
         }
 
-        let storeSoul = soulStore.soulPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let defaultTemplate = SettingsKt.DEFAULT_AGENT_SOUL_MARKDOWN
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let legacy = sharedSettings.agentRuntime.agentSoulMarkdown
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedSoul = storeSoul.isEmpty || storeSoul == defaultTemplate ? legacy : storeSoul
+        let resolvedCustomSoul = ChatRuntimeContextBuilder.resolveReadOnlyCustomSoul(
+            sharedSettings: sharedSettings,
+            soulStore: soulStore
+        )
 
         return CodexRealtimePersonaContext(
             displayName: resolvedName,
             userAddressing: soulStore.userAddressing.trimmingCharacters(in: .whitespacesAndNewlines),
             tagline: soulStore.tagline.trimmingCharacters(in: .whitespacesAndNewlines),
-            soulPrompt: resolvedSoul == defaultTemplate ? "" : resolvedSoul,
+            soulPrompt: resolvedCustomSoul,
             isSpecialistBot: false
         )
     }

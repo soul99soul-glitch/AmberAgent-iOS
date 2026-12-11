@@ -6,6 +6,7 @@ import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.cloud.agents.AgentMemoryPolicy
+import app.amber.cloud.agents.MAIN_AGENT_ID
 import app.amber.cloud.runtime.CloudModelClient
 import app.amber.cloud.runtime.CloudToolRegistry
 import app.amber.cloud.runtime.ExecutionScope
@@ -13,6 +14,8 @@ import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.agents.AgentProfile
 import app.amber.cloud.config.CloudDaemonConfig
 import app.amber.cloud.gateway.CloudGatewayState
+import app.amber.cloud.rules.AuthorityPromptAssembler
+import app.amber.cloud.rules.ProceduralRuleStore
 import app.amber.cloud.runtime.CloudContextManager
 import app.amber.cloud.runtime.CloudMemoryStore
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
@@ -24,6 +27,8 @@ import app.amber.cloud.runtime.estimateCurrentTimeTokens
 import app.amber.cloud.runtime.formatCurrentTimeTag
 import app.amber.cloud.runtime.hasCurrentTimeTag
 import app.amber.cloud.soul.CloudSoulStore
+import app.amber.core.settings.PromptRendererVersion
+import app.amber.core.settings.SoulPromptV2Catalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -44,6 +49,18 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlin.uuid.Uuid
 
+internal fun routerBatchContext(input: RouterTurnInput): String = buildString {
+    if (input.activeTasks.isNotEmpty()) {
+        append("<active_tasks>\n")
+        input.activeTasks.forEach {
+            append("- ").append(it.workItemId).append(" [").append(it.state).append("] ")
+                .append(CredentialRedactor.redact(it.title)).append('\n')
+        }
+        append("</active_tasks>\n")
+    }
+    append(CredentialRedactor.redact(input.batchPrompt))
+}
+
 /**
  * 生产 Router 大脑：只向模型声明 Router 专属工具（派单/引导/读取/诊断/召回），绝不声明执行类工具。
  * - `dispatch_work` → 解析为 [RouterDecision.dispatch]（由 Router 走持久化 WorkItem 队列，替代内存同步 spawn_subagent）；
@@ -62,6 +79,7 @@ class ModelRouterBrain(
     private val connectedDevicesProvider: () -> String? = { null },
     private val isHubIsolated: (String) -> Boolean = { false },
     private val mailQuoteSource: (String?, String?) -> Pair<String, String>? = { _, _ -> null },
+    private val rendererVersionProvider: () -> PromptRendererVersion = { SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION },
 ) : RouterBrain {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -98,32 +116,31 @@ class ModelRouterBrain(
         }
         fun availableInTurn(name: String): Boolean {
             if (name == "device_tool_invoke") return directPrivateOwnerTurn
+            if (hubIsolated && name in globalContextTools) return false
             return ownerOnlyTurn || name !in CloudRouter.WAKEUP_TOOL_NAMES
         }
         val tools = registry.declaredTools(ExecutionScope.MAIN_AGENT, ownerPrincipal).filter { availableInTurn(it.name) }
         val history = contextMessages(input)
         val messages = history.toMutableList()
         if (messages.isEmpty()) messages += UIMessage.system(systemPrompt)
-        if (history.isEmpty() || input.activeTasks.isNotEmpty() || input.events.any { it.kind != "user_message" }) {
-            messages += UIMessage.user(
-                buildString {
-                    if (input.activeTasks.isNotEmpty()) {
-                        append("<active_tasks>\n")
-                        input.activeTasks.forEach {
-                            append("- ").append(it.workItemId).append(" [").append(it.state).append("] ")
-                                .append(CredentialRedactor.redact(it.title)).append('\n')
-                        }
-                        append("</active_tasks>\n")
-                    }
-                    append(CredentialRedactor.redact(input.batchPrompt))
-                }
-            )
+        if (history.none { it.role != MessageRole.SYSTEM } || input.activeTasks.isNotEmpty() || input.events.any { it.kind != "user_message" }) {
+            val batchText = routerBatchContext(input)
+            if (messages.lastOrNull()?.role == MessageRole.USER) {
+                val lastUser = messages.removeAt(messages.lastIndex)
+                messages += lastUser.copy(
+                    parts = listOf(UIMessagePart.Text("$batchText\n\n")) + lastUser.parts,
+                )
+            } else {
+                messages += UIMessage.user(batchText)
+            }
         }
+        val rendererVersion = rendererVersionProvider()
         if (!hasCurrentTimeTag(messages)) {
             val withTime = appendCurrentTimeToLastUserMessage(
                 messages = messages.toList(),
                 nowEpochMs = clockMs(),
                 zoneId = zoneIdProvider(),
+                rendererVersion = rendererVersion,
             )
             messages.clear()
             messages.addAll(withTime)
@@ -132,6 +149,7 @@ class ModelRouterBrain(
             val withDevices = appendConnectedDevicesToLastUserMessage(
                 messages = messages.toList(),
                 connectedDevicesBlock = connectedDevicesProvider(),
+                rendererVersion = rendererVersion,
             )
             messages.clear()
             messages.addAll(withDevices)
@@ -241,8 +259,9 @@ class ModelRouterBrain(
     }
 
     companion object {
-        const val DEFAULT_ROUTER_SYSTEM_PROMPT = """你是云端主对话协调层（请全程使用 <agent-soul> 设定的身份、称呼与口吻和用户自然交流）。你负责对话交流、更新形象人设、派单与汇报：
-- 当用户要求更换人设、性格、称呼或说话口吻时，直接调用 agent_soul_update 更新全端共享形象人设，不要派给后台 Worker；
+        private val globalContextTools = setOf("agent_soul_get", "agent_soul_update", "recall_object")
+
+        const val DEFAULT_ROUTER_SYSTEM_PROMPT = """你是云端主对话协调层，负责对话交流、派单与汇报。按本轮提供的角色与用户自然交流：
 - 主人要求到点提醒、查看或取消提醒时，直接使用 proactive_wakeup_create、proactive_wakeup_list 或 proactive_wakeup_cancel；
 - 其他需要实际执行的工作一律用 dispatch_work 派给后台 Worker，不要自己伪造执行结果；
 - 回复简短（不超过 100 词），保持当前形象人设口吻；
@@ -263,13 +282,14 @@ class ModelWorkerTurnRunner(
     private val memoryStore: CloudMemoryStore? = null,
     private val modelClients: Map<String, CloudModelClient> = emptyMap(),
     private val soulStore: CloudSoulStore? = null,
-    private val proceduralRuleStore: app.amber.cloud.rules.ProceduralRuleStore? = null,
+    private val proceduralRuleStore: ProceduralRuleStore? = null,
     private val contextManager: CloudContextManager? = null,
     private val contextWindowTokens: Int = 32_000,
     private val activityThrottleMs: Long = 30_000L,
     private val zoneIdProvider: () -> ZoneId = { CloudDaemonConfig.DEFAULT_ZONE_ID },
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val attachmentParts: suspend (String, DialogueInput) -> List<UIMessagePart> = { _, _ -> emptyList() },
+    private val rendererVersionProvider: () -> PromptRendererVersion = { SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -293,11 +313,9 @@ class ModelWorkerTurnRunner(
         ).filter { allowedTools == null || it.name in allowedTools || it.name == "task_finish" } +
             listOfNotNull(ASK_USER_TOOL.takeIf { askSource != null })
         val client = profile?.modelPreference?.let { modelClients[it] ?: error("Agent 模型配置已移除") } ?: modelClient
-        val memories = if (profile != null) memoryStore?.recallForPrompt(item.brief, agentId = profile.id, memoryPolicy = profile.memoryPolicy).orEmpty() else emptyList()
-        val policy = profile?.memoryPolicy ?: AgentMemoryPolicy.SHARED_WITH_GLOBAL
-        val ruleConversation = item.conversationId ?: item.sourceProvenance.map {
-            kernel.store.dialogue.ruleConversationId(it.channelId, it.messageId, it.sessionId)
-        }.distinct().singleOrNull()
+        val memories = profile?.takeIf { it.id != MAIN_AGENT_ID }?.let {
+            memoryStore?.recallForPrompt(item.brief, agentId = it.id, memoryPolicy = AgentMemoryPolicy.HUB_ISOLATED)
+        }.orEmpty()
         val workerInstructions = buildString {
             append("\n你是受管 Worker，只处理当前任务；不得创建 agent、派单或向其他 agent 发送消息。\n")
             append("任务文件以相对路径访问。脚本执行受OS隔离且不能联网，用HTTP/搜索工具联网。工具失败必须检查并修正或报告阻塞。写代码文本不等于执行。最终必须调用 task_finish，明确completed/blocked/failed并列出实际产物；没有工具调用的回答不会自动成功。\n")
@@ -315,16 +333,23 @@ class ModelWorkerTurnRunner(
             val pending = kernel.workerEvents.prepare(item, includeSource = step == 0, attachmentParts = attachmentParts)
             val preparedIds = pending.map { it.id }.toSet()
             val history = kernel.conversationStorage.loadConversation(uuid)?.messageNodes?.map { it.currentMessage }.orEmpty()
-            val systemPrompt = soulStore?.let { soul ->
-                val rules = if (policy == AgentMemoryPolicy.HUB_ISOLATED) emptyList() else
-                    proceduralRuleStore?.selectActiveForInjection(conversationId = ruleConversation).orEmpty()
-                soul.renderDirectSystemPrompt(policy, activeRules = rules)
-            } ?: if (profile != null) memoryStore?.loadSoulPrompt(policy).orEmpty() else CloudMemoryStore.DEFAULT_SOUL_MARKDOWN
+            val rendererVersion = rendererVersionProvider()
+            val rules = proceduralRuleStore?.selectActiveForInjection(conversationId = sessionId, includeGlobal = false).orEmpty()
+            val persona = soulStore?.renderRolePersonaBlock(AgentMemoryPolicy.HUB_ISOLATED, rendererVersion).orEmpty()
+            val systemPrompt = when (rendererVersion) {
+                PromptRendererVersion.V1 -> AuthorityPromptAssembler.assembleSystemPrompt(
+                    CloudSoulStore.IMMUTABLE_HOST_DISCIPLINE_PROMPT, rules, persona,
+                )
+                PromptRendererVersion.V2 -> AuthorityPromptAssembler.assembleSystemPromptV2(
+                    CloudSoulStore.V2_CLOUD_HOST_DISCIPLINE_PROMPT, rules, persona,
+                )
+            }
             val requestMessages = projectWorkerRequestMessages(
                 sessionId = sessionId,
                 workItemId = item.workItemId,
                 systemPrompt = systemPrompt + workerInstructions,
                 history = history,
+                tools = tools,
             )
             val answer = streamWorkerReplyWithPreemption(
                 workItemId = item.workItemId,
@@ -555,6 +580,7 @@ class ModelWorkerTurnRunner(
         workItemId: String,
         systemPrompt: String,
         history: List<UIMessage>,
+        tools: List<Tool> = emptyList(),
     ): List<UIMessage> {
         val anchorIndex = history.indexOfLast { msg ->
             msg.role == MessageRole.USER && msg.toText().let { text ->
@@ -600,19 +626,21 @@ class ModelWorkerTurnRunner(
                 if (anchorMessage != null) add(anchorMessage)
                 addAll(projectedHistory)
             }
-            return appendCurrentTimeToLastUserMessage(assembled, nowEpochMs = nowMs, zoneId = zoneId)
+            return appendCurrentTimeToLastUserMessage(assembled, nowEpochMs = nowMs, zoneId = zoneId, rendererVersion = rendererVersionProvider())
         }
 
         val anchorTokens = anchorMessage?.let { manager.estimateTokens(it) } ?: 0
         manager.compactIfNeeded(sessionId, projectedHistory, contextWindowTokens)
-        val remainingBudget = (contextWindowTokens - anchorTokens - currentTimeTokens).coerceAtLeast(64)
         val prepared = manager.prepareRequestMessages(
             systemPrompt = systemPrompt,
             memories = emptyList(),
             conversationId = sessionId,
             historyMessages = projectedHistory,
-            tokenBudget = remainingBudget,
+            tokenBudget = contextWindowTokens,
             includeCurrentTime = false,
+            tools = tools,
+            extraTailTokens = anchorTokens + currentTimeTokens,
+            rendererVersion = rendererVersionProvider(),
         )
         val assembled = if (anchorMessage == null) {
             prepared
@@ -625,7 +653,7 @@ class ModelWorkerTurnRunner(
                 addAll(prepared.subList(insertIndex, prepared.size))
             }
         }
-        return appendCurrentTimeToLastUserMessage(assembled, nowEpochMs = nowMs, zoneId = zoneId)
+        return appendCurrentTimeToLastUserMessage(assembled, nowEpochMs = nowMs, zoneId = zoneId, rendererVersion = rendererVersionProvider())
     }
 
     private fun projectMessageOutputs(message: UIMessage, inRecentWindow: Boolean): UIMessage {

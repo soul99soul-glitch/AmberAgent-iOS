@@ -221,16 +221,14 @@ class ProceduralRuleStore(
         projectId: String? = null,
         recordHit: Boolean = true,
         nowMs: Long = clockMs(),
+        includeGlobal: Boolean = true,
     ): List<ProceduralRuleRecord> {
         val matchedIds = cached
             .asSequence()
             .filter { it.status == ProceduralRuleStatus.ACTIVE }
+            .filter { includeGlobal || !it.scope.equals(ProceduralRuleRecord.SCOPE_GLOBAL, ignoreCase = true) }
             .filter { matchesScope(it.scope, conversationId, projectId) }
-            .sortedWith(
-                compareBy<ProceduralRuleRecord> { if (it.scope == ProceduralRuleRecord.SCOPE_GLOBAL) 0 else 1 }
-                    .thenBy { it.createdAt }
-                    .thenBy { it.id }
-            )
+            .sortedBy { it.id }
             .map { it.id }
             .toList()
 

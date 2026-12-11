@@ -754,6 +754,7 @@ class CloudMemoryStore(
         agentId: String = GLOBAL_MEMORY_AGENT_ID,
         memoryPolicy: AgentMemoryPolicy = AgentMemoryPolicy.SHARED_WITH_GLOBAL,
         requireMatch: Boolean = false,
+        stableCoreForPrompt: Boolean = false,
     ): List<MemoryRecord> {
         val local = listMemories(agentId = agentId)
         val global = if (agentId != GLOBAL_MEMORY_AGENT_ID && memoryPolicy == AgentMemoryPolicy.SHARED_WITH_GLOBAL) {
@@ -762,18 +763,21 @@ class CloudMemoryStore(
         val active = local + global
         val localIds = local.map { it.id }.toSet()
         if (active.isEmpty()) return emptyList()
+        val stableCore = if (stableCoreForPrompt) active.filter { it.scope == MemoryScope.CORE }.sortedBy { it.id }.take(limit)
+            else emptyList()
+        val recallCandidates = if (stableCoreForPrompt) active.filter { it.scope != MemoryScope.CORE } else active
         val terms = query.lowercase().split(Regex("""\s+""")).filter { it.length >= 2 }
-        val candidates = if (requireMatch) active.filter { record ->
+        val candidates = if (requireMatch) recallCandidates.filter { record ->
             terms.any { term -> record.content.contains(term, ignoreCase = true) }
-        } else active
-        return candidates.sortedWith(
+        } else recallCandidates
+        return stableCore + candidates.sortedWith(
             compareByDescending<MemoryRecord> { it.id in localIds }
                 .thenByDescending { it.scope == MemoryScope.CORE || it.pinned }
                 .thenByDescending { record ->
                     terms.count { term -> record.content.lowercase().contains(term) }
                 }
                 .thenByDescending { it.updatedAt }
-        ).take(limit)
+        ).take(limit - stableCore.size)
     }
 
     @Synchronized

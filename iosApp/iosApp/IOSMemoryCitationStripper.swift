@@ -214,6 +214,17 @@ public final class IOSMemoryCitationTracker: @unchecked Sendable {
                     guard let text = part as? UIMessagePart.Text else { continue }
                     ids.formUnion(IOSMemoryCitation.recordIds(in: text))
                 }
+            } else if message.role == MessageRole.user {
+                for part in message.parts {
+                    guard let text = part as? UIMessagePart.Text,
+                          IosToolOutputJsonBridge.shared.metadataString(
+                              part: text,
+                              key: SoulPromptV2Catalog.shared.DYNAMIC_ENVELOPE_METADATA_KEY
+                          ) == SoulPromptV2Catalog.shared.DYNAMIC_ENVELOPE_METADATA_VALUE else {
+                        continue
+                    }
+                    ids.formUnion(IOSMemoryCitation.recordIds(in: text))
+                }
             }
             for part in message.parts {
                 guard let tool = part as? UIMessagePart.Tool,

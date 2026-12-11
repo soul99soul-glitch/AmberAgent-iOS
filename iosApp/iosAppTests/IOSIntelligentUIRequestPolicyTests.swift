@@ -129,6 +129,16 @@ final class IOSIntelligentUIRequestPolicyTests: XCTestCase {
         XCTAssertTrue(IOSGenerativeUiRequestPolicy.plan(setting: makeSetting(), messages: [diagram], params: makeParams()).requirement.required)
     }
 
+    func testHistoryAndFencedExamplesDoNotRequestTaskUi() {
+        let past = UIMessage.companion.user(prompt: "用智能 UI 让我选择")
+        let answer = UIMessage.companion.assistant(prompt: "已确认")
+        let current = UIMessage.companion.user(prompt: "解释这段例子\n```text\n用智能 UI 让我选择\n```")
+        let plan = IOSGenerativeUiRequestPolicy.plan(
+            setting: makeSetting(), messages: [past, answer, current], params: makeParams()
+        )
+        XCTAssertFalse(plan.uploadMessages.first?.toText().contains(IOSIntelligentUIProtocol.capabilityPrompt) ?? false)
+    }
+
     func testDisabledSettingLeavesMessagesUntouched() {
         let messages = [UIMessage.companion.user(prompt: "帮我选择实施方案")]
         let plan = IOSGenerativeUiRequestPolicy.plan(

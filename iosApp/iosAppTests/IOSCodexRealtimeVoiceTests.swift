@@ -1059,6 +1059,14 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertEqual(botPersona.displayName, "财务军师")
         XCTAssertEqual(botPersona.tagline, "冷静靠谱的财务参谋")
         XCTAssertTrue(botPersona.soulPrompt.contains("家庭预算"))
+        let childPersona = CodexRealtimePromptBuilder.resolvePersonaContext(
+            conversationId: nil,
+            sharedSettings: sharedSettings,
+            soulStore: soulStore,
+            specialistBotStore: botStore,
+            childDisplayName: "Worker"
+        )
+        XCTAssertEqual(childPersona, CodexRealtimePersonaContext(displayName: "Worker"))
         let botInstructions = CodexRealtimePromptBuilder.buildInstructions(persona: botPersona)
         XCTAssertTrue(botInstructions.contains("财务军师"))
         XCTAssertTrue(botInstructions.contains("家庭预算"))
@@ -1068,11 +1076,11 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         let legacyDefaults = UserDefaults(suiteName: "VoiceLegacySoul-\(UUID().uuidString)")!
         let legacySettings = makeIsolatedSettingsStore()
         legacySettings.setAgentSoulMarkdown(SettingsKt.DEFAULT_AGENT_SOUL_MARKDOWN)
-        let migratedSoulStore = AgentSoulStore(userDefaults: legacyDefaults, settingsStore: legacySettings)
-        XCTAssertFalse(migratedSoulStore.soulPrompt.isEmpty)
+        let factorySoulStore = AgentSoulStore(userDefaults: legacyDefaults, settingsStore: legacySettings)
+        XCTAssertTrue(factorySoulStore.soulPrompt.isEmpty)
         XCTAssertTrue(CodexRealtimePromptBuilder.resolvePersonaContext(
             conversationId: nil, sharedSettings: legacySettings,
-            soulStore: migratedSoulStore, specialistBotStore: botStore
+            soulStore: factorySoulStore, specialistBotStore: botStore
         ).soulPrompt.isEmpty)
         legacySettings.setAgentSoulMarkdown("你是沉稳温和的旧版人设，习惯称呼用户为先生。")
         let emptySoulStore = AgentSoulStore(userDefaults: legacyDefaults)
@@ -1084,6 +1092,50 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
             specialistBotStore: botStore
         )
         XCTAssertEqual(fallbackPersona.soulPrompt, "你是沉稳温和的旧版人设，习惯称呼用户为先生。")
+
+        // 4. Phase 0 read-only frozen factory snapshot resolution:
+        // historical factory defaults (including CRLF/padding) resolve to empty without mutating settings/store,
+        // while a 1-character edit is preserved as custom persona.
+        let frozenSnapshots = [
+            SettingsKt.DEFAULT_AGENT_SOUL_MARKDOWN,
+            SettingsKt.DEFAULT_AGENT_SOUL_MARKDOWN_20260901,
+            SettingsKt.PREVIOUS_DEFAULT_AGENT_SOUL_MARKDOWN,
+            SettingsKt.LEGACY_DEFAULT_AGENT_SOUL_MARKDOWN
+        ]
+        for snapshot in frozenSnapshots {
+            let paddedCrlf = " \r\n" + snapshot.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n "
+            let snapDefaults = UserDefaults(suiteName: "VoiceFrozenSnap-\(UUID().uuidString)")!
+            let snapSettings = makeIsolatedSettingsStore()
+            snapSettings.setAgentSoulMarkdown(paddedCrlf)
+            let snapStore = AgentSoulStore(userDefaults: snapDefaults, settingsStore: snapSettings)
+            let syncedBefore = snapStore.syncedRevision
+            let updatedAtBefore = snapStore.updatedAtMs
+            let pendingPushBefore = snapStore.pendingPush
+            let resolved = CodexRealtimePromptBuilder.resolvePersonaContext(
+                conversationId: nil,
+                sharedSettings: snapSettings,
+                soulStore: snapStore,
+                specialistBotStore: botStore
+            )
+            XCTAssertTrue(resolved.soulPrompt.isEmpty, "Frozen factory snapshot must not leak into realtime voice instructions")
+            XCTAssertEqual(snapStore.syncedRevision, syncedBefore)
+            XCTAssertEqual(snapStore.updatedAtMs, updatedAtBefore)
+            XCTAssertEqual(snapStore.pendingPush, pendingPushBefore)
+            XCTAssertEqual(snapSettings.agentRuntime.agentSoulMarkdown, paddedCrlf)
+        }
+
+        let editedDefaults = UserDefaults(suiteName: "VoiceEditedSnap-\(UUID().uuidString)")!
+        let editedSettings = makeIsolatedSettingsStore()
+        let editedOneChar = SettingsKt.DEFAULT_AGENT_SOUL_MARKDOWN.trimmingCharacters(in: .whitespacesAndNewlines) + "。"
+        editedSettings.setAgentSoulMarkdown(editedOneChar)
+        let editedStore = AgentSoulStore(userDefaults: editedDefaults, settingsStore: editedSettings)
+        let editedResolved = CodexRealtimePromptBuilder.resolvePersonaContext(
+            conversationId: nil,
+            sharedSettings: editedSettings,
+            soulStore: editedStore,
+            specialistBotStore: botStore
+        )
+        XCTAssertEqual(editedResolved.soulPrompt, editedOneChar)
     }
 
     func testRealtimeLocalMemoryInjectionIncludesProfileAndCoreRecordsAndRespectsGlobalBoundary() throws {

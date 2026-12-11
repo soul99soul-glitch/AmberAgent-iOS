@@ -1750,21 +1750,31 @@ final class VoiceCallSession {
         sharedSettings: IOSSharedSettingsStore,
         isReconnect: Bool
     ) -> RealtimeVoiceTransportBuildContext {
+        let isOrchestratedChild = activeConversationId.flatMap { viewModel.runRegistry.run(forHex: $0) }?
+            .state.isOrchestratedChild == true
+        let childDisplayName: String? = isOrchestratedChild
+            ? IOSOrchestrationConfigurationCodec.orchestrationConfiguration(from: viewModel.messages)?.nickname ?? "子代理"
+            : nil
         let persona = CodexRealtimePromptBuilder.resolvePersonaContext(
             conversationId: activeConversationId,
             fallbackAgentName: agentDisplayName,
             sharedSettings: sharedSettings,
             soulStore: soulStore,
-            specialistBotStore: specialistBotStore
+            specialistBotStore: specialistBotStore,
+            childDisplayName: childDisplayName
         )
-        let memoryContext = CodexRealtimePromptBuilder.resolveLocalMemoryContext(
-            conversationId: activeConversationId,
-            messages: viewModel.messages,
-            sharedSettings: sharedSettings,
-            allowsGlobalMemory: allowsGlobalMemoryProvider?(activeConversationId),
-            records: memoryRecordsProvider?(),
-            profile: memoryProfileProvider?()
-        )
+        let memoryContext: String? = if persona.isSpecialistBot || isOrchestratedChild {
+            nil
+        } else {
+            CodexRealtimePromptBuilder.resolveLocalMemoryContext(
+                conversationId: activeConversationId,
+                messages: viewModel.messages,
+                sharedSettings: sharedSettings,
+                allowsGlobalMemory: allowsGlobalMemoryProvider?(activeConversationId),
+                records: memoryRecordsProvider?(),
+                profile: memoryProfileProvider?()
+            )
+        }
         let reconnectPendingState: VoiceReconnectPendingStateSummary?
         if isReconnect {
             let pending = callConversation.flatMap { VoicePendingInteraction.extract(from: $0) }

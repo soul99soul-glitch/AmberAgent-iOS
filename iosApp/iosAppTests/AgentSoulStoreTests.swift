@@ -177,7 +177,8 @@ final class AgentSoulStoreTests: XCTestCase {
             mcpTools: [],
             miniAppRepository: .shared,
             miniAppRuntimeEnabled: false,
-            soulStore: soulStore
+            soulStore: soulStore,
+            promptRendererVersion: .v1
         ).injectingRuntimeContext(into: baseMessages, coalesceSystemMessages: false)
         XCTAssertFalse(emptyPrepared.contains { $0.toText().contains("<agents_md>") })
 
@@ -187,7 +188,8 @@ final class AgentSoulStoreTests: XCTestCase {
             mcpTools: [],
             miniAppRepository: .shared,
             miniAppRuntimeEnabled: false,
-            soulStore: soulStore
+            soulStore: soulStore,
+            promptRendererVersion: .v1
         ).injectingRuntimeContext(into: baseMessages, coalesceSystemMessages: false)
         XCTAssertTrue(legacyPrepared.contains { $0.toText().contains("# Legacy Soul Rule") })
 
@@ -202,7 +204,8 @@ final class AgentSoulStoreTests: XCTestCase {
             mcpTools: [],
             miniAppRepository: .shared,
             miniAppRuntimeEnabled: false,
-            soulStore: soulStore
+            soulStore: soulStore,
+            promptRendererVersion: .v1
         ).injectingRuntimeContext(into: baseMessages, coalesceSystemMessages: false)
         let soulSystemText = embodiedPrepared
             .filter { $0.role == MessageRole.system }

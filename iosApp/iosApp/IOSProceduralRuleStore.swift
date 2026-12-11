@@ -311,9 +311,9 @@ enum IOSAuthorityPromptAssembler {
     }
 
     static func renderConfirmedRulesBlock(_ rules: [IOSProceduralRule]) -> String {
-        let activeOnly = rules.filter {
-            $0.status == .active && !IOSProceduralRuleGuard.attemptsRiskTableRelaxation($0)
-        }
+        let activeOnly = rules
+            .filter { $0.status == .active && !IOSProceduralRuleGuard.attemptsRiskTableRelaxation($0) }
+            .sorted { $0.id < $1.id }
         guard !activeOnly.isEmpty else { return "" }
         var lines: [String] = [
             "<confirmed-procedural-rules authority=\"2\">",
@@ -846,13 +846,7 @@ final class IOSProceduralRuleStore {
             .filter { $0.status == .active }
             .filter { !IOSProceduralRuleGuard.attemptsRiskTableRelaxation($0) }
             .filter { IOSProceduralRuleGuard.matchesScope($0.scope, conversationId: conversationId, projectId: projectId) }
-            .sorted { lhs, rhs in
-                let lhsGlobal = lhs.scope.caseInsensitiveCompare(IOSProceduralRule.scopeGlobal) == .orderedSame
-                let rhsGlobal = rhs.scope.caseInsensitiveCompare(IOSProceduralRule.scopeGlobal) == .orderedSame
-                if lhsGlobal != rhsGlobal { return lhsGlobal }
-                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
-                return lhs.id < rhs.id
-            }
+            .sorted { $0.id < $1.id }
 
         guard !matched.isEmpty else { return [] }
         guard recordHit else { return matched }

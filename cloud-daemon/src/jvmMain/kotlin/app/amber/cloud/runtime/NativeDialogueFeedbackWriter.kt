@@ -31,13 +31,20 @@ internal class NativeDialogueFeedbackWriter(private val kernel: CloudAgentKernel
             put("previousWaitingText", previousFeedback.orEmpty().take(200))
         }
         val model = kernel.configurationManager?.snapshot()?.model ?: kernel.modelClient
+        val rendererVersion = kernel.promptRendererVersion()
         val requestMessages = appendCurrentTimeToLastUserMessage(
             messages = listOf(
-                UIMessage.system(kernel.soulStore.renderDirectSystemPrompt(extraInstructions = instructions)),
+                UIMessage.system(
+                    kernel.soulStore.renderDirectSystemPrompt(
+                        extraInstructions = instructions,
+                        rendererVersion = rendererVersion,
+                    )
+                ),
                 UIMessage.user(context.toString()),
             ),
             nowEpochMs = kernel.clockMs(),
             zoneId = kernel.timezone,
+            rendererVersion = rendererVersion,
         )
         val answer = model.generateReply(requestMessages, emptyList())
         if (answer.getTools().isNotEmpty() || answer.toText().trim() == "<no-feedback/>") return null

@@ -1289,6 +1289,7 @@ final class IOSThreadOrchestrationToolService {
         // 管线闭环场景 C：子线程的后台 upload 不经 ChatViewModel 注入管线，
         // 直接在 handoff 里注入子线程向编排语境（仅 upload，不进展示/持久化）。
         // 切断对主代理 AgentSoul 亲密人设的继承，改按 DQ 像素昵称注入独立风格与统领层级。
+        let rendererVersion = IOSPromptRendererSettings.currentVersion()
         var uploadMessages: [UIMessage]
         if isChild {
             uploadMessages = IOSOrchestrationConfigurationCodec.childUploadMessages(
@@ -1299,7 +1300,10 @@ final class IOSThreadOrchestrationToolService {
             )
         } else {
             uploadMessages = [UIMessage.companion.system(prompt: ChatViewModel.orchestrationContextPrompt)]
-            if let soul = ChatRuntimeContextBuilder.soulSystemMessage(markdown: soulMarkdown()) {
+            let soul = soulMarkdown()
+            if rendererVersion == .v2, !soul.isEmpty {
+                uploadMessages.append(PromptTranscript.shared.sectionMessage(name: "agentSoul", text: soul))
+            } else if let soul = ChatRuntimeContextBuilder.soulSystemMessage(markdown: soul) {
                 uploadMessages.append(soul)
             }
             uploadMessages += IOSOrchestrationConfigurationCodec.removingOrchestrationConfigurationMessages(from: targetMessages)
@@ -1316,6 +1320,9 @@ final class IOSThreadOrchestrationToolService {
            firstSystem.role == MessageRole.system {
             let merged = firstSystem.toText() + "\n\n" + extraModeLines.joined(separator: "\n\n")
             uploadMessages[0] = UIMessage.companion.system(prompt: merged)
+        }
+        if rendererVersion == .v2 {
+            uploadMessages.insert(ChatRuntimeContextBuilder.hostCoreDisciplineMessage(), at: 0)
         }
         // 子线程是干活线程，不能继承聊天取向的输出上限：聊天下每条回复的
         // maxTokens 通常只有几千 token（或为 nil 吃服务商默认的小上限），长报告

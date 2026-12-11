@@ -160,12 +160,15 @@ extension ChatViewModel {
         // until" tool_search exposes them. The bridge is assembled by
         // makeTextGenerationParams() before this runs — messages are only
         // injected inside a started run, after the bridge exists.
+        let rendererVersion = IOSPromptRendererSettings.currentVersion()
         var uploadableWithGuidance = uploadableMessages
         var isHandoffOpenTurn = false
+        let conversationIdHex = state.conversationId?.toHexDashString()
+        let isSpecialistBot = SpecialistBotStore.shared.isSpecialistBotConversation(conversationIdHex)
         if !state.isOrchestratedChild {
             if let latestUserIndex = uploadableMessages.lastIndex(where: { $0.role == MessageRole.user }) {
                 let latestUserMessage = uploadableMessages[latestUserIndex]
-                let rawUserText = latestUserMessage.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawUserText = ChatRuntimeContextBuilder.realUserText(of: latestUserMessage)
                 isHandoffOpenTurn = rawUserText.hasPrefix("[internal:handoff_open]")
                 // Pass 1 (recordRuleHits == false) captures user intent once per round;
                 // skip duplicate capture if Pass 2 runs after compaction / Jev projection.
@@ -179,50 +182,108 @@ extension ChatViewModel {
                     )
                     AmberIntentInboxStore.shared.captureFromUserMessage(
                         rawUserText,
-                        conversationId: state.conversationId?.toHexDashString(),
+                        conversationId: conversationIdHex,
                         sourceMessageId: ChatMessageProjector.messageId(for: latestUserMessage),
                         triggeredToolNames: currentTurnToolNames
                     )
                 }
             }
-        let isSpecialistBot = SpecialistBotStore.shared.isSpecialistBotConversation(state.conversationId?.toHexDashString())
-        let splitPromptBlock = isSpecialistBot ? "" : "\n\n\(ASSISTANT_BUBBLE_SPLIT_PROMPT)"
-        let delegationSuffix = isHandoffOpenTurn ? "" : "\n\n\(Self.managerDelegationContractPrompt)"
-        uploadableWithGuidance = [PromptTranscript.shared.sectionMessage(
-            name: "conversationalProgress",
-            text: """
-            无需调用工具的闲聊、寒暄或可直接回答的问题，在同一轮直接自然作答，不要拆成“先应一声、再答一遍”的两段。凡是需要调用工具或多步处理的请求（如修改角色设定、查日程、搜索、读写数据、执行操作等），要调用工具时在同轮调用，绝不能在首轮静默只发 tool_calls：首轮发出 tool_calls 的同时，必须先输出简短自然的一句口语回应（严格控制在 1 句以内），按你当前的形象人设（Soul）性格与称呼（默认则以亲切利落的朋友口吻）顺手把事应下来；严禁复读用户原话，严禁“收到您的请求”“正在为您处理”“好的，我将为您……”等客服腔或汇报体。凡是需要调工具或展开说明的请求，必须在同一响应里立刻附带 tool_calls 或紧接输出完整内容，严禁只回一句“先去查/先拉起来/先说清楚再试”就结束本轮。后续第 2 轮起的连续工具调用轮次：同一阶段内的常规工具调用直接静默发出 tool_calls（界面已有单行状态实时显示工具进度），不要每次调用工具或几字一句都冒泡；只有出现阶段变化、关键实际发现、方向调整、遇到阻塞或需要用户拍板决定等有意义节点时，才把同一阶段的说明聚合成完整意思输出一条中途正文。工具执行完毕给出最终答复时，在新一轮直接自然交付结果与正文，不要重复开场寒暄或再来一遍客套汇报；若刚通过 agent_soul_update 切换了角色设定，立即以新身份和口吻说话。若纯文本问题确实需要分步深入展开，可在首轮简短给出核心判断并在末尾附上 <amber-continue>阶段1|阶段2|阶段3</amber-continue>（写出 3 个与具体话题相关、各 6～14 字的思考方向，例如“梳理二人的交往|比较彼此的经历|分析他们的情谊”；不要声称尚未发生的搜索或工具操作，无工具时随后结束本轮，有工具时仍须同轮调用）。编排复杂后台子线程时，如目标模型支持，可为 spawn_agent 指定 reasoning_level: "high"。只陈述真实进展，不要声称尚未完成的操作已完成。仅在用户明确要求记住、修改或忘掉时使用 memory_tool 写入用户事实；日常对话流露的信息由后台按原话证据规则提炼。需要历史上下文时可主动使用 wiki_read/wiki_search 并沿相对链接读取；wiki_edit/wiki_revert 只修改带版本来源的 Agent 笔记，不能替代用户确认置顶或核心记忆。\(splitPromptBlock)\(delegationSuffix)
-            """
-        )] + uploadableWithGuidance
+            if rendererVersion == .v1 {
+                let splitPromptBlock = isSpecialistBot ? "" : "\n\n\(ASSISTANT_BUBBLE_SPLIT_PROMPT)"
+                let delegationSuffix = isHandoffOpenTurn ? "" : "\n\n\(Self.managerDelegationContractPrompt)"
+                uploadableWithGuidance = [PromptTranscript.shared.sectionMessage(
+                    name: "conversationalProgress",
+                    text: """
+                    无需调用工具的闲聊、寒暄或可直接回答的问题，在同一轮直接自然作答，不要拆成“先应一声、再答一遍”的两段。凡是需要调用工具或多步处理的请求（如修改角色设定、查日程、搜索、读写数据、执行操作等），要调用工具时在同轮调用，绝不能在首轮静默只发 tool_calls：首轮发出 tool_calls 的同时，必须先输出简短自然的一句口语回应（严格控制在 1 句以内），按你当前的形象人设（Soul）性格与称呼（默认则以亲切利落的朋友口吻）顺手把事应下来；严禁复读用户原话，严禁“收到您的请求”“正在为您处理”“好的，我将为您……”等客服腔或汇报体。凡是需要调工具或展开说明的请求，必须在同一响应里立刻附带 tool_calls 或紧接输出完整内容，严禁只回一句“先去查/先拉起来/先说清楚再试”就结束本轮。后续第 2 轮起的连续工具调用轮次：同一阶段内的常规工具调用直接静默发出 tool_calls（界面已有单行状态实时显示工具进度），不要每次调用工具或几字一句都冒泡；只有出现阶段变化、关键实际发现、方向调整、遇到阻塞或需要用户拍板决定等有意义节点时，才把同一阶段的说明聚合成完整意思输出一条中途正文。工具执行完毕给出最终答复时，在新一轮直接自然交付结果与正文，不要重复开场寒暄或再来一遍客套汇报；若刚通过 agent_soul_update 切换了角色设定，立即以新身份和口吻说话。若纯文本问题确实需要分步深入展开，可在首轮简短给出核心判断并在末尾附上 <amber-continue>阶段1|阶段2|阶段3</amber-continue>（写出 3 个与具体话题相关、各 6～14 字的思考方向，例如“梳理二人的交往|比较彼此的经历|分析他们的情谊”；不要声称尚未发生的搜索或工具操作，无工具时随后结束本轮，有工具时仍须同轮调用）。编排复杂后台子线程时，如目标模型支持，可为 spawn_agent 指定 reasoning_level: "high"。只陈述真实进展，不要声称尚未完成的操作已完成。仅在用户明确要求记住、修改或忘掉时使用 memory_tool 写入用户事实；日常对话流露的信息由后台按原话证据规则提炼。需要历史上下文时可主动使用 wiki_read/wiki_search 并沿相对链接读取；wiki_edit/wiki_revert 只修改带版本来源的 Agent 笔记，不能替代用户确认置顶或核心记忆。\(splitPromptBlock)\(delegationSuffix)
+                    """
+                )] + uploadableWithGuidance
+            }
         }
-        uploadableWithGuidance = [PromptTranscript.shared.sectionMessage(
-            name: "scheduledWake", text: Self.scheduledWakeContextPrompt
-        )] + uploadableWithGuidance
-        uploadableWithGuidance = [PromptTranscript.shared.sectionMessage(
-            name: "shortcutAuthoring", text: IOSShortcutAuthoringToolCatalog.runtimeGuidance
-        )] + uploadableWithGuidance
-        if !isHandoffOpenTurn,
-           let guidance = state.toolExposureBridge?.discoveryGuidance(),
-           !guidance.isEmpty {
-            uploadableWithGuidance = [UIMessage.companion.system(prompt: guidance)] + uploadableWithGuidance
+        if rendererVersion == .v1 {
+            uploadableWithGuidance = [PromptTranscript.shared.sectionMessage(
+                name: "scheduledWake", text: Self.scheduledWakeContextPrompt
+            )] + uploadableWithGuidance
+            uploadableWithGuidance = [PromptTranscript.shared.sectionMessage(
+                name: "shortcutAuthoring", text: IOSShortcutAuthoringToolCatalog.runtimeGuidance
+            )] + uploadableWithGuidance
+            if !isHandoffOpenTurn,
+               let guidance = state.toolExposureBridge?.discoveryGuidance(),
+               !guidance.isEmpty {
+                uploadableWithGuidance = [UIMessage.companion.system(prompt: guidance)] + uploadableWithGuidance
+            }
         }
         // 线程编排语境（管线闭环）：只有参与线程树的会话才注入 mailbox 语义——
         // 信封以 user 消息形态折入（`[mailbox TYPE from ...]`），模型需要知道
         // 这不是用户输入、子线程会自动回报，否则会把子线程报告当成用户话语。
         if state.hasOrchestrationLinks {
-            uploadableWithGuidance = [UIMessage.companion.system(prompt: Self.orchestrationContextPrompt)] + uploadableWithGuidance
+            uploadableWithGuidance = [PromptTranscript.shared.sectionMessage(
+                name: "orchestrationContext",
+                text: Self.orchestrationContextPrompt
+            )] + uploadableWithGuidance
         }
+
+        let effectiveMcpTools: [IOSMcpDiscoveredTool] = (mcpEnabledOverride ?? isCapabilityPolicyEnabled("ios.mcp.tool_call"))
+            ? mcpManager.tools
+            : []
+        let fullBridgeNames = Set(state.toolExposureBridge?.fullToolDeclarations().map(\.name) ?? [])
+        let visibleBridgeNames = Set(state.toolExposureBridge?.visibleTools().map(\.name) ?? [])
+        let isMainSession = !state.isOrchestratedChild && !isSpecialistBot
+        let hasDelegation = isMainSession && !isHandoffOpenTurn && (fullBridgeNames.contains("spawn_agent") || visibleBridgeNames.contains("spawn_agent"))
+        let hasVoiceBoundary = isMainSession && (fullBridgeNames.contains(VoiceCallTool.name) || visibleBridgeNames.contains(VoiceCallTool.name))
+        let hasShortcutActive = visibleBridgeNames.contains(where: { IOSShortcutAuthoringToolCatalog.toolNames.contains($0) })
+        let hasWorkspaceActive = sharedSettings.isCapabilityGateEnabled(.workspace)
+            && visibleBridgeNames.contains(where: { IOSWorkspaceToolCatalog.supportedToolNames.contains($0) })
+        let hasChatMediaActive = visibleBridgeNames.contains("generate_image")
+            || visibleBridgeNames.contains("search_web")
+        let isWakeTurn = ChatRuntimeContextBuilder.isScheduledWakeConversation(uploadableMessages)
+
+        var capabilityDomains: [String] = []
+        if !fullBridgeNames.isEmpty {
+            if fullBridgeNames.contains(where: { IOSShortcutAuthoringToolCatalog.toolNames.contains($0) }) {
+                capabilityDomains.append("快捷指令")
+            }
+            if fullBridgeNames.contains(where: { IOSWakeToolCatalog.toolNames.contains($0) }) {
+                capabilityDomains.append("定时监控")
+            }
+            if fullBridgeNames.contains("generate_image") || sharedSettings.snapshot.enableWebSearch {
+                capabilityDomains.append("媒体")
+            }
+            if fullBridgeNames.contains(IOSRelayToolCatalog.deviceListToolName)
+                && (MacGatewayStore.shared.connection != nil || !MacGatewayStore.shared.pairedDevicesCapabilities.isEmpty) {
+                capabilityDomains.append("跨端")
+            }
+            if sharedSettings.isCapabilityGateEnabled(.workspace)
+                && fullBridgeNames.contains(where: { IOSWorkspaceToolCatalog.supportedToolNames.contains($0) }) {
+                capabilityDomains.append("工作区")
+            }
+            if hasVoiceBoundary {
+                capabilityDomains.append("语音")
+            }
+            if sharedSettings.isCapabilityGateEnabled(.mcp) && effectiveMcpTools.contains(where: { $0.tool.enabled }) {
+                capabilityDomains.append("MCP")
+            }
+            if !sharedSettings.currentAssistantEnabledSkillNames.isEmpty {
+                capabilityDomains.append("技能")
+            }
+        }
+
         var withContext = ChatRuntimeContextBuilder(
             sharedSettings: sharedSettings,
-            mcpTools: (mcpEnabledOverride ?? isCapabilityPolicyEnabled("ios.mcp.tool_call"))
-                ? mcpManager.tools
-                : [],
+            mcpTools: effectiveMcpTools,
             miniAppRepository: miniAppRepository,
             miniAppRuntimeEnabled: isMiniAppRuntimeEnabled,
             soulStore: agentSoulStore,
-            conversationId: state.conversationId?.toHexDashString(),
+            conversationId: conversationIdHex,
             isOrchestratedChild: state.isOrchestratedChild,
-            recordRuleHits: recordRuleHits
+            recordRuleHits: recordRuleHits,
+            promptRendererVersion: rendererVersion,
+            enabledCapabilityDomains: fullBridgeNames.isEmpty ? nil : capabilityDomains,
+            includeDelegationModule: hasDelegation,
+            includeVoiceBoundaryModule: hasVoiceBoundary,
+            includeChatMediaModule: hasChatMediaActive,
+            includeShortcutAuthoringModule: hasShortcutActive,
+            includeWorkspacePolicyModule: hasWorkspaceActive,
+            isScheduledWakeTurn: isWakeTurn
         ).injectingRuntimeContext(
             into: uploadableWithGuidance,
             coalesceSystemMessages: false,
@@ -248,31 +309,47 @@ extension ChatViewModel {
         override: ChatMemoryContextBuilder.RecallResult? = nil,
         state: ChatConversationRunState? = nil
     ) -> [Int32] {
-        let conversationId = (state ?? currentRun.state).conversationId?.toHexDashString()
-        if let override {
-            return AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId) ? override.ids : []
-        }
-        let uploadableMessages = messages.filter { !Self.isLocalGenerationError($0) }
-        return ChatRuntimeContextBuilder(
+        let resolvedState = state ?? currentRun.state
+        let conversationId = resolvedState.conversationId?.toHexDashString()
+        let builder = ChatRuntimeContextBuilder(
             sharedSettings: sharedSettings,
             mcpTools: mcpManager.tools,
             miniAppRepository: miniAppRepository,
             miniAppRuntimeEnabled: isMiniAppRuntimeEnabled,
-            conversationId: conversationId
-        ).memoryRecallResult(for: uploadableMessages, override: nil).ids
+            conversationId: conversationId,
+            isOrchestratedChild: resolvedState.isOrchestratedChild
+        )
+        guard builder.allowsMainContext else { return [] }
+        let coreIds: [Int32] = builder.promptRendererVersion == .v2 ? builder.staticCoreMemoryResult().ids : []
+        if let override {
+            return Array(Set(coreIds + override.ids)).sorted()
+        }
+        let uploadableMessages = messages.filter { !Self.isLocalGenerationError($0) }
+        let recallIds = builder.memoryRecallResult(
+            for: uploadableMessages,
+            override: nil,
+            excludingIds: Set(coreIds)
+        ).ids
+        return Array(Set(coreIds + recallIds)).sorted()
     }
 
     /// P3a：Jev 关闭/未提供覆盖时的兜底记忆召回结果，供 `ChatKernelRunHost`
     /// 在一次请求准备内计算一次并复用（见 `memoryRecallResultForRun` 绑定）。
     func memoryRecallResultForRun(_ messages: [UIMessage], state: ChatConversationRunState? = nil) -> ChatMemoryContextBuilder.RecallResult {
+        let resolvedState = state ?? currentRun.state
         let uploadableMessages = messages.filter { !Self.isLocalGenerationError($0) }
-        return ChatRuntimeContextBuilder(
+        let builder = ChatRuntimeContextBuilder(
             sharedSettings: sharedSettings,
             mcpTools: mcpManager.tools,
             miniAppRepository: miniAppRepository,
             miniAppRuntimeEnabled: isMiniAppRuntimeEnabled,
-            conversationId: (state ?? currentRun.state).conversationId?.toHexDashString()
-        ).memoryRecallResult(for: uploadableMessages)
+            conversationId: resolvedState.conversationId?.toHexDashString(),
+            isOrchestratedChild: resolvedState.isOrchestratedChild
+        )
+        let excludedCoreIds: Set<Int32> = builder.promptRendererVersion == .v2
+            ? Set(builder.staticCoreMemoryResult().ids)
+            : []
+        return builder.memoryRecallResult(for: uploadableMessages, excludingIds: excludedCoreIds)
     }
 
     /// Jev Phase 1（记忆召回）：每轮上传准备时计算统一选中集合。轮次预算与
@@ -285,7 +362,10 @@ extension ChatViewModel {
         state: ChatConversationRunState? = nil
     ) async -> ChatMemoryContextBuilder.RecallResult? {
         let uploadableMessages = messages.filter { !Self.isLocalGenerationError($0) }
-        let conversationId = (state ?? currentRun.state).conversationId?.toHexDashString()
+        let resolvedState = state ?? currentRun.state
+        let conversationId = resolvedState.conversationId?.toHexDashString()
+        guard !resolvedState.isOrchestratedChild,
+              !SpecialistBotStore.shared.isSpecialistBotConversation(conversationId) else { return nil }
         guard AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId) else { return nil }
         let result = await IOSJevMemoryRecallService.shared.prepareTurnSelection(
             messages: uploadableMessages,
@@ -779,9 +859,8 @@ extension ChatViewModel {
         availableToolNames: Set<String>
     ) -> [String] {
         let rawPrompt = messages
-            .last(where: { $0.role == MessageRole.user })?
-            .toText()
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            .last(where: { $0.role == MessageRole.user })
+            .map(ChatRuntimeContextBuilder.realUserText) ?? ""
         guard !rawPrompt.isEmpty else { return [] }
         let lower = rawPrompt.lowercased()
 

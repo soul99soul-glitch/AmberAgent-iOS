@@ -152,25 +152,38 @@ class WorkerContextProjectionTest {
     }
 
     @Test
-    fun worker_rechecks_rules_after_a_tool_round() = runBlocking {
+    fun worker_rechecks_local_rules_after_a_tool_round_without_inheriting_global_rules() = runBlocking {
         val h = Harness { step, _ ->
-            if (step == 1) UIMessage.assistant("").copy(parts = listOf(UIMessagePart.Tool("probe", "test_probe", "{}")))
+            if (step <= 2) UIMessage.assistant("").copy(parts = listOf(UIMessagePart.Tool("probe-$step", "test_probe", "{}")))
             else finishCall()
         }
         try {
             val store = h.kernel.proceduralRuleStore
-            val proposed = store.propose("先列出变更清单") as app.amber.cloud.rules.RuleProposalOutcome.Proposed
-            store.confirm(proposed.rule.id)
+            val global = store.propose("主会话全局规则") as app.amber.cloud.rules.RuleProposalOutcome.Proposed
+            store.confirm(global.rule.id)
+            var local: app.amber.cloud.rules.ProceduralRuleRecord? = null
             h.kernel.toolRegistry.register(CloudToolDefinition("test_probe", "test probe", false, ToolEffect.PURE) {
-                store.archive(proposed.rule.id)
+                val existing = local
+                if (existing != null) {
+                    store.archive(existing.id)
+                } else {
+                    val sessionId = h.kernel.orchestrationStore.listWorkItems().single().workerSessionId
+                    val proposed = store.propose("先列出变更清单", scope = "conversation:$sessionId")
+                        as app.amber.cloud.rules.RuleProposalOutcome.Proposed
+                    store.confirm(proposed.rule.id)
+                    local = proposed.rule
+                }
                 buildJsonObject { put("ok", true) }
             })
             h.submit("rule-refresh", "查看变更后结算")
             h.awaitIdle()
             val prompts = h.capturedRequests.map { it.first().toText() }
-            assertTrue(prompts.first().contains(proposed.rule.instruction))
-            assertFalse(prompts.last().contains(proposed.rule.instruction))
-            assertEquals(1, store.get(proposed.rule.id)?.hitCount)
+            val scoped = assertNotNull(local)
+            assertEquals(3, prompts.size)
+            assertTrue(prompts[1].contains(scoped.instruction))
+            assertFalse(prompts.last().contains(scoped.instruction))
+            assertTrue(prompts.none { it.contains(global.rule.instruction) })
+            assertEquals(1, store.get(scoped.id)?.hitCount)
         } finally { h.close() }
     }
 
@@ -271,15 +284,15 @@ class WorkerContextProjectionTest {
                 assertEquals(MessageRole.USER, req[1].role, "step ${idx + 1}: [1] must be USER (A6)")
                 val lastUserIdx = req.indexOfLast { it.role == MessageRole.USER }
                 if (lastUserIdx == 1) {
-                    val lastTextPart = req[1].parts.lastOrNull() as? UIMessagePart.Text
+                    val lastTextPart = req[1].parts.firstOrNull() as? UIMessagePart.Text
                     assertTrue(
                         lastTextPart != null && lastTextPart.text.trim().startsWith("<current-time>"),
                         "step ${idx + 1}: last USER message must carry <current-time>",
                     )
                     assertEquals(
                         rawAnchorText,
-                        req[1].copy(parts = req[1].parts.dropLast(1)).toText(),
-                        "step ${idx + 1}: [1] must match brief verbatim before ephemeral <current-time>",
+                        req[1].copy(parts = req[1].parts.drop(1)).toText(),
+                        "step ${idx + 1}: [1] must match brief verbatim after ephemeral <current-time>",
                     )
                 } else {
                     assertEquals(rawAnchorText, req[1].toText(), "step ${idx + 1}: [1] must match brief verbatim")

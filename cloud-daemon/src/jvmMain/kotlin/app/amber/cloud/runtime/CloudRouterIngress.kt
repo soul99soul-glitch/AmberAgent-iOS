@@ -2,6 +2,7 @@ package app.amber.cloud.runtime
 
 import app.amber.cloud.orchestration.promptContext
 
+import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.cloud.channel.ChannelIngress
@@ -14,6 +15,7 @@ import app.amber.cloud.channel.resolveConversationId
 import app.amber.cloud.orchestration.imMessageIdentity
 import app.amber.cloud.orchestration.ModelRouterBrain
 import app.amber.cloud.orchestration.RouterTurnInput
+import app.amber.cloud.orchestration.routerBatchContext
 import app.amber.cloud.proactive.ProactiveFeedbackAction
 import app.amber.cloud.proactive.ProactiveFilePersistence
 import app.amber.cloud.security.CredentialRedactor
@@ -22,6 +24,7 @@ import app.amber.core.model.ConversationMemoryMode
 import app.amber.core.model.DEFAULT_ASSISTANT_ID
 import app.amber.core.model.MemoryScope
 import app.amber.core.model.toMessageNode
+import app.amber.core.settings.PromptRendererVersion
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.time.Clock
@@ -194,33 +197,80 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
 
     suspend fun contextMessages(input: RouterTurnInput): List<UIMessage> = conversationMutex.withLock {
         val conversationId = Uuid.parse(input.events.first().conversationId)
+        val rendererVersion = kernel.promptRendererVersion()
+        val logicalConversation = input.nativeOwnerInput?.conversationId ?: conversationId.toString()
+        val hubIsolated = logicalConversation.isNotEmpty() && kernel.supertagStore.conversationHub(logicalConversation) != null
+        val memoryPolicy = if (hubIsolated) {
+            app.amber.cloud.agents.AgentMemoryPolicy.HUB_ISOLATED
+        } else {
+            app.amber.cloud.agents.AgentMemoryPolicy.SHARED_WITH_GLOBAL
+        }
+        val ownerPrincipal = input.events.firstOrNull {
+            it.kind == "user_message" && it.sourceMessageId in input.ownerAuthorizedMessageIds
+        }?.let { app.amber.cloud.orchestration.CloudPrincipal.OwnerUser(it.senderId, it.channelId) }
+        val routerDeclaredTools = kernel.router.routerTools.declaredTools(ExecutionScope.MAIN_AGENT, ownerPrincipal)
+        val ownerOnly = input.events.all { it.kind == "user_message" && it.sourceMessageId in input.ownerAuthorizedMessageIds }
+        val connectedDevicesSummary = if (!hubIsolated && ownerOnly &&
+            (input.nativeOwnerInput != null || input.events.all { it.channelId != "app" && it.conversationId == PRIMARY_CONVERSATION_ID.toString() })) {
+            val devices = runCatching { kernel.gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
+            kernel.gatewayState.deviceToolMailbox.renderConnectedDevicesTail(devices)
+        } else null
+        val fullHistory = if (input.containsPrivateDeviceData) emptyList() else
+            kernel.conversationStorage.loadConversation(conversationId)?.messageNodes?.map { it.currentMessage }.orEmpty()
+        val routerWillAppendUser = input.activeTasks.isNotEmpty() || input.events.any { it.kind != "user_message" } ||
+            (!input.containsPrivateDeviceData && fullHistory.none { it.role != MessageRole.SYSTEM })
+        val routerBatchExtraTokens = if (routerWillAppendUser) {
+            kernel.contextManager.estimateTextTokens(routerBatchContext(input) + "\n\n") +
+                estimateCurrentTimeTokens(formatCurrentTimeTag(kernel.clockMs(), kernel.timezone))
+        } else 0
         if (input.containsPrivateDeviceData) {
             val source = input.nativeOwnerInput ?: return@withLock emptyList()
             val ref = source.replyTo ?: return@withLock emptyList()
             val user = UIMessage.user(source.text + ref.promptContext())
-            return@withLock listOf(
-                UIMessage.system(kernel.soulStore.renderRouterSystemPrompt(ModelRouterBrain.DEFAULT_ROUTER_SYSTEM_PROMPT)),
-                user.copy(parts = user.parts + kernel.dialogueAttachmentContent.forRouter(source)),
+            return@withLock kernel.contextManager.prepareRequestMessages(
+                systemPrompt = kernel.soulStore.renderRouterSystemPrompt(
+                    routerInstructions = ModelRouterBrain.DEFAULT_ROUTER_SYSTEM_PROMPT,
+                    rendererVersion = rendererVersion,
+                    memoryPolicy = memoryPolicy,
+                ),
+                memories = emptyList(),
+                conversationId = conversationId.toString(),
+                historyMessages = listOf(user.copy(parts = user.parts + kernel.dialogueAttachmentContent.forRouter(source))),
+                tokenBudget = kernel.contextWindowTokens,
+                includeCurrentTime = !routerWillAppendUser,
+                tools = routerDeclaredTools,
+                extraTailTokens = routerBatchExtraTokens,
+                connectedDevicesSummary = connectedDevicesSummary,
+                rendererVersion = rendererVersion,
+                includeCheckpoint = false,
             )
         }
-        val conversation = kernel.conversationStorage.loadConversation(conversationId) ?: return@withLock emptyList()
-        val fullHistory = conversation.messageNodes.map { it.currentMessage }
         // Concurrent native turns each see history through their own input, never a newer user's request.
         val nativeId = input.events.singleOrNull()?.sourceMessageId?.takeIf { it.startsWith("native:") }?.removePrefix("native:")
         val boundary = nativeId?.let { id -> fullHistory.indexOfFirst { it.id.toString() == id } } ?: -1
         val history = if (boundary >= 0) fullHistory.take(boundary + 1) else fullHistory
         kernel.contextManager.compactIfNeeded(conversationId.toString(), history, kernel.contextWindowTokens)
-        val memories = kernel.memoryStore.recallForPrompt(input.batchPrompt).let { recalled ->
-            if (conversationId == PRIMARY_CONVERSATION_ID) recalled else recalled.filter { it.scope != MemoryScope.CORE }
+        val memories = if (hubIsolated) {
+            emptyList()
+        } else {
+            kernel.memoryStore.recallForPrompt(
+                input.batchPrompt,
+                stableCoreForPrompt = rendererVersion == PromptRendererVersion.V2 && conversationId == PRIMARY_CONVERSATION_ID,
+            ).let { recalled ->
+                if (conversationId == PRIMARY_CONVERSATION_ID) recalled else recalled.filter { it.scope != MemoryScope.CORE }
+            }
         }
         val ruleConversation = input.events.map { event ->
             kernel.orchestrationStore.dialogue.ruleConversationId(event.channelId, event.sourceMessageId, event.conversationId)
         }.distinct().singleOrNull()
-        val activeRules = kernel.proceduralRuleStore.selectActiveForInjection(
-            conversationId = ruleConversation,
-            recordHit = true,
-        )
-        val routerWillAppendUser = input.activeTasks.isNotEmpty() || input.events.any { it.kind != "user_message" }
+        val activeRules = if (hubIsolated) {
+            emptyList()
+        } else {
+            kernel.proceduralRuleStore.selectActiveForInjection(
+                conversationId = ruleConversation,
+                recordHit = true,
+            )
+        }
         val nativeSources = input.events.mapNotNull { event ->
             event.sourceMessageId?.takeIf { event.channelId == "app" && it.startsWith("native:") }
                 ?.removePrefix("native:")
@@ -233,7 +283,7 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
                     kernel.dialogueAttachmentContent.forRouter(source)
             )
         }
-        val devicePresenceSummary = kernel.gatewayState.deviceContextStore.formatLivePresencePromptSummary(
+        val devicePresenceSummary = if (hubIsolated) null else kernel.gatewayState.deviceContextStore.formatLivePresencePromptSummary(
             pairedDevices = runCatching { kernel.gatewayState.loadDevicesStrict() }.getOrDefault(emptyList()),
             nowEpochMs = kernel.clockMs(),
         )
@@ -241,11 +291,17 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
             systemPrompt = kernel.soulStore.renderRouterSystemPrompt(
                 routerInstructions = ModelRouterBrain.DEFAULT_ROUTER_SYSTEM_PROMPT,
                 activeRules = activeRules,
+                rendererVersion = rendererVersion,
+                memoryPolicy = memoryPolicy,
             ),
             memories = memories, conversationId = conversationId.toString(),
             historyMessages = historyWithEnrichment, tokenBudget = kernel.contextWindowTokens,
             includeCurrentTime = !routerWillAppendUser,
             devicePresenceSummary = devicePresenceSummary,
+            connectedDevicesSummary = connectedDevicesSummary,
+            tools = routerDeclaredTools,
+            extraTailTokens = routerBatchExtraTokens,
+            rendererVersion = rendererVersion,
         )
     }
 
