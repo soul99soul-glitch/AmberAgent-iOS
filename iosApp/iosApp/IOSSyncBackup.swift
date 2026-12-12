@@ -34,8 +34,9 @@ struct IOSSyncBackup {
         "conversation-recaps.json",
         threadEdgesEntry,
     ]
-    private static let healthToolName = "health_summary_read"
+    private static let healthToolName = IOSHealthAgentToolCatalog.toolName
     private static let healthToolNameUTF8 = Data(healthToolName.utf8)
+    private static let executionCardKeyUTF8 = Data(ChatExecutionCardMetadata.key.utf8)
 
     /// Exports an encrypted backup archive. Includes settings (always) plus an
     /// optional conversations bundle (Android SyncArchiveManager parity — iOS
@@ -127,6 +128,10 @@ struct IOSSyncBackup {
         return try await Task.detached(priority: .userInitiated) {
             let storage = storageBox.storage
             let ids = try await storage.exportedConversationIds()
+            // Listing opens the store and can enter legacy fallback with an incomplete index.
+            guard !storage.isReadOnlyLegacyFallback else {
+                throw IOSSyncBackupError.invalidArchive("历史对话暂以只读方式打开，无法完整备份。请重新启动后重试。")
+            }
             guard !ids.isEmpty else { return nil }
 
             var archive = IOSStoredZipArchive.Writer()
@@ -134,14 +139,24 @@ struct IOSSyncBackup {
             var storedConversationIDs = Set<String>()
             storedConversationIDs.reserveCapacity(ids.count)
 
-            for id in ids {
+            conversations: for id in ids {
                 let idString = id.toHexDashString().lowercased()
                 storedConversationIDs.insert(idString)
                 guard let document = try await storage.exportConversationDocument(id: id) else { continue }
+                let data = Data(document.utf8)
+                // SQLite exports canonical Kotlin JSON, where ASCII metadata keys are literal.
+                if data.range(of: healthToolNameUTF8) != nil || data.range(of: executionCardKeyUTF8) != nil {
+                    let sources = autoreleasepool { HealthSources(data) }
+                    guard !sources.isProtected else { continue }
+                    for lineID in sources.legacyLineIDs {
+                        let sourceID = KotlinUuid.companion.parse(uuidString: lineID)
+                        if let source = try await storage.exportConversationDocument(id: sourceID),
+                           autoreleasepool(invoking: { HealthSources(Data(source.utf8)).isProtected }) {
+                            continue conversations
+                        }
+                    }
+                }
                 try autoreleasepool {
-                    let data = Data(document.utf8)
-                    // SQLite exports canonical Kotlin JSON, where ASCII tool names are literal.
-                    if data.range(of: healthToolNameUTF8) != nil, containsHealthToolCall(data) { return }
                     exportedConversationIDs.insert(idString)
                     let virtualFileURL = baseDirectory.appendingPathComponent("\(idString).json")
                     archive.append(
@@ -191,8 +206,13 @@ struct IOSSyncBackup {
                 // HealthKit data must never enter Amber's local export or remote
                 // CloudKit/WebDAV snapshot. A health tool call makes the whole
                 // conversation private because later assistant text may summarize it.
-                guard !containsHealthToolCall(data) else { return }
-                if let id = conversationID(from: data) { exportedConversationIDs.insert(id) }
+                let sources = HealthSources(data)
+                guard !sources.isProtected else { return }
+                for lineID in sources.legacyLineIDs {
+                    if let line = jsonFiles.first(where: { $0.deletingPathExtension().lastPathComponent.lowercased() == lineID }),
+                       try HealthSources(Data(contentsOf: line)).isProtected { return }
+                }
+                if let id = sources.conversationID { exportedConversationIDs.insert(id) }
                 archive.append(
                     name: file.lastPathComponent,
                     data: try selfContainedConversationData(data, fileURL: file)
@@ -267,14 +287,10 @@ struct IOSSyncBackup {
         }
     }
 
-    /// Conversation files keep large screenshots as `amber-blob://` references into
-    /// the sibling `<id>.blobs/` directory. Backups must stay self-contained and
-    /// restorable by app versions without blob storage, so inline the references
-    /// back to `data:` URLs before zipping. Files without references pass through.
-    /// Throws (failing the whole backup visibly) rather than exporting a document whose
-    /// readable screenshots could not be inlined.
+    /// Inline stored blobs and app-owned media in the backup copy only.
     private static func selfContainedConversationData(_ data: Data, fileURL: URL) throws -> Data {
-        guard data.range(of: Data("amber-blob://".utf8)) != nil else { return data }
+        guard data.range(of: Data("amber-blob://".utf8)) != nil ||
+              data.range(of: Data("ChatMedia".utf8)) != nil else { return data }
         guard let text = String(data: data, encoding: .utf8) else {
             throw IOSSyncBackupError.invalidArchive("会话文件不是 UTF-8：\(fileURL.lastPathComponent)")
         }
@@ -282,7 +298,10 @@ struct IOSSyncBackup {
             conversationFilePath: fileURL.path,
             documentText: text
         )
-        return Data(inlined.utf8)
+        let portable = try ConversationMediaExport.inliningAttachments(
+            in: inlined, directory: ChatMediaAttachmentImporter.mediaDirectory
+        )
+        return Data(portable.utf8)
     }
 
     private static func isConversationDocumentName(_ name: String) -> Bool {
@@ -291,35 +310,47 @@ struct IOSSyncBackup {
             && !conversationMetadataEntries.contains(component)
     }
 
-    private static func conversationID(from data: Data) -> String? {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawID = object["id"] as? String else {
-            return nil
-        }
-        return canonicalConversationID(rawID)
-    }
-
     private static func canonicalConversationID(_ raw: String) -> String? {
         UUID(uuidString: raw)?.uuidString.lowercased()
     }
 
-    private static func containsHealthToolCall(_ data: Data) -> Bool {
-        guard let root = try? JSONSerialization.jsonObject(with: data) else { return false }
-        return containsHealthToolCall(root)
-    }
+    private struct HealthSources {
+        var conversationID: String?
+        var isProtected = false
+        var legacyLineIDs = Set<String>()
 
-    private static func containsHealthToolCall(_ value: Any) -> Bool {
-        if let object = value as? [String: Any] {
-            if object["toolName"] as? String == healthToolName
-                || object["tool_name"] as? String == healthToolName {
-                return true
+        init(_ data: Data) {
+            guard let root = try? JSONSerialization.jsonObject(with: data) else { return }
+            conversationID = ((root as? [String: Any])?["id"] as? String).flatMap(canonicalConversationID)
+            inspect(root)
+        }
+
+        private mutating func inspect(_ value: Any) {
+            if let object = value as? [String: Any] {
+                if object["toolName"] as? String == healthToolName || object["tool_name"] as? String == healthToolName {
+                    isProtected = true
+                    return
+                }
+                if let card = object[ChatExecutionCardMetadata.key] {
+                    // The card payload is a JSON string in Kotlin metadata, or an object in older documents.
+                    let fields: [String: Any]?
+                    if let encoded = card as? String {
+                        fields = try? JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any]
+                    } else {
+                        fields = card as? [String: Any]
+                    }
+                    if let protected = fields?["containsHealthData"] as? Bool {
+                        if protected { isProtected = true; return }
+                    } else if let raw = fields?["executionConversationId"] as? String,
+                              let id = canonicalConversationID(raw) {
+                        legacyLineIDs.insert(id)
+                    }
+                }
+                for child in object.values where !isProtected { inspect(child) }
+            } else if let array = value as? [Any] {
+                for child in array where !isProtected { inspect(child) }
             }
-            return object.values.contains(where: containsHealthToolCall)
         }
-        if let array = value as? [Any] {
-            return array.contains(where: containsHealthToolCall)
-        }
-        return false
     }
 
     static func restorePreview(data: Data, passphrase: String?, fileName: String? = nil) throws -> IOSSyncPreview {

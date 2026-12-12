@@ -227,6 +227,9 @@ internal fun Application.configureProactiveRoutes(
             val (outcome, detail) = when (runResult) {
                 is ProactiveRunResult.DroppedAtL1 -> "duplicate" to runResult.outcome.reason
                 is ProactiveRunResult.PushedAtL3 -> {
+                    if (runResult.durablyRecorded == false) {
+                        return@post call.respondError(503, "delivery_write_failed")
+                    }
                     kernel.proactiveWebhookStore.recordTriggered(webhook.id, nowMs)
                     "pushed" to (runResult.l2Score?.summary ?: runResult.card.title)
                 }

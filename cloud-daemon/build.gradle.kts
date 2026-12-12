@@ -1,6 +1,7 @@
 import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.testing.Test
 import org.gradle.jvm.tasks.Jar
+import org.gradle.language.jvm.tasks.ProcessResources
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
@@ -76,6 +77,20 @@ tasks.register<JavaExec>("runCli") {
     val jvmCompilation = kotlin.jvm().compilations.getByName("main")
     classpath(jvmCompilation.output.allOutputs, jvmCompilation.runtimeDependencyFiles)
     mainClass.set("app.amber.cloud.CliMainKt")
+}
+
+tasks.named<ProcessResources>("jvmProcessResources") {
+    from(rootProject.file("prompts/soul/v2")) {
+        into("prompts/soul/v2")
+        include(
+            "manifest.json",
+            "layer1_host_core_discipline.md",
+            "layer3_default_soul.md",
+            "layer4a_operating_guide.md",
+            "layer4b_delegation.md",
+            "layer4b_voice_boundary.md",
+        )
+    }
 }
 
 tasks.register<Jar>("fatJar") {

@@ -637,6 +637,52 @@ final class ChatInboundTurnTriageTests: XCTestCase {
         XCTAssertTrue(queue.load(conversationId: id).isEmpty)
     }
 
+    func testDeletingCancelledFollowupPrunesOnlyItsQueueEntryAcrossSwitchAndRestart() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await store.bootstrap()
+        let otherID = try XCTUnwrap(store.currentConversation?.id)
+        await store.newConversation()
+        let id = try XCTUnwrap(store.currentConversation?.id)
+        let queue = IOSSteerQueueStore(directoryURL: directory.appendingPathComponent("queue"))
+        let removed = IOSSteerQueueEntry(id: "discard", text: "删除此补充", createdAt: Date(),
+            selectedFile: IOSSteerQueuedFile(makeSampleSelectedFile(name: "draft.md", content: "private draft")),
+            targetRunId: "ended-run", status: .cancelled)
+        let kept = IOSSteerQueueEntry(id: "keep", text: "保留此补充", createdAt: Date(), status: .cancelled)
+        queue.persist([removed, kept], for: id)
+        queue.persist([removed], for: otherID)
+        let defaults = makeDefaults()
+        let settings = makeSharedSettings(defaults: defaults)
+        let viewModel = makeViewModel(defaults: defaults, sharedSettings: settings, store: store, steerQueueStore: queue)
+        await store.saveCurrent(messages: [removed, kept].map { viewModel.queuedUserMessage($0, receipt: "not_applied") })
+
+        viewModel.reloadFromStore()
+        store.beforePersistForTesting = { _ in
+            store.beforePersistForTesting = nil
+            await store.selectConversation(id: otherID)
+            viewModel.reloadFromStore(reason: .conversationSwitch)
+            await store.selectConversation(id: id)
+            viewModel.reloadFromStore(reason: .conversationSwitch)
+        }
+        viewModel.deleteMessage(messageId: removed.messageId)
+        await viewModel.currentRun.state.messageDeletionTail?.value
+        await viewModel.steerQueueLoadTask?.value
+        XCTAssertEqual(viewModel.messages.map { $0.id.toHexDashString() }, [kept.messageId])
+        XCTAssertEqual(viewModel.steerQueue.map(\.id), [kept.id])
+        XCTAssertEqual(queue.load(conversationId: id).map(\.id), [kept.id])
+        XCTAssertEqual(queue.load(conversationId: otherID).map(\.id), [removed.id])
+
+        let restarted = IOSConversationStore(baseDirectory: directory)
+        await restarted.bootstrap()
+        await restarted.selectConversation(id: id)
+        let restored = makeViewModel(defaults: defaults, sharedSettings: settings, store: restarted,
+            steerQueueStore: IOSSteerQueueStore(directoryURL: directory.appendingPathComponent("queue")))
+        restored.reloadFromStore()
+        await restored.steerQueueLoadTask?.value
+        XCTAssertEqual(restored.messages.map { $0.id.toHexDashString() }, [kept.messageId])
+        XCTAssertEqual(restored.steerQueue.map(\.id), [kept.id])
+    }
+
     func testFollowupClassifiedAfterFinalCommitStartsExactlyOneContinuation() async throws {
         let (store, directory) = try makeStore()
         defer { try? FileManager.default.removeItem(at: directory) }

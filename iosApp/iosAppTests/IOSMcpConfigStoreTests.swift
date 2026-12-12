@@ -3,6 +3,26 @@ import XCTest
 
 @MainActor
 final class IOSMcpConfigStoreTests: XCTestCase {
+    func testHeaderDraftRejectsDuplicateNamesAndCanBeCorrected() throws {
+        var draft = [
+            McpHeaderDraft(name: "X-Client", value: " Amber "),
+            McpHeaderDraft(name: "", value: ""),
+            McpHeaderDraft(name: "X-Client", value: "cn")
+        ]
+        for duplicate in ["X-Client", " X-Client ", "x-CLIENT"] {
+            draft[2].name = duplicate
+            XCTAssertThrowsError(try McpHeaderDraft.validatedHeaders(draft)) {
+                XCTAssertEqual($0 as? IOSMcpConfigError, .duplicateHeader(1, 3))
+            }
+        }
+        draft[2].name = " X-Region "
+        let headers = try McpHeaderDraft.validatedHeaders(draft)
+        XCTAssertEqual(headers, ["X-Client": "Amber", "X-Region": "cn"])
+        let defaults = isolatedDefaults()
+        try IOSMcpConfigStore(userDefaults: defaults).upsert(.sse(name: "docs", url: "https://example.com", headers: headers))
+        XCTAssertEqual(IOSMcpConfigStore(userDefaults: defaults).servers.first?.headers, headers)
+    }
+
     func testAddAndReloadPersistsManualServer() {
         let defaults = isolatedDefaults()
         let store = IOSMcpConfigStore(userDefaults: defaults)
@@ -160,13 +180,83 @@ final class IOSMcpConfigStoreTests: XCTestCase {
         XCTAssertEqual(IOSMcpConfigStore(userDefaults: defaults).servers, [expectedInMemory])
     }
 
-    func testUpsertCanRenameExistingServer() {
+    func testUpsertCanRenameExistingServer() throws {
         let store = IOSMcpConfigStore(userDefaults: isolatedDefaults())
         store.add(.streamableHTTP(name: "docs", url: "https://example.com/mcp"))
 
-        store.upsert(.streamableHTTP(name: "docs-v2", url: "https://example.com/v2"), replacing: "docs")
+        try store.upsert(.streamableHTTP(name: "docs-v2", url: "https://example.com/v2"), replacing: "docs")
 
         XCTAssertEqual(store.servers, [.streamableHTTP(name: "docs-v2", url: "https://example.com/v2")])
+    }
+
+    func testCredentialFailureKeepsOldServerAndRollsBackOtherHeadersBeforeRetry() throws {
+        let defaults = isolatedDefaults()
+        var credentials: [String: String] = [:]
+        var failSecondHeader = false
+        let store = IOSMcpConfigStore(
+            userDefaults: defaults,
+            loadCredential: { credentials[$0] },
+            storeCredential: { key, value in
+                if failSecondHeader && key.hasSuffix("X-API-Key") { return false }
+                credentials[key] = value
+                return true
+            },
+            deleteCredential: { credentials[$0] = nil; return true }
+        )
+        let original = IOSMcpServerConfig.sse(
+            name: "docs", url: "https://example.com",
+            headers: ["Authorization": "Bearer old", "X-API-Key": "old"]
+        )
+        try store.upsert(original)
+        let oldCredentials = credentials
+        failSecondHeader = true
+        for name in ["docs", "docs-v2"] {
+            let changed = IOSMcpServerConfig.sse(
+                name: name, url: "https://example.com/v2",
+                headers: ["Authorization": "Bearer new", "X-API-Key": "new"]
+            )
+            XCTAssertThrowsError(try store.upsert(changed, replacing: original.name)) {
+                XCTAssertEqual($0 as? IOSMcpConfigError, .credentialWriteFailed)
+            }
+            XCTAssertEqual(store.servers, [original])
+            XCTAssertEqual(credentials, oldCredentials)
+            let reloaded = IOSMcpConfigStore(userDefaults: defaults, loadCredential: { credentials[$0] })
+            XCTAssertEqual(reloaded.servers, [original])
+        }
+        failSecondHeader = false
+        let renamed = IOSMcpServerConfig.sse(
+            name: "docs-v2", url: "https://example.com/v2", headers: ["Authorization": "Bearer new"]
+        )
+        try store.upsert(renamed, replacing: original.name)
+        XCTAssertEqual(credentials, [IOSCredentialSideTable.mcpHeader(serverName: renamed.name, headerName: "Authorization"): "Bearer new"])
+        XCTAssertEqual(IOSMcpConfigStore(userDefaults: defaults, loadCredential: { credentials[$0] }).servers, [renamed])
+    }
+
+    func testUnreadableCredentialIsNeverWrittenBackOnToggleOrSave() throws {
+        let defaults = isolatedDefaults()
+        var credentials: [String: String] = [:]
+        let store = IOSMcpConfigStore(
+            userDefaults: defaults,
+            loadCredential: { _ in nil },
+            storeCredential: { credentials[$0] = $1; return true }
+        )
+        let original = IOSMcpServerConfig.sse(
+            name: "docs", url: "https://example.com", headers: ["Authorization": "Bearer original"]
+        )
+        try store.upsert(original)
+        let unavailable = IOSMcpConfigStore(
+            userDefaults: defaults,
+            loadCredential: { _ in nil },
+            storeCredential: { _, _ in XCTFail("Must not persist a mask"); return false },
+            deleteCredential: { _ in XCTFail("Must retain the original credential"); return false }
+        )
+        XCTAssertTrue(unavailable.setEnabled(named: "docs", enabled: false))
+        let masked = try XCTUnwrap(unavailable.servers.first)
+        XCTAssertThrowsError(try unavailable.upsert(masked)) {
+            XCTAssertEqual($0 as? IOSMcpConfigError, .missingCredential)
+        }
+        let restored = IOSMcpConfigStore(userDefaults: defaults, loadCredential: { credentials[$0] })
+        XCTAssertEqual(restored.servers, [original.withEnabled(false)])
     }
 
     func testMergeDiscoveredToolsPersistsAndPreservesToolSwitch() {

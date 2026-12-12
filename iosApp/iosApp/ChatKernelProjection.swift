@@ -1,5 +1,40 @@
 import Foundation
+import Observation
 @preconcurrency import Shared
+
+/// 同一会话的不同 run 可以同时等审批。工具调用 ID 在不同 run 之间可能重复。
+@MainActor @Observable
+final class ChatApprovalCards {
+    final class Card: Identifiable {
+        let runId: String
+        let prompt: ChatToolApprovalPrompt
+        let category: ChatRunApprovalSession.Category
+
+        @MainActor
+        init(runId: String, prompt: ChatToolApprovalPrompt) {
+            self.runId = runId
+            self.prompt = prompt
+            self.category = ChatRunApprovalSession.category(of: prompt)
+        }
+    }
+
+    nonisolated init() {}
+    private var cards: [Card] = []
+
+    func visible(_ category: ChatRunApprovalSession.Category) -> Card? {
+        cards.last { $0.category == category }
+    }
+
+    func publish(_ card: Card) {
+        cards.append(card)
+    }
+
+    func remove(_ card: Card) -> Bool {
+        let wasVisible = visible(card.category) === card
+        cards.removeAll { $0 === card }
+        return wasVisible
+    }
+}
 
 /// 前台 Kernel 的可见投影边界。只负责消息、流式气泡和审批卡，不拥有
 /// provider、工具执行、持久化或 run 生命周期。
@@ -7,6 +42,7 @@ import Foundation
 final class ChatKernelProjection {
     private let bindings: ChatGenerationBindings
     private var provisionalAssistant: UIMessage?
+    private var publishedCard: ChatApprovalCards.Card?
 
     init(bindings: ChatGenerationBindings) {
         self.bindings = bindings
@@ -47,7 +83,14 @@ final class ChatKernelProjection {
         provisionalAssistant = nil
     }
 
-    func publishApproval(_ prompt: ChatToolApprovalPrompt) {
+    func publishApproval(_ prompt: ChatToolApprovalPrompt, runId: String) {
+        let card = ChatApprovalCards.Card(runId: runId, prompt: prompt)
+        publishedCard = card
+        bindings.approvalCards.publish(card)
+        present(prompt)
+    }
+
+    private func present(_ prompt: ChatToolApprovalPrompt) {
         switch prompt {
         case .memory(let request): bindings.setPendingMemoryApproval(request)
         case .search(let request): bindings.setPendingSearchApproval(request)
@@ -61,8 +104,16 @@ final class ChatKernelProjection {
         }
     }
 
-    func clearApproval(_ prompt: ChatToolApprovalPrompt) {
-        switch prompt {
+    /// 一个 Host 同时最多有一张待批卡，终态和领取都只能摘掉它自己的那张。
+    func clearAllApprovals() {
+        guard let card = publishedCard else { return }
+        publishedCard = nil
+        guard bindings.approvalCards.remove(card) else { return }
+        if let previous = bindings.approvalCards.visible(card.category) {
+            present(previous.prompt)
+            return
+        }
+        switch card.prompt {
         case .memory: bindings.setPendingMemoryApproval(nil)
         case .search: bindings.setPendingSearchApproval(nil)
         case .webMount: bindings.setPendingWebMountApproval(nil)
@@ -73,17 +124,5 @@ final class ChatKernelProjection {
         case .council: bindings.setPendingCouncilApproval(nil)
         case .askUser: bindings.setPendingAskUser(nil)
         }
-    }
-
-    func clearAllApprovals() {
-        bindings.setPendingMemoryApproval(nil)
-        bindings.setPendingSearchApproval(nil)
-        bindings.setPendingWebMountApproval(nil)
-        bindings.setPendingWorkspaceApproval(nil)
-        bindings.setPendingIshHandoffApproval(nil)
-        bindings.setPendingMcpApproval(nil)
-        bindings.setPendingRecipeApproval(nil)
-        bindings.setPendingCouncilApproval(nil)
-        bindings.setPendingAskUser(nil)
     }
 }

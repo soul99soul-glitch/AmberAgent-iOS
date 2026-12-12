@@ -163,9 +163,10 @@ enum DesktopContextBudget {
     /// after that block, so a request always keeps its system rules. When even the remaining tail is too large
     /// there is nothing left to trim and the provider decides.
     static func fitting(_ messages: [DesktopMessage], model: DesktopModelConfiguration?,
-                        extraText: String = "") -> Fit {
+                        extraText: String = "", checkpointID: UUID? = nil) -> Fit {
         guard let budget = promptBudget(for: model) else { return Fit(messages: messages, droppedCount: 0) }
-        let userStarts = messages.indices.filter { messages[$0].role == .user }
+        // The verified handoff is a user message for provider compatibility, but belongs to the fixed prefix.
+        let userStarts = messages.indices.filter { messages[$0].role == .user && messages[$0].id != checkpointID }
         guard var start = userStarts.first, let lastUser = userStarts.last else {
             return Fit(messages: messages, droppedCount: 0)
         }

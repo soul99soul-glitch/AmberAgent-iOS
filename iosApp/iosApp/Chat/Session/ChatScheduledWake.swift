@@ -132,6 +132,9 @@ extension ChatViewModel {
             return .deferred(configurationIssue?.message ?? ChatConfigurationIssue.missingProvider.message)
         }
 
+        AmberHubStore.shared.bindWakeMemoryOwner(
+            parentConversationID.toHexDashString(), for: executionConversationID.toHexDashString()
+        )
         state.messages = snapshot
         if isCurrentConversation(executionConversationID) {
             bumpMessageRevision(reason: .userAppend)
@@ -208,7 +211,8 @@ extension ChatViewModel {
         runID: String,
         terminalStatus: IOSWakeTask.Status,
         rawResult: String?,
-        attemptNumber: Int
+        attemptNumber: Int,
+        sourceMessages: [UIMessage]? = nil
     ) async -> Bool {
         guard let executionConversationID = task.executionConversationID,
               !executionConversationID.isEmpty,
@@ -263,7 +267,10 @@ extension ChatViewModel {
             runId: runID,
             status: statusWire,
             title: task.title,
-            pixelHelperName: task.resolvedPixelHelperName
+            pixelHelperName: task.resolvedPixelHelperName,
+            containsHealthData: sourceMessages?.contains { message in
+                message.parts.contains { ($0 as? UIMessagePart.Tool)?.toolName == IOSHealthAgentToolCatalog.toolName }
+            }
         )
         let cardMessage = ChatExecutionCardMetadata.makeMessage(
             id: cardID,
@@ -272,8 +279,7 @@ extension ChatViewModel {
         )
 
         for _ in 0..<3 {
-            let baseline = store.writeBaseline(for: parentID)
-            guard let existing = await store.messages(for: parentID) else { return false }
+            guard let (existing, baseline) = await store.messagesForAppend(for: parentID) else { return false }
             if existing.contains(where: { $0.id == cardID }) {
                 return true
             }

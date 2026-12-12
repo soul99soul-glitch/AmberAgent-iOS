@@ -6,16 +6,18 @@ import Foundation
     static func chatConfiguration(
         settings: DesktopSettings,
         hasImages: Bool,
-        pendingMedia: [DesktopImportedDocument] = []
+        pendingMedia: [DesktopMessageAttachment] = []
     ) throws -> DesktopProviderConfiguration? {
         guard let selected = settings.selectedProvider else { return nil }
         let mediaItems = pendingMedia.filter { $0.kind == .video || $0.kind == .audio }
         if !mediaItems.isEmpty {
-            let totalMediaBytes = mediaItems.reduce(0) { $0 + $1.byteCount }
-            if let oversize = mediaItems.first(where: { $0.byteCount > maxLocalInlineMediaBytes }) {
-                let mb = String(format: "%.1f", Double(oversize.byteCount) / (1024.0 * 1024.0))
+            let sizes = pendingMedia.filter { $0.kind == .video || $0.kind == .audio || $0.kind == .image }
+                .compactMap(\.byteCount).filter { $0 > 0 }
+            if let oversize = sizes.first(where: { $0 > maxLocalInlineMediaBytes }) {
+                let mb = String(format: "%.1f", Double(oversize) / (1024.0 * 1024.0))
                 throw DesktopRuntimeError.message("附件大小超过 15 MB 上限（当前 \(mb) MB），请压缩后再发送。")
             }
+            let totalMediaBytes = sizes.reduce(0, +)
             if totalMediaBytes > maxLocalInlineMediaBytes {
                 let mb = String(format: "%.1f", Double(totalMediaBytes) / (1024.0 * 1024.0))
                 throw DesktopRuntimeError.message("单条消息媒体附件总大小超过 15 MB 上限（当前 \(mb) MB），请减少或压缩后再发送。")
@@ -47,7 +49,7 @@ import Foundation
     }
 
     static func validateMediaCapabilities(
-        media: [DesktopImportedDocument],
+        media: [DesktopMessageAttachment],
         provider: DesktopProviderConfiguration
     ) throws {
         let hasVideo = media.contains { $0.kind == .video }

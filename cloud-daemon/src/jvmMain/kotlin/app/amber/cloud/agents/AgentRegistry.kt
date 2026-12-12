@@ -118,12 +118,12 @@ class AgentRegistry(
 
     private fun validate(profile: AgentProfile): AgentProfile {
         require(Regex("[a-z][a-z0-9.-]{0,63}").matches(profile.id) && profile.id != GLOBAL_MEMORY_AGENT_ID) { "无效的 agent id" }
-        require(profile.name.isNotBlank() && profile.name.length <= 80 && '@' !in profile.name) { "无效的 agent 名称" }
+        val safeName = CredentialRedactor.redact(profile.name.trim())
+        require(safeName.isNotBlank() && safeName.length <= 80 && '@' !in safeName) { "无效的 agent 名称" }
         require(profile.instructions.length <= 32_768 && profile.routingKeywords.size <= 32 && profile.tags.size <= 32)
         require(ownerGrantedTools().containsAll(profile.toolScope)) { "toolScope 只能是主人授权范围的子集" }
         require(profile.modelPreference == null || profile.modelPreference in modelPreferences()) { "模型偏好必须指向宿主已配置的模型" }
-        require(list().none { it.id != profile.id && it.name.equals(profile.name, ignoreCase = true) }) { "Agent 名称已存在" }
-        val safeName = CredentialRedactor.redact(profile.name.trim())
+        require(list().none { it.id != profile.id && it.name.equals(safeName, ignoreCase = true) }) { "Agent 名称已存在" }
         require(safeName.replace(CredentialRedactor.MASK, "").isNotBlank()) { "Agent 名称不能仅包含凭据" }
         return profile.copy(
             name = safeName, instructions = CredentialRedactor.redact(profile.instructions),

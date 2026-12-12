@@ -7,6 +7,22 @@ import java.nio.file.Files
 import kotlin.test.*
 
 class TaskToolsTest {
+    @Test fun readBudgetCoversMultibyteAndEscapedTextAndRejectsTruncatedJson() = runBlocking {
+        val root = Files.createTempDirectory("task-read").toFile()
+        try {
+            val runner = TaskProcessRunner(root.resolve("tools").also { it.mkdirs() })
+            val workspace = TaskWorkspace(root.resolve("tasks"), runner)
+            val id = "work:" + "b".repeat(24)
+            val args = buildJsonObject { put("path", "text.txt"); put("maxChars", 100_000) }
+            for (text in listOf("中".repeat(90_000), "\u0001".repeat(100_000), "短文\n\"示例\"")) {
+                workspace.directory(id).resolve("text.txt").writeText(text)
+                assertEquals(text, workspace.operation(id, "read", args).jsonPrimitive.content)
+            }
+            val error = assertFailsWith<IllegalStateException> { workspace.operation(id, "read", args, outputLimit = 8) }
+            assertContains(error.message.orEmpty(), "输出超出传输上限")
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun isolatedCsvAndFailureBoundaries() = runBlocking {
         val root=Files.createTempDirectory("task-tools").toFile()
         val p=TaskProcessRunner(root.resolve("tools").also { it.mkdirs() })

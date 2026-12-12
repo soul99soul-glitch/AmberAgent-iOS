@@ -423,6 +423,7 @@ extension DesktopWorkspace {
     /// Directly submits a card interaction as a new user message in its conversation and starts the continuation turn.
     /// Never overwrites the composer's `draft` or `pendingAttachments`.
     func submitIntelligentUI(_ submission: DesktopIntelligentUISubmission) async -> DesktopIntelligentUISubmitResult {
+        guard !isStorageReadOnlyLegacyFallback else { return .failure(Self.readOnlyMessage) }
         guard settings.intelligentUIEnabled else {
             return .failure("原生智能 UI 已在设置中关闭，请在设置中启用后提交。")
         }

@@ -7,7 +7,6 @@ import app.amber.cloud.soul.SoulRevisionConflictException
 import app.amber.cloud.soul.SoulStateDto
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
-import io.ktor.server.request.receiveText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
@@ -35,8 +34,10 @@ internal fun Application.configureSoulRoutes(
         put("/v2/soul") {
             val device = call.authenticateGatewayDevice(state) ?: return@put
             try {
-                val raw = call.receiveText()
-                require(raw.length <= 100_000) { "请求体过大" }
+                val raw = call.readBoundedGatewayUtf8(
+                    MAX_SOUL_AND_TASK_BODY_CHARS * 3, "invalid_soul_payload", "soul_payload_too_large",
+                ) ?: return@put
+                require(raw.length <= MAX_SOUL_AND_TASK_BODY_CHARS) { "请求体过大" }
                 val req = if (raw.isBlank()) SoulPutRequestDto() else gatewayJson.decodeFromString(raw)
                 val resolvedReq = if (req.source.isNullOrBlank()) {
                     req.copy(source = "device:${device.platform.ifBlank { "app" }}")

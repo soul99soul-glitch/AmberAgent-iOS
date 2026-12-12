@@ -160,6 +160,7 @@ final class IOSLocalNotificationService {
     private static let pendingWatchAttentionKey = "amber.watch.pendingAttention.v1"
     private var pendingWatchAttentionIdentifier: String?
     private var schedulingWatchAttention = Set<String>()
+    private var notifiedChatRuns = Set<String>()
     private var completionCancellationRevision = 0
     private var manualReminderCancellationRevision = 0
     private var agentReminderCancellationRevision = 0
@@ -218,14 +219,30 @@ final class IOSLocalNotificationService {
         return await center.authorization() == .allowed
     }
 
-    func scheduleTaskCompletion(conversationID: String) async throws -> IOSLocalNotificationScheduleResult {
+    func didReturnToForeground() {
+        notifiedChatRuns.removeAll()
+    }
+
+    /// The wake scheduler owns its parent link and silent renewal policy.
+    @discardableResult
+    func notifyChatCompletion(
+        runID: String, conversationID: String, inBackground: Bool, isScheduledWake: Bool
+    ) -> Task<Void, Never>? {
+        guard inBackground, !isScheduledWake, completionNotificationsEnabled(),
+              notifiedChatRuns.insert(runID).inserted else { return nil }
+        return Task { @MainActor in
+            _ = try? await scheduleTaskCompletion(conversationID: conversationID, runID: runID)
+        }
+    }
+
+    func scheduleTaskCompletion(conversationID: String, runID: String? = nil) async throws -> IOSLocalNotificationScheduleResult {
         let cancellationRevision = completionCancellationRevision
         guard completionNotificationsEnabled() else { return .notAuthorized }
         guard await center.authorization() == .allowed else { return .notAuthorized }
         guard let deepLink = IOSAppDeepLink.url(for: .conversation(id: conversationID)) else {
             return .notAuthorized
         }
-        let identifier = "amber.task-complete.\(conversationID)"
+        let identifier = "amber.task-complete.\(runID ?? conversationID)"
         guard cancellationRevision == completionCancellationRevision,
               completionNotificationsEnabled() else { return .notAuthorized }
         let fireDate = now().addingTimeInterval(1)

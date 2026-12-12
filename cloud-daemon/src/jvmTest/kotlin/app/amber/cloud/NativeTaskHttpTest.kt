@@ -57,6 +57,13 @@ class NativeTaskHttpTest {
                     assertEquals(400, client.post("/v2/work-items") { bearerAuth(paired.token); setBody("{") }.status.value)
                     assertEquals(400, client.post("/v2/work-items") { bearerAuth(paired.token); setBody("""{"requestId":"bad","text":" "}""") }.status.value)
                     assertEquals(404, client.post("/v2/work-items") { bearerAuth(paired.token); setBody("""{"requestId":"missing","agentId":"absent","text":"test"}""") }.status.value)
+                    val unsupported = client.post("/v2/work-items") {
+                        bearerAuth(paired.token)
+                        setBody(body.dropLast(1) + ""","targetDeviceId":"mac-1"}""")
+                    }
+                    assertEquals(400, unsupported.status.value)
+                    assertTrue(unsupported.bodyAsText().contains("不支持"))
+                    assertTrue(kernel.orchestrationStore.listWorkItems().isEmpty())
                     val accepted = client.post("/v2/work-items") { bearerAuth(paired.token); setBody(body) }
                     assertEquals(202, accepted.status.value)
                     val receipt = Json.parseToJsonElement(accepted.bodyAsText()).jsonObject

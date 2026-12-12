@@ -32,9 +32,11 @@ enum ChatArtifactPinning {
         return visibleSnippets(snippets, messageIDs: Set(messages.map(ChatMessageProjector.messageId(for:))))
     }
 
-    static func visibleSnippets(_ snippets: [IOSPinnedSnippet], messageIDs: Set<String>) -> [IOSPinnedSnippet] {
+    static func visibleSnippets(
+        _ snippets: [IOSPinnedSnippet], messageIDs: Set<String>, olderMessageIDs: Set<String> = []
+    ) -> [IOSPinnedSnippet] {
         guard !snippets.isEmpty else { return [] }
-        return snippets.filter { messageIDs.contains($0.messageID) }
+        return snippets.filter { messageIDs.contains($0.messageID) || olderMessageIDs.contains($0.messageID) }
     }
 
     static func anchor(

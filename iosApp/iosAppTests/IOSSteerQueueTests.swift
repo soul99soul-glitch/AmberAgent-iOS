@@ -613,8 +613,10 @@ final class IOSSteerQueueTests: XCTestCase {
         viewModel.generationActiveOverrideForTesting = { _ in true }
         viewModel.inputText = "follow-up after regeneration"
         XCTAssertTrue(viewModel.sendMessage())
+        let target = KotlinUuid.companion.random()
         viewModel.currentRun.state.pendingAssistantRegeneration = PendingAssistantRegeneration(
-            conversationId: id, targetMessageIndex: 1, generatedMessageIndex: 1
+            conversationId: id, targetNodeId: target, selectedMessageId: KotlinUuid.companion.random(),
+            precedingUserId: KotlinUuid.companion.random(), originalTail: []
         )
         var writes = 0
         store.beforePersistForTesting = { _ in writes += 1 }
@@ -623,7 +625,7 @@ final class IOSSteerQueueTests: XCTestCase {
         XCTAssertTrue(drained.isEmpty)
         XCTAssertEqual(writes, 0)
         XCTAssertEqual(viewModel.steerQueue.map(\.text), ["follow-up after regeneration"])
-        XCTAssertEqual(viewModel.currentRun.state.pendingAssistantRegeneration?.targetMessageIndex, 1)
+        XCTAssertEqual(viewModel.currentRun.state.pendingAssistantRegeneration?.targetNodeId, target)
     }
 
     func testCancellingAutoContinueDuringCommitDoesNotDuplicateCommittedTextInComposer() async throws {

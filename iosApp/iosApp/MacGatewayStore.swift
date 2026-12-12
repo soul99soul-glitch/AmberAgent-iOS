@@ -432,7 +432,7 @@ final class MacGatewayStore {
     /// import state. Owned here so behavior extensions in CloudConfigStore.swift
     /// stay tracked by @Observable.
     var cloudConfig: IOSCloudConfigSnapshot?
-    var cloudConfigError: String?
+    var cloudConfigReadIssue: CloudConfigReadIssue?
     var cloudConfigLoading = false
     var cloudImporting = false
     /// The gateway's import kid no longer matches the pinned one — the UI shows
@@ -1669,7 +1669,7 @@ final class MacGatewayStore {
         terminalCloudTaskDetailRetryState.removeAll()
         localOnlyCallsBySession = [:]
         cloudConfig = nil
-        cloudConfigError = nil
+        cloudConfigReadIssue = nil
         cloudConfigLoading = false
         cloudImporting = false
         cloudImportKeyChanged = false

@@ -96,6 +96,7 @@ extension ChatViewModel {
                         state.isLoading = isLoading
                     }
                 },
+                approvalCards: state.approvalCards,
                 setPendingMemoryApproval: { [weak self] request in
                     state.pendingMemoryApproval = request
                     self?.triagePendingApproval(
@@ -200,7 +201,7 @@ extension ChatViewModel {
                 },
                 persistMessages: { [weak self] conversationId in
                     guard let self else { return false }
-                    return await self.persistMessages(state: state)
+                    return await self.persistMessages(state: state, taskSlot: taskSlot)
                 },
                 capturePersistMessagesBaseline: { [weak self] conversationId in
                     guard let store = self?.conversationStore,
@@ -215,7 +216,7 @@ extension ChatViewModel {
                         if !taskSlot.isTerminal {
                             self.spliceTaskTranscript(snapshot, for: taskSlot, into: state)
                         }
-                        return await self.persistMessages(state: state)
+                        return await self.persistMessages(state: state, taskSlot: taskSlot)
                     }
                     return await self.persistMessagesSnapshot(snapshot,
                         targetConversationId: conversationId, pendingRegeneration: state.pendingAssistantRegeneration,
@@ -381,12 +382,23 @@ extension ChatViewModel {
                     if terminalStatus.wireName == AgentRunStatus.completed.wireName,
                        state.waitingForChildRunId != runId {
                         Self.checkCompletionClaim(state: state, runId: runId, messages: finalMessages)
+                        // An original host with a live UIKit lease can finish without a handoff.
+                        if let conversationId, !state.isOrchestratedChild, taskSlot?.voiceCallId == nil,
+                           taskSlot?.roundtripReplyContext == nil, taskSlot?.handoffAutoGreetKey == nil {
+                            IOSLocalNotificationService.shared.notifyChatCompletion(
+                                runID: runId, conversationID: conversationId.toHexDashString(),
+                                inBackground: UIApplication.shared.applicationState == .background,
+                                isScheduledWake: self.wakeScheduler.task(forRunID: runId) != nil
+                                    || ChatRuntimeContextBuilder.isScheduledWakeConversation(displayBaseline)
+                            )
+                        }
                     }
                     let terminal = try? await self.runStore.snapshot(runId: runId)
                     if let terminal, terminal.status.isTerminal, terminal.finishedAt != nil {
                         await self.wakeScheduler.recordRunTerminal(
                             runID: runId, status: terminal.status.wireName,
-                            result: IOSWakeTaskOutput.text(in: finalMessages, baseline: displayBaseline)
+                            result: IOSWakeTaskOutput.text(in: finalMessages, baseline: displayBaseline),
+                            sourceMessages: finalMessages
                         )
                     }
                     await self.orchestrationToolService.notifyRunTerminal(

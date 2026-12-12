@@ -97,6 +97,16 @@ final class DesktopWorkspace {
     var conversationWindows: [UUID: ConversationWindowState] = [:]
     var loadingOlderConversationIDs: Set<UUID> = []
     var isStorageReadOnlyLegacyFallback = false
+    static let readOnlyMessage = "会话迁移校验未通过，当前只能阅读和导出。请保留原文件，重启 Amber 后重试。"
+
+    func allowConversationWrite() -> Bool {
+        guard !isStorageReadOnlyLegacyFallback else {
+            errorMessage = Self.readOnlyMessage
+            return false
+        }
+        return true
+    }
+
     @ObservationIgnored var olderConversationLoads: [UUID: Task<Int, Never>] = [:]
     var errorMessage: String?
     /// Active interactive chat generations by conversation ID (sorted by start order via `generationOrder`).
@@ -461,6 +471,7 @@ final class DesktopWorkspace {
         }
         return result
     }
+    @ObservationIgnored var isTerminating = false
     @ObservationIgnored var queuedRequestTasks: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored var inFlightHandoffAcceptIds: Set<String> = []
     @ObservationIgnored var inFlightAutoGreetKeys: Set<String> = []
@@ -811,6 +822,7 @@ final class DesktopWorkspace {
         do {
             summaries = DesktopConversationSummary.ordered(try await storage.listSummaries())
             isStorageReadOnlyLegacyFallback = await storage.isReadOnlyLegacyFallback()
+            if isStorageReadOnlyLegacyFallback { errorMessage = Self.readOnlyMessage }
             refreshSidebar()
             let botIDs = specialistBotConversationIDs
             selectedID = summaries.first(where: { !botIDs.contains($0.id) })?.id ?? summaries.first?.id
@@ -840,6 +852,12 @@ final class DesktopWorkspace {
                 guard let window = try await storage.loadHotWindow(id, minTail: 80, hardCap: 400) else {
                     throw DesktopRuntimeError.message("找不到会话文件。")
                 }
+                isStorageReadOnlyLegacyFallback = await storage.isReadOnlyLegacyFallback()
+                await insights.waitUntilLoaded(id)
+                var prefixIDs: [UUID]?
+                if window.hasOlder, insights.hasCompaction(id) {
+                    prefixIDs = try? await storage.olderMessageIDs(id, beforeSeq: window.windowStartSeq)
+                }
                 var value = window.conversation
                 guard let summary = summaries.first(where: { $0.id == id }),
                       !conversations.contains(where: { $0.id == id }) else { return }
@@ -854,7 +872,7 @@ final class DesktopWorkspace {
                     hasOlder: window.hasOlder,
                     totalNodeCount: window.totalNodeCount
                 )
-                isStorageReadOnlyLegacyFallback = await storage.isReadOnlyLegacyFallback()
+                insights.unloadedPrefixIDs[id] = prefixIDs
                 insertLoadedConversation(value)
                 durableConversationIDs.insert(id)
                 updateSummary(value)
@@ -862,12 +880,17 @@ final class DesktopWorkspace {
                     conversationErrors[id] = nil
                     if selectedID == id { errorMessage = nil }
                 }
-                insights.load(id)
+                if window.hasOlder, insights.hasCompaction(id), prefixIDs == nil {
+                    recordError("无法核对早期消息，本次未使用历史摘要。", owner: id)
+                }
                 refreshIntelligentUIReceipts(for: id)
-                if recovered { persist(value) }
+                if isStorageReadOnlyLegacyFallback {
+                    if selectedID == id { errorMessage = Self.readOnlyMessage }
+                } else if recovered { persist(value) }
             } catch {
                 guard summaries.contains(where: { $0.id == id }) else { return }
-                recordError("读取会话失败。原始文件已保留，请重新读取或检查文件权限。", owner: id)
+                let detail = (error as? DesktopRuntimeError)?.localizedDescription
+                recordError(detail ?? "读取会话失败。原始文件已保留，请重新读取或检查文件权限。", owner: id)
             }
         }
         conversationLoads[id] = task
@@ -886,6 +909,8 @@ final class DesktopWorkspace {
 
     @discardableResult
     func loadOlderMessages(for id: UUID, limit: Int = 60) async -> Int {
+        // A branch or collaboration replaces the entire array. Read its new boundary after it commits.
+        while let replacement = branchMutationTasks[id] { await replacement.value }
         if let running = olderConversationLoads[id] { return await running.value }
         guard let state = conversationWindows[id], state.hasOlder, state.windowStartSeq > Int64.min else { return 0 }
         loadingOlderConversationIDs.insert(id)
@@ -901,6 +926,7 @@ final class DesktopWorkspace {
                 let existingIDs = Set(conversations[index].messages.map(\.id))
                 let fresh = page.messages.filter { !existingIDs.contains($0.id) }
                 if !fresh.isEmpty {
+                    insights.didPrepend(fresh, to: id)
                     conversations[index].messages.insert(contentsOf: fresh, at: 0)
                     noteConversationHistory(conversations[index], edited: true)
                 }
@@ -927,7 +953,10 @@ final class DesktopWorkspace {
         if let loadTask = conversationLoads[id] { await loadTask.value }
         guard let index = conversations.firstIndex(where: { $0.id == id }) else { return false }
         if conversations[index].messages.contains(where: { $0.id == messageID }) { return true }
-        if let running = olderConversationLoads[id] { _ = await running.value }
+        while branchMutationTasks[id] != nil || olderConversationLoads[id] != nil {
+            if let replacement = branchMutationTasks[id] { await replacement.value }
+            else if let page = olderConversationLoads[id] { _ = await page.value }
+        }
         guard let currentIndex = conversations.firstIndex(where: { $0.id == id }) else { return false }
         if conversations[currentIndex].messages.contains(where: { $0.id == messageID }) { return true }
         guard let state = conversationWindows[id], state.hasOlder, state.windowStartSeq > Int64.min else { return false }
@@ -944,6 +973,7 @@ final class DesktopWorkspace {
                 let existingIDs = Set(conversations[idx].messages.map(\.id))
                 let fresh = page.messages.filter { !existingIDs.contains($0.id) }
                 if !fresh.isEmpty {
+                    insights.didPrepend(fresh, to: id)
                     conversations[idx].messages.insert(contentsOf: fresh, at: 0)
                     noteConversationHistory(conversations[idx], edited: true)
                 }
@@ -982,8 +1012,21 @@ final class DesktopWorkspace {
         searchTask = Task {
             do {
                 try await Task.sleep(for: .milliseconds(180))
-                let results = try await storage.search(query)
+                var results = try await storage.search(query)
                 guard searchToken == token else { return }
+                // Storage returns only the newest hit per conversation. A pending edit can mask an older hit.
+                for index in results.indices {
+                    let owner = results[index].conversationID
+                    guard let match = results[index].messageID, hasOlderMessages(for: owner),
+                          var live = conversations.first(where: { $0.id == owner }),
+                          live.messages.contains(where: { $0.id == match }),
+                          DesktopConversationPresentation.search([live], query: query).isEmpty else { continue }
+                    live.messages = try await unloadedHistoryPrefix(for: owner)
+                    guard searchToken == token else { return }
+                    if let earlier = DesktopConversationPresentation.search([live], query: query).first {
+                        results[index] = earlier
+                    }
+                }
                 storedSearchResults = results
             } catch is CancellationError { return }
             catch {
@@ -1004,15 +1047,19 @@ final class DesktopWorkspace {
         let query = normalizedSearch
         if query.isEmpty { sidebarResults = regularSummaries.map(\.presentation); return }
         let regularConversations = conversations.filter { !botIDs.contains($0.id) }
-        let loadedIDs = Set(regularConversations.map(\.id))
+        let loaded = Dictionary(uniqueKeysWithValues: regularConversations.map { ($0.id, $0) })
         let metadata = Dictionary(uniqueKeysWithValues: regularSummaries.map { ($0.id, $0) })
         let titleMatches = regularSummaries.compactMap { $0.titleMatch(query) }
         let titleIDs = Set(titleMatches.map(\.conversationID))
         let current = DesktopConversationPresentation.search(regularConversations, query: query).filter { !titleIDs.contains($0.conversationID) }
+        let currentIDs = Set(current.map(\.conversationID))
         let stored = storedSearchResults.compactMap { result -> DesktopConversationSearchResult? in
-            guard !botIDs.contains(result.conversationID),
-                  !loadedIDs.contains(result.conversationID), !titleIDs.contains(result.conversationID),
-                  result.kind == .message, let summary = metadata[result.conversationID] else { return nil }
+            guard !currentIDs.contains(result.conversationID), !titleIDs.contains(result.conversationID),
+                  result.kind == .message, let messageID = result.messageID,
+                  let summary = metadata[result.conversationID] else { return nil }
+            if let live = loaded[result.conversationID] {
+                guard hasOlderMessages(for: live.id), !live.messages.contains(where: { $0.id == messageID }) else { return nil }
+            }
             return DesktopConversationSearchResult(conversationID: summary.id, title: summary.title,
                 messageID: result.messageID, snippet: result.snippet, matchRange: result.matchRange,
                 kind: .message, updatedAt: summary.updatedAt, messageCount: summary.messageCount, isPinned: summary.isPinned)
@@ -1075,7 +1122,7 @@ final class DesktopWorkspace {
         guard evictsLoadedConversations, !isLoading, !isManagingBackup else { return }
         let recent = Set(recentLoadedConversations.suffix(count))
         for id in recentLoadedConversations where id != selectedID && !recent.contains(id) {
-            guard durableConversationIDs.contains(id), !generatingConversationIDs.contains(id),
+            guard durableConversationIDs.contains(id), voiceCall.callOwnerID != id, !generatingConversationIDs.contains(id),
                   !hasBackgroundWriter(id), !mutatingBranchConversationIDs.contains(id),
                   !loadingConversationIDs.contains(id), !insights.activeOwners.contains(id),
                   pendingConversationWrites[id] == nil,
@@ -1085,6 +1132,7 @@ final class DesktopWorkspace {
                   !instructionQueue.contains(where: { $0.conversationID == id }),
                   imageGeneration.ownerID != id, pendingReplyDrafts[id] == nil else { continue }
             removeLoadedConversation(id)
+            insights.unloadedPrefixIDs[id] = nil
             durableConversationIDs.remove(id)
         }
     }
@@ -1102,6 +1150,7 @@ final class DesktopWorkspace {
     }
 
     func createConversation() {
+        guard allowConversationWrite() else { return }
         guard !isLoading else { return }
         let wasViewingBot = isViewingSpecialistBot
         saveDraft()
@@ -1139,7 +1188,7 @@ final class DesktopWorkspace {
             selectedID = id
             draft = drafts[id] ?? ""
             pendingAttachments = attachments[id] ?? []
-            errorMessage = conversationErrors[id]
+            errorMessage = conversationErrors[id] ?? (isStorageReadOnlyLegacyFallback ? Self.readOnlyMessage : nil)
             reloadFiles()
             let title = specialistBots.find(conversationID: id)?.name
                 ?? summaries.first(where: { $0.id == id })?.title ?? "对话"
@@ -1176,11 +1225,11 @@ final class DesktopWorkspace {
         guard let conversation = selectedConversation,
               let index = conversation.messages.firstIndex(where: { $0.id == messageID }),
               conversation.messages[index].role == .assistant else { return nil }
-        guard conversation.messages.prefix(index).contains(where: { $0.role == .user }) else {
+        guard let user = conversation.messages.prefix(index).last(where: { $0.role == .user }) else {
             recordError("这条回复之前没有用户消息，无法重新生成。", owner: conversation.id); return nil
         }
         do {
-            let request = try requestConfiguration()
+            let request = try requestConfiguration(submission: user.mediaForValidation)
             return mutateBranch(messageID: messageID, request: request) { conversation, windowStartSeq, responseID in
                 try await self.storage.regenerateInWindow(conversation, windowStartSeq: windowStartSeq, messageID: messageID, responseID: responseID)
             }
@@ -1197,7 +1246,7 @@ final class DesktopWorkspace {
             recordError("消息内容不能为空。", owner: selectedID); completion?(false); return nil
         }
         do {
-            let request = try requestConfiguration()
+            let request = try requestConfiguration(submission: message.mediaForValidation)
             return mutateBranch(messageID: messageID, request: request, completion: completion) { conversation, windowStartSeq, responseID in
                 try await self.storage.editMessageInWindow(conversation, windowStartSeq: windowStartSeq, messageID: messageID,
                     textPartIndex: message.editableTextPartIndex ?? 0, text: text, responseID: responseID)
@@ -1257,6 +1306,7 @@ final class DesktopWorkspace {
     }
 
     func toggleUserReaction(emoji: String, on messageID: UUID, in conversationID: UUID) {
+        guard allowConversationWrite() else { return }
         guard DesktopMessageReactionConstants.proactiveWhitelist.contains(emoji) else { return }
         guard let convIndex = conversations.firstIndex(where: { $0.id == conversationID }),
               let msgIndex = conversations[convIndex].messages.firstIndex(where: { $0.id == messageID }) else { return }
@@ -1302,7 +1352,7 @@ final class DesktopWorkspace {
     func mutateBranch(messageID: UUID, request: (DesktopProviderConfiguration, String)? = nil,
         completion: (@MainActor (Bool) -> Void)? = nil,
         action: @escaping @MainActor (DesktopConversation, Int64, UUID) async throws -> DesktopConversationWindow) -> Task<Void, Never>? {
-        guard !isLoading, !isSelectedConversationGenerating, !isSelectedConversationMutatingBranch,
+        guard allowConversationWrite(), !isLoading, !isSelectedConversationGenerating, !isSelectedConversationMutatingBranch,
               !isManagingBackup, let owner = selectedID, !hasBackgroundWriter(owner),
               selectedConversation?.messages.contains(where: { $0.id == messageID }) == true else {
             completion?(false); return nil
@@ -1321,6 +1371,7 @@ final class DesktopWorkspace {
                 completion?(committed)
             }
             await precedingWrites?.value
+            _ = await olderConversationLoads[owner]?.value
             do {
                 guard !unsavedConversationIDs.contains(owner), !unsavedMetadataIDs.contains(owner) else {
                     throw DesktopRuntimeError.message("会话尚未保存成功，请导出备份并检查磁盘后重试。")
@@ -1357,20 +1408,21 @@ final class DesktopWorkspace {
     }
 
     func requestConfiguration(_ auxiliary: DesktopAuxiliaryModelTask? = nil,
-        conversationID: UUID? = nil) throws -> (DesktopProviderConfiguration, String) {
+        conversationID: UUID? = nil, submission: [DesktopMessageAttachment]? = nil) throws -> (DesktopProviderConfiguration, String) {
+        guard !isStorageReadOnlyLegacyFallback else { throw DesktopRuntimeError.message(Self.readOnlyMessage) }
         let configuration: DesktopProviderConfiguration?
         if let auxiliary { configuration = settings.configuration(for: auxiliary) }
         else {
             let owner = conversationID ?? selectedID
-            let hasImages = conversations.first(where: { $0.id == owner })?.messages.contains(where: { !$0.images.isEmpty }) == true
-                || (owner == selectedID && pendingAttachments.contains(where: { $0.kind == .image }))
-            let pendingMedia = owner == selectedID
-                ? pendingAttachments.filter { $0.kind == .video || $0.kind == .audio }
-                : []
+            // A branch or a queued request owns its attachments independently of the live draft.
+            let media = submission ?? (owner == selectedID ? pendingAttachments.map(DesktopMessageAttachment.init) : [])
+            let hasImages = media.contains { $0.kind == .image }
+                || (!media.contains { $0.kind == .video || $0.kind == .audio }
+                    && conversations.first(where: { $0.id == owner })?.messages.contains(where: { !$0.images.isEmpty }) == true)
             configuration = try DesktopAuxiliaryRouting.chatConfiguration(
                 settings: settings,
                 hasImages: hasImages,
-                pendingMedia: pendingMedia
+                pendingMedia: media
             )
         }
         guard let config = configuration else { throw DesktopRuntimeError.message("请先在设置中添加并选择服务商。") }
@@ -1596,8 +1648,8 @@ final class DesktopWorkspace {
         let model = configuration.selectedModel
         let knowledgeEnabled = plugins.isCoreEnabled(.knowledge)
         let nowMs = Int64((now.timeIntervalSince1970 * 1_000).rounded())
-        let modelHistory = history.filter { !$0.isVoiceCallSummary }
-        let preparedHistory = insights.prepare(messages: modelHistory, conversationID: conversationID)
+        let projection = insights.projection(messages: history, conversationID: conversationID)
+        let preparedHistory = projection.messages.filter { !$0.isVoiceCallSummary }
         let triggeringIndex = eventPrompt.isEmpty ? preparedHistory.lastIndex(where: { $0.role == .user }) : nil
         let triggeringUser = triggeringIndex.map { preparedHistory[$0] }
 
@@ -1741,7 +1793,7 @@ final class DesktopWorkspace {
         if !stableSystem.isEmpty {
             messages.insert(DesktopMessage(role: .system, text: stableSystem), at: 0)
         }
-        let fit = DesktopContextBudget.fitting(messages, model: model)
+        let fit = DesktopContextBudget.fitting(messages, model: model, checkpointID: projection.checkpointID)
         contextPrefixFingerprints[conversationID] = DesktopContextBudget.prefixFingerprint(fit.messages)
         contextNotices[conversationID] = fit.trimmed
             ? "本轮已省略最早的 \(fit.droppedCount) 条消息以满足模型窗口；原消息仍完整保留在会话中。"
@@ -1800,9 +1852,9 @@ final class DesktopWorkspace {
         // and pass the prefix and recall as overhead, so the system block can never be dropped.
         let timePrefix = settings.injectCurrentTimePerTurn ? DesktopCurrentTime.tag(now: now, timeZone: timeZone) + "\n\n" : ""
         let overhead = [stableSystem, memoryContext, continuityContext, timePrefix].filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let modelHistory = history.filter { !$0.isVoiceCallSummary }
-        let fit = DesktopContextBudget.fitting(
-            insights.prepare(messages: modelHistory, conversationID: conversationID), model: model, extraText: overhead)
+        let projection = insights.projection(messages: history, conversationID: conversationID)
+        let fit = DesktopContextBudget.fitting(projection.messages.filter { !$0.isVoiceCallSummary },
+            model: model, extraText: overhead, checkpointID: projection.checkpointID)
         var messages = fit.messages
         if !stableSystem.isEmpty { messages.insert(DesktopMessage(role: .system, text: stableSystem), at: 0) }
         contextPrefixFingerprints[conversationID] = DesktopContextBudget.prefixFingerprint(messages)

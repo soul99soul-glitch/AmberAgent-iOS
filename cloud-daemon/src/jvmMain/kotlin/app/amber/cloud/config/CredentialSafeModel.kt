@@ -3,6 +3,7 @@ package app.amber.cloud.config
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.cloud.runtime.CloudModelClient
+import app.amber.cloud.runtime.CloudModelTimeoutException
 import app.amber.cloud.security.CredentialRedactor
 import kotlinx.coroutines.CancellationException
 
@@ -10,6 +11,11 @@ import kotlinx.coroutines.CancellationException
 internal fun credentialSafeModel(delegate: CloudModelClient, credentials: Collection<String?>): CloudModelClient {
     val literals = credentials.filterNotNull().filter(String::isNotBlank).sortedByDescending(String::length)
     fun safe(text: String): String = CredentialRedactor.redact(literals.fold(text) { value, key -> value.replace(key, CredentialRedactor.MASK) })
+    fun safeFailure(error: Exception): Exception = when (error) {
+        is CancellationException -> error
+        is CloudModelTimeoutException -> CloudModelTimeoutException(error.attempts)
+        else -> IllegalStateException(safe(error.message.orEmpty()))
+    }
     fun part(value: UIMessagePart): UIMessagePart = when (value) {
         is UIMessagePart.Text -> value.copy(text = safe(value.text))
         is UIMessagePart.Reasoning -> value.copy(reasoning = safe(value.reasoning))
@@ -29,8 +35,7 @@ internal fun credentialSafeModel(delegate: CloudModelClient, credentials: Collec
             tools: List<app.amber.ai.core.Tool>,
         ): UIMessage {
             return try { message(delegate.generateReply(messages.map(::message), tools)) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { throw IllegalStateException(safe(e.message.orEmpty())) }
+            catch (e: Exception) { throw safeFailure(e) }
         }
 
         override suspend fun generateReplyBounded(
@@ -39,8 +44,7 @@ internal fun credentialSafeModel(delegate: CloudModelClient, credentials: Collec
             maxOutputTokens: Int,
         ): UIMessage {
             return try { message(delegate.generateReplyBounded(messages.map(::message), tools, maxOutputTokens)) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { throw IllegalStateException(safe(e.message.orEmpty())) }
+            catch (e: Exception) { throw safeFailure(e) }
         }
 
         override suspend fun streamReply(
@@ -49,8 +53,7 @@ internal fun credentialSafeModel(delegate: CloudModelClient, credentials: Collec
             onActivity: (app.amber.cloud.runtime.StreamActivity) -> Unit,
         ): UIMessage {
             return try { message(delegate.streamReply(messages.map(::message), tools, onActivity)) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { throw IllegalStateException(safe(e.message.orEmpty())) }
+            catch (e: Exception) { throw safeFailure(e) }
         }
     }
 }

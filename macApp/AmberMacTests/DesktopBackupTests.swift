@@ -462,4 +462,28 @@ import XCTest
         XCTAssertTrue(FileManager.default.fileExists(atPath: externalFile.path), "external user folder file must never be deleted")
         XCTAssertEqual(try String(contentsOf: externalFile, encoding: .utf8), "do not delete user file")
     }
+
+    func testManagedBackupIncludesDeepAndBuildFilesBeyondBrowserLimitAndSkipsLinks() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let original = DesktopConversation(title: "files")
+        let service = coordinator(Storage([original]), directory: dir)
+        let root = try await service.files.commandDirectory(conversationID: original.id)
+        for number in 0...DesktopWorkspaceFiles.listingLimit {
+            try Data().write(to: root.appendingPathComponent("\(number).txt"))
+        }
+        let deep = "dist/a/b/c/d/e/f/g/h/i/result.txt"
+        _ = try await service.files.write(conversationID: original.id, path: deep, data: Data("delivered".utf8))
+        try Data().write(to: root.appendingPathComponent(".amber-import-" + UUID().uuidString))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("shortcut"), withDestinationURL: root)
+        let listing = try await service.files.listing(conversationID: original.id)
+        XCTAssertTrue(listing.truncated)
+        let backup = try await service.snapshot(current: [original])
+        let entries = try XCTUnwrap(backup.conversations.first?.files)
+        XCTAssertEqual(entries.count, 2_002)
+        XCTAssertTrue(entries.contains { $0.path == "2000.txt" })
+        XCTAssertEqual(entries.first { $0.path == deep }?.data, Data("delivered".utf8))
+        XCTAssertFalse(entries.contains { $0.path.hasPrefix("shortcut") || $0.path.hasPrefix(".amber-import-") })
+    }
+
 }

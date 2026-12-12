@@ -119,7 +119,7 @@ final class ChatRunApprovalSession {
                 prompt: prompt
             )
         }
-        projection.publishApproval(prompt)
+        projection.publishApproval(prompt, runId: runId)
         return .decision(await wait(for: prompt))
     }
 

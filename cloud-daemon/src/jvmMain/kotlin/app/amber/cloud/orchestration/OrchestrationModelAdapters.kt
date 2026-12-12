@@ -16,6 +16,7 @@ import app.amber.cloud.config.CloudDaemonConfig
 import app.amber.cloud.gateway.CloudGatewayState
 import app.amber.cloud.rules.AuthorityPromptAssembler
 import app.amber.cloud.rules.ProceduralRuleStore
+import app.amber.cloud.runtime.CloudContextBudgetExceededException
 import app.amber.cloud.runtime.CloudContextManager
 import app.amber.cloud.runtime.CloudMemoryStore
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
@@ -70,6 +71,8 @@ internal fun routerBatchContext(input: RouterTurnInput): String = buildString {
 class ModelRouterBrain(
     private val modelClient: CloudModelClient,
     private val routerTools: () -> CloudToolRegistry,
+    private val contextManager: CloudContextManager,
+    private val contextWindowTokens: Int = 32_000,
     private val modelSnapshot: () -> CloudModelClient = { modelClient },
     private val systemPrompt: String = DEFAULT_ROUTER_SYSTEM_PROMPT,
     private val maxReadSteps: Int = 2,
@@ -183,7 +186,7 @@ class ModelRouterBrain(
                 return RouterDecision(reply = "邮件接收授权已变更，请在 Mac 确认当前主模型。", containsPrivateDeviceData = true)
             }
             val answer = try {
-                client.streamReply(messages, declared) {}
+                client.streamReply(fitRouterRequest(messages, declared), declared) {}
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -256,6 +259,46 @@ class ModelRouterBrain(
             })
         }
         return decision().copy(completedTextTurn = false)
+    }
+
+    private fun fitRouterRequest(messages: List<UIMessage>, declared: List<Tool>): List<UIMessage> {
+        val toolTokens = contextManager.estimateToolSchemaTokens(declared)
+        var required = contextManager.estimateTokens(messages) + toolTokens
+        if (contextWindowTokens <= 0 || required <= contextWindowTokens) return messages.toList()
+
+        // Omit only the optional revision history in the outbound copy, never the call or current persona.
+        val fitted = messages.map { message ->
+            if (message.getTools().none { it.toolName == "agent_soul_get" }) return@map message
+            message.copy(parts = message.parts.map parts@{ part ->
+                if (part !is UIMessagePart.Tool || part.toolName != "agent_soul_get") return@parts part
+                val text = part.output.singleOrNull() as? UIMessagePart.Text ?: return@parts part
+                val result = runCatching { json.parseToJsonElement(text.text) as? JsonObject }.getOrNull()
+                    ?: return@parts part
+                if ("history" !in result) return@parts part
+                part.copy(output = listOf(UIMessagePart.Text(JsonObject(result - "history").toString())))
+            })
+        }
+        required = contextManager.estimateTokens(fitted) + toolTokens
+        if (required <= contextWindowTokens) return fitted
+
+        val latestUser = fitted.indexOfLast { it.role == MessageRole.USER }
+        val prefix = fitted.takeWhile { it.role == MessageRole.SYSTEM }
+        if (latestUser > prefix.size) {
+            val tail = fitted.drop(latestUser)
+            required = toolTokens + contextManager.estimateTokens(prefix) + contextManager.estimateTokens(tail)
+            if (required <= contextWindowTokens) {
+                val history = fitted.subList(prefix.size, latestUser)
+                val kept = ArrayDeque<UIMessage>()
+                for (unit in contextManager.groupAtomicHistoryUnits(history).asReversed()) {
+                    val cost = contextManager.estimateTokens(unit)
+                    if (required + cost > contextWindowTokens) break
+                    unit.asReversed().forEach(kept::addFirst)
+                    required += cost
+                }
+                return prefix + kept + tail
+            }
+        }
+        throw CloudContextBudgetExceededException(required, contextWindowTokens)
     }
 
     companion object {

@@ -1,5 +1,6 @@
 package app.amber.cloud.gateway
 
+import app.amber.cloud.config.CloudDaemonConfig
 import app.amber.cloud.config.ConfigurationApiException
 import app.amber.cloud.config.PairingBootstrapSnapshot
 import app.amber.cloud.orchestration.DialogueEvent
@@ -27,6 +28,7 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.security.SecureRandom
 import java.time.Instant
+import java.time.ZoneId
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -210,6 +212,9 @@ data class ScheduleSummaryDto(
     val lastSlotEpochSec: Long? = null,
     val lastError: String? = null,
     val executionHost: String? = null,
+    val hour: Int? = null,
+    val minute: Int? = null,
+    val weekdays: List<Int>? = null,
 )
 
 @Serializable
@@ -271,6 +276,7 @@ class CloudGatewayState(
     sseHeartbeatIntervalMs: Long = CrossDeviceEventBus.DEFAULT_HEARTBEAT_INTERVAL_MS,
     sseRetentionMs: Long = CrossDeviceEventBus.DEFAULT_RETENTION_MS,
     sseMaxRows: Int = CrossDeviceEventBus.DEFAULT_MAX_ROWS,
+    private val timezone: ZoneId = CloudDaemonConfig.DEFAULT_ZONE_ID,
 ) : Closeable {
     @Volatile
     var pushConfigured: Boolean = pushSender != null
@@ -1085,7 +1091,7 @@ class CloudGatewayState(
         nowMs: Long = (clockEpochSeconds() * 1_000.0).toLong(),
         urgent: Boolean = false,
     ): List<PairedDevice> {
-        val candidates = devices.filter { it.pushRegistration() != null && !hasActiveForegroundSse(it.id) }
+        val candidates = devices.filter { isDevicePushReachable(it) && !hasActiveForegroundSse(it.id) }
         if (urgent || candidates.size <= 1) return candidates
         val activeIds = deviceContextStore.activeDeviceIdsWithin(
             windowMs = DeviceContextSnapshotStore.ACTIVE_PUSH_WINDOW_MS,
@@ -2570,6 +2576,22 @@ class CloudGatewayState(
     @Synchronized
     fun getSchedule(id: String): ScheduleSummaryDto? = schedules[id]
 
+    private fun ScheduleSummaryDto.nextCalendarRun(nowSeconds: Double): Double? {
+        val h = hour ?: return null // Older schedules used fixed intervals only.
+        val m = minute ?: return null
+        val today = Instant.ofEpochSecond(kotlin.math.floor(nowSeconds).toLong()).atZone(timezone).toLocalDate()
+        for (offset in 0L..7L) {
+            val date = today.plusDays(offset)
+            val day = date.dayOfWeek.value
+            if (rule == "weekdays" && day > 5) continue
+            // Apple Calendar numbers Sunday as 1, java.time numbers Monday as 1.
+            if (rule == "weekly" && day % 7 + 1 !in weekdays.orEmpty()) continue
+            val slot = date.atTime(h, m).atZone(timezone).toEpochSecond().toDouble()
+            if (slot > nowSeconds) return slot
+        }
+        error("定时任务没有可用的执行日期")
+    }
+
     @Synchronized
     fun createSchedule(
         name: String?,
@@ -2577,15 +2599,26 @@ class CloudGatewayState(
         rule: String?,
         intervalMinutes: Int? = null,
         deviceId: String = "remote",
+        hour: Int? = null,
+        minute: Int? = null,
+        weekdays: List<Int>? = null,
     ): Pair<Int, Any> {
         val cleanName = name?.trim().orEmpty()
-        val cleanPrompt = prompt?.trim().orEmpty()
+        val cleanPrompt = CredentialRedactor.redact(prompt?.trim().orEmpty())
         val cleanRule = rule?.trim().orEmpty()
-        if (cleanName.isEmpty() || cleanPrompt.isEmpty() || cleanRule !in VALID_SCHEDULE_RULES) {
-            return 400 to "需要 name、prompt 与合法的 rule"
-        }
+        if (!NativeTaskRequest.validTitle(cleanName)) return 400 to "name 必须为 1..${NativeTaskRequest.MAX_TITLE_LENGTH} 字符"
+        if (!NativeTaskRequest.validText(cleanPrompt)) return 400 to "prompt 必须为 1..${NativeTaskRequest.MAX_TEXT_LENGTH} 字符"
+        if (cleanRule !in VALID_SCHEDULE_RULES) return 400 to "需要合法的 rule"
         if (intervalMinutes != null && intervalMinutes !in 15..10080) {
             return 400 to "规则间隔须为 15..10080 分钟"
+        }
+        if (hour != null || minute != null || weekdays != null) {
+            if (cleanRule !in setOf("daily", "weekdays", "weekly") || hour !in 0..23 || minute !in 0..59) {
+                return 400 to "日历任务需要有效的小时和分钟"
+            }
+            if (cleanRule == "weekly") {
+                if (weekdays.isNullOrEmpty() || weekdays.any { it !in 1..7 }) return 400 to "请选择有效的星期"
+            } else if (weekdays != null) return 400 to "只有每周任务可以指定星期"
         }
         val resolvedInterval = when (cleanRule) {
             "interval" -> intervalMinutes ?: 60
@@ -2597,21 +2630,23 @@ class CloudGatewayState(
         val boundOwnerDeviceId = deviceId.trim().takeIf { it.isNotEmpty() && it != "remote" }
         // C3 §5.2: Remote schedule creation NEVER enables autoApproveOrdinary or autoApproveHighRisk
         val now = clockEpochSeconds()
-        val schedule = ScheduleSummaryDto(
+        val draft = ScheduleSummaryDto(
             id = UUID.randomUUID().toString().lowercase(),
             name = cleanName,
-            prompt = CredentialRedactor.redact(cleanPrompt),
+            prompt = cleanPrompt,
             rule = cleanRule,
             enabled = true,
             running = false,
             paused = false,
-            nextRunAt = now + (resolvedInterval * 60.0),
+            hour = hour,
+            minute = minute,
+            weekdays = weekdays?.distinct()?.sorted(),
             autoApprovesHighRisk = false,
             ownerDeviceId = boundOwnerDeviceId,
             intervalMinutes = resolvedInterval,
         )
-        schedules[schedule.id] = schedule
-        persistSchedules()
+        val schedule = draft.copy(nextRunAt = draft.nextCalendarRun(now) ?: (now + resolvedInterval * 60.0))
+        persistSchedules(mapOf(schedule.id to schedule))
         recordAudit("amber-schedule-create", mapOf("device" to deviceId, "name" to schedule.name))
         return 200 to schedule
     }
@@ -2621,7 +2656,8 @@ class CloudGatewayState(
         val existing = schedules[id] ?: return 404 to "找不到这个定时任务"
         val now = clockEpochSeconds()
         val nextRunAt = if (enabled) {
-            existing.nextRunAt?.takeIf { it > now } ?: (now + (existing.intervalMinutes ?: 60).coerceIn(15, 10080) * 60.0)
+            existing.nextCalendarRun(now) ?: existing.nextRunAt?.takeIf { it > now }
+                ?: (now + (existing.intervalMinutes ?: 60).coerceIn(15, 10080) * 60.0)
         } else {
             existing.nextRunAt
         }
@@ -2630,8 +2666,7 @@ class CloudGatewayState(
             paused = if (enabled) false else existing.paused,
             nextRunAt = nextRunAt,
         )
-        schedules[id] = updated
-        persistSchedules()
+        persistSchedules(mapOf(id to updated))
         recordAudit(
             "amber-schedule-enabled",
             mapOf("device" to deviceId, "schedule" to id, "enabled" to enabled.toString()),
@@ -2678,8 +2713,7 @@ class CloudGatewayState(
             lastError = null,
             ownerDeviceId = existing.ownerDeviceId ?: ownerDevice.id,
         )
-        schedules[id] = claimed
-        persistSchedules()
+        persistSchedules(mapOf(id to claimed))
         recordAudit("amber-schedule-run", mapOf("device" to requesterDevice.id, "schedule" to id, "slot" to slotEpochSec.toString()))
         return ManualClaimResult.Claimed(ClaimedScheduleRun(claimed, ownerDevice, slotEpochSec))
     }
@@ -2687,9 +2721,9 @@ class CloudGatewayState(
     @Synchronized
     fun claimDueSchedules(nowSeconds: Double = clockEpochSeconds()): List<ClaimedScheduleRun> {
         val claimed = mutableListOf<ClaimedScheduleRun>()
-        var changed = false
+        val changes = mutableMapOf<String, ScheduleSummaryDto>()
         val pairedDevices = loadDevicesStrict()
-        for ((id, existing) in schedules.toMap()) {
+        for ((id, existing) in schedules) {
             if (!existing.enabled || existing.paused) continue
             // Legacy records lack a complete execution contract and require manual binding.
             val ownerId = existing.ownerDeviceId ?: continue
@@ -2698,14 +2732,14 @@ class CloudGatewayState(
             if (nowSeconds < nextRun) continue
             val ownerDevice = pairedDevices.firstOrNull { it.id == ownerId }
             if (ownerDevice == null) {
-                schedules[id] = existing.copy(lastError = "owner_unpaired")
-                changed = true
+                changes[id] = existing.copy(lastError = "owner_unpaired")
                 continue
             }
             val stepSec = interval.coerceIn(15, 10080) * 60.0
-            val future = nextRun + (kotlin.math.floor((nowSeconds - nextRun) / stepSec) + 1) * stepSec
+            val future = existing.nextCalendarRun(nowSeconds)
+                ?: (nextRun + (kotlin.math.floor((nowSeconds - nextRun) / stepSec) + 1) * stepSec)
             if (existing.running) {
-                schedules[id] = existing.copy(nextRunAt = future)
+                changes[id] = existing.copy(nextRunAt = future)
                 recordAudit("amber-schedule-skipped_overlap", mapOf("schedule" to id))
             } else {
                 val slot = kotlin.math.floor(nextRun).toLong()
@@ -2719,13 +2753,12 @@ class CloudGatewayState(
                     lastSlotEpochSec = slot,
                     lastError = null,
                 )
-                schedules[id] = updated
+                changes[id] = updated
                 claimed += ClaimedScheduleRun(updated, ownerDevice, slot)
                 recordAudit("amber-schedule-due-claim", mapOf("schedule" to id, "slot" to slot.toString()))
             }
-            changed = true
         }
-        if (changed) persistSchedules()
+        if (changes.isNotEmpty()) persistSchedules(changes)
         return claimed
     }
 
@@ -2914,17 +2947,15 @@ class CloudGatewayState(
     }
 
     private fun loadSchedulesFromDisk() {
-        if (!schedulesFile.exists()) return
-        runCatching {
-            val loaded = json.decodeFromString<List<ScheduleSummaryDto>>(schedulesFile.readText())
-            for (s in loaded) {
-                schedules[s.id] = s
-            }
-        }
+        if (Files.notExists(schedulesFile.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return
+        val loaded = json.decodeFromString<List<ScheduleSummaryDto>>(Files.readString(schedulesFile.toPath()))
+        for (schedule in loaded) schedules[schedule.id] = schedule
     }
 
-    private fun persistSchedules() {
-        atomicWrite(schedulesFile, json.encodeToString(schedules.values.toList()))
+    private fun persistSchedules(changes: Map<String, ScheduleSummaryDto> = emptyMap()) {
+        val candidate = if (changes.isEmpty()) schedules else schedules + changes
+        atomicWrite(schedulesFile, json.encodeToString(candidate.values.toList()))
+        schedules.putAll(changes)
     }
 
     private fun atomicWrite(target: File, content: String) {

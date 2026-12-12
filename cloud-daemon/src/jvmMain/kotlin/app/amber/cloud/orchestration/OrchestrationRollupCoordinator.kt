@@ -73,14 +73,16 @@ internal class OrchestrationRollupCoordinator(
         principal: CloudPrincipal,
         report: WorkerSettlementReport,
         nowEpochMs: Long,
+        failedInputIds: Set<String> = emptySet(),
     ): CloudWorkItemRecord = settlementMutex.withLock {
-        reportWorkerSettlementLocked(principal, report, nowEpochMs)
+        reportWorkerSettlementLocked(principal, report, nowEpochMs, failedInputIds)
     }
 
     private suspend fun reportWorkerSettlementLocked(
         principal: CloudPrincipal,
         report: WorkerSettlementReport,
         nowEpochMs: Long,
+        failedInputIds: Set<String>,
     ): CloudWorkItemRecord {
         if (principal is CloudPrincipal.Worker && principal.workItemId != report.workItemId) {
             throw PrincipalPermissionException(
@@ -96,7 +98,14 @@ internal class OrchestrationRollupCoordinator(
         if (existing.state.isTerminal) {
             return existing
         }
-        if(report.outcome!="cancelled" && (kernel.workerEvents.isStopping(existing.workItemId)||kernel.workerEvents.pending(existing.workItemId).isNotEmpty()))return existing
+        val cancelling = report.outcome == "cancelled"
+        if (!cancelling) synchronized(kernel.store) {
+            if (kernel.workerEvents.isStopping(existing.workItemId)) return existing
+            if (kernel.workerEvents.pending(existing.workItemId).any { it.id !in failedInputIds }) {
+                if (failedInputIds.isNotEmpty()) kernel.store.dialogue.failWorkerInputs(failedInputIds)
+                return existing
+            }
+        }
 
         val reportDocPath = "inbox/${existing.workItemId}/report.md"
         val reportMarkdown = formatTimestampFreeSettlementMarkdown(existing, report)
@@ -149,8 +158,16 @@ internal class OrchestrationRollupCoordinator(
         )
         synchronized(kernel.store) {
             // Acceptance and terminal admission share the store monitor: an ACKed input cannot slip past settlement.
-            if(report.outcome!="cancelled" && (kernel.workerEvents.isStopping(existing.workItemId)||kernel.workerEvents.pending(existing.workItemId).isNotEmpty()))return existing
-            kernel.store.upsertWorkItem(settled)
+            if (!cancelling && kernel.workerEvents.isStopping(existing.workItemId)) return existing
+            val interrupted = !cancelling && kernel.workerEvents.pending(existing.workItemId).any { it.id !in failedInputIds }
+            if (failedInputIds.isNotEmpty()) {
+                kernel.store.dialogue.failWorkerInputs(failedInputIds) {
+                    if (!interrupted) kernel.store.upsertWorkItem(settled)
+                }
+            } else if (!interrupted) {
+                kernel.store.upsertWorkItem(settled)
+            }
+            if (interrupted) return existing
         }
         kernel.settlementListener(settled,report)
         existing.workerSessionId?.let { sessionId ->

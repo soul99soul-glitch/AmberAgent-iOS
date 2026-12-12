@@ -72,6 +72,8 @@ struct DesktopImportedDocument: Identifiable, Equatable, Sendable {
 enum DesktopDocumentImport {
     static let maximumFileBytes = 32 * 1_024 * 1_024
     static let maximumInlineMediaBytes = 15 * 1_024 * 1_024
+    static let attachmentDirectory = (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ?? FileManager.default.temporaryDirectory).appendingPathComponent("AmberMacAttachments", isDirectory: true)
 
     static func read(_ url: URL) async throws -> DesktopImportedDocument {
         if let media = detectMediaKind(name: url.lastPathComponent, remoteType: nil) {
@@ -269,10 +271,7 @@ enum DesktopDocumentImport {
             .last
             .map(String.init)
             .flatMap { $0 == "." || $0 == ".." || $0.isEmpty ? nil : $0 } ?? "attachment"
-        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = baseDir
-            .appendingPathComponent("AmberMacAttachments", isDirectory: true)
+        let dir = attachmentDirectory
             .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -452,10 +451,7 @@ enum DesktopDocumentImport {
             .last
             .map(String.init)
             .flatMap { $0 == "." || $0 == ".." || $0.isEmpty ? nil : $0 } ?? "attachment"
-        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = baseDir
-            .appendingPathComponent("AmberMacAttachments", isDirectory: true)
+        let dir = attachmentDirectory
             .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

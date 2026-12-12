@@ -192,7 +192,7 @@ import XCTest
 
     /// A scheduled run used to build its context without `historySnapshot`, so `history_search` answered
     /// "没有可检索的历史记录" even though the transcript was right there.
-    func testScheduledRunContextCarriesAHistorySnapshot() {
+    func testScheduledRunContextCarriesAHistorySnapshot() async throws {
         let conversation = DesktopConversation(title: "scheduled", messages: [
             DesktopMessage(role: .user, text: "第一轮"),
             DesktopMessage(role: .assistant, text: "第一轮回答"),
@@ -201,6 +201,7 @@ import XCTest
         XCTAssertNil(context.historySnapshot, "the default stays nil for callers that do not opt in")
         let withHistory = DesktopRunContext(conversationID: conversation.id, toolsEnabled: true,
             historySnapshot: { (conversation.messages, []) })
-        XCTAssertEqual(withHistory.historySnapshot?().messages.count, 2)
+        let snapshot = try await withHistory.historySnapshot?()
+        XCTAssertEqual(snapshot?.messages.count, 2)
     }
 }

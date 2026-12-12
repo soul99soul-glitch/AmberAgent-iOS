@@ -79,6 +79,19 @@ class OpenAISseLineParserTest {
     }
 
     @Test
+    fun nestedObjectLineDoesNotSplitMultilineChatEvent() {
+        val parser = OpenAISseLineParser()
+        assertNull(parser.consume("""data: {"choices":["""))
+        assertNull(parser.consume("""data: {"delta":{"content":"你好"},"finish_reason":"stop"}"""))
+        assertNull(parser.consume("data: ]}"))
+        val event = requireNotNull(parser.consume(""))
+        val terminal = OpenAIStreamTerminalState(OpenAIStreamKind.CHAT_COMPLETIONS)
+        assertEquals(1, terminal.observe(event.data).size)
+        terminal.requireCompleted()
+        assertEquals("你好", textDelta(OpenAIKmpProvider().parseChatCompletionStreamData(event.data).single()))
+    }
+
+    @Test
     fun doneMarkerIsEmittedImmediately() {
         val parser = OpenAISseLineParser()
 

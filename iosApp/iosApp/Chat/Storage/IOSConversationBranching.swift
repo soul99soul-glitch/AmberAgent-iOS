@@ -198,7 +198,8 @@ extension IOSConversationStore {
     /// assistant node, select it, and drop stale nodes after that reply.
     @discardableResult
     func appendVariantAndTruncateAfter(
-        messageIndex: Int,
+        messageIndex: Int? = nil,
+        regeneration: PendingAssistantRegeneration? = nil,
         message: UIMessage,
         trailingMessages: [UIMessage] = [],
         conversationId: KotlinUuid
@@ -211,16 +212,25 @@ extension IOSConversationStore {
             id: conversationId,
             operation: "保存重新生成分支"
         ),
-              acceptsImportEpoch(operationImportEpoch),
-              messageIndex >= 0,
-              messageIndex < conversation.messageNodes.count else {
+              acceptsImportEpoch(operationImportEpoch) else {
             return false
         }
-        var nodes = Array(conversation.messageNodes.prefix(messageIndex + 1))
-        let node = nodes[messageIndex]
+        let index: Int
+        if let regeneration {
+            guard let relocated = conversation.messageNodes.firstIndex(where: { $0.id == regeneration.targetNodeId }),
+                  conversation.messageNodes[relocated].currentMessage.id == regeneration.selectedMessageId else {
+                return false
+            }
+            index = relocated
+        } else {
+            guard let messageIndex, conversation.messageNodes.indices.contains(messageIndex) else { return false }
+            index = messageIndex
+        }
+        var nodes = Array(conversation.messageNodes.prefix(index + 1))
+        let node = nodes[index]
         var variants = node.messages
         variants.append(message)
-        nodes[messageIndex] = MessageNode(
+        nodes[index] = MessageNode(
             id: node.id,
             messages: variants,
             selectIndex: Int32(variants.count - 1),
@@ -240,7 +250,7 @@ extension IOSConversationStore {
             expectedImportEpoch: operationImportEpoch,
             ownsBranchMutation: true
         ) else { return false }
-        let dropped = conversation.messageNodes.dropFirst(messageIndex + 1).flatMap { $0.messages.map { $0.id.toHexDashString() } }
+        let dropped = conversation.messageNodes.dropFirst(index + 1).flatMap { $0.messages.map { $0.id.toHexDashString() } }
         let retained = trailingMessages.map { $0.id.toHexDashString() } + [message.id.toHexDashString()]
         interactionStore.removeMessages(Set(dropped).subtracting(retained), in: conversationId.toHexDashString())
         if currentConversation?.id == conversationId {
@@ -300,7 +310,8 @@ extension IOSConversationStore {
     @discardableResult
     func deleteMessage(
         messageId: String,
-        conversationId: KotlinUuid? = nil
+        conversationId: KotlinUuid? = nil,
+        didDelete: (Set<String>) -> Void = { _ in }
     ) async -> Bool {
         let normalizedId = messageId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedId.isEmpty else { return false }
@@ -330,7 +341,9 @@ extension IOSConversationStore {
             expectedImportEpoch: operationImportEpoch,
             ownsBranchMutation: true
         ) else { return false }
-        interactionStore.removeMessages(Set(removed.messages.map { $0.id.toHexDashString() }), in: targetConversationId.toHexDashString())
+        let removedIDs = Set(removed.messages.map { $0.id.toHexDashString() })
+        interactionStore.removeMessages(removedIDs, in: targetConversationId.toHexDashString())
+        didDelete(removedIDs)
         if currentConversation?.id == targetConversationId {
             setCurrent(persisted)
         }

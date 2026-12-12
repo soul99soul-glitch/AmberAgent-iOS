@@ -160,7 +160,8 @@ final class IOSVoiceCallSessionTests: XCTestCase {
             mcpTools: [],
             miniAppRepository: IOSMiniAppRepository(),
             miniAppRuntimeEnabled: false,
-            conversationId: convId
+            conversationId: convId,
+            promptRendererVersion: .v1
         )
 
         // Before call: no voice call prompt
@@ -180,7 +181,8 @@ final class IOSVoiceCallSessionTests: XCTestCase {
             mcpTools: [],
             miniAppRepository: IOSMiniAppRepository(),
             miniAppRuntimeEnabled: false,
-            conversationId: UUID().uuidString.lowercased()
+            conversationId: UUID().uuidString.lowercased(),
+            promptRendererVersion: .v1
         )
         let other = otherBuilder.injectingRuntimeContext(into: [userMsg], coalesceSystemMessages: false)
         XCTAssertFalse(containsVoicePrompt(in: other))
@@ -189,6 +191,42 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         VoiceCallRuntimeRegistry.shared.deactivate(conversationId: convId)
         let after = builder.injectingRuntimeContext(into: [userMsg], coalesceSystemMessages: false)
         XCTAssertFalse(containsVoicePrompt(in: after))
+    }
+
+    func testV2VoicePromptPrecedesOriginalTextAndAudioOnlyInActiveConversation() throws {
+        let id = UUID().uuidString.lowercased()
+        var builder = ChatRuntimeContextBuilder(
+            sharedSettings: makeIsolatedSettingsStore(), mcpTools: [], miniAppRepository: IOSMiniAppRepository(),
+            miniAppRuntimeEnabled: false, conversationId: id, promptRendererVersion: .v2
+        )
+        let audio = UIMessagePart.Audio(url: "file:///voice.mp3", fileName: "voice.mp3", mime: "audio/mpeg", metadata: nil)
+        let user = UIMessage(id: KotlinUuid.companion.random(), role: .user,
+            parts: [UIMessagePart.Text(text: "听一下", metadata: nil), audio], annotations: [],
+            createdAt: chatNowLocalDateTime(), finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+        func render() -> [UIMessage] {
+            builder.injectingRuntimeContext(into: [user], coalesceSystemMessages: false)
+        }
+        func hasSpokenPrompt() -> Bool {
+            render().contains { $0.toText().contains(VoiceCallPromptPolicy.spokenStylePrompt) }
+        }
+        XCTAssertFalse(hasSpokenPrompt())
+        VoiceCallRuntimeRegistry.shared.activate(conversationId: id)
+        defer { VoiceCallRuntimeRegistry.shared.deactivate(conversationId: id) }
+        let during = render()
+        XCTAssertFalse(containsVoicePrompt(in: during))
+        let sent = try XCTUnwrap(during.last { $0.role == .user })
+        XCTAssertEqual(sent.id, user.id)
+        let envelope = try XCTUnwrap(sent.parts.first as? UIMessagePart.Text)
+        XCTAssertTrue(ChatRuntimeContextBuilder.isDynamicEnvelopePart(envelope))
+        XCTAssertTrue(envelope.text.contains(VoiceCallPromptPolicy.spokenStylePrompt))
+        XCTAssertEqual(ChatRuntimeContextBuilder.realUserText(of: sent), "听一下")
+        XCTAssertEqual((sent.parts.last as? UIMessagePart.Audio)?.url, audio.url)
+        XCTAssertEqual(user.parts.count, 2)
+        builder.conversationId = UUID().uuidString.lowercased()
+        XCTAssertFalse(hasSpokenPrompt())
+        VoiceCallRuntimeRegistry.shared.deactivate(conversationId: id)
+        builder.conversationId = id
+        XCTAssertFalse(hasSpokenPrompt())
     }
 
     // MARK: - VoiceCallSession Inline Failure, Fine-Grained Phases, Ready Cue, Haptics & Backchannel Guard
@@ -219,6 +257,66 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertFalse(session.keepsCallSurfaceVisible)
     }
 
+    func testImmersiveAudioStartupFailureReturnsToInlineRetry() async {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let pipeline = StubVoiceAudioPipeline()
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline, ttsPlayer: IOSTTSPlayer(),
+            asrFactory: { _ in StubVoiceASRService() }, transportFactory: { StubVoiceCallTransport() }
+        )
+        pipeline.onStart = { [weak session] in
+            XCTAssertEqual(session?.phase, .connecting)
+            session?.togglePresentationMode()
+            XCTAssertEqual(session?.presentationMode, .immersiveOrb)
+            throw NSError(domain: "AudioStart", code: 1, userInfo: [NSLocalizedDescriptionKey: "测试失败"])
+        }
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        XCTAssertEqual(session.presentationMode, .inlineTalkBar)
+        XCTAssertEqual(session.phase, .failed)
+        XCTAssertTrue(session.keepsCallSurfaceVisible)
+        XCTAssertTrue(session.errorMessage?.contains("测试失败") == true)
+        XCTAssertFalse(session.requiresSettingsRedirect)
+        pipeline.onStart = nil
+        await session.retryLastCall()
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertNil(session.errorMessage)
+        session.endCall()
+    }
+
+    func testImmersiveSpeechFallbackDenialRestoresInlineSettingsAndDismiss() async throws {
+        let settings = makeIsolatedSettingsStore()
+        var prefs = settings.voiceSettings
+        prefs.asrMode = .geminiTranscribeLive
+        settings.voiceSettings = prefs
+        try settings.saveGeminiLiveConfiguration(apiKey: "test", baseUrl: GeminiLiveWireProtocol.defaultApiKeyBaseUrl)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let asr = StubVoiceASRService()
+        var openedSettings = false
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false,
+                                                     denySpeech: true, onOpenSettings: { openedSettings = true }),
+            audioPipeline: StubVoiceAudioPipeline(), ttsPlayer: IOSTTSPlayer(),
+            asrFactory: { _ in asr }, transportFactory: { StubVoiceCallTransport() }
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        XCTAssertEqual(session.phase, .listening)
+        session.togglePresentationMode()
+        asr.onFallbackToSystemRequested?(GeminiTranscribeWireProtocol.networkFallbackNotice)
+        for _ in 0..<100 where session.phase != .failed { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(session.presentationMode, .inlineTalkBar)
+        XCTAssertEqual(session.phase, .failed)
+        XCTAssertTrue(session.keepsCallSurfaceVisible)
+        XCTAssertEqual(session.errorMessage, GeminiTranscribeWireProtocol.systemUnavailableNotice)
+        XCTAssertTrue(session.requiresSettingsRedirect)
+        session.openSystemSettings()
+        XCTAssertTrue(openedSettings)
+        session.dismissFailedState()
+        XCTAssertFalse(session.keepsCallSurfaceVisible)
+        XCTAssertFalse(session.requiresSettingsRedirect)
+    }
+
     func testHangupWhilePermissionPromptIsPendingDoesNotConnectLate() async {
         let settings = makeIsolatedSettingsStore()
         let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
@@ -237,6 +335,67 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertFalse(pipeline.started)
         XCTAssertEqual(pipeline.readyCueCount, 0)
         XCTAssertFalse(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: vm.currentConversationId?.toHexDashString()))
+    }
+
+    func testLateCrossDeviceAnswerCompletesWithoutSpeakingIntoNextCall() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let gateway = MacGatewayStore(defaults: settings.defaults, loadToken: { _ in nil },
+                                      saveToken: { _, _ in true }, deleteToken: { _ in })
+        let client = MacGatewayClient(addrs: ["test.invalid"], port: 443, fingerprint: "", token: "test",
+            transport: { request, _ in
+                let url = try XCTUnwrap(request.url)
+                let id = url.deletingLastPathComponent().lastPathComponent
+                let body = #"{"resolved":true,"id":"\#(id)","status":"answered"}"#
+                return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            })
+        gateway.configureForTesting(connection: .init(gatewayId: "test", name: "Test", addrs: ["test.invalid"],
+                                                      port: 443, fingerprint: "", deviceId: "phone"), client: client)
+        let submitted = expectation(description: "first decision applied, acknowledgement still pending")
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        gateway.activeCrossDeviceCardStatusUpdater = { id, status, _ in
+            guard id == "approval:first" else { return }
+            XCTAssertEqual(status, .done)
+            submitted.fulfill()
+            for await _ in gate { break }
+        }
+        let first = StubVoiceCallTransport()
+        let second = StubVoiceCallTransport()
+        first.handlesFullDuplexAudio = true
+        second.handlesFullDuplexAudio = true
+        var transports = [first, second]
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            approvalGateway: gateway, audioPipeline: StubVoiceAudioPipeline(), ttsPlayer: IOSTTSPlayer(),
+            transportFactory: { transports.removeFirst() }, postCallDigestEnabled: false
+        )
+        defer { session.endCall() }
+        func answer(_ id: String, option: String, using transport: StubVoiceCallTransport) {
+            gateway.pendingCrossDeviceApprovals = [IOSPendingApprovalItem(
+                id: id, kind: "ask_user", toolCallId: id, toolName: "ask_user", detail: "出发日期？",
+                highRisk: false, riskLevel: "L1", requiresLocalApproval: false,
+                options: ["周一", option], createdAtMs: 1, pairingDeviceId: "phone"
+            )]
+            session.pollPendingInteractionOnce()
+            transport.callbacks?.onAudioLevelsChanged?(0.3, 0)
+            transport.callbacks?.onUserTurnCompleted?(id, "第二项")
+        }
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        answer("first", option: "周五", using: first)
+        await fulfillment(of: [submitted], timeout: 2)
+        session.endCall()
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        release.finish()
+        for _ in 0..<100 where !gateway.busyCrossDeviceApprovalIds.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(gateway.busyCrossDeviceApprovalIds.isEmpty)
+        XCTAssertTrue(gateway.pendingCrossDeviceApprovals.isEmpty)
+        answer("second", option: "周日", using: second)
+        for _ in 0..<100 where !second.contexts.contains(where: { $0.contains("已把你的选择") }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(second.contexts.contains { $0.contains("周五") })
+        XCTAssertEqual(second.contexts.filter { $0.contains("已把你的选择「周日」") }.count, 1)
     }
 
     func testRemoteVoiceReplyRequiresMatchingReceiptAndIgnoresOtherReplies() {
@@ -976,12 +1135,15 @@ private struct StubPermissionChecker: VoiceCallPermissionChecking {
     let granted: Bool
     let message: String?
     let needsSettings: Bool
+    var denySpeech = false
+    var onOpenSettings: (() -> Void)?
 
     func ensurePermissions(requireSpeechRecognition: Bool) async -> (granted: Bool, message: String?, needsSettings: Bool) {
-        (granted, message, needsSettings)
+        if requireSpeechRecognition && denySpeech { return (false, nil, true) }
+        return (granted, message, needsSettings)
     }
 
-    func openAppSettings() {}
+    func openAppSettings() { onOpenSettings?() }
 }
 
 @MainActor
@@ -1018,7 +1180,11 @@ private final class StubVoiceAudioPipeline: VoiceAudioPipelineControlling {
     var resumeCount = 0
     var resumeError: Error?
 
-    func start() async throws { started = true }
+    var onStart: (() throws -> Void)?
+    func start() async throws {
+        try onStart?()
+        started = true
+    }
     func stop() { started = false }
     func resumeAfterInterruption() async throws {
         resumeCount += 1
@@ -1041,6 +1207,7 @@ private final class StubVoiceAudioPipeline: VoiceAudioPipelineControlling {
 
 @MainActor
 private final class StubVoiceASRService: VoiceASRServiceProtocol {
+    var onFallbackToSystemRequested: ((String) -> Void)?
     var onPartialTranscript: ((String) -> Void)?
     var onFinalTranscript: ((String) -> Void)?
     var onError: ((String) -> Void)?
@@ -1058,6 +1225,10 @@ private final class StubVoiceASRService: VoiceASRServiceProtocol {
 private final class StubVoiceCallTransport: VoiceCallTransport {
     let transportName = "stub"
     var handlesFullDuplexAudio = false
+    var contexts: [String] = []
+    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async {
+        contexts.append(text)
+    }
     var callbacks: VoiceCallTransportCallbacks?
     var submittedUtterances: [String] = []
     var cancelCount = 0

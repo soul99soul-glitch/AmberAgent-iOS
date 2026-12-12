@@ -21,6 +21,7 @@ struct DesktopVoiceSettingsView: View {
     @State private var cloudAsrKeyDraft = ""
     @State private var cloudAsrKeySavedMessage: String?
     @State private var isEditingInlineGeminiASRKey = false
+    @State private var geminiKeyClearError: String?
 
     private var voiceSettings: DesktopVoiceSettings { settings.voiceSettings }
     private var activeProfile: TtsEngineProfile { settings.activeTtsProfile() }
@@ -38,9 +39,7 @@ struct DesktopVoiceSettingsView: View {
         }
         .onDisappear {
             cancelCodexVoiceLogin()
-            if speech?.currentMessageID == previewMessageID {
-                speech?.stop()
-            }
+            speech?.stop(messageID: previewMessageID)
         }
         .task {
             await speech?.loadVoices()
@@ -274,11 +273,11 @@ struct DesktopVoiceSettingsView: View {
                     togglePreviewSpeech()
                 } label: {
                     Label(
-                        speech?.isSpeaking == true ? "停止试听" : "试听声音",
-                        systemImage: speech?.isSpeaking == true ? "stop.fill" : "play.fill"
+                        speech?.currentMessageID == previewMessageID ? "停止试听" : "试听声音",
+                        systemImage: speech?.currentMessageID == previewMessageID ? "stop.fill" : "play.fill"
                     )
                 }
-                .disabled(speech == nil)
+                .disabled(speech == nil || speech?.isReservedForCall == true)
 
                 if speech?.isLoadingVoices == true {
                     ProgressView().controlSize(.small)
@@ -302,8 +301,8 @@ struct DesktopVoiceSettingsView: View {
 
     private func togglePreviewSpeech() {
         guard let speech else { return }
-        if speech.isSpeaking {
-            speech.stop()
+        if speech.currentMessageID == previewMessageID {
+            speech.stop(messageID: previewMessageID)
         } else {
             _ = speech.speak(
                 text: "你好，我是\(settings.assistantDisplayName)，这是语音试听。",
@@ -356,13 +355,28 @@ struct DesktopVoiceSettingsView: View {
                         }
                     )
                 } else if let geminiConfig {
-                    Text(
-                        geminiConfig.providerId == IOSCredentialSideTable.geminiLiveCredentials
-                            ? "已复用 Gemini API Key"
-                            : "已复用「\(geminiConfig.providerName)」密钥"
-                    )
-                    .font(.system(size: 12))
-                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    let dedicated = geminiConfig.providerId == IOSCredentialSideTable.geminiLiveCredentials
+                    HStack {
+                        Text(dedicated ? "已使用 Gemini 专用密钥" : "已复用「\(geminiConfig.providerName)」密钥")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                        Spacer()
+                        Button(dedicated ? "修改" : "设置专用密钥") {
+                            geminiKeyClearError = nil
+                            isEditingInlineGeminiASRKey = true
+                        }
+                        if dedicated {
+                            Button("清除专用密钥", role: .destructive) {
+                                do {
+                                    try settings.clearGeminiLiveConfiguration()
+                                    geminiKeyClearError = nil
+                                } catch { geminiKeyClearError = error.localizedDescription }
+                            }
+                        }
+                    }
+                    if let geminiKeyClearError {
+                        Text(geminiKeyClearError).font(.system(size: 12)).foregroundStyle(DesktopTheme.danger)
+                    }
                 }
             } else if voiceSettings.asrMode == .onDevicePreferred {
                 Text("本机实时识别，默认")
@@ -394,6 +408,9 @@ struct DesktopVoiceSettingsView: View {
                             var updated = settings.voiceSettings
                             updated.cloudAsrBaseUrl = value
                             settings.voiceSettings = updated
+                            if updated.cloudAsrApiKeyRef != nil, settings.voiceSettings.cloudAsrApiKeyRef == nil {
+                                cloudAsrKeySavedMessage = "接口地址已更改，请重新填写 API Key"
+                            }
                         }
                     ), prompt: Text("https://api.openai.com/v1"))
                     HStack {
@@ -403,9 +420,23 @@ struct DesktopVoiceSettingsView: View {
                             prompt: Text(voiceSettings.cloudAsrApiKeyRef != nil ? "已保存（输入新密钥覆盖）" : "填写 API Key")
                         )
                         Button("保存") {
-                            settings.setCloudAsrApiKey(cloudAsrKeyDraft)
+                            guard settings.setCloudAsrApiKey(cloudAsrKeyDraft) else {
+                                cloudAsrKeySavedMessage = "保存失败，请检查密钥和钥匙串权限。"
+                                return
+                            }
                             cloudAsrKeyDraft = ""
                             cloudAsrKeySavedMessage = "已保存"
+                        }
+                        .disabled(cloudAsrKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if voiceSettings.cloudAsrApiKeyRef != nil {
+                            Button("删除密钥", role: .destructive) {
+                                guard settings.clearCloudAsrApiKey() else {
+                                    cloudAsrKeySavedMessage = "删除失败，请检查钥匙串权限。"
+                                    return
+                                }
+                                cloudAsrKeyDraft = ""
+                                cloudAsrKeySavedMessage = "已删除"
+                            }
                         }
                     }
                     if let cloudAsrKeySavedMessage {
@@ -583,7 +614,8 @@ private struct DesktopTTSEngineEditorSheet: View {
                     TextField(
                         "API Key",
                         text: $apiKeyInput,
-                        prompt: Text(initialProfile != nil ? "留空保持不变" : "填写 API Key")
+                        prompt: Text(initialProfile?.matchesManualService(provider: provider, baseUrl: baseUrl) == true
+                                     ? "留空保持不变" : "填写 API Key")
                     )
                     .privacySensitive()
                 }
@@ -712,6 +744,11 @@ private struct DesktopTTSEngineEditorSheet: View {
             miniMaxPronunciationRules: provider == .minimax && !pronunciationRules.isEmpty ? pronunciationRules : nil
         )
         let keyArg = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : apiKeyInput
+        if linkedProviderId.isEmpty, keyArg == nil, let initialProfile,
+           !initialProfile.matchesManualService(provider: provider, baseUrl: baseUrl) {
+            errorMessage = "服务来源已更改，请重新填写 API Key"
+            return
+        }
         if onSave(profile, keyArg) {
             dismiss()
         } else {
@@ -722,7 +759,7 @@ private struct DesktopTTSEngineEditorSheet: View {
     }
 }
 
-// MARK: - Inline Shared Gemini API Key Fields (Plaintext, Auto-Save)
+// MARK: - Inline Shared Gemini API Key Fields
 
 private struct DesktopGeminiLiveInlineKeyFields: View {
     let settings: DesktopSettings
@@ -730,7 +767,7 @@ private struct DesktopGeminiLiveInlineKeyFields: View {
 
     private enum Field: Hashable { case apiKey, endpoint }
     @FocusState private var focusedField: Field?
-    @State private var apiKey: String
+    @State private var apiKey = ""
     @State private var baseUrl: String
     @State private var keyWasEdited = false
     @State private var showsAddress = false
@@ -744,13 +781,12 @@ private struct DesktopGeminiLiveInlineKeyFields: View {
     ) {
         self.settings = settings
         self.onEditingChanged = onEditingChanged
-        _apiKey = State(initialValue: configuration?.apiKey ?? "")
         _baseUrl = State(initialValue: configuration?.baseUrl ?? GeminiLiveWireProtocol.defaultApiKeyBaseUrl)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField(
+            SecureField(
                 "Gemini API Key",
                 text: Binding(
                     get: { apiKey },
@@ -797,17 +833,20 @@ private struct DesktopGeminiLiveInlineKeyFields: View {
                     .foregroundStyle(DesktopTheme.danger)
             }
         }
+        .onAppear {
+            if settings.resolvedGeminiLiveConfiguration() != nil { focusedField = .apiKey }
+        }
         .onSubmit {
             debounceSaveTask?.cancel()
             saveIfEdited()
             focusedField = nil
-            onEditingChanged?(false)
+            if saveError == nil { onEditingChanged?(false) }
         }
         .onChange(of: focusedField) { _, field in
             if field == nil {
                 debounceSaveTask?.cancel()
                 saveIfEdited()
-                onEditingChanged?(false)
+                if saveError == nil { onEditingChanged?(false) }
             } else {
                 onEditingChanged?(true)
             }
@@ -835,9 +874,6 @@ private struct DesktopGeminiLiveInlineKeyFields: View {
         let endpoint = trimmedBase.isEmpty ? GeminiLiveWireProtocol.defaultApiKeyBaseUrl : trimmedBase
         let input = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard endpoint != savedEndpoint || (keyWasEdited && !input.isEmpty && input != saved?.apiKey) else {
-            if !keyWasEdited {
-                apiKey = saved?.apiKey ?? ""
-            }
             saveError = nil
             return
         }

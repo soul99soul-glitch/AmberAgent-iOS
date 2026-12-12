@@ -586,7 +586,7 @@ struct DesktopP3DeviceToolAndGmailTests {
         // Simulate KMP round-trip stripping Swift-only fields, then fresh sidecar instance after restart
         let stripped = DesktopConversation(id: convID, title: "M3", updatedAt: Date(), messages: [DesktopMessage(id: msg.id, role: .assistant, text: msg.text)])
         let reopenedSidecar = DesktopMessageInteractionSidecarStore(directory: sidecarDir)
-        let hydrated = reopenedSidecar.hydrate(stripped)
+        let hydrated = try reopenedSidecar.hydrate(stripped)
         #expect(hydrated.messages.first?.originRef == ref)
         #expect(hydrated.messages.first?.replyTo == reply)
         #expect(hydrated.messages.first?.reactions["agent"]?.emoji == "🫶")

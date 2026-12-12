@@ -205,13 +205,13 @@ actual fun ConversationFile.deleteRecursively(): Boolean {
 
 @InternalConversationStorageApi
 @OptIn(ExperimentalForeignApi::class)
-actual fun ConversationFile.listChildNames(): List<String> {
-    if (!exists()) return emptyList()
-    return runCatching {
-        @Suppress("UNCHECKED_CAST")
-        (NSFileManager.defaultManager.contentsOfDirectoryAtPath(path, error = null) as? List<String>).orEmpty()
-    }.getOrDefault(emptyList())
+actual fun ConversationFile.listChildNamesOrNull(): List<String>? {
+    @Suppress("UNCHECKED_CAST")
+    return NSFileManager.defaultManager.contentsOfDirectoryAtPath(path, error = null) as? List<String>
 }
+
+@InternalConversationStorageApi
+actual fun ConversationFile.listChildNames(): List<String> = listChildNamesOrNull().orEmpty()
 
 @InternalConversationStorageApi
 @OptIn(ExperimentalForeignApi::class)

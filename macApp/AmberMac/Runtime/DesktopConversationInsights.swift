@@ -120,6 +120,18 @@ final class DesktopConversationInsights {
     private(set) var activeOwners: Set<UUID> = []
     private(set) var errors: [UUID: String] = [:]
     private var records: [UUID: DesktopInsightRecord] = [:]
+    // The unloaded part of the selected branch. Only IDs are retained, never a second transcript.
+    var unloadedPrefixIDs: [UUID: [UUID]] = [:]
+
+    func hasCompaction(_ id: UUID) -> Bool {
+        records[id]?.compact != nil || records[id]?.compacts.isEmpty == false
+    }
+
+    func didPrepend(_ messages: [DesktopMessage], to id: UUID) {
+        guard let prefix = unloadedPrefixIDs[id] else { return }
+        unloadedPrefixIDs[id] = prefix.suffix(messages.count).elementsEqual(messages.map(\.id))
+            ? Array(prefix.dropLast(messages.count)) : nil
+    }
 
     func presentationIDs(for owner: UUID) -> [UUID?] {
         let record = records[owner]
@@ -191,10 +203,14 @@ final class DesktopConversationInsights {
     }
 
     /// The active chained checkpoint, with a version-1 single slot migrated on read.
-    func checkpoint(for conversation: DesktopConversation) -> DesktopCompactCheckpoint? {
-        guard let record = records[conversation.id] else { return nil }
-        return DesktopCompactChain.active(record.compacts, legacy: record.compact,
-            messageIDs: conversation.messages.map(\.id))
+    func checkpoint(for conversation: DesktopConversation, completeHistory: Bool = false) -> DesktopCompactCheckpoint? {
+        checkpoint(for: conversation.id, messages: conversation.messages, completeHistory: completeHistory)
+    }
+
+    private func checkpoint(for id: UUID, messages: [DesktopMessage], completeHistory: Bool = false) -> DesktopCompactCheckpoint? {
+        guard let record = records[id] else { return nil }
+        let prefix = completeHistory ? [] : unloadedPrefixIDs[id] ?? []
+        return DesktopCompactChain.active(record.compacts, legacy: record.compact, messageIDs: prefix + messages.map(\.id))
     }
 
     /// How many checkpoints this conversation recorded. Used to tell a productive compaction from a failed retry.
@@ -211,11 +227,13 @@ final class DesktopConversationInsights {
     }
 
     func prepare(messages: [DesktopMessage], conversationID: UUID) -> [DesktopMessage] {
-        guard let record = records[conversationID],
-              let checkpoint = DesktopCompactChain.active(record.compacts, legacy: record.compact,
-                  messageIDs: messages.map(\.id)) else { return messages }
-        return [DesktopCompactChain.injection(checkpoint)]
-            + messages.dropFirst(checkpoint.coveredMessageIDs.count)
+        projection(messages: messages, conversationID: conversationID).messages
+    }
+
+    func projection(messages: [DesktopMessage], conversationID: UUID) -> (messages: [DesktopMessage], checkpointID: UUID?) {
+        guard let checkpoint = checkpoint(for: conversationID, messages: messages) else { return (messages, nil) }
+        let covered = Set(checkpoint.coveredMessageIDs)
+        return ([DesktopCompactChain.injection(checkpoint)] + messages.filter { !covered.contains($0.id) }, checkpoint.id)
     }
 
     /// One estimator for compaction and the request budget; see `DesktopContextBudget`.
@@ -348,13 +366,13 @@ final class DesktopConversationInsights {
                 if kind == .compact {
                     let checkpoint = DesktopCompactCheckpoint(
                         level: (previous?.level ?? 0) + 1,
-                        coveredMessageIDs: source.map(\.id),
+                        coveredMessageIDs: (previous?.coveredMessageIDs ?? []) + segment.map(\.id),
                         coveredCompactIDs: (previous.map { [$0.id] } ?? []) + (previous?.coveredCompactIDs ?? []),
                         handoff: value.text,
                         modelID: configuration.selectedModel?.modelID)
                     // A new checkpoint replaces the coverage it folds in; the legacy slot is retired on write.
                     record.compacts = (record.compacts + [checkpoint])
-                        .filter { $0.coveredMessageIDs.count <= source.count }
+                        .filter { $0.coveredMessageIDs.count <= checkpoint.coveredMessageIDs.count }
                     record.compact = nil
                 } else { record[kind] = value }
                 try await store.save(record, id: owner)
@@ -419,6 +437,7 @@ final class DesktopConversationInsights {
         cancel(id)
         removed.insert(id)
         records[id] = nil
+        unloadedPrefixIDs[id] = nil
         removals[id] = Task {
             defer { removals[id] = nil }
             do { try await store.remove(id) }

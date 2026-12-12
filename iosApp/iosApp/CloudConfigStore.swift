@@ -15,13 +15,40 @@ extension MacGatewayStore {
         return IOSCloudConfigClient(client: client, gatewayId: connection.gatewayId)
     }
 
-    /// Whether the paired gateway answers the cloud-config endpoints.
-    var cloudConfigAvailable: Bool { cloudConfigTransport != nil }
+    enum CloudConfigReadIssue: Equatable {
+        case unsupported
+        case savedAwaitingRefresh
+        case failed(String)
+    }
+
+    var cloudConfigAvailable: Bool { client != nil && connection != nil && cloudConfigReadIssue != .unsupported }
+
+    var cloudConfigError: String? {
+        switch cloudConfigReadIssue {
+        case .unsupported: IOSCloudConfigError.notFound.localizedDescription
+        case .savedAwaitingRefresh:
+            localized(cloudConfigLoading ? "已保存" : "已保存，暂时无法读取最新配置")
+        case .failed(let message): message
+        case nil: nil
+        }
+    }
+
+    /// A cached model is not authoritative after a successful change or a failed read.
+    var cloudComposerModelLabel: String? {
+        switch cloudConfigReadIssue {
+        case .unsupported: return localized("请更新网关")
+        case .savedAwaitingRefresh, .failed: return localized("模型待刷新")
+        case nil:
+            if endpointRole == .cloud, cloudConfig == nil {
+                return localized(connection == nil ? "请先配对云端" : "正在读取…")
+            }
+            return cloudConfig?.model?.modelId
+        }
+    }
 
     // MARK: - Refresh
 
-    /// Fetches the cloud's non-secret config view. `notFound` means an older
-    /// gateway — surfaced as "接口待接入", not an error banner.
+    /// Fetches the cloud's non-secret config view; a 404 is not an empty configuration.
     func refreshCloudConfig() async {
         #if DEBUG
         if ProcessInfo.processInfo.environment["AMBER_CLOUD_CONFIG_FIXTURE"] == "1" {
@@ -30,7 +57,7 @@ extension MacGatewayStore {
         #endif
         guard let client, let transport = cloudConfigTransport else {
             cloudConfig = nil
-            cloudConfigError = nil
+            cloudConfigReadIssue = nil
             return
         }
         cloudConfigLoading = true
@@ -39,17 +66,17 @@ extension MacGatewayStore {
             let snapshot = try await transport.fetchCloudConfiguration()
             guard self.client === client else { return }
             cloudConfig = snapshot
-            cloudConfigError = nil
+            cloudConfigReadIssue = nil
         } catch is CancellationError {
         } catch {
             guard self.client === client else { return }
             if forgetIfRevoked(error, for: client) { return }
             if error as? IOSCloudConfigError == .notFound {
                 cloudConfig = nil
-                cloudConfigError = nil
-                return
+                cloudConfigReadIssue = .unsupported
+            } else if cloudConfigReadIssue != .savedAwaitingRefresh {
+                cloudConfigReadIssue = .failed(error.localizedDescription)
             }
-            cloudConfigError = error.localizedDescription
         }
     }
 
@@ -131,6 +158,9 @@ extension MacGatewayStore {
                 text: summaryText,
                 isError: false
             )
+            // The receipt is final even if this GET is cancelled or fails. Retain
+            // the old snapshot for draft comparison, but don't offer to resend it.
+            cloudConfigReadIssue = .savedAwaitingRefresh
             await refreshCloudConfig()
             return nil
         } catch {

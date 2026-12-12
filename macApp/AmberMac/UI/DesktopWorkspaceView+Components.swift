@@ -12,13 +12,13 @@ enum DesktopFileActions {
         if panel.runModal() == .OK, let url = panel.url { workspace.importConversation(from: url) }
     }
 
-    @MainActor static func exportConversation(_ workspace: DesktopWorkspace) {
+    @MainActor static func exportConversation(_ workspace: DesktopWorkspace, loadedOnly: Bool = false) {
         guard let conversation = workspace.selectedConversation else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         let name = conversation.title.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
-        panel.nameFieldStringValue = "\(String(name.prefix(80))).json"
-        if panel.runModal() == .OK, let url = panel.url { workspace.exportConversation(to: url) }
+        panel.nameFieldStringValue = String(name.prefix(80)) + (loadedOnly ? " · 仅已加载部分.json" : ".json")
+        if panel.runModal() == .OK, let url = panel.url { workspace.exportConversation(to: url, loadedOnly: loadedOnly) }
     }
 
     @MainActor static func exportMessage(_ workspace: DesktopWorkspace, messageID: UUID) {

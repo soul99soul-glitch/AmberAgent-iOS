@@ -163,18 +163,28 @@ extension DesktopWorkspace {
     }
 
     @discardableResult
-    func exportConversation(to url: URL) -> Task<Void, Never>? {
+    func exportConversation(to url: URL, loadedOnly: Bool = false) -> Task<Void, Never>? {
         guard let owner = selectedID, selectedConversation != nil else { errorMessage = "请先读取要导出的会话。"; return nil }
         guard !mutatingBranchConversationIDs.contains(owner) else { recordError("正在保存消息更改，请稍候再导出。", owner: owner); return nil }
         for active in activeTasks(in: owner) { apply(active.run.drain(), for: owner, token: active.token) }
-        if let conversation = conversations.first(where: { $0.id == owner }) { persist(conversation) }
+        // Export merges the live tail directly. Saving it first could recreate a missing store as a short record.
         return performFileTask { [self] in
             do {
                 _ = await flushConversationWrites()
                 guard let conversation = conversations.first(where: { $0.id == owner }) else {
                     throw DesktopRuntimeError.message("会话已删除，无法导出。")
                 }
-                let document = try await storage.exportDocumentInWindow(conversation, windowStartSeq: windowStartSeq(for: owner))
+                let document: String
+                if loadedOnly || !hasOlderMessages(for: owner) {
+                    document = try await storage.exportDocument(conversation)
+                } else {
+                    do {
+                        document = try await storage.exportDocumentInWindow(conversation, windowStartSeq: windowStartSeq(for: owner))
+                    } catch {
+                        recordError("更早的消息读取失败，无法完整导出。可选择仅导出已加载的消息。", owner: owner)
+                        return
+                    }
+                }
                 try await Task.detached { try DesktopFileIO.export(document, to: url) }.value
             } catch { recordError("导出失败，请检查目标文件夹权限并重试。", owner: owner) }
         }
@@ -185,16 +195,16 @@ extension DesktopWorkspace {
         guard let owner = selectedID, selectedConversation != nil else { errorMessage = "请先读取要导出的会话。"; return nil }
         guard !mutatingBranchConversationIDs.contains(owner) else { recordError("正在保存消息更改，请稍候再导出。", owner: owner); return nil }
         for active in activeTasks(in: owner) { apply(active.run.drain(), for: owner, token: active.token) }
-        if let value = conversations.first(where: { $0.id == owner }) { persist(value) }
         return performFileTask { [self] in
+            _ = await flushConversationWrites()
+            // Even after a failed flush the live tail is authoritative, just as in JSON export.
+            let value: DesktopConversation
+            do { value = try await completeConversationSnapshot(for: owner) }
+            catch {
+                recordError("无法读取完整会话，未导出文件。请重新读取后重试。", owner: owner)
+                return
+            }
             do {
-                _ = await flushConversationWrites()
-                guard var value = conversations.first(where: { $0.id == owner }) else {
-                    throw DesktopRuntimeError.message("会话已删除，无法导出。")
-                }
-                if hasOlderMessages(for: owner), let full = try await storage.load(owner) {
-                    value = full
-                }
                 switch format {
                 case .markdown: try await DesktopConversationExport.writeMarkdown(value, to: url)
                 case .pdf: try await DesktopConversationExport.writePDF(value, to: url)
@@ -229,6 +239,7 @@ extension DesktopWorkspace {
     /// Starts the composer's collaboration mode with the draft as the objective; the result is saved into the
     /// owner conversation when the run ends, exactly like「保存到会话」in the collaboration panel.
     func sendCollaboration() {
+        guard allowConversationWrite() else { return }
         guard plugins.isCoreEnabled(.collaborations) else {
             errorMessage = "多模型协作核心插件已停用，请先在设置 → 插件中启用。"
             return
@@ -249,6 +260,7 @@ extension DesktopWorkspace {
     }
 
     func saveCollaborationResult(runID: UUID) -> Task<Void, Never>? {
+        guard allowConversationWrite() else { return nil }
         guard !isManagingBackup else { collaborationSaveErrors[runID] = "请等待备份完成后再保存协作结果。"; return nil }
         guard let initial = collaborations.runs.first(where: { $0.id == runID }), initial.status.isTerminal else {
             collaborationSaveErrors[runID] = "协作任务尚未结束，请完成后再保存。"
@@ -292,18 +304,20 @@ extension DesktopWorkspace {
                     drainNextBotDispatch(for: owner)
                 }
                 await previous?.value
+                _ = await olderConversationLoads[owner]?.value
                 do {
                     guard !unsavedConversationIDs.contains(owner), !unsavedMetadataIDs.contains(owner),
                           var latest = conversations.first(where: { $0.id == owner }) else {
                         throw DesktopRuntimeError.message("原会话尚未保存成功，请检查磁盘后重试。")
                     }
+                    let start = windowStartSeq(for: owner)
                     let path = "outputs/collaboration-" + runID.uuidString.lowercased() + ".md"
                     let document = "# \(run.isCouncil ? "议会" : "子代理")协作结果\n\n任务：\(run.objective)\n\n" + body
                     _ = try await files.write(conversationID: owner, path: path, data: Data(document.utf8))
                     latest.messages.append(DesktopMessage(id: runID, role: .assistant,
                         text: document + "\n\n已保存到会话文件：`" + path + "`。"))
                     latest.updatedAt = Date()
-                    let savedWindow = try await storage.saveWindow(latest, windowStartSeq: windowStartSeq(for: owner))
+                    let savedWindow = try await storage.saveWindow(latest, windowStartSeq: start)
                     let saved = savedWindow.conversation
                     applySavedWindow(savedWindow, for: owner)
                     guard let index = conversations.firstIndex(where: { $0.id == owner }) else { return }
@@ -333,13 +347,17 @@ extension DesktopWorkspace {
         return task
     }
 
+    private var partialWindowStarts: [UUID: Int64] {
+        conversationWindows.compactMapValues { $0.hasOlder ? $0.windowStartSeq : nil }
+    }
+
     func makeBackupData(password: String?) async throws -> Data {
         guard beginBackup() else { throw DesktopRuntimeError.message(backupErrorMessage ?? "当前无法备份。") }
         let token = UUID()
         let operation = Task<Data, Error> {
             _ = await flush()
             try Task.checkCancellation()
-            let value = try await backupCoordinator.snapshot(current: conversations, windowStartSeqs: conversationWindows.mapValues(\.windowStartSeq))
+            let value = try await backupCoordinator.snapshot(current: conversations, windowStartSeqs: partialWindowStarts)
             let encode = Task.detached { try DesktopBackup.encode(value, password: password) }
             return try await withTaskCancellationHandler { try await encode.value } onCancel: { encode.cancel() }
         }
@@ -359,7 +377,7 @@ extension DesktopWorkspace {
             defer { isManagingBackup = false }
             do {
                 _ = await flush()
-                let value = try await backupCoordinator.snapshot(current: conversations, windowStartSeqs: conversationWindows.mapValues(\.windowStartSeq))
+                let value = try await backupCoordinator.snapshot(current: conversations, windowStartSeqs: partialWindowStarts)
                 let encode = Task.detached { try DesktopBackup.encode(value, password: password) }
                 let data = try await withTaskCancellationHandler { try await encode.value } onCancel: { encode.cancel() }
                 try Task.checkCancellation()
@@ -409,6 +427,7 @@ extension DesktopWorkspace {
 
     func restoreBackup(note: (@MainActor (DesktopBackupRestoreResult) -> String)? = nil,
                                _ read: @escaping @Sendable () throws -> DesktopBackupPayload) -> Task<Void, Never>? {
+        guard !isStorageReadOnlyLegacyFallback else { backupErrorMessage = Self.readOnlyMessage; return nil }
         guard beginBackup() else { return nil }
         let task = Task {
             defer { isManagingBackup = false }
@@ -458,6 +477,7 @@ extension DesktopWorkspace {
 
     @discardableResult
     func importConversation(from url: URL) -> Task<Void, Never>? {
+        guard allowConversationWrite() else { return nil }
         guard !isLoading else { errorMessage = "正在读取会话，请稍候再导入。"; return nil }
         return performFileTask { [self] in
             do {
@@ -507,6 +527,7 @@ extension DesktopWorkspace {
             record.status = .failed; record.error = message; record.finishedAt = clock(); return record
         }
         await waitUntilLoaded()
+        guard !isStorageReadOnlyLegacyFallback else { return failed(Self.readOnlyMessage) }
         if let error = task.validationError { return failed(error) }
         guard !isManagingBackup else { return failed("正在备份或恢复，本次未运行。") }
 
@@ -586,15 +607,8 @@ extension DesktopWorkspace {
                     taskTitle: task.name,
                     persistTurns: { [weak self] turns in
                         await self?.persistScheduledTurns(turns, owner: conversationID, prefixIDs: prefixIDs) ?? false
-                    }, historySnapshot: { [weak self] in
-                        // An unattended run reads the same transcript as a chat run; without this the
-                        // history tools answered "没有可检索的历史记录" while the session was right there.
-                        guard let self, let conversation = self.conversations.first(where: { $0.id == conversationID }) else {
-                            return ([], [])
-                        }
-                        let covered = self.insights.checkpoint(for: conversation)?.coveredMessageIDs ?? []
-                        return (conversation.messages, Set(covered))
-                    }, executeTodoTool: { [weak self] toolName, argsJSON, ownerConvID in
+                    }, historySnapshot: historySnapshotProvider(for: conversationID),
+                    executeTodoTool: { [weak self] toolName, argsJSON, ownerConvID in
                         guard let self else { return #"{"ok":false,"error":"workspace_released"}"# }
                         return self.executeTodoTool(name: toolName, argumentsJSON: argsJSON, conversationID: ownerConvID)
                     }, executeNoteTool: { [weak self] argsJSON, ownerConvID in

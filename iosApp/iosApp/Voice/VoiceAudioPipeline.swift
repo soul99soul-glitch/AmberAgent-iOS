@@ -213,18 +213,19 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     private var recoveryID: UUID?
     private(set) var isVoiceProcessingDisabledForSession = false
     private var recentConfigRecoveryUptimes: [TimeInterval] = []
+    private let notificationCenter: NotificationCenter
     #if os(iOS)
     private var interruptionProbeTask: Task<Void, Never>?
-    private let notificationCenter: NotificationCenter
     private let isAppForegroundActive: @MainActor () -> Bool
     private let interruptionProbeDelays: [Duration]
     private let foregroundReturnProbeDelay: Duration
+    private let probeSessionReactivationOverride: (@Sendable () -> Bool)?
+    #endif
     private let configChangeDebounceDelay: Duration
     private let configChangeBackoffDelay: Duration
     private let configRecoveryWindowSeconds: TimeInterval
     private let activateAndStartOverride: (@MainActor (_ useVoiceProcessing: Bool) async throws -> Void)?
     private let inPlaceRestartOverride: (@MainActor () async throws -> Bool)?
-    private let probeSessionReactivationOverride: (@Sendable () -> Bool)?
     private let engineRunningOverride: (@Sendable () -> Bool)?
     private let activeEngineIDOverride: (@Sendable () -> ObjectIdentifier?)?
     private let hasVoiceProcessingOverride: (@Sendable () -> Bool)?
@@ -245,20 +246,21 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         hasVoiceProcessingOverride: (@Sendable () -> Bool)? = nil
     ) {
         self.notificationCenter = notificationCenter
+        #if os(iOS)
         self.isAppForegroundActive = isAppForegroundActive ?? { UIApplication.shared.applicationState == .active }
         self.interruptionProbeDelays = interruptionProbeDelays
         self.foregroundReturnProbeDelay = foregroundReturnProbeDelay
+        self.probeSessionReactivationOverride = probeSessionReactivationOverride
+        #endif
         self.configChangeDebounceDelay = configChangeDebounceDelay
         self.configChangeBackoffDelay = configChangeBackoffDelay
         self.configRecoveryWindowSeconds = configRecoveryWindowSeconds
         self.activateAndStartOverride = activateAndStartOverride
         self.inPlaceRestartOverride = inPlaceRestartOverride
-        self.probeSessionReactivationOverride = probeSessionReactivationOverride
         self.engineRunningOverride = engineRunningOverride
         self.activeEngineIDOverride = activeEngineIDOverride
         self.hasVoiceProcessingOverride = hasVoiceProcessingOverride
     }
-    #endif
 
     /// State shared with the realtime audio tap callback, synchronized via a lock.
     private final class TapSharedState: @unchecked Sendable {
@@ -362,12 +364,10 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
 
     private func activateSessionAndStartEngine(generation startGeneration: Int) async throws {
         let allowVoiceProcessing = !isVoiceProcessingDisabledForSession
-        #if os(iOS)
         if let activateAndStartOverride {
             try await activateAndStartOverride(allowVoiceProcessing)
             return
         }
-        #endif
         let preferSpeakerSnapshot = preferSpeaker
         let engineState = engineState
         let fellBackFromVoiceProcessing: Bool = try await withCheckedThrowingContinuation { continuation in
@@ -424,14 +424,12 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         let recovery = UUID()
         recoveryID = recovery
         defer { if recoveryID == recovery { recoveryID = nil } }
-        #if os(iOS)
         if let inPlaceRestartOverride {
             let restarted = try await inPlaceRestartOverride()
             guard isRunning, generation == expectedGeneration, !isInterrupted else { return false }
             if restarted { refreshCurrentRoute() }
             return restarted
         }
-        #endif
         let engineState = engineState
         let restarted: Bool = try await withCheckedThrowingContinuation { continuation in
             Self.enqueueAudioWork { [self] in
@@ -740,9 +738,9 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     // MARK: - Route & Interruption Observers
 
     private func installObserversIfNeeded(generation: Int) {
-        #if os(iOS)
         guard observerTokens.isEmpty else { return }
         let center = notificationCenter
+        #if os(iOS)
         observerTokens.append(
             center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
                 let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
@@ -802,6 +800,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 }
             }
         )
+        #endif
         observerTokens.append(
             center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
                 let changedEngineID = note.object.map { ObjectIdentifier($0 as AnyObject) }
@@ -811,6 +810,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 }
             }
         )
+        #if os(iOS)
         observerTokens.append(
             center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -838,8 +838,6 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 }
             }
         )
-        #else
-        _ = generation
         #endif
     }
 
@@ -910,45 +908,30 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         configRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            #if os(iOS)
             let window = self.configRecoveryWindowSeconds
             let hasRecentRecovery = self.recentConfigRecoveryUptimes.contains { now - $0 <= window }
             let debounce = hasRecentRecovery ? self.configChangeBackoffDelay : self.configChangeDebounceDelay
-            #else
-            let window: TimeInterval = 6.0
-            let debounce: Duration = .milliseconds(150)
-            #endif
             try? await Task.sleep(for: debounce)
             guard !Task.isCancelled, self.isRunning, !self.isInterrupted,
                   self.recoveryID == nil, self.generation == expectedGeneration else { return }
             let engineState = self.engineState
-            #if os(iOS)
             let runningOverride = self.engineRunningOverride
             let activeIDOverride = self.activeEngineIDOverride
             let vpOverride = self.hasVoiceProcessingOverride
-            #endif
             let (needsRestart, activeEngineUsesVP): (Bool, Bool) = await withCheckedContinuation { continuation in
                 Self.enqueueAudioWork {
                     if let changedEngineID {
-                        #if os(iOS)
                         let currentID = activeIDOverride?() ?? engineState.engine.map(ObjectIdentifier.init)
-                        #else
-                        let currentID = engineState.engine.map(ObjectIdentifier.init)
-                        #endif
                         guard currentID == changedEngineID else {
                             continuation.resume(returning: (false, false))
                             return
                         }
                     }
-                    #if os(iOS)
                     let usesVP = vpOverride?() ?? (engineState.engine?.inputNode.isVoiceProcessingEnabled == true)
                     if let runningOverride {
                         continuation.resume(returning: (!runningOverride(), usesVP))
                         return
                     }
-                    #else
-                    let usesVP = engineState.engine?.inputNode.isVoiceProcessingEnabled == true
-                    #endif
                     continuation.resume(returning: (engineState.engine?.isRunning != true, usesVP))
                 }
             }
@@ -1019,13 +1002,8 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     }
 
     private func removeObservers() {
-        #if os(iOS)
-        let center = notificationCenter
-        #else
-        let center = NotificationCenter.default
-        #endif
         for token in observerTokens {
-            center.removeObserver(token)
+            notificationCenter.removeObserver(token)
         }
         observerTokens.removeAll()
     }

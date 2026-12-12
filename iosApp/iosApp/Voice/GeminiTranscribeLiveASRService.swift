@@ -716,9 +716,16 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         }
     }
 
-    /// Pauses PCM uplink and clears the current utterance while keeping the WebSocket warm across turns.
+    /// Keep an idle connection warm, but never resume an abandoned utterance.
     func stopListening() {
-        if hasOpenAudioStream { sendAudioStreamEnd() }
+        if isListening && (hasOpenAudioStream || awaitingServerFinal || !interimText.isEmpty) {
+            // Input finals have no utterance ID. A new listener needs a clean session.
+            latestResumptionHandle = nil
+            cancelConnectionTimers()
+            closeCurrentSocket()
+        } else if hasOpenAudioStream {
+            sendAudioStreamEnd()
+        }
         utteranceToken &+= 1
         isListening = false
         isSpeechActive = false
@@ -1361,21 +1368,5 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
             onPartialTranscript?(pendingPartial)
         }
         onFallbackToSystemRequested?(notice)
-    }
-
-    // MARK: - Text Joining Helper
-
-    static func joinTranscript(_ lhs: String, _ rhs: String) -> String {
-        let left = lhs.trimmingCharacters(in: .whitespacesAndNewlines)
-        let right = rhs.trimmingCharacters(in: .whitespacesAndNewlines)
-        if left.isEmpty { return right }
-        if right.isEmpty { return left }
-        if let last = left.unicodeScalars.last,
-           let first = right.unicodeScalars.first,
-           last.isASCII && CharacterSet.alphanumerics.contains(last),
-           first.isASCII && CharacterSet.alphanumerics.contains(first) {
-            return "\(left) \(right)"
-        }
-        return left + right
     }
 }

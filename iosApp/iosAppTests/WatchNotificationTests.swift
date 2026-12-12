@@ -28,6 +28,41 @@ private final class WatchNotificationCenter: IOSLocalNotificationCenter {
 
 @MainActor
 final class WatchNotificationTests: XCTestCase {
+    func testChatCompletionNotifiesOncePerRunAndLeavesWakePolicyToScheduler() async throws {
+        let center = WatchNotificationCenter()
+        let service = IOSLocalNotificationService(
+            center: center, completionNotificationsEnabled: { true }, watchNotificationDefaults: nil
+        )
+        let first = service.notifyChatCompletion(
+            runID: "original", conversationID: "chat", inBackground: true, isScheduledWake: false
+        )
+        let duplicate = service.notifyChatCompletion(
+            runID: "original", conversationID: "chat", inBackground: true, isScheduledWake: false
+        )
+        XCTAssertNil(duplicate)
+        await first?.value
+        XCTAssertEqual(center.requests.count, 1)
+        let handedOff = IOSChatBackgroundJobTerminalEvent(
+            conversationId: "chat", runId: "detached", isScheduledWake: false
+        )
+        await service.notifyChatCompletion(
+            runID: handedOff.runId, conversationID: handedOff.conversationId,
+            inBackground: true, isScheduledWake: handedOff.isScheduledWake
+        )?.value
+        XCTAssertNil(service.notifyChatCompletion(
+            runID: "original", conversationID: "chat", inBackground: true, isScheduledWake: false
+        ))
+        XCTAssertNil(service.notifyChatCompletion(
+            runID: "silent", conversationID: "hidden", inBackground: true, isScheduledWake: true
+        ))
+        service.didReturnToForeground()
+        XCTAssertNil(service.notifyChatCompletion(
+            runID: "foreground", conversationID: "chat", inBackground: false, isScheduledWake: false
+        ))
+        XCTAssertEqual(center.requests.map(\.identifier), ["amber.task-complete.original", "amber.task-complete.detached"])
+        XCTAssertTrue(center.requests.allSatisfy { IOSAppDeepLink.parse($0.deepLink) == .conversation(id: "chat") })
+    }
+
     func testConcurrentRefreshesScheduleOneAttentionNotification() async throws {
         let suite = "WatchNotificationTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

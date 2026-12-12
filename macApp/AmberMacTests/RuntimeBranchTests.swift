@@ -18,6 +18,8 @@ import XCTest
     private func make(_ values: [DesktopConversation], storage: (any DesktopConversationStorage)? = nil) throws -> (DesktopWorkspace, Provider, DesktopMemoryConversationStorage) {
         let defaults = UserDefaults(suiteName: "amber.branch.tests.\(UUID().uuidString)")!
         let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        // Compare branch contents independently of the dynamic time tag on the newest turn.
+        settings.injectCurrentTimePerTurn = false
         var configuration = settings.selectedProvider!
         configuration.modelID = "branch-test"
         try settings.saveProvider(configuration, apiKey: "test-key")
@@ -27,11 +29,51 @@ import XCTest
             initialConversations: values), provider, memory)
     }
 
+    private func branchHistory(_ request: [DesktopMessage]?) throws -> [DesktopMessage] {
+        let messages = try XCTUnwrap(request)
+        XCTAssertEqual(messages.first?.role, .system)
+        return Array(messages.dropFirst())
+    }
+
     private func finish(_ workspace: DesktopWorkspace, _ provider: Provider, text: String) async {
         provider.runs.last!.yield(.snapshot(text: text, reasoning: ""))
         provider.runs.last!.yield(.complete)
         workspace.stop()
         _ = await workspace.flush()
+    }
+
+    func testUnsupportedMediaCannotReplaceBranchOnEditOrRegeneration() async throws {
+        let user = DesktopMessage(role: .user, text: "听一下", audios: [
+            DesktopAudioMedia(url: "data:audio/mpeg;base64,YWJj", mimeType: "audio/mpeg")
+        ])
+        let answer = DesktopMessage(role: .assistant, text: "原回答")
+        let values = [user, answer, DesktopMessage(role: .user, text: "后续")]
+        for edit in [false, true] {
+            let (workspace, provider, _) = try make([DesktopConversation(messages: values)])
+            if edit {
+                await workspace.editAndResend(user.id, text: "修改") { XCTAssertFalse($0) }?.value
+            } else {
+                await workspace.regenerate(answer.id)?.value
+            }
+            XCTAssertTrue(provider.requests.isEmpty)
+            XCTAssertTrue(workspace.errorMessage?.contains("音频") == true)
+            XCTAssertEqual(workspace.selectedConversation?.messages.map(\.id), values.map(\.id))
+            workspace.stop()
+        }
+    }
+
+    func testQueuedMediaIsCheckedAgainstCurrentModelBeforeDelivery() throws {
+        let conversation = DesktopConversation(messages: [])
+        let (workspace, provider, _) = try make([conversation])
+        let queued = DesktopQueuedInstruction(conversationID: conversation.id, runID: UUID(), kind: .newTask,
+            text: "看一下", attachments: [.init(name: "clip.mp4", mimeType: "video/mp4", kind: .video,
+                                              localPath: "/tmp/clip.mp4", byteCount: 3)])
+        workspace.instructionQueue.append(queued)
+        workspace.startNextQueuedNewTasks()
+        XCTAssertEqual(workspace.selectedQueuedMessages, [queued])
+        XCTAssertTrue(provider.requests.isEmpty)
+        XCTAssertTrue(workspace.errorMessage?.contains("视频") == true)
+        workspace.stop()
     }
 
     func testRegeneratePreservesOriginalCandidateAndRequestsOnlyEarlierContext() async throws {
@@ -45,7 +87,7 @@ import XCTest
         XCTAssertNotEqual(replacement.id, answer.id)
         XCTAssertEqual(replacement.variantIDs, [answer.id, replacement.id])
         XCTAssertEqual(replacement.variantIndex, 1)
-        XCTAssertEqual(provider.requests.first?.map(\.id), [user.id])
+        XCTAssertEqual(try branchHistory(provider.requests.first).map(\.id), [user.id])
         XCTAssertEqual(workspace.selectedConversation?.messages.count, 2)
         await finish(workspace, provider, text: "新的回答")
         await workspace.selectVariant(replacement.id, index: 0)?.value
@@ -63,7 +105,7 @@ import XCTest
         let edited = try XCTUnwrap(workspace.selectedConversation?.messages.first)
         XCTAssertNotEqual(edited.id, user.id)
         XCTAssertEqual(edited.variantIDs, [user.id, edited.id])
-        XCTAssertEqual(provider.requests.first?.map(\.text), ["编辑后的问题"])
+        XCTAssertEqual(try branchHistory(provider.requests.first).map(\.text), ["编辑后的问题"])
         XCTAssertEqual(workspace.selectedConversation?.messages.count, 2)
         await finish(workspace, provider, text: "新回答")
         let restored = DesktopWorkspace(settings: workspace.settings, storage: storage, provider: provider)
@@ -108,7 +150,7 @@ import XCTest
         restored.draft = "下一步"
         restored.send()
         XCTAssertFalse(provider.requests.last!.contains { $0.id == values[1].id })
-        XCTAssertEqual(provider.requests.last?.map(\.text), ["问题一", "问题二", "回答二", "下一步"])
+        XCTAssertEqual(try branchHistory(provider.requests.last).map(\.text), ["问题一", "问题二", "回答二", "下一步"])
         restored.stop()
         _ = await restored.flush()
     }
@@ -123,11 +165,16 @@ import XCTest
         while !gate.isWaiting { await Task.yield() }
         XCTAssertTrue(workspace.isMutatingBranch)
         XCTAssertEqual(workspace.selectedConversation, original)
-        workspace.select(second.id)
         workspace.draft = "不应在保存分支时发送"
         workspace.send()
-        workspace.delete(original.id)
         XCTAssertTrue(provider.requests.isEmpty)
+        XCTAssertEqual(workspace.selectedConversation, original)
+        workspace.select(second.id)
+        workspace.draft = "另一条会话可独立发送"
+        workspace.send()
+        XCTAssertEqual(try branchHistory(provider.requests.first).map(\.text), ["另一条会话可独立发送"])
+        workspace.delete(original.id)
+        XCTAssertEqual(provider.requests.count, 1)
         XCTAssertEqual(workspace.conversations.count, 2)
         gate.release(succeeds: false)
         await mutation.value
@@ -136,7 +183,9 @@ import XCTest
         XCTAssertNil(workspace.errorMessage)
         workspace.select(original.id)
         XCTAssertTrue(workspace.errorMessage?.contains("原分支已保留") == true)
-        XCTAssertTrue(provider.requests.isEmpty)
+        XCTAssertEqual(provider.requests.count, 1, "failed mutation must not issue a second request")
+        workspace.stop(second.id)
+        _ = await workspace.flush()
     }
 
     func testStopWhileBranchSaveIsPendingPreventsGenerationAndFlushesCancelledPlaceholder() async throws {
@@ -208,7 +257,7 @@ import XCTest
         XCTAssertNotNil(workspace.insights.value(.compact, for: conversation))
         workspace.draft = "继续"
         workspace.send()
-        let request = try XCTUnwrap(provider.requests.last)
+        let request = try branchHistory(provider.requests.last)
         XCTAssertEqual(request.first?.role, .user, "the handoff is injected as a user turn")
         XCTAssertTrue(request.first?.text.contains("较早两轮的摘要") == true)
         XCTAssertEqual(request.dropFirst().map(\.text), ["问题2", "回答2", "问题3", "回答3", "继续"])

@@ -6,9 +6,10 @@ import app.amber.core.agent.utils.JsonInstant
 import app.amber.core.model.Conversation
 import app.amber.core.model.MessageNode
 import app.amber.core.storage.conversation.ConversationFile
+import app.amber.core.storage.conversation.child
 import app.amber.core.storage.conversation.extractNodeBlobNames
+import app.amber.core.storage.conversation.listChildNamesOrNull
 import app.amber.core.storage.conversation.readBytesOrNull
-import app.amber.core.storage.conversation.separatorChar
 import app.amber.core.storage.conversation.sha256Hex
 import kotlinx.serialization.Serializable
 import kotlin.time.Clock
@@ -42,6 +43,7 @@ private class MigrationVerificationException(message: String) : IllegalStateExce
 internal object LegacyJsonMigration {
 
     const val STATUS_VERIFIED = "verified"
+    const val STATUS_READ_FAILED = "read_failed"
     const val STATUS_DECODE_FAILED = "decode_failed"
     const val STATUS_VERIFY_FAILED = "verify_failed"
     const val DEFAULT_BATCH_SIZE = 50
@@ -75,41 +77,12 @@ internal object LegacyJsonMigration {
         failVerificationForTesting: ((fileName: String) -> Boolean)? = null,
     ): LegacyMigrationOutcome {
         val startedAtMs = Clock.System.now().toEpochMilliseconds()
-        val files = baseDir.listFilesByExtension("json")
-            .filter { file ->
-                val baseName = file.path.substringAfterLast(separatorChar()).removeSuffix(".json")
-                runCatching { Uuid.parse(baseName) }.isSuccess
-            }
-            .sortedBy { it.path.substringAfterLast(separatorChar()) }
-
+        val names = baseDir.listChildNamesOrNull()
+        val files = names.orEmpty().filter { name ->
+            name.endsWith(".json") && runCatching { Uuid.parse(name.removeSuffix(".json")) }.isSuccess
+        }.sorted()
         val total = files.size
-        if (total == 0) {
-            val elapsedMs = maxOf(0L, Clock.System.now().toEpochMilliseconds() - startedAtMs)
-            val report = LegacyMigrationReport(
-                totalFiles = 0,
-                verifiedFiles = 0,
-                decodeFailedFiles = 0,
-                verifyFailedFiles = 0,
-                totalNodes = 0,
-                elapsedMs = elapsedMs,
-            )
-            inImmediateTransaction(connection) {
-                ConversationSqlSchema.setMeta(
-                    connection,
-                    ConversationSqlSchema.META_MIGRATION_REPORT,
-                    JsonInstant.encodeToString(report),
-                )
-                ConversationSqlSchema.setMeta(
-                    connection,
-                    ConversationSqlSchema.META_LEGACY_MIGRATION,
-                    ConversationSqlSchema.MIGRATION_COMPLETE,
-                )
-            }
-            println("[AA-STORE-MIGRATION] files=0 verified=0 decodeFailed=0 nodes=0 ms=$elapsedMs")
-            return LegacyMigrationOutcome(completed = true, report = report)
-        }
-
-        onProgress?.invoke(0, total)
+        if (total > 0) onProgress?.invoke(0, total)
 
         // Pre-load existing import checkpoints and conversation IDs in two tiny queries
         // so fresh-DB migration performs zero redundant per-conversation / per-row DELETEs.
@@ -122,29 +95,21 @@ internal object LegacyJsonMigration {
         var totalNodes = 0
         val failures = mutableListOf<LegacyMigrationFailureEntry>()
 
+        if (names == null) {
+            failures += LegacyMigrationFailureEntry(".", STATUS_READ_FAILED, "无法读取旧对话目录")
+        }
+
         // Use 50-file batched commits in production; drop to 1 when per-file crash hook is installed by tests.
         val effectiveBatchSize = if (beforeFileCommitForTesting != null) 1 else batchSize.coerceAtLeast(1)
         var processedCount = 0
 
         for (batch in files.chunked(effectiveBatchSize)) {
             inImmediateTransaction(connection) {
-                for (file in batch) {
-                    val fileName = file.path.substringAfterLast(separatorChar())
-                    val rawBytes = file.readBytesOrNull()
+                for (fileName in batch) {
+                    val rawBytes = baseDir.child(fileName).readBytesOrNull()
                     if (rawBytes == null) {
-                        val detail = "Unreadable legacy JSON file"
-                        upsertImportRowInTransaction(
-                            connection = connection,
-                            statements = statements,
-                            fileName = fileName,
-                            sha256 = "",
-                            byteSize = 0L,
-                            nodeCount = null,
-                            status = STATUS_DECODE_FAILED,
-                            detail = detail,
-                        )
-                        decodeFailedCount += 1
-                        failures += LegacyMigrationFailureEntry(fileName, STATUS_DECODE_FAILED, detail)
+                        // Do not replace a verified checkpoint with a transient I/O failure.
+                        failures += LegacyMigrationFailureEntry(fileName, STATUS_READ_FAILED, "无法读取旧对话文件")
                         processedCount += 1
                         onProgress?.invoke(processedCount, total)
                         continue
@@ -335,7 +300,7 @@ internal object LegacyJsonMigration {
             }
         }
 
-        val completed = (verifiedCount + decodeFailedCount + verifyFailedCount == total) && verifyFailedCount == 0
+        val completed = names != null && verifiedCount + decodeFailedCount == total
         val outcome = inImmediateTransaction(connection) {
             // Single External Content FTS5 rebuild over all migrated messages.
             if (isFts5Available && verifiedCount > 0) {

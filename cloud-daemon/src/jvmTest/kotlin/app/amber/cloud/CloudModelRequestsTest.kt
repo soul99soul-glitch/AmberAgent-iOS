@@ -3,6 +3,7 @@ package app.amber.cloud
 import app.amber.ai.provider.ProviderSetting
 import app.amber.ai.provider.OpenAIAuthMode
 import app.amber.ai.ui.UIMessage
+import app.amber.cloud.config.credentialSafeModel
 import app.amber.cloud.proactive.CloudTokenBudgetExecutor
 import app.amber.cloud.proactive.HeartbeatConfig
 import app.amber.cloud.proactive.ProactiveRestraintGate
@@ -126,13 +127,28 @@ class CloudModelRequestsTest {
             val http = cloudModelHttpClient(requestTimeoutMs = 150, socketTimeoutMs = 2_000)
             try {
                 val model = KmpProviderModelClient(ProviderSetting.OpenAI(apiKey = "fake-key", baseUrl = url), "stub", http, retryDelayMs = 1)
-                val failure = assertFailsWith<CloudModelTimeoutException> { model.generateReply(listOf(UIMessage.user("检查")), emptyList()) }
+                val safeModel = credentialSafeModel(model, listOf("fake-key"))
+                val failure = assertFailsWith<CloudModelTimeoutException> { safeModel.generateReply(listOf(UIMessage.user("检查")), emptyList()) }
                 assertEquals(2, calls.get())
                 assertEquals(2, failure.attempts)
                 assertContains(cloudFailureSummary(failure), "自动重试 1 次")
                 assertFalse(cloudFailureSummary(failure).contains(url))
                 assertFalse(cloudFailureSummary(failure).contains("Socket"))
             } finally { http.close() }
+        }
+    }
+
+    @Test fun credentialWrapperPreservesTimeoutCountsWithoutTheOriginalCause() = runBlocking {
+        val literal = "private-test-credential"
+        for (attempts in listOf(1, 2)) {
+            val model = credentialSafeModel(CloudModelClient { _, _ ->
+                throw CloudModelTimeoutException(attempts, java.net.SocketTimeoutException(literal))
+            }, listOf(literal))
+            val error = assertFailsWith<CloudModelTimeoutException> { model.streamReply(emptyList(), emptyList()) {} }
+            assertEquals(attempts, error.attempts)
+            assertEquals(attempts == 2, "自动重试 1 次" in cloudFailureSummary(error))
+            assertNull(error.cause)
+            assertFalse(literal in error.stackTraceToString())
         }
     }
 

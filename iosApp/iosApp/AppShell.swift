@@ -804,13 +804,11 @@ struct AppShell: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .amberChatBackgroundJobDidTerminate)) { note in
             guard completionNotificationsEnabled,
-                  scenePhase != .active,
                   let event = note.object as? IOSChatBackgroundJobTerminalEvent else { return }
-            Task {
-                _ = try? await IOSLocalNotificationService.shared.scheduleTaskCompletion(
-                    conversationID: event.conversationId
-                )
-            }
+            IOSLocalNotificationService.shared.notifyChatCompletion(
+                runID: event.runId, conversationID: event.conversationId,
+                inBackground: scenePhase == .background, isScheduledWake: event.isScheduledWake
+            )
         }
         .task { await prepareRuntime() }
         .onOpenURL { url in
@@ -1151,6 +1149,7 @@ struct AppShell: View {
             _ = chatViewModel.handoffGenerationToBackgroundIfNeeded(honorKeepAliveLease: true)
         case .active:
             MacGatewayStore.shared.setAppInBackground(false)
+            IOSLocalNotificationService.shared.didReturnToForeground()
             _ = chatViewModel.reconcileForegroundRunsAfterSystemSuspensionIfNeeded(
                 hasValidKeepAliveLease: BackgroundGenerationKeepAlive.shared.hasValidExecutionAssertion
             )
@@ -1326,8 +1325,10 @@ struct AppShell: View {
                     return
                 }
             }
-            guard pendingAppDeepLinkDestination == destination else { return }
-            rootRouter.path = [.chat]
+            guard pendingAppDeepLinkDestination == destination,
+                  pendingAppDeepLinkURL == sourceURL,
+                  conversationStore.currentConversation?.id == summary.id else { return }
+            Self.presentLocalTask(router: rootRouter, gatewayStore: .shared)
 
         case .agentPrompt(let handoffID):
             if let actionID = IOSDeepLinkInbox.shared.phoneAutomationID(forPromptHandoff: handoffID) {
@@ -1584,6 +1585,16 @@ struct AppShell: View {
         rootRouter.sharePrefillRevision &+= 1
     }
 
+    /// Call only after the local conversation and (for activities) run have been verified.
+    static func presentLocalTask(router: RouterPath, gatewayStore: MacGatewayStore) {
+        if gatewayStore.isCloudMainDialogueSelected {
+            gatewayStore.setCloudMainDialogueSelected(false)
+        }
+        gatewayStore.composerExecutionTarget = .local
+        router.path = [.chat]
+        router.localTaskPresentationRevision &+= 1
+    }
+
     private func openPendingAgentActivityIfReady() async {
         guard didBootstrapConversations,
               let target = pendingAgentActivityTarget else { return }
@@ -1646,7 +1657,7 @@ struct AppShell: View {
         guard pendingAgentActivityTarget == target,
               pendingAgentActivityURL == sourceURL else { return }
         guard conversationStore.currentConversation?.id == summary.id else { return }
-        rootRouter.path = [.chat]
+        Self.presentLocalTask(router: rootRouter, gatewayStore: .shared)
         if let sourceURL {
             IOSDeepLinkInbox.shared.acknowledge(sourceURL)
         }

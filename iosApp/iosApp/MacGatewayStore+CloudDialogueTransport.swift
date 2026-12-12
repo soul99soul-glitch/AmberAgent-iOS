@@ -286,7 +286,8 @@ extension MacGatewayStore {
             markWorkItemStopRequested(
                 workItemId: effectiveWorkItemId,
                 topicId: existing?.receipt?.topicId,
-                eventSeq: nil
+                eventSeq: nil,
+                optimisticRequestId: requestId
             )
             if selectedCloudDialogueWorkItemId == effectiveWorkItemId {
                 selectedCloudDialogueWorkItemId = nil
@@ -321,17 +322,21 @@ extension MacGatewayStore {
             if forgetIfRevoked(error, for: client) {
                 return .failure(MacGatewayError.unauthorized)
             }
-            if case MacGatewayError.conflict("task_terminal") = error,
-               var progress = cloudDialogueProgressByWorkItem[effectiveWorkItemId], progress.isStopRequested {
+            let rejected = Self.isDeterministicNonExecutionError(error)
+            if rejected, var progress = cloudDialogueProgressByWorkItem[effectiveWorkItemId],
+               progress.isStopRequested, progress.optimisticStopRequestId == requestId {
                 progress.isStopRequested = false
-                progress.isOutcomeUnknown = true
-                progress.statusLine = localized("云端任务已结束")
+                progress.optimisticStopRequestId = nil
+                if case MacGatewayError.conflict("task_terminal") = error {
+                    progress.isOutcomeUnknown = true
+                    progress.statusLine = localized("云端任务已结束")
+                }
                 cloudDialogueProgressByWorkItem[effectiveWorkItemId] = progress
             }
             recordSubmissionError(
                 requestId: requestId,
                 error: error.localizedDescription,
-                isConfirmedNotExecuted: Self.isDeterministicNonExecutionError(error)
+                isConfirmedNotExecuted: rejected
             )
             persistCloudDialogueState()
             return .failure(error)
@@ -944,19 +949,28 @@ extension MacGatewayStore {
         // A direct Cloud reply belongs to the dialogue timeline. Only Cloud task results
         // are also persisted as local cards, including when replaying cached history.
         guard endpointRole != .cloud || event.kind == .taskResult else { return false }
-        let matchingSubmission = cloudDialogueSubmissions.first { sub in
-            guard sub.isUnifiedDelegation, let convId = sub.conversationId, !convId.isEmpty else { return false }
-            let eventConversationId = Self.nonEmptyTrimmed(event.conversationId)
+        let eventConversationId = Self.nonEmptyTrimmed(event.conversationId)
+        var matchingSubmission: MacGatewayCloudDialoguePersistedSubmission?
+        for sub in cloudDialogueSubmissions where sub.isUnifiedDelegation {
+            guard let convId = sub.conversationId, !convId.isEmpty else { continue }
             if endpointRole == .cloud, let eventConversationId,
-               eventConversationId.caseInsensitiveCompare(convId) != .orderedSame { return false }
-            if let reqId = event.causedByRequestId, sub.requestId == reqId { return true }
+               eventConversationId.caseInsensitiveCompare(convId) != .orderedSame { continue }
+            // A newer follow-up can refer to the same work item. Prefer the
+            // explicit causal request, retaining the existing legacy fallback.
+            if sub.requestId == event.causedByRequestId {
+                matchingSubmission = sub
+                break
+            }
+            guard matchingSubmission == nil else { continue }
             if let wid = event.workItemId, sub.workItemId == wid || (sub.receipt?.workItemIds.contains(wid) == true) {
-                return true
+                matchingSubmission = sub
             }
             if event.causedByRequestId == nil, event.workItemId == nil,
                (endpointRole != .cloud || eventConversationId != nil),
-               !event.topicId.isEmpty, sub.receipt?.topicId == event.topicId { return true }
-            return false
+               !event.topicId.isEmpty, sub.receipt?.topicId == event.topicId {
+                matchingSubmission = sub
+                break
+            }
         }
         let assistantInserter = activeCrossDeviceAssistantMessageInserter
         let cardInserter = inserterOverride ?? activeCrossDeviceCardInserter ?? MacGatewayStore.shared.activeCrossDeviceCardInserter
@@ -964,7 +978,10 @@ extension MacGatewayStore {
               (inserterOverride != nil || assistantInserter != nil || cardInserter != nil) else {
             return false
         }
-        let dedupeKey = "\(endpointRole.rawValue):\(matchingSubmission.requestId)"
+        let dedupeKey = UnifiedDelegationResultKey.make(
+            role: endpointRole, conversationId: conversationId, requestId: matchingSubmission.requestId,
+            workItemId: Self.nonEmptyTrimmed(event.workItemId)
+        )
         guard writtenBackDelegationKeys.insert(dedupeKey).inserted else { return false }
         let body = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let detail = Self.isStructuredCrossDeviceResult(body)
@@ -986,7 +1003,7 @@ extension MacGatewayStore {
         let status: CrossDeviceCard.Status = event.outcome == nil || event.outcome == .completed ? .done : .failed
         let card = CrossDeviceCard(
             kind: .result,
-            cardId: "result:\(dedupeKey)",
+            cardId: dedupeKey,
             sourceDeviceId: connection?.deviceId ?? endpointRole.rawValue,
             sourceDeviceName: connection?.name ?? targetLabel,
             title: title,
@@ -1040,7 +1057,7 @@ extension MacGatewayStore {
                 }
                 guard client === currentClient else { return }
                 saved = await assistantInserter(
-                    "result:\(dedupeKey)",
+                    dedupeKey,
                     IOSCredentialRedactor.redactCredentials(textParts.joined(separator: "\n\n")),
                     targetLabel,
                     imageDataURLs,

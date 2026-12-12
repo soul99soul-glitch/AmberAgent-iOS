@@ -398,7 +398,7 @@ extension ChatView {
                                         case .localGeneration:
                                             viewModel.cancelGeneration()
                                         case .unifiedRemote(let role, let workItemId):
-                                            stopUnifiedRemoteWorkItemFromComposer(role: role, workItemId: workItemId)
+                                            stopRemoteWorkItemFromComposer(role: role, workItemId: workItemId)
                                         case .none:
                                             viewModel.cancelGeneration()
                                         }
@@ -571,10 +571,12 @@ extension ChatView {
                     if !collapsesComposerForDuetPanel {
                         AmberGlassGroup(spacing: 8) {
                             HStack {
+                                let modelTitle = composerModelLabel
+                                let canChangeModel = composerModelPickerEnabled
                                 Button {
                                     openComposerModelSheet()
                                 } label: {
-                                    Text(composerModelLabel)
+                                    Text(modelTitle)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(AmberTheme.foreground2)
                                         .lineLimit(1)
@@ -583,10 +585,10 @@ extension ChatView {
                                         .composerDockGlass(cornerRadius: 15)
                                 }
                                 .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.96, haptic: .selection))
-                                .disabled(!composerModelPickerEnabled)
+                                .disabled(!canChangeModel)
                                 .frame(minHeight: 44)
                                 .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                                .accessibilityLabel(composerModelPickerEnabled ? "切换模型，当前 \(composerModelLabel)" : "当前目标模型 \(composerModelLabel)")
+                                .accessibilityLabel(canChangeModel ? "切换模型，当前 \(modelTitle)" : "当前目标模型 \(modelTitle)")
 
                                 Spacer()
 
@@ -655,6 +657,7 @@ extension ChatView {
                                     selectDuetTab(.chat)
                                 }
                                 MacGatewayStore.shared.composerExecutionTarget = target
+                                composerStopRequestId = nil
                                 composerState.unifiedMacFollowupWorkItemId = nil
                                 composerState.unifiedFollowupTargetRole = nil
                                 composerState.cloudDialogueErrorMessage = nil
@@ -881,18 +884,33 @@ extension ChatView {
         isSpecialistBotActive ? .local : mainHostTarget
     }
 
-    var activeUnifiedDelegationRole: MacGatewayEndpointRole? {
-        guard activeSpecialistBot == nil, !isCloudMainDialogueActive else { return nil }
-        if composerState.unifiedMacFollowupWorkItemId != nil {
-            if let role = composerState.unifiedFollowupTargetRole {
-                return role
+    struct ComposerDestination: Equatable {
+        let role: MacGatewayEndpointRole?
+        let workItemId: String?
+
+        var allowsModelChange: Bool { role != .mac && workItemId == nil }
+
+        static func unified(
+            target: AmberComposerExecutionTarget, state: ChatComposerLocalState, hasMacConnection: Bool
+        ) -> Self {
+            guard let workItemId = state.unifiedMacFollowupWorkItemId else {
+                return Self(role: target.endpointRole, workItemId: nil)
             }
-            if let selectedRole = effectiveExecutionTarget.endpointRole {
-                return selectedRole
-            }
-            return MacGatewayStore.shared.hasMacConnection ? .mac : .cloud
+            let role = state.unifiedFollowupTargetRole ?? target.endpointRole ?? (hasMacConnection ? .mac : .cloud)
+            return Self(role: role, workItemId: workItemId)
         }
-        return effectiveExecutionTarget.endpointRole
+    }
+
+    private var composerDestination: ComposerDestination {
+        if isCloudMainDialogueActive {
+            return ComposerDestination(role: .cloud, workItemId: effectiveCloudDialogueTargetWorkItemId)
+        }
+        guard activeSpecialistBot == nil else { return ComposerDestination(role: nil, workItemId: nil) }
+        return .unified(target: effectiveExecutionTarget, state: composerState, hasMacConnection: MacGatewayStore.shared.hasMacConnection)
+    }
+
+    var activeUnifiedDelegationRole: MacGatewayEndpointRole? {
+        isCloudMainDialogueActive ? nil : composerDestination.role
     }
 
     var isUnifiedMacDelegationTargeted: Bool {
@@ -1453,15 +1471,53 @@ extension ChatView {
         return false
     }
 
-    private func stopUnifiedRemoteWorkItemFromComposer(role: MacGatewayEndpointRole, workItemId: String) {
+    struct ComposerStopContext {
+        let requestId: String?
+        let conversationId: String?
+        let cloudScope: String?
+        let destination: ComposerDestination
+        let submitGeneration: Int
+
+        @MainActor
+        func stop(workItemId: String, on slot: MacGatewayStore, current: () -> Self) async -> String? {
+            guard let requestId else { return nil }
+            let client = slot.client
+            let result = await slot.stopCloudWorkItem(
+                workItemId: workItemId, requestId: requestId, conversationId: cloudScope == nil ? conversationId : nil
+            )
+            guard case .failure(let error) = result, slot.client === client else { return nil }
+            let visible = current()
+            guard visible.requestId == requestId, visible.submitGeneration == submitGeneration,
+                  visible.conversationId == conversationId, visible.cloudScope == cloudScope,
+                  visible.destination.role == destination.role else { return nil }
+            // Staging a stop clears the main dialogue selection. A different task, however,
+            // must not inherit this operation's error.
+            if cloudScope != nil {
+                if let selected = visible.destination.workItemId, selected != workItemId { return nil }
+            } else if visible.destination.workItemId != destination.workItemId {
+                return nil
+            }
+            return slot.cloudDialogueFriendlyErrorMessage(for: error)
+        }
+    }
+
+    private var composerStopContext: ComposerStopContext {
+        ComposerStopContext(
+            requestId: composerStopRequestId, conversationId: currentConversationIdString,
+            cloudScope: isCloudMainDialogueActive ? MacGatewayStore.shared.cloudMainConversationScope : nil,
+            destination: composerDestination, submitGeneration: composerState.cloudDialogueSubmitGeneration
+        )
+    }
+
+    private func stopRemoteWorkItemFromComposer(role: MacGatewayEndpointRole, workItemId: String) {
         let slot = MacGatewayStore.shared.slot(for: role)
         composerState.cloudDialogueErrorMessage = nil
         composerState.cloudDialogueTaskNotice = nil
-        let conversationId = currentConversationIdString
-        Task { @MainActor in
-            let result = await slot.stopCloudWorkItem(workItemId: workItemId, conversationId: conversationId)
-            if case .failure(let error) = result {
-                composerState.cloudDialogueErrorMessage = slot.cloudDialogueFriendlyErrorMessage(for: error)
+        composerStopRequestId = UUID().uuidString.lowercased()
+        let operation = composerStopContext
+        Task.immediate { @MainActor in
+            if let message = await operation.stop(workItemId: workItemId, on: slot, current: { composerStopContext }) {
+                composerState.cloudDialogueErrorMessage = message
             }
         }
     }
@@ -1478,14 +1534,7 @@ extension ChatView {
         ) else {
             return
         }
-        composerState.cloudDialogueErrorMessage = nil
-        composerState.cloudDialogueTaskNotice = nil
-        Task { @MainActor in
-            let result = await store.stopCloudWorkItem(workItemId: targetWorkItemId)
-            if case .failure(let error) = result {
-                composerState.cloudDialogueErrorMessage = store.cloudDialogueFriendlyErrorMessage(for: error)
-            }
-        }
+        stopRemoteWorkItemFromComposer(role: .cloud, workItemId: targetWorkItemId)
     }
 
     @MainActor
@@ -1665,17 +1714,15 @@ extension ChatView {
     }
 
     var isCloudModelTargetActive: Bool {
-        isCloudMainDialogueActive || effectiveExecutionTarget == .cloud
+        isCloudMainDialogueActive || activeUnifiedDelegationRole == .cloud
     }
 
     private var isMacModelTargetActive: Bool {
-        !isCloudMainDialogueActive && effectiveExecutionTarget == .mac
+        activeUnifiedDelegationRole == .mac
     }
 
-    private var composerModelPickerEnabled: Bool {
-        if isCloudModelTargetActive { return true }
-        if isMacModelTargetActive { return false }
-        return true
+    var composerModelPickerEnabled: Bool {
+        composerDestination.allowsModelChange
     }
 
     static func composerModelDisplayLabel(
@@ -1710,9 +1757,9 @@ extension ChatView {
         return Self.composerModelDisplayLabel(
             isCloudTarget: isCloudModelTargetActive,
             isMacTarget: isMacModelTargetActive,
-            cloudModelId: cloudStore.cloudConfig?.model?.modelId,
+            cloudModelId: cloudStore.cloudComposerModelLabel,
             cloudLoading: cloudStore.cloudConfigLoading,
-            macModelId: cloudStore.macSlot?.cloudConfig?.model?.modelId,
+            macModelId: cloudStore.macSlot?.cloudComposerModelLabel,
             localModelId: composerCurrentModelID
         )
     }
@@ -1829,6 +1876,7 @@ extension ChatView {
             return
         }
         store.setCloudMainDialogueSelected(useCloud)
+        composerStopRequestId = nil
         if useCloud {
             composerState.unifiedMacFollowupWorkItemId = nil
             composerState.unifiedFollowupTargetRole = nil

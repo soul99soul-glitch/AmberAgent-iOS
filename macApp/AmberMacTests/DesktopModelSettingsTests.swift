@@ -53,6 +53,44 @@ import XCTest
         XCTAssertEqual(restored.modelSelections.filter { $0.providerID == provider.id }.map(\.id), [first.id, second.id])
     }
 
+    func testOrdinaryEditorSaveKeepsComposerSwitchAndExplicitModelSelectionWins() throws {
+        let defaults = defaults(), credentials = DesktopMemoryCredentials()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials)
+        let a = DesktopModelConfiguration(modelID: "a"), b = DesktopModelConfiguration(modelID: "b")
+        let provider = DesktopProviderConfiguration(name: "Models", kind: .openAI,
+            baseURL: "https://models.invalid/v1", models: [a, b])
+        try settings.saveProvider(provider, apiKey: "test")
+        settings.selectModel(a.id)
+        let original = try XCTUnwrap(settings.selectedProvider)
+        var draft = original
+        draft.name = "Renamed"
+        settings.selectModel(b.id)
+        try settings.saveProvider(draft, apiKey: "test", editing: original)
+        let reopened = DesktopSettings(defaults: defaults, credentials: credentials)
+        XCTAssertEqual(reopened.selectedProvider?.name, draft.name)
+        XCTAssertEqual(reopened.selectedModelID, b.id)
+
+        // An explicit selection may even be the stale draft's original model.
+        try settings.saveProvider(draft, apiKey: "test")
+        XCTAssertEqual(settings.selectedModelID, a.id)
+        draft.selectedModelID = b.id
+        try settings.saveProvider(draft, apiKey: "test", editing: original)
+        XCTAssertEqual(settings.selectedModelID, b.id)
+    }
+
+    func testEditorDoesNotRestoreAComposerModelRemovedFromTheDraft() throws {
+        let settings = DesktopSettings(defaults: defaults(), credentials: DesktopMemoryCredentials())
+        let a = DesktopModelConfiguration(modelID: "a"), b = DesktopModelConfiguration(modelID: "b")
+        let original = DesktopProviderConfiguration(name: "Models", kind: .openAI,
+            baseURL: "https://models.invalid/v1", models: [a, b])
+        try settings.saveProvider(original, apiKey: "test")
+        settings.selectModel(b.id)
+        var draft = original
+        draft.models = [a]
+        try settings.saveProvider(draft, apiKey: "test", editing: original)
+        XCTAssertEqual(settings.selectedModelID, a.id)
+    }
+
     func testDisabledAndDeletedModelRepairSelectionAndAuxiliaryMapping() throws {
         let defaults = defaults(), credentials = DesktopMemoryCredentials()
         let settings = DesktopSettings(defaults: defaults, credentials: credentials)

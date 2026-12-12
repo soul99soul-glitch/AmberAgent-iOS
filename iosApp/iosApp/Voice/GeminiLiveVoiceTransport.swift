@@ -851,11 +851,13 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
     private var isSetupComplete = false
     private var isSilentHandoffInProgress = false
     private var isAssistantSpeaking = false
+    private var playbackInterrupted = false
     private var awaitingDelegationCheckpoint = false
 
     private(set) var sessionResumptionHandle: String?
     private(set) var activeDelegationPrompt: String?
-    private var activeDelegationTasks: [String: Task<Void, Never>] = [:]
+    private var activeDelegation: (id: String, task: Task<Void, Never>)?
+    private var seenFunctionCallIDs: Set<String> = []
     private var pendingToolResponses: [[String: Any]] = []
     private var goAwayReconnectTask: Task<Void, Never>?
 
@@ -864,10 +866,11 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
     private var inputMuted = false
     private var currentUserTranscript = ""
     private var currentAssistantTranscript = ""
+    private var transcriptIsAcknowledgement = false
     private var latestInputLevel: Float = 0
     private var latestOutputLevel: Float = 0
 
-    var hasActiveDelegation: Bool { !activeDelegationTasks.isEmpty }
+    var hasActiveDelegation: Bool { activeDelegation != nil }
     var canCancelActiveDelegation: Bool { delegationExecutor.canCancelActiveDelegation }
 
     init(
@@ -903,8 +906,10 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
         isStopped = false
         isSetupComplete = false
         isAssistantSpeaking = false
+        playbackInterrupted = false
         currentUserTranscript = ""
         currentAssistantTranscript = ""
+        transcriptIsAcknowledgement = false
 
         guard let config = configurationProvider() else {
             throw GeminiLiveError.missingConfiguration
@@ -983,17 +988,15 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
         audioEngine.toggleSpeakerRoute()
     }
 
-    func cancelCurrentTurn() {
+    func interruptPlayback() {
+        if isAssistantSpeaking || !currentAssistantTranscript.isEmpty { playbackInterrupted = true }
         audioEngine.flushPlayback()
         isAssistantSpeaking = false
-        if !activeDelegationTasks.isEmpty {
-            for (_, task) in activeDelegationTasks {
-                task.cancel()
-            }
-            activeDelegationTasks.removeAll()
-            activeDelegationPrompt = nil
-            delegationExecutor.cancelActiveDelegation()
-        }
+    }
+
+    func cancelCurrentTurn() {
+        interruptPlayback()
+        if let activeDelegation { handleToolCallCancellation([activeDelegation.id]) }
         callbacks?.onRealtimePhaseChanged?(.listening)
     }
 
@@ -1022,8 +1025,9 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
 
     private func clearDelegations() {
         if hasActiveDelegation { delegationExecutor.cancelActiveDelegation() }
-        for task in activeDelegationTasks.values { task.cancel() }
-        activeDelegationTasks.removeAll()
+        activeDelegation?.task.cancel()
+        activeDelegation = nil
+        seenFunctionCallIDs.removeAll()
         activeDelegationPrompt = nil
         pendingToolResponses.removeAll()
         awaitingDelegationCheckpoint = false
@@ -1234,7 +1238,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
                 scheduleSmoothGoAwayReconnect(timeLeftSeconds: timeLeftSeconds)
 
             case .audioChunk(let pcm24k):
-                guard socket === webSocket else { continue }
+                guard socket === webSocket, !playbackInterrupted else { continue }
                 if !isAssistantSpeaking {
                     isAssistantSpeaking = true
                     finalizePendingUserTranscriptIfNeeded()
@@ -1243,7 +1247,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
                 audioEngine.enqueuePCM24k(pcm24k)
 
             case .outputText(let text):
-                guard socket === webSocket else { continue }
+                guard socket === webSocket, !playbackInterrupted else { continue }
                 appendAssistantTranscriptDelta(text)
 
             case .inputTranscription(let text, let finished):
@@ -1258,7 +1262,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
                 }
 
             case .outputTranscription(let text, let finished):
-                guard socket === webSocket else { continue }
+                guard socket === webSocket, !playbackInterrupted else { continue }
                 finalizePendingUserTranscriptIfNeeded()
                 appendAssistantTranscriptDelta(text)
                 if finished {
@@ -1267,6 +1271,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
 
             case .interrupted:
                 guard socket === webSocket else { continue }
+                playbackInterrupted = false
                 audioEngine.flushPlayback()
                 isAssistantSpeaking = false
                 finalizePendingAssistantTranscriptIfNeeded()
@@ -1274,6 +1279,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
 
             case .turnComplete:
                 guard socket === webSocket else { continue }
+                playbackInterrupted = false
                 isAssistantSpeaking = false
                 finalizePendingUserTranscriptIfNeeded()
                 finalizePendingAssistantTranscriptIfNeeded()
@@ -1324,9 +1330,14 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
 
     private func appendAssistantTranscriptDelta(_ delta: String) {
         guard !delta.isEmpty else { return }
+        // Acknowledgement audio may finish after its delegation was cancelled.
+        if hasActiveDelegation { transcriptIsAcknowledgement = true }
         currentAssistantTranscript += delta
-        callbacks?.onAssistantTextDelta(delta)
-        callbacks?.onAssistantTranscriptDelta?(delta, false)
+        if let onDelta = callbacks?.onAssistantTranscriptDelta {
+            onDelta(delta, transcriptIsAcknowledgement)
+        } else {
+            callbacks?.onAssistantTextDelta(delta)
+        }
     }
 
     private func finalizePendingUserTranscriptIfNeeded() {
@@ -1338,15 +1349,17 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
 
     private func finalizePendingAssistantTranscriptIfNeeded() {
         let trimmed = currentAssistantTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let acknowledgement = transcriptIsAcknowledgement
         currentAssistantTranscript = ""
-        callbacks?.onAssistantTranscriptCompleted?(trimmed, false)
+        transcriptIsAcknowledgement = false
+        guard !trimmed.isEmpty else { return }
+        callbacks?.onAssistantTranscriptCompleted?(trimmed, acknowledgement)
     }
 
     // MARK: - Non-Blocking Delegation Bridge (`delegate_to_main_brain`)
 
     private func handleFunctionCall(_ call: GeminiLiveFunctionCall) {
-        guard activeDelegationTasks[call.id] == nil else { return }
+        guard seenFunctionCallIDs.insert(call.id).inserted else { return }
         guard call.name == GeminiLiveWireProtocol.delegationToolName else {
             let unsupported = GeminiLiveWireProtocol.buildToolResponseMessage(
                 callId: call.id,
@@ -1373,14 +1386,22 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             return
         }
 
+        // The shared main-brain executor owns a single pending continuation.
+        guard !hasActiveDelegation else {
+            let busy = GeminiLiveWireProtocol.buildToolResponseMessage(
+                callId: call.id, name: call.name,
+                resultText: "主脑正在处理上一项任务，本次请求未执行。请在上一项完成后重试。",
+                ok: false, model: model
+            )
+            Task { @MainActor [weak self] in await self?.sendToolResponse(busy) }
+            return
+        }
+
         let prompt = call.task.isEmpty ? (call.reason ?? "处理用户刚才的请求") : call.task
         activeDelegationPrompt = prompt
-        callbacks?.onDelegationStarted?(prompt)
-        callbacks?.onStatusChanged("正在交给 Amber 主脑处理…", true)
-        callbacks?.onRealtimePhaseChanged?(.acting)
 
         let task = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             var producedVisibleReply = false
             do {
                 let outcome = try await self.delegationExecutor.executeDelegationWithOutcome(
@@ -1410,27 +1431,28 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
                 await self.sendToolResponse(response)
             }
             guard !Task.isCancelled, !self.isStopped else { return }
-            self.activeDelegationTasks.removeValue(forKey: call.id)
-            if self.activeDelegationTasks.isEmpty {
-                self.activeDelegationPrompt = nil
-                self.callbacks?.onStatusChanged(nil, false)
-            }
-            self.callbacks?.onDelegationFinished?(call.id, producedVisibleReply)
+            self.finishDelegation(call.id, producedVisibleReply: producedVisibleReply)
         }
-        activeDelegationTasks[call.id] = task
+        activeDelegation = (call.id, task)
+        if !currentAssistantTranscript.isEmpty { transcriptIsAcknowledgement = true }
+        callbacks?.onDelegationStarted?(call.id)
+        callbacks?.onStatusChanged("正在交给 Amber 主脑处理…", true)
+        callbacks?.onRealtimePhaseChanged?(.acting)
     }
 
     private func handleToolCallCancellation(_ ids: [String]) {
-        for id in ids {
-            if let task = activeDelegationTasks.removeValue(forKey: id) {
-                task.cancel()
-            }
-        }
-        if activeDelegationTasks.isEmpty {
-            activeDelegationPrompt = nil
-            delegationExecutor.cancelActiveDelegation()
-            callbacks?.onStatusChanged(nil, false)
-        }
+        guard let activeDelegation, ids.contains(activeDelegation.id) else { return }
+        activeDelegation.task.cancel()
+        delegationExecutor.cancelActiveDelegation()
+        finishDelegation(activeDelegation.id, producedVisibleReply: false)
+    }
+
+    private func finishDelegation(_ id: String, producedVisibleReply: Bool) {
+        guard activeDelegation?.id == id else { return }
+        activeDelegation = nil
+        activeDelegationPrompt = nil
+        callbacks?.onStatusChanged(nil, false)
+        callbacks?.onDelegationFinished?(id, producedVisibleReply)
     }
 
     private func sendToolResponse(_ payload: [String: Any]) async {

@@ -41,7 +41,7 @@ internal fun cloudStreamHttpClient(idleTimeoutMs: Long = 180_000): HttpClient = 
     engine { config { retryOnConnectionFailure(false) } }
 }
 
-class CloudModelTimeoutException(val attempts: Int, cause: Throwable) : Exception("model_request_timeout: attempts=$attempts", cause)
+class CloudModelTimeoutException(val attempts: Int, cause: Throwable? = null) : Exception("model_request_timeout: attempts=$attempts", cause)
 
 internal fun cloudFailureSummary(error: Throwable): String = when (error) {
     is CloudModelTimeoutException -> "模型接口响应超时，${if (error.attempts > 1) "已自动重试 ${error.attempts - 1} 次仍未成功" else "未完成请求"}。这次任务没有完成，可以再试一次。"

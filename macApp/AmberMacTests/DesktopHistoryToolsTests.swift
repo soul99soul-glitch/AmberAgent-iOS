@@ -53,6 +53,69 @@ final class DesktopHistoryToolsTests: XCTestCase {
         XCTAssertThrowsError(try DesktopHistoryTools.fetch(UUID(), in: messages, covered: []))
     }
 
+    func testStructuredMessageAndToolCredentialsAreRedactedBeforeJoiningOrClipping() throws {
+        let message = DesktopMessage(role: .assistant,
+            text: #"{"password":"private phrase, with spaces","label":"marker"}"#,
+            reasoning: #"{"auth":{"access_token":"opaque_secret"}}"#,
+            tools: [DesktopToolCall(id: "t1", name: "check",
+                input: #"{"headers":[{"name":"Authorization","value":"custom secret"}]}"#,
+                output: #"{"password":"secret output","status":"done"}"#)])
+        let fetched = try DesktopHistoryTools.fetch(message.id, in: [message], covered: [])
+        let text = try XCTUnwrap(fetched["text"] as? String)
+        XCTAssertEqual(fetched["redacted"] as? Bool, true)
+        XCTAssertTrue(text.contains("marker"))
+        XCTAssertFalse(text.contains("private") || text.contains("spaces") || text.contains("opaque_secret"))
+        for query in ["marker", "done"] {
+            let hit = try XCTUnwrap(DesktopHistoryTools.search(query: query, in: [message], covered: []).first)
+            XCTAssertTrue(hit.snippet.contains(query))
+            XCTAssertFalse(hit.snippet.contains("private") || hit.snippet.contains("secret"))
+        }
+
+        let secret = String(repeating: "opaque", count: 100)
+        let edge = DesktopMessage(role: .user, text: "access_token=\(secret) after-token")
+        let hit = try XCTUnwrap(DesktopHistoryTools.search(query: "after-token", in: [edge], covered: []).first)
+        XCTAssertFalse(hit.snippet.contains("opaque"), "A clipped assignment must not leak its trailing bytes")
+        XCTAssertTrue(hit.snippet.contains("after-token"))
+    }
+
+    #if !AMBER_MAC_PREVIEW
+    @MainActor func testHistoryToolsReadColdPrefixAndLiveTailWithoutExpandingTheWindow() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("amber-history-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = DesktopKMPConversationStorage(directory: directory)
+        let messages = (0..<120).map { index in
+            DesktopMessage(role: index.isMultiple(of: 2) ? .user : .assistant,
+                text: index == 3 ? "early-marker" : "row \(index)")
+        }
+        let conversation = DesktopConversation(messages: messages)
+        _ = try await storage.save(conversation)
+        let defaults = UserDefaults(suiteName: "amber.history.\(UUID())")!
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: DesktopKMPProvider())
+        await workspace.waitUntilLoaded()
+        let owner = conversation.id
+        let checkpoint = DesktopCompactCheckpoint(coveredMessageIDs: messages.prefix(10).map(\.id), handoff: "summary")
+        try await workspace.insights.restoreRecord(JSONEncoder().encode(["compacts": [checkpoint]]), for: owner)
+        let snapshot = workspace.historySnapshotProvider(for: owner)
+        let window = try XCTUnwrap(workspace.conversationWindows[owner])
+        XCTAssertTrue(window.hasOlder)
+        XCTAssertEqual(workspace.selectedConversation?.messages.count, 80)
+        workspace.conversations[0].messages[0].text = "pending edit"
+        let state = try await snapshot()
+        XCTAssertEqual(state.messages.map(\.id), messages.map(\.id))
+        XCTAssertEqual(state.messages[40].text, "pending edit")
+        let hits = DesktopHistoryTools.search(query: "early-marker", in: state.messages, covered: state.coveredIDs)
+        XCTAssertEqual(hits.map(\.messageID), [messages[3].id])
+        XCTAssertEqual(hits.first?.stale, true)
+        let fetched = try DesktopHistoryTools.fetch(messages[3].id, in: state.messages, covered: state.coveredIDs)
+        XCTAssertEqual(fetched["text"] as? String, "early-marker")
+        XCTAssertEqual(fetched["stale"] as? Bool, true)
+        XCTAssertEqual(workspace.conversationWindows[owner], window)
+        XCTAssertEqual(workspace.selectedConversation?.messages.count, 80)
+    }
+    #endif
+
     func testHistoryToolsAreDeclaredReadOnly() throws {
         let names = DesktopToolRegistry.historyDeclarations.map(\.name)
         XCTAssertEqual(names, ["history_search", "history_fetch"])

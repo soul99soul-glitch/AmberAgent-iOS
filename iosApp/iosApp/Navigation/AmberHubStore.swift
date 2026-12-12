@@ -413,6 +413,7 @@ final class AmberHubStore {
     private(set) var negativeTagStoplist: Set<String> = []
 
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var wakeMemoryOwners: [String: String] = [:]
 
     init(userDefaults: UserDefaults = .standard) {
         self.defaults = userDefaults
@@ -427,21 +428,29 @@ final class AmberHubStore {
         self.init(userDefaults: defaults)
     }
 
+    /// Keep hidden lines out of Hub membership. A later policy change on the
+    /// original conversation must also apply to an already running line.
+    func bindWakeMemoryOwner(_ ownerId: String, for lineId: String) {
+        wakeMemoryOwners[lineId.lowercased()] = ownerId
+    }
+
     /// Resolve by the run's conversation binding; the visible Hub may have changed.
     func allowsGlobalMemory(conversationId: String?) -> Bool {
         guard let conversationId else { return true }
         let trimmed = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
+        let ownerId = wakeMemoryOwners[trimmed.lowercased()] ?? trimmed
         return !hubs.contains { hub in
             hub.memoryPolicy == .hubIsolated && hub.conversationIds.contains {
-                $0.caseInsensitiveCompare(trimmed) == .orderedSame
+                $0.caseInsensitiveCompare(ownerId) == .orderedSame
             }
         }
     }
 
     func inheritConversationBinding(from parentId: String, to childId: String) {
+        let ownerId = wakeMemoryOwners[parentId.lowercased()] ?? parentId
         let hubIds = hubs.filter { hub in
-            hub.conversationIds.contains { $0.caseInsensitiveCompare(parentId) == .orderedSame }
+            hub.conversationIds.contains { $0.caseInsensitiveCompare(ownerId) == .orderedSame }
         }.map(\.id)
         for hubId in hubIds { bindConversation(childId, toHub: hubId) }
     }

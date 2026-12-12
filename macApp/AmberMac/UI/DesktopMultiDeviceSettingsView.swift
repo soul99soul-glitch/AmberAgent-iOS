@@ -142,6 +142,18 @@ struct DesktopMultiDeviceSettingsView: View {
                     }
                 }
 
+                if let cleanupError = store.credentialCleanupError {
+                    card {
+                        cloudPairingError(cleanupError)
+                        if let notice = store.notice, !notice.isError {
+                            Text(notice.text).font(.callout)
+                        }
+                        Button("重试清理") { store.retryCredentialCleanup() }
+                            .buttonStyle(.desktopTintedPill)
+                            .disabled(store.isBusy)
+                    }
+                }
+
                 if let notice = store.notice, notice.isError {
                     card {
                         cloudPairingError(notice.text)

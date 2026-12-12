@@ -100,6 +100,10 @@ extension DesktopWorkspace {
     private func executeMacDialogueWorkItem(_ item: DesktopDialogueWorkItem, coordinator: DesktopMacDialogueCoordinator) async {
         let workItemId = item.workItemId
         await waitUntilLoaded()
+        guard !isStorageReadOnlyLegacyFallback else {
+            coordinator.settle(workItemId: workItemId, outcome: "failed", text: Self.readOnlyMessage)
+            return
+        }
 
         let remoteKey = item.conversationId ?? item.topicId
         if dialogueConversationByRemoteKey[remoteKey] == nil {
@@ -268,13 +272,7 @@ extension DesktopWorkspace {
                             guard let self, let coordinator else { return [] }
                             return await self.drainDialogueFollowupsForEngine(workItemId: workItemId, coordinator: coordinator)
                         },
-                        historySnapshot: { [weak self] in
-                            guard let self, let conversation = self.conversations.first(where: { $0.id == conversationID }) else {
-                                return ([], [])
-                            }
-                            let covered = self.insights.checkpoint(for: conversation)?.coveredMessageIDs ?? []
-                            return (conversation.messages, Set(covered))
-                        }
+                        historySnapshot: historySnapshotProvider(for: conversationID)
                     )
                 )
             } catch {

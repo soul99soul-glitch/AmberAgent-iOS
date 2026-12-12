@@ -6,6 +6,8 @@ import app.amber.cloud.gateway.AgentCentricApi
 import app.amber.cloud.gateway.ApprovalResolveRequest
 import app.amber.cloud.gateway.ApprovalResolveResponse
 import app.amber.cloud.gateway.CloudGatewayState
+import app.amber.cloud.gateway.CompositePushSender
+import app.amber.cloud.gateway.PushSender
 import app.amber.cloud.gateway.CrossDeviceEventBus
 import app.amber.cloud.gateway.DeviceApprovalReportRequest
 import app.amber.cloud.gateway.DeviceCallResultRequest
@@ -301,6 +303,8 @@ class Wave2CrossDeviceTest {
         var nowSec = 1_765_000_000.0
         val dir = tempDir("w2-live-ctx")
         val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec })
+        val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+        state.pushSender = CompositePushSender(apns = PushSender { sent += it.deviceId; Result.success(Unit) })
         val (iosActiveId, iosActiveToken) = pairDevice(state, "ios", "Active iPhone")
         val (iosBgId, iosBgToken) = pairDevice(state, "ios", "Pocket iPad")
         val (_, androidToken) = pairDevice(state, "android", "Xiaomi Phone")
@@ -373,6 +377,13 @@ class Wave2CrossDeviceTest {
         // After 6 minutes without refresh, smart push falls back to all devices
         val fallbackTargets = state.selectPushTargetDevices(state.loadDevicesStrict(), nowMs = nowMs + 360_000L, urgent = false)
         assertEquals(setOf(iosActiveId, iosBgId), fallbackTargets.map { it.id }.toSet())
+
+        // Only the Android device is active in this subset, but FCM is not configured.
+        assertEquals(200, state.registerPushToken(androidDev, "android_token", null, "fcm").first)
+        state.sendToPairedDevices("test", filterDevice = { it.id != iosActiveId }) {
+            state.buildCloudReplyPushPayload(it, null, "test")
+        }
+        assertEquals(listOf(iosBgId), sent.toList())
 
         // Silence unused token warning by checking Android/Harmony tokens are valid
         assertTrue(iosActiveToken.isNotEmpty() && iosBgToken.isNotEmpty() && androidToken.isNotEmpty() && harmonyToken.isNotEmpty())

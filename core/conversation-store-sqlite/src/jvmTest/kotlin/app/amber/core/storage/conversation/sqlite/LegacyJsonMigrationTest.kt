@@ -1,5 +1,6 @@
 package app.amber.core.storage.conversation.sqlite
 
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.amber.ai.core.MessageRole
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
@@ -28,6 +29,65 @@ class LegacyJsonMigrationTest {
 
     private fun tempDir(prefix: String): File =
         Files.createTempDirectory(prefix).toFile()
+
+    @Test
+    fun unreadableDirectoryIsPendingUntilEnumerationSucceeds() {
+        val dir = tempDir("sqlite-list-failure")
+        val db = BundledSQLiteDriver().open(":memory:")
+        try {
+            ConversationSqlSchema.initializeSchema(db)
+            val missing = ConversationFile(File(dir, "legacy").absolutePath)
+            val failed = LegacyJsonMigration.run(db, missing)
+            assertFalse(failed.completed)
+            assertEquals("read_failed", failed.report.failures.single().status)
+            assertEquals(ConversationSqlSchema.MIGRATION_PENDING,
+                ConversationSqlSchema.getMeta(db, ConversationSqlSchema.META_LEGACY_MIGRATION))
+            missing.mkdirs()
+            val conversation = Conversation(assistantId = DEFAULT_ASSISTANT_ID, messageNodes = emptyList())
+            File(missing.path, "${conversation.id}.json").writeText(JsonInstant.encodeToString(conversation))
+            val resumed = LegacyJsonMigration.run(db, missing)
+            assertTrue(resumed.completed)
+            assertEquals(1, resumed.report.verifiedFiles)
+        } finally {
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unreadableFileKeepsFallbackAndImportsOnceAfterRecovery() = runTest {
+        val dir = tempDir("sqlite-read-failure")
+        val base = ConversationFile(dir.absolutePath)
+        val ids = List(2) { Uuid.random() }
+        val json = JsonConversationStorage(base)
+        ids.forEach { json.saveConversation(Conversation(id = it, assistantId = DEFAULT_ASSISTANT_ID, messageNodes = emptyList())) }
+        val file = File(dir, "${ids.last()}.json")
+        val backup = File(dir, "offline")
+        assertTrue(file.renameTo(backup))
+        assertTrue(file.mkdir())
+        var notified = false
+        val first = SqliteConversationStorage(base, onMigrationFallback = { notified = true })
+        try {
+            assertEquals(ConversationSqlSchema.MIGRATION_PENDING, first.readMigrationState())
+            assertTrue(notified && first.isReadOnlyLegacyFallback)
+            val report = assertNotNull(first.readMigrationReport())
+            assertEquals(0, report.decodeFailedFiles)
+            assertEquals("read_failed", report.failures.single().status)
+        } finally {
+            first.close()
+        }
+        assertTrue(file.delete())
+        assertTrue(backup.renameTo(file))
+        val reopened = SqliteConversationStorage(base)
+        try {
+            assertEquals(ids.toSet(), reopened.listSummaries().map { it.id }.toSet())
+            assertEquals(2, reopened.readMigrationReport()?.verifiedFiles)
+            assertEquals(ConversationSqlSchema.MIGRATION_COMPLETE, reopened.readMigrationState())
+        } finally {
+            reopened.close()
+            dir.deleteRecursively()
+        }
+    }
 
     private fun makePngDataUrl(seed: Int): String {
         val bytes = ByteArray(24_000) { idx -> ((idx * 19 + seed * 13) and 0xFF).toByte() }

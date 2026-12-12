@@ -65,12 +65,15 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
         post("/v2/work-items") {
             val device = call.authenticate() ?: return@post
             try {
-                val body = call.receiveText()
-                require(body.length <= 100_000) { "请求过长" }
+                val body = call.readBoundedGatewayUtf8(
+                    MAX_SOUL_AND_TASK_BODY_CHARS * 3, "invalid_task_payload", "task_payload_too_large",
+                ) ?: return@post
+                require(body.length <= MAX_SOUL_AND_TASK_BODY_CHARS) { "请求过长" }
                 val result = api.tasks.submit(device, json.decodeFromString<NativeTaskRequest>(body))
                 call.respondText(json.encodeToString(result), ContentType.Application.Json,
                     if (result.replayed) HttpStatusCode.OK else HttpStatusCode.Accepted)
             } catch (_: NativeTaskConflict) { call.error(409, "requestId 已用于不同任务") }
+            catch (e: NativeTaskTargetUnsupported) { call.error(400, e.message.orEmpty()) }
             catch (_: NativeTaskAgentMissing) { call.error(404, "agent 不存在") }
             catch (_: IllegalArgumentException) { call.error(400, "无效任务：需要 requestId、text 及有效的 agentId/title") }
         }

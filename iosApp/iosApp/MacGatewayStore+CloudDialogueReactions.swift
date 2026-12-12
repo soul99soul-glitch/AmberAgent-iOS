@@ -145,7 +145,8 @@ extension MacGatewayStore {
     func markWorkItemStopRequested(
         workItemId: String,
         topicId: String?,
-        eventSeq: Int64?
+        eventSeq: Int64?,
+        optimisticRequestId: String? = nil
     ) {
         let alreadySettled = cloudDialogueProgressByWorkItem[workItemId].map {
             $0.outcome?.isTerminal == true || $0.isStopTooLate
@@ -160,20 +161,23 @@ extension MacGatewayStore {
             // Only enter intermediate "已请求停止" if an authoritative task_result or stop_too_late has not already settled this WorkItem.
             if current.outcome == nil && !current.isStopTooLate && !current.isOutcomeUnknown {
                 current.isStopRequested = true
-                current.statusLine = localized("已请求停止")
+                current.optimisticStopRequestId = optimisticRequestId
+                if optimisticRequestId == nil { current.statusLine = localized("已请求停止") }
             }
             cloudDialogueProgressByWorkItem[workItemId] = current
         } else {
-            cloudDialogueProgressByWorkItem[workItemId] = MacGatewayCloudDialogueWorkItemProgress(
+            var progress = MacGatewayCloudDialogueWorkItemProgress(
                 workItemId: workItemId,
                 topicId: topicId ?? "",
-                statusLine: localized("已请求停止"),
+                statusLine: optimisticRequestId == nil ? localized("已请求停止") : "",
                 processEventCount: 0,
                 lastEventSeq: eventSeq ?? cloudDialogueCursor,
                 outcome: nil,
                 isStopRequested: true,
                 conversationId: conversationId(forWorkItemId: workItemId)
             )
+            progress.optimisticStopRequestId = optimisticRequestId
+            cloudDialogueProgressByWorkItem[workItemId] = progress
         }
     }
 

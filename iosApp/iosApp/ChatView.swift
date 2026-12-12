@@ -17,6 +17,7 @@ struct ChatView: View {
     @State var browserState = ChatBrowserLocalState()
     @State var attachmentPickerState = ChatAttachmentPickerState()
     @State var composerState = ChatComposerLocalState()
+    @State var composerStopRequestId: String?
     @State private var observedJevSummaryRunIds: [String: String] = [:]
     @State private var personalContextPicker = IOSPersonalContextPickerCoordinator.shared
     @State private var personalContextPhotoItems: [PhotosPickerItem] = []
@@ -322,9 +323,12 @@ struct ChatView: View {
         .task(id: isCloudModelTargetActive) {
             guard isCloudModelTargetActive else { return }
             let cloudStore = MacGatewayStore.shared
-            if cloudStore.cloudConfig == nil, !cloudStore.cloudConfigLoading {
+            if (cloudStore.cloudConfig == nil || cloudStore.cloudConfigReadIssue != nil), !cloudStore.cloudConfigLoading {
                 await cloudStore.refreshCloudConfig()
             }
+        }
+        .onChange(of: composerState.isModelSheetPresented && !composerModelPickerEnabled) { _, becameReadOnly in
+            if becameReadOnly { composerState.isModelSheetPresented = false }
         }
         .sheet(isPresented: $composerState.isModelSheetPresented) {
             if isCloudModelTargetActive {
@@ -344,11 +348,13 @@ struct ChatView: View {
         }
         .sheet(item: $messageEditDraft) { draft in
             ChatMessageEditSheet(draft: draft) { messageId, newText in
-                viewModel.editMessage(messageId: messageId, newText: newText)
-                messageEditDraft = nil
+                viewModel.editMessage(messageId: messageId, newText: newText) {
+                    if messageEditDraft?.messageId == messageId { messageEditDraft = nil }
+                }
             } onCancel: {
                 messageEditDraft = nil
             }
+            .alert(item: userVisibleErrorBinding(editingMessage: true), content: userVisibleAlert)
             .amberFloatingSheet(detents: ChatMessageEditSheet.presentationDetents(for: draft.text))
         }
         .sheet(isPresented: $browserState.showWebMountDesktopBackends, onDismiss: {
@@ -676,13 +682,7 @@ struct ChatView: View {
             personalContextPicker.cancelActiveRequest()
             SpecialistBotStore.shared.clearActiveViewedConversation(currentConversationIdString)
         }
-        .alert(item: userVisibleErrorBinding) { error in
-            Alert(
-                title: Text(error.title),
-                message: Text(error.message),
-                dismissButton: .default(Text("好")) { conversationStore.clearUserVisibleError() }
-            )
-        }
+        .alert(item: userVisibleErrorBinding(editingMessage: false), content: userVisibleAlert)
         .confirmationDialog(
             "删除这条消息？",
             isPresented: pendingDeleteMessageBinding,
@@ -710,6 +710,11 @@ struct ChatView: View {
         // 这样落盘不再触发重灌历史 + 重建 ScrollView，消除抖动和「上滑看历史被甩回锚点」。
         // 消息内容同步由 generation 链路的 setMessages 负责，不靠这里。
         .onChange(of: router.phoneAutomationChatPresentationRevision) { _, _ in
+            composerState.activeDuetTab = .chat
+        }
+        .onChange(of: router.localTaskPresentationRevision) { _, _ in
+            composerState.scopedCloudReply = nil
+            _ = composerState.takeUnifiedMacTarget()
             composerState.activeDuetTab = .chat
         }
         .onChange(of: router.sharePrefillRevision) { _, _ in
@@ -906,6 +911,7 @@ struct ChatView: View {
         composerState.localPendingReplyTo = nil
         composerState.scopedCloudReply = nil
         _ = composerState.takeUnifiedMacTarget()
+        composerStopRequestId = nil
         artifactIndexController.cancel()
         activeMacApprovalCard = nil
         requestedMessageAnchor = nil
@@ -1115,9 +1121,17 @@ struct ChatView: View {
         refreshArtifactShelf(reason: .settingsRefresh)
     }
 
-    private var userVisibleErrorBinding: Binding<IOSUserVisibleError?> {
+    private func userVisibleAlert(_ error: IOSUserVisibleError) -> Alert {
+        Alert(
+            title: Text(error.title),
+            message: Text(error.message),
+            dismissButton: .default(Text("好")) { conversationStore.clearUserVisibleError() }
+        )
+    }
+
+    private func userVisibleErrorBinding(editingMessage: Bool) -> Binding<IOSUserVisibleError?> {
         Binding(
-            get: { conversationStore.lastUserVisibleError },
+            get: { (messageEditDraft != nil) == editingMessage ? conversationStore.lastUserVisibleError : nil },
             set: { newValue in
                 if newValue == nil {
                     conversationStore.clearUserVisibleError()
@@ -1335,27 +1349,26 @@ struct ChatView: View {
                     .map { String(describing: $0.updateAt) }
             },
             artifactShelfState: artifactShelf,
+            onArtifactShelfVisibilityChanged: { visible in
+                artifactIndexController.isShelfOpen = visible
+                refreshArtifactShelf(reason: .settingsRefresh)
+            },
             backSystemImage: hasSidebarAtRoot ? "sidebar.left" : "line.3.horizontal",
             backAccessibilityLabel: hasSidebarAtRoot
                 ? (router.showsSidebar ? "隐藏会话列表" : "显示会话列表")
                 : "空间与历史",
             showsBackButton: !sideRailActive,
             snippets: currentConversationIdString.map {
-                ChatArtifactPinning.visibleSnippets(conversationStore.artifactStore.snippets(for: $0), messageIDs: chatListSummary.messageIDs)
+                ChatArtifactPinning.visibleSnippets(
+                    conversationStore.artifactStore.snippets(for: $0), messageIDs: chatListSummary.messageIDs,
+                    olderMessageIDs: artifactIndexController.olderMessageIDs
+                )
             } ?? [],
             adoptedVersions: currentConversationIdString.map { conversationStore.artifactStore.adoptedVersions(for: $0) } ?? [:],
             conversationTitle: conversationStore.currentTitle ?? "对话成果",
             onExportConversation: exportConversation,
             onLocateSnippet: { snippet in
-                guard let id = currentConversationIdString,
-                      let anchor = ChatArtifactPinning.anchor(
-                        for: snippet, conversationID: id, messages: viewModel.messages
-                      ) else {
-                    showArtifactError("收藏的原消息不在当前分支中，无法定位。")
-                    return false
-                }
-                requestedMessageAnchor = anchor
-                return true
+                locateShelfSource(.init(messageID: snippet.messageID, turn: snippet.turn, toolCallID: nil))
             },
             onUnpinSnippet: { snippetID in
                 updateArtifactShelf { store, id in try store.unpin(snippetID: snippetID, for: id) }
@@ -1366,15 +1379,7 @@ struct ChatView: View {
             onContinueArtifact: continueFromArtifact,
             generativeUiSetting: sharedSettings.agentRuntime.generativeUi,
             onOpenMiniApp: { router.navigate(to: .miniAppRunner(appId: $0)) },
-            onLocateArtifact: { source in
-                guard let conversationID = currentConversationIdString,
-                      let anchor = ConversationArtifactIndex.anchor(
-                        for: source, conversationID: conversationID,
-                        messages: viewModel.messages, requestToken: UUID()
-                      ) else { return false }
-                requestedMessageAnchor = anchor
-                return true
-            },
+            onLocateArtifact: locateShelfSource,
             dismissShelfRevision: artifactShelfDismissRevision,
             onShelfStripHeightChange: { artifactShelfStripHeight = $0 },
             tapRegions: dockTapRegions,

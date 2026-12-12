@@ -51,6 +51,27 @@ import kotlin.test.assertTrue
 class MemorySyncTest {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
+    @Test
+    fun expiredPinnedCoreIsExcludedOnlyFromActiveQueries() {
+        val dir = Files.createTempDirectory("memory-expiry").toFile()
+        try {
+            var now = 999L
+            val store = CloudMemoryStore(dir, clockMs = { now })
+            store.applySyncBatch(listOf(MemoryBatchOpDto(
+                "op-expiry", "core-1", op = "upsert",
+                record = SyncMemoryDto("core-1", scope = "core", kind = "user", content = "曾经喜欢红茶",
+                    pinned = true, expiresAt = 1000L, createdAtMs = 500L, updatedAtMs = 500L),
+            )), originDeviceId = "phone")
+            store.upsertMemory("现在喜欢绿茶")
+            assertEquals(2, store.listMemories().size)
+            now = 1000L
+            assertEquals("现在喜欢绿茶", store.listMemories().single().content)
+            assertEquals("现在喜欢绿茶", store.recallForPrompt("绿茶", stableCoreForPrompt = true).single().content)
+            assertEquals(2, store.listMemories(includeArchived = true).size)
+            assertEquals(1000L, store.getSyncChanges(0).items.single { it.uid == "core-1" }.expiresAt)
+        } finally { dir.deleteRecursively() }
+    }
+
     private fun pairOwnerDevice(state: CloudGatewayState, name: String = "iPhone"): String {
         val secret = state.issuePairingTicket()
         val paired = state.pairDevice(secret = secret, platform = "ios", deviceName = name)

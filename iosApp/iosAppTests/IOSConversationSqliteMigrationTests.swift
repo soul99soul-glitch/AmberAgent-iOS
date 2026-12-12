@@ -26,6 +26,62 @@ final class IOSConversationSqliteMigrationTests: IOSConversationStoreTestCase {
         return "data:image/png;base64," + Data(bytes).base64EncodedString()
     }
 
+    func testReadOnlyMigrationDoesNotPublishPartialBackup() async throws {
+        let dir = try makeTempDir("UnreadableLegacy")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let unreadable = dir.appendingPathComponent(UUID().uuidString.lowercased() + ".json")
+        try FileManager.default.createDirectory(at: unreadable, withIntermediateDirectories: true)
+        let store = IOSConversationStore(baseDirectory: dir)
+        await store.bootstrap()
+        XCTAssertTrue(store.storage.isReadOnlyLegacyFallback)
+        do {
+            _ = try await IOSSyncBackup.conversationsZip(fromStorage: store.storage, baseDirectory: dir)
+            XCTFail("只读回退时不能把缺失的对话打包为成功备份")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("只读"))
+        }
+    }
+
+    func testBackupCarriesImportedAudioWithoutReadingOtherLocalPaths() async throws {
+        let dir = try makeTempDir("PortableMedia")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("voice.mp3")
+        let bytes = Data(repeating: 42, count: 20_000)
+        try bytes.write(to: source)
+        let imported = try await ChatMediaAttachmentImporter.importFromFileURL(source)
+        defer { try? FileManager.default.removeItem(at: imported.fileURL) }
+        let outside = dir.appendingPathComponent("other.mp3")
+        let unrelated = Data("unrelated".utf8)
+        try unrelated.write(to: outside)
+        let store = IOSConversationStore(baseDirectory: dir)
+        await store.bootstrap()
+        let original = makeMessage(role: .user, parts: [
+            MessageKt.mediaAudioPart(url: imported.fileURL.absoluteString, fileName: "voice.mp3", mime: "audio/mpeg",
+                                     fileSizeBytes: KotlinLong(value: Int64(bytes.count)), durationSeconds: nil),
+            UIMessagePart.Audio(url: outside.absoluteString, fileName: "other.mp3", mime: "audio/mpeg", metadata: nil)
+        ])
+        await store.saveCurrent(messages: [original])
+        let zip = try await IOSSyncBackup.conversationsZip(fromStorage: store.storage, baseDirectory: dir)
+        let document = try XCTUnwrap(IOSSyncBackup.conversationDocuments(zipData: XCTUnwrap(zip)).first)
+        XCTAssertTrue(document.contains("data:audio/mpeg;base64," + bytes.base64EncodedString()))
+        XCTAssertFalse(document.contains(unrelated.base64EncodedString()))
+        XCTAssertTrue(document.contains("voice.mp3"))
+        XCTAssertEqual((store.currentMessages.first?.parts.first as? UIMessagePart.Audio)?.url, imported.fileURL.absoluteString)
+
+        try FileManager.default.removeItem(at: imported.fileURL)
+        let nextBackup = try await IOSSyncBackup.conversationsZip(fromStorage: store.storage, baseDirectory: dir)
+        XCTAssertNotNil(nextBackup, "已移除的附件不应阻断其余历史备份")
+        let restored = IOSConversationStore(baseDirectory: dir.appendingPathComponent("restored"), lazyBlobHydration: true)
+        _ = try await restored.importConversationDocuments([document])
+        let id = try XCTUnwrap(store.currentConversation?.id)
+        await restored.selectConversation(id: id)
+        let audio = try XCTUnwrap(restored.currentMessages.first?.parts.first as? UIMessagePart.Audio)
+        XCTAssertEqual(audio.fileName, "voice.mp3")
+        XCTAssertEqual(audio.mime, "audio/mpeg")
+        let playable = try XCTUnwrap(ChatAudioDescriptor(part: audio, id: "restored").playbackURL)
+        XCTAssertEqual(try Data(contentsOf: playable), bytes)
+    }
+
     /// Wave A acceptance #1, #2, #8:
     /// Migrates 3 legacy JSON files (branches, externalized blob, 1 corrupt file) into SQLite,
     /// preserves original JSON bytes untouched, and verifies backup zip includes post-migration writes.

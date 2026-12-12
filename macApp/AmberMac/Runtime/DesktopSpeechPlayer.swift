@@ -94,6 +94,8 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
     @ObservationIgnored let levelMeter = VoiceAudioLevelMeter()
 
     var isSpeaking: Bool { requestID != nil || isStreamingActive }
+    weak var voiceCall: DesktopVoiceCallSession?
+    var isReservedForCall: Bool { voiceCall?.isActive == true || (isStreamingActive && currentMessageID == nil) }
 
     @ObservationIgnored private let settings: DesktopSettings
     @ObservationIgnored private let backend: any DesktopSpeechBackend
@@ -134,6 +136,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
     /// automatic fallback to system speech on network/API errors.
     @discardableResult
     func speak(text: String, messageID: UUID) -> Bool {
+        guard !isReservedForCall else { return false }
         let normalized = SpeechTextNormalizer.normalizeForSpeech(text)
         let value = normalized.isEmpty ? text.trimmingCharacters(in: .whitespacesAndNewlines) : normalized
         guard !value.isEmpty else {
@@ -246,6 +249,11 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
         currentMessageID = nil
         stopStreamingOnly(fadeOutMs: fadeOutMs)
         backend.stop()
+    }
+
+    func stop(messageID: UUID) {
+        guard currentMessageID == messageID else { return }
+        stop()
     }
 
     func stop() {

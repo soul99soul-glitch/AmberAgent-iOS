@@ -174,4 +174,17 @@ final class DesktopContextBudgetTests: XCTestCase {
         let transcript = [cached, DesktopMessage(role: .user, text: "next"), DesktopMessage(role: .assistant, text: "no payload")]
         XCTAssertEqual(DesktopTokenUsage.latest(in: transcript), usage)
     }
+
+    func testFittingKeepsVerifiedUserHandoffAheadOfOrdinaryTurns() {
+        let handoff = DesktopCompactChain.injection(.init(coveredMessageIDs: [UUID()], handoff: "keep summary"))
+        let latest = DesktopMessage(role: .user, text: "newest")
+        let system = DesktopMessage(role: .system, text: "system")
+        let messages = [system, handoff, turn(0, text: filler(tokens: 4_000)), turn(1), latest]
+        let fit = DesktopContextBudget.fitting(messages, model: model(window: 5_000), checkpointID: handoff.id)
+        XCTAssertEqual(fit.messages, [system, handoff, latest])
+        XCTAssertEqual(fit.messages[1].role, .user)
+        XCTAssertEqual(fit.droppedCount, 2)
+        XCTAssertEqual(DesktopContextBudget.fitting(messages, model: model(window: 5_000)).messages, [system, latest])
+    }
+
 }

@@ -211,6 +211,43 @@ class CloudContextManager(
         )
     }
 
+    private data class Handoff(val summary: String, val needles: List<String>) {
+        fun render(mode: String) = buildString {
+            append("<context-handoff version=\"2\" mode=\"$mode\">\n")
+            append(summary)
+            if (needles.isNotEmpty()) {
+                append("\n<must-not-lose>\n")
+                needles.forEach { append("- ").append(it).append('\n') }
+                append("</must-not-lose>")
+            }
+            append("\n</context-handoff>")
+        }
+    }
+
+    // Reserve the envelope and error/path evidence before ordinary snippets. Also fit old
+    // checkpoints to the actual remaining budget, which may be smaller than the policy cap.
+    private fun fitHandoff(mode: String, needles: List<String>, lines: Sequence<String>, budget: Int): Handoff {
+        val limit = minOf(policy.maxSummaryTokens, budget)
+        val kept = mutableListOf<String>()
+        for (needle in needles) {
+            val safe = CredentialRedactor.redact(needle)
+            val candidate = Handoff("", kept + safe)
+            if (estimateTextTokens(candidate.render(mode) + "\n\n") <= limit) kept.add(safe)
+        }
+        var remaining = limit - estimateTextTokens(Handoff("", kept).render(mode) + "\n\n")
+        val summary = buildString {
+            for (line in lines) {
+                val safe = CredentialRedactor.redact(line)
+                val cost = estimateTextTokens("$safe\n")
+                if (cost > remaining) break
+                if (isNotEmpty()) append('\n')
+                append(safe)
+                remaining -= cost
+            }
+        }
+        return Handoff(summary, kept)
+    }
+
     /**
      * Executes compaction if planned, redacting all summaries and `must_not_lose` needles.
      */
@@ -230,30 +267,29 @@ class CloudContextManager(
         }
         val nonSystem = messages.filter { it.role != MessageRole.SYSTEM }
         val slice = nonSystem.subList(plan.sourceStartIndex, plan.sourceEndIndex + 1)
-        val mustNotLose = extractMustNotLose(slice).map(CredentialRedactor::redact)
-        val rawSummary = slice.joinToString("\n") { msg ->
+        val lines = slice.asSequence().map { msg ->
             val snippet = msg.toText().trim().replace("\n", " ").take(160)
             "- [${msg.role.name.lowercase()}] $snippet"
         }
-        val redactedSummary = CredentialRedactor.redact(rawSummary)
+        val handoff = fitHandoff(plan.reason, extractMustNotLose(slice), lines, policy.maxSummaryTokens)
         val now = System.currentTimeMillis()
         val previous = loadAllCheckpoints(conversationId)
         val compact = ConversationCompact(
             id = Uuid.random().toString(),
             conversationId = conversationId,
-            summary = redactedSummary,
+            summary = handoff.summary,
             level = previous.size + 1,
             sourceStartIndex = plan.sourceStartIndex,
             sourceEndIndex = plan.sourceEndIndex,
             sourceMessageIds = plan.sourceMessageIds,
-            tokenEstimate = max(4, redactedSummary.length / 4),
+            tokenEstimate = estimateTextTokens(handoff.summary),
             createdAt = now,
             updatedAt = now,
             status = "completed",
         )
         val checkpoint = CloudCompactCheckpoint(
             compact = compact,
-            mustNotLose = mustNotLose,
+            mustNotLose = handoff.needles,
             mode = plan.reason,
         )
         persistCheckpoints(conversationId, previous + checkpoint)
@@ -349,22 +385,6 @@ class CloudContextManager(
             nonSystemHistory.filterNot { it.id.toString() in coveredIds },
         )
 
-        val handoffMessage = checkpoint?.let { cp ->
-            val handoffText = buildString {
-                append("<context-handoff version=\"2\" mode=\"${cp.mode}\">\n")
-                append(CredentialRedactor.redact(cp.compact.summary))
-                if (cp.mustNotLose.isNotEmpty()) {
-                    append("\n<must-not-lose>\n")
-                    cp.mustNotLose.forEach { needle ->
-                        append("- ").append(CredentialRedactor.redact(needle)).append('\n')
-                    }
-                    append("</must-not-lose>")
-                }
-                append("\n</context-handoff>")
-            }
-            UIMessage.user(handoffText)
-        }
-
         val currentTimeTag = if (includeCurrentTime) {
             formatCurrentTimeTag(nowEpochMs = clockMs(), zoneId = zoneIdProvider())
         } else {
@@ -420,14 +440,16 @@ class CloudContextManager(
         // otherwise fold handoff into the leading optional block if it fits.
         var standaloneHandoff: UIMessage? = null
         var foldedHandoffText: String? = null
-        if (handoffMessage != null) {
-            val handoffTokens = estimateTextTokens("${handoffMessage.toText()}\n\n")
-            if (handoffTokens <= remainingOptionalBudget) {
-                remainingOptionalBudget -= handoffTokens
+        if (checkpoint != null && remainingOptionalBudget > 0) {
+            val handoff = fitHandoff(checkpoint.mode, checkpoint.mustNotLose,
+                checkpoint.compact.summary.lineSequence(), remainingOptionalBudget)
+            if (handoff.summary.isNotEmpty() || handoff.needles.isNotEmpty()) {
+                val text = handoff.render(checkpoint.mode)
+                remainingOptionalBudget -= estimateTextTokens("$text\n\n")
                 if (rendererVersion == PromptRendererVersion.V2 && keptTail.firstOrNull()?.role == MessageRole.USER) {
-                    foldedHandoffText = handoffMessage.toText()
+                    foldedHandoffText = text
                 } else {
-                    standaloneHandoff = handoffMessage
+                    standaloneHandoff = UIMessage.user(text)
                 }
             }
         }
@@ -557,7 +579,7 @@ class CloudContextManager(
         }
     }
 
-    private fun groupAtomicHistoryUnits(messages: List<UIMessage>): List<List<UIMessage>> {
+    internal fun groupAtomicHistoryUnits(messages: List<UIMessage>): List<List<UIMessage>> {
         val units = mutableListOf<List<UIMessage>>()
         var index = 0
         while (index < messages.size) {

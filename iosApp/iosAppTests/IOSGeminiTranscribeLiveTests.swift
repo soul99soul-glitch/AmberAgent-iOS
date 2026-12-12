@@ -393,6 +393,61 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         XCTAssertEqual(finals, ["第一轮"])
     }
 
+    func testAbandonedAudioIsolatedFromNextTurnButIdlePauseReusesConnection() async throws {
+        var sockets: [MockTranscribeWebSocket] = []
+        let service = makeService(timing: makeFastTiming(setupTimeoutSeconds: 1)) {
+            let socket = MockTranscribeWebSocket()
+            sockets.append(socket)
+            return socket
+        }
+        defer { service.teardown() }
+        var finals: [String] = []
+        var partials: [String] = []
+        service.onFinalTranscript = { finals.append($0) }
+        service.onPartialTranscript = { partials.append($0) }
+        let chunk = try makePCMBuffer(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, frameCount: 1_600)
+        service.startListening(languageCode: "zh-CN")
+        try await Task.sleep(for: .milliseconds(20))
+        let first = try XCTUnwrap(sockets.first)
+        first.emitJSON(["setupComplete": [:]])
+        service.stopListening()
+        service.startListening(languageCode: "zh-CN")
+        XCTAssertEqual(sockets.count, 1)
+        XCTAssertFalse(first.closed)
+
+        // Mute before transcription, or after audioStreamEnd but before the server's final.
+        for ending in [false, true] {
+            let old = try XCTUnwrap(sockets.last)
+            old.emitJSON(["sessionResumptionUpdate": ["newHandle": "abandoned", "resumable": true]])
+            let lateFrame = try XCTUnwrap(old.onMessage)
+            service.notifySpeechActivity(true)
+            service.appendAudioBuffer(chunk)
+            if ending { service.commitNow() }
+            try await Task.sleep(for: .milliseconds(20))
+            XCTAssertEqual(old.sentAudioBytes, 3_200)
+            XCTAssertEqual(old.didSendAudioStreamEnd, ending)
+            service.stopListening()
+            service.startListening(languageCode: "zh-CN")
+            try await Task.sleep(for: .milliseconds(20))
+            let fresh = try XCTUnwrap(sockets.last)
+            XCTAssertTrue(old.closed)
+            XCTAssertFalse(fresh === old)
+            let setup = try XCTUnwrap(fresh.sentMessages.first?["setup"] as? [String: Any])
+            XCTAssertNil((setup["sessionResumption"] as? [String: Any])?["handle"])
+            fresh.emitJSON(["setupComplete": [:]])
+            lateFrame(try JSONSerialization.data(withJSONObject: [
+                "serverContent": ["inputTranscription": ["text": "旧的授权"]]
+            ]))
+            try await Task.sleep(for: .milliseconds(80))
+            XCTAssertTrue(partials.isEmpty)
+            XCTAssertTrue(finals.isEmpty)
+        }
+        service.appendAudioBuffer(chunk)
+        sockets.last?.emitJSON(["serverContent": ["inputTranscription": ["text": "新的问题"]]])
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(finals, ["新的问题"])
+    }
+
     func testHybridVADWaitsForLocalSilenceAndKeepsPartialThroughEmptyFinal() async throws {
         let socket = MockTranscribeWebSocket()
         let service = makeService(timing: makeFastTiming(silenceSeconds: 0.02)) { socket }
@@ -609,6 +664,63 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         XCTAssertEqual(fromVoiceSlot.providerId, IOSCredentialSideTable.geminiLiveCredentials)
         XCTAssertEqual(fromVoiceSlot.apiKey, "dedicated-voice-key")
         XCTAssertEqual(fromVoiceSlot.baseUrl, "https://relay.example.com/v1beta")
+    }
+
+    func testPushToTalkStopsDelegationCaptureAndOnlyForwardsFramesDuringPress() async throws {
+        let store = makeIsolatedSettingsStore()
+        try store.saveGeminiLiveConfiguration(apiKey: "test-key", baseUrl: GeminiLiveWireProtocol.defaultApiKeyBaseUrl)
+        var prefs = store.voiceSettings
+        prefs.asrMode = .geminiTranscribeLive
+        store.voiceSettings = prefs
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: store.defaults), sharedSettings: store)
+        let pipeline = StubTranscribePipeline()
+        let asr = StubFallbackCapableASR()
+        let transport = StubTranscribeTransport()
+        let session = VoiceCallSession(
+            permissionChecker: RecordingPermissionChecker(),
+            audioPipeline: pipeline,
+            asrFactory: { mode in
+                XCTAssertEqual(mode, .geminiTranscribeLive)
+                return asr
+            },
+            transportFactory: { transport },
+            postCallDigestEnabled: false
+        )
+        await session.startCall(viewModel: vm, sharedSettings: store)
+        defer { session.endCall() }
+
+        asr.onFinalTranscript?("帮我查一下日程")
+        transport.hasActiveDelegation = true
+        for _ in 0..<50 where asr.startCount < 2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(asr.startCount, 2)
+        transport.callbacks?.onStatusChanged("查看日程", true)
+        XCTAssertEqual(session.phase, .acting)
+        let audio = try makePCMBuffer(commonFormat: .pcmFormatInt16, sampleRate: 16_000, frameCount: 1_600)
+        pipeline.onAudioBuffer?(audio)
+        XCTAssertEqual(asr.buffers, 1)
+
+        let stops = asr.stopCount
+        session.updateInterruptMode(.pushToTalk)
+        XCTAssertEqual(asr.stopCount, stops + 1)
+        XCTAssertTrue(pipeline.isMuted)
+        // Simulate a tap callback already queued before the pipeline was muted.
+        pipeline.onAudioBuffer?(audio)
+        XCTAssertEqual(asr.buffers, 1)
+        session.beginPushToTalk()
+        XCTAssertFalse(pipeline.isMuted)
+        pipeline.onAudioBuffer?(audio)
+        session.endPushToTalk()
+        XCTAssertTrue(pipeline.isMuted)
+        pipeline.onAudioBuffer?(audio)
+        XCTAssertEqual(asr.buffers, 2)
+        XCTAssertEqual(asr.commitCount, 1)
+
+        session.updateInterruptMode(.auto)
+        XCTAssertFalse(pipeline.isMuted)
+        pipeline.onAudioBuffer?(audio)
+        XCTAssertEqual(asr.buffers, 3)
     }
 
     func testVoiceCallSessionSkipsSpeechPermissionWithValidKeyAndFallsBackGracefullyOnMissingKeyOr401() async throws {
@@ -834,19 +946,23 @@ private final class StubFallbackCapableASR: VoiceASRServiceProtocol {
     var onError: ((String) -> Void)?
     var onFallbackToSystemRequested: ((String) -> Void)?
     var startCount = 0
+    var stopCount = 0
+    var buffers = 0
+    var commitCount = 0
     var teardownCount = 0
 
     func startListening(languageCode: String) { startCount += 1 }
-    func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {}
+    func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) { buffers += 1 }
     func notifySpeechActivity(_ isSpeaking: Bool) {}
-    func commitNow() {}
-    func stopListening() {}
+    func commitNow() { commitCount += 1 }
+    func stopListening() { stopCount += 1 }
     func teardown() { teardownCount += 1 }
 }
 
 @MainActor
 private final class StubTranscribeTransport: VoiceCallTransport {
     let transportName = "stub"
+    var hasActiveDelegation = false
     var callbacks: VoiceCallTransportCallbacks?
     func attach(callbacks: VoiceCallTransportCallbacks) { self.callbacks = callbacks }
     func submitUserUtterance(_ text: String) async throws {}

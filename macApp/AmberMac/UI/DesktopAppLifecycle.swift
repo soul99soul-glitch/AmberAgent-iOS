@@ -7,7 +7,6 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
     weak var workspace: DesktopWorkspace?
     var openMainWindow: (@MainActor () -> Void)?
     var backgroundMode: DesktopBackgroundMode?
-    private var isTerminating = false
     private let notificationRouter = DesktopNotificationRouter()
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -111,8 +110,8 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let workspace else { return .terminateNow }
-        guard !isTerminating else { return .terminateLater }
-        isTerminating = true
+        guard !workspace.isTerminating else { return .terminateLater }
+        workspace.beginTermination()
         workspace.cancelBackup()
         workspace.imageGeneration.cancel()
         workspace.speech.stop()
@@ -147,9 +146,9 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
             let conversationsSaved = await workspace.flush()
             let saved = conversationsSaved && collaborationsSaved
             if !saved {
+                workspace.resumeAfterCancelledTermination()
                 workspace.errorMessage = "仍有会话未能保存，已取消退出。请检查磁盘空间或文件权限，并导出重要会话备份。"
                 workspace.gatewayControl?.start()
-                isTerminating = false
                 openMainWindow?()
             }
             sender.reply(toApplicationShouldTerminate: saved)

@@ -75,6 +75,7 @@ extension DesktopWorkspace {
     }
 
     func canStartNewTaskImmediately(in conversationID: UUID) -> Bool {
+        guard !isTerminating, !isStorageReadOnlyLegacyFallback else { return false }
         let perCap = max(1, maxConcurrentTasks)
         let totalCap = max(perCap, maxTotalConcurrentTasks)
         return activeTasks(in: conversationID).count < perCap && activeTasks.count < totalCap
@@ -123,6 +124,7 @@ extension DesktopWorkspace {
     // MARK: - Send & Queue
 
     func send() {
+        guard allowConversationWrite() else { return }
         if let selectedID, hasBackgroundWriter(selectedID) {
             errorMessage = "后台任务正在这条会话中运行，请等它结束后再发送。"; return
         }
@@ -167,6 +169,7 @@ extension DesktopWorkspace {
                         targetTitle: taskTitle,
                         text: submission.text,
                         attachments: submission.attachments,
+                        originalDraft: .init(text: rawDraft, documents: currentAttachments, anchors: currentAnchors),
                         replyTo: pendingReplyDrafts[id],
                         status: .pending
                     )
@@ -259,6 +262,15 @@ extension DesktopWorkspace {
         guard let item = instructionQueue.first(where: { $0.id == id }), item.status == .pending,
               summaries.contains(where: { $0.id == item.conversationID }) else { return }
         let existing = item.conversationID == selectedID ? draft : drafts[item.conversationID] ?? ""
+        let owner = item.conversationID
+        if let original = item.originalDraft, !original.documents.isEmpty {
+            let current = owner == selectedID ? pendingAttachments : attachments[owner] ?? []
+            guard existing.isEmpty, current.isEmpty, attachmentLoadCounts[owner] == nil,
+                  pendingReplyDrafts[owner] == nil else {
+                recordError("请先处理当前草稿，再撤回带附件的任务。任务仍在队列中。", owner: owner)
+                return
+            }
+        }
         if let reply = item.replyTo {
             if let current = pendingReplyDrafts[item.conversationID], current.originRef != reply.originRef {
                 recordError("请先发送或取消当前草稿的引用。", owner: item.conversationID)
@@ -266,7 +278,12 @@ extension DesktopWorkspace {
             }
             pendingReplyDrafts[item.conversationID] = reply
         }
-        let restored = [existing, item.text].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        if let original = item.originalDraft, !original.documents.isEmpty {
+            attachments[owner] = original.documents
+            attachmentDraftAnchors[owner] = original.anchors
+            if owner == selectedID { pendingAttachments = original.documents }
+        }
+        let restored = [existing, item.originalDraft?.text ?? item.text].filter { !$0.isEmpty }.joined(separator: "\n\n")
         if item.conversationID == selectedID { draft = restored }
         drafts[item.conversationID] = restored
         let latestSupplement = instructionQueue.last { $0.kind == .supplement && $0.runID == item.runID }
@@ -275,6 +292,7 @@ extension DesktopWorkspace {
     }
 
     func sendQueuedInstructions() {
+        guard allowConversationWrite() else { return }
         guard !isLoading, !isSelectedConversationMutatingBranch, !isManagingBackup,
               let value = selectedConversation, queuedRequestTasks[value.id] == nil else { return }
         let owner = value.id
@@ -401,7 +419,7 @@ extension DesktopWorkspace {
             let owner = item.conversationID
             guard let convIndex = conversations.firstIndex(where: { $0.id == owner }) else { break }
             do {
-                let request = try requestConfiguration(conversationID: owner)
+                let request = try requestConfiguration(conversationID: owner, submission: item.attachments)
                 let userMessage = try queuedMessage(item)
                 instructionQueue[queueIndex].status = .delivering
                 conversations[convIndex].messages.append(userMessage)
@@ -448,6 +466,7 @@ extension DesktopWorkspace {
         roundtripId: String? = nil,
         roundtripSourceDeviceName: String? = nil
     ) {
+        guard !isStorageReadOnlyLegacyFallback && !isTerminating else { return }
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else {
             if let greetId = autoGreetContinuityId {
                 inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
@@ -625,13 +644,7 @@ extension DesktopWorkspace {
                     drainSteer: { [weak self] in
                         self?.drainQueuedInstructions(owner: conversationID, token: token) ?? []
                     },
-                    historySnapshot: { [weak self] in
-                        guard let self, let conversation = self.conversations.first(where: { $0.id == conversationID }) else {
-                            return ([], [])
-                        }
-                        let covered = self.insights.checkpoint(for: conversation)?.coveredMessageIDs ?? []
-                        return (conversation.messages, Set(covered))
-                    },
+                    historySnapshot: historySnapshotProvider(for: conversationID),
                     executeBotTool: { [weak self] toolName, argsJSON, senderConvID, hop in
                         guard let self else {
                             return #"{"ok":false,"error":"workspace_released"}"#
@@ -896,6 +909,8 @@ extension DesktopWorkspace {
                     )
                 }
             }
+            // stopAll can synchronously deliver the cancellation that frees a slot.
+            guard !isTerminating else { return }
             let hasPendingSupplement = terminal == .complete && instructionQueue.contains(where: {
                 $0.conversationID == conversationID && $0.kind == .supplement && $0.runID == completedToken && $0.status == .pending
             })
@@ -1007,6 +1022,7 @@ extension DesktopWorkspace {
     }
 
     func persistAgentTurns(_ turns: [DesktopMessage], owner: UUID, token: UUID) async -> Bool {
+        guard !isStorageReadOnlyLegacyFallback else { return false }
         guard let active = activeTasks[token], active.conversationID == owner,
               let current = conversations.first(where: { $0.id == owner }) else { return false }
         let ownedSet = Set(active.ownedMessageIDs)
@@ -1081,6 +1097,16 @@ extension DesktopWorkspace {
         }
         for owner in mutatingBranchConversationIDs { branchGenerationCancelled.insert(owner) }
         for token in activeTaskOrder { stopTask(token) }
+    }
+
+    func beginTermination() {
+        isTerminating = true
+        voiceCall.endCall()
+    }
+
+    func resumeAfterCancelledTermination() {
+        isTerminating = false
+        startNextQueuedNewTasks()
     }
 
     private func updateAvatarToolActivity(token: UUID, tools: [DesktopToolCall]) {
@@ -1194,6 +1220,7 @@ extension DesktopWorkspace {
         callID: String? = nil,
         in conversationID: UUID
     ) -> UUID? {
+        guard !isStorageReadOnlyLegacyFallback else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return nil }
@@ -1219,6 +1246,7 @@ extension DesktopWorkspace {
 
     /// Updates a previously flushed real-time voice transcript bubble in-place while preserving call metadata.
     func updateRealtimeVoiceTranscriptMessage(id messageID: UUID, text: String, in conversationID: UUID) {
+        guard !isStorageReadOnlyLegacyFallback else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let convIndex = conversations.firstIndex(where: { $0.id == conversationID }),
@@ -1244,6 +1272,7 @@ extension DesktopWorkspace {
         turnCount: Int,
         in conversationID: UUID
     ) {
+        guard !isStorageReadOnlyLegacyFallback else { return }
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
         let entries = DesktopVoiceCallCardModel.transcriptEntries(
             forCallID: callID,
@@ -1277,6 +1306,7 @@ extension DesktopWorkspace {
     /// so it survives app restart and is directly readable by the local Mac Agent.
     @discardableResult
     func appendOrUpdateCrossDeviceCard(_ card: CrossDeviceCard, conversationIdHex: String? = nil) -> Bool {
+        guard !isStorageReadOnlyLegacyFallback else { return false }
         let targetID: UUID? = {
             if let hex = conversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines),
                !hex.isEmpty,
@@ -1321,6 +1351,7 @@ extension DesktopWorkspace {
         video: DesktopScreenCardVideoPayload,
         conversationIdHex: String? = nil
     ) -> Bool {
+        guard !isStorageReadOnlyLegacyFallback else { return false }
         let targetID: UUID? = {
             if let hex = conversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines),
                !hex.isEmpty, let parsed = UUID(uuidString: hex) {
@@ -1363,6 +1394,7 @@ extension DesktopWorkspace {
     /// §4: Persists or updates a `crossDeviceCard(kind="orchestration")` in-place by `cardId`.
     @discardableResult
     func appendOrUpdateOrchestrationCard(_ card: DesktopOrchestrationCard, conversationIdHex: String? = nil) -> Bool {
+        guard !isStorageReadOnlyLegacyFallback else { return false }
         let targetID: UUID? = {
             if let hex = conversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines),
                !hex.isEmpty, let parsed = UUID(uuidString: hex) {
@@ -1642,6 +1674,7 @@ extension DesktopWorkspace {
     }
 
     func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status, conversationID: UUID? = nil) {
+        guard !isStorageReadOnlyLegacyFallback else { return }
         guard let selectedID = conversationID ?? selectedID,
               let index = conversations.firstIndex(where: { $0.id == selectedID }),
               let msgIndex = conversations[index].messages.lastIndex(where: { $0.crossDeviceCard?.cardId == cardId }),
@@ -1705,6 +1738,7 @@ extension DesktopWorkspace {
         autoGreet: Bool = true,
         switchToChatSurface: Bool = false
     ) async -> UUID? {
+        guard !isStorageReadOnlyLegacyFallback else { return nil }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         guard !handoff.isReturnResult, handoff.expiresAtMs > nowMs else { return nil }
         guard inFlightHandoffAcceptIds.insert(handoff.id).inserted else { return nil }
@@ -1876,6 +1910,7 @@ extension DesktopWorkspace {
         autoGreet: Bool = true,
         switchToChatSurface: Bool = true
     ) async -> UUID? {
+        guard !isStorageReadOnlyLegacyFallback else { return nil }
         guard checkpoint.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1_000) else { return nil }
         guard let store = cloudSelf,
               !store.dismissedCheckpointKeys.contains(DesktopCloudSelfStore.checkpointDismissKey(for: checkpoint)) else { return nil }
@@ -1994,14 +2029,34 @@ extension DesktopWorkspace {
         images: [DesktopMessageImage] = [],
         conversationIdHex: String?
     ) async -> Bool {
+        guard !isStorageReadOnlyLegacyFallback else { return false }
         let targetID = conversationIdHex == nil ? selectedID : conversationIdHex.flatMap(UUID.init(uuidString:))
         guard let targetID else { return false }
         if !conversations.contains(where: { $0.id == targetID }) {
             guard let loaded = try? await storage.load(targetID) else { return false }
             if !conversations.contains(where: { $0.id == targetID }) { insertLoadedConversation(loaded) }
         }
+        // After relaunch the original, partially delivered reply can be older than the hot window.
+        if hasOlderMessages(for: targetID), cloudSelf?.isRetryingDelegation(resultID: resultID) == true,
+           conversations.first(where: { $0.id == targetID })?.messages.contains(where: { $0.remoteResultID == resultID }) == false {
+            guard let older = try? await unloadedHistoryPrefix(for: targetID) else { return false }
+            if let prior = older.first(where: { $0.remoteResultID == resultID }),
+               !(await ensureMessageLoaded(prior.id, in: targetID)) { return false }
+        }
         guard let index = conversations.firstIndex(where: { $0.id == targetID }) else { return false }
-        if conversations[index].messages.contains(where: { $0.remoteResultID == resultID }) {
+        if let position = conversations[index].messages.firstIndex(where: { $0.remoteResultID == resultID }) {
+            var existing = conversations[index].messages[position]
+            if resultID.hasPrefix("result:"), existing.text != text || existing.images != images {
+                let updated = DesktopMessage.remoteAssistantReply(id: existing.id, resultID: resultID,
+                    sourceLabel: sourceLabel, text: text, images: images)
+                existing.text = updated.text
+                existing.images = updated.images
+                existing.parts = updated.parts
+                existing.canonicalJSON = updated.canonicalJSON
+                existing.estimatedTokens = nil
+                conversations[index].messages[position] = existing
+                persist(conversations[index])
+            }
             await persistence?.value
             guard let current = conversations.first(where: { $0.id == targetID }) else { return false }
             if unsavedConversationIDs.contains(targetID) {
@@ -2050,6 +2105,7 @@ extension DesktopWorkspace {
     /// Never triggers LLM generation, auto-greet, or tool execution (§4.1 rule 3).
     @discardableResult
     func applyReturnResultHandoff(_ handoff: DesktopUnifiedHandoffItem) async -> Bool {
+        guard !isStorageReadOnlyLegacyFallback else { return false }
         guard let localDeviceId = cloudSelf?.connection?.deviceId, handoff.targetDeviceId == localDeviceId,
               let targetHex = handoff.targetConversationId, let targetUUID = UUID(uuidString: targetHex) else { return false }
         let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -2201,6 +2257,7 @@ extension DesktopWorkspace {
         _ handoff: DesktopUnifiedHandoffItem,
         switchToChatSurface: Bool = false
     ) async -> UUID? {
+        guard !isStorageReadOnlyLegacyFallback else { return nil }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         guard handoff.isUnifiedRoundtrip, handoff.expiresAtMs > nowMs else { return nil }
         let sourceDeviceId = handoff.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2435,6 +2492,7 @@ extension DesktopWorkspace {
     /// Starts (or queues) normal B-side reply generation for a persisted `pending_reply` roundtrip record.
     @discardableResult
     func dispatchCrossDeviceRoundtripReply(roundtripId: String) -> Bool {
+        guard !isStorageReadOnlyLegacyFallback else { return false }
         let defaults = cloudSelf?.defaults ?? .standard
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         guard let record = DesktopPendingRoundtripReply.record(for: roundtripId, defaults: defaults, nowMs: nowMs),

@@ -471,6 +471,21 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         )
 
         var captured: [(CrossDeviceCard, String?)] = []
+        var uncertain = event
+        uncertain.outcome = nil
+        uncertain.outcomeUnknown = true
+        XCTAssertFalse(uncertain.isUnifiedDelegationTerminal)
+        XCTAssertFalse(store.writeBackUnifiedDelegatedResultIfNeeded(for: uncertain) { _, _ in
+            XCTFail("A pending result must not reserve the final message")
+            return false
+        })
+        uncertain.outcomeUnknown = nil
+        XCTAssertTrue(uncertain.isUnifiedDelegationTerminal, "Legacy task results omit outcome")
+        uncertain.outcome = .unknown
+        XCTAssertFalse(uncertain.isUnifiedDelegationTerminal)
+        uncertain.kind = .assistantReply
+        uncertain.workItemId = nil
+        XCTAssertFalse(uncertain.isUnifiedDelegationTerminal)
         let expectation = expectation(description: "write-back inserter called")
         let didTrigger = store.writeBackUnifiedDelegatedResultIfNeeded(for: event) { card, targetConvId in
             captured.append((card, targetConvId))
@@ -492,6 +507,136 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(captured[0].0.kind, .result)
         XCTAssertEqual(captured[0].0.payload.targetLabel, "Mac")
         XCTAssertTrue(captured[0].0.payload.detailText?.contains("已截好 Mac 桌面图") == true)
+    }
+
+    func testSiblingResultsRetryAndReplayIndependentlyAndUpgradeLegacyMessage() async throws {
+        let suite = "test.xdev.siblings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let conversations = IOSConversationStore(baseDirectory: directory)
+        await conversations.bootstrap()
+        let id = try XCTUnwrap(conversations.currentConversation?.id)
+        let conversationId = id.toHexDashString()
+        let original = ChatCrossDeviceAttributionMetadata.makeMessage(
+            dedupeKey: "result:cloud:batch", text: "B", sourceLabel: "云端"
+        )
+        await conversations.saveCurrent(messages: [original])
+        let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        model.conversationStore = conversations
+        model.reloadFromStore()
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        let receipt = MacGatewayCloudDialogueReceipt(
+            eventId: "input", requestId: "batch", topicId: "topic", workItemIds: ["a", "b"],
+            state: .received, replayed: false, conversationId: conversationId
+        )
+        store.cloudDialogueSubmissions = [.init(
+            gatewayId: "gw", deviceId: "ios", kind: .followupInput, requestId: "newer", workItemId: "b",
+            text: "follow up", receipt: nil, lastError: nil, updatedAt: Date(),
+            conversationId: conversationId, isUnifiedDelegation: true
+        ), .init(
+            gatewayId: "gw", deviceId: "ios", kind: .mainMessage, requestId: "batch", workItemId: nil,
+            text: "two tasks", receipt: receipt, lastError: nil, updatedAt: Date(),
+            conversationId: conversationId, isUnifiedDelegation: true
+        )]
+        let b = MacGatewayCloudDialogueEvent(
+            seq: 2, id: "result-b", kind: .taskResult, role: "assistant", text: "B", topicId: "topic",
+            workItemId: "b", outcome: .failed, conversationId: conversationId, causedByRequestId: "batch"
+        )
+        var pending = b
+        pending.id = "pending-b"
+        pending.seq = 1
+        pending.outcome = nil
+        pending.outcomeUnknown = true
+        var a = b
+        a.id = "result-a"
+        a.seq = 3
+        a.workItemId = "a"
+        a.outcome = .completed
+        a.text = "A"
+
+        var attempts: [String: Int] = [:]
+        var completed = expectation(description: "Two separate work items")
+        completed.expectedFulfillmentCount = 2
+        store.activeCrossDeviceAssistantMessageInserter = { key, text, source, _, _, target in
+            defer { completed.fulfill() }
+            XCTAssertEqual(target, conversationId)
+            attempts[key, default: 0] += 1
+            if text == "A", attempts[key] == 1 { return false }
+            return await model.appendOrUpdateAttributedAssistantMessage(
+                dedupeKey: key, text: text, sourceLabel: source, targetConversationIdHex: target
+            )
+        }
+        store.ingestCloudDialogueEventsPage(.init(items: [pending, b, a], nextCursor: 3),
+                                           requestedAfter: 0, skipSoulSync: true)
+        await fulfillment(of: [completed], timeout: 3)
+        XCTAssertEqual(store.cloudDialogueProgressByWorkItem["b"]?.outcome, .failed)
+        XCTAssertEqual(store.retryDelegatedResults.count, 1)
+        let retry = try XCTUnwrap(store.retryDelegatedResults.values.first)
+        XCTAssertEqual(retry.id, a.id)
+        XCTAssertFalse(store.writeBackUnifiedDelegatedResultIfNeeded(for: b))
+        completed = expectation(description: "Retry just A")
+        XCTAssertTrue(store.writeBackUnifiedDelegatedResultIfNeeded(for: retry))
+        await fulfillment(of: [completed], timeout: 3)
+        XCTAssertTrue(store.retryDelegatedResults.isEmpty)
+        XCTAssertEqual(attempts, ["result:cloud:batch#\(conversationId)#a": 2, "result:cloud:batch#\(conversationId)#b": 1])
+        let beforeReplay = conversations.currentMessages.map(\.id)
+        XCTAssertEqual(beforeReplay.first, original.id)
+        XCTAssertEqual(conversations.currentMessages.map { $0.toText() }, ["B", "A"])
+
+        store.writtenBackDelegationKeys.removeAll()
+        completed = expectation(description: "Replayed in reverse order")
+        completed.expectedFulfillmentCount = 2
+        for event in [a, b] { XCTAssertTrue(store.writeBackUnifiedDelegatedResultIfNeeded(for: event)) }
+        await fulfillment(of: [completed], timeout: 3)
+        let reloaded = try await conversations.storage.loadConversation(id: id)
+        XCTAssertEqual(reloaded?.currentMessages.map(\.id), beforeReplay)
+        XCTAssertEqual(reloaded?.currentMessages.map { $0.toText() }, ["B", "A"])
+    }
+
+    func testRejectedStopRestoresFollowupButTimeoutAndTerminalConflictDoNot() async throws {
+        let suite = "test.xdev.stop.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        let client = makeStubClient { request in
+            switch request.url?.path {
+            case "/v2/work-items/live/stop": return (403, Data(#"{"error":"forbidden"}"#.utf8))
+            case "/v2/work-items/ended/stop": return (409, Data(#"{"error":"task_terminal"}"#.utf8))
+            default: throw URLError(.timedOut)
+            }
+        }
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"], port: 443,
+                              fingerprint: "fp", deviceId: "ios"), client: client
+        )
+        var event = MacGatewayCloudDialogueEvent(
+            seq: 1, id: "progress", kind: .processEvent, role: "assistant", text: "正在整理",
+            topicId: "topic", workItemId: "live"
+        )
+        store.applyCloudDialogueEvent(event, skipSoulSync: true)
+        _ = await store.stopCloudWorkItem(workItemId: "live", requestId: "denied")
+        XCTAssertTrue(store.cloudDialogueSubmissions.first { $0.requestId == "denied" }?.isConfirmedNotExecuted == true)
+        XCTAssertTrue(store.cloudDialogueWorkItemAcceptsInput("live"))
+        XCTAssertEqual(store.cloudDialogueProgressByWorkItem["live"]?.displaySingleLine, "正在整理")
+        event.seq = 2
+        event.text = "正在核对"
+        store.applyCloudDialogueEvent(event, skipSoulSync: true)
+        XCTAssertEqual(store.cloudDialogueProgressByWorkItem["live"]?.displaySingleLine, event.text)
+        event.seq = 3
+        event.kind = .taskResult
+        event.outcome = .completed
+        store.applyCloudDialogueEvent(event, skipSoulSync: true)
+        XCTAssertFalse(store.cloudDialogueWorkItemAcceptsInput("live"))
+        _ = await store.stopCloudWorkItem(workItemId: "unknown", requestId: "timeout")
+        XCTAssertTrue(store.cloudDialogueProgressByWorkItem["unknown"]?.isStopRequested == true)
+        XCTAssertFalse(store.cloudDialogueWorkItemAcceptsInput("unknown"))
+        _ = await store.stopCloudWorkItem(workItemId: "ended", requestId: "terminal")
+        XCTAssertTrue(store.cloudDialogueProgressByWorkItem["ended"]?.isOutcomeUnknown == true)
+        XCTAssertFalse(store.cloudDialogueWorkItemAcceptsInput("ended"))
     }
 
     // MARK: - 5. Original File Preservation (PDF/Word/Image/Binary NOT converted to text/plain)

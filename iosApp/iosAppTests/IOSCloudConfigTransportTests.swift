@@ -209,6 +209,93 @@ final class IOSCloudConfigTransportTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSavedModelWithFailedReadbackKeepsReceiptAndRetriesOnlyTheRead() async throws {
+        let key = try TestRSAKey()
+        let gateway = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: gateway))
+        defer {
+            defaults.removePersistentDomain(forName: gateway)
+            IOSCloudConfigClient.resetImportKeyTrust(gatewayId: gateway)
+        }
+        let initial = viewJSON(revision: 2, gatewayId: gateway)
+        let updated = viewJSON(revision: 3, gatewayId: gateway, modelId: "new")
+        let harness = Harness(
+            importKeyJSON: key.importKeyJSON(gatewayId: gateway, deviceId: "dev-1"),
+            queuedViews: [initial, nil, updated]
+        )
+        let store = MacGatewayStore(defaults: defaults)
+        store.configureForTesting(connection: MacGatewayConnection(
+            gatewayId: gateway, name: "Cloud", addrs: ["127.0.0.1"], port: 1, fingerprint: "", deviceId: "dev-1"
+        ), client: harness.makeClient())
+        await store.refreshCloudConfig()
+        XCTAssertEqual(store.cloudComposerModelLabel, "old")
+
+        let bundle = IOSCloudConfigBundle(
+            model: .init(providerKind: "openai", modelId: "new", baseUrl: "https://a.example", credential: .keep),
+            search: [], freeSources: []
+        )
+        let result = await store.applyCloudBundle(bundle, expectedRevision: store.cloudConfig?.revision)
+        XCTAssertNil(result)
+        XCTAssertEqual(store.notice?.isError, false)
+        XCTAssertTrue(store.notice?.text.contains("new") == true)
+        XCTAssertEqual(store.cloudConfigReadIssue, .savedAwaitingRefresh)
+        XCTAssertEqual(store.cloudConfigError, macGatewayL("已保存，暂时无法读取最新配置"))
+        XCTAssertEqual(store.cloudConfig?.model?.modelId, "old")
+        XCTAssertEqual(store.cloudComposerModelLabel, macGatewayL("模型待刷新"))
+
+        await store.refreshCloudConfig()
+        XCTAssertEqual(store.cloudComposerModelLabel, "new")
+        XCTAssertNil(store.cloudConfigError)
+        let posts = await harness.postCount
+        let reads = await harness.configGetCount
+        XCTAssertEqual(posts, 1)
+        XCTAssertEqual(reads, 3)
+    }
+
+    @MainActor
+    func testUnpairedUnsupportedEmptyAndConfiguredGatewayAreDistinct() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults)
+        XCTAssertFalse(store.cloudConfigAvailable)
+        XCTAssertEqual(store.cloudComposerModelLabel, macGatewayL("请先配对云端"))
+        let connection = MacGatewayConnection(
+            gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"], port: 1, fingerprint: "", deviceId: "dev-1"
+        )
+        store.configureForTesting(connection: connection, client: Harness(viewStatus: 404).makeClient())
+        await store.refreshCloudConfig()
+        XCTAssertFalse(store.cloudConfigAvailable)
+        XCTAssertEqual(store.cloudConfigReadIssue, .unsupported)
+        XCTAssertEqual(store.cloudConfigError, macGatewayL("当前网关不支持云端配置，请更新网关后重试"))
+        XCTAssertEqual(store.cloudComposerModelLabel, macGatewayL("请更新网关"))
+        let empty = viewJSON(revision: 0, provider: "", modelId: "")
+        let harness = Harness(queuedViews: [empty, viewJSON(revision: 1)])
+        store.configureForTesting(connection: connection, client: harness.makeClient())
+        await store.refreshCloudConfig()
+        XCTAssertTrue(store.cloudConfigAvailable)
+        XCTAssertNil(store.cloudConfigError)
+        XCTAssertNotNil(store.cloudConfig)
+        XCTAssertNil(store.cloudComposerModelLabel)
+        await store.refreshCloudConfig()
+        XCTAssertEqual(store.cloudComposerModelLabel, "old")
+    }
+
+    func testUnclassifiedConfigErrorsHideHTTPAndServerCodesButKeepStatus() async {
+        for (status, body) in [(502, ""), (500, #"{"error":"storage_internal_failure"}"#)] {
+            let client = IOSCloudConfigClient(client: Harness(viewJSON: body, viewStatus: status).makeClient(), gatewayId: "gw")
+            await assertThrows(try await client.fetchCloudConfiguration()) {
+                XCTAssertEqual($0 as? IOSCloudConfigError, .serviceFailure(status: status))
+                XCTAssertEqual($0.localizedDescription, macGatewayL("暂时无法访问云端配置，请稍后重试"))
+            }
+        }
+        let unavailable = IOSCloudConfigClient(client: Harness(viewStatus: 503).makeClient(), gatewayId: "gw")
+        await assertThrows(try await unavailable.fetchCloudConfiguration()) {
+            XCTAssertEqual($0 as? IOSCloudConfigError, .unavailable)
+        }
+    }
+
     func testChangedKidIsAHardStop() async throws {
         let keyA = try TestRSAKey()
         let keyB = try TestRSAKey()
@@ -606,8 +693,8 @@ final class IOSCloudConfigTransportTests: XCTestCase {
         }
     }
 
-    private func viewJSON(revision: Int) -> String {
-        #"{"gatewayId":"gw","revision":\#(revision),"model":{"provider":"openai","modelId":"old","baseUrl":"https://a.example"},"search":{"sources":["bing"],"mode":"fallback"},"credentials":{"modelApiKey":{"configured":true},"exaApiKey":{"configured":true},"braveApiKey":{"configured":false}},"supportedModelProviders":["openai","claude"],"supportedSearchSources":["bing","duckduckgo","exa","brave"]}"#
+    private func viewJSON(revision: Int, gatewayId: String = "gw", provider: String = "openai", modelId: String = "old") -> String {
+        #"{"gatewayId":"\#(gatewayId)","revision":\#(revision),"model":{"provider":"\#(provider)","modelId":"\#(modelId)","baseUrl":"https://a.example"},"search":{"sources":["bing"],"mode":"fallback"},"credentials":{"modelApiKey":{"configured":true},"exaApiKey":{"configured":true},"braveApiKey":{"configured":false}},"supportedModelProviders":["openai","claude"],"supportedSearchSources":["bing","duckduckgo","exa","brave"]}"#
     }
 
     /// Fake HTTP layer on `MacGatewayClient.transport`: answers the three
@@ -618,14 +705,14 @@ final class IOSCloudConfigTransportTests: XCTestCase {
         private(set) var postCount = 0
         private(set) var configGetCount = 0
         private var postResponses: [(Int, String)]
-        private var queuedViews: [String]
+        private var queuedViews: [String?]
 
         private let cannedImportKey: String
         private let cannedView: String
         private let cannedViewStatus: Int
 
         init(importKeyJSON: String = "", viewJSON: String = "", viewStatus: Int = 200,
-             queuedViews: [String] = [],
+             queuedViews: [String?] = [],
              postResponses: [(Int, String)] = [(200, #"{"requestId":"req-1","revision":3,"currentRevision":3,"replayed":false,"effective":"next_task"}"#)]) {
             self.postResponses = postResponses
             self.queuedViews = queuedViews
@@ -638,18 +725,20 @@ final class IOSCloudConfigTransportTests: XCTestCase {
         /// back onto `respond(to:)` without any unsafe boxing.
         nonisolated func makeClient() -> MacGatewayClient {
             MacGatewayClient(addrs: ["127.0.0.1"], port: 1, fingerprint: "", token: "tok") { [self] request, _ in
-                await self.respond(to: request)
+                try await self.respond(to: request)
             }
         }
 
-        func respond(to request: URLRequest) -> (Data, URLResponse) {
+        func respond(to request: URLRequest) throws -> (Data, URLResponse) {
             let path = request.url?.path ?? ""
             let status: Int
             let body: String
             switch (request.httpMethod, path) {
             case ("GET", "/v2/configuration"):
                 configGetCount += 1
-                let nextView = queuedViews.isEmpty ? cannedView : queuedViews.removeFirst()
+                guard let nextView = queuedViews.isEmpty ? cannedView : queuedViews.removeFirst() else {
+                    throw URLError(.timedOut)
+                }
                 (status, body) = (cannedViewStatus, nextView)
             case ("GET", "/v2/configuration/import-key"):
                 (status, body) = (200, cannedImportKey)

@@ -18,6 +18,7 @@ class ConversationFileIosTest {
         val ghost = ConversationFile(tempPath("missing"))
 
         assertFalse(ghost.exists())
+        assertNull(ghost.listChildNamesOrNull())
         assertFalse(ghost.delete())
     }
 
@@ -61,6 +62,7 @@ class ConversationFileIosTest {
     fun durableBytesRoundTripAndDirectoryHelpers() {
         val directory = ConversationFile(tempPath("blobs"))
         assertTrue(directory.mkdirs())
+        assertEquals(emptyList(), directory.listChildNamesOrNull())
         val bytes = Random(42).nextBytes(70_000)
         val file = directory.child("a.png")
 

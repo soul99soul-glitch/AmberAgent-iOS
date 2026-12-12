@@ -23,6 +23,9 @@ protocol DesktopConversationStorage: Sendable {
     func search(_ query: String) async throws -> [DesktopConversationSearchResult]
     func load(_ id: UUID) async throws -> DesktopConversation?
     func loadHotWindow(_ id: UUID, minTail: Int, hardCap: Int) async throws -> DesktopConversationWindow?
+    func olderMessageIDs(_ id: UUID, beforeSeq: Int64) async throws -> [UUID]
+    func backupInteractions(for conversation: DesktopConversation) async throws -> DesktopMessageInteractions
+    func saveRestored(_ conversation: DesktopConversation, interactions: DesktopMessageInteractions) async throws -> DesktopConversation
     func loadOlderMessages(_ id: UUID, beforeSeq: Int64, limit: Int) async throws -> DesktopOlderMessagesPage
     func loadOlderMessagesUntil(_ id: UUID, messageID: UUID, beforeSeq: Int64) async throws -> DesktopOlderMessagesPage
     func save(_ conversation: DesktopConversation) async throws -> DesktopConversation
@@ -45,6 +48,18 @@ protocol DesktopConversationStorage: Sendable {
 }
 
 extension DesktopConversationStorage {
+    func olderMessageIDs(_ id: UUID, beforeSeq: Int64) async throws -> [UUID] {
+        try await loadOlderMessages(id, beforeSeq: beforeSeq, limit: Int(Int32.max)).messages.map(\.id)
+    }
+
+    func backupInteractions(for conversation: DesktopConversation) async throws -> DesktopMessageInteractions {
+        conversation.interactions()
+    }
+
+    func saveRestored(_ conversation: DesktopConversation, interactions: DesktopMessageInteractions) async throws -> DesktopConversation {
+        try await save(conversation.hydrated(with: interactions))
+    }
+
     func listSummaries() async throws -> [DesktopConversationSummary] {
         DesktopConversationSummary.ordered(try await loadAll().map(DesktopConversationSummary.init))
     }

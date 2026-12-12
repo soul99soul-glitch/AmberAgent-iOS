@@ -129,6 +129,18 @@ struct DesktopMessageAttachment: Codable, Equatable, Sendable {
     }
 }
 
+extension DesktopMessage {
+    var mediaForValidation: [DesktopMessageAttachment] {
+        videos.map {
+            DesktopMessageAttachment(name: $0.title ?? "", mimeType: $0.mimeType ?? "video/mp4", kind: .video,
+                                     byteCount: $0.fileSizeBytes.map(Int.init))
+        } + audios.map {
+            DesktopMessageAttachment(name: $0.fileName, mimeType: $0.mimeType ?? "audio/mpeg", kind: .audio,
+                                     byteCount: $0.fileSizeBytes.map(Int.init))
+        } + images.map { DesktopMessageAttachment(name: $0.name ?? "", kind: .image) }
+    }
+}
+
 extension DesktopTextProvider {
     func userMessage(id: UUID, text: String, attachments: [DesktopMessageAttachment]) throws -> DesktopMessage {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {

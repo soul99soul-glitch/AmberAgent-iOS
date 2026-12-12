@@ -125,6 +125,7 @@ final class ChatKernelRunHost {
 
     var isRunning: Bool { currentRunId != nil }
     var isCancelling: Bool { currentRunId != nil && cancelCause != nil && !didFinalizeTerminal }
+    var isCommittingCancellation: Bool { didFinalizeTerminal && cancelCause != nil }
     var hasPendingToolApproval: Bool { approvalSession.hasPendingApproval }
     private var canHandoffActiveTool: Bool {
         activeToolExecutionName == nil ||
@@ -844,6 +845,7 @@ final class ChatKernelRunHost {
         // 审批等待中取消:放行决定器(返回 nil),适配器走 cancel 优先分支,
         // 不再写账本/副作用。
         approvalSession.cancel()
+        projection.clearAllApprovals()
     }
 
     @discardableResult
@@ -1008,20 +1010,25 @@ final class ChatKernelRunHost {
 
     // MARK: - 审批入口(CG-C :1819-1882 同款面)
 
-    func approvePendingMemoryTool() {
-        _ = resolvePendingApproval(decision: .approve, category: .memory)
-    }
-
-    func denyPendingMemoryTool() {
-        _ = resolvePendingApproval(decision: .deny, category: .memory)
+    @discardableResult
+    func resolveComposerApproval(_ card: ChatApprovalCards.Card, allow: Bool) -> Bool {
+        guard currentRunId == card.runId,
+              let requestId = ChatRunApprovalSession.requestId(of: card.prompt) else { return false }
+        return resolvePendingApproval(
+            decision: allow ? .approve : .deny,
+            category: card.category,
+            requestId: requestId
+        )
     }
 
     func approvePendingSearchTool() {
-        _ = resolvePendingApproval(decision: .approve, category: .search)
+        guard let card = bindings.approvalCards.visible(.search) else { return }
+        resolveComposerApproval(card, allow: true)
     }
 
     func denyPendingSearchTool() {
-        _ = resolvePendingApproval(decision: .deny, category: .search)
+        guard let card = bindings.approvalCards.visible(.search) else { return }
+        resolveComposerApproval(card, allow: false)
     }
 
     func approvePendingWebMountTool(requestId: String) {
@@ -1030,14 +1037,6 @@ final class ChatKernelRunHost {
 
     func denyPendingWebMountTool(requestId: String) {
         _ = resolvePendingApproval(decision: .deny, category: .webMount, requestId: requestId)
-    }
-
-    func approvePendingWorkspaceTool() {
-        _ = resolvePendingApproval(decision: .approve, category: .workspace)
-    }
-
-    func denyPendingWorkspaceTool() {
-        _ = resolvePendingApproval(decision: .deny, category: .workspace)
     }
 
     func approvePendingIshHandoffTool(
@@ -1097,14 +1096,6 @@ final class ChatKernelRunHost {
 
     func denyPendingRecipeTool(requestId: String? = nil) {
         _ = resolvePendingApproval(decision: .deny, category: .recipe, requestId: requestId)
-    }
-
-    func approvePendingCouncilTool() {
-        _ = resolvePendingApproval(decision: .approve, category: .council)
-    }
-
-    func denyPendingCouncilTool() {
-        _ = resolvePendingApproval(decision: .deny, category: .council)
     }
 
     @discardableResult
@@ -1187,7 +1178,7 @@ final class ChatKernelRunHost {
         )
     }
 
-    /// 类目 + requestId 核对(mcp/recipe 卡带 id,陈旧点击不消费)→ 清卡 →
+    /// 类目 + requestId 核对(陈旧点击不消费)→ 清卡 →
     /// 恢复前奏(CG-C :4474-4475/:4598-4610:isLoading + keepalive +
     /// LiveActivity generating;deny 路径 CG-C 在 resumeAfterApproval 才做,
     /// 此处统一提前,净效果一致)→ 放行决定器。
@@ -1201,7 +1192,7 @@ final class ChatKernelRunHost {
               let claim = approvalSession.claim(
                 category: category, requestId: requestId, runId: runId
               ) else { return false }
-        projection.clearApproval(claim.prompt)
+        projection.clearAllApprovals()
         bindings.setIsLoading(true)
         if !keepaliveHeld {
             beginKeepAlive(runId: runId, subtitle: currentParams?.model.displayName ?? "")
@@ -1623,6 +1614,9 @@ final class ChatKernelRunHost {
         toolRuntime.discardPreparedThemeImport()
         preambleTask?.cancel()
         preambleTask = nil
+        if let currentRunId, durableResponseSession != nil {
+            backgroundCoordinator.releaseForegroundResponse(runId: currentRunId)
+        }
         currentRunId = nil
         externallyManagedBackgroundExecution = false
         currentStartedAt = 0

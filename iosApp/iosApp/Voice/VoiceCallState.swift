@@ -522,6 +522,8 @@ protocol VoiceCallTransport: AnyObject {
     func setInputMuted(_ muted: Bool)
     func setRemoteVolume(_ value: Double)
     func toggleSpeakerRoute()
+    /// Silence the current spoken reply without cancelling work delegated by the call.
+    func interruptPlayback()
     func cancelCurrentTurn()
     func stopForReconnect()
     func stop()
@@ -537,6 +539,7 @@ extension VoiceCallTransport {
     func setInputMuted(_ muted: Bool) {}
     func setRemoteVolume(_ value: Double) {}
     func toggleSpeakerRoute() {}
+    func interruptPlayback() {}
     func stopForReconnect() { stop() }
 }
 

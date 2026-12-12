@@ -77,6 +77,20 @@ extension VoiceASRServiceProtocol {
     func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool) {}
 
     func notifyBargeInDetected() {}
+
+    static func joinTranscript(_ lhs: String, _ rhs: String) -> String {
+        let left = lhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        let right = rhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if left.isEmpty { return right }
+        if right.isEmpty { return left }
+        if let last = left.unicodeScalars.last,
+           let first = right.unicodeScalars.first,
+           last.isASCII && CharacterSet.alphanumerics.contains(last),
+           first.isASCII && CharacterSet.alphanumerics.contains(first) {
+            return "\(left) \(right)"
+        }
+        return left + right
+    }
 }
 
 // MARK: - Track 1: Apple Native Streaming ASR (On-Device Preferred)
@@ -92,18 +106,45 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var endpointTimer: Task<Void, Never>?
+    private var languageCode = ""
+    private var isPushToTalk = false
+    private var accumulatedFinal = ""
     private var latestPartialText = ""
     private var isListening = false
     private var isSpeechActive = false
     private var didRequestCommit = false
     private var sessionToken = 0
 
+    #if DEBUG
+    var recognizeForTesting: ((@escaping (String, Bool) -> Void) -> Void)?
+    #endif
+
+    func setPushToTalkMode(_ enabled: Bool) {
+        isPushToTalk = enabled
+        if enabled { endpointTimer?.cancel() }
+    }
+
     func startListening(languageCode: String) {
         stopListening()
+        self.languageCode = languageCode
+        isListening = true
+        startSegment()
+    }
+
+    private func startSegment() {
         sessionToken &+= 1
         let currentToken = sessionToken
-        isListening = true
-        latestPartialText = ""
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        self.recognitionRequest = request
+        #if DEBUG
+        if let recognizeForTesting {
+            recognizeForTesting { [weak self] text, isFinal in
+                guard let self, self.sessionToken == currentToken else { return }
+                self.receiveTranscript(text, isFinal: isFinal)
+            }
+            return
+        }
+        #endif
 
         let locale = Locale(identifier: languageCode)
         let speechRecognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
@@ -118,45 +159,22 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
         }
         self.recognizer = speechRecognizer
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         if speechRecognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
-        self.recognitionRequest = request
-
         self.recognitionTask = speechRecognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor [weak self] in
                 guard let self, self.isListening, self.sessionToken == currentToken else { return }
                 if let result {
-                    let transcript = result.bestTranscription.formattedString
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !transcript.isEmpty && transcript != self.latestPartialText {
-                        self.latestPartialText = transcript
-                        self.onPartialTranscript?(transcript)
-                        if !self.isSpeechActive && !self.didRequestCommit {
-                            self.scheduleEndpointTimer(for: transcript, token: currentToken)
-                        }
-                    }
-                    if result.isFinal {
-                        if !transcript.isEmpty {
-                            self.finalizeTranscript(transcript)
-                        } else {
-                            self.handleNoSpeech(languageCode: languageCode)
-                        }
-                        return
-                    }
+                    self.receiveTranscript(result.bestTranscription.formattedString, isFinal: result.isFinal)
+                    if result.isFinal { return }
                 }
                 if let error {
-                    // If we already captured partial speech before Apple ended the task, commit it gracefully.
-                    if !self.latestPartialText.isEmpty {
-                        self.finalizeTranscript(self.latestPartialText)
-                        return
-                    }
                     let nsError = error as NSError
-                    if nsError.domain == "kAFAssistantErrorDomain" && nsError.code == 1110 {
-                        self.handleNoSpeech(languageCode: languageCode)
+                    if !self.latestPartialText.isEmpty || (nsError.domain == "kAFAssistantErrorDomain" && nsError.code == 1110) {
+                        self.receiveTranscript(self.latestPartialText, isFinal: true)
                         return
                     }
                     self.stopListening()
@@ -166,8 +184,34 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
         }
     }
 
+    private var combinedText: String {
+        Self.joinTranscript(accumulatedFinal, latestPartialText)
+    }
+
+    private func receiveTranscript(_ text: String, isFinal: Bool) {
+        let transcript = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !transcript.isEmpty && transcript != latestPartialText {
+            latestPartialText = transcript
+            onPartialTranscript?(combinedText)
+            if !isFinal && !isPushToTalk && !isSpeechActive && !didRequestCommit {
+                scheduleEndpointTimer(for: transcript, token: sessionToken)
+            }
+        }
+        guard isFinal else { return }
+        if isPushToTalk && !didRequestCommit {
+            // A system segment can end while the user is still holding the turn.
+            accumulatedFinal = combinedText
+            endSegment()
+        } else if transcript.isEmpty && accumulatedFinal.isEmpty {
+            handleNoSpeech(languageCode: languageCode)
+        } else {
+            finalizeTranscript(combinedText)
+        }
+    }
+
     func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
         guard isListening, !didRequestCommit else { return }
+        if recognitionRequest == nil { startSegment() }
         recognitionRequest?.append(buffer)
     }
 
@@ -177,27 +221,34 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
         if isSpeaking {
             endpointTimer?.cancel()
             endpointTimer = nil
-        } else if !latestPartialText.isEmpty {
+        } else if !isPushToTalk && !latestPartialText.isEmpty {
             scheduleEndpointTimer(for: latestPartialText, token: sessionToken)
         }
     }
 
     func commitNow() {
-        guard isListening else { return }
-        let pending = latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if pending.isEmpty {
+        guard isListening, !didRequestCommit else { return }
+        if latestPartialText.isEmpty, let recognitionRequest {
             didRequestCommit = true
-            recognitionRequest?.endAudio()
+            recognitionRequest.endAudio()
+        } else if combinedText.isEmpty {
+            stopListening()
+            onError?("未识别到清晰语音，请再说一次。")
         } else {
-            finalizeTranscript(pending)
+            finalizeTranscript(combinedText)
         }
     }
 
     func stopListening() {
-        sessionToken &+= 1
         isListening = false
         isSpeechActive = false
         didRequestCommit = false
+        accumulatedFinal = ""
+        endSegment()
+    }
+
+    private func endSegment() {
+        sessionToken &+= 1
         endpointTimer?.cancel()
         endpointTimer = nil
         recognitionRequest?.endAudio()
@@ -251,6 +302,7 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
     private let urlSession: URLSession
 
     private var isListening = false
+    private var isPushToTalk = false
     private var hasDetectedSpeech = false
     private var pcmSamples16k: [Int16] = []
     private var nextSourceFrame = 0.0
@@ -266,6 +318,11 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
     ) {
         self.configProvider = configProvider
         self.urlSession = urlSession
+    }
+
+    func setPushToTalkMode(_ enabled: Bool) {
+        isPushToTalk = enabled
+        if enabled { silenceTimer?.cancel() }
     }
 
     func startListening(languageCode: String) {
@@ -288,12 +345,14 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
         let count = Int(buffer.frameLength)
         let ratio = srcRate / 16_000
         let maxSamples = 16_000 * 30
-        while nextSourceFrame < Double(count), pcmSamples16k.count < maxSamples {
+        // Whisper has no partial text. Keep the audio across pauses for a single explicit upload.
+        while nextSourceFrame < Double(count), isPushToTalk || pcmSamples16k.count < maxSamples {
             let sample = max(-1.0, min(1.0, floats[Int(nextSourceFrame)]))
             pcmSamples16k.append(Int16(sample * 32767.0))
             nextSourceFrame += ratio
         }
         nextSourceFrame -= Double(count)
+        guard !isPushToTalk else { return }
         if !hasDetectedSpeech && pcmSamples16k.count > 8_000 {
             pcmSamples16k.removeFirst(pcmSamples16k.count - 8_000)
         } else if pcmSamples16k.count == maxSamples {
@@ -308,7 +367,7 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
             silenceTimer?.cancel()
             silenceTimer = nil
             onPartialTranscript?("正在聆听…")
-        } else if hasDetectedSpeech {
+        } else if hasDetectedSpeech && !isPushToTalk {
             let token = sessionToken
             silenceTimer?.cancel()
             silenceTimer = Task { @MainActor [weak self] in

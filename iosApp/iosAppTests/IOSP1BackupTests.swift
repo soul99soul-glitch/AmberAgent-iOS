@@ -110,6 +110,73 @@ final class IOSP1BackupTests: XCTestCase {
         XCTAssertNil(try IOSSyncBackup.conversationsZip(fromDirectory: dir))
     }
 
+    func testWakeHealthConclusionProtectsParentAndLegacyCardsResolveTheirSource() async throws {
+        let dir = try makeTempDir("WakeHealth")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = IOSConversationStore(baseDirectory: dir)
+        await store.bootstrap()
+        let parentID = try XCTUnwrap(store.currentConversation?.id)
+        let question = UIMessage.companion.user(prompt: "核对今天的进展")
+        await store.saveCurrent(messages: [question])
+        let line = await store.createExecutionLine(parent: parentID, title: "核对进展")
+        let lineID = try XCTUnwrap(line)
+        let tool = UIMessagePart.Tool(
+            toolCallId: "test-health", toolName: IOSHealthAgentToolCatalog.toolName, input: "{}",
+            output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        let source = [IOSChatForegroundFixtures.assistantMessage(parts: [tool])]
+        let saved = await store.save(messages: source, to: lineID)
+        XCTAssertTrue(saved)
+        let vm = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        vm.conversationStore = store
+        let task = IOSWakeTask(
+            id: "wake", requestID: "request", conversationID: parentID.toHexDashString(),
+            executionConversationID: lineID.toHexDashString(), sourceRunID: "origin",
+            origin: .init(userMessageID: question.id.toHexDashString(), userText: question.toText()),
+            title: "核对进展", prompt: "核对进展", createdAt: Date(), fireAt: Date(), event: nil,
+            requiresForeground: true
+        )
+        let committed = await vm.ensureWakeConclusionCard(
+            for: task, runID: "run", terminalStatus: .completed, rawResult: "今日 8421 步",
+            attemptNumber: 0, sourceMessages: source
+        )
+        XCTAssertTrue(committed)
+        let stored = await store.messages(for: parentID)
+        let card = try XCTUnwrap(ChatExecutionCardMetadata.decode(from: stored?.last))
+        XCTAssertEqual(card.containsHealthData, true)
+
+        func insertLegacyCard(lineID: KotlinUuid, text: String) async {
+            await store.newConversation()
+            let message = ChatExecutionCardMetadata.makeMessage(
+                id: KotlinUuid.companion.random(),
+                payload: ChatExecutionCardPayload(
+                    taskId: card.taskId, executionConversationId: lineID.toHexDashString(),
+                    runId: card.runId, status: card.status
+                ),
+                conclusionText: text
+            )
+            await store.saveCurrent(messages: [.companion.user(prompt: "检查"), message])
+        }
+        await insertLegacyCard(lineID: lineID, text: "旧卡 8421")
+        await store.newConversation()
+        let normalID = try XCTUnwrap(store.currentConversation?.id)
+        await store.saveCurrent(messages: [.companion.user(prompt: "普通任务")])
+        await insertLegacyCard(lineID: normalID, text: "普通结论")
+
+        let data = try await IOSSyncBackup.conversationsZip(fromStorage: store.storage, baseDirectory: dir)
+        let exported = try IOSSyncBackup.export(
+            settings: IosSettingsDefaults.shared.defaultSeededSettings(), passphrase: "test", conversationsZip: data
+        )
+        let restored = try IOSSyncBackup.import(data: exported, passphrase: "test")
+        let documents = try IOSSyncBackup.conversationDocuments(zipData: XCTUnwrap(restored.conversationsZip))
+        XCTAssertEqual(documents.count, 2)
+        XCTAssertTrue(documents.contains { $0.contains("普通结论") })
+        XCTAssertTrue(documents.contains { $0.contains("普通任务") })
+        XCTAssertFalse(documents.contains {
+            $0.contains("今日 8421 步") || $0.contains("旧卡 8421") || $0.contains("health_summary_read")
+        })
+    }
+
     func testRestoreConversationsRoundTripsIntoDirectory() throws {
         let sourceDir = try makeTempDir("ConvSrc")
         let destDir = try makeTempDir("ConvDest")

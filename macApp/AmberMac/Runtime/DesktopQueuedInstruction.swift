@@ -7,6 +7,13 @@ struct DesktopQueuedInstruction: Identifiable, Equatable, Sendable {
         case newTask
     }
 
+    struct OriginalDraft: Equatable, Sendable {
+        let text: String
+        let documents: [DesktopImportedDocument]
+        let anchors: [UUID: String]
+    }
+
+    let originalDraft: OriginalDraft?
     let id: UUID
     let conversationID: UUID
     let runID: UUID
@@ -25,9 +32,11 @@ struct DesktopQueuedInstruction: Identifiable, Equatable, Sendable {
         targetTitle: String? = nil,
         text: String,
         attachments: [DesktopMessageAttachment] = [],
+        originalDraft: OriginalDraft? = nil,
         replyTo: DesktopReplyTo? = nil,
         status: Status = .pending
     ) {
+        self.originalDraft = originalDraft
         self.id = id
         self.conversationID = conversationID
         self.runID = runID

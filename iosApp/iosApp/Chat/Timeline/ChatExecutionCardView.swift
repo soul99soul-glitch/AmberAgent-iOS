@@ -35,6 +35,8 @@ struct ChatExecutionCardPayload: Codable, Equatable, Sendable {
     let status: String
     var title: String? = nil
     var pixelHelperName: String? = nil
+    /// Older cards only identify the execution line, so export checks that line.
+    var containsHealthData: Bool? = nil
 
     var resolvedStatus: ChatExecutionCardStatus {
         ChatExecutionCardStatus(rawValue: status.lowercased()) ?? .completed

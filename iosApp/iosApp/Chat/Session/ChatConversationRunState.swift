@@ -3,9 +3,17 @@ import Observation
 @preconcurrency import Shared
 
 struct PendingAssistantRegeneration {
+    let slotId = UUID().uuidString.lowercased()
     let conversationId: KotlinUuid
-    let targetMessageIndex: Int
-    let generatedMessageIndex: Int
+    let targetNodeId: KotlinUuid
+    let selectedMessageId: KotlinUuid
+    let precedingUserId: KotlinUuid
+    let originalTail: [UIMessage]
+
+    func restoringOriginalTail(in messages: [UIMessage]) -> [UIMessage] {
+        guard let anchor = messages.firstIndex(where: { $0.id == precedingUserId }) else { return messages }
+        return Array(messages[...anchor]) + originalTail + messages[(anchor + 1)...]
+    }
 }
 
 struct ChatMessagePersistenceResult {
@@ -59,6 +67,7 @@ final class ChatConversationRunState {
         _messages
     }
     var isLoading = false
+    let approvalCards = ChatApprovalCards()
     var pendingMemoryApproval: MemoryToolApprovalRequest?
     var pendingSearchApproval: SearchToolApprovalRequest?
     var pendingWebMountApproval: WebMountToolApprovalRequest?

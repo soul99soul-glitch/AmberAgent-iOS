@@ -1446,7 +1446,7 @@ final class IOSConversationStore {
             let updated = try await storage.updateMemoryMode(id: id, memoryMode: .polluted).boolValue
             if updated {
                 advanceWriteSequence(for: id)
-                await refreshCurrentMemoryMode(for: id, expectedImportEpoch: operationImportEpoch)
+                await refreshMemoryMode(.polluted, for: id, expectedImportEpoch: operationImportEpoch)
             }
             return updated
         } catch {
@@ -1467,20 +1467,7 @@ final class IOSConversationStore {
             let updated = try await storage.updateMemoryMode(id: id, memoryMode: .enabled).boolValue
             if updated {
                 advanceWriteSequence(for: id)
-                await refreshCurrentMemoryMode(for: id, expectedImportEpoch: operationImportEpoch)
-                await patchSummaryOrRefresh(id: id) { existing in
-                    ConversationSummary(
-                        id: existing.id,
-                        title: existing.title,
-                        assistantId: existing.assistantId,
-                        createAt: existing.createAt,
-                        updateAt: existing.updateAt,
-                        isPinned: existing.isPinned,
-                        messageCount: existing.messageCount,
-                        memoryMode: .enabled,
-                        hasImageGenerationTool: existing.hasImageGenerationTool
-                    )
-                }
+                await refreshMemoryMode(.enabled, for: id, expectedImportEpoch: operationImportEpoch)
             }
             return updated
         } catch {
@@ -1489,7 +1476,23 @@ final class IOSConversationStore {
         }
     }
 
-    private func refreshCurrentMemoryMode(for id: KotlinUuid, expectedImportEpoch: UInt64) async {
+    private func refreshMemoryMode(_ mode: ConversationMemoryMode, for id: KotlinUuid, expectedImportEpoch: UInt64) async {
+        // Sealed episodes may finish distilling after the user switches chats.
+        if allSummaries.first(where: { $0.id == id })?.memoryMode != mode {
+            await patchSummaryOrRefresh(id: id) { existing in
+                ConversationSummary(
+                    id: existing.id,
+                    title: existing.title,
+                    assistantId: existing.assistantId,
+                    createAt: existing.createAt,
+                    updateAt: existing.updateAt,
+                    isPinned: existing.isPinned,
+                    messageCount: existing.messageCount,
+                    memoryMode: mode,
+                    hasImageGenerationTool: existing.hasImageGenerationTool
+                )
+            }
+        }
         guard currentConversation?.id == id else { return }
         let baseline = writeBaseline(for: id)
         do {
@@ -1576,9 +1579,17 @@ final class IOSConversationStore {
             publishIOError(operation: "读取关联子任务，删除未执行", detail: "\(error)")
             return false
         }
-        let executionLines: [KotlinUuid]
+        var executionLines: [KotlinUuid]
+        let directLineCount: Int
         do {
             executionLines = try await storage.executionLineIds(parentId: id)
+            directLineCount = executionLines.count
+            var index = 0
+            while index < executionLines.count {
+                let children = try await storage.executionLineIds(parentId: executionLines[index])
+                executionLines.append(contentsOf: children)
+                index += 1
+            }
         } catch {
             publishIOError(operation: "读取关联执行线，删除未执行", detail: "\(error)")
             return false
@@ -1602,6 +1613,11 @@ final class IOSConversationStore {
                 try await beforeDeleteForTesting()
             }
 #endif
+            // SQLite cascades only one level. Remove legacy nested lines
+            // deepest first so their parent links remain usable on retry.
+            for nestedLine in executionLines.dropFirst(directLineCount).reversed() {
+                try await storage.deleteConversation(id: nestedLine)
+            }
             try await storage.deleteConversation(id: id)
         } catch {
             let conversationStillExists: Bool
@@ -1847,6 +1863,17 @@ final class IOSConversationStore {
             publishIOError(operation: "加载会话", detail: "\(id): \(error)")
             return nil
         }
+    }
+
+    /// A cold read can replace the last paged window with a shorter tail. Pair its
+    /// bounds with the version from *before* the read so racing writes still lose CAS.
+    func messagesForAppend(for id: KotlinUuid) async -> (messages: [UIMessage], baseline: IOSConversationWriteBaseline)? {
+        let version = writeBaseline(for: id)
+        guard let messages = await messages(for: id) else { return nil }
+        return (messages, IOSConversationWriteBaseline(
+            key: version.key, sequence: version.sequence, importEpoch: version.importEpoch,
+            windowStartSeq: windowStartSeq(for: id), firstMessageID: messages.first?.id
+        ))
     }
 
     func messagesForExport(for id: KotlinUuid) async throws -> [UIMessage]? {

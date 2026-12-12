@@ -807,15 +807,23 @@ class L1DeterministicFilter(
         )
     }
 
+    private fun webhookKeys(signal: ProactiveTriggerSignal.WebhookInboundSignal) = listOfNotNull(
+        "webhook:${signal.webhookId}:${signal.deliveryId}",
+        // The HMAC authenticates the body, not the transport delivery ID.
+        signal.signedPayloadHash?.let { "wh-body:${signal.webhookId}:$it" },
+    )
+
+    @Synchronized
+    fun releaseFailedWebhook(signal: ProactiveTriggerSignal.WebhookInboundSignal) {
+        if (processedDeduplicationKeys.removeAll(webhookKeys(signal))) persistToDisk()
+    }
+
     private fun evaluateWebhookInbound(signal: ProactiveTriggerSignal.WebhookInboundSignal): L1Outcome {
-        val dedupKey = "webhook:${signal.webhookId}:${signal.deliveryId}"
-        // The HMAC authenticates only the bytes. A transport delivery ID is not part of the signature.
-        val signedKey = signal.signedPayloadHash?.let { "wh-body:${signal.webhookId}:$it" }
-        if (dedupKey in processedDeduplicationKeys || signedKey in processedDeduplicationKeys) {
+        val keys = webhookKeys(signal)
+        if (keys.any { it in processedDeduplicationKeys }) {
             return L1Outcome.DroppedUnchanged(reason = "Webhook 投递重复到达，已幂等忽略")
         }
-        recordDedupKey(dedupKey)
-        if (signedKey != null) recordDedupKey(signedKey)
+        keys.forEach { recordDedupKey(it) }
         val safeName = CredentialRedactor.redact(signal.webhookName.trim()).ifBlank { signal.webhookId }
         val safeInstruction = CredentialRedactor.redact(signal.instruction.trim())
         val safePayload = CredentialRedactor.redact(signal.redactedPayload.trim()).take(4_000)

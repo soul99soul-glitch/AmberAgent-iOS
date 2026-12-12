@@ -300,7 +300,8 @@ extension ChatViewModel {
         if let terminal, terminal.status.isTerminal, terminal.finishedAt != nil {
             await wakeScheduler.recordRunTerminal(
                 runID: runId, status: terminal.status.wireName,
-                result: IOSWakeTaskOutput.text(in: finalMessages, baseline: displayBaseline)
+                result: IOSWakeTaskOutput.text(in: finalMessages, baseline: displayBaseline),
+                sourceMessages: finalMessages
             )
         }
         if let run = runRegistry.run(for: conversationId) ?? (isCurrentConversation(conversationId) ? currentRun : nil) {

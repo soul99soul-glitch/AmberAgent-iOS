@@ -65,17 +65,14 @@ struct DesktopMessageActionItems: View {
             let readableText = message.plainDisplayText
             if message.role == .user || message.role == .assistant, !readableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if speech.isSpeaking && speech.currentMessageID == message.id {
-                    Button("停止朗读", systemImage: "speaker.slash") { speech.stop() }
+                    Button("停止朗读", systemImage: "speaker.slash") { speech.stop(messageID: message.id) }
                 } else {
                     Button("朗读消息", systemImage: "speaker.wave.2") {
                         if !speech.speak(text: readableText, messageID: message.id) {
                             onSpeechError(speech.error ?? "无法开始朗读，请检查系统声音。")
                         }
-                    }
+                    }.disabled(speech.isReservedForCall)
                 }
-            }
-            if speech.isSpeaking && speech.currentMessageID != message.id {
-                Button("停止朗读", systemImage: "speaker.slash") { speech.stop() }
             }
             if !readableText.isEmpty {
                 Button(isPinned ? "从产物架移除" : "固定到产物架", systemImage: isPinned ? "pin.slash" : "pin", action: onTogglePin)

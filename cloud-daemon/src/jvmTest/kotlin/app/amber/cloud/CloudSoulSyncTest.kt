@@ -12,17 +12,22 @@ import app.amber.cloud.channel.SenderRole
 import app.amber.cloud.gateway.AgentCentricApi
 import app.amber.cloud.gateway.CloudGatewayState
 import app.amber.cloud.gateway.configureCloudGateway
+import app.amber.cloud.orchestration.RouterTriggerEvent
+import app.amber.cloud.orchestration.RouterTurnInput
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
 import app.amber.cloud.soul.CloudSoulStore
 import app.amber.cloud.soul.SoulStateDto
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
+import io.ktor.client.request.post
 import io.ktor.client.request.put
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.content.OutgoingContent
 import io.ktor.http.contentType
+import io.ktor.utils.io.ByteReadChannel
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -43,6 +48,21 @@ import kotlin.test.assertTrue
 class CloudSoulSyncTest {
     private val json = Json { ignoreUnknownKeys = true }
 
+    @Test
+    fun corruptStateDoesNotReinitializeFromMarkdown() {
+        val dir = Files.createTempDirectory("soul-corrupt").toFile()
+        try {
+            val file = File(dir, "agent_soul.json")
+            file.writeText("{broken")
+            val mirror = File(dir, "memory/SOUL.md")
+            mirror.parentFile.mkdirs()
+            mirror.writeText("older mirror")
+            kotlin.test.assertFailsWith<kotlinx.serialization.SerializationException> { CloudSoulStore(dir) }
+            assertEquals("{broken", file.readText())
+            assertEquals("older mirror", mirror.readText())
+        } finally { dir.deleteRecursively() }
+    }
+
     private class FakeImConnector : ChannelConnector {
         override val kind = ChannelKind.FEISHU
         lateinit var ingress: ChannelIngress
@@ -53,6 +73,74 @@ class CloudSoulSyncTest {
         override suspend fun send(message: OutboundMessage): Result<String> {
             outbound += message
             return Result.success("msg-${outbound.size}")
+        }
+    }
+
+    @Test
+    fun soulAndTaskRoutesBoundUnknownLengthBodiesBeforeDecoding() = testApplication {
+        val dir = Files.createTempDirectory("gateway-bounded").toFile()
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ -> error("unexpected model call") },
+            masterSecretOverride = "gateway-bounded")
+        val state = kernel.gatewayState
+        val pair = state.pairDevice(state.issuePairingTicket(), "ios", "owner") as CloudGatewayState.PairResult.Success
+        application { configureCloudGateway(state, agentApi = AgentCentricApi(kernel)) }
+        fun stream(text: String) = object : OutgoingContent.ReadChannelContent() {
+            override fun readFrom() = ByteReadChannel(text.encodeToByteArray())
+        }
+        try {
+            for ((length, status) in listOf(300_001 to 413, 100_001 to 400)) {
+                val oversized = " ".repeat(length)
+                assertEquals(status, client.put("/v2/soul") { bearerAuth(pair.token); setBody(stream(oversized)) }.status.value)
+                assertEquals(status, client.post("/v2/work-items") { bearerAuth(pair.token); setBody(stream(oversized)) }.status.value)
+            }
+            assertTrue(kernel.orchestrationStore.listWorkItems().isEmpty())
+            assertEquals(0L, kernel.soulStore.currentRevision())
+            val text = "中\u0301\u0300".repeat(32_000)
+            val response = client.put("/v2/soul") {
+                bearerAuth(pair.token)
+                setBody(stream("""{"soulMarkdown":"$text"}"""))
+            }
+            assertEquals(200, response.status.value)
+            assertEquals(text, kernel.soulStore.get().soulMarkdown)
+        } finally {
+            kernel.orchestrationStore.close()
+            kernel.agentRegistry.close()
+            kernel.supertagStore.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedWorkspaceMirrorDoesNotRejectOrDuplicateTheCommittedRevision() = testApplication {
+        val dir = Files.createTempDirectory("soul-mirror").toFile()
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ -> UIMessage.assistant("ok") },
+            masterSecretOverride = "soul-mirror")
+        val state = kernel.gatewayState
+        val pair = state.pairDevice(state.issuePairingTicket(), "ios", "owner") as CloudGatewayState.PairResult.Success
+        application { configureCloudGateway(state, agentApi = AgentCentricApi(kernel)) }
+        suspend fun update() = client.put("/v2/soul") {
+            bearerAuth(pair.token)
+            setBody("""{"soulMarkdown":"镜像恢复验证","baseRevision":0}""")
+        }
+        try {
+            val blocked = File(dir, "workspace/SOUL.md.tmp")
+            assertTrue(blocked.mkdir())
+            val response = update()
+            assertEquals(200, response.status.value)
+            val committed = json.decodeFromString<SoulStateDto>(response.bodyAsText())
+            assertEquals(1L, committed.revision)
+            assertEquals(1, committed.history.size)
+            assertEquals(committed, json.decodeFromString<SoulStateDto>(File(dir, "agent_soul.json").readText()))
+            assertContains(File(dir, "memory/SOUL.md").readText(), "镜像恢复验证")
+            assertTrue(blocked.delete())
+            assertEquals(committed, json.decodeFromString<SoulStateDto>(update().bodyAsText()))
+            assertContains(File(dir, "workspace/SOUL.md").readText(), "镜像恢复验证")
+            assertEquals(committed, CloudSoulStore(dir).get())
+        } finally {
+            kernel.orchestrationStore.close()
+            kernel.agentRegistry.close()
+            kernel.supertagStore.close()
+            dir.deleteRecursively()
         }
     }
 
@@ -179,6 +267,50 @@ class CloudSoulSyncTest {
     private suspend fun io.ktor.server.testing.ApplicationTestBuilder.eventsSoulRevision(token: String): Long =
         json.parseToJsonElement(client.get("/v2/dialogue/events") { bearerAuth(token) }.bodyAsText())
             .jsonObject["soulRevision"]!!.jsonPrimitive.long
+
+    @Test
+    fun routerRechecksActualToolResultsWithoutDroppingTheCurrentTurn() = runBlocking {
+        val dir = Files.createTempDirectory("soul-budget").toFile()
+        val requests = mutableListOf<List<UIMessage>>()
+        val schemaCosts = mutableListOf<Int>()
+        lateinit var kernel: CloudAgentKernel
+        val model = CloudModelClient { messages, tools ->
+            requests += messages
+            schemaCosts += kernel.contextManager.estimateToolSchemaTokens(tools)
+            if (requests.size == 1) UIMessage.assistant("").copy(parts = listOf(
+                UIMessagePart.Tool(toolCallId = "read-soul", toolName = "agent_soul_get", input = "{}"),
+            )) else UIMessage.assistant("已读取")
+        }
+        kernel = CloudAgentKernel(dir, model, masterSecretOverride = "soul-budget")
+        try {
+            for (i in 1..8) kernel.soulStore.put(app.amber.cloud.soul.SoulPutRequestDto(
+                soulMarkdown = "历史".repeat(3500) + i,
+            ))
+            kernel.soulStore.put(app.amber.cloud.soul.SoulPutRequestDto(soulMarkdown = "当前人设"))
+            val event = RouterTriggerEvent("evt", "user_message", app.amber.cloud.channel.PRIMARY_CONVERSATION_ID.toString(),
+                "app", "test", senderId = "owner", summaryText = "读取角色", createdAtMs = 100L, sourceMessageId = "src")
+            val input = RouterTurnInput(listOf(event), emptyList(), listOf("src"), "读取角色")
+            kernel.router.brain.decide(input)
+            assertEquals(2, requests.size)
+            val second = requests.last()
+            assertTrue(kernel.contextManager.estimateTokens(second) + schemaCosts.last() <= kernel.contextWindowTokens)
+            assertContains(second.first().toText(), "host-core-discipline")
+            assertTrue(second.any { it.toText().contains("读取角色") })
+            val tool = second.last().getTools().single()
+            assertEquals("read-soul", tool.toolCallId)
+            val output = json.parseToJsonElement((tool.output.single() as UIMessagePart.Text).text).jsonObject
+            assertEquals("当前人设", output["soulMarkdown"]!!.jsonPrimitive.content)
+            assertFalse("history" in output)
+            assertEquals(8, kernel.soulStore.get().history.size)
+            kotlin.test.assertFailsWith<app.amber.cloud.runtime.CloudContextBudgetExceededException> {
+                kernel.router.brain.decide(input.copy(batchPrompt = "长".repeat(40_000)))
+            }
+            assertEquals(2, requests.size)
+        } finally {
+            kernel.orchestrationStore.close()
+            dir.deleteRecursively()
+        }
+    }
 
     @Test
     fun router_agent_soul_update_decouples_host_discipline_persists_across_restart_and_blocks_non_owner() = runBlocking {

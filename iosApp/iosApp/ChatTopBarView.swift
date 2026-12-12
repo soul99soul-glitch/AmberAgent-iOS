@@ -57,6 +57,7 @@ struct ChatTopBarView: View {
     /// arrival flight overlay, and open shelf panel subscribe to artifact updates,
     /// avoiding full `ChatTopBarView` / `ChatView` invalidation on every tool result.
     var artifactShelfState: ChatArtifactShelfBox? = nil
+    var onArtifactShelfVisibilityChanged: (Bool) -> Void = { _ in }
     /// 双栏详情根（iPhone Duo 展开）没有上一页，返回键改为切换会话侧栏。
     var backSystemImage = "chevron.left"
     var backAccessibilityLabel = "返回"
@@ -679,6 +680,8 @@ struct ChatTopBarView: View {
             generativeUiSetting: generativeUiSetting,
             onOpenMiniApp: onOpenMiniApp
         )
+        .onAppear { onArtifactShelfVisibilityChanged(true) }
+        .onDisappear { onArtifactShelfVisibilityChanged(false) }
     }
 
     private var dockPanel: some View {

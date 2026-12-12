@@ -1,5 +1,40 @@
 import Foundation
 
+typealias DesktopHistorySnapshotProvider = @MainActor @Sendable () async throws
+    -> (messages: [DesktopMessage], coveredIDs: Set<UUID>)
+
+extension DesktopWorkspace {
+    /// A read-only prefix for search and export. Paging may have moved the boundary during the read.
+    func unloadedHistoryPrefix(for id: UUID) async throws -> [DesktopMessage] {
+        guard let window = conversationWindows[id], window.hasOlder else { return [] }
+        let page = try await storage.loadOlderMessages(id, beforeSeq: window.windowStartSeq, limit: window.totalNodeCount)
+        guard !page.hasOlder, !page.messages.isEmpty else {
+            throw DesktopRuntimeError.message("无法完整读取早期会话记录，请重试。")
+        }
+        guard let current = conversations.first(where: { $0.id == id }) else { return [] }
+        let liveIDs = Set(current.messages.map(\.id))
+        return page.messages.filter { !liveIDs.contains($0.id) }
+    }
+
+    func completeConversationSnapshot(for id: UUID) async throws -> DesktopConversation {
+        let older = try await unloadedHistoryPrefix(for: id)
+        guard var current = conversations.first(where: { $0.id == id }) else {
+            throw DesktopRuntimeError.message("当前会话没有可检索的历史记录。")
+        }
+        if !older.isEmpty { current.messages.insert(contentsOf: older, at: 0) }
+        return current
+    }
+
+    func historySnapshotProvider(for id: UUID) -> DesktopHistorySnapshotProvider {
+        { [weak self] in
+            guard let self else { throw CancellationError() }
+            await self.insights.waitUntilLoaded(id)
+            let current = try await self.completeConversationSnapshot(for: id)
+            return (current.messages, Set(self.insights.checkpoint(for: current, completeHistory: true)?.coveredMessageIDs ?? []))
+        }
+    }
+}
+
 /// One transcript hit. `stale` means an active summary already replaced this turn: the original wording is
 /// still readable, but the model should treat the summary as the current view and fetch here for exact facts.
 struct DesktopHistoryHit: Equatable, Sendable {
@@ -24,18 +59,21 @@ enum DesktopHistoryTools {
         let capped = min(max(1, limit), maxResults)
         var hits: [DesktopHistoryHit] = []
         for (index, message) in messages.enumerated() {
-            let text = [message.text, message.reasoning].filter { !$0.isEmpty }.joined(separator: "\n")
+            let fields = [message.text, message.reasoning].filter { !$0.isEmpty }
             var snippet: String?
-            if let range = text.lowercased().range(of: needle) {
-                snippet = Self.snippet(text, around: range)
-            } else if let tool = message.tools.first(where: { Self.toolMatches($0, needle: needle) }) {
-                // A tool round trip keeps the exact error, exit code and output in the projection, not in the
-                // message text; searching only `input` lost the half of the value that matters most.
-                snippet = Self.snippet(Self.toolBlob(tool, needle: needle))
+            if fields.joined(separator: "\n").lowercased().contains(needle) {
+                let safe = fields.map(redactField).joined(separator: "\n")
+                snippet = Self.snippet(safe, matching: needle)
+            }
+            if snippet == nil {
+                for tool in message.tools where toolMatches(tool, needle: needle) {
+                    snippet = Self.snippet(toolBlob(tool, needle: needle), matching: needle)
+                    if snippet != nil { break }
+                }
             }
             guard let snippet else { continue }
             hits.append(DesktopHistoryHit(messageID: message.id, index: index, role: message.role.rawValue,
-                snippet: DesktopHistoryRedaction.redact(snippet), stale: covered.contains(message.id)))
+                snippet: snippet, stale: covered.contains(message.id)))
             if hits.count == capped { break }
         }
         return hits
@@ -49,8 +87,8 @@ enum DesktopHistoryTools {
     /// Name, arguments and output together: the caller wants the whole round trip, and the searched field is
     /// already inside the snippet so the match is visible.
     private static func toolBlob(_ tool: DesktopToolCall, needle: String) -> String {
-        let head = "\(tool.name) [\(tool.status.rawValue)]"
-        let fields = [tool.input, tool.output].filter { !$0.isEmpty }
+        let head = "\(redactField(tool.name)) [\(tool.status.rawValue)]"
+        let fields = [tool.input, tool.output].filter { !$0.isEmpty }.map(redactField)
         // Put the field that actually matched first, so a long output cannot push the hit out of the window.
         let ordered = fields.sorted {
             $0.lowercased().contains(needle) && !$1.lowercased().contains(needle)
@@ -63,10 +101,8 @@ enum DesktopHistoryTools {
             throw DesktopRuntimeError.message("这条消息不在当前会话记录中；请用 history_search 重新定位。")
         }
         let message = messages[index]
-        let text = [message.text, message.reasoning].filter { !$0.isEmpty }.joined(separator: "\n")
-        // A pasted key or token in an old turn must not come back verbatim into the model context; every other
-        // tool output goes through the same redactor.
-        let safe = DesktopHistoryRedaction.redact(text)
+        let fields = [message.text, message.reasoning].filter { !$0.isEmpty }
+        let safe = fields.map(redactField).joined(separator: "\n")
         return [
             "ok": true,
             "message_id": message.id.uuidString.lowercased(),
@@ -75,7 +111,7 @@ enum DesktopHistoryTools {
             "stale": covered.contains(message.id),
             "text": String(safe.prefix(maxFetchCharacters)),
             "truncated": safe.count > maxFetchCharacters,
-            "redacted": safe != text,
+            "redacted": safe != fields.joined(separator: "\n"),
         ]
     }
 
@@ -88,10 +124,20 @@ enum DesktopHistoryTools {
         return String(decoding: data, as: UTF8.self)
     }
 
-    private static func snippet(_ text: String, around range: Range<String.Index>? = nil) -> String {
+    /// Parse each field before joining it to neighboring text or cutting a snippet through a credential.
+    private static func redactField(_ field: String) -> String {
+        var masked = false
+        let json = IOSCredentialRedactor.redact(field) { _, _ in masked = true }
+        let safe = IOSCredentialRedactor.redactCredentials(masked ? json : field)
+            .replacingOccurrences(of: IOSCredentialRedactor.redactionMask, with: DesktopHistoryRedaction.mask)
+        return DesktopHistoryRedaction.redact(safe)
+    }
+
+    private static func snippet(_ text: String, matching needle: String) -> String? {
+        guard let range = text.range(of: needle, options: .caseInsensitive) else { return nil }
         let limit = maxSnippetCharacters
         guard text.count > limit else { return text }
-        let center = range.map { text.distance(from: text.startIndex, to: $0.lowerBound) } ?? 0
+        let center = text.distance(from: text.startIndex, to: range.lowerBound)
         let start = max(0, min(text.count - limit, center - limit / 3))
         let lower = text.index(text.startIndex, offsetBy: start)
         let upper = text.index(lower, offsetBy: min(limit, text.count - start))

@@ -39,6 +39,7 @@ final class ChatEpisodeDistiller {
     private let memoryPersistence: IOSMemoryPersistence
     private let auditStore: IOSMemoryWriteAuditStore
     private let textProvider: any IOSAgentTextProvider
+    private let extraction: IOSMemoryExtractionCoordinator
     private let defaults: UserDefaults
     private var inFlightEpisodeIds: Set<String> = []
 
@@ -47,12 +48,14 @@ final class ChatEpisodeDistiller {
         memoryPersistence: IOSMemoryPersistence = .shared,
         auditStore: IOSMemoryWriteAuditStore = .shared,
         textProvider: any IOSAgentTextProvider = OpenAIKmpProviderAdapter(),
+        extraction: IOSMemoryExtractionCoordinator = .shared,
         defaults: UserDefaults = .standard
     ) {
         self.episodeStore = episodeStore
         self.memoryPersistence = memoryPersistence
         self.auditStore = auditStore
         self.textProvider = textProvider
+        self.extraction = extraction
         self.defaults = defaults
     }
 
@@ -102,11 +105,16 @@ final class ChatEpisodeDistiller {
             return DeduplicationSummary()
         }
 
-        let snapshot = sharedSettings?.snapshot
+        let extractMemories = conversationMemoryMode == .enabled
+            && extraction.episodeExtractionRuntime(for: episode.conversationId) != nil
+        let safeMessages = episodeMessages.filter { message in
+            let text = message.toText()
+            return IOSContextCompactionFidelity.redactCredentials(text) == text
+        }
         let modelOutput = await requestModelDistillation(
-            episode: episode,
-            messages: episodeMessages,
-            settings: snapshot
+            messages: safeMessages,
+            settings: sharedSettings?.snapshot,
+            extractMemories: extractMemories
         )
 
         if let modelOutput {
@@ -127,47 +135,49 @@ final class ChatEpisodeDistiller {
             )
         }
 
-        // Respect conversation privacy / memory switch before writing into long-term profile.
-        guard conversationMemoryMode != .disabled else {
-            return DeduplicationSummary()
-        }
-        if let runtime = snapshot?.agentRuntime,
-           !runtime.enableCoreMemory && !runtime.enableLongTermMemory && !runtime.enableShortTermMemory {
+        // The model may have suspended while the user changed the Hub or permissions.
+        guard extractMemories, let runtime = extraction.episodeExtractionRuntime(for: episode.conversationId) else {
             return DeduplicationSummary()
         }
 
+        let userMessages = safeMessages.filter {
+            $0.role == .user && !ChatMessageProjector.isSubAgentResult($0)
+                && !IOSAgentExperienceStore.isInherited($0)
+                && !ChatRuntimeContextBuilder.isScheduledWakeConversation([$0])
+        }
         let rawCandidates: [CandidateMemory]
         if let modelMemories = modelOutput?.memories {
             rawCandidates = Array(modelMemories.prefix(3))
         } else {
-            rawCandidates = Self.extractDeterministicCandidates(from: episodeMessages)
+            rawCandidates = Self.extractDeterministicCandidates(from: userMessages)
         }
 
-        guard !rawCandidates.isEmpty else {
+        guard !rawCandidates.isEmpty, !userMessages.isEmpty else {
             return DeduplicationSummary()
         }
 
         return applyDeduplicatedCandidates(
             rawCandidates,
             conversationId: episode.conversationId,
-            sourceMessageIds: Array(episode.messageIds.suffix(4)),
-            runtime: snapshot?.agentRuntime,
+            userMessages: userMessages,
+            runtime: runtime,
             nowMillis: nowMillis
         )
     }
 
     // MARK: - Semantic Deduplication & Profile Persistence
 
-    func applyDeduplicatedCandidates(
+    private func applyDeduplicatedCandidates(
         _ candidates: [CandidateMemory],
         conversationId: String,
-        sourceMessageIds: [String],
-        runtime: AgentRuntimeSetting? = nil,
+        userMessages: [UIMessage],
+        runtime: AgentRuntimeSetting,
         nowMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1_000.0)
     ) -> DeduplicationSummary {
         var outcome = DeduplicationSummary()
         let cappedCandidates = Array(candidates.prefix(3))
         guard !cappedCandidates.isEmpty else { return outcome }
+        let sourceMessageIds = userMessages.suffix(4).map { $0.id.toHexDashString() }
 
         let previousRecords = memoryPersistence.records
         var liveRecords = IosMemoryFactory.shared.snapshotRecords().filter {
@@ -177,7 +187,7 @@ final class ChatEpisodeDistiller {
         var reinforcedIds: [Int32] = []
         var addedRecords: [MemoryRecord] = []
         var supersededPairs: [(old: MemoryRecord, replacement: MemoryRecord)] = []
-        var batchFingerprints: [String] = []
+        var batchContents = Set<String>()
 
         for candidate in cappedCandidates {
             let cleaned = Self.normalizeMemorySentence(candidate.content)
@@ -192,30 +202,24 @@ final class ChatEpisodeDistiller {
                 continue
             }
 
-            // Dedup within the same 0~3 candidate batch first.
-            if batchFingerprints.contains(where: { Self.isSameMeaning(fpA: $0, fpB: candidateFp, textA: $0, textB: cleaned) }) {
-                outcome.skippedCount += 1
-                continue
-            }
-
-            let resolvedScope = Self.resolveScope(candidate.scope, runtime: runtime)
-            guard let scope = resolvedScope else {
+            guard let scope = Self.resolveScope(candidate.scope, runtime: runtime),
+                  batchContents.insert(cleaned).inserted else {
                 outcome.skippedCount += 1
                 continue
             }
             let kind = Self.resolveKind(candidate.kind, content: cleaned)
 
-            switch Self.matchExistingRecord(cleaned, candidateFingerprint: candidateFp, in: liveRecords) {
-            case .exactOrNearDuplicate(let existing):
+            switch Self.matchExistingRecord(cleaned, candidateFingerprint: candidateFp, in: liveRecords, userMessages: userMessages) {
+            case .exactDuplicate(let existing):
+                guard existing.scope == scope else { outcome.skippedCount += 1; continue }
                 if !reinforcedIds.contains(existing.id) {
                     reinforcedIds.append(existing.id)
                     outcome.reinforcedCount += 1
                 }
-                batchFingerprints.append(candidateFp)
 
             case .supersedeOutdated(let existing):
                 if !existing.pinned,
-                   existing.scope != .core,
+                   existing.scope == scope,
                    IosMemoryFactory.shared.setArchived(id: existing.id, archived: true) != nil {
                     let replacement = IosMemoryFactory.shared.addDetailedMemory(
                         scope: existing.scope,
@@ -235,25 +239,13 @@ final class ChatEpisodeDistiller {
                     liveRecords.append(replacement)
                     supersededPairs.append((existing, replacement))
                     outcome.supersededCount += 1
-                    batchFingerprints.append(candidateFp)
                 } else {
-                    if !reinforcedIds.contains(existing.id) {
-                        reinforcedIds.append(existing.id)
-                        outcome.reinforcedCount += 1
-                    }
-                    batchFingerprints.append(candidateFp)
+                    outcome.skippedCount += 1
                 }
 
             case .none:
-                let assistantId: String
-                switch scope {
-                case .core:
-                    assistantId = "core"
-                case .shortTerm:
-                    assistantId = IosMemoryFactory.shared.SHORT_TERM_MEMORY_ID
-                default:
-                    assistantId = IosMemoryFactory.shared.LONG_TERM_MEMORY_ID
-                }
+                let assistantId = scope == .shortTerm
+                    ? IosMemoryFactory.shared.SHORT_TERM_MEMORY_ID : IosMemoryFactory.shared.LONG_TERM_MEMORY_ID
                 let created = IosMemoryFactory.shared.addDetailedMemory(
                     scope: scope,
                     kind: kind,
@@ -270,7 +262,6 @@ final class ChatEpisodeDistiller {
                 liveRecords.append(created)
                 addedRecords.append(created)
                 outcome.addedCount += 1
-                batchFingerprints.append(candidateFp)
             }
         }
 
@@ -329,9 +320,9 @@ final class ChatEpisodeDistiller {
     // MARK: - Lightweight Background Model Call
 
     private func requestModelDistillation(
-        episode: ChatEpisodeRecord,
         messages: [UIMessage],
-        settings: Settings?
+        settings: Settings?,
+        extractMemories: Bool
     ) async -> ModelDistillationPayload? {
         guard let settings else { return nil }
         let model = settings.findModelById(uuid: settings.compressModelId) ?? settings.getCurrentChatModel()
@@ -366,7 +357,7 @@ final class ChatEpisodeDistiller {
             customBody: baseParams.customBody
         )
 
-        let prompt = """
+        let prompt = extractMemories ? """
         你是对话归档与用户画像提纯器。请阅读下面刚结束的一段话题对话，完成两件事：
         1. 生成高密度单行话题索引：`title`（不超过 14 字主题词）与 `summary`（不超过 48 字，保留核心实体、关键数字/金额/时间、明确结论或待办）。
         2. 提炼 0~3 条值得长期跨话题记住的「用户事实、明确偏好/禁忌、正在推进的重点项目/议题」放入 `memories`。
@@ -380,6 +371,11 @@ final class ChatEpisodeDistiller {
 
         只输出严格 JSON 对象，不要任何解释或 Markdown 围栏：
         {"title":"...","summary":"...","memories":[{"scope":"LONG_TERM","kind":"PROJECT","content":"..."}]}
+        """ : """
+        请仅生成这段对话的单行话题索引，标题不超过 14 字，摘要不超过 48 字。
+        对话片段：
+        \(transcriptExcerpt)
+        只输出严格 JSON 对象：{"title":"...","summary":"..."}
         """
 
         let providerAdapter = textProvider
@@ -426,73 +422,59 @@ final class ChatEpisodeDistiller {
 
     // MARK: - Similarity & Deterministic Fallback Helpers
 
-    enum ExistingMatch {
+    private enum ExistingMatch {
         case none
-        case exactOrNearDuplicate(MemoryRecord)
+        case exactDuplicate(MemoryRecord)
         case supersedeOutdated(MemoryRecord)
     }
 
-    static func matchExistingRecord(
+    private static func matchExistingRecord(
         _ candidateText: String,
         candidateFingerprint: String,
-        in records: [MemoryRecord]
+        in records: [MemoryRecord],
+        userMessages: [UIMessage]
     ) -> ExistingMatch {
-        let candidateNumbers = numericTokens(in: candidateText)
-        var bestRecord: MemoryRecord?
-        var bestSimilarity: Double = 0
-
-        for record in records {
-            let existingText = normalizeMemorySentence(record.content)
-            let existingFp = AgentMemoryPortraitBuilder.fingerprint(existingText)
-            guard !existingFp.isEmpty else { continue }
-
-            if existingFp == candidateFingerprint {
-                return .exactOrNearDuplicate(record)
-            }
-            if existingFp.count >= 10 && candidateFingerprint.count >= 10
-                && (existingFp.contains(candidateFingerprint) || candidateFingerprint.contains(existingFp)) {
-                let existingNumbers = numericTokens(in: existingText)
-                if candidateNumbers == existingNumbers || candidateText.count <= existingText.count {
-                    return .exactOrNearDuplicate(record)
-                }
-                return .supersedeOutdated(record)
-            }
-
-            let similarity = combinedSimilarity(
-                fpA: existingFp,
-                fpB: candidateFingerprint,
-                textA: existingText,
-                textB: candidateText
-            )
-            if similarity > bestSimilarity {
-                bestSimilarity = similarity
-                bestRecord = record
-            }
+        if let exact = records.first(where: { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) == candidateText }) {
+            return .exactDuplicate(exact)
         }
 
-        guard let matched = bestRecord else { return .none }
-        let existingNumbers = numericTokens(in: matched.content)
-        if bestSimilarity >= 0.56 {
-            if !candidateNumbers.isEmpty && !existingNumbers.isEmpty && candidateNumbers != existingNumbers {
-                return .supersedeOutdated(matched)
+        // Similarity only narrows the search. A different number is not evidence
+        // of a correction: the same subject and unit must survive the change,
+        // and the user must have stated the revised value in an explicit update.
+        let numbers = numericTokens(in: candidateText)
+        guard numbers.count == 1 else { return .none }
+        let revised = comparableFact(candidateText)
+        let confirmed = userMessages.contains { message in
+            message.toText().components(separatedBy: CharacterSet(charactersIn: "。！？!?；;\n")).contains { sentence in
+                let statement = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fact = statement.replacingOccurrences(
+                    of: #"^(?:最新|更正|更新)[^，,]*[，,]"#, with: "", options: .regularExpression
+                )
+                guard fact != statement || fact.range(of: #"更正为|更新为|改为|调整为|核定为"#, options: .regularExpression) != nil else { return false }
+                return comparableFact(fact) == revised
             }
-            return .exactOrNearDuplicate(matched)
         }
-        if bestSimilarity >= 0.44,
-           !candidateNumbers.isEmpty,
-           !existingNumbers.isEmpty,
-           candidateNumbers != existingNumbers {
-            return .supersedeOutdated(matched)
+        guard confirmed else { return .none }
+
+        let subject = comparableFact(candidateText, omitValue: true)
+        let matches = records.filter { record in
+            let existing = record.content
+            let fp = AgentMemoryPortraitBuilder.fingerprint(existing)
+            guard combinedSimilarity(fpA: fp, fpB: candidateFingerprint, textA: existing, textB: candidateText) >= 0.44 else {
+                return false
+            }
+            let oldNumbers = numericTokens(in: existing)
+            return oldNumbers.count == 1 && oldNumbers != numbers
+                && comparableFact(existing, omitValue: true) == subject
         }
-        return .none
+        guard matches.count == 1, let matched = matches.first else { return .none }
+        return .supersedeOutdated(matched)
     }
 
-    private static func isSameMeaning(fpA: String, fpB: String, textA: String, textB: String) -> Bool {
-        if fpA == fpB { return true }
-        if fpA.count >= 10 && fpB.count >= 10 && (fpA.contains(fpB) || fpB.contains(fpA)) {
-            return true
-        }
-        return combinedSimilarity(fpA: fpA, fpB: fpB, textA: textA, textB: textB) >= 0.58
+    private static func comparableFact(_ text: String, omitValue: Bool = false) -> String {
+        let fact = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"暂估为|核定为|定在|更新为|更正为|调整为|改为"#, with: "为", options: .regularExpression)
+        return omitValue ? fact.replacingOccurrences(of: #"\d+(?:[.,]\d+)*"#, with: "#", options: .regularExpression) : fact
     }
 
     static func combinedSimilarity(fpA: String, fpB: String, textA: String, textB: String) -> Double {
@@ -554,15 +536,10 @@ final class ChatEpisodeDistiller {
         return true
     }
 
-    private static func resolveScope(_ rawScope: String?, runtime: AgentRuntimeSetting?) -> MemoryScope? {
+    private static func resolveScope(_ rawScope: String?, runtime: AgentRuntimeSetting) -> MemoryScope? {
         let upper = rawScope?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? "LONG_TERM"
-        let preferred: MemoryScope = upper == "SHORT_TERM" ? .shortTerm : .longTerm
-        guard let runtime else { return preferred }
-        if preferred == .longTerm && runtime.enableLongTermMemory { return .longTerm }
-        if preferred == .shortTerm && runtime.enableShortTermMemory { return .shortTerm }
-        if runtime.enableLongTermMemory { return .longTerm }
-        if runtime.enableShortTermMemory { return .shortTerm }
-        if runtime.enableCoreMemory { return .core }
+        if upper == "LONG_TERM" && runtime.enableLongTermMemory { return .longTerm }
+        if upper == "SHORT_TERM" && runtime.enableShortTermMemory { return .shortTerm }
         return nil
     }
 

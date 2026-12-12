@@ -24,7 +24,7 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
 
     let id: String
     let requestID: String
-    let conversationID: String
+    fileprivate(set) var conversationID: String
     var executionConversationID: String? = nil
     let sourceRunID: String
     let origin: IOSWakeOrigin
@@ -257,11 +257,31 @@ final class IOSWakeTaskStore {
             let data = try Data(contentsOf: fileURL)
             let archive = try JSONDecoder().decode(Archive.self, from: data)
             guard archive.version == 1 else { throw IOSWakeError.invalid("任务文件版本不受支持。") }
-            tasks = archive.tasks
+            tasks = Self.restoringConversationOwners(in: archive.tasks)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             // A new installation has no queue yet.
         } catch {
             loadError = error.localizedDescription
+        }
+    }
+
+    // Older continuations saved their caller's execution line as the owner.
+    // Resolve the whole chain on load, keeping each task's own execution ID.
+    private static func restoringConversationOwners(in tasks: [IOSWakeTask]) -> [IOSWakeTask] {
+        var parents: [String: String] = [:]
+        for task in tasks {
+            if let lineID = task.executionConversationID {
+                parents[lineID.lowercased()] = task.conversationID
+            }
+        }
+        return tasks.map { task in
+            var restored = task
+            var seen = Set<String>()
+            while let parent = parents[restored.conversationID.lowercased()],
+                  seen.insert(restored.conversationID.lowercased()).inserted {
+                restored.conversationID = parent
+            }
+            return restored
         }
     }
 

@@ -1284,6 +1284,9 @@ struct DesktopWorkspaceView: View {
 
     @ViewBuilder private var exportActions: some View {
         Button("完整会话 JSON…") { DesktopFileActions.exportConversation(workspace) }
+        if let owner = workspace.selectedID, workspace.hasOlderMessages(for: owner) {
+            Button("仅导出已加载的消息 JSON…") { DesktopFileActions.exportConversation(workspace, loadedOnly: true) }
+        }
         Divider()
         Button("Markdown…") { DesktopFileActions.exportReadableConversation(workspace, format: .markdown) }
         Button("PDF…") { DesktopFileActions.exportReadableConversation(workspace, format: .pdf) }

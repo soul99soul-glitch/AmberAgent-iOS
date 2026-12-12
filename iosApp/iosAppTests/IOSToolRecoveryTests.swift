@@ -804,6 +804,58 @@ final class IOSToolRecoveryTests: XCTestCase {
     }
 
     @MainActor
+    func testColdRecoveryKeepsHiddenChildSideEffectPendingUntilExplicitReconciliation() async throws {
+        let db = makeDatabase()
+        let dao = db.agentRuntimeDao()
+        let ledger = IOSAgentRunLedger(dao: dao)
+        let runStore = IOSDurableRunStore(dao: dao)
+        let seed = makeConversationStore()
+        defer { try? FileManager.default.removeItem(at: seed.storageDirectoryURL) }
+        await seed.bootstrap()
+        let childID = try XCTUnwrap(seed.currentConversation?.id)
+        let childKey = childID.toHexDashString()
+        await seed.saveCurrent(messages: [toolCallMessage(toolCallId: "write", toolName: "workspace_file_write")])
+        let runID = "hidden-child-\(UUID().uuidString)"
+        let started = try await runStore.startChatRun(
+            runId: runID, startedAt: 1, inputDigest: "digest", conversationId: childKey
+        )
+        XCTAssertTrue(started)
+        let toolStarted = await ledger.recordToolCallStarted(
+            runId: runID, toolCallId: "write", toolName: "workspace_file_write",
+            argsDigest: "digest", effectClass: .sideEffect
+        )
+        XCTAssertTrue(toolStarted)
+
+        let store = IOSConversationStore(baseDirectory: seed.storageDirectoryURL, subagentConversationIDsProvider: { [childKey] })
+        await store.bootstrap()
+        XCTAssertFalse(store.summaries.contains { $0.id == childID })
+        XCTAssertNotEqual(store.currentConversation?.id, childID)
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false, agentRuntimeDao: dao)
+        viewModel.conversationStore = store
+        let sweep = await viewModel.applyToolCallLedgerRecovery(forInterruptedRuns: [
+            (runID, childKey), ("deleted", KotlinUuid.companion.random().toHexDashString()), ("unreadable", "bad-id")
+        ])
+        XCTAssertEqual(sweep.reconciledRunIds, ["deleted"])
+        XCTAssertEqual(sweep.outcomeUnknownRunIds, [runID])
+        XCTAssertNil(viewModel.pendingToolOutcomeUnknown)
+        let pending = await ledger.toolTransactions(runId: runID)
+        XCTAssertEqual(pending?.first?.state, .outcomeUnknown)
+        let durable = try await runStore.snapshot(runId: runID)
+        XCTAssertEqual(durable?.status, .outcomeUnknown)
+        let stored = await store.messages(for: childID)
+        XCTAssertFalse(makeRuntime().hasUnresolvedToolCall(in: try XCTUnwrap(stored)))
+
+        await store.selectConversation(id: childID)
+        viewModel.reloadFromStore()
+        XCTAssertEqual(viewModel.pendingToolOutcomeUnknown?.toolCallId, "write")
+        await viewModel.reconcilePendingToolOutcome(didApply: false)
+        XCTAssertNil(viewModel.pendingToolOutcomeUnknown)
+        let reconciled = await ledger.toolTransactions(runId: runID)
+        XCTAssertEqual(reconciled?.first?.state, .reconciled)
+        XCTAssertEqual(reconciled?.first?.outcome, "user_confirmed_not_applied")
+    }
+
+    @MainActor
     func testTwoOutcomeUnknownCallsKeepTheSecondGateAcrossReconcileRetryAndW3() async throws {
         let db = makeDatabase()
         let dao = db.agentRuntimeDao()

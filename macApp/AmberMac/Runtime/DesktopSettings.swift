@@ -209,9 +209,18 @@ final class DesktopSettings {
             persist()
         }
     }
+    private var storedVoiceSettings: DesktopVoiceSettings
     var voiceSettings: DesktopVoiceSettings {
-        didSet {
-            if !isInitializing { persistVoiceSettings() }
+        get { storedVoiceSettings }
+        set {
+            var updated = newValue
+            // Whisper edits take effect immediately, including during an active call.
+            if updated.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                != storedVoiceSettings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines) {
+                updated.cloudAsrApiKeyRef = nil
+            }
+            storedVoiceSettings = updated
+            persistVoiceSettings()
         }
     }
     var voiceCredentialRevision = 0
@@ -301,9 +310,9 @@ final class DesktopSettings {
         storedSpeechRate = min(0.6, max(0.2, record?.speechRate ?? 0.5))
         if let voiceData = defaults.data(forKey: Self.voiceSettingsDefaultsKey),
            let decodedVoice = try? JSONDecoder().decode(DesktopVoiceSettings.self, from: voiceData) {
-            voiceSettings = decodedVoice
+            storedVoiceSettings = decodedVoice
         } else {
-            voiceSettings = DesktopVoiceSettings()
+            storedVoiceSettings = DesktopVoiceSettings()
         }
         auxiliaryModelIDs = record?.auxiliaryModelIDs ?? [:]
         repairSelection()
@@ -399,8 +408,15 @@ final class DesktopSettings {
 
     func apiKey(for id: UUID) throws -> String { try credentials.load(id: id) }
 
-    func saveProvider(_ config: DesktopProviderConfiguration, apiKey: String) throws {
-        let value = try validatedProvider(config)
+    func saveProvider(_ config: DesktopProviderConfiguration, apiKey: String,
+                      editing original: DesktopProviderConfiguration? = nil) throws {
+        var value = try validatedProvider(config)
+        // A settings window can outlive several model switches in the composer.
+        if let original, original.id == value.id, original.selectedModelID == value.selectedModelID,
+           let current = providers.first(where: { $0.id == value.id })?.selectedModelID,
+           value.models.contains(where: { $0.id == current && $0.enabled }) {
+            value.selectedModelID = current
+        }
         let otherIDs = providers.filter { $0.id != value.id }.flatMap { $0.models.map(\.id) }
         guard Set(otherIDs).isDisjoint(with: value.models.map(\.id)) else {
             throw DesktopRuntimeError.message("模型标识重复，请重新添加该模型。")

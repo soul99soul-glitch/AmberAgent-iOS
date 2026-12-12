@@ -15,14 +15,24 @@ struct DesktopConversationFind: Equatable {
     }
 
     /// Recomputes matches, keeping the current message selected when it still matches.
-    mutating func update(_ query: String, messages: [DesktopMessage]) {
+    mutating func update(_ query: String, messages: [DesktopMessage], earlierMatches: [UUID] = []) {
         let previous = currentMessageID
-        matches = Self.matches(query, in: messages)
+        matches = earlierMatches + Self.matches(query, in: messages)
         current = matches.isEmpty ? nil : previous.flatMap { matches.firstIndex(of: $0) } ?? 0
     }
 
     mutating func step(_ offset: Int) {
         guard !matches.isEmpty else { return }
         current = ((current ?? 0) + offset % matches.count + matches.count) % matches.count
+    }
+}
+
+extension DesktopWorkspace {
+    func earlierFindMatches(_ query: String, in id: UUID) async throws -> [UUID] {
+        let older = try await unloadedHistoryPrefix(for: id)
+        try Task.checkCancellation()
+        let rows = DesktopTranscriptTurnGrouping.projectRows(messages: older, hidesToolCalls: settings.hidesToolCalls,
+            activeVoiceCallID: voiceCall.isActive ? voiceCall.activeCallID : nil)
+        return DesktopConversationFind.matches(query, in: rows.map(\.element))
     }
 }

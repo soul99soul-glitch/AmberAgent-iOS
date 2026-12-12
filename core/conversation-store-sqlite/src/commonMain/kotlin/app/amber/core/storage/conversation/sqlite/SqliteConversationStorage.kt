@@ -170,7 +170,7 @@ class SqliteConversationStorage(
     private val dbFile: ConversationFile get() = baseDir.child(ConversationSqlSchema.DB_FILENAME)
     private val blobCodec = ConversationBlobCodec(baseDir)
 
-    /** True when legacy JSON migration hit `verify_failed` and this session fell back to read-only JSON. */
+    /** True when legacy JSON migration failed to read or verify legacy data and this session fell back to read-only JSON. */
     val isReadOnlyLegacyFallback: Boolean
         get() = poolRef?.fallbackLegacyStorage != null
 
@@ -217,7 +217,7 @@ class SqliteConversationStorage(
                     )
                     pool.migrationReady = true
                     val failedSummary = outcome.report.failures
-                        .filter { it.status == LegacyJsonMigration.STATUS_VERIFY_FAILED }
+                        .filter { it.status != LegacyJsonMigration.STATUS_DECODE_FAILED }
                         .joinToString("; ") { "${it.fileName}: ${it.detail}" }
                         .ifEmpty { "校验未通过（${outcome.report.verifyFailedFiles} 个文件），已降级为只读兼容模式" }
                     failedSummary
@@ -234,7 +234,7 @@ class SqliteConversationStorage(
     private fun requireWritable(pool: DbPool) {
         if (pool.fallbackLegacyStorage != null) {
             throw ConversationStorageException(
-                "Legacy JSON migration verification failed; storage is in read-only fallback mode until next launch.",
+                "Legacy JSON migration failed; storage is in read-only fallback mode until next launch.",
             )
         }
     }

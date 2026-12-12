@@ -876,7 +876,7 @@ struct DesktopComposer: View {
     }
 
     private var sendDisabled: Bool {
-        workspace.isLoading || workspace.isLoadingSelectedConversation || workspace.selectedConversationUnavailable
+        workspace.isStorageReadOnlyLegacyFallback || workspace.isLoading || workspace.isLoadingSelectedConversation || workspace.selectedConversationUnavailable
             || workspace.isSelectedConversationMutatingBranch || workspace.isReadingAttachments
             || (workspace.selectedSupplementTask != nil && (!workspace.pendingAttachments.isEmpty || workspace.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             || (workspace.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && workspace.pendingAttachments.isEmpty)
@@ -945,7 +945,7 @@ struct DesktopComposer: View {
                                 Spacer()
                             }
                             HStack(alignment: .top, spacing: 8) {
-                                Text(item.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                Text(item.text.isEmpty ? item.attachments.map(\.name).joined(separator: "、") : item.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 switch item.status {
                                 case .delivering:

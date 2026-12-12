@@ -50,6 +50,17 @@ final class DesktopMemoryVoiceSecretStore: DesktopVoiceSecretStore, @unchecked S
     }
 }
 
+extension TtsEngineProfile {
+    func matchesManualService(provider: TtsProviderKind, baseUrl: String) -> Bool {
+        guard linkedChatProviderId == nil, self.provider == provider else { return false }
+        func endpoint(_ value: String) -> String {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? provider.defaultBaseUrl : trimmed
+        }
+        return endpoint(self.baseUrl) == endpoint(baseUrl)
+    }
+}
+
 extension DesktopSettings {
     static let voiceSettingsDefaultsKey = "app.amber.macos.voiceSettings.v1"
 
@@ -95,8 +106,11 @@ extension DesktopSettings {
             guard !DesktopHistoryRedaction.isPlaceholderCredential(rawKey),
                   voiceSecrets.store(key: keyRef, value: rawKey) else { return nil }
             updated.apiKeyRef = keyRef
-        } else if updated.apiKeyRef == nil, voiceSecrets.load(key: keyRef) != nil {
-            updated.apiKeyRef = keyRef
+        } else if let saved = voiceSettings.profiles.first(where: { $0.id == updated.id }) {
+            guard saved.matchesManualService(provider: updated.provider, baseUrl: updated.baseUrl) else { return nil }
+            updated.apiKeyRef = saved.apiKeyRef
+        } else {
+            updated.apiKeyRef = nil
         }
 
         var settings = voiceSettings
@@ -143,7 +157,9 @@ extension DesktopSettings {
             let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty || DesktopHistoryRedaction.isPlaceholderCredential(trimmed) ? nil : trimmed
         }
-        let keyRef = profile.apiKeyRef ?? IOSCredentialSideTable.ttsApiKey(profileId: profile.id)
+        guard let saved = voiceSettings.profiles.first(where: { $0.id == profile.id }),
+              saved.matchesManualService(provider: profile.provider, baseUrl: profile.baseUrl),
+              let keyRef = saved.apiKeyRef else { return nil }
         let loaded = voiceSecrets.load(key: keyRef)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let loaded, !loaded.isEmpty, !DesktopHistoryRedaction.isPlaceholderCredential(loaded) {
             return loaded
@@ -163,19 +179,20 @@ extension DesktopSettings {
         return profile.provider.defaultBaseUrl
     }
 
-    func setCloudAsrApiKey(_ apiKey: String?) {
-        var settings = voiceSettings
+    @discardableResult
+    func setCloudAsrApiKey(_ apiKey: String?) -> Bool {
+        let trimmed = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let keyRef = IOSCredentialSideTable.voiceAsrApiKey()
-        if let trimmed = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-            if !DesktopHistoryRedaction.isPlaceholderCredential(trimmed),
-               voiceSecrets.store(key: keyRef, value: trimmed) {
-                settings.cloudAsrApiKeyRef = keyRef
-            }
-        } else {
-            _ = voiceSecrets.delete(key: keyRef)
-            settings.cloudAsrApiKeyRef = nil
-        }
-        voiceSettings = settings
+        guard !trimmed.isEmpty, !DesktopHistoryRedaction.isPlaceholderCredential(trimmed),
+              voiceSecrets.store(key: keyRef, value: trimmed) else { return false }
+        voiceSettings.cloudAsrApiKeyRef = keyRef
+        return true
+    }
+
+    func clearCloudAsrApiKey() -> Bool {
+        guard voiceSecrets.delete(key: IOSCredentialSideTable.voiceAsrApiKey()) else { return false }
+        voiceSettings.cloudAsrApiKeyRef = nil
+        return true
     }
 
     func resolvedCloudAsrConfiguration() -> (baseUrl: String, apiKey: String?, model: String) {
@@ -291,6 +308,13 @@ extension DesktopSettings {
             value: String(decoding: data, as: UTF8.self)
         ) else {
             throw GeminiLiveError.credentialSaveFailed
+        }
+        voiceCredentialRevision &+= 1
+    }
+
+    func clearGeminiLiveConfiguration() throws {
+        guard voiceSecrets.delete(key: IOSCredentialSideTable.geminiLiveCredentials) else {
+            throw DesktopRuntimeError.message("无法清除 Gemini 专用密钥，请稍后重试。")
         }
         voiceCredentialRevision &+= 1
     }

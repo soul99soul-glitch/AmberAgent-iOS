@@ -108,6 +108,7 @@ extension DesktopWorkspace {
 
     @discardableResult
     func ensureSpecialistBotConversation(_ bot: DesktopSpecialistBot) -> UUID {
+        guard !isStorageReadOnlyLegacyFallback else { return bot.conversationID }
         let convID = bot.conversationID
         if !conversations.contains(where: { $0.id == convID }) && !summaries.contains(where: { $0.id == convID }) {
             let conversation = DesktopConversation(id: convID, title: bot.name)
@@ -125,6 +126,7 @@ extension DesktopWorkspace {
         tagline: String = "",
         selectImmediately: Bool = true
     ) throws -> DesktopSpecialistBot {
+        guard !isStorageReadOnlyLegacyFallback else { throw DesktopRuntimeError.message(Self.readOnlyMessage) }
         let bot = try specialistBots.create(
             name: name,
             rolePrompt: rolePrompt,
@@ -147,6 +149,7 @@ extension DesktopWorkspace {
         tagline: String? = nil,
         rolePrompt: String? = nil
     ) throws -> DesktopSpecialistBot? {
+        guard !isStorageReadOnlyLegacyFallback else { throw DesktopRuntimeError.message(Self.readOnlyMessage) }
         let updated = try specialistBots.update(
             id: id,
             name: name,
@@ -188,6 +191,7 @@ extension DesktopWorkspace {
     }
 
     func deleteSpecialistBot(id: String) throws {
+        guard !isStorageReadOnlyLegacyFallback else { throw DesktopRuntimeError.message(Self.readOnlyMessage) }
         guard let existing = specialistBots.find(id: id) else { return }
         let convID = existing.conversationID
         guard !isLoading, !mutatingBranchConversationIDs.contains(convID), !hasBackgroundWriter(convID) else {
@@ -216,6 +220,7 @@ extension DesktopWorkspace {
         relay: DesktopBotRelayMetadata,
         onCompleted: @escaping @MainActor (String?, UUID?) async -> Void
     ) async -> DesktopBotDispatchResult {
+        guard !isStorageReadOnlyLegacyFallback else { return DesktopBotDispatchResult(dispatched: false, status: "error", error: Self.readOnlyMessage) }
         if let bot = specialistBots.find(conversationID: targetConversationID) {
             ensureSpecialistBotConversation(bot)
         }
@@ -374,6 +379,7 @@ extension DesktopWorkspace {
         emoji rawEmoji: String?,
         updatedAtMs: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
     ) -> DesktopLocalMessageReactionResult {
+        guard !isStorageReadOnlyLegacyFallback else { return DesktopLocalMessageReactionResult(applied: false, error: Self.readOnlyMessage) }
         let normalizedEmoji = rawEmoji?.trimmingCharacters(in: .whitespacesAndNewlines)
         let emoji = (normalizedEmoji?.isEmpty == false) ? normalizedEmoji : nil
         if let emoji, !DesktopMessageReactionConstants.regularWhitelist.contains(emoji) {

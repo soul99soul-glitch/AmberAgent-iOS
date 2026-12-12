@@ -214,8 +214,88 @@ final class IOSSharedSettingsStore {
         return persistRuntimeSettings(runtime?.snapshot ?? settings)
     }
 
+    /// A backup owns its endpoints, but it cannot authorize sending this device's
+    /// provider credentials to a different origin. Keep model UUIDs (chat selection),
+    /// while isolating both the provider's local headers and its Keychain references.
+    func restoreBackupSnapshot(_ settings: Settings) throws -> Bool {
+        let encoded = IosSettingsJsonBridge.shared.encode(settings: settings)
+        guard var root = try JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any],
+              var rows = root["providers"] as? [[String: Any]] else {
+            throw IOSSyncBackupError.invalidArchive("备份服务商配置无效")
+        }
+
+        var isolatedIDs = Set<String>()
+        func isolateIfNeeded(_ row: inout [String: Any], active: ProviderSetting?) -> Bool {
+            guard let id = row["id"] as? String else { return false }
+            if let url = row["baseUrl"] as? String, let origin = Self.providerOrigin(url),
+               let active, active.id.description() == id,
+               Self.providerOrigin(ChatProviderConfiguration.baseURL(of: active)) == origin {
+                return false
+            }
+            // A missing owner also cannot vouch for leftover keys on a repeated import.
+            let replacement = UUID().uuidString.lowercased()
+            isolatedIDs.insert(id)
+            isolatedIDs.insert(replacement)
+            row["id"] = replacement
+            return true
+        }
+        for index in rows.indices {
+            let providerID = rows[index]["id"] as? String
+            let active = snapshot.providers.first { $0.id.description() == providerID }
+            _ = isolateIfNeeded(&rows[index], active: active)
+            guard var models = rows[index]["models"] as? [[String: Any]] else { continue }
+            var previousOverrides: [String: ProviderSetting] = [:]
+            for model in active?.models ?? [] {
+                if let override = model.providerOverwrite { previousOverrides[model.id.description()] = override }
+            }
+            for modelIndex in models.indices {
+                guard let id = models[modelIndex]["id"] as? String else { continue }
+                let previous = previousOverrides[id]
+                if var override = models[modelIndex]["providerOverwrite"] as? [String: Any] {
+                    guard isolateIfNeeded(&override, active: previous) else { continue }
+                    models[modelIndex]["providerOverwrite"] = override
+                    isolatedIDs.insert(id)
+                } else if previous != nil {
+                    // The model now targets its parent instead of the old override.
+                    isolatedIDs.insert(id)
+                }
+            }
+            rows[index]["models"] = models
+        }
+        guard !isolatedIDs.isEmpty else { return restoreSnapshot(settings) }
+        root["providers"] = rows
+        let json = try JSONSerialization.data(withJSONObject: root)
+        func isolated(_ key: String) -> Bool {
+            // Assistant request headers/bodies are combined with every selected model.
+            if key.hasPrefix("settings.root.assistants["),
+               key.contains(".customHeaders[") || key.contains(".customBodies[") { return true }
+            return isolatedIDs.contains { id in
+                key == IOSCredentialSideTable.providerApiKey(providerId: id) || key.contains("[\(id)#")
+            }
+        }
+        let restored = try IOSCredentialRedactor.decodeSettings(
+            String(decoding: json, as: UTF8.self),
+            loadCredential: { isolated($0) ? nil : self.loadCredential($0) },
+            decode: Self.decodeSettings
+        )
+        return persistRuntimeSettings(restored.snapshot, preservingCredential: isolated)
+    }
+
+    private static func providerOrigin(_ value: String) -> URLComponents? {
+        guard let url = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        var origin = URLComponents()
+        origin.scheme = scheme
+        origin.host = host
+        origin.port = url.port ?? (scheme == "https" ? 443 : 80)
+        return origin
+    }
+
     @discardableResult
-    private func persistRuntimeSettings(_ runtimeSettings: Settings) -> Bool {
+    private func persistRuntimeSettings(
+        _ runtimeSettings: Settings, preservingCredential: (String) -> Bool = { _ in false }
+    ) -> Bool {
         let previous = Self.credentialValues(in: snapshot)
         let proposed = Self.credentialValues(in: runtimeSettings)
         var written: [(key: String, previous: String?)] = []
@@ -242,7 +322,7 @@ final class IOSSharedSettingsStore {
         // Commit the masked configuration only after every required credential succeeded.
         defaults.set(proposed.json, forKey: fullSettingsJsonKey)
         snapshot = runtimeSettings
-        for key in Set(previous.values.keys).subtracting(proposed.values.keys) {
+        for key in Set(previous.values.keys).subtracting(proposed.values.keys) where !preservingCredential(key) {
             _ = deleteCredential(key)
         }
         credentialPersistenceError = nil

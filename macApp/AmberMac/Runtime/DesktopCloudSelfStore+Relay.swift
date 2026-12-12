@@ -219,6 +219,9 @@ import Foundation
                     return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前尚未连接 Amber 云端，无法获取设备列表。"])
                 }
                 let snapshots = try await client.fetchDeviceCapabilities()
+                guard self.client === client else {
+                    return encodeResult(["ok": false, "error": "connection_changed", "message": "云端连接已变更，请重新获取设备列表。"])
+                }
                 pairedDevicesCapabilities = snapshots
                 let entries: [DesktopDeviceListEntryWithSpecs] = snapshots.map { item in
                     DesktopDeviceListEntryWithSpecs(
@@ -659,6 +662,14 @@ import Foundation
         var title: String
         var workItemIds: [String]
         var cursor: Int64 = 0
+        var result: PendingResult?
+    }
+
+    /// A retry must not depend on the terminal event still being in the server's history.
+    private struct PendingResult: Codable {
+        var body: String
+        var outcome: String?
+        var attachments: [CrossDeviceCardAttachment]
     }
 
     private var pendingDelegationsKey: String {
@@ -667,6 +678,12 @@ import Foundation
 
     private func pendingDelegations(key: String) -> [String: PendingDelegation] {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([String: PendingDelegation].self, from: $0) } ?? [:]
+    }
+
+    func isRetryingDelegation(resultID: String) -> Bool {
+        pendingDelegations(key: pendingDelegationsKey).values.contains {
+            $0.result != nil && "result:\($0.target):\($0.requestId)" == resultID
+        }
     }
 
     private func storeDelegation(_ value: PendingDelegation?, requestId: String, key: String) {
@@ -710,12 +727,18 @@ import Foundation
         delegatedResultsPollInFlight = true
         defer { delegatedResultsPollInFlight = false }
         let key = pendingDelegationsKey
+        let expectedClient = activeCloudClient
         for var pending in pendingDelegations(key: key).values {
+            guard activeCloudClient === expectedClient, !Task.isCancelled else { return }
             let label = pending.target == "mac" ? "Mac" : "云端"
             let detail: String
             let outcome: String?
-            let attachments: [CrossDeviceCardAttachment]
-            if pending.target == "mac" {
+            var attachments: [CrossDeviceCardAttachment]
+            if let result = pending.result {
+                detail = result.body
+                outcome = result.outcome
+                attachments = result.attachments
+            } else if pending.target == "mac" {
                 guard let coordinator = localDialogueCoordinator, let workItemId = pending.workItemIds.first,
                       let event = coordinator.terminalResult(workItemId: workItemId) else { continue }
                 detail = event.text
@@ -748,35 +771,51 @@ import Foundation
             if let messageInserter = activeRemoteAssistantMessageInserter {
                 var images: [DesktopMessageImage] = []
                 var fileLines: [String] = []
-                for att in attachments {
-                    var resolvedPath = att.localPath
+                var awaitingDownload = false
+                for index in attachments.indices {
+                    let att = attachments[index]
+                    var resolvedPath = att.localPath.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
                     if (resolvedPath?.isEmpty ?? true), let relayId = att.relayId, !relayId.isEmpty,
-                       let client = activeCloudClient,
+                       let client = expectedClient,
                        let item = try? await client.getRelayItem(id: relayId) {
+                        guard activeCloudClient === client, !Task.isCancelled else { return }
                         let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
                         if let data, !data.isEmpty {
                             let path = Self.persistCrossDeviceMedia(data: data, mimeType: item.mimeType, preferredName: att.name)
-                            if !path.isEmpty { resolvedPath = path }
+                            if !path.isEmpty {
+                                resolvedPath = path
+                                attachments[index].localPath = path
+                            }
                         }
                     }
                     if att.mimeType.lowercased().hasPrefix("image/"), let path = resolvedPath, !path.isEmpty {
                         images.append(DesktopMessageImage(url: path, name: att.name, title: att.name))
                     } else if let path = resolvedPath, !path.isEmpty {
                         fileLines.append(Self.crossDeviceFileReference(name: att.name, path: path))
+                    } else if att.relayId?.isEmpty == false {
+                        awaitingDownload = true
+                        fileLines.append("📎 \(att.name)（下载失败，将重试）")
                     } else {
-                        fileLines.append("📎 \(att.name)")
+                        fileLines.append("📎 \(att.name)（暂无下载地址）")
                     }
                 }
-                var body = DesktopToolHumanDetailFormatter.remoteAssistantBody(detail, toolName: CrossDeviceToolNames.delegateTo)
+                guard activeCloudClient === expectedClient, !Task.isCancelled else { return }
+                var body = pending.result?.body ?? DesktopToolHumanDetailFormatter.remoteAssistantBody(detail, toolName: CrossDeviceToolNames.delegateTo)
                 if body.isEmpty {
                     body = outcome == nil || outcome == "completed"
                         ? (images.isEmpty && fileLines.isEmpty ? "已在\(label)完成处理。" : "已在\(label)完成处理，附带结果如下。")
                         : "在\(label)执行未能完成。"
                 }
+                let result = PendingResult(body: body, outcome: outcome, attachments: attachments)
                 if !fileLines.isEmpty {
                     body += "\n\n" + fileLines.joined(separator: "\n")
                 }
                 inserted = await messageInserter(resultID, label, body, images, pending.conversationId)
+                if awaitingDownload || (!inserted && !attachments.isEmpty) {
+                    pending.result = result
+                    storeDelegation(pending, requestId: pending.requestId, key: key)
+                    continue
+                }
             } else if let inserter = activeCrossDeviceCardInserter {
                 let summary = detail.isEmpty ? (attachments.isEmpty ? "执行已结束" : "已返回附件") : String(detail.prefix(160))
                 let card = CrossDeviceCard(kind: .result, cardId: resultID,

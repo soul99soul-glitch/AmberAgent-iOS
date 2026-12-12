@@ -1,10 +1,169 @@
 import Foundation
+import os
 @preconcurrency import GatewayCore
 import XCTest
 @testable import AmberMac
 
 @MainActor
 final class DesktopCrossDevicePhase2Tests: XCTestCase {
+
+    func testDeviceListDiscardsResponseAfterUnpair() async throws {
+        let suite = "amber.xdev2.late-devices.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tokens = MemoryCloudTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        let paired = DesktopCloudConnection(gatewayId: "test", name: "Test", addrs: [], port: 1,
+                                            fingerprint: "test", deviceId: "mac")
+        defaults.set(try JSONEncoder().encode(paired), forKey: "desktop.cloudSelf.connection.v1")
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let store = DesktopCloudSelfStore(settings: settings, searchSettings: DesktopSearchSettings(defaults: defaults),
+                                          defaults: defaults, tokens: tokens)
+        let snapshot = DesktopCloudClient.PairedDeviceCapabilitiesSnapshot(deviceId: "stale", deviceName: "Old",
+            platform: "ios", protocol: "1", appVersion: "1", tools: [], consent: [:], live: true, updatedAtMs: 1)
+        let response = try JSONEncoder().encode([snapshot])
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let release = DispatchSemaphore(value: 0)
+        ApprovalStubURLProtocol.setHandler { request in
+            if request.url?.path == "/v1/unpair" { return (200, Data()) }
+            started.withLock { $0 = true }
+            guard release.wait(timeout: .now() + 5) == .success else { return (500, Data()) }
+            return (200, response)
+        }
+        defer { ApprovalStubURLProtocol.setHandler(nil) }
+        store.client = DesktopCloudClient(addrs: ["cloud.invalid"], port: 443, fingerprint: "test", token: "test",
+                                          protocolClasses: [ApprovalStubURLProtocol.self])
+        let query = Task { await store.executeRelayAgentTool(name: CrossDeviceToolNames.deviceList, argumentsJSON: "{}") }
+        let deadline = Date().addingTimeInterval(3)
+        while !started.withLock({ $0 }), Date() < deadline { await Task.yield() }
+        XCTAssertLessThan(Date(), deadline)
+        let unpair = Task { await store.unpair() }
+        while store.activeCloudClient != nil, Date() < deadline { await Task.yield() }
+        XCTAssertNil(store.activeCloudClient)
+        release.signal()
+        let result = await query.value
+        await unpair.value
+        XCTAssertTrue(store.pairedDevicesCapabilities.isEmpty)
+        XCTAssertTrue(result.contains("connection_changed"))
+        XCTAssertFalse(result.contains("stale"))
+    }
+
+    func testDelegatedAttachmentRetryUpdatesSameReplyAfterColdReopen() async throws {
+        let suite = "amber.xdev2.delegation.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+            ApprovalStubURLProtocol.setHandler(nil)
+        }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let storage = DesktopKMPConversationStorage(directory: directory)
+        let original = try await storage.save(DesktopConversation(title: "Original", messages: [.init(role: .user, text: "报告")]))
+        let requestId = UUID().uuidString.lowercased()
+        let resultID = "result:cloud:\(requestId)"
+        let key = "crossDevice.desktopDelegations.local"
+        let pending: [String: Any] = ["requestId": requestId, "target": "cloud", "title": "报告",
+            "workItemIds": ["work"], "conversationId": original.id.uuidString.lowercased(), "cursor": 0]
+        defaults.set(try JSONSerialization.data(withJSONObject: [requestId: pending]), forKey: key)
+        func bind(_ workspace: DesktopWorkspace) -> DesktopCloudSelfStore {
+            let store = DesktopCloudSelfStore(settings: settings, searchSettings: DesktopSearchSettings(defaults: defaults),
+                                              defaults: defaults, tokens: MemoryCloudTokens())
+            store.client = DesktopCloudClient(addrs: ["cloud.invalid"], port: 443, fingerprint: "test", token: "test",
+                                              protocolClasses: [ApprovalStubURLProtocol.self])
+            store.activeRemoteAssistantMessageInserter = { [weak workspace] id, label, text, images, owner in
+                await workspace?.persistRemoteAssistantReply(resultID: id, sourceLabel: label, text: text,
+                    images: images, conversationIdHex: owner) ?? false
+            }
+            workspace.cloudSelf = store
+            return store
+        }
+        let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: DesktopKMPProvider(),
+                                         initialConversations: [original])
+        let first = bind(workspace)
+        let page = DesktopCloudDialoguePage(items: [.init(id: "e", kind: "task_result", text: "结果正文", seq: 1,
+            attachments: [.init(relayId: "report", mimeType: "text/plain", filename: "report.txt", byteSize: 4)],
+            workItemId: "work", outcome: "completed")], nextCursor: 1)
+        let event = try JSONEncoder().encode(page)
+        ApprovalStubURLProtocol.setHandler { request in
+            request.url?.path == "/v2/dialogue/events" ? (200, event) : (503, Data())
+        }
+        await first.pollDelegatedResults()
+        let partial = try XCTUnwrap(workspace.selectedConversation?.messages.last)
+        XCTAssertEqual(partial.remoteResultID, resultID)
+        XCTAssertTrue(partial.text.contains("结果正文") && partial.text.contains("将重试"))
+        XCTAssertTrue(first.isRetryingDelegation(resultID: resultID))
+        var grown = try XCTUnwrap(workspace.selectedConversation)
+        grown.messages += (0..<100).map { .init(role: $0.isMultiple(of: 2) ? .user : .assistant, text: "row \($0)") }
+        _ = try await storage.save(grown)
+        let reopened = DesktopWorkspace(settings: settings, storage: storage, provider: DesktopKMPProvider())
+        await reopened.waitUntilLoaded()
+        XCTAssertFalse(reopened.selectedConversation?.messages.contains { $0.id == partial.id } == true)
+        let retry = bind(reopened)
+        let item = RelayItemFull(metadata: .init(id: "report", kind: "file", sourceDeviceId: "cloud",
+            sourceDeviceName: "Cloud", sourcePlatform: "linux", mimeType: "text/plain", filename: "report.txt",
+            byteSize: 4, createdAtMs: 1, expiresAtMs: 9_999_999_999_000), text: "done", dataBase64: nil)
+        let file = try JSONEncoder().encode(item)
+        // Only the relay remains available, the original terminal event is no longer retrievable.
+        ApprovalStubURLProtocol.setHandler { request in
+            request.url?.path == "/v2/relay/items/report" ? (200, file) : (404, Data())
+        }
+        await retry.pollDelegatedResults()
+        let full = try await storage.load(original.id)
+        let replies = try XCTUnwrap(full?.messages.filter { $0.remoteResultID == resultID })
+        XCTAssertEqual(replies.map(\.id), [partial.id])
+        let body = try XCTUnwrap(replies.first?.text)
+        XCTAssertTrue(body.contains("结果正文"))
+        XCTAssertFalse(body.contains("将重试"))
+        let urlString = try XCTUnwrap(body.components(separatedBy: "(<").last?.components(separatedBy: ">)").first)
+        let local = try XCTUnwrap(URL(string: urlString))
+        guard local.isFileURL, local.lastPathComponent == "report.txt" else { return XCTFail("Expected a local file link") }
+        defer { try? FileManager.default.removeItem(at: local.deletingLastPathComponent()) }
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "done")
+        let remaining = try JSONSerialization.jsonObject(with: XCTUnwrap(defaults.data(forKey: key))) as? [String: Any]
+        XCTAssertEqual(remaining?.count, 0)
+    }
+
+    func testOfflineUnpairClearsActiveAuthorizationAndRetriesFailedKeychainRemovalAfterRelaunch() async throws {
+        let suite = "amber.xdev2.unpair.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tokens = MemoryCloudTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        tokens.rejectDelete = true
+        // No addresses forces the real client down its unreachable path without opening a connection.
+        let connection = DesktopCloudConnection(gatewayId: "cloud", name: "Test", addrs: [], port: 1,
+                                                fingerprint: "test", deviceId: "mac")
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        func makeStore() -> DesktopCloudSelfStore {
+            DesktopCloudSelfStore(settings: settings, searchSettings: DesktopSearchSettings(defaults: defaults),
+                                  defaults: defaults, tokens: tokens)
+        }
+        let store = makeStore()
+        XCTAssertNotNil(store.activeCloudToken)
+        await store.unpair()
+        XCTAssertNil(store.connection)
+        XCTAssertNil(store.activeCloudClient)
+        XCTAssertNil(store.activeCloudToken)
+        XCTAssertNil(store.dialogueSession)
+        XCTAssertNil(defaults.data(forKey: "desktop.cloudSelf.connection.v1"))
+        XCTAssertNotNil(tokens.load(key: "cloudSelf.deviceToken"))
+        XCTAssertTrue(store.credentialCleanupError?.contains("钥匙串") == true)
+        XCTAssertTrue(store.notice?.text.contains("云端") == true)
+
+        let reopened = makeStore()
+        XCTAssertNil(reopened.connection)
+        XCTAssertNil(reopened.activeCloudToken)
+        reopened.retryCredentialCleanup()
+        XCTAssertNotNil(reopened.credentialCleanupError)
+        tokens.rejectDelete = false
+        reopened.retryCredentialCleanup()
+        XCTAssertNil(tokens.load(key: "cloudSelf.deviceToken"))
+        XCTAssertNil(reopened.credentialCleanupError)
+        XCTAssertNil(makeStore().credentialCleanupError)
+    }
 
     func testScreenRelayEventsAndHistoricalProjectionKeepOnlyTheScreenshot() async throws {
         let suite = "amber.screen-relay.\(UUID())"
@@ -1359,9 +1518,14 @@ private final class ApprovalStubURLProtocol: URLProtocol, @unchecked Sendable {
 
 private final class MemoryCloudTokens: DesktopCloudTokenStore, @unchecked Sendable {
     private var values: [String: String] = [:]
+    var rejectDelete = false
     func load(key: String) -> String? { values[key] }
     @discardableResult func store(key: String, value: String) -> Bool { values[key] = value; return true }
-    @discardableResult func delete(key: String) -> Bool { values.removeValue(forKey: key); return true }
+    @discardableResult func delete(key: String) -> Bool {
+        guard !rejectDelete else { return false }
+        values.removeValue(forKey: key)
+        return true
+    }
 }
 
 @MainActor

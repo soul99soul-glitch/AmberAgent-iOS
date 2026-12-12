@@ -208,6 +208,7 @@ sealed interface ProactiveTriggerSignal {
     data class ProactiveInsightSignal(
         override val signalId: String,
         val insightTopicHash: String,
+        val heartbeatConfigVersion: Long,
         val title: String,
         val body: String,
         val insightCategory: String, // "unclosed_followup" | "cross_source" | "external_delta" | "timely_care"

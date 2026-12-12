@@ -12,13 +12,23 @@ extension ChatViewModel {
         return await persistMessages(state: state)
     }
 
-    func persistMessages(state: ChatConversationRunState, appending: [UIMessage] = []) async -> Bool {
+    func persistMessages(state: ChatConversationRunState, appending: [UIMessage] = [],
+                         taskSlot: ChatAsyncTaskSlot? = nil) async -> Bool {
         guard let store = conversationStore else { return true }
         let targetConversationId = state.conversationId
+        let pending = state.pendingAssistantRegeneration
+        let output: [UIMessage]?
+        if let taskSlot, taskSlot.slotId == pending?.slotId {
+            let keepalives = Set(taskSlot.keepaliveMessages.map(\.id))
+            output = taskSlot.generatedMessages.filter { !keepalives.contains($0.id) }
+        } else {
+            output = nil
+        }
         return await persistMessagesSnapshot(
             state.messages,
             targetConversationId: targetConversationId,
-            pendingRegeneration: state.pendingAssistantRegeneration,
+            pendingRegeneration: pending,
+            regenerationOutput: output,
             store: store,
             writeBaseline: targetConversationId.map { store.writeBaseline(for: $0) },
             state: state, usesLiveMessages: true, appending: appending
@@ -46,6 +56,7 @@ extension ChatViewModel {
         _ snapshot: [UIMessage],
         targetConversationId: KotlinUuid?,
         pendingRegeneration: PendingAssistantRegeneration?,
+        regenerationOutput: [UIMessage]? = nil,
         store: IOSConversationStore?,
         writeBaseline: IOSConversationWriteBaseline?,
         state: ChatConversationRunState? = nil,
@@ -73,9 +84,14 @@ extension ChatViewModel {
                 baseline = writeBaseline
             }
             let beforeWrite = targetConversationId.flatMap { store?.writeBaseline(for: $0) }
+            let pending = usesLiveMessages ? owner.pendingAssistantRegeneration : pendingRegeneration
+            let regenerationSlot = pending.flatMap {
+                self.runRegistry.run(for: $0.conversationId)?.slot(forRunId: $0.slotId)
+            }
             let saved = await ChatConversationPersistence.commit(
                 persistable, targetConversationId: targetConversationId,
-                pendingRegeneration: pendingRegeneration, store: store,
+                pendingRegeneration: pending, regenerationOutput: regenerationOutput,
+                regenerationSlot: regenerationSlot, store: store,
                 writeBaseline: baseline, state: owner,
                 isCurrentConversation: { self.isCurrentConversation($0) },
                 onBranchApplied: { self.bumpMessageRevision(reason: .branchChange) }

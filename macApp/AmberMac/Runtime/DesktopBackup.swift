@@ -39,6 +39,7 @@ struct DesktopBackupPayload: Codable, Sendable {
         var insights: Data?
         var files: [File] = []
         var pins: [DesktopPinnedSnippet]?
+        var interactions: DesktopMessageInteractions?
     }
     var version = 1
     var createdAt = Date()
@@ -48,6 +49,30 @@ struct DesktopBackupPayload: Codable, Sendable {
     var memories: [DesktopMemoryRecord] = []
     var knowledgeFiles: [File] = []
     var preferences: Preferences?
+}
+
+private extension DesktopMessageInteractionMetadata {
+    func remappingLocalReferences(_ mapping: [UUID: UUID]) -> Self {
+        var copy = self
+        func remap(_ ref: DesktopMessageOriginRef) -> DesktopMessageOriginRef {
+            guard ref.isLocalLedger, let old = UUID(uuidString: ref.conversationId),
+                  let new = mapping[old]?.uuidString.lowercased() else { return ref }
+            return DesktopMessageOriginRef(conversationId: new, originLedgerId: "local:\(new)", eventId: ref.eventId)
+        }
+        copy.originRef = originRef.map(remap)
+        if let replyTo {
+            let target = remap(replyTo.originRef)
+            copy.replyTo?.conversationId = target.conversationId
+            copy.replyTo?.originLedgerId = target.originLedgerId
+        }
+        for (actor, reaction) in reactions where reaction.sourceLedgerId.hasPrefix("local:") {
+            if let old = UUID(uuidString: String(reaction.sourceLedgerId.dropFirst(6))),
+               let new = mapping[old] {
+                copy.reactions[actor]?.sourceLedgerId = "local:\(new.uuidString.lowercased())"
+            }
+        }
+        return copy
+    }
 }
 
 // The Mac payload has its own schema. The KDF and AES-GCM parameters match IOSSyncBackup.
@@ -241,12 +266,14 @@ struct DesktopBackupRestoreResult: Sendable {
             }
             var attachments: [DesktopBackupPayload.File] = []
             // A folder the user opened holds their own files: it is not Amber's to copy into a backup.
-            for entry in files.isExternal(id) ? [] : try await files.list(conversationID: id) {
+            for entry in files.isExternal(id) ? [] : try await files.backupFiles(conversationID: id) {
                 attachments.append(.init(path: entry.id, data: try await files.read(conversationID: id, path: entry.id)))
             }
+            let interactions = try await storage.backupInteractions(for: conversation)
             value.conversations.append(.init(id: id, document: document,
                 insights: try await insights.backupRecord(id), files: attachments,
-                pins: artifactShelf.pins(for: id).isEmpty ? nil : artifactShelf.pins(for: id)))
+                pins: artifactShelf.pins(for: id).isEmpty ? nil : artifactShelf.pins(for: id),
+                interactions: interactions.isEmpty ? nil : interactions))
         }
         let directory = knowledge.directory
         value.knowledgeFiles = try await Task.detached { try DesktopBackup.readFiles(in: directory) }.value
@@ -289,7 +316,8 @@ struct DesktopBackupRestoreResult: Sendable {
                 let conversation = try await storage.remapMemoryCitations(proposed, mapping: restoredMemories.mapping)
                 try Task.checkCancellation()
                 attemptedIDs.append(conversation.id)
-                saved.append(try await storage.save(conversation))
+                let interactions = (entry.interactions ?? [:]).mapValues { $0.remappingLocalReferences(mapping) }
+                saved.append(try await storage.saveRestored(conversation, interactions: interactions))
                 for file in entry.files { _ = try await files.write(conversationID: conversation.id, path: file.path, data: file.data) }
                 if let record = entry.insights { try await insights.restoreRecord(record, for: conversation.id) }
                 try artifactShelf.restore(entry.pins ?? [], for: conversation.id)

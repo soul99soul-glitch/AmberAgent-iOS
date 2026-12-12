@@ -5,6 +5,23 @@ import OSLog
 import SwiftUI
 @preconcurrency import Shared
 
+private enum RecoveryConversation {
+    case available(KotlinUuid)
+    case deleted
+    case unavailable
+
+    @MainActor
+    static func lookup(_ rawID: String, in store: IOSConversationStore) async -> Self {
+        // Hidden child threads have durable IDs but no visible summary. Only a
+        // successful negative lookup may retire their unfinished transactions.
+        let epoch = store.importEpoch
+        guard let id = KotlinUuid.companion.parseOrNull(uuidString: rawID),
+              let exists = try? await store.conversationExistsOrThrow(id: id),
+              store.acceptsImportEpoch(epoch) else { return .unavailable }
+        return exists ? .available(id) : .deleted
+    }
+}
+
 extension ChatViewModel {
 
     /// 从 store 的 currentConversation 灌入 messages（切换会话 / App 启动时调用）。
@@ -64,7 +81,8 @@ extension ChatViewModel {
                 let queueIO = inboxIO
                 steerQueueLoadTask = Task { @MainActor [weak self] in
                     let loaded = await queueIO.loadQueueOffMain(conversationId: conversationId)
-                    guard let self, state.steerQueueRevision == revision else { return }
+                    guard let self, state.steerQueueRevision == revision,
+                          self.runRegistry.existingRun(for: state.conversationId)?.state === state else { return }
                     state.steerQueue = loaded
                     state.steerQueueLoaded = true
                     self.recoverQueuedFollowups(state: state)
@@ -181,9 +199,11 @@ extension ChatViewModel {
         var didUpdateCurrentConversation = false
 
         for descriptor in descriptors {
-            guard let conversationId = conversationStore.summaries.first(where: {
-                $0.id.toHexDashString() == descriptor.conversationId
-            })?.id else {
+            let conversationId: KotlinUuid
+            switch await RecoveryConversation.lookup(descriptor.conversationId, in: conversationStore) {
+            case .unavailable: continue
+            case .available(let id): conversationId = id
+            case .deleted:
                 await IOSRunRecovery.completePendingApprovalRecovery(
                     runId: descriptor.runId,
                     runStore: runStore
@@ -343,10 +363,11 @@ extension ChatViewModel {
         var discoveredUnknowns: [IOSToolOutcomeUnknownDescriptor] = []
 
         for pair in pairs {
-            guard let conversationId = conversationStore.summaries.first(where: {
-                $0.id.toHexDashString() == pair.conversationId
-            })?.id else {
-                print("[AmberChat] W3 recovery: conversation \(pair.conversationId) for run \(pair.runId) not found, skipping (may have been deleted).")
+            let conversationId: KotlinUuid
+            switch await RecoveryConversation.lookup(pair.conversationId, in: conversationStore) {
+            case .unavailable: continue
+            case .available(let id): conversationId = id
+            case .deleted:
                 // A deleted conversation has no pending tool node left to replay.
                 result.reconciledRunIds.insert(pair.runId)
                 continue
@@ -440,9 +461,9 @@ extension ChatViewModel {
                   $0.toolCallId == descriptor.toolCallId &&
                   ($0.state == .outcomeUnknown || ($0.state == .reconciled && $0.outcome == resolution.ledgerOutcome))
               }) else { return }
-        guard let conversationId = conversationStore.summaries.first(where: {
-                  $0.id.toHexDashString() == descriptor.conversationId
-              })?.id,
+        guard case .available(let conversationId) = await RecoveryConversation.lookup(
+                  descriptor.conversationId, in: conversationStore
+              ),
               let storedMessages = await conversationStore.messages(for: conversationId) else { return }
         let reconciledMessages = IOSToolCallRecoveryApplier.applyOutcomeUnknownReconciliation(
             toolCallId: descriptor.toolCallId,

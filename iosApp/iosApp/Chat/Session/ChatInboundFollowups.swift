@@ -112,6 +112,20 @@ extension ChatViewModel {
         return true
     }
 
+    func removeDeletedFollowups(_ messageIDs: Set<String>, from state: ChatConversationRunState) {
+        // A reload may be reading the old sidecar. Assigning the pruned queue
+        // advances its revision so that late result cannot restore these entries.
+        if !state.steerQueueLoaded {
+            state.steerQueue = inboxIO.loadQueue(conversationId: state.conversationId)
+                .filter { !messageIDs.contains($0.messageId) }
+            state.steerQueueLoaded = true
+            recoverQueuedFollowups(state: state)
+        } else if state.steerQueue.contains(where: { messageIDs.contains($0.messageId) }) {
+            state.steerQueue.removeAll { messageIDs.contains($0.messageId) }
+            inboxIO.persistQueue(state.steerQueue, for: state.conversationId)
+        }
+    }
+
     func recoverQueuedFollowups(state: ChatConversationRunState) {
         let run = runRegistry.current(for: state.conversationId)
         state.steerQueue.removeAll { entry in

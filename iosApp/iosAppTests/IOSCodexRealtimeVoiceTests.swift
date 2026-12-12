@@ -911,6 +911,60 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertEqual(vm.messages.filter(ChatMessageProjector.isVisibleInTimeline).map { $0.toText() }.first, "【主脑权威回复】下午三点有产品评审会。")
     }
 
+    func testCodexManualInterruptMutesUntilAssistantTurnDoneWithoutCancellingWork() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let socket = FakeWebSocketConnection()
+        let peer = StubRealtimePeerEngine(failFirstDirectFalse: false)
+        let executor = ControlledDelegationExecutor()
+        let response = HTTPURLResponse(
+            url: CodexRealtimeWireProtocol.makeCreateCallURL(), statusCode: 201, httpVersion: nil,
+            headerFields: ["Location": "https://chatgpt.com/backend-api/codex/realtime/calls/rtc_interrupt_1"]
+        )!
+        let signaling = CodexRealtimeSignalingClient(
+            credentialProvider: StubCredentialProvider(result: .success(
+                CodexRealtimeCredentials(accessToken: "test", accountId: "acct", providerId: "codex-1")
+            )),
+            httpTransport: StubHTTPTransport(responses: [(Data("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".utf8), response)]),
+            webSocketConnector: ScriptedWebSocketConnector(outcomes: [.success(socket)])
+        )
+        let transport = CodexRealtimeVoiceTransport(
+            signalingClient: signaling, peerEngine: peer, delegationExecutor: executor, instructions: "Amber"
+        )
+        let session = VoiceCallSession(
+            permissionChecker: StubRealtimePermissionChecker(granted: true),
+            transportFactory: { transport }, postCallDigestEnabled: false
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        for delegated in [false, true] {
+            let id = delegated ? "second" : "first"
+            if delegated {
+                socket.pushIncoming(#"{"type":"delegation.created","item":{"id":"d1","type":"delegation","target":"client","content":[{"type":"input_text","text":"查日程"}]}}"#)
+                try await waitUntil { executor.isWaiting }
+            }
+            session.setRemoteVolume(0.7)
+            socket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"\#(id)","text":"开始"}}"#)
+            try await waitUntil { session.liveAgentCaption == "开始" }
+            session.interruptAndListen()
+            XCTAssertEqual(peer.remoteVolume, 0)
+            session.setRemoteVolume(0.4)
+            socket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"\#(id)","text":"后半段"}}"#)
+            socket.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"user","text":"继续"}}"#)
+            try await waitUntil { session.liveUserTranscript == "继续" }
+            XCTAssertEqual(peer.remoteVolume, 0)
+            XCTAssertEqual(session.liveAgentCaption, "")
+            socket.pushIncoming(#"{"type":"turn.done","turn":{"id":"\#(id)","role":"assistant","transcript":"开始后半段"}}"#)
+            try await waitUntil { peer.remoteVolume == 0.4 }
+            XCTAssertEqual(executor.isWaiting, delegated)
+        }
+        XCTAssertFalse(vm.messages.contains { $0.toText().contains("后半段") })
+        executor.complete(with: .init(text: "已查到"))
+        try await waitUntil { !transport.hasActiveDelegation }
+        socket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"final","text":"下一轮"}}"#)
+        try await waitUntil { session.liveAgentCaption == "下一轮" && session.phase == .speaking }
+    }
+
     func testLocalDelegationKeepsItsRunOnBackgroundAndIgnoresAnotherReply() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

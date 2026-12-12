@@ -1,5 +1,7 @@
 package app.amber.cloud
 
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import androidx.sqlite.execSQL
 import app.amber.ai.ui.UIMessage
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.gateway.AgentCentricApi
@@ -513,6 +515,41 @@ class CloudProactiveCombo1Test {
         } finally {
             closeKernel(kernel)
         }
+    }
+
+    @Test
+    fun failedWebhookWriteCanRetryTheSameSignedDeliveryExactlyOnce() = testApplication {
+        val dir = Files.createTempDirectory("webhook-retry").toFile()
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ ->
+            UIMessage.assistant("""{"noteworthy":true,"urgency":5,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"检查构建"}""")
+        }, masterSecretOverride = "webhook-retry-secret")
+        try {
+            application { configureCloudGateway(kernel.gatewayState, agentApi = AgentCentricApi(kernel)) }
+            kernel.proactiveEngine.restraintGate.updateConfig(quietHoursEnabled = false, dailyMaxPushes = 1)
+            val hook = kernel.proactiveWebhookStore.create("构建")
+            val body = """{"event":"build_failed"}"""
+            val signature = ProactiveWebhookStore.computeHmacSha256Hex(hook.secret, body.toByteArray())
+            suspend fun send() = client.post(hook.inboundPath) {
+                header("X-Amber-Signature", "sha256=$signature")
+                header("X-Amber-Delivery", "delivery-1")
+                setBody(body)
+            }
+            val store = kernel.orchestrationStore
+            BundledSQLiteDriver().open(store.dbFile.absolutePath).use { db ->
+                db.execSQL("""CREATE TRIGGER fail_webhook BEFORE INSERT ON dialogue_events
+                    WHEN NEW.id LIKE 'proactive:%' BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
+                val failed = send()
+                assertEquals(503, failed.status.value, failed.bodyAsText())
+                assertTrue(failed.bodyAsText().contains("delivery_write_failed"))
+                assertEquals(0, kernel.proactiveWebhookStore.get(hook.webhook.id)?.triggerCount)
+                assertTrue(store.dialogue.page(0, 100).items.none { it.id.startsWith("proactive:") })
+                db.execSQL("DROP TRIGGER fail_webhook")
+            }
+            assertEquals("pushed", json.parseToJsonElement(send().bodyAsText()).jsonObject["outcome"]?.jsonPrimitive?.content)
+            assertEquals("duplicate", json.parseToJsonElement(send().bodyAsText()).jsonObject["outcome"]?.jsonPrimitive?.content)
+            assertEquals(1, kernel.proactiveWebhookStore.get(hook.webhook.id)?.triggerCount)
+            assertEquals(1, store.dialogue.page(0, 100).items.count { it.id.startsWith("proactive:") })
+        } finally { closeKernel(kernel); dir.deleteRecursively() }
     }
 
     @Test

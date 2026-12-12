@@ -47,7 +47,7 @@ class AgentRouterCoordinator(
         return RouterDecision(dispatch = listOf(WorkItemSubmissionSpec(
             taskKey = "agent:" + OrchestrationHash.sha256Hex(humanEvents.joinToString { it.eventId }).take(24),
             title = "${profile.name}处理请求", brief = prompt,
-            targetNode = ExecutionTargetNode.CloudSubagent(profile.instructions, profile.modelPreference),
+            targetNode = ExecutionTargetNode.CloudSubagent(rolePrompt = "", modelInstanceId = profile.modelPreference),
             subscribedThreadKeys = humanEvents.mapNotNull { it.threadId }.distinct(), agentId = profile.id,
         )))
     }

@@ -1653,6 +1653,183 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         )
     }
 
+    func testUnsupportedMediaCannotReplaceBranchOnEditOrRegeneration() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await store.bootstrap()
+        let defaults = makeDefaults()
+        let model = makeViewModel(defaults: defaults, sharedSettings: makeSharedSettings(defaults: defaults), store: store)
+        model.kernelTextProviderOverrideForTesting = ScriptedAsyncLoopProvider()
+        let video = ChatViewModel.PendingChatMedia(
+            kind: .video, fileURL: directory.appendingPathComponent("clip.mp4"), mimeType: "video/mp4",
+            fileName: "clip.mp4", fileSizeBytes: 3, durationSeconds: nil, thumbnailURL: nil, previewData: nil
+        )
+        try Data([1, 2, 3]).write(to: video.fileURL)
+        let user = model.makeUserMessage(prompt: "TASK_A", images: [], media: [video])
+        let original = [user, UIMessage.companion.assistant(prompt: "原回答"), UIMessage.companion.user(prompt: "后续")]
+        await store.saveCurrent(messages: original)
+        model.reloadFromStore()
+        let conversation = try XCTUnwrap(store.currentConversation)
+        for index in [0, 1] {
+            let started = await model.regenerateImmediately(atMessageIndex: index, conversation: conversation, state: model.currentRun.state)
+            XCTAssertFalse(started)
+            XCTAssertEqual(store.currentMessages.map(\.id), original.map(\.id))
+            XCTAssertTrue(store.lastUserVisibleError?.message.contains("视频") == true)
+            store.clearUserVisibleError()
+            if started { model.cancelGeneration(); return }
+        }
+        model.editMessage(messageId: ChatMessageProjector.messageId(for: user), newText: "修改") {
+            XCTFail("被拦截的编辑不能清空草稿")
+        }
+        XCTAssertTrue(store.lastUserVisibleError?.message.contains("视频") == true)
+        XCTAssertEqual(store.currentMessages.map(\.id), original.map(\.id))
+        XCTAssertNil(model.pendingAssistantRegeneration)
+    }
+
+    func testHistoricalEditWaitsForGenerationAndKeepsDraftUntilSaved() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await store.bootstrap()
+        let original = UIMessage.companion.user(prompt: "原问题")
+        let originalID = ChatMessageProjector.messageId(for: original)
+        await store.saveCurrent(messages: [original, UIMessage.companion.assistant(prompt: "原回答")])
+        let defaults = makeDefaults()
+        let model = makeViewModel(defaults: defaults, sharedSettings: makeSharedSettings(defaults: defaults), store: store)
+        let provider = ScriptedAsyncLoopProvider(gatedLabels: ["A"])
+        defer { provider.release("A") }
+        model.kernelTextProviderOverrideForTesting = provider
+        model.reloadFromStore()
+
+        XCTAssertEqual(model.editableMessageIndex(for: originalID), 0)
+        let replacement = "TASK_B 修改后的问题"
+        var draft: ChatMessageEditDraft? = .init(messageId: originalID, text: replacement)
+        model.inputText = "TASK_A 尚未回复"
+        XCTAssertTrue(model.sendMessage())
+        let waiting = await waitForCondition { provider.hasStarted("A") }
+        XCTAssertTrue(waiting)
+
+        // A fresh edit request and an already open editor both use conversation-wide state.
+        XCTAssertNil(model.editableMessageIndex(for: originalID))
+        XCTAssertTrue(store.lastUserVisibleError?.message.contains("当前回复结束") == true)
+        store.clearUserVisibleError()
+        model.editMessage(messageId: originalID, newText: replacement) { draft = nil }
+        XCTAssertTrue(store.lastUserVisibleError?.message.contains("当前回复结束") == true)
+        XCTAssertEqual(draft?.text, replacement)
+        XCTAssertEqual(store.currentMessages.first?.id, original.id)
+        XCTAssertFalse(provider.hasStarted("B"))
+
+        store.clearUserVisibleError()
+        provider.release("A")
+        let finished = await waitForCondition { !model.isGenerationActive }
+        XCTAssertTrue(finished)
+        let retained = try XCTUnwrap(draft)
+        model.editMessage(messageId: retained.messageId, newText: retained.text) {
+            XCTAssertEqual(store.currentMessages.first?.toText(), replacement)
+            draft = nil
+        }
+        let resubmitted = await waitForCondition { provider.hasStarted("B") && !model.isGenerationActive }
+        XCTAssertTrue(resubmitted)
+        XCTAssertNil(draft)
+        XCTAssertEqual(store.currentConversation?.messageNodes.first?.messages.map { $0.toText() }, ["原问题", replacement])
+    }
+
+    func testRegenerationRelocatesLastNodeAfterPagingBeforeFirstToken() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await store.bootstrap()
+        let id = try XCTUnwrap(store.currentConversation?.id)
+        var original = (0..<199).map { UIMessage.companion.user(prompt: "TASK_A \($0)") }
+        original.append(UIMessage.companion.assistant(prompt: "original"))
+        await store.saveCurrent(messages: original)
+        let originalNodeIds = store.currentConversation?.messageNodes.map(\.id)
+        await store.selectConversation(id: id)
+        let tail = try XCTUnwrap(store.currentConversation)
+        XCTAssertEqual(tail.messageNodes.count, 80)
+        let defaults = makeDefaults()
+        let model = makeViewModel(defaults: defaults, sharedSettings: makeSharedSettings(defaults: defaults), store: store)
+        let provider = ScriptedAsyncLoopProvider(gatedLabels: ["A"])
+        defer { provider.release("A") }
+        model.kernelTextProviderOverrideForTesting = provider
+        model.reloadFromStore()
+        let started = await model.regenerateImmediately(atMessageIndex: 79, conversation: tail, state: model.currentRun.state)
+        XCTAssertTrue(started)
+        let waiting = await waitForCondition { provider.hasStarted("A") }
+        XCTAssertTrue(waiting)
+        let prepended = await model.loadOlderPage()
+        XCTAssertEqual(prepended, 60)
+        provider.release("A")
+        let finished = await waitForCondition { !model.isGenerationActive && model.pendingAssistantRegeneration == nil }
+        XCTAssertTrue(finished)
+        let stored = try await store.storage.loadConversation(id: id)
+        XCTAssertEqual(stored?.messageNodes.map(\.id), originalNodeIds)
+        XCTAssertEqual(stored?.messageNodes.compactMap { $0.messages.first?.id }, original.map(\.id))
+        XCTAssertEqual(stored?.messageNodes.last?.messages.map { $0.toText() }, ["original", "A final reply"])
+    }
+
+    func testCancellingBeforeRegenerationOutputRestoresBranchAndRecordsCancellation() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await store.bootstrap()
+        let original = [UIMessage.companion.user(prompt: "TASK_A"), UIMessage.companion.assistant(prompt: "original")]
+        await store.saveCurrent(messages: original)
+        let conversation = try XCTUnwrap(store.currentConversation)
+        let defaults = makeDefaults()
+        let model = makeViewModel(defaults: defaults, sharedSettings: makeSharedSettings(defaults: defaults), store: store)
+        let provider = ScriptedAsyncLoopProvider(gatedLabels: ["A"])
+        defer { provider.release("A") }
+        model.kernelTextProviderOverrideForTesting = provider
+        model.reloadFromStore()
+        let started = await model.regenerateImmediately(atMessageIndex: 1, conversation: conversation, state: model.currentRun.state)
+        XCTAssertTrue(started)
+        let waiting = await waitForCondition { provider.hasStarted("A") }
+        XCTAssertTrue(waiting)
+        let runID = try XCTUnwrap(model.activeTaskRunIdsForCurrentConversation.first)
+        model.cancelGeneration()
+        let finished = await waitForCondition { !model.isGenerationActive && model.pendingAssistantRegeneration == nil }
+        XCTAssertTrue(finished)
+        let terminal = try await model.runStore.snapshot(runId: runID)
+        XCTAssertEqual(terminal?.status, .cancelled)
+        XCTAssertEqual(model.messages.map(\.id), original.map(\.id))
+        XCTAssertEqual(store.currentMessages.map(\.id), original.map(\.id))
+    }
+
+    func testStoppingRegenerationPreservesOriginalBranchAndIndependentAnswer() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await store.bootstrap()
+        let original = [
+            UIMessage.companion.user(prompt: "TASK_A"), UIMessage.companion.assistant(prompt: "original"),
+            UIMessage.companion.user(prompt: "follow up"), UIMessage.companion.assistant(prompt: "later")
+        ]
+        await store.saveCurrent(messages: original)
+        let conversation = try XCTUnwrap(store.currentConversation)
+        let defaults = makeDefaults()
+        let model = makeViewModel(defaults: defaults, sharedSettings: makeSharedSettings(defaults: defaults), store: store)
+        let provider = ScriptedAsyncLoopProvider(gatedLabels: ["A"])
+        defer { provider.release("A") }
+        model.kernelTextProviderOverrideForTesting = provider
+        model.reloadFromStore()
+        let started = await model.regenerateImmediately(atMessageIndex: 1, conversation: conversation, state: model.currentRun.state)
+        XCTAssertTrue(started)
+        let waiting = await waitForCondition { provider.hasStarted("A") }
+        XCTAssertTrue(waiting)
+        model.inputText = "独立问题：TASK_B"
+        XCTAssertTrue(model.sendMessage())
+        let independentDone = await waitForCondition {
+            model.activeTaskRunIdsForCurrentConversation.count == 1 && store.currentMessages.last?.toText() == "B final reply"
+        }
+        XCTAssertTrue(independentDone)
+        XCTAssertNotNil(model.pendingAssistantRegeneration)
+        model.inputText = "停一下"
+        XCTAssertTrue(model.sendMessage())
+        let finished = await waitForCondition { !model.isGenerationActive && model.pendingAssistantRegeneration == nil }
+        XCTAssertTrue(finished)
+        let stored = try await store.storage.loadConversation(id: conversation.id)
+        XCTAssertEqual(stored?.currentMessages.prefix(4).map(\.id), original.map(\.id))
+        XCTAssertEqual(stored?.messageNodes[1].messages.count, 1)
+        XCTAssertEqual(stored?.currentMessages.suffix(3).map { $0.toText() }, ["B final reply", "停一下", "已停止当前任务。"])
+    }
+
     func testQueuedTaskExcludesPlaceholderFromDiskSurvivesSwitchAndPreservesAssistantRegenerateVariant() async throws {
         let (store, directory) = try makeStore()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1757,6 +1934,21 @@ final class ChatAsyncReActLoopTests: XCTestCase {
             "queued assistant regeneration must retain pendingAssistantRegeneration until completion"
         )
 
+        viewModel.cancelGeneration()
+        XCTAssertNil(viewModel.pendingAssistantRegeneration)
+        XCTAssertEqual(viewModel.messages.map(\.id), convCSnapshot.currentMessages.map(\.id))
+        viewModel.inputText = "TASK_C after cancel"
+        XCTAssertTrue(viewModel.sendMessage())
+        let nextSaved = await waitForCondition { store.currentMessages.last?.toText() == "TASK_C after cancel" }
+        XCTAssertTrue(nextSaved)
+        viewModel.cancelGeneration()
+        let reloaded = try await store.storage.loadConversation(id: convC)
+        XCTAssertEqual(reloaded?.currentMessages.prefix(2).map(\.id), convCSnapshot.currentMessages.map(\.id))
+        XCTAssertEqual(reloaded?.messageNodes[1].messages.map(\.id), convCSnapshot.messageNodes[1].messages.map(\.id))
+        let queuedAgain = await viewModel.regenerateImmediately(
+            atMessageIndex: 1, conversation: try XCTUnwrap(store.currentConversation), state: viewModel.currentRun.state
+        )
+        XCTAssertTrue(queuedAgain)
         provider.release("A")
         let regenFinished = await waitForCondition {
             !viewModel.isLoading && store.variantInfo(forMessageIndex: 1)?.variantCount == 2

@@ -1422,6 +1422,8 @@ final class ChatViewModel {
             prependedCount: prependedCount
         )
         messageUpdateSignal = signal
+        artifactUpdateWasRunning = false
+        artifactUpdateSignal = signal
         let state = currentRun.state
         if timelineUpdates.publish(signal, messages: state.untrackedMessages, sourceState: state) {
             timelineStructuralSignal = signal

@@ -63,8 +63,8 @@ enum DesktopCompactChain {
     /// What a new checkpoint has to read: the previous handoff plus only the turns it did not cover yet.
     static func nextInput(messages: [DesktopMessage], previous: DesktopCompactCheckpoint?) -> (handoff: String?, segment: [DesktopMessage]) {
         guard let previous else { return (nil, messages) }
-        let start = min(previous.coveredMessageIDs.count, messages.count)
-        return (previous.handoff, Array(messages[start...]))
+        let covered = Set(previous.coveredMessageIDs)
+        return (previous.handoff, messages.filter { !covered.contains($0.id) })
     }
 
     /// The request-side projection of a checkpoint. It travels as a user turn: the Claude path flattens every

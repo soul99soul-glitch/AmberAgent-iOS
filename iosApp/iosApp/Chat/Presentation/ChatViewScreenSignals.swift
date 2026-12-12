@@ -9,13 +9,18 @@ private struct UncheckedArtifactSendableBox<Value>: @unchecked Sendable {
     init(_ value: Value) { self.value = value }
 }
 
-@MainActor
+@MainActor @Observable
 final class ChatArtifactIndexTaskController {
-    private var activeTask: Task<Void, Never>?
-    private var generation: UInt64 = 0
+    @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored var isShelfOpen = false
+    @ObservationIgnored private var olderMessages: [UIMessage] = []
+    private(set) var olderMessageIDs = Set<String>()
 
     func schedule(
         conversationID: String?,
+        store: IOSConversationStore,
+        reason: ChatMessageUpdateReason,
         messageRevision: Int,
         messages: [UIMessage],
         widgetSettings: IOSGenerativeWidgetSettings,
@@ -27,12 +32,50 @@ final class ChatArtifactIndexTaskController {
         activeTask?.cancel()
         generation &+= 1
         let token = generation
+        // Keep only the prefix outside the live window, and only while the shelf is open.
+        // A branch change invalidates its selection; paging moves its suffix into the window.
+        if !isShelfOpen || reason == .branchChange || reason == .conversationSwitch || reason == .initialLoad {
+            clearHistory()
+        } else if reason == .historyPrepended, let first = messages.first,
+                  let boundary = olderMessages.lastIndex(where: { $0.id == first.id }) {
+            olderMessageIDs.subtract(olderMessages[boundary...].map(ChatMessageProjector.messageId(for:)))
+            olderMessages.removeSubrange(boundary...)
+        }
+        let loadHistory = isShelfOpen && olderMessages.isEmpty
+            && store.currentConversationID?.toHexDashString() == conversationID
+            && store.currentConversationID.map(store.hasOlder(for:)) == true
+        let historySource = UncheckedArtifactSendableBox(loadHistory ? store.currentConversationID.map {
+            (store.storage, $0, store.windowStartSeq(for: $0))
+        } : nil)
+        let cached = UncheckedArtifactSendableBox(olderMessages)
         let snapshotMessages = UncheckedArtifactSendableBox(messages)
         activeTask = Task.detached(priority: .utility) {
             guard !Task.isCancelled else { return }
+            let prefix: [UIMessage]
+            if let (storage, id, before) = historySource.value {
+                do {
+                    let page = try await storage.loadOlderNodes(id: id, beforeSeq: before, limit: .max)
+                    prefix = page.nodes.map(\.currentMessage)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { [weak self] in
+                        guard self?.generation == token, store.currentConversationID == id else { return }
+                        store.publishUserVisibleError(IOSUserVisibleError(
+                            title: "产物架", message: "暂时无法读取早期消息，请重新打开产物架。", severity: .error
+                        ))
+                    }
+                    return
+                }
+            } else {
+                prefix = cached.value
+            }
+            guard !Task.isCancelled else { return }
+            let loaded = historySource.value.map { _ in
+                UncheckedArtifactSendableBox((prefix, Set(prefix.map(ChatMessageProjector.messageId(for:)))))
+            }
             let items = UncheckedArtifactSendableBox(ChatRenderProbe.measureUsIfSlow("us:artifact-index", thresholdUs: 1_000) {
                 ConversationArtifactIndex.make(
-                    from: snapshotMessages.value,
+                    from: prefix + snapshotMessages.value,
                     widgetSettings: widgetSettings,
                     contentCache: contentCache
                 )
@@ -41,6 +84,10 @@ final class ChatArtifactIndexTaskController {
             await MainActor.run { [weak self] in
                 guard let self, self.generation == token else { return }
                 self.activeTask = nil
+                if let loaded {
+                    self.olderMessages = loaded.value.0
+                    self.olderMessageIDs = loaded.value.1
+                }
                 onResult(items.value, conversationID, messageRevision, isForegroundRunning, allowArrival)
             }
         }
@@ -50,14 +97,52 @@ final class ChatArtifactIndexTaskController {
         generation &+= 1
         activeTask?.cancel()
         activeTask = nil
+        clearHistory()
+    }
+
+    private func clearHistory() {
+        olderMessages = []
+        if !olderMessageIDs.isEmpty { olderMessageIDs = [] }
     }
 }
 
 extension ChatView {
 
+    func locateShelfSource(_ source: ConversationArtifactIndex.Source) -> Bool {
+        guard let id = currentConversationIdString else { return false }
+        if let anchor = ConversationArtifactIndex.anchor(
+            for: source, conversationID: id, messages: viewModel.messages, requestToken: UUID()
+        ) {
+            requestedMessageAnchor = anchor
+            return true
+        }
+        guard artifactIndexController.olderMessageIDs.contains(source.messageID) else {
+            showArtifactError("原消息不在当前分支中，无法定位。")
+            return false
+        }
+        let revision = conversationStore.conversationSwitchedRevision
+        Task { @MainActor in
+            while conversationStore.conversationSwitchedRevision == revision {
+                let count = await viewModel.loadOlderPage()
+                guard conversationStore.conversationSwitchedRevision == revision else { return }
+                guard count > 0 else {
+                    showArtifactError("暂时无法定位原消息，请稍后重试。")
+                    return
+                }
+                if let anchor = ConversationArtifactIndex.anchor(
+                    for: source, conversationID: id, messages: Array(viewModel.messages.prefix(count)), requestToken: UUID()
+                ) {
+                    requestedMessageAnchor = anchor
+                    return
+                }
+            }
+        }
+        return true
+    }
+
     func refreshArtifactShelf(reason: ChatMessageUpdateReason, messageRevision: Int? = nil) {
         let isReload = reason == .initialLoad || reason == .conversationSwitch || reason == .branchChange
-            || reason == .settingsRefresh
+            || reason == .settingsRefresh || reason == .historyPrepended
         let conversationID = currentConversationIdString
         let revision = messageRevision ?? viewModel.artifactUpdateSignal.revision
         let isForegroundRunning = scenePhase == .active && viewModel.artifactUpdateWasRunning
@@ -65,6 +150,8 @@ extension ChatView {
         let messages = viewModel.messages
         artifactIndexController.schedule(
             conversationID: conversationID,
+            store: conversationStore,
+            reason: reason,
             messageRevision: revision,
             messages: messages,
             widgetSettings: widgetSettings,
@@ -717,6 +804,7 @@ extension ChatView {
         case let .regenerate(messageId):
             viewModel.regenerate(messageId: messageId)
         case let .requestEdit(messageId, currentText):
+            guard viewModel.editableMessageIndex(for: messageId) != nil else { return }
             messageEditDraft = ChatMessageEditDraft(messageId: messageId, text: currentText)
         case let .edit(messageId, newText):
             viewModel.editMessage(messageId: messageId, newText: newText)

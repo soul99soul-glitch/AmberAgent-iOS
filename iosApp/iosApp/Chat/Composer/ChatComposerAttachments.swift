@@ -726,8 +726,43 @@ extension ChatViewModel {
         model: Model,
         provider: ProviderSetting?
     ) -> String? {
-        let hasVideo = media.contains { $0.kind == .video }
-        let hasAudio = media.contains { $0.kind == .audio }
+        validateVideoAudioCapabilities(
+            hasVideo: media.contains { $0.kind == .video },
+            audioFormats: media.filter { $0.kind == .audio }.map {
+                normalizedAudioFormat(mimeType: $0.mimeType, fileName: $0.fileName)
+            },
+            model: model, provider: provider
+        )
+    }
+
+    /// The selected turn becomes the new request. Check it before changing the saved branch.
+    func canResendMedia(in message: UIMessage) -> Bool {
+        let videos = message.parts.compactMap { $0 as? UIMessagePart.Video }
+        let audios = message.parts.compactMap { $0 as? UIMessagePart.Audio }
+        guard !videos.isEmpty || !audios.isEmpty else { return true }
+        let snapshot = sharedSettings.snapshot
+        let reason: String?
+        if let model = snapshot.getCurrentChatModel() {
+            let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers)
+            reason = Self.validateVideoAudioCapabilities(
+                hasVideo: !videos.isEmpty,
+                audioFormats: audios.map { Self.normalizedAudioFormat(mimeType: $0.mime, fileName: $0.fileName) },
+                model: model, provider: provider
+            )
+        } else {
+            reason = IOSAppLocalization.string("请先选择模型", defaultValue: "请先选择模型")
+        }
+        if let reason {
+            conversationStore?.publishUserVisibleError(IOSUserVisibleError(title: "暂时无法重新发送", message: reason, severity: .info))
+            return false
+        }
+        return true
+    }
+
+    private static func validateVideoAudioCapabilities(
+        hasVideo: Bool, audioFormats: [String], model: Model, provider: ProviderSetting?
+    ) -> String? {
+        let hasAudio = !audioFormats.isEmpty
         guard hasVideo || hasAudio else { return nil }
 
         // Layer A — Model declared inputModalities
@@ -771,19 +806,11 @@ extension ChatViewModel {
                         defaultValue: "OpenAI 官方接口暂不支持直接发送视频文件，请切换 Gemini 等支持视频的模型。"
                     )
                 }
-                if hasAudio {
-                    let hasUnsupportedFormat = media
-                        .filter { $0.kind == .audio }
-                        .contains { item in
-                            let ext = Self.normalizedAudioFormat(mimeType: item.mimeType, fileName: item.fileName)
-                            return ext != "wav" && ext != "mp3"
-                        }
-                    if hasUnsupportedFormat {
-                        return IOSAppLocalization.string(
-                            "OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。",
-                            defaultValue: "OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。"
-                        )
-                    }
+                if audioFormats.contains(where: { $0 != "wav" && $0 != "mp3" }) {
+                    return IOSAppLocalization.string(
+                        "OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。",
+                        defaultValue: "OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。"
+                    )
                 }
             }
         }

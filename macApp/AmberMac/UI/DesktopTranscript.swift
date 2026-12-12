@@ -177,6 +177,7 @@ struct DesktopTranscript: View {
     @State private var findPresented = false
     @State private var findQuery = ""
     @State private var find = DesktopConversationFind()
+    @State private var earlierFindMatches: [UUID] = []
     @FocusState private var findFocused: Bool
     @State private var confirmation: MessageConfirmation?
     @State private var quoteHighlightedMessageID: UUID?
@@ -259,6 +260,9 @@ struct DesktopTranscript: View {
             VStack(spacing: 0) {
             if findPresented {
                 findBar
+                    .task(id: findQuery) { await searchEarlierMessages() }
+                    .id(conversation.id)
+                    .onChange(of: earlierFindMatches) { updateFind() }
                     .onChange(of: conversation.messages) { updateFind() }
                     .onChange(of: workspace.voiceCall.activeCallID) { updateFind() }
             }
@@ -546,7 +550,6 @@ struct DesktopTranscript: View {
             findPresented = true
             findFocused = true
         }
-        .onChange(of: findQuery) { updateFind() }
         .onDisappear { workspace.transcriptIsUserScrolling = false; follower.stop() }
         .accessibilityIdentifier("conversation-transcript")
         .sheet(item: $selectedVoiceCallSheet) { item in
@@ -678,7 +681,32 @@ struct DesktopTranscript: View {
     private var windowed: Bool { conversation.messages.count <= 120 }
     nonisolated private static let contentSpace = "desktop-transcript-content"
 
-    private func updateFind() { find.update(findQuery, messages: visibleRows.map(\.element)) }
+    private func searchEarlierMessages() async {
+        let query = findQuery
+        let owner = conversation.id
+        earlierFindMatches = []
+        updateFind()
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              workspace.hasOlderMessages(for: owner) else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(180))
+            let matches = try await workspace.earlierFindMatches(query, in: owner)
+            guard !Task.isCancelled, workspace.selectedID == owner, findQuery == query else { return }
+            earlierFindMatches = matches
+        } catch is CancellationError {
+        } catch {
+            guard !Task.isCancelled else { return }
+            workspace.recordError("未能查找更早的消息，请重试。", owner: owner)
+        }
+    }
+
+    private func updateFind() {
+        if !earlierFindMatches.isEmpty {
+            let loaded = Set(conversation.messages.map(\.id))
+            earlierFindMatches.removeAll { loaded.contains($0) }
+        }
+        find.update(findQuery, messages: visibleRows.map(\.element), earlierMatches: earlierFindMatches)
+    }
 
     private func closeFind() {
         findPresented = false
@@ -794,8 +822,9 @@ struct DesktopTranscript: View {
         scrollBox.suppressNextBottomFollow = true
         Task { @MainActor in
             let found = await workspace.ensureMessageLoaded(messageID, in: ownerID)
-            if found {
-                withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(rowID(for: messageID), anchor: .center) }
+            if found, workspace.selectedID == ownerID,
+               let target = workspace.selectedConversation?.messages.first(where: { $0.id == messageID }) {
+                withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(target.rowIdentity, anchor: .center) }
             } else {
                 scrollBox.suppressNextBottomFollow = false
             }
@@ -1380,7 +1409,7 @@ private struct DesktopMessageRow: View, Equatable {
                 let isReadingThis = speech.isSpeaking && speech.currentMessageID == message.id
                 Button {
                     if isReadingThis {
-                        speech.stop()
+                        speech.stop(messageID: message.id)
                     } else if !speech.speak(text: copyText, messageID: message.id) {
                         speechError = speech.error ?? "无法开始朗读，请检查语音设置。"
                     }
@@ -1391,6 +1420,7 @@ private struct DesktopMessageRow: View, Equatable {
                         .foregroundStyle(isReadingThis ? DesktopTheme.accent : DesktopTheme.inkTertiary)
                 }
                 .buttonStyle(DesktopQuietButtonStyle())
+                .disabled(speech.isReservedForCall)
                 .help(isReadingThis ? "停止朗读" : "朗读回复")
                 .accessibilityLabel(isReadingThis ? "停止朗读" : "朗读回复")
             }

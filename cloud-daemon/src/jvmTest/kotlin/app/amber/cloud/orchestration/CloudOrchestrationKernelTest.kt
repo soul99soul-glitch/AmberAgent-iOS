@@ -254,6 +254,30 @@ class CloudOrchestrationKernelTest {
     // ========================================================================
 
     @Test
+    fun batch_rejects_conflicts_before_writing_and_deduplicates_equal_keys() = runTest {
+        Harness().use { h ->
+            val msg = h.recordOwnerMessage("batch-input", "分配任务")
+            val spec = WorkItemSubmissionSpec("same", "测试", "说明", ExecutionTargetNode.CloudSubagent("worker"),
+                subscribedThreadKeys = listOf("thread-a"))
+            suspend fun submit(id: String, vararg specs: WorkItemSubmissionSpec) = h.kernel.submitWorkBatch(
+                h.coordinatorPrincipal(), id, listOf(msg), specs.toList(), h.clock.get(),
+            )
+            val other = spec.copy(brief = "不同")
+            assertFailsWith<WorkItemConflictException> { submit("duplicate", spec, other) }
+            assertTrue(h.store.listWorkItems().isEmpty())
+            assertTrue(h.store.listActiveSubscribersForThread("thread-a").isEmpty())
+            assertTrue(h.conversationStorage.listSummaries().isEmpty())
+            CloudOrchestrationStore(h.tempDir).use { assertTrue(it.listWorkItems().isEmpty()) }
+            assertEquals(1, submit("equal", spec, spec).items.size)
+            val newTask = spec.copy(taskKey = "new", subscribedThreadKeys = listOf("thread-b"))
+            assertFailsWith<WorkItemConflictException> { submit("stored", newTask, other) }
+            assertEquals(1, h.store.listWorkItems().size)
+            assertEquals(1, h.conversationStorage.listSummaries().size)
+            assertTrue(h.store.listActiveSubscribersForThread("thread-b").isEmpty())
+        }
+    }
+
+    @Test
     fun idempotent_replay_conflict_detection_and_restart_recovery_from_sqlite() = runTest {
         val tempDir = Files.createTempDirectory("amber-orch-restart").toFile()
         try {

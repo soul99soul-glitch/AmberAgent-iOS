@@ -76,6 +76,9 @@ internal suspend fun ApplicationCall.authenticateGatewayDevice(
     }
 }
 
+// A Kotlin String length counts UTF-16 code units, each requiring at most three UTF-8 bytes.
+internal const val MAX_SOUL_AND_TASK_BODY_CHARS = 100_000
+
 internal suspend fun ApplicationCall.readBoundedGatewayUtf8(
     maxBytes: Int,
     invalidError: String,

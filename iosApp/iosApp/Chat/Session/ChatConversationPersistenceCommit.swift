@@ -8,6 +8,8 @@ enum ChatConversationPersistence {
         _ snapshot: [UIMessage],
         targetConversationId: KotlinUuid?,
         pendingRegeneration: PendingAssistantRegeneration?,
+        regenerationOutput: [UIMessage]? = nil,
+        regenerationSlot: ChatAsyncTaskSlot? = nil,
         store: IOSConversationStore?,
         writeBaseline: IOSConversationWriteBaseline?,
         state: ChatConversationRunState,
@@ -15,37 +17,36 @@ enum ChatConversationPersistence {
         onBranchApplied: () -> Void
     ) async -> Bool {
         guard let store else { return true }
-        if let pendingRegeneration,
-           let targetConversationId,
-           String(describing: targetConversationId) == String(describing: pendingRegeneration.conversationId) {
-            guard let storedMessages = await store.messages(for: targetConversationId) else { return false }
-            let generatedSuffix: [UIMessage] = pendingRegeneration.generatedMessageIndex >= 0 &&
-                pendingRegeneration.generatedMessageIndex < snapshot.count
-                ? Array(snapshot[pendingRegeneration.generatedMessageIndex...])
-                : []
+        if let pending = pendingRegeneration, let targetConversationId,
+           targetConversationId == pending.conversationId {
+            // Only the owning slot supplies an answer. Interjections and independent
+            // replies belong after the branch, even when they finish first.
+            guard let anchor = snapshot.firstIndex(where: { $0.id == pending.precedingUserId }) else { return false }
+            let owned = regenerationSlot?.generatedMessageIds
+                ?? Set((regenerationOutput ?? []).map(ChatMessageProjector.messageId(for:)))
+            let additions = snapshot[(anchor + 1)...].filter {
+                $0.role == .user || !owned.contains(ChatMessageProjector.messageId(for: $0))
+            }
+            let error = regenerationOutput?.first(where: ChatViewModel.isLocalGenerationError)
+            let notice = regenerationOutput?.last(where: ChatViewModel.isOutputLimitNotice)
             let saved: Bool
-            if let errorMessage = generatedSuffix.first(where: ChatViewModel.isLocalGenerationError) {
-                saved = await store.save(
-                    messages: storedMessages + [errorMessage],
-                    to: targetConversationId,
-                    ifUnchangedSince: writeBaseline
-                )
-            } else if let regeneratedIndex = generatedSuffix.lastIndex(where: ChatViewModel.isRegeneratedAnswerCandidate) {
+            if error == nil, let answer = regenerationOutput?.last(where: ChatViewModel.isRegeneratedAnswerCandidate) {
                 saved = await store.appendVariantAndTruncateAfter(
-                    messageIndex: pendingRegeneration.targetMessageIndex,
-                    message: generatedSuffix[regeneratedIndex],
-                    trailingMessages: Array(generatedSuffix.dropFirst(regeneratedIndex + 1)),
+                    regeneration: pending, message: answer,
+                    trailingMessages: [notice].compactMap { $0 } + additions,
                     conversationId: targetConversationId
                 )
-            } else if let outputLimitNotice = generatedSuffix.last(where: ChatViewModel.isOutputLimitNotice) {
-                saved = await store.save(
-                    messages: storedMessages + [outputLimitNotice],
-                    to: targetConversationId,
-                    ifUnchangedSince: writeBaseline
-                )
             } else {
-                saved = false
+                guard let (stored, baseline) = await store.messagesForAppend(for: targetConversationId) else { return false }
+                let existing = Set(stored.map(\.id))
+                let extra = ([error ?? notice].compactMap { $0 } + additions).filter { !existing.contains($0.id) }
+                if extra.isEmpty {
+                    saved = regenerationOutput == nil || !additions.isEmpty || regenerationSlot?.host?.isCommittingCancellation == true
+                } else {
+                    saved = await store.save(messages: stored + extra, to: targetConversationId, ifUnchangedSince: baseline)
+                }
             }
+            guard regenerationOutput != nil else { return saved }
             state.pendingAssistantRegeneration = nil
             if let persistedMessages = await store.messages(for: targetConversationId) {
                 state.messages = persistedMessages

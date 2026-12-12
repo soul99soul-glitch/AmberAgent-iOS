@@ -20,6 +20,15 @@ final class IOSMemoryCorrectionTests: XCTestCase {
         let sources = await IOSMemoryCorrection.evidence(conversations: store, episodes: episodes)
         XCTAssertEqual(sources.map(\.messageId), [user.id.toHexDashString()])
         XCTAssertEqual(sources.first?.text, user.toText())
+        let conversationId = try XCTUnwrap(store.currentConversation?.id)
+        let marked = await store.markConversationMemoryPolluted(conversationId)
+        XCTAssertTrue(marked)
+        let paused = await IOSMemoryCorrection.evidence(conversations: store, episodes: episodes)
+        XCTAssertTrue(paused.isEmpty, "纠错请求和写入前复核都必须排除受污染的来源")
+        let reset = await store.resetConversationMemoryPollution(conversationId)
+        XCTAssertTrue(reset)
+        let restored = await IOSMemoryCorrection.evidence(conversations: store, episodes: episodes)
+        XCTAssertEqual(restored, sources)
         await episodes.flushPendingWritesForTesting()
     }
 

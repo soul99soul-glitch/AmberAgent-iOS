@@ -96,6 +96,10 @@ expect fun ConversationFile.readBytesOrNull(): ByteArray?
 @InternalConversationStorageApi
 expect fun ConversationFile.deleteRecursively(): Boolean
 
+/** Migration must distinguish an empty directory from a failed enumeration. */
+@InternalConversationStorageApi
+expect fun ConversationFile.listChildNamesOrNull(): List<String>?
+
 /** Names (not paths) of direct children; non-directory or missing returns empty. */
 @InternalConversationStorageApi
 expect fun ConversationFile.listChildNames(): List<String>

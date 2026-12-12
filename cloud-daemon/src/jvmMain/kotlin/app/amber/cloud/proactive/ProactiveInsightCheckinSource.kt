@@ -415,13 +415,13 @@ class ProactiveInsightCheckinSource(
         """.trimIndent()
 
         val reply = try {
-            modelClientProvider().generateReply(
-                messages = listOf(
-                    UIMessage.system(systemPrompt),
-                    UIMessage.user(contextBlock),
-                ),
-                tools = emptyList(),
-            )
+            CloudTokenBudgetExecutor.executeBounded(
+                client = modelClientProvider(),
+                restraintGate = restraintGate,
+                messages = listOf(UIMessage.system(systemPrompt), UIMessage.user(contextBlock)),
+                maxOutputTokens = 512,
+                nowEpochMs = nowEpochMs,
+            ) ?: return emptyList()
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -489,6 +489,7 @@ class ProactiveInsightCheckinSource(
             ProactiveTriggerSignal.ProactiveInsightSignal(
                 signalId = signalId,
                 insightTopicHash = topicHash,
+                heartbeatConfigVersion = restraintSnap.heartbeatConfigVersion,
                 title = cleanTitle.ifBlank { "顺手提醒一句" },
                 body = cleanBody,
                 insightCategory = category,
@@ -498,6 +499,20 @@ class ProactiveInsightCheckinSource(
                 timestampEpochMs = nowEpochMs,
             )
         )
+    }
+
+    override suspend fun processIfCurrent(
+        signal: ProactiveTriggerSignal,
+        process: suspend () -> ProactiveRunResult,
+    ): ProactiveRunResult? {
+        if (signal !is ProactiveTriggerSignal.ProactiveInsightSignal) return null
+        if (!restraintGate.heartbeatConfig.isEnabled ||
+            signal.heartbeatConfigVersion != restraintGate.currentHeartbeatConfigVersion()
+        ) {
+            synchronized(lock) { pendingTagsBySignalId.remove(signal.signalId) }
+            return null
+        }
+        return process()
     }
 
     override suspend fun onResult(

@@ -645,6 +645,7 @@ final class VoiceCallSession {
     @ObservationIgnored let levelMeter = VoiceAudioLevelMeter()
 
     @ObservationIgnored private let permissionChecker: any VoiceCallPermissionChecking
+    @ObservationIgnored private let approvalGateway: MacGatewayStore
     @ObservationIgnored private let audioPipeline: any VoiceAudioPipelineControlling
     @ObservationIgnored private let cuePlayer: any VoiceCallCuePlaying
     @ObservationIgnored private let ttsPlayer: IOSTTSPlayer
@@ -721,6 +722,7 @@ final class VoiceCallSession {
 
     init(
         permissionChecker: any VoiceCallPermissionChecking = DefaultVoiceCallPermissionChecker(),
+        approvalGateway: MacGatewayStore = .shared,
         audioPipeline: any VoiceAudioPipelineControlling = VoiceAudioPipeline(),
         cuePlayer: any VoiceCallCuePlaying = VoiceCallCuePlayer(),
         ttsPlayer: IOSTTSPlayer = .shared,
@@ -739,6 +741,7 @@ final class VoiceCallSession {
         fallbackNoticeAutoClearSeconds: TimeInterval = 4.5
     ) {
         self.permissionChecker = permissionChecker
+        self.approvalGateway = approvalGateway
         self.audioPipeline = audioPipeline
         self.cuePlayer = cuePlayer
         self.ttsPlayer = ttsPlayer
@@ -852,6 +855,8 @@ final class VoiceCallSession {
         activeCallUsesFullDuplexAudio = resolvedTransport.handlesFullDuplexAudio
 
         if resolvedTransport.handlesFullDuplexAudio {
+            // The realtime transport owns its microphone. Keep the saved mode for standard calls.
+            interruptMode = .auto
             let targetSuffix = isCloudMainDialogueActive ? "云端" : executionTarget.shortTitle
             self.executionTargetLabel = "极速 · \(targetSuffix)"
         }
@@ -954,7 +959,7 @@ final class VoiceCallSession {
         wireASRCallbacks()
 
         do {
-            audioPipeline.setMuted(isMuted)
+            audioPipeline.setMuted(cascadedInputMuted)
             didStartCascadedAudioPipeline = true
             teardownHandle?.audioPipeline = audioPipeline
             teardownHandle?.ttsPlayer = ttsPlayer
@@ -1068,7 +1073,7 @@ final class VoiceCallSession {
             }
             return
         }
-        audioPipeline.setMuted(isMuted)
+        audioPipeline.setMuted(cascadedInputMuted)
         if isMuted {
             asrRestartTask?.cancel()
             isSpeakingASRActive = false
@@ -1101,7 +1106,10 @@ final class VoiceCallSession {
     }
 
     func updateInterruptMode(_ mode: IOSVoiceCallInterruptMode) {
+        guard !isRealtimeFullDuplex, mode != interruptMode else { return }
         interruptMode = mode
+        isPushToTalkActive = false
+        audioPipeline.setMuted(cascadedInputMuted)
         if let store = boundSettingsStore {
             var updated = store.voiceSettings
             updated.callInterruptMode = mode
@@ -1109,12 +1117,17 @@ final class VoiceCallSession {
         }
         asrService?.setPushToTalkMode(mode == .pushToTalk)
         updatePipelineSpeakingGate()
-        updateSpeakingASR()
-        if phase.acceptsUserSpeech && mode != .pushToTalk && !isMuted {
-            startASR()
-        } else if phase.acceptsUserSpeech && mode == .pushToTalk && !isPushToTalkActive {
+        if mode == .pushToTalk {
+            // A delegated task can reopen ASR while the UI still shows thinking or acting.
             asrRestartTask?.cancel()
+            isSpeakingASRActive = false
+            resetUserUtterance()
             asrService?.stopListening()
+            if phase == .hearing { phase = .listening }
+        } else if phase == .speaking {
+            updateSpeakingASR()
+        } else {
+            resumeCascadedCapture()
         }
     }
 
@@ -1128,6 +1141,7 @@ final class VoiceCallSession {
     }
 
     func beginPushToTalk() {
+        guard !isRealtimeFullDuplex, interruptMode == .pushToTalk, !isPushToTalkActive else { return }
         guard isActive, phase != .connecting, phase != .reconnecting, !isAudioSessionInterrupted else { return }
         guard !isSpeakingInteractionPrompt else { return }
         if phase == .speaking || ((phase == .thinking || phase == .acting) && transport?.hasActiveDelegation != true) {
@@ -1145,6 +1159,7 @@ final class VoiceCallSession {
     func endPushToTalk() {
         guard isPushToTalkActive else { return }
         isPushToTalkActive = false
+        audioPipeline.setMuted(true)
         asrService?.commitNow()
     }
 
@@ -1159,9 +1174,11 @@ final class VoiceCallSession {
         let preservesDelegation = transport?.hasActiveDelegation == true
 
         if isRealtimeFullDuplex {
+            if phase == .speaking || !liveAgentCaption.isEmpty || levelMeter.outputLevel > 0 {
+                transport?.interruptPlayback()
+            }
             phase = .interrupted
             interruptedHapticToken &+= 1
-            if !preservesDelegation { transport?.cancelCurrentTurn() }
             activeStatusLine = nil
             liveAgentCaption = ""
             liveUserTranscript = ""
@@ -1376,6 +1393,7 @@ final class VoiceCallSession {
 
     private func failInline(message: String, requiresSettings: Bool) {
         gracefulHangup.reset()
+        if presentationMode != .inlineTalkBar { presentationMode = .inlineTalkBar }
         errorMessage = message
         requiresSettingsRedirect = requiresSettings
         phase = .failed
@@ -1388,6 +1406,7 @@ final class VoiceCallSession {
         interruptedSettleTask = nil
         phase = .listening
         isPushToTalkActive = false
+        if interruptMode == .pushToTalk { audioPipeline.setMuted(true) }
         isSpeakingASRActive = false
         liveUserTranscript = ""
         updatePipelineSpeakingGate()
@@ -1397,7 +1416,7 @@ final class VoiceCallSession {
     }
 
     private func startASR() {
-        guard !isAudioSessionInterrupted, !isSpeakingInteractionPrompt else { return }
+        guard !cascadedInputMuted, !isAudioSessionInterrupted, !isSpeakingInteractionPrompt else { return }
         asrRestartTask?.cancel()
         detectedBargeIn = false
         resetUserUtterance()
@@ -1408,6 +1427,14 @@ final class VoiceCallSession {
     private var acceptsCascadedSpeech: Bool {
         phase.acceptsUserSpeech || isSpeakingASRActive ||
             ((phase == .thinking || phase == .acting) && (transport?.hasActiveDelegation == true || activePendingInteraction != nil))
+    }
+
+    private var cascadedInputMuted: Bool {
+        isMuted || (interruptMode == .pushToTalk && !isPushToTalkActive)
+    }
+
+    private var canForwardCascadedInput: Bool {
+        !cascadedInputMuted && !isAudioSessionInterrupted && !isSpeakingInteractionPrompt && acceptsCascadedSpeech
     }
 
     private func resumeCascadedCapture() {
@@ -1615,7 +1642,6 @@ final class VoiceCallSession {
             turns: turnCount,
             playDisconnectCue: true
         )
-        presentationMode = .inlineTalkBar
         failInline(message: reason, requiresSettings: false)
     }
 
@@ -2016,7 +2042,7 @@ final class VoiceCallSession {
         if let callConversation, let local = VoicePendingInteraction.extract(from: callConversation) {
             return local
         }
-        if let crossDevice = MacGatewayStore.shared.allPendingCrossDeviceApprovals.first {
+        if let crossDevice = approvalGateway.allPendingCrossDeviceApprovals.first {
             return VoicePendingInteraction.fromCrossDevice(crossDevice)
         }
         return nil
@@ -2121,7 +2147,7 @@ final class VoiceCallSession {
         )
 
         if let crossId = current.crossDeviceApprovalId,
-           let crossItem = MacGatewayStore.shared.allPendingCrossDeviceApprovals.first(where: { $0.sourceKey == crossId }) {
+           let crossItem = approvalGateway.allPendingCrossDeviceApprovals.first(where: { $0.sourceKey == crossId }) {
             switch match {
             case .approve:
                 guard !crossItem.requiresLocalApproval && !crossItem.isHighRiskOrL3 else {
@@ -2224,14 +2250,15 @@ final class VoiceCallSession {
         activePendingInteraction = nil
         highRiskSecondConfirmInteractionId = nil
         activeStatusLine = status
-        Task { @MainActor [weak self] in
-            let ok = await MacGatewayStore.shared.resolveCrossDeviceApproval(
+        let generation = callGeneration
+        Task { @MainActor [weak self, approvalGateway] in
+            let ok = await approvalGateway.resolveCrossDeviceApproval(
                 item: item,
                 decision: decision,
                 answer: answer,
                 allowBiometricPrompt: false
             )
-            guard let self, self.isActive else { return }
+            guard let self, self.callGeneration == generation, self.isActive else { return }
             self.deliverInteractionFeedback(ok ? feedback : "跨端提交未成功，请查看屏幕上的待确认卡片。")
         }
     }
@@ -2570,16 +2597,14 @@ final class VoiceCallSession {
 
     private func wireAudioPipelineCallbacks() {
         audioPipeline.onAudioBuffer = { [weak self] buffer in
-            guard let self, !self.isAudioSessionInterrupted, !self.isSpeakingInteractionPrompt, self.acceptsCascadedSpeech else { return }
+            guard let self, self.canForwardCascadedInput else { return }
             self.asrService?.appendAudioBuffer(buffer)
         }
         audioPipeline.onInputLevelChanged = { [weak self] level in
             self?.levelMeter.inputLevel = level
         }
         audioPipeline.onSpeechActivityChanged = { [weak self] isSpeaking in
-            guard let self, !self.isMuted, !self.isAudioSessionInterrupted, !self.isSpeakingInteractionPrompt,
-                  self.acceptsCascadedSpeech,
-                  self.interruptMode != .pushToTalk || self.isPushToTalkActive else { return }
+            guard let self, self.canForwardCascadedInput else { return }
             if isSpeaking {
                 self.captureInteractionAtSpeechStart()
                 self.interruptedSettleTask?.cancel()
@@ -2639,6 +2664,7 @@ final class VoiceCallSession {
             asrRestartTask = nil
             isSpeakingASRActive = false
             isPushToTalkActive = false
+            if interruptMode == .pushToTalk { audioPipeline.setMuted(true) }
             resetUserUtterance()
             asrService?.stopListening()
             if phase == .speaking || isSpeakingInteractionPrompt {
@@ -2686,7 +2712,6 @@ final class VoiceCallSession {
                     durationSeconds: self.elapsedSeconds,
                     turns: self.turnCount
                 )
-                self.presentationMode = .inlineTalkBar
                 self.failInline(message: "通话音频中断后未能恢复，请重试。", requiresSettings: false)
             }
         }

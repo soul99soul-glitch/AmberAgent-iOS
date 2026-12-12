@@ -183,7 +183,7 @@ struct DesktopVideoMedia: Codable, Equatable, Sendable {
         if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             return title
         }
-        if let parsed = URL(string: url), !parsed.lastPathComponent.isEmpty, parsed.lastPathComponent != "/" {
+        if !url.hasPrefix("data:"), let parsed = URL(string: url), !parsed.lastPathComponent.isEmpty, parsed.lastPathComponent != "/" {
             return parsed.lastPathComponent
         }
         return "视频"
@@ -220,7 +220,7 @@ struct DesktopAudioMedia: Codable, Equatable, Sendable {
         }
         let trimmedFile = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedFile.isEmpty { return trimmedFile }
-        if let parsed = URL(string: url), !parsed.lastPathComponent.isEmpty, parsed.lastPathComponent != "/" {
+        if !url.hasPrefix("data:"), let parsed = URL(string: url), !parsed.lastPathComponent.isEmpty, parsed.lastPathComponent != "/" {
             return parsed.lastPathComponent
         }
         return "音频"

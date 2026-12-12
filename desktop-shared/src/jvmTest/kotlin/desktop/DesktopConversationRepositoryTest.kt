@@ -222,6 +222,8 @@ class DesktopConversationRepositoryTest {
             val finished = Json.decodeFromString<DesktopConversation>(repository.save(Json.encodeToString(later)))
             val finishedCanonical = JsonInstant.decodeFromString<Conversation>(repository.exportDocument(Json.encodeToString(finished)))
             assertEquals(3, finishedCanonical.messageNodes.last().messages.size)
+            assertEquals(finished.messages.map { it.id },
+                Json.decodeFromString<List<String>>(repository.olderMessageIDs(finished.id, Long.MAX_VALUE)))
             assertEquals(fullReply.parts.drop(1), finishedCanonical.currentMessages.last().parts.drop(1))
             assertEquals(original.messageNodes.last().messages, finishedCanonical.messageNodes.last().messages.take(2))
             repository.close()
@@ -399,6 +401,9 @@ class DesktopConversationRepositoryTest {
             assertEquals(100, hotWindow.totalNodeCount)
             assertEquals(messages.takeLast(20).map { it.id }, hotWindow.conversation.messages.map { it.id })
 
+            assertEquals(messages.take(80).map { it.id },
+                Json.decodeFromString<List<String>>(repo.olderMessageIDs(convId, hotWindow.windowStartSeq)))
+
             // Incremental window save appends a new message without touching the 80 older messages.
             val appended = DesktopMessage(id = Uuid.random().toString(), role = "user", text = "Newest message after paging")
             val updatedWindow = Json.decodeFromString<DesktopConversationWindow>(
@@ -440,6 +445,15 @@ class DesktopConversationRepositoryTest {
             assertEquals(101, exported.messageNodes.size)
             assertEquals(messages[0].id, exported.messageNodes.first().currentMessage.id.toString())
             assertEquals(appended.id, exported.messageNodes.last().currentMessage.id.toString())
+            repo.delete(convId)
+            assertFailsWith<IllegalStateException> {
+                repo.exportDocumentInWindow(Json.encodeToString(updatedWindow.conversation), updatedWindow.windowStartSeq)
+            }
+            // A deliberate rescue export still keeps the in-memory tail.
+            val rescue = JsonInstant.decodeFromString<Conversation>(
+                repo.exportDocument(Json.encodeToString(updatedWindow.conversation)),
+            )
+            assertEquals(21, rescue.messageNodes.size)
             repo.close()
         } finally { directory.deleteRecursively() }
     }

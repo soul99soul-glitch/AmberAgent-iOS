@@ -243,6 +243,8 @@ struct IOSChatBackgroundProvider: IOSAgentTextProvider, IOSAgentStreamingProvide
 
 struct IOSChatBackgroundJobTerminalEvent: Equatable, Sendable {
     let conversationId: String
+    let runId: String
+    let isScheduledWake: Bool
 }
 
 struct IOSChatBackgroundJobStateEvent: Equatable, Sendable {

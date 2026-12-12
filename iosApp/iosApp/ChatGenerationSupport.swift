@@ -100,6 +100,7 @@ struct ChatGenerationBindings {
     let bumpMessageRevision: (ChatMessageUpdateReason, CGFloat) -> Void
     var hasLiveVoiceConsumer: () -> Bool = { false }
     let setIsLoading: (Bool) -> Void
+    var approvalCards = ChatApprovalCards()
     let setPendingMemoryApproval: (MemoryToolApprovalRequest?) -> Void
     let setPendingSearchApproval: (SearchToolApprovalRequest?) -> Void
     let setPendingWebMountApproval: (WebMountToolApprovalRequest?) -> Void

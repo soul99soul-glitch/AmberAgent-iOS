@@ -18,7 +18,8 @@ final class IOSChatBackgroundExecutionTests: XCTestCase {
         var expirations: [() -> Void] = []
         var submissions: [String] = []
 
-        func keepAlive(audioEnabled: Bool, foreground: Bool = true) -> BackgroundGenerationKeepAlive {
+        func keepAlive(audioEnabled: Bool, foreground: Bool = true,
+                       idleReleaseGraceNanoseconds: UInt64 = 60_000_000_000) -> BackgroundGenerationKeepAlive {
             BackgroundGenerationKeepAlive(
                 beginBackgroundTask: { [self] _, expire in
                     expirations.append(expire)
@@ -30,7 +31,8 @@ final class IOSChatBackgroundExecutionTests: XCTestCase {
                 registerLaunchHandler: { _, _ in true },
                 isApplicationForeground: { foreground },
                 audioKeepAlive: audio,
-                isAudioKeepAliveEnabled: { audioEnabled }
+                isAudioKeepAliveEnabled: { audioEnabled },
+                idleReleaseGraceNanoseconds: idleReleaseGraceNanoseconds
             )
         }
     }
@@ -305,7 +307,9 @@ final class IOSChatBackgroundExecutionTests: XCTestCase {
 
     func testAudioOwnedChildrenSurviveShortWindowAndKeepIndependentCancellation() async throws {
         let assertions = Assertions()
-        let keepAlive = assertions.keepAlive(audioEnabled: true)
+        // Audio is eligible only while backgrounded. Keep the real idle-release path
+        // with a short grace interval so the last lease can drain during the test.
+        let keepAlive = assertions.keepAlive(audioEnabled: true, foreground: false, idleReleaseGraceNanoseconds: 40_000_000)
         let provider = Provider()
         let coordinator = IOSChatBackgroundGenerationCoordinator(keepAlive: keepAlive, provider: provider)
         let first = try await makeRun()
@@ -321,6 +325,7 @@ final class IOSChatBackgroundExecutionTests: XCTestCase {
         try await waitUntil { await provider.hasStarted(second.handoff.params.model.modelId) }
         // 默认不提交系统 continued-processing 大横幅，只靠 UIKit 短窗 + 静默音频腿保活。
         XCTAssertEqual(assertions.submissions.count, 0)
+        XCTAssertTrue(assertions.audio.isActive)
         assertions.expirations.forEach { $0() }
         XCTAssertEqual(coordinator.activeJobCount, 2)
         XCTAssertEqual(coordinator.activeSubAgentJobCount, 2)
@@ -333,6 +338,8 @@ final class IOSChatBackgroundExecutionTests: XCTestCase {
         try await waitUntil { coordinator.activeJobCount == 0 }
         let snapshot = try await IOSDurableRunStore().snapshot(runId: second.handoff.runId)
         XCTAssertEqual(snapshot?.status, .completed)
+        XCTAssertTrue(keepAlive.activeLeaseIds.isEmpty)
+        try await waitUntil { !assertions.audio.isActive }
         XCTAssertFalse(assertions.audio.isActive)
         let messages = await second.store.messages(for: second.handoff.conversationId)
         XCTAssertTrue(messages?.flatMap(\.parts).contains {
@@ -457,11 +464,51 @@ final class IOSChatBackgroundExecutionTests: XCTestCase {
         XCTAssertTrue(keepAlive.activeLeaseIds.isEmpty)
     }
 
-    func testE5OpenAIRemoteResumeDoesNotStartAudioWhileLocalExecutionDoes() async throws {
+    func testDetachedResponseLeaseExpiresIntoOneRecoverableLocalExecution() async throws {
         let assertions = Assertions()
-        let keepAlive = assertions.keepAlive(audioEnabled: true)
+        let keepAlive = assertions.keepAlive(audioEnabled: false, foreground: false)
         let provider = Provider()
         let coordinator = IOSChatBackgroundGenerationCoordinator(keepAlive: keepAlive, provider: provider)
+        coordinator.registerRequestOverrideForTesting = { _ in true }
+        let run = try await makeRun(mode: .resumeResponse, responseId: "response-with-tool")
+        defer {
+            coordinator.cancelJobs(conversationId: run.handoff.conversationId)
+            try? FileManager.default.removeItem(at: run.directory)
+        }
+        start(run, on: coordinator)
+        let requestId = try XCTUnwrap(coordinator.activeJobs.first { $0.value.runId == run.handoff.runId }?.key)
+        let remote = try XCTUnwrap(coordinator.activeJobs[requestId])
+        let tool = IOSChatForegroundFixtures.assistantMessage(parts: [
+            UIMessagePart.Tool(toolCallId: "probe-list", toolName: "tools_list", input: "{}", output: [],
+                               approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        ])
+        XCTAssertTrue(coordinator.continueCompletedDetachedResponse(job: remote, requestId: requestId, messages: [tool]))
+        try await waitUntil { await provider.callCount == 1 }
+        let state = try XCTUnwrap(coordinator.activeRunStates[requestId])
+        XCTAssertEqual(assertions.expirations.count, 1, "The local owner must keep the existing UIKit window")
+        let expire = try XCTUnwrap(assertions.expirations.first)
+        expire()
+        expire()
+        XCTAssertTrue(state.isExpired)
+        try await waitUntil { await provider.callCount == 2 }
+        XCTAssertEqual(coordinator.activeJobs[requestId]?.mode, .continueModel)
+        XCTAssertEqual(coordinator.taskMap()[requestId], run.handoff.runId)
+        XCTAssertEqual(assertions.expirations.count, 2)
+        await provider.release(run.handoff.params.model.modelId)
+        try await waitUntil { coordinator.activeJobCount == 0 }
+        let terminal = try await coordinator.runStore.snapshot(runId: run.handoff.runId)
+        XCTAssertEqual(terminal?.status, .completed)
+        let messages = await run.store.messages(for: run.handoff.conversationId)
+        let tools = messages?.flatMap(\.parts).compactMap { $0 as? UIMessagePart.Tool } ?? []
+        XCTAssertEqual(tools.filter { $0.toolCallId == "probe-list" && !$0.output.isEmpty }.count, 1)
+    }
+
+    func testE5OpenAIRemoteResumeDoesNotStartAudioWhileLocalExecutionDoes() async throws {
+        let assertions = Assertions()
+        let keepAlive = assertions.keepAlive(audioEnabled: true, foreground: false)
+        let provider = Provider()
+        let coordinator = IOSChatBackgroundGenerationCoordinator(keepAlive: keepAlive, provider: provider)
+        coordinator.registerRequestOverrideForTesting = { _ in true }
         let resumeRun = try await makeRun(mode: .resumeResponse, responseId: "resp_remote_e5")
         defer {
             coordinator.cancelJobs(conversationId: resumeRun.handoff.conversationId)
@@ -471,5 +518,12 @@ final class IOSChatBackgroundExecutionTests: XCTestCase {
         XCTAssertFalse(assertions.audio.isActive, "OpenAI detached remote resume must not start audio keep-alive")
         let resumeJob = try XCTUnwrap(coordinator.activeJobs.values.first { $0.runId == resumeRun.handoff.runId })
         XCTAssertFalse(IOSChatBackgroundGenerationCoordinator.allowsAudioLeg(for: resumeJob))
+        let requestId = try XCTUnwrap(coordinator.activeJobs.keys.first)
+        XCTAssertTrue(coordinator.continueCompletedDetachedResponse(
+            job: resumeJob, requestId: requestId, messages: [IOSChatForegroundFixtures.assistantText("continue")]
+        ))
+        XCTAssertTrue(assertions.audio.isActive)
+        await provider.release(resumeRun.handoff.params.model.modelId)
+        try await waitUntil { coordinator.activeJobCount == 0 }
     }
 }

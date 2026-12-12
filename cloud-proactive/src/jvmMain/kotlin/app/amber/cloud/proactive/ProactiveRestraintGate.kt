@@ -1150,6 +1150,22 @@ class ProactiveRestraintGate(
         )
     }
 
+    /** An unwritten webhook must not put its own immediate retry into topic cooldown. */
+    @Synchronized
+    fun refundFailedWebhook(signal: ProactiveTriggerSignal.WebhookInboundSignal, silentDelivery: Boolean) {
+        val topic = signal.topicKey
+        if (!pendingFeedbackByTopic.remove(topic, signal.signalId)) return
+        val chargedAt = lastPushByTopic.remove(topic) ?: return
+        if (lastGlobalPushEpochMs == chargedAt) {
+            lastGlobalPushEpochMs = lastPushByTopic.values.maxOrNull() ?: Long.MIN_VALUE
+        }
+        if (currentDay == Instant.ofEpochMilli(chargedAt).atZone(budgetConfig.zoneId).toLocalDate()) {
+            pushesToday--
+            if (!silentDelivery) notificationsToday--
+        }
+        persistToDisk()
+    }
+
     private fun recordPendingFeedback(topicKey: String, signalId: String) {
         pendingFeedbackByTopic.remove(topicKey)
         pendingFeedbackByTopic[topicKey] = signalId

@@ -20,10 +20,17 @@ class TaskWorkspace(private val root: File, private val processes: TaskProcessRu
         require(!Files.isSymbolicLink(dir.toPath())) { "任务目录不能为符号链接" }
         dir.mkdirs(); return dir
     }
-    suspend fun operation(id: String, op: String, args: JsonObject = JsonObject(emptyMap()), outputLimit: Int = 256_000): JsonElement {
+    suspend fun operation(
+        id: String,
+        op: String,
+        args: JsonObject = JsonObject(emptyMap()),
+        // files.py reads at most 100,000 code points. A JSON control escape uses six bytes.
+        outputLimit: Int = if (op == "read") 100_000 * 6 + 64 else 256_000,
+    ): JsonElement {
         val request = JsonObject(args + ("op" to JsonPrimitive(op))).toString().toByteArray()
         val result = processes.run(id, directory(id), listOf(processes.python,"-c",helper), 30, request, outputLimit,allowClosed=op in setOf("list","read","search","artifact","bytes"))
         if (result.exitCode != 0) throw IllegalStateException("文件操作失败(state=${result.state},exit=${result.exitCode}): ${result.stdout.ifBlank { result.stderr }.take(1000)}")
+        check(!result.truncated) { "文件操作输出超出传输上限，结果不完整" }
         return json.parseToJsonElement(result.stdout).jsonObject.getValue("result")
     }
     suspend fun artifact(id: String, path: String): TaskArtifact = json.decodeFromJsonElement(operation(id,"artifact",buildJsonObject { put("path",path) }))

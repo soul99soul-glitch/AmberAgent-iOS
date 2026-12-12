@@ -200,6 +200,8 @@ enum IOSCloudConfigError: LocalizedError, Equatable {
     case untrustedDevice
     /// 503 configuration_unavailable — daemon vault unavailable.
     case unavailable
+    /// Keep the HTTP status for diagnostics only. The server code is untrusted.
+    case serviceFailure(status: Int)
     /// 400 invalid_envelope — ciphertext/binding/header rejected.
     case invalidEnvelope
     /// 400 invalid_request — body shape or parameter rejected.
@@ -228,7 +230,9 @@ enum IOSCloudConfigError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .notFound:
-            IOSAppLocalization.string("云端接口待接入，等待服务端更新", defaultValue: "云端接口待接入，等待服务端更新")
+            IOSAppLocalization.string("当前网关不支持云端配置，请更新网关后重试", defaultValue: "当前网关不支持云端配置，请更新网关后重试")
+        case .serviceFailure:
+            IOSAppLocalization.string("暂时无法访问云端配置，请稍后重试", defaultValue: "暂时无法访问云端配置，请稍后重试")
         case .untrustedDevice:
             IOSAppLocalization.string("此设备不是云端认可的受信管理端，请检查 Mac 上的设备授权", defaultValue: "此设备不是云端认可的受信管理端，请检查 Mac 上的设备授权")
         case .unavailable:
@@ -617,7 +621,8 @@ actor IOSCloudConfigClient: IOSCloudConfigTransport {
         case (400, "invalid_envelope"): return IOSCloudConfigError.invalidEnvelope
         case (400, _): return IOSCloudConfigError.invalidRequest
         case (503, _): return IOSCloudConfigError.unavailable
-        default: return MacGatewayError.server(code ?? "HTTP \(response.status)")
+        case (200..<300, _): return IOSCloudConfigError.malformedResponse
+        default: return IOSCloudConfigError.serviceFailure(status: response.status)
         }
     }
 

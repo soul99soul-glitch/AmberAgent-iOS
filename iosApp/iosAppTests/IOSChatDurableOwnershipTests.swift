@@ -119,12 +119,14 @@ final class IOSChatDurableOwnershipTests: IOSChatKernelRunHostTestCase {
         return result
     }
 
-    private func makeResponseJob(_ fixture: Fixture, runId: String) async throws -> (IOSChatBackgroundRuntimeJob, String) {
+    private func makeResponseJob(
+        _ fixture: Fixture, runId: String, uploadMessages: [UIMessage]? = nil
+    ) async throws -> (IOSChatBackgroundRuntimeJob, String) {
         let conversationId = try XCTUnwrap(fixture.store.currentConversation?.id)
         let handoff = IOSChatBackgroundHandoff(
             runId: runId, startedAt: 1, inputDigest: runId, conversationId: conversationId,
             providerId: fixture.provider.id.toHexDashString(), providerSetting: fixture.provider,
-            params: fixture.harness.params, uploadMessages: fixture.harness.messages,
+            params: fixture.harness.params, uploadMessages: uploadMessages ?? fixture.harness.messages,
             displayMessages: fixture.harness.messages, mode: .resumeResponse, responseId: "response-first",
             generativeUiRequirement: .none, generativeUiFallbackAttempted: false,
             fullToolNames: fixture.harness.toolExposureBridge.fullToolDeclarations().map(\.name)
@@ -142,6 +144,69 @@ final class IOSChatDurableOwnershipTests: IOSChatKernelRunHostTestCase {
         )
         XCTAssertTrue(didStart)
         return (job, requestId)
+    }
+
+    func testActivationSkipsForegroundResponseUntilRealHandoff() async throws {
+        let provider = GatedProvider()
+        let harness = makeHarness()
+        let fixture = try await fixture(harness: harness, provider: provider)
+        let coordinator = fixture.coordinator
+        coordinator.resumeDetachedResponsesOverrideForTesting = nil
+        let host = ChatKernelRunHost(
+            dependencies: harness.dependencies, bindings: harness.bindings, backgroundExecution: harness.keepAlive,
+            toolLedger: harness.ledger, textProvider: provider, backgroundCoordinator: coordinator
+        )
+        host.start(providerSetting: fixture.provider, params: harness.params, inputDigest: "foreground",
+                   conversationId: fixture.store.currentConversation?.id, uploadMessages: harness.messages,
+                   toolExposureBridge: harness.toolExposureBridge)
+        let started = await waitForCondition { provider.callCount == 1 }
+        XCTAssertTrue(started)
+        let runId = try XCTUnwrap(host.currentRunId)
+        defer { provider.release(); host.cancel(); cleanUp(fixture, runId: runId) }
+        host.installDurableResponseSessionForTesting()
+        await host.recordDurableResponseCheckpoint(runId: runId, responseId: "response-live", sequenceNumber: 1)
+        let requestId = try XCTUnwrap(coordinator.taskMap().first { $0.value == runId }?.key)
+        coordinator.withDependenciesForTesting(
+            conversationStore: fixture.store, toolRuntime: fixture.runtime, sharedSettings: fixture.settings
+        ) { _ = coordinator.job(for: requestId) }
+        XCTAssertEqual(coordinator.activeJobs[requestId]?.responseId, "response-live")
+        coordinator.resumeDetachedResponsesIfNeeded()
+        XCTAssertNil(coordinator.activeDetachedResponseTasks[requestId])
+        XCTAssertTrue(host.isRunning)
+        XCTAssertTrue(host.handoffCurrentGenerationToBackground(conversationStore: fixture.store))
+        XCTAssertFalse(host.isRunning)
+        let consumer = try XCTUnwrap(coordinator.activeDetachedResponseTasks[requestId])
+        coordinator.resumeDetachedResponsesIfNeeded()
+        XCTAssertEqual(coordinator.activeDetachedResponseTasks[requestId], consumer)
+    }
+
+    func testCancelledResponsePreservesDisplayHistoryAndPartialRegardlessOfUploadLength() async throws {
+        let user = F.userMessage("new")
+        let history = [F.userMessage("old"), F.assistantText("answer"), user]
+        let system = UIMessage.companion.system(prompt: "request only")
+        for (display, upload) in [([user], [system, user]), (history, [user])] {
+            let harness = makeHarness(seedMessages: display)
+            let fixture = try await fixture(harness: harness, provider: GatedProvider())
+            let runId = "response-cancel-\(UUID().uuidString)"
+            defer { cleanUp(fixture, runId: runId) }
+            await fixture.store.saveCurrent(messages: display)
+            let (job, requestId) = try await makeResponseJob(fixture, runId: runId, uploadMessages: upload)
+            let accumulator = fixture.coordinator.makeDetachedResponseAccumulator(job: job)
+            accumulator.append(F.streamChunk(delta: F.assistantText("partial")))
+            accumulator.recordCheckpoint(sequenceNumber: 1)
+            let partial = try XCTUnwrap(accumulator.messages.last)
+            XCTAssertEqual(partial.toText(), "partial")
+            XCTAssertTrue(fixture.coordinator.cancelJob(runId: runId))
+            let finished = await waitForCondition { fixture.coordinator.activeJobs[requestId] == nil }
+            XCTAssertTrue(finished)
+            let terminal = try await fixture.coordinator.runStore.snapshot(runId: runId)
+            XCTAssertEqual(terminal?.status, .cancelled)
+            let reopened = IOSConversationStore(baseDirectory: fixture.directory)
+            await reopened.bootstrap()
+            let messages = await reopened.messages(for: job.conversationId)
+            XCTAssertEqual(messages?.map(\.id), (display + [partial]).map(\.id))
+            XCTAssertEqual(messages?.last?.toText(), "partial")
+        }
     }
 
     func testCompletedDetachedResponseTransfersExistingOwnerToToolLoopOnce() async throws {

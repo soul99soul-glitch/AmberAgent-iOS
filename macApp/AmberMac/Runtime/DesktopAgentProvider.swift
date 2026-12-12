@@ -656,7 +656,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     private let scopeLock = NSLock()
     private var skillScope = DesktopSkillToolScope()
     /// Read-only access to the stored transcript, including turns a summary folded away.
-    let historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))?
+    let historySnapshot: DesktopHistorySnapshotProvider?
     let approvalPolicy: DesktopApprovalPolicy?
     let isSpecialistBot: Bool
     let relayHop: Int
@@ -693,7 +693,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         knowledge: DesktopKnowledgeStore, mcp: DesktopMCPManager, declarations: [DesktopToolDeclaration],
         exposure: IosToolExposureBridge, sourceMessageIDs: [String], collaborations: DesktopCollaborations,
         searchSettings: DesktopSearchSettings, plugins: DesktopPluginStore? = nil, approvalPolicy: DesktopApprovalPolicy? = nil,
-        historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))? = nil,
+        historySnapshot: DesktopHistorySnapshotProvider? = nil,
         isSpecialistBot: Bool = false, relayHop: Int = 0,
         executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)? = nil,
         applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil,
@@ -920,17 +920,17 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 ))
             case "history_search":
                 guard let snapshot = historySnapshot else { return .failed("当前会话没有可检索的历史记录。") }
-                let state = await snapshot()
                 let query = try Self.string("query", args)
                 let limit = args["limit"] as? Int ?? 8
+                let state = try await snapshot()
                 let hits = DesktopHistoryTools.search(query: query, in: state.messages, covered: state.coveredIDs, limit: limit)
                 output = try DesktopHistoryTools.hitsJSON(hits)
             case "history_fetch":
                 guard let snapshot = historySnapshot else { return .failed("当前会话没有可检索的历史记录。") }
-                let state = await snapshot()
                 guard let id = UUID(uuidString: try Self.string("message_id", args)) else {
                     throw DesktopRuntimeError.message("message_id 须为消息 UUID。")
                 }
+                let state = try await snapshot()
                 output = try Self.json(try DesktopHistoryTools.fetch(id, in: state.messages, covered: state.coveredIDs))
             case "skills_list", "use_skill", "skill_enable", "skill_disable", "memory_tool", "agent_soul_get", "agent_soul_update":
                 if isSpecialistBot && tool.toolName == "agent_soul_update" {

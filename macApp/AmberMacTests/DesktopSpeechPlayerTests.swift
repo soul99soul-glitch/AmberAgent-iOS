@@ -107,4 +107,41 @@ import XCTest
         XCTAssertTrue(backend.requests.isEmpty)
         XCTAssertFalse(player.isLoadingVoices)
     }
+    func testPreviewAndReadAloudCannotInterruptCallTailOrStopAnUnrelatedOwner() async throws {
+        let backend = Backend(), config = settings()
+        let player = DesktopSpeechPlayer(settings: config, backend: backend)
+        let previewID = UUID(), messageID = UUID()
+        XCTAssertTrue(player.speak(text: "preview", messageID: previewID))
+        player.stop(messageID: messageID)
+        XCTAssertEqual(player.currentMessageID, previewID)
+        let transport = DesktopVoiceAndRealtimeTests.StubCascadedTransport()
+        let session = DesktopVoiceCallSession(
+            permissionChecker: DesktopVoiceAndRealtimeTests.StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: DesktopVoiceAndRealtimeTests.StubAudioPipeline(), speechPlayer: player,
+            asrFactory: { _ in DesktopVoiceAndRealtimeTests.StubASRService() }, transportFactory: { transport })
+        let owner = DesktopConversation()
+        let workspace = DesktopWorkspace(settings: config, storage: DesktopMemoryConversationStorage([owner]),
+            provider: DesktopVoiceAndRealtimeTests.StubTextProvider(), initialConversations: [owner],
+            speech: player, voiceCall: session)
+        await session.startCall(workspace: workspace)
+        defer { session.endCall() }
+        XCTAssertFalse(player.speak(text: "朗读", messageID: messageID))
+        session.handleCommittedUserTranscript("请介绍一下今天的日程")
+        let callbacks = try XCTUnwrap(transport.callbacks)
+        callbacks.onAssistantTextDelta("这是最后一句话。")
+        callbacks.onAssistantTurnCompleted()
+        XCTAssertEqual(session.phase, .speaking)
+        let tail = try XCTUnwrap(backend.requests.last)
+        let stops = backend.stopCount
+        player.stop(messageID: previewID)
+        player.stop(messageID: messageID)
+        XCTAssertFalse(player.speak(text: "试听", messageID: previewID))
+        XCTAssertEqual(backend.stopCount, stops)
+        XCTAssertEqual(session.phase, .speaking)
+        backend.complete(tail.id)
+        XCTAssertEqual(session.phase, .listening)
+        session.endCall()
+        XCTAssertTrue(player.speak(text: "恢复朗读", messageID: messageID))
+    }
+
 }

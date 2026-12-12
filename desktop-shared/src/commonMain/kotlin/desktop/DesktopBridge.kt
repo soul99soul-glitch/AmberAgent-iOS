@@ -705,6 +705,19 @@ class DesktopConversationRepository(private val directory: String) {
         )
     }
 
+    // The message_ids index includes unselected variants. Checkpoints require the selected path in order.
+    @Throws(Throwable::class)
+    suspend fun olderMessageIDs(id: String, beforeSeq: Long): String = withContext(Dispatchers.Default) {
+        val convId = Uuid.parse(id)
+        val bySeq = storage.messageSeqsInRange(convId, Long.MIN_VALUE, limit = Int.MAX_VALUE)
+            .entries.filter { it.value < beforeSeq }.groupBy({ it.value }, { it.key })
+        // Read bodies only for nodes where the index alone cannot tell which variant is active.
+        val branched = bySeq.values.filter { it.size > 1 }.map { it.first() }
+        val selected = storage.fetchNodesByMessageId(convId, branched)
+            .associate { (seq, node) -> seq to node.currentMessage.id.toString() }
+        desktopJson.encodeToString(bySeq.keys.sorted().map { seq -> selected[seq] ?: bySeq.getValue(seq).single() })
+    }
+
     @Throws(Throwable::class)
     suspend fun loadOlderMessages(id: String, beforeSeq: Long, limit: Int = 60): String = withContext(Dispatchers.Default) {
         val page = storage.loadOlderNodes(Uuid.parse(id), beforeSeq = beforeSeq, limit = limit)
@@ -972,20 +985,20 @@ class DesktopConversationRepository(private val directory: String) {
     suspend fun exportDocumentInWindow(json: String, windowStartSeq: Long): String = withContext(Dispatchers.Default) {
         val envelope = desktopJson.decodeFromString<DesktopConversation>(json)
         val convId = Uuid.parse(envelope.id)
-        // A failed disk save must still allow a backup of the complete in-memory snapshot.
-        val existing = runCatching { loadExistingForWindow(convId, windowStartSeq) }.getOrElse {
-            if (it is CancellationException) throw it
-            null
+        // Only a complete in-memory envelope (or an explicit rescue) may stand on its own.
+        val existing = if (windowStartSeq == Long.MIN_VALUE) {
+            runCatching { storage.loadConversation(convId) }.getOrElse {
+                if (it is CancellationException) throw it
+                null
+            }
+        } else {
+            checkNotNull(loadExistingForWindow(convId, windowStartSeq)) { "无法读取完整会话，原始记录已不可用。" }
         }
         val windowMerged = envelope.toConversation(existing).copy(title = envelope.title, isPinned = envelope.isPinned)
-        val fullNodes = if (windowStartSeq > Long.MIN_VALUE && existing != null) {
-            val earlier = runCatching {
-                storage.nodesInSeqRange(convId, Long.MIN_VALUE, windowStartSeq - 1L, limit = Int.MAX_VALUE).map { it.second }
-            }.getOrElse {
-                if (it is CancellationException) throw it
-                emptyList()
-            }
-            earlier + windowMerged.messageNodes
+        val fullNodes = if (windowStartSeq > Long.MIN_VALUE) {
+            val earlier = storage.nodesInSeqRange(convId, Long.MIN_VALUE, windowStartSeq - 1L, limit = Int.MAX_VALUE)
+            check(earlier.isNotEmpty()) { "无法读取更早的消息，不能完整导出。" }
+            earlier.map { it.second } + windowMerged.messageNodes
         } else {
             windowMerged.messageNodes
         }

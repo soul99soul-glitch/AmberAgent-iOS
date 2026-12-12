@@ -34,11 +34,13 @@ struct CloudConfigSettingsView: View {
                             notPairedSection
                         } else {
                             feedbackBanner
-                            primarySwitchSection
-                            backgroundLookupSection
-                            localSyncSection
-                            remoteSearchSection
-                            advancedSection
+                            if store.cloudConfigReadIssue == nil || store.cloudImporting {
+                                primarySwitchSection
+                                backgroundLookupSection
+                                localSyncSection
+                                remoteSearchSection
+                                advancedSection
+                            }
                         }
                     }
                     .padding(.bottom, 36)
@@ -261,7 +263,32 @@ struct CloudConfigSettingsView: View {
 
     @ViewBuilder
     private var feedbackBanner: some View {
-        if let notice = store.notice {
+        if let error = store.cloudConfigError {
+            AmberFormGroup {
+                HStack(spacing: 10) {
+                    if store.cloudConfigLoading {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                    Text(verbatim: error)
+                        .font(.subheadline)
+                        .foregroundStyle(AmberTheme.foreground)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !store.cloudConfigLoading {
+                        Button(macGatewayL("重新读取")) { Task { await store.refreshCloudConfig() } }
+                            .font(.subheadline.weight(.medium))
+                            .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .padding(.bottom, 4)
+        } else if let notice = store.notice {
             AmberFormGroup {
                 HStack(spacing: 10) {
                     Image(systemName: notice.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -270,22 +297,6 @@ struct CloudConfigSettingsView: View {
                     Text(verbatim: notice.text)
                         .font(.subheadline)
                         .foregroundStyle(notice.isError ? .orange : AmberTheme.foreground)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-            }
-            .padding(.bottom, 4)
-        } else if let error = store.cloudConfigError {
-            AmberFormGroup {
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    Text(verbatim: error)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -765,10 +776,7 @@ struct CloudConfigSettingsView: View {
     }
 
     private var remoteHint: String {
-        if store.cloudConfigLoading { return macGatewayL("正在读取云端配置…") }
-        if !store.cloudConfigAvailable { return macGatewayL("云端接口待接入，等待服务端更新") }
-        if let error = store.cloudConfigError { return error }
-        return macGatewayL("云端尚未设置模型")
+        store.cloudConfig == nil ? macGatewayL("正在读取云端配置…") : macGatewayL("云端尚未设置模型")
     }
 
     private var refreshButton: some View {
@@ -779,6 +787,7 @@ struct CloudConfigSettingsView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(AmberTheme.accent)
+        .disabled(store.cloudConfigLoading || store.cloudImporting)
         .accessibilityLabel(Text(verbatim: macGatewayL("刷新")))
     }
 

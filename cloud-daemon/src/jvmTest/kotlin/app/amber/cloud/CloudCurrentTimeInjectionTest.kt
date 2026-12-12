@@ -322,6 +322,7 @@ class CloudCurrentTimeInjectionTest {
                     UIMessage.assistant("好的")
                 },
                 routerTools = { kernel.router.routerTools },
+                contextManager = kernel.contextManager,
                 contextMessages = {
                     listOf(
                         UIMessage.system("router-sys"),

@@ -8,6 +8,7 @@ extension DesktopWorkspace {
     /// from a compacted history instead of relying on the budget fit. The user's manual control
     /// (「压缩上下文」/「恢复完整上下文」) keeps working exactly as before.
     func scheduleAutomaticCompaction(owner: UUID) {
+        guard !isStorageReadOnlyLegacyFallback else { return }
         guard !generatingConversationIDs.contains(owner), !isLoading, !mutatingBranchConversationIDs.contains(owner),
               !isManagingBackup, !hasBackgroundWriter(owner), !insights.activeOwners.contains(owner),
               // A conversation that is not durably saved must not start another model call on top of it.
@@ -23,7 +24,7 @@ extension DesktopWorkspace {
             model: settings.selectedProvider?.selectedModel, extraText: settings.systemPrompt) else { return }
         // Nothing new to fold in: the existing summary already covers everything the boundary would.
         let covered = insights.value(.compact, for: conversation)?.sourceMessageIDs.count ?? 0
-        guard boundary > covered else { return }
+        guard boundary + (insights.unloadedPrefixIDs[owner]?.count ?? 0) > covered else { return }
         do {
             let request = try requestConfiguration(.compaction)
             // Snapshot the checkpoint count *before* the attempt: "is there a summary?" is true forever once one
@@ -47,6 +48,7 @@ extension DesktopWorkspace {
     }
 
     func delete(_ id: UUID, onStorageFailure: (@MainActor () throws -> Void)? = nil) {
+        guard allowConversationWrite() else { return }
         guard !mutatingBranchConversationIDs.contains(id) else {
             recordError("正在保存消息更改，请稍候再删除会话。", owner: id); return
         }
@@ -69,6 +71,7 @@ extension DesktopWorkspace {
         recipes.cancel(conversationID: id)
         collaborations.cancel(parentConversationID: id)
         let recoverable = conversations.first { $0.id == id }
+        let savedWindow = conversationWindows[id]
         let savedDraft = selectedID == id ? draft : drafts[id]
         let savedAttachments = selectedID == id ? pendingAttachments : attachments[id]
         let savedQueue = instructionQueue.filter { $0.conversationID == id }
@@ -117,7 +120,10 @@ extension DesktopWorkspace {
                 } catch {
                     self.recordError("无法恢复专职 Bot 设置。请检查磁盘或文件权限。", owner: self.selectedID)
                 }
-                if let recoverable { self.insertLoadedConversation(recoverable) }
+                if let recoverable {
+                    self.conversationWindows[id] = savedWindow
+                    self.insertLoadedConversation(recoverable)
+                }
                 self.summaries = DesktopConversationSummary.ordered(self.summaries + [summary])
                 self.refreshSidebar()
                 self.drafts[id] = savedDraft
@@ -130,6 +136,7 @@ extension DesktopWorkspace {
     }
 
     func rename(_ id: UUID, title: String) {
+        guard allowConversationWrite() else { return }
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, let index = summaries.firstIndex(where: { $0.id == id }) else { return }
         summaries[index].title = title
@@ -140,6 +147,7 @@ extension DesktopWorkspace {
     }
 
     func togglePin(_ id: UUID) {
+        guard allowConversationWrite() else { return }
         guard let index = summaries.firstIndex(where: { $0.id == id }) else { return }
         let value = !summaries[index].isPinned
         summaries[index].isPinned = value
@@ -151,6 +159,7 @@ extension DesktopWorkspace {
     }
 
     func persist(_ value: DesktopConversation, streamingCheckpoint: Bool = false) {
+        guard !isStorageReadOnlyLegacyFallback else { return }
         if streamingCheckpoint {
             guard lastStreamingCheckpoints[value.id] != value else { return }
             lastStreamingCheckpoints[value.id] = value
@@ -163,9 +172,9 @@ extension DesktopWorkspace {
         enqueue(ownerID: value.id) {
             let savedWindow = try await self.storage.saveWindow(value, windowStartSeq: capturedWindowStartSeq)
             let saved = savedWindow.conversation
+            guard let index = self.conversations.firstIndex(where: { $0.id == value.id }) else { return }
             self.applySavedWindow(savedWindow, for: value.id)
             self.durableConversationIDs.insert(value.id)
-            guard let index = self.conversations.firstIndex(where: { $0.id == value.id }) else { return }
             // Keep first-match semantics from the old linear searches without paying O(N²)
             // when a long conversation is checkpointed during streaming.
             var previousByID: [UUID: DesktopMessage] = [:]
@@ -220,6 +229,7 @@ extension DesktopWorkspace {
 
     func enqueue(ownerID: UUID? = nil, kind: WriteKind = .messages,
         _ action: @escaping @MainActor () async throws -> Void) {
+        guard !isStorageReadOnlyLegacyFallback else { return }
         if let ownerID { pendingConversationWrites[ownerID, default: 0] += 1 }
         let previous = persistence
         persistence = Task { [weak self] in
@@ -299,7 +309,7 @@ extension DesktopWorkspace {
     func waitUntilLoaded() async { await loadingTask?.value }
 
     var canAcceptAttachments: Bool {
-        !isLoading && !isLoadingSelectedConversation && !selectedConversationUnavailable
+        !isStorageReadOnlyLegacyFallback && !isLoading && !isLoadingSelectedConversation && !selectedConversationUnavailable
             && selectedSupplementTask == nil && !isSelectedConversationMutatingBranch && !isManagingBackup
     }
 

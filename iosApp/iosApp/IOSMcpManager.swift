@@ -11,11 +11,14 @@ struct IOSMcpDiscoveredTool: Equatable, Identifiable {
 
 enum IOSMcpManagerError: LocalizedError, Equatable {
     case ambiguousServerName(String)
+    case duplicateToolName
 
     var errorDescription: String? {
         switch self {
         case .ambiguousServerName(let name):
             "MCP server name is ambiguous across configured sources: \(name)"
+        case .duplicateToolName:
+            "服务器返回了重名工具，未更新工具列表。"
         }
     }
 }
@@ -72,7 +75,7 @@ final class IOSMcpManager {
     }
 
     func refreshServers() {
-        let configuredServers = serverProvider()
+        let configuredServers = serverProvider().map { $0.droppingConflictingTools() }
         let serversByName = Dictionary(grouping: configuredServers, by: \.name)
         ambiguousServerNames = Set(serversByName.compactMap { name, candidates in
             guard let first = candidates.first else { return nil }
@@ -372,13 +375,7 @@ final class IOSMcpManager {
             do {
                 _ = try await client.connect(config: server)
                 let listedTools = try await client.listTools()
-                let merged = Self.applyingAuthoritativeSafetyAnnotations(
-                    from: listedTools,
-                    to: discoveredToolSink(server.name, listedTools) ?? Self.mergeDiscoveredTools(
-                        discovered: listedTools,
-                        existing: server.tools
-                    )
-                )
+                let merged = try mergeListedTools(listedTools, for: server)
                 if let index = servers.firstIndex(where: { $0.name == server.name }) {
                     servers[index] = server.withTools(merged)
                 }
@@ -409,11 +406,16 @@ final class IOSMcpManager {
         }
     }
 
-    private static func applyingAuthoritativeSafetyAnnotations(
-        from discovered: [IOSMcpTool],
-        to merged: [IOSMcpTool]
-    ) -> [IOSMcpTool] {
-        let discoveredByName = Dictionary(uniqueKeysWithValues: discovered.map { ($0.name, $0) })
+    private func mergeListedTools(_ discovered: [IOSMcpTool], for server: IOSMcpServerConfig) throws -> [IOSMcpTool] {
+        // Validate all pages before the sink can replace the last usable catalog.
+        var discoveredByName: [String: IOSMcpTool] = [:]
+        for tool in discovered {
+            guard discoveredByName.updateValue(tool, forKey: tool.name) == nil else {
+                throw IOSMcpManagerError.duplicateToolName
+            }
+        }
+        let merged = discoveredToolSink(server.name, discovered)
+            ?? Self.mergeDiscoveredTools(discovered: discovered, existing: server.tools)
         return merged.map { tool in
             IOSMcpTool(
                 name: tool.name,
@@ -474,18 +476,9 @@ final class IOSMcpManager {
                     server: server,
                     client: client
                 )
-                try self.validateSessionRecoveryOwnership(
-                    id: recoveryID,
-                    generation: generation,
-                    server: server,
-                    client: client
-                )
-                let mergedTools = Self.applyingAuthoritativeSafetyAnnotations(
-                    from: listedTools,
-                    to: self.discoveredToolSink(server.name, listedTools) ?? Self.mergeDiscoveredTools(
-                        discovered: listedTools,
-                        existing: self.servers.first(where: { $0.name == server.name })?.tools ?? server.tools
-                    )
+                let mergedTools = try self.mergeListedTools(
+                    listedTools,
+                    for: self.servers.first(where: { $0.name == server.name }) ?? server
                 )
                 try self.validateSessionRecoveryOwnership(
                     id: recoveryID,
@@ -615,18 +608,15 @@ final class IOSMcpManager {
         do {
             _ = try await client.connect(config: server)
             let listedTools = try await client.listTools()
-            let mergedTools = Self.applyingAuthoritativeSafetyAnnotations(
-                from: listedTools,
-                to: discoveredToolSink(server.name, listedTools) ?? Self.mergeDiscoveredTools(
-                    discovered: listedTools,
-                    existing: server.tools
-                )
-            )
+            let mergedTools = try mergeListedTools(listedTools, for: server)
             if let index = servers.firstIndex(where: { $0.name == server.name }) {
                 servers[index] = server.withTools(mergedTools)
             }
             statusByServer[server.name] = .connected
             return mergedTools.map { IOSMcpDiscoveredTool(serverName: server.name, tool: $0) }
+        } catch IOSMcpManagerError.duplicateToolName {
+            statusByServer[server.name] = .error(IOSMcpManagerError.duplicateToolName.localizedDescription)
+            return server.tools.map { IOSMcpDiscoveredTool(serverName: server.name, tool: $0) }
         } catch {
             statusByServer[server.name] = .error(IOSWebMountRedactor.redactedText(error.localizedDescription))
             return []

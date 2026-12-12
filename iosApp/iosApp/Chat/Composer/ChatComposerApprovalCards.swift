@@ -57,29 +57,25 @@ struct ChatComposerApprovalCards: View {
                 }
             }
 
-            if let request = viewModel.pendingMemoryApproval {
+            if let card = viewModel.currentRun.state.approvalCards.visible(.memory),
+               case .memory(let request) = card.prompt {
                 MemoryToolApprovalCard(
                     request: request,
-                    onApprove: {
-                        viewModel.approvePendingMemoryTool()
-                    },
-                    onDeny: {
-                        viewModel.denyPendingMemoryTool()
-                    }
+                    onApprove: { viewModel.resolveComposerApproval(card, allow: true) },
+                    onDeny: { viewModel.resolveComposerApproval(card, allow: false) }
                 )
+                .id(card.id)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if let request = viewModel.pendingSearchApproval {
+            if let card = viewModel.currentRun.state.approvalCards.visible(.search),
+               case .search(let request) = card.prompt {
                 SearchToolApprovalCard(
                     request: request,
-                    onApprove: {
-                        viewModel.approvePendingSearchTool()
-                    },
-                    onDeny: {
-                        viewModel.denyPendingSearchTool()
-                    }
+                    onApprove: { viewModel.resolveComposerApproval(card, allow: true) },
+                    onDeny: { viewModel.resolveComposerApproval(card, allow: false) }
                 )
+                .id(card.id)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -105,16 +101,14 @@ struct ChatComposerApprovalCards: View {
                 .transition(webMountApprovalTransition)
             }
 
-            if let request = viewModel.pendingWorkspaceApproval {
+            if let card = viewModel.currentRun.state.approvalCards.visible(.workspace),
+               case .workspace(let request) = card.prompt {
                 WorkspaceToolApprovalCard(
                     request: request,
-                    onApprove: {
-                        viewModel.approvePendingWorkspaceTool()
-                    },
-                    onDeny: {
-                        viewModel.denyPendingWorkspaceTool()
-                    }
+                    onApprove: { viewModel.resolveComposerApproval(card, allow: true) },
+                    onDeny: { viewModel.resolveComposerApproval(card, allow: false) }
                 )
+                .id(card.id)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -172,16 +166,14 @@ struct ChatComposerApprovalCards: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if let request = viewModel.pendingCouncilApproval {
+            if let card = viewModel.currentRun.state.approvalCards.visible(.council),
+               case .council(let request) = card.prompt {
                 CouncilToolApprovalCard(
                     request: request,
-                    onApprove: {
-                        viewModel.approvePendingCouncilTool()
-                    },
-                    onDeny: {
-                        viewModel.denyPendingCouncilTool()
-                    }
+                    onApprove: { viewModel.resolveComposerApproval(card, allow: true) },
+                    onDeny: { viewModel.resolveComposerApproval(card, allow: false) }
                 )
+                .id(card.id)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 

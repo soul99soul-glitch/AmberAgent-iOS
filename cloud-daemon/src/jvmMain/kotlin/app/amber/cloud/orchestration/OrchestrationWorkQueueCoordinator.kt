@@ -273,6 +273,9 @@ internal class OrchestrationWorkQueueCoordinator(
         val resultItems = mutableListOf<CloudWorkItemRecord>()
         val replayedIds = linkedSetOf<String>()
 
+        // Validate every key before creating any conversation, subscription or queue entry.
+        data class Candidate(val spec: WorkItemSubmissionSpec, val fingerprint: String, val existing: CloudWorkItemRecord?)
+        val candidates = linkedMapOf<String, Candidate>()
         for (spec in items) {
             val workItemId = "work:" + OrchestrationHash.sha256Hex(
                 "${coord.activeSessionId}|$scopeKey|${spec.taskKey}"
@@ -288,13 +291,20 @@ internal class OrchestrationWorkQueueCoordinator(
                 }
             )
 
-            val existingItem = kernel.store.getWorkItem(workItemId)
+            val previous = candidates[workItemId]
+            val stored = previous?.existing ?: kernel.store.getWorkItem(workItemId)
+            val priorFingerprint = previous?.fingerprint ?: stored?.taskFingerprint
+            if (priorFingerprint != null && priorFingerprint != fingerprint) {
+                throw WorkItemConflictException(
+                    "conflict: 相同 (scopeKey=$scopeKey, taskKey=${spec.taskKey}) 已存在但任务内容指纹不同"
+                )
+            }
+            if (previous == null) candidates[workItemId] = Candidate(spec, fingerprint, stored)
+        }
+
+        for ((workItemId, candidate) in candidates) {
+            val (spec, fingerprint, existingItem) = candidate
             if (existingItem != null) {
-                if (existingItem.taskFingerprint != fingerprint) {
-                    throw WorkItemConflictException(
-                        "conflict: 相同 (scopeKey=$scopeKey, taskKey=${spec.taskKey}) 已存在但任务内容指纹不同"
-                    )
-                }
                 replayedIds.add(workItemId)
                 resultItems.add(existingItem)
                 continue

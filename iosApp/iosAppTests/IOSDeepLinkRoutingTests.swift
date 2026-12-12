@@ -2,6 +2,38 @@ import XCTest
 @testable import iosApp
 
 final class IOSDeepLinkRoutingTests: XCTestCase {
+    @MainActor
+    func testVerifiedLocalTaskRevealsChatAndRoutesNextMessageLocally() {
+        let suite = "local-task-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gateway = MacGatewayStore(defaults: defaults)
+        let connection = MacGatewayConnection(
+            gatewayId: "paired", name: "Cloud", addrs: ["cloud.example"], port: 443,
+            fingerprint: "fp", deviceId: "test", role: .cloud
+        )
+        let client = MacGatewayClient(
+            addrs: connection.addrs, port: 443, fingerprint: "fp", token: "test",
+            transport: { _, _ in throw URLError(.notConnectedToInternet) }
+        )
+        gateway.configureForTesting(connection: connection, client: client)
+        defer { gateway.stopCloudDialoguePolling() }
+        let router = RouterPath()
+        router.path = [.settings]
+        gateway.composerExecutionTarget = .cloud
+        gateway.setCloudMainDialogueSelected(true)
+        XCTAssertTrue(gateway.isCloudMainDialogueSelected)
+        XCTAssertEqual(gateway.effectiveComposerTarget, .cloud)
+        AppShell.presentLocalTask(router: router, gatewayStore: gateway)
+        XCTAssertTrue(router.isShowingChat)
+        XCTAssertFalse(gateway.isCloudMainDialogueSelected)
+        XCTAssertEqual(gateway.effectiveComposerTarget, .local)
+        XCTAssertEqual(router.localTaskPresentationRevision, 1)
+        // A second open may target the same root while a remote follow-up is armed.
+        AppShell.presentLocalTask(router: router, gatewayStore: gateway)
+        XCTAssertEqual(router.localTaskPresentationRevision, 2)
+    }
+
     func testCloudTaskDeepLinkRoundTripAndValidation() throws {
         let workItemId = "work:0123456789abcdef0123456789abcdef"
         let url = try XCTUnwrap(URL(string: "amber://cloud-task/\(workItemId)"))

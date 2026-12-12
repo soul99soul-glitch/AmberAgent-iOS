@@ -39,6 +39,22 @@ struct IOSMcpTool: Codable, Equatable, Identifiable {
     }
 }
 
+enum IOSMcpConfigError: LocalizedError, Equatable {
+    case duplicateHeader(Int, Int)
+    case missingCredential
+    case credentialWriteFailed
+    case credentialRollbackFailed
+
+    var errorDescription: String? {
+        switch self {
+        case let .duplicateHeader(first, second): "第 \(first) 行和第 \(second) 行的请求头重名，请修改后再保存。"
+        case .missingCredential: "未能读取请求头凭据，请重新填写。"
+        case .credentialWriteFailed: "凭据未能安全保存，配置没有提交。请重试。"
+        case .credentialRollbackFailed: "配置没有提交，部分旧凭据未能恢复。请重新填写。"
+        }
+    }
+}
+
 enum IOSMcpServerConfig: Equatable, Identifiable {
     case streamableHTTP(name: String, url: String, headers: [String: String] = [:], enabled: Bool = true, tools: [IOSMcpTool] = [])
     case sse(name: String, url: String, headers: [String: String] = [:], enabled: Bool = true, tools: [IOSMcpTool] = [])
@@ -105,6 +121,13 @@ enum IOSMcpServerConfig: Equatable, Identifiable {
         case .sse(let name, let url, let headers, let enabled, _):
             return .sse(name: name, url: url, headers: headers, enabled: enabled, tools: tools)
         }
+    }
+
+    // Conflicting cached entries cannot establish a tool's permissions or enable state.
+    func droppingConflictingTools() -> IOSMcpServerConfig {
+        let grouped = Dictionary(grouping: tools, by: \.name)
+        guard grouped.count != tools.count else { return self }
+        return withTools(tools.filter { grouped[$0.name]?.count == 1 })
     }
 
     func withHeaders(_ headers: [String: String]) -> IOSMcpServerConfig {
@@ -667,6 +690,9 @@ final class IOSMcpClient {
     }
 
     private func establishConnectionWithoutRequestSlot(config: IOSMcpServerConfig) async throws -> Bool {
+        guard !config.headers.values.contains(IOSCredentialRedactor.mask) else {
+            throw IOSMcpConfigError.missingCredential
+        }
         if let previousConfig = self.config {
             transport.disconnect(config: previousConfig)
         }

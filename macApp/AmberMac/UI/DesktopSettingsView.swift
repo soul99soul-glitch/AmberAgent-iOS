@@ -113,7 +113,7 @@ struct DesktopSettingsView: View {
         }
         .onDisappear {
             catalogRequest.cancel(); login.cancel(); siwcLogin.cancel()
-            if speech?.currentMessageID == speechPreviewID { speech?.stop() }
+            speech?.stop(messageID: speechPreviewID)
         }
         .confirmationDialog("有尚未保存的配置", isPresented: $confirmsSwitch, titleVisibility: .visible) {
             Button("保存并继续") {
@@ -693,8 +693,7 @@ struct DesktopSettingsView: View {
             }.padding(.top, 6)
         }
         Button(draft.selectedModelID == id ? "当前模型" : "保存并使用此模型") {
-            draft.selectedModelID = id
-            if save() { settings.selectModel(id) }
+            save(using: id)
         }.disabled(!model.enabled || !canSave)
     }
 
@@ -906,8 +905,9 @@ struct DesktopSettingsView: View {
                     HStack {
                         Button("试听") {
                             speech.speak(text: "你好，我是\(settings.assistantDisplayName)。这是系统朗读试听。", messageID: speechPreviewID)
-                        }
-                        Button("停止朗读") { speech.stop() }.disabled(!speech.isSpeaking)
+                        }.disabled(speech.isReservedForCall)
+                        Button("停止朗读") { speech.stop(messageID: speechPreviewID) }
+                            .disabled(speech.currentMessageID != speechPreviewID)
                         if speech.isLoadingVoices { ProgressView().controlSize(.small) }
                     }
                     if let error = speech.error { Text(error).font(.system(size: 12)).foregroundStyle(DesktopTheme.accent) }
@@ -1117,10 +1117,12 @@ struct DesktopSettingsView: View {
         grokSignedIn = id.map { IOSGrokOAuthAuthStore.load(providerId: $0.uuidString.lowercased()) != nil } ?? false
         #endif
     }
-    @discardableResult private func save() -> Bool {
+    @discardableResult private func save(using modelID: UUID? = nil) -> Bool {
         do {
-            let value = try configuredDraft()
-            try settings.saveProvider(value, apiKey: apiKey)
+            var value = try configuredDraft()
+            if let modelID { value.selectedModelID = modelID }
+            try settings.saveProvider(value, apiKey: apiKey, editing: modelID == nil ? savedDraft : nil)
+            if let modelID { settings.selectModel(modelID) }
             load(value.id)
             status = "已保存"; failed = false
             return !credentialLoadFailed

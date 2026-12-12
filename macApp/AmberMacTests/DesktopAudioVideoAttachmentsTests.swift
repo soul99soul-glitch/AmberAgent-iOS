@@ -4,6 +4,11 @@ import Testing
 
 @MainActor
 struct DesktopAudioVideoAttachmentsTests {
+    @Test func inlineMediaNeverUsesPayloadAsDisplayTitle() {
+        #expect(DesktopVideoMedia(url: "data:video/mp4;base64,c2VjcmV0").displayTitle == "视频")
+        #expect(DesktopAudioMedia(url: "data:audio/mpeg;base64,c2VjcmV0").displayTitle == "音频")
+        #expect(DesktopAudioMedia(url: "file:///voice.m4a").displayTitle == "voice.m4a")
+    }
 
     private func mediaDoc(kind: DesktopImportedDocument.Kind, name: String, mime: String, bytes: Int = 1024 * 1024, duration: Double? = 12.0) -> DesktopImportedDocument {
         DesktopImportedDocument(
@@ -44,10 +49,10 @@ struct DesktopAudioVideoAttachmentsTests {
     }
 
     @Test func auxiliaryRoutingEnforcesDualLayerModalityProtocolAndSizeGates() throws {
-        let video = mediaDoc(kind: .video, name: "clip.mp4", mime: "video/mp4")
-        let m4a = mediaDoc(kind: .audio, name: "voice.m4a", mime: "audio/mp4")
-        let mp3 = mediaDoc(kind: .audio, name: "voice.mp3", mime: "audio/mpeg")
-        let oversized = mediaDoc(kind: .video, name: "huge.mp4", mime: "video/mp4", bytes: 16 * 1024 * 1024)
+        let video = DesktopMessageAttachment(mediaDoc(kind: .video, name: "clip.mp4", mime: "video/mp4"))
+        let m4a = DesktopMessageAttachment(mediaDoc(kind: .audio, name: "voice.m4a", mime: "audio/mp4"))
+        let mp3 = DesktopMessageAttachment(mediaDoc(kind: .audio, name: "voice.mp3", mime: "audio/mpeg"))
+        let oversized = DesktopMessageAttachment(mediaDoc(kind: .video, name: "huge.mp4", mime: "video/mp4", bytes: 16 * 1024 * 1024))
 
         let textImageOnlyModel = DesktopModelConfiguration(modelID: "gemini-2.5-pro", supportsVision: true, inputModalities: [.text, .image])
         let fullModel = DesktopModelConfiguration(modelID: "gemini-2.5-pro", supportsVision: true, inputModalities: [.text, .image, .video, .audio])

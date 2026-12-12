@@ -522,7 +522,7 @@ final class CrossDevicePhase2Tests: XCTestCase {
         store.activeCrossDeviceCardInserter = { card, target in
             inserted.append(card)
             targets.append(target)
-            if card.cardId == "result:cloud:local-task-request" { saved.fulfill() }
+            if card.cardId == "result:cloud:local-task-request#\(localID)#work:local" { saved.fulfill() }
             return true
         }
         let liveEvent = MacGatewayCloudDialogueEvent(seq: 1, id: "standalone-reply", kind: .assistantReply,

@@ -330,6 +330,16 @@ final class BackgroundGenerationKeepAlive {
         IOSBackgroundLifecycleLog.record("keepAliveBegin(\(leaseId))", detail: snapshotDetail)
     }
 
+    /// A detached response can become a local tool loop under the same run.
+    /// Keep its existing UIKit window and any already adopted system task.
+    func rebindForLocalExecution(_ leaseId: String, allowsAudioLeg: Bool, onExpire: @escaping () -> Void) {
+        guard var lease = leases[leaseId] else { return }
+        lease.onExpire = onExpire
+        lease.audioLegEligible = allowsAudioLeg
+        leases[leaseId] = lease
+        syncAudioKeepAlive()
+    }
+
     /// 生成走到任意终态时调用（完成 / 失败 / 取消都要）。幂等。
     func end(_ leaseId: String) {
         guard let lease = removeLease(leaseId) else { return }

@@ -127,13 +127,34 @@ final class IOSMemoryExtractionCoordinator {
         self.writesEnabled = writesEnabled
     }
 
+    private func memoryMode(for conversationId: String) -> ConversationMemoryMode? {
+        guard let conversations else { return nil }
+        if let current = conversations.currentConversation, current.id.toHexDashString() == conversationId {
+            return current.memoryMode
+        }
+        return conversations.allSummaries.first { $0.id.toHexDashString() == conversationId }?.memoryMode
+    }
+
+    /// Episode summaries are local to a conversation. Only the optional global
+    /// extraction shares the worker's live write permission and scope switches.
+    func episodeExtractionRuntime(for conversationId: String) -> AgentRuntimeSetting? {
+        guard let runtime = settings?.agentRuntime,
+              runtime.memoryWorker.enabled, runtime.memoryWorker.extractionEnabled,
+              runtime.enableShortTermMemory || runtime.enableLongTermMemory,
+              writesEnabled(), AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId),
+              memoryMode(for: conversationId) == .enabled else { return nil }
+        return runtime
+    }
+
     func enqueue(
         conversationId: KotlinUuid,
         baseline: [UIMessage],
         completed: [UIMessage],
         hadDirectMemoryToolMutation: Bool = false
     ) {
-        guard AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId.toHexDashString()),
+        let key = conversationId.toHexDashString()
+        guard AmberHubStore.shared.allowsGlobalMemory(conversationId: key),
+              memoryMode(for: key) != .polluted,
               let worker = settings?.agentRuntime.memoryWorker,
               worker.enabled, worker.extractionEnabled else { return }
         if hadDirectMemoryToolMutation || Self.hasSuccessfulDirectMemoryToolMutation(baseline: baseline, completed: completed) {
@@ -142,9 +163,10 @@ final class IOSMemoryExtractionCoordinator {
         // Include the initial user turn and user steer messages added during it,
         // without re-extracting the entire older conversation on every completion.
         let baselineIds = Set(baseline.map { $0.id.toHexDashString() })
-        let sources = baseline.last(where: { !Self.userText($0).isEmpty }).map { [$0] } ?? []
+        // Select the turn before filtering its text. A wake or credential-bearing
+        // turn must not cause a previous user message to be queued again.
+        let sources = baseline.last(where: { Self.isUserTurn($0) }).map { [$0] } ?? []
         let added = completed.filter { $0.role == .user && !baselineIds.contains($0.id.toHexDashString()) }
-        let key = conversationId.toHexDashString()
         var ids = pending[key] ?? []
         var explicitIds = explicitPending[key] ?? []
         var addedAny = false
@@ -234,10 +256,10 @@ final class IOSMemoryExtractionCoordinator {
         state: (foreground: Bool, idle: Bool, charging: Bool),
         runs: Int,
         explicitRuns: Int,
-        failedThisPass: Set<String>
+        skippedThisPass: Set<String>
     ) -> PendingSelection? {
         if explicitRuns < Self.maxExplicitDailyRuns {
-            for conversationKey in pending.keys.sorted() where !failedThisPass.contains(conversationKey) {
+            for conversationKey in pending.keys.sorted() where !skippedThisPass.contains(conversationKey) {
                 guard experienceWrites[conversationKey] == nil,
                       let queuedIds = pending[conversationKey],
                       let explicitIds = explicitPending[conversationKey],
@@ -254,7 +276,7 @@ final class IOSMemoryExtractionCoordinator {
             }
         }
 
-        let eligibleKeys = pending.keys.sorted().filter { !failedThisPass.contains($0) }
+        let eligibleKeys = pending.keys.sorted().filter { !skippedThisPass.contains($0) }
         guard !eligibleKeys.isEmpty else { return nil }
 
         guard !runOnlyOnIdle || state.idle else {
@@ -293,9 +315,8 @@ final class IOSMemoryExtractionCoordinator {
         isRunning = true
         defer { isRunning = false }
 
-        // A deterministically-failing conversation keeps its ids for an
-        // explicit retry but must not block the rest of the queue this pass.
-        var failedThisPass: Set<String> = []
+        // Paused and failed conversations keep their IDs without blocking the rest of the queue.
+        var skippedThisPass: Set<String> = []
         while !pending.isEmpty {
             let snapshot = settings.snapshot
             let worker = snapshot.agentRuntime.memoryWorker
@@ -316,7 +337,7 @@ final class IOSMemoryExtractionCoordinator {
                 state: state,
                 runs: runs,
                 explicitRuns: explicitRuns,
-                failedThisPass: failedThisPass
+                skippedThisPass: skippedThisPass
             ) else {
                 return
             }
@@ -340,9 +361,15 @@ final class IOSMemoryExtractionCoordinator {
                     report("会话已关闭记忆提炼，本次跳过。")
                     continue
                 }
+                if conversation.memoryMode == .polluted {
+                    skippedThisPass.insert(conversationKey)
+                    report("会话受外部内容影响，已暂停记忆提炼。")
+                    continue
+                }
                 if let unfinished = experienceWrites[conversationKey] {
-                    let fresh = IOSAgentExperienceStore.evidence(messages: conversation.currentMessages, sourceIds: Set(unfinished.sourceIds))
-                    if conversation.memoryMode == .enabled, snapshot.agentRuntime.enableLongTermMemory {
+                    let safeIds = Self.sourceTexts(conversation, ids: unfinished.sourceIds).keys
+                    let fresh = IOSAgentExperienceStore.evidence(messages: conversation.currentMessages, sourceIds: Set(safeIds))
+                    if snapshot.agentRuntime.enableLongTermMemory {
                         try persistence.experiences.save(unfinished.candidates, evidence: unfinished.evidence.filter { fresh.contains($0) },
                                                          conversationId: conversationKey, now: Int64(now().timeIntervalSince1970 * 1000))
                     }
@@ -360,9 +387,8 @@ final class IOSMemoryExtractionCoordinator {
                 // captured updatedAt as the CAS token so a concurrent edit turns
                 // an update into a plain add instead of clobbering the change.
                 let related = Self.relatedRecords(sources: sources, runtime: snapshot.agentRuntime, now: now())
-                let assistantContext = conversation.memoryMode == .polluted
-                    ? [:] : Self.assistantContext(conversation, ids: Array(sources.keys))
-                let taskEvidence = conversation.memoryMode == .polluted || !snapshot.agentRuntime.enableLongTermMemory
+                let assistantContext = Self.assistantContext(conversation, ids: Array(sources.keys))
+                let taskEvidence = !snapshot.agentRuntime.enableLongTermMemory
                     ? [] : IOSAgentExperienceStore.evidence(messages: conversation.currentMessages, sourceIds: Set(sources.keys))
                 let request = try makeRequest(
                     settings: snapshot, sources: sources,
@@ -381,9 +407,8 @@ final class IOSMemoryExtractionCoordinator {
                 // The model call suspends. Recheck the durable source and current
                 // switches, then take the latest memory snapshot before writing.
                 guard let current = try await conversations.loadConversationForOrchestration(conversationId),
-                      current.memoryMode != .disabled,
+                      current.memoryMode == .enabled,
                       AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationKey),
-                      !(conversation.memoryMode == .enabled && current.memoryMode == .polluted),
                       Self.sourceTexts(current, ids: sourceIds) == sources else {
                     report("来源会话已变化，本次未写入；稍后重新提炼。")
                     return
@@ -401,7 +426,7 @@ final class IOSMemoryExtractionCoordinator {
                     output, sources: sources, assistantContext: assistantContext,
                     related: related, conversationId: conversationKey, runtime: runtime
                 )
-                if runtime.enableLongTermMemory, current.memoryMode == .enabled {
+                if runtime.enableLongTermMemory {
                     let fresh = IOSAgentExperienceStore.evidence(messages: current.currentMessages, sourceIds: Set(sources.keys))
                     let candidates = (output.experiences ?? []).filter(\.isCredentialSafe)
                     let evidence = taskEvidence.filter { fresh.contains($0) }
@@ -426,7 +451,7 @@ final class IOSMemoryExtractionCoordinator {
                 waitingForRetry = true
                 audit.record(action: "extract", status: unfinished == nil ? "failed" : "partial", reason: reason)
                 report(reason)
-                failedThisPass.insert(conversationKey)
+                skippedThisPass.insert(conversationKey)
             }
         }
     }
@@ -456,18 +481,27 @@ final class IOSMemoryExtractionCoordinator {
         defaults.set(message, forKey: Self.statusKey)
     }
 
+    private static func isUserTurn(_ message: UIMessage) -> Bool {
+        message.role == .user && !IOSAgentExperienceStore.isInherited(message)
+            && IosMailboxMessageBridge.shared.kind(message: message) == nil
+    }
+
     private static func userText(_ message: UIMessage) -> String {
-        guard message.role == .user, !IOSAgentExperienceStore.isInherited(message), IosMailboxMessageBridge.shared.kind(message: message) == nil else { return "" }
-        return message.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }
+        guard isUserTurn(message), !ChatRuntimeContextBuilder.isScheduledWakeConversation([message]) else { return "" }
+        let text = message.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }
             .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        // File previews share the text parts. Check before truncation, including
+        // a credential that straddles the extraction boundary.
+        return IOSContextCompactionFidelity.redactCredentials(text) == text ? text : ""
     }
 
     private static func sourceTexts(_ conversation: Conversation, ids: [String]) -> [String: String] {
         var result: [String: String] = [:]
         for message in conversation.currentMessages {
             let id = message.id.toHexDashString()
+            guard ids.contains(id) else { continue }
             let text = userText(message)
-            if ids.contains(id), !text.isEmpty { result[id] = String(text.prefix(2_000)) }
+            if !text.isEmpty { result[id] = String(text.prefix(2_000)) }
         }
         return result
     }
@@ -485,7 +519,10 @@ final class IOSMemoryExtractionCoordinator {
                 if !text.isEmpty { lastAssistant = text }
             } else if message.role == .user {
                 let id = message.id.toHexDashString()
-                if ids.contains(id), let lastAssistant { result[id] = String(lastAssistant.suffix(600)) }
+                if ids.contains(id), let lastAssistant,
+                   IOSContextCompactionFidelity.redactCredentials(lastAssistant) == lastAssistant {
+                    result[id] = String(lastAssistant.suffix(600))
+                }
             }
         }
         return result
@@ -571,6 +608,7 @@ final class IOSMemoryExtractionCoordinator {
             }
             .prefix(24)
             .map(\.record)
+            .filter { IOSContextCompactionFidelity.redactCredentials($0.content) == $0.content }
     }
 
     private struct SaveResult {

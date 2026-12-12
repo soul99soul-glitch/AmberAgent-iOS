@@ -157,4 +157,98 @@ final class ChatArtifactIntegrationTests: XCTestCase {
         XCTAssertEqual(ChatArtifactPinning.visibleSnippets([], messages: branchA), [])
         XCTAssertEqual(stored.count, 2)
     }
+
+    func testColdShelfExportsEarlierSelectedArtifactsAndKeepsSelectionAcrossPaging() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        let id = try XCTUnwrap(store.currentConversationID)
+        let key = id.toHexDashString()
+        let first = IOSChatForegroundFixtures.assistantMessage(parts: [
+            UIMessagePart.Text(text: "第一版", metadata: nil),
+            UIMessagePart.Image(url: "https://example.test/first.png", metadata: nil),
+            UIMessagePart.Tool(
+                toolCallId: "write", toolName: "workspace_file_write",
+                input: #"{"path":"early.md","content":"early"}"#,
+                output: [UIMessagePart.Text(text: #"{"ok":true,"path":"/workspace/early.md","size_bytes":5}"#, metadata: nil)],
+                approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+            )
+        ])
+        let alternate = UIMessage.companion.assistant(prompt: "另一版")
+        let history = [UIMessage.companion.user(prompt: "写一段"), first]
+            + (2..<150).map { UIMessage.companion.user(prompt: "history-\($0)") }
+        await store.saveCurrent(messages: history)
+        _ = await store.appendVariant(messageIndex: 1, message: alternate)
+        _ = await store.selectVariant(messageIndex: 1, variantIndex: 0)
+        for message in [first, alternate] {
+            let messageID = ChatMessageProjector.messageId(for: message)
+            try store.artifactStore.pin(.init(
+                id: messageID, messageID: messageID, turn: 1, text: message.toText(), kind: .message
+            ), for: key)
+        }
+
+        let reopened = IOSConversationStore(baseDirectory: directory)
+        await reopened.bootstrap()
+        let model = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        model.conversationStore = reopened
+        model.reloadFromStore()
+        let controller = ChatArtifactIndexTaskController()
+        let cache = ConversationArtifactContentCache()
+        func refresh(_ reason: ChatMessageUpdateReason) async throws -> ConversationArtifactIndex {
+            let updated = expectation(description: "shelf index updated")
+            var result: ConversationArtifactIndex?
+            controller.schedule(
+                conversationID: key, store: reopened, reason: reason,
+                messageRevision: model.artifactUpdateSignal.revision, messages: model.messages,
+                widgetSettings: IOSGenerativeWidgetSettings(), contentCache: cache,
+                isForegroundRunning: false, allowArrival: false
+            ) { index, _, _, _, _ in
+                result = index
+                updated.fulfill()
+            }
+            await fulfillment(of: [updated], timeout: 5)
+            return try XCTUnwrap(result)
+        }
+        func visiblePins() -> [IOSPinnedSnippet] {
+            ChatArtifactPinning.visibleSnippets(
+                reopened.artifactStore.snippets(for: key),
+                messageIDs: Set(model.messages.map(ChatMessageProjector.messageId(for:))),
+                olderMessageIDs: controller.olderMessageIDs
+            )
+        }
+
+        let closed = try await refresh(.initialLoad)
+        XCTAssertEqual(closed.count, 0)
+        controller.isShelfOpen = true
+        let cold = try await refresh(.settingsRefresh)
+        XCTAssertEqual(model.messages.count, 80, "Opening the shelf must not inflate the timeline window")
+        XCTAssertEqual(cold.images.map(\.url), ["https://example.test/first.png"])
+        XCTAssertEqual(cold.images.first?.source.turn, 1)
+        XCTAssertEqual(visiblePins().map(\.messageID), [first.id.toHexDashString()])
+        let file = try XCTUnwrap(cold.files.first)
+        let prepared = try await ChatArtifactShelfExporter.prepare(
+            index: cold, snippets: visiblePins(), adoptedVersions: [:],
+            selectedIDs: [ChatArtifactActions.selectionID(for: file)], title: "冷开"
+        )
+        defer { try? FileManager.default.removeItem(at: prepared.directory) }
+        let exported = try XCTUnwrap(prepared.export.shareURLs.first)
+        XCTAssertEqual(try String(contentsOf: exported, encoding: .utf8), "early")
+
+        for count in [60, 10] {
+            let prepended = await model.loadOlderPage()
+            XCTAssertEqual(prepended, count)
+            XCTAssertEqual(model.artifactUpdateSignal.reason, .historyPrepended)
+            let paged = try await refresh(model.artifactUpdateSignal.reason)
+            XCTAssertEqual(paged, cold)
+            XCTAssertEqual(visiblePins().map(\.messageID), [first.id.toHexDashString()])
+        }
+        XCTAssertTrue(controller.olderMessageIDs.isEmpty)
+        _ = await reopened.selectVariant(messageIndex: 1, variantIndex: 1)
+        model.reloadFromStore(reason: .branchChange)
+        let switched = try await refresh(.branchChange)
+        XCTAssertEqual(switched.count, 0)
+        XCTAssertEqual(visiblePins().map(\.messageID), [alternate.id.toHexDashString()])
+        XCTAssertEqual(reopened.artifactStore.snippets(for: key).count, 2)
+    }
 }

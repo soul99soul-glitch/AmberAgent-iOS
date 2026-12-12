@@ -1,0 +1,116 @@
+import AVFoundation
+import XCTest
+@testable import iosApp
+
+@MainActor
+final class IOSVoiceASRTests: XCTestCase {
+    private func audio(frames: AVAudioFrameCount) throws -> AVAudioPCMBuffer {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        buffer.frameLength = frames
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        for index in 0..<Int(frames) { samples[index] = 0.5 }
+        return buffer
+    }
+
+    func testApplePushToTalkAccumulatesSystemFinalsAndWaitsForExplicitCommit() async throws {
+        let service = AppleStreamingASRService()
+        var segments: [(String, Bool) -> Void] = []
+        service.recognizeForTesting = { segments.append($0) }
+        var partials: [String] = []
+        var finals: [String] = []
+        service.onPartialTranscript = { partials.append($0) }
+        service.onFinalTranscript = { finals.append($0) }
+        service.setPushToTalkMode(true)
+        service.startListening(languageCode: "zh-CN")
+        let first = try XCTUnwrap(segments.first)
+        service.notifySpeechActivity(true)
+        first("第一", false)
+        service.notifySpeechActivity(false)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertTrue(finals.isEmpty)
+        first("第一句", true)
+        service.appendAudioBuffer(try audio(frames: 1_600))
+        XCTAssertEqual(segments.count, 2)
+        first("迟到的旧片段", true)
+        let second = try XCTUnwrap(segments.last)
+        second("第二", false)
+        second("第二句", true)
+        XCTAssertEqual(partials.last, "第一句第二句")
+        XCTAssertTrue(finals.isEmpty)
+        service.commitNow()
+        service.commitNow()
+        XCTAssertEqual(finals, ["第一句第二句"])
+
+        // Release while the new segment has audio but no partial result yet.
+        service.startListening(languageCode: "en-US")
+        segments.last?("first", true)
+        service.appendAudioBuffer(try audio(frames: 1_600))
+        service.commitNow()
+        XCTAssertEqual(finals.count, 1)
+        segments.last?("second", true)
+        XCTAssertEqual(finals.last, "first second")
+
+        service.setPushToTalkMode(false)
+        service.startListening(languageCode: "zh-CN")
+        segments.last?("免提", true)
+        XCTAssertEqual(finals, ["第一句第二句", "first second", "免提"])
+    }
+
+    func testWhisperPushToTalkWaitsAcrossSilenceAndDurationBoundaryThenUploadsOnce() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [WhisperTestProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        var uploads = 0
+        let service = CloudWhisperASRService(configProvider: {
+            uploads += 1
+            return ("https://whisper.example/v1", "test-key", "whisper-1")
+        }, urlSession: session)
+        var finals: [String] = []
+        let committed = expectation(description: "explicit commit")
+        let automatic = expectation(description: "hands-free endpoint")
+        service.onFinalTranscript = { text in
+            finals.append(text)
+            if finals.count == 1 { committed.fulfill() } else { automatic.fulfill() }
+        }
+        service.onError = { XCTFail($0) }
+        let segment = try audio(frames: 16_000)
+        service.setPushToTalkMode(true)
+        service.startListening(languageCode: "zh-CN")
+        service.notifySpeechActivity(true)
+        service.appendAudioBuffer(segment)
+        service.notifySpeechActivity(false)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(uploads, 0)
+        service.notifySpeechActivity(true)
+        for _ in 0..<30 { service.appendAudioBuffer(segment) }
+        XCTAssertEqual(uploads, 0)
+        service.commitNow()
+        service.commitNow()
+        await fulfillment(of: [committed], timeout: 3)
+        XCTAssertEqual(uploads, 1)
+        XCTAssertEqual(finals, ["完整语音"])
+
+        service.setPushToTalkMode(false)
+        service.startListening(languageCode: "zh-CN")
+        service.notifySpeechActivity(true)
+        service.appendAudioBuffer(segment)
+        service.notifySpeechActivity(false)
+        await fulfillment(of: [automatic], timeout: 3)
+        XCTAssertEqual(uploads, 2)
+    }
+}
+
+private final class WhisperTestProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"text":"完整语音"}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}

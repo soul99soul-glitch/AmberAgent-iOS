@@ -43,12 +43,130 @@ import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CloudScheduleExecutionTest {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    @Test
+    fun calendarSchedulesUseGatewayTimeAcrossRestartEnableAndLateTicks() = testApplication {
+        val dir = Files.createTempDirectory("schedule-calendar").toFile()
+        val zone = java.time.ZoneId.of("America/New_York")
+        fun at(day: Int, hour: Int, minute: Int = 0) =
+            java.time.LocalDate.of(2026, 3, day).atTime(hour, minute).atZone(zone).toEpochSecond().toDouble()
+        var now = at(6, 15, 5) // Friday, before the spring DST transition.
+        val state = CloudGatewayState(dir, clockEpochSeconds = { now }, timezone = zone)
+        try {
+            val owner = state.pairDevice(state.issuePairingTicket(), "ios", "Owner") as CloudGatewayState.PairResult.Success
+            application { configureCloudGateway(state) }
+            suspend fun create(fields: String) = client.post("/v1/amber/schedules") {
+                bearerAuth(owner.token)
+                setBody("""{"name":"晨报","prompt":"总结","rule":"weekly",$fields}""")
+            }
+            for (fields in listOf(
+                """"hour":24,"minute":0,"weekdays":[2]""",
+                """"hour":8,"minute":60,"weekdays":[2]""",
+                """"hour":8,"weekdays":[2]""",
+                """"hour":8,"minute":0,"weekdays":[]""",
+                """"hour":8,"minute":0,"weekdays":[0,8]""",
+                """"hour":8,"minute":0,"weekdays":"2"""",
+            )) assertEquals(400, create(fields).status.value)
+            assertEquals(200, create(""""hour":9,"minute":15,"weekdays":[1,4]""").status.value)
+            val weekly = state.listSchedules().single()
+            assertEquals(at(8, 9, 15), weekly.nextRunAt)
+            val weekdays = state.createSchedule("工作日", "总结", "weekdays", deviceId = owner.deviceId,
+                hour = 9, minute = 0).second as ScheduleSummaryDto
+            assertEquals(at(9, 9), weekdays.nextRunAt)
+            val daily = state.createSchedule("每天", "总结", "daily", deviceId = owner.deviceId,
+                hour = 15, minute = 5).second as ScheduleSummaryDto
+            assertEquals(at(7, 15, 5), daily.nextRunAt)
+            state.setScheduleEnabled(daily.id, false)
+            now = at(9, 10)
+            CloudGatewayState(dir, clockEpochSeconds = { now }, timezone = zone).use { restored ->
+                assertEquals(listOf(1, 4), restored.getSchedule(weekly.id)?.weekdays)
+                assertEquals(2, restored.claimDueSchedules().size)
+                assertEquals(at(11, 9, 15), restored.getSchedule(weekly.id)?.nextRunAt)
+                assertEquals(at(10, 9), restored.getSchedule(weekdays.id)?.nextRunAt)
+                restored.setScheduleEnabled(daily.id, true)
+                assertEquals(at(9, 15, 5), restored.getSchedule(daily.id)?.nextRunAt)
+            }
+        } finally { state.close(); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun schedulesRejectUndispatchableFieldsBeforePersisting() = testApplication {
+        val dir = Files.createTempDirectory("schedule-fields").toFile()
+        val state = CloudGatewayState(dir)
+        val owner = state.pairDevice(state.issuePairingTicket(), "ios", "Owner") as CloudGatewayState.PairResult.Success
+        application { configureCloudGateway(state) }
+        suspend fun create(name: String, prompt: String) = client.post("/v1/amber/schedules") {
+            bearerAuth(owner.token)
+            setBody("""{"name":"$name","prompt":"$prompt","rule":"interval"}""")
+        }
+        try {
+            val name = "题".repeat(200)
+            val prompt = "文".repeat(24_000)
+            val badName = create(name + "长", prompt)
+            assertEquals(400, badName.status.value)
+            assertTrue(badName.bodyAsText().contains("name"))
+            val badPrompt = create(name, prompt + "长")
+            assertEquals(400, badPrompt.status.value)
+            assertTrue(badPrompt.bodyAsText().contains("prompt"))
+            assertFalse(state.schedulesFile.exists())
+            assertTrue(state.listSchedules().isEmpty())
+            assertEquals(200, create(" $name ", " $prompt ").status.value)
+            val stored = state.listSchedules().single()
+            assertEquals(name, stored.name)
+            assertEquals(prompt, stored.prompt)
+        } finally { state.close(); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun failedWritesDoNotPublishOrDispatchSchedules() {
+        val dir = Files.createTempDirectory("schedule-no-ghost").toFile()
+        try {
+            CloudGatewayState(dir).use { state ->
+                val pair = state.pairDevice(state.issuePairingTicket(), "ios", "Owner") as CloudGatewayState.PairResult.Success
+                val device = state.findDeviceById(pair.deviceId)!!
+                val s = state.createSchedule("巡检", "只读", "interval", 15, device.id).second as ScheduleSummaryDto
+                state.setScheduleEnabled(s.id, false)
+                val blocked = File(dir, "schedules.json.tmp")
+                assertTrue(blocked.mkdir())
+                assertFailsWith<java.io.IOException> { state.createSchedule("新建", "只读", "interval", 15, device.id) }
+                assertFailsWith<java.io.IOException> { state.setScheduleEnabled(s.id, true) }
+                assertFailsWith<java.io.IOException> { state.claimScheduleForManualRun(s.id, device) }
+                assertEquals(false, state.listSchedules().single().enabled)
+                assertTrue(state.pendingScheduleSubmissions().isEmpty())
+                assertTrue(blocked.delete())
+                val tick = assertNotNull(s.nextRunAt) + 3600
+                assertTrue(state.claimDueSchedules(tick).isEmpty())
+                state.setScheduleEnabled(s.id, true)
+                assertTrue(blocked.mkdir())
+                assertFailsWith<java.io.IOException> { state.claimDueSchedules(tick) }
+                assertTrue(state.pendingScheduleSubmissions().isEmpty())
+                assertTrue(blocked.delete())
+                state.setScheduleEnabled(s.id, false)
+            }
+            CloudGatewayState(dir).use { state ->
+                assertFalse(state.listSchedules().single().enabled)
+                assertTrue(state.pendingScheduleSubmissions().isEmpty())
+            }
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test
+    fun unreadableScheduleStoreCannotBeReplacedByAnEmptyList() {
+        val dir = Files.createTempDirectory("schedule-corrupt").toFile()
+        try {
+            val file = File(dir, "schedules.json")
+            file.writeText("[broken")
+            assertFailsWith<kotlinx.serialization.SerializationException> { CloudGatewayState(dir) }
+            assertEquals("[broken", file.readText())
+        } finally { dir.deleteRecursively() }
+    }
 
     private fun closeKernel(kernel: CloudAgentKernel) = runBlocking {
         kernel.router.awaitIdle(includeWorkers = true)

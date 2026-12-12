@@ -7,6 +7,7 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.channel.SenderRole
+import app.amber.cloud.config.credentialSafeModel
 import app.amber.cloud.gateway.AgentCentricApi
 import app.amber.cloud.gateway.NativeTaskRequest
 import app.amber.cloud.runtime.CloudAgentKernel
@@ -33,6 +34,7 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -236,6 +238,56 @@ class CloudStreamingTurnTest {
     }
 
     @Test
+    fun failedFollowupEndsAttemptAndOnlyANewInputReenters() = runBlocking {
+        for (lateArrival in listOf(false, true)) {
+            val calls = AtomicInteger()
+            val ready = CompletableDeferred<Unit>()
+            val start = CompletableDeferred<Unit>()
+            val harness = WorkerHarness(modelClient = CloudModelClient { messages, _ ->
+                if (!messages.first().toText().contains("受管 Worker")) return@CloudModelClient UIMessage.assistant("{}")
+                calls.incrementAndGet()
+                error("model rejected")
+            })
+            val kernel = harness.kernel.orchestrationKernel
+            val store = harness.kernel.orchestrationStore
+            val runner = requireNotNull(kernel.workerTurnRunner)
+            kernel.workerTurnRunner = { item, principal ->
+                ready.complete(Unit)
+                start.await()
+                try {
+                    runner(item, principal)
+                } catch (failure: IllegalStateException) {
+                    if (lateArrival && calls.get() == 1) {
+                        store.dialogue.acceptSilent(
+                            DialogueInput(UUID.randomUUID().toString(), "system:process", "new", "process",
+                                "新进程结果", item.workItemId, item.workItemId), "new",
+                        )
+                    }
+                    throw failure
+                }
+            }
+            try {
+                val id = harness.submit("failure").workItem.id
+                withTimeout(5000) { ready.await() }
+                harness.kernel.nativeDialogue.submit(harness.device, "first", "补充", kind = "followup", workItemId = id)
+                val first = store.dialogue.find(harness.device.id, "first")!!
+                start.complete(Unit)
+                withTimeout(5000) { harness.awaitIdle() }
+                assertEquals(if (lateArrival) 2 else 1, calls.get())
+                assertEquals("failed", harness.kernel.nativeDialogue.receipt(harness.device, "first")?.state)
+                if (lateArrival) assertEquals("failed", store.dialogue.disposition(store.dialogue.find("system:process", "new")!!.id))
+                assertTrue(!store.dialogue.isConsumed(first.id))
+                assertTrue(kernel.workerEvents.pending(id).isEmpty())
+                assertEquals(WorkItemState.FAILED, store.getWorkItem(id)?.state)
+                assertEquals(0, store.countHeldSlots())
+            } finally {
+                start.complete(Unit)
+                harness.close()
+            }
+        }
+    }
+
+    @Test
     fun c3_followup_cancels_in_flight_stream_without_persisting_partial_and_consumes_once() = runBlocking {
         val firstChunkArrived = CompletableDeferred<Unit>()
         val firstStreamCancelled = CompletableDeferred<Unit>()
@@ -411,7 +463,7 @@ class CloudStreamingTurnTest {
                     streamHttpClient = streamHttp,
                 )
                 val ex = assertFailsWith<CloudModelTimeoutException> {
-                    client.streamReply(listOf(UIMessage.user("流中途卡死")), emptyList()) {}
+                    credentialSafeModel(client, listOf("fake-key")).streamReply(listOf(UIMessage.user("流中途卡死")), emptyList()) {}
                 }
                 assertEquals(1, calls.get())
                 assertEquals(1, ex.attempts)

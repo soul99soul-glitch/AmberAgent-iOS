@@ -12,6 +12,7 @@ import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
 import app.amber.cloud.runtime.CloudToolDefinition
 import app.amber.cloud.runtime.ToolEffect
+import app.amber.cloud.supertags.HubSettings
 import app.amber.core.model.Conversation
 import app.amber.core.model.DEFAULT_ASSISTANT_ID
 import app.amber.core.model.MemoryKind
@@ -77,6 +78,8 @@ class AgentCentricApiTest {
             assertEquals(WorkItemState.COMPLETED, item.state)
             assertTrue(AgentCentricApi(kernel).workItem(item.workItemId)!!.sessionArchived)
             assertEquals(2, workerCalls)
+            assertEquals("", (item.targetNode as ExecutionTargetNode.CloudSubagent).rolePrompt)
+            assertTrue(prompts.all { Regex("只读检查项目").findAll(it).count() == 1 })
             assertTrue(prompts.all { it.contains("编码私有记忆") && it.contains("项目只读") && it.contains("只读检查项目") })
             assertTrue(prompts.none { it.contains("全局私有偏好") || it.contains("绝密全局身份") })
             assertTrue(prompts.last().contains("Agent 未获授该工具"), "伪造未声明工具调用也被执行门禁阻止")
@@ -94,6 +97,46 @@ class AgentCentricApiTest {
             assertEquals(WorkItemState.COMPLETED, reused.state)
             assertEquals(3, workerCalls)
         } finally { kernel.router.awaitIdle(includeWorkers = true); kernel.agentRegistry.close(); kernel.orchestrationStore.close(); dir.deleteRecursively() }
+    }
+
+    @Test fun queuedAgentUsesCurrentInstructionsAndPreservesTaskSpecificRole() = runBlocking {
+        val dir = Files.createTempDirectory("agent-instructions").toFile()
+        val prompts = CopyOnWriteArrayList<String>()
+        val kernel = CloudAgentKernel(dir, CloudModelClient { messages, _ ->
+            if (!messages.first().toText().contains("受管 Worker")) return@CloudModelClient UIMessage.assistant("{}")
+            prompts += messages.first().toText()
+            UIMessage.assistant("").copy(parts = listOf(
+                UIMessagePart.Tool("finish", "task_finish", """{"outcome":"completed","summary":"完成"}"""),
+            ))
+        }, masterSecretOverride = "agent-instructions")
+        try {
+            val owner = CloudPrincipal.OwnerUser("owner", "test")
+            val profile = kernel.agentRegistry.save(owner, AgentProfile("coding", "编码", "已过期的基础指令"), 0)
+            val router = AgentRouterCoordinator(kernel.orchestrationKernel, kernel.agentRegistry, kernel.agentRouting) { _, _, _ -> }
+            val event = RouterTriggerEvent("evt", "user_message", PRIMARY_CONVERSATION_ID.toString(), "test", "owner",
+                senderId = "owner", summaryText = "@编码 查日志", createdAtMs = 1, sourceMessageId = "source")
+            val planned = router.plan(listOf(event), listOf("source"))!!.dispatch.single()
+            val target = planned.targetNode as ExecutionTargetNode.CloudSubagent
+            assertEquals("", target.rolePrompt)
+            kernel.agentRegistry.save(owner, profile.copy(instructions = "最新的基础指令"), profile.revision)
+            kernel.orchestrationStore.recordSourceMessage(
+                SourceMessageProvenance(PRIMARY_CONVERSATION_ID.toString(), "source", "owner", "test",
+                    rawTextHash = "hash", createdAtEpochMs = 1), event.summaryText,
+            )
+            kernel.orchestrationKernel.submitWorkBatch(owner, "request", listOf("source"),
+                listOf(planned.copy(targetNode = target.copy(rolePrompt = "本任务附加指令"))))
+            withTimeout(5_000) { kernel.router.awaitIdle(includeWorkers = true) }
+            val prompt = prompts.single()
+            assertFalse(prompt.contains("已过期的基础指令"))
+            assertEquals(1, Regex("最新的基础指令").findAll(prompt).count())
+            assertContains(prompt, "本任务附加指令")
+        } finally {
+            kernel.conversationTagger.closeAndJoin()
+            kernel.supertagStore.close()
+            kernel.agentRegistry.close()
+            kernel.orchestrationStore.close()
+            dir.deleteRecursively()
+        }
     }
 
     @Test fun agent_and_timeline_http_projections_are_authenticated_sanitized_and_session_free() = testApplication {
@@ -128,6 +171,18 @@ class AgentCentricApiTest {
             assertEquals(404, client.get("/v2/agents/missing/activity") { header(HttpHeaders.Authorization, "Bearer ${pair.token}") }.status.value)
             val created = client.post("/v2/agents") { header(HttpHeaders.Authorization, "Bearer ${pair.token}"); setBody("""{"profile":{"id":"travel","name":"旅行"},"expectedRevision":0}""") }
             assertEquals(200, created.status.value)
+            suspend fun save(id: String, name: String, revision: Int) = client.post("/v2/agents") {
+                header(HttpHeaders.Authorization, "Bearer ${pair.token}")
+                setBody("""{"profile":{"id":"$id","name":"$name"},"expectedRevision":$revision}""")
+            }.status.value
+            assertEquals(400, save("other", " 旅行 ", 0))
+            assertEquals(400, save("coding", " 旅行 ", 1))
+            assertEquals(200, save("travel", "  Travel  ", 1))
+            assertEquals(200, save("travel", " travel ", 2))
+            assertEquals("travel", kernel.agentRegistry.get("travel")?.name)
+            assertFailsWith<IllegalArgumentException> {
+                kernel.hubs.save(CloudPrincipal.OwnerUser(pair.deviceId, "app"), HubSettings("other", " TRAVEL "), 0)
+            }
             assertEquals(409, client.post("/v2/agents") { header(HttpHeaders.Authorization, "Bearer ${pair.token}"); setBody("""{"profile":{"id":"travel","name":"旅行"},"expectedRevision":0}""") }.status.value)
         } finally { kernel.agentRegistry.close(); kernel.orchestrationStore.close(); dir.deleteRecursively() }
     }

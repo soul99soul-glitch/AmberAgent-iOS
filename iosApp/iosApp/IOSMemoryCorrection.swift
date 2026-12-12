@@ -42,7 +42,7 @@ enum IOSMemoryCorrection {
         for conversationId in Set(recent.map(\.conversationId)).sorted() {
             let id = KotlinUuid.companion.parse(uuidString: conversationId)
             guard let conversation = try? await conversations.loadConversationForOrchestration(id),
-                  conversation.memoryMode != .disabled,
+                  conversation.memoryMode == .enabled,
                   AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId) else { continue }
             let messages = conversation.currentMessages
             let relevant = recent.filter { $0.conversationId == conversationId }

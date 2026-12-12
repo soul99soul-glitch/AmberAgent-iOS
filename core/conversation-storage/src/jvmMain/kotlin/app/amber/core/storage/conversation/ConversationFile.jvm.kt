@@ -127,8 +127,10 @@ actual fun ConversationFile.deleteRecursively(): Boolean {
 }
 
 @InternalConversationStorageApi
-actual fun ConversationFile.listChildNames(): List<String> =
-    File(path).list()?.toList().orEmpty()
+actual fun ConversationFile.listChildNamesOrNull(): List<String>? = File(path).list()?.toList()
+
+@InternalConversationStorageApi
+actual fun ConversationFile.listChildNames(): List<String> = listChildNamesOrNull().orEmpty()
 
 @InternalConversationStorageApi
 actual fun sha256Hex(bytes: ByteArray): String =

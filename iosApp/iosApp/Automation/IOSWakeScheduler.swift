@@ -70,14 +70,19 @@ final class IOSWakeScheduler {
 
     func attach(chatViewModel: ChatViewModel) {
         self.chatViewModel = chatViewModel
+        for task in store.tasks {
+            if let lineID = task.executionConversationID {
+                AmberHubStore.shared.bindWakeMemoryOwner(task.conversationID, for: lineID)
+            }
+        }
     }
 
     func tasks(conversationID: String) -> [IOSWakeTask] {
         store.tasks.filter { $0.conversationID.caseInsensitiveCompare(conversationID) == .orderedSame }
     }
 
-    func origin(forRunID runID: String) -> IOSWakeOrigin? {
-        store.tasks.first { $0.executionRunID == runID }?.origin
+    func task(forRunID runID: String) -> IOSWakeTask? {
+        store.tasks.first { $0.executionRunID == runID }
     }
 
     func isRunClaimCurrent(taskID: String, runID: String) -> Bool {
@@ -244,6 +249,7 @@ final class IOSWakeScheduler {
         runID: String,
         status: String,
         result: String? = nil,
+        sourceMessages: [UIMessage]? = nil,
         conditionTriggered: Bool? = nil,
         failureMessage: String? = nil
     ) async {
@@ -276,7 +282,8 @@ final class IOSWakeScheduler {
                         runID: runID,
                         terminalStatus: state,
                         rawResult: result,
-                        attemptNumber: runningTask.attemptNumber ?? 0
+                        attemptNumber: runningTask.attemptNumber ?? 0,
+                        sourceMessages: sourceMessages
                     ) == true
                     if !cardIsDurable,
                        let conversationStore = chatViewModel?.conversationStore,
@@ -439,6 +446,7 @@ final class IOSWakeScheduler {
                 let terminal = try await runStore.snapshot(runId: runID)
                 if let terminal, terminal.status.isTerminal, terminal.finishedAt != nil {
                     var result: String?
+                    var sourceMessages: [UIMessage]?
                     if terminal.status.wireName.lowercased() == "completed" {
                         guard let conversationStore = model?.conversationStore,
                               let conversationID = IOSOrchestrationLaunchPolicy.parseKotlinUuid(
@@ -472,6 +480,7 @@ final class IOSWakeScheduler {
                                 guard node.messages.indices.contains(idx) else { return node.messages.first }
                                 return node.messages[idx]
                             }
+                            sourceMessages = trailingMessages
                             result = IOSWakeTaskOutput.text(for: task, in: [markerMessage] + trailingMessages)
                         } else {
                             guard let messages = await conversationStore.messages(for: conversationID) else {
@@ -479,10 +488,13 @@ final class IOSWakeScheduler {
                                 lastError = conversationStore.lastIOError?.message ?? "暂时无法读取原会话，已保留任务等待恢复。"
                                 continue
                             }
+                            sourceMessages = messages
                             result = IOSWakeTaskOutput.text(for: task, in: messages)
                         }
                     }
-                    await recordRunTerminal(runID: runID, status: terminal.status.wireName, result: result)
+                    await recordRunTerminal(
+                        runID: runID, status: terminal.status.wireName, result: result, sourceMessages: sourceMessages
+                    )
                     if store.task(id: task.id)?.status == .running { didReconcile = false }
                 } else if !IOSChatBackgroundGenerationCoordinator.shared.restorableRunIds.contains(runID),
                           model?.host(runId: runID) == nil {

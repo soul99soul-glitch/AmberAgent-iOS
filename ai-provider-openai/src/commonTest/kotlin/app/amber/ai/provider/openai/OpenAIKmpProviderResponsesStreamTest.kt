@@ -93,6 +93,18 @@ class OpenAIKmpProviderResponsesStreamTest {
     }
 
     @Test
+    fun explicitErrorsBeatDoneForEveryAuthMode() {
+        val data = """{"type":"error","code":"subscription_sharing_usage_unavailable","message":"original detail"}
+            data: [DONE]"""
+        for (mode in app.amber.ai.provider.OpenAIAuthMode.entries) {
+            val failure = assertFailsWith<Exception> { OpenAIKmpProvider().parseResponsesStreamData(data, mode) }
+            val expected = if (mode == app.amber.ai.provider.OpenAIAuthMode.CHATGPT_SIWC)
+                "https://chatgpt.com/settings/usage" else "original detail"
+            assertTrue(expected in failure.message.orEmpty())
+        }
+    }
+
+    @Test
     fun siwcStreamRequiresResponseCompletedEvent() {
         val doneOnly = OpenAIStreamTerminalState(OpenAIStreamKind.RESPONSES_SIWC)
         doneOnly.observe("data: [DONE]")

@@ -533,26 +533,28 @@ struct TTSSettingsView: View {
             AmberSectionLabel(text: "通话偏好")
 
             AmberFormGroup {
-                TTSMenuRow(
-                    title: "打断方式",
-                    value: voiceSettings.callInterruptMode.shortLabel
-                ) {
-                    ForEach(IOSVoiceCallInterruptMode.allCases) { mode in
-                        Button {
-                            var updated = voiceSettings
-                            updated.callInterruptMode = mode
-                            sharedSettings.voiceSettings = updated
-                        } label: {
-                            if voiceSettings.callInterruptMode == mode {
-                                Label(mode.shortLabel, systemImage: "checkmark")
-                            } else {
-                                Text(mode.shortLabel)
+                if !voiceSettings.callEngineMode.isRealtime {
+                    TTSMenuRow(
+                        title: "打断方式",
+                        value: voiceSettings.callInterruptMode.shortLabel
+                    ) {
+                        ForEach(IOSVoiceCallInterruptMode.allCases) { mode in
+                            Button {
+                                var updated = voiceSettings
+                                updated.callInterruptMode = mode
+                                sharedSettings.voiceSettings = updated
+                            } label: {
+                                if voiceSettings.callInterruptMode == mode {
+                                    Label(mode.shortLabel, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.shortLabel)
+                                }
                             }
                         }
                     }
-                }
 
-                TTSSettingsDivider()
+                    TTSSettingsDivider()
+                }
 
                 TTSMenuRow(
                     title: "语音识别",

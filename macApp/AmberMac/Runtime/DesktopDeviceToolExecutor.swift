@@ -1227,12 +1227,12 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         }
         let trimmedDetail = detailText?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        func makePayload(detail: String?, attachmentObjects: [[String: Any]]) -> DesktopDeviceCallResultPayload {
+        func makePayload(summary: String, detail: String?, attachmentObjects: [[String: Any]]) -> DesktopDeviceCallResultPayload {
             var resultObj: [String: Any] = [
                 "workItemId": workItemId,
-                "summary": boundedSummary,
+                "summary": summary,
             ]
-            if let detail, !detail.isEmpty, detail != boundedSummary {
+            if let detail, !detail.isEmpty, detail != summary {
                 resultObj["detailText"] = detail
             }
             if !attachmentObjects.isEmpty {
@@ -1256,57 +1256,74 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             (try? payload.encodeJSONData().count).map { $0 <= Self.maxPayloadBytes } ?? false
         }
 
-        var resolvedDetail: String? = trimmedDetail.map { String($0.prefix(12_000)) }
-        var attachmentObjects: [[String: Any]] = []
+        let outputs = artifacts.prefix(6)
+        let names = outputs.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "artifact" : $0.name }
+        // An early inline file must leave room to report a later failure, even if the relay is offline.
+        let overBudget = "回执超过 64 KiB 上限"
+        var failures = Array<String?>(repeating: overBudget, count: outputs.count)
+        func deliveryNotice() -> String {
+            let issues = failures.indices.compactMap { index in
+                failures[index].map { "\(names[index].prefix(80))（\($0)）" }
+            }
+            return issues.isEmpty ? "" : "以下附件未交付\n" + issues.joined(separator: "、") + "。\n\n"
+        }
 
-        for artifact in artifacts.prefix(6) {
-            guard !artifact.data.isEmpty, artifact.data.count <= Self.maxRelayArtifactBytes else { continue }
+        var attachmentObjects: [[String: Any]] = []
+        func appendIfFits(_ entry: [String: Any]) -> Bool {
+            // Detail is optional. Decide whether a file fits before spending the remainder on text.
+            let candidate = makePayload(summary: deliveryNotice() + boundedSummary, detail: nil,
+                                        attachmentObjects: attachmentObjects + [entry])
+            guard fitsIn64KiB(candidate) else { return false }
+            attachmentObjects.append(entry)
+            return true
+        }
+
+        for (index, artifact) in outputs.enumerated() {
+            guard !artifact.data.isEmpty, artifact.data.count <= Self.maxRelayArtifactBytes else {
+                failures[index] = artifact.data.isEmpty ? "文件为空" : "文件超过 8 MiB"
+                continue
+            }
             let mime = artifact.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "application/octet-stream"
                 : artifact.mimeType
-            let name = artifact.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "artifact"
-                : artifact.name
-
-            var inlined = false
+            let name = names[index]
+            failures[index] = nil
+            var entry: [String: Any] = ["name": name, "mimeType": mime, "sizeBytes": artifact.data.count]
             if artifact.data.count <= Self.maxInlineArtifactBytes {
-                let inlineEntry: [String: Any] = [
-                    "name": name,
-                    "mimeType": mime,
-                    "sizeBytes": artifact.data.count,
-                    "dataBase64": artifact.data.base64EncodedString(),
-                ]
-                var candidateAttachments = attachmentObjects
-                candidateAttachments.append(inlineEntry)
-                if fitsIn64KiB(makePayload(detail: resolvedDetail, attachmentObjects: candidateAttachments)) {
-                    attachmentObjects = candidateAttachments
-                    inlined = true
-                }
+                entry["dataBase64"] = artifact.data.base64EncodedString()
+                if appendIfFits(entry) { continue }
+                entry["dataBase64"] = nil
             }
-
-            if !inlined, let uploadRelayMedia {
-                let relayKind = mime.lowercased().hasPrefix("image/") ? "image" : "file"
-                if let relayId = try? await uploadRelayMedia(targetDeviceId, relayKind, mime, name, artifact.data),
-                   !relayId.isEmpty {
-                    let relayEntry: [String: Any] = [
-                        "relayId": relayId,
-                        "mimeType": mime,
-                        "name": name,
-                        "sizeBytes": artifact.data.count,
-                    ]
-                    var candidateAttachments = attachmentObjects
-                    candidateAttachments.append(relayEntry)
-                    if fitsIn64KiB(makePayload(detail: resolvedDetail, attachmentObjects: candidateAttachments)) {
-                        attachmentObjects = candidateAttachments
-                    }
+            guard let uploadRelayMedia else {
+                failures[index] = "中继不可用"
+                continue
+            }
+            let relayKind = mime.lowercased().hasPrefix("image/") ? "image" : "file"
+            do {
+                let relayId = try await uploadRelayMedia(targetDeviceId, relayKind, mime, name, artifact.data)
+                guard !relayId.isEmpty else {
+                    failures[index] = "中继未返回引用"
+                    continue
                 }
+                entry["relayId"] = relayId
+                if !appendIfFits(entry) { failures[index] = overBudget }
+            } catch {
+                failures[index] = "中继上传失败"
             }
         }
 
-        var payload = makePayload(detail: resolvedDetail, attachmentObjects: attachmentObjects)
+        // Different clients display the summary or the detail first. Keep the execution outcome in both.
+        let notice = deliveryNotice()
+        let reportedSummary = String((notice + boundedSummary).prefix(800))
+        var resolvedDetail = trimmedDetail.flatMap { $0.isEmpty ? nil : String($0.prefix(12_000)) }
+        func finalPayload() -> DesktopDeviceCallResultPayload {
+            makePayload(summary: reportedSummary, detail: resolvedDetail.map { notice + $0 },
+                        attachmentObjects: attachmentObjects)
+        }
+        var payload = finalPayload()
         while !fitsIn64KiB(payload), let currentDetail = resolvedDetail, !currentDetail.isEmpty {
             resolvedDetail = currentDetail.count > 256 ? String(currentDetail.prefix(currentDetail.count / 2)) : nil
-            payload = makePayload(detail: resolvedDetail, attachmentObjects: attachmentObjects)
+            payload = finalPayload()
         }
         return payload
     }

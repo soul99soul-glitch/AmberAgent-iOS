@@ -222,7 +222,169 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         XCTAssertFalse(audioEngine.started)
     }
 
+    private func startLiveCall() async throws -> (
+        VoiceCallSession, ChatViewModel, MockGeminiLiveSocket, MockGeminiLiveAudioEngine, MockGeminiDelegationExecutor
+    ) {
+        let settings = makeIsolatedSettingsStore()
+        try settings.saveGeminiLiveConfiguration(apiKey: "test-key", baseUrl: "https://example.test/gemini")
+        var preferences = settings.voiceSettings
+        preferences.callEngineMode = .geminiLive
+        settings.voiceSettings = preferences
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let socket = MockGeminiLiveSocket()
+        socket.acknowledgeSetupImmediately = true
+        let audio = MockGeminiLiveAudioEngine()
+        let executor = MockGeminiDelegationExecutor()
+        let transport = GeminiLiveVoiceTransport(
+            configurationProvider: { settings.resolvedGeminiLiveConfiguration() },
+            delegationExecutor: executor, instructions: "Amber", webSocketFactory: { socket }, audioEngine: audio
+        )
+        let session = VoiceCallSession(
+            permissionChecker: GrantedGeminiMicrophone(), transportFactory: { transport }, postCallDigestEnabled: false
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        XCTAssertEqual(session.phase, .listening)
+        return (session, vm, socket, audio, executor)
+    }
+
+    func testManualInterruptSilencesOnlyCurrentGeminiTurnAndPreservesDelegation() async throws {
+        let (session, vm, socket, audio, executor) = try await startLiveCall()
+        defer { session.endCall() }
+        let pcm = Data([1, 2])
+        let frame: [String: Any] = ["serverContent": [
+            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": pcm.base64EncodedString()]]]],
+            "outputTranscription": ["text": "正在说"]
+        ]]
+        for delegated in [false, true] {
+            if delegated {
+                executor.holdNextResult = true
+                socket.delegate(["call"])
+                for _ in 0..<50 where executor.heldResult == nil { try await Task.sleep(for: .milliseconds(5)) }
+                XCTAssertNotNil(executor.heldResult)
+            }
+            let count = audio.enqueuedPCM.count
+            socket.emitJSON(frame)
+            XCTAssertEqual(audio.enqueuedPCM.count, count + 1)
+            session.interruptAndListen()
+            socket.emitJSON(frame)
+            XCTAssertEqual(audio.flushCount, count + 1)
+            XCTAssertEqual(audio.enqueuedPCM.count, count + 1)
+            XCTAssertEqual(session.liveAgentCaption, "")
+            XCTAssertNotEqual(session.phase, .speaking)
+            socket.emitJSON(["serverContent": ["turnComplete": true]])
+            XCTAssertEqual(session.phase, delegated ? .acting : .listening)
+        }
+        XCTAssertEqual(executor.cancelCount, 0)
+        try XCTUnwrap(executor.heldResult).resume()
+        for _ in 0..<50 where socket.responses.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(socket.responses.count, 1)
+        socket.emitJSON(frame)
+        XCTAssertEqual(audio.enqueuedPCM, [pcm, pcm, pcm])
+        XCTAssertEqual(session.phase, .speaking)
+        XCTAssertEqual(vm.messages.filter { $0.toText() == "正在说" }.count, 2)
+    }
+
+    func testGeminiDelegationKeepsFirstAndRepliesBusyOnceToSecond() async throws {
+        let (session, _, socket, _, executor) = try await startLiveCall()
+        defer { session.endCall() }
+        executor.holdNextResult = true
+        socket.delegate(["first", "second", "second"])
+        for _ in 0..<50 where executor.heldResult == nil || socket.responses.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(executor.executedPrompts, ["first"])
+        XCTAssertEqual(executor.cancelCount, 0)
+        XCTAssertEqual(session.phase, .acting)
+        let second = try XCTUnwrap(socket.responses.first)
+        XCTAssertEqual(second["id"] as? String, "second")
+        let body = try XCTUnwrap(second["response"] as? [String: String])
+        XCTAssertEqual(body["status"], "error")
+        XCTAssertTrue(body["result"]?.contains("未执行") == true)
+        try XCTUnwrap(executor.heldResult).resume()
+        for _ in 0..<50 where socket.responses.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(socket.responses.compactMap { $0["id"] as? String }, ["second", "first"])
+        XCTAssertEqual(session.phase, .listening)
+    }
+
+    func testServerCancellationEndsOnlyMatchingDelegationAndCaptionsPersistOnce() async throws {
+        let (session, vm, socket, _, executor) = try await startLiveCall()
+        executor.holdNextResult = true
+        socket.delegate(["active"])
+        for _ in 0..<50 where executor.heldResult == nil { try await Task.sleep(for: .milliseconds(5)) }
+        socket.emitJSON(["toolCallCancellation": ["ids": ["other"]]])
+        XCTAssertEqual(session.phase, .acting)
+        socket.emitJSON(["serverContent": ["outputTranscription": ["text": "我查一下"]]])
+        for _ in 0..<2 { socket.emitJSON(["toolCallCancellation": ["ids": ["active"]]]) }
+        XCTAssertEqual(executor.cancelCount, 1)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertNil(session.activeStatusLine)
+        socket.emitJSON(["serverContent": ["turnComplete": true]])
+        socket.emitJSON(["serverContent": ["outputTranscription": ["text": "你好"]]])
+        XCTAssertEqual(session.phase, .speaking)
+        XCTAssertEqual(session.liveAgentCaption, "你好")
+        socket.emitJSON(["serverContent": ["outputTranscription": ["text": "朋友", "finished": true], "turnComplete": true]])
+        XCTAssertEqual(session.phase, .listening)
+        socket.emitJSON(["serverContent": ["outputTranscription": ["text": "下次见"]]])
+        XCTAssertEqual(session.liveAgentCaption, "下次见")
+        session.endCall()
+        XCTAssertEqual(vm.messages.filter(ChatMessageProjector.isVoiceCallTranscript).map { $0.toText() }, ["我查一下", "你好朋友", "下次见"])
+        XCTAssertTrue(socket.responses.isEmpty)
+    }
+
     // MARK: - 3. Settings Persistence & Gemini Provider Config Reuse
+
+    func testFullDuplexIgnoresSavedPushToTalkAndKeepsRealMicrophoneMute() async throws {
+        let settings = makeIsolatedSettingsStore()
+        try settings.saveGeminiLiveConfiguration(apiKey: "test-key", baseUrl: "https://example.test/gemini")
+        var prefs = settings.voiceSettings
+        prefs.callEngineMode = .geminiLive
+        prefs.callInterruptMode = .pushToTalk
+        settings.voiceSettings = prefs
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let socket = MockGeminiLiveSocket()
+        socket.acknowledgeSetupImmediately = true
+        let audioEngine = MockGeminiLiveAudioEngine()
+        let transport = GeminiLiveVoiceTransport(
+            configurationProvider: { settings.resolvedGeminiLiveConfiguration() },
+            delegationExecutor: MockGeminiDelegationExecutor(),
+            instructions: "你是 Amber",
+            webSocketFactory: { socket },
+            audioEngine: audioEngine
+        )
+        let session = VoiceCallSession(
+            permissionChecker: GrantedGeminiMicrophone(),
+            transportFactory: { transport },
+            postCallDigestEnabled: false
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        XCTAssertTrue(session.isRealtimeFullDuplex)
+        XCTAssertEqual(session.interruptMode, .auto)
+        session.toggleMute()
+        session.updateInterruptMode(.pushToTalk)
+        session.beginPushToTalk()
+        XCTAssertEqual(session.interruptMode, .auto)
+        XCTAssertEqual(settings.voiceSettings.callInterruptMode, .pushToTalk)
+        XCTAssertFalse(session.isPushToTalkActive)
+        XCTAssertTrue(session.isMuted)
+        XCTAssertTrue(audioEngine.muted)
+        XCTAssertEqual(session.phase, .listening)
+
+        let previousCount = socket.sentObjects.count
+        audioEngine.onMicPCM16kChunk?(Data([1, 2]), 0.2)
+        session.toggleMute()
+        let unmuted = Data([3, 4])
+        audioEngine.onMicPCM16kChunk?(unmuted, 0.2)
+        for _ in 0..<50 where socket.sentObjects.count == previousCount {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let frames = socket.sentObjects.compactMap { message -> String? in
+            let input = message["realtimeInput"] as? [String: Any]
+            let audio = input?["audio"] as? [String: Any]
+            return audio?["data"] as? String
+        }
+        XCTAssertEqual(frames, [unmuted.base64EncodedString()])
+    }
 
     func testMissingGeminiKeyFailsAtCallEntryWithConfigurationAction() async {
         let settings = makeIsolatedSettingsStore()
@@ -306,6 +468,16 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
 // MARK: - Test Doubles
 
 @MainActor
+private struct GrantedGeminiMicrophone: VoiceCallPermissionChecking {
+    func ensurePermissions(requireSpeechRecognition: Bool) async -> (granted: Bool, message: String?, needsSettings: Bool) {
+        XCTAssertFalse(requireSpeechRecognition)
+        return (true, nil, false)
+    }
+
+    func openAppSettings() {}
+}
+
+@MainActor
 private struct SkipPermissionPromptChecker: VoiceCallPermissionChecking {
     func ensurePermissions(requireSpeechRecognition: Bool) async -> (granted: Bool, message: String?, needsSettings: Bool) {
         XCTFail("Missing Gemini credentials must be handled before requesting microphone permission")
@@ -344,6 +516,16 @@ private final class MockGeminiLiveSocket: GeminiLiveWebSocketTransporting {
         guard let data = try? JSONSerialization.data(withJSONObject: object) else { return }
         onMessage?(data)
     }
+
+    func delegate(_ ids: [String]) {
+        let calls: [[String: Any]] = ids.map { ["name": "delegate_to_main_brain", "id": $0, "args": ["task": $0]] }
+        emitJSON(["toolCall": ["functionCalls": calls]])
+    }
+
+    var responses: [[String: Any]] {
+        sentObjects.compactMap { $0["toolResponse"] as? [String: Any] }
+            .flatMap { $0["functionResponses"] as? [[String: Any]] ?? [] }
+    }
 }
 
 @MainActor
@@ -373,6 +555,7 @@ private final class MockGeminiDelegationExecutor: CodexRealtimeDelegationExecuti
     var executedPrompts: [String] = []
     var nextResult = CodexRealtimeDelegationOutcome(text: "ok")
     var holdNextResult = false
+    var cancelCount = 0
     var heldResult: CheckedContinuation<Void, Never>?
 
     func executeDelegation(prompt: String, onStatus: @escaping @MainActor (String?) -> Void) async throws -> String {
@@ -394,5 +577,10 @@ private final class MockGeminiDelegationExecutor: CodexRealtimeDelegationExecuti
         return nextResult
     }
 
-    func cancelActiveDelegation() {}
+    func cancelActiveDelegation() {
+        cancelCount += 1
+        let pending = heldResult
+        heldResult = nil
+        pending?.resume()
+    }
 }

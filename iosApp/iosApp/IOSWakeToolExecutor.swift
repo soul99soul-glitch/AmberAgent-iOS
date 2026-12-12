@@ -104,7 +104,8 @@ enum IOSWakeToolExecutor {
                 if let raw = args["requires_foreground"], !(raw is Bool) {
                     return failure(tool.toolName, "requires_foreground 必须是布尔值。")
                 }
-                guard let origin = scheduler.origin(forRunID: runID) ?? userOrigin(in: messages) else {
+                let sourceTask = scheduler.task(forRunID: runID)
+                guard let origin = sourceTask?.origin ?? userOrigin(in: messages) else {
                     return failure(tool.toolName, "未找到本次任务的原始用户授权，无法保存自动续跑计划。")
                 }
                 let callID = tool.toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -113,7 +114,7 @@ enum IOSWakeToolExecutor {
                 }
                 let requestID = "\(runID):\(callID)"
                 let task = try await scheduler.schedule(
-                    conversationID: conversationID,
+                    conversationID: sourceTask?.conversationID ?? conversationID,
                     sourceRunID: runID,
                     origin: origin,
                     title: title,
@@ -128,7 +129,6 @@ enum IOSWakeToolExecutor {
                 )
                 let dualOutcome = await registerDualGuaranteedReminderIfNeeded(
                     task: task,
-                    conversationID: conversationID,
                     cloudWakeupSync: cloudWakeupSync,
                     localNotificationCenter: localNotificationCenter,
                     now: now
@@ -217,7 +217,6 @@ enum IOSWakeToolExecutor {
     ///    deterministic identifier derived from `task.requestID` so retries never duplicate alerts.
     private static func registerDualGuaranteedReminderIfNeeded(
         task: IOSWakeTask,
-        conversationID: String,
         cloudWakeupSync: CloudWakeupSyncHandler?,
         localNotificationCenter: (any IOSLocalNotificationCenter)?,
         now: @escaping () -> Date
@@ -231,6 +230,7 @@ enum IOSWakeToolExecutor {
             return outcome
         }
 
+        let conversationID = task.conversationID
         let stableCloudId = cloudWakeupIdentifier(forRequestID: task.requestID)
         let resolvedCloudSync: CloudWakeupSyncHandler? = cloudWakeupSync ?? {
             guard let client = MacGatewayStore.shared.slot(for: .cloud).client else { return nil }

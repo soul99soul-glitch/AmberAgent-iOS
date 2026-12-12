@@ -286,6 +286,8 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         var onSpeechActivityChanged: ((Bool) -> Void)?
         var onBargeInDetected: (() -> Void)?
         var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+        var onEngineRecovered: (() -> Void)?
+        var onSessionInterrupted: ((Bool) -> Void)?
         var started = false
 
         func start() async throws { started = true }
@@ -313,6 +315,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
     @MainActor
     final class StubCascadedTransport: VoiceCallTransport {
         let transportName = "stub-cascaded"
+        var handlesFullDuplexAudio = false
         var callbacks: VoiceCallTransportCallbacks?
         var submittedTexts: [String] = []
         var cancelCount = 0
@@ -682,6 +685,48 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
     }
 
     // MARK: - 8. Phase 1 Unified Streaming TTS + Keychain Isolation + Automatic Fallback
+
+    func testManualTTSKeyCannotFollowAnEditedProfileToAnotherService() throws {
+        let settings = makeSettings()
+        var profile = TtsEngineProfile(
+            id: "voice", name: "朗读", provider: .openaiCompatible, baseUrl: "https://first.invalid/v1",
+            apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil, model: "tts", voiceId: "voice",
+            speed: 1, instructions: "", streaming: true)
+        profile = try XCTUnwrap(settings.upsertTtsProfile(profile, apiKey: "tts-first", activate: true))
+        profile.speed = 1.3
+        let sameService = try XCTUnwrap(settings.upsertTtsProfile(profile, apiKey: nil))
+        XCTAssertEqual(settings.resolvedTtsApiKey(for: sameService), "tts-first")
+
+        profile.baseUrl = "https://second.invalid/v1"
+        XCTAssertNil(settings.resolvedTtsApiKey(for: profile))
+        XCTAssertNil(settings.upsertTtsProfile(profile, apiKey: " "))
+        profile.apiKeyRef = nil
+        XCTAssertNil(settings.resolvedTtsApiKey(for: profile))
+        XCTAssertNil(settings.upsertTtsProfile(profile, apiKey: nil))
+        XCTAssertEqual(settings.activeTtsProfile(), sameService)
+        let changed = try XCTUnwrap(settings.upsertTtsProfile(profile, apiKey: "tts-second"))
+        XCTAssertEqual(settings.resolvedTtsApiKey(for: changed), "tts-second")
+        XCTAssertNil(settings.resolvedTtsApiKey(for: sameService))
+    }
+
+    func testManualWhisperAddressEditDropsOnlyTheOldAuthorizationAcrossRelaunch() {
+        let suite = "amber.mac.voice.whisper.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let secrets = DesktopMemoryVoiceSecretStore()
+        let settings = makeSettings(defaults: defaults, voiceSecrets: secrets)
+        settings.voiceSettings.cloudAsrBaseUrl = "https://first.invalid/v1"
+        settings.setCloudAsrApiKey("asr-first")
+        settings.voiceSettings.cloudAsrModel = "whisper-test"
+        XCTAssertEqual(settings.resolvedCloudAsrConfiguration().apiKey, "asr-first")
+        settings.voiceSettings.cloudAsrBaseUrl = "https://second.invalid/v1"
+        XCTAssertNil(settings.resolvedCloudAsrConfiguration().apiKey)
+        let reopened = makeSettings(defaults: defaults, voiceSecrets: secrets)
+        XCTAssertNil(reopened.resolvedCloudAsrConfiguration().apiKey)
+        XCTAssertEqual(reopened.resolvedCloudAsrConfiguration().baseUrl, "https://second.invalid/v1")
+        reopened.setCloudAsrApiKey("asr-second")
+        XCTAssertEqual(reopened.resolvedCloudAsrConfiguration().apiKey, "asr-second")
+    }
 
     func testCloudTTSProfileUsesKeychainOnlyAndFallsBackToSystemOnCloudError() async throws {
         let suiteName = "amber.mac.voice.tts.\(UUID().uuidString)"
@@ -1187,6 +1232,70 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         XCTAssertFalse(visibleRows().contains { $0.id == spokenReply.id })
         let entries = DesktopVoiceCallCardModel.transcriptEntries(forCallID: callID, in: workspace.selectedConversation?.messages ?? [])
         XCTAssertEqual(entries.map(\.text), ["你好", "你好呀"])
+    }
+
+    func testRealtimeIdentityUsesOnlyTheOwningSpecialistInstructions() async throws {
+        let settings = makeSettings()
+        let main = DesktopConversation(title: "主会话")
+        let transport = StubCascadedTransport()
+        transport.handlesFullDuplexAudio = true
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(), transportFactory: { transport })
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([main]),
+            provider: StubTextProvider(), initialConversations: [main], voiceCall: session)
+        try workspace.agentSoul.update(displayName: "MainOnly", soulMarkdown: "PrivateMainInstructions")
+        let bot = try workspace.createSpecialistBot(name: "BotOnly", rolePrompt: "SpecialistInstructions")
+        await session.startCall(workspace: workspace)
+        defer { session.endCall() }
+        XCTAssertEqual(session.agentDisplayName, bot.name)
+        workspace.select(main.id)
+        let identity = workspace.voiceIdentity(for: session.callOwnerID)
+        let prompt = DesktopCodexRealtimePromptBuilder.buildInstructions(agentName: identity.name,
+            soulMarkdown: identity.instructions)
+        XCTAssertTrue(prompt.contains(bot.name))
+        XCTAssertTrue(prompt.contains(bot.instructions))
+        XCTAssertFalse(prompt.contains("MainOnly") || prompt.contains("PrivateMainInstructions"))
+        let mainIdentity = workspace.voiceIdentity(for: main.id)
+        XCTAssertEqual(mainIdentity.name, "MainOnly")
+        XCTAssertTrue(mainIdentity.instructions.contains("PrivateMainInstructions"))
+    }
+
+    func testQuitFlushesRealtimeTailAndOneSummaryAfterSwitchingBeyondEvictionLimit() async throws {
+        let owner = DesktopConversation(title: "call")
+        let others = (0..<7).map { DesktopConversation(title: "other-\($0)") }
+        let storage = DesktopMemoryConversationStorage([owner] + others)
+        let transport = StubCascadedTransport()
+        transport.handlesFullDuplexAudio = true
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(), transportFactory: { transport })
+        let workspace = DesktopWorkspace(settings: makeSettings(), storage: storage, provider: StubTextProvider(),
+            voiceCall: session)
+        await workspace.waitUntilLoaded()
+        workspace.select(owner.id)
+        await workspace.waitUntilSelectedConversationLoaded()
+        await session.startCall(workspace: workspace)
+        defer { session.endCall() }
+        for other in others {
+            workspace.select(other.id)
+            await workspace.waitUntilSelectedConversationLoaded()
+        }
+        XCTAssertTrue(workspace.loadedConversationIDs.contains(owner.id))
+        XCTAssertFalse(workspace.loadedConversationIDs.contains(others[0].id))
+        let callbacks = try XCTUnwrap(transport.callbacks)
+        callbacks.onUserTranscriptDelta?("u", "未提交的提问")
+        callbacks.onAssistantTranscriptDelta?("最后的答复", false)
+        workspace.beginTermination()
+        session.endCall()
+        let flushed = await workspace.flush()
+        XCTAssertTrue(flushed)
+        let messages = try XCTUnwrap(storage.values.first { $0.id == owner.id }?.messages)
+        XCTAssertEqual(messages.filter(\.isVoiceCallTranscript).map(\.text), ["未提交的提问", "最后的答复"])
+        XCTAssertEqual(messages.compactMap(\.voiceCallSummary).count, 1)
+        XCTAssertTrue(storage.values.filter { $0.id != owner.id }.allSatisfy { $0.messages.isEmpty })
+        workspace.evictInactiveConversations()
+        XCTAssertFalse(workspace.loadedConversationIDs.contains(owner.id))
     }
 
     func testDelegationAfterSwitchStaysInCallConversation() async throws {

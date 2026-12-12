@@ -1142,24 +1142,27 @@ class OpenAIKmpProvider internal constructor(
         authMode: OpenAIAuthMode = OpenAIAuthMode.API_KEY,
         terminal: OpenAIStreamTerminalState = OpenAIStreamTerminalState(OpenAIStreamKind.RESPONSES),
     ): List<MessageChunk> =
-        terminal.observe(data).mapNotNull { obj ->
-            val error = obj["error"] ?: obj.takeIf {
-                authMode == OpenAIAuthMode.CHATGPT_SIWC && it.str("type") == "error"
+        terminal.observe(data).mapNotNull { parseResponsesStreamObject(it, authMode) }
+
+    internal fun parseResponsesStreamObject(
+        obj: JsonObject,
+        authMode: OpenAIAuthMode = OpenAIAuthMode.API_KEY,
+    ): MessageChunk? {
+        val error = obj["error"] ?: obj.takeIf { it.str("type") == "error" }
+        error?.let { errorElement ->
+            if (authMode == OpenAIAuthMode.CHATGPT_SIWC) {
+                siwcFriendlyErrorMessage(errorElement.obj())?.let { throw IllegalStateException(it) }
             }
-            error?.let { errorElement ->
-                if (authMode == OpenAIAuthMode.CHATGPT_SIWC) {
-                    siwcFriendlyErrorMessage(errorElement.obj())?.let { throw IllegalStateException(it) }
-                }
-                throw errorElement.parseErrorDetail()
-            }
-            val status = when (obj.str("type")) {
-                "response.incomplete" -> "incomplete"
-                "response.failed" -> "failed"
-                else -> null
-            }
-            throwIfResponsesTerminalFailure(obj["response"]?.obj(), status, "stream", authMode)
-            parseResponseDelta(obj)
+            throw errorElement.parseErrorDetail()
         }
+        val status = when (obj.str("type")) {
+            "response.incomplete" -> "incomplete"
+            "response.failed" -> "failed"
+            else -> null
+        }
+        throwIfResponsesTerminalFailure(obj["response"]?.obj(), status, "stream", authMode)
+        return parseResponseDelta(obj)
+    }
 
     private fun throwIfResponsesTerminalFailure(
         response: JsonObject?,
@@ -1918,7 +1921,7 @@ class OpenAIKmpProvider internal constructor(
         )
     }
 
-    private fun parseResponseOutput(jsonObject: JsonObject): MessageChunk {
+    internal fun parseResponseOutput(jsonObject: JsonObject): MessageChunk {
         val outputs = jsonObject["output"]?.arr() ?: emptyList()
         val parts = mutableListOf<UIMessagePart>()
 
@@ -1926,12 +1929,20 @@ class OpenAIKmpProvider internal constructor(
             val output = outputItem.obj() ?: return@forEach
             when (output.str("type")) {
                 "reasoning" -> {
-                    (output["summary"]?.arr() ?: emptyList()).mapNotNull { it.obj() }.forEach { part ->
-                        if (part.str("type") == "summary_text") {
-                            part.str("text")?.let { text ->
-                                parts.add(UIMessagePart.Reasoning(reasoning = text))
-                            }
-                        }
+                    val summary = output["summary"]?.arr().orEmpty()
+                        .mapNotNull { it.obj()?.takeIf { part -> part.str("type") == "summary_text" }?.str("text") }
+                        .joinToString("\n")
+                    val id = output.str("id")?.takeIf { it.isNotBlank() }
+                    if (id != null || summary.isNotEmpty()) {
+                        parts.add(UIMessagePart.Reasoning(
+                            reasoning = summary,
+                            metadata = id?.let {
+                                buildJsonObject {
+                                    put("reasoning_id", id)
+                                    output.str("encrypted_content")?.let { put("encrypted_content", it) }
+                                }
+                            },
+                        ))
                     }
                 }
 

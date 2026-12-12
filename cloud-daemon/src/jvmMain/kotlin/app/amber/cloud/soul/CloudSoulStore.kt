@@ -18,7 +18,9 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import org.slf4j.LoggerFactory
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -87,6 +89,8 @@ class CloudSoulStore(
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
+    private val logger = LoggerFactory.getLogger(CloudSoulStore::class.java)
+    private var mirrorsNeedRepair = false
     private val stateFile = File(dataDir, STATE_FILENAME)
     private val memorySoulFile = File(memoryDir, "SOUL.md")
     private val workspaceSoulFile = workspaceDir?.let { File(it, "SOUL.md") }
@@ -163,7 +167,10 @@ class CloudSoulStore(
             finalAvatarPresetId != current.avatarPresetId ||
             nextIsDefault != current.isDefault
 
-        if (!changed) return current
+        if (!changed) {
+            if (mirrorsNeedRepair) mirrorToMarkdownFiles(current)
+            return current
+        }
 
         if (request.baseRevision != null && request.baseRevision != current.revision) {
             throw SoulRevisionConflictException(current)
@@ -385,13 +392,10 @@ class CloudSoulStore(
     }
 
     private fun loadOrInitialize(): SoulStateDto {
-        if (stateFile.exists()) {
-            runCatching {
-                json.decodeFromString<SoulStateDto>(stateFile.readText())
-            }.getOrNull()?.let { loaded ->
-                mirrorToMarkdownFiles(loaded)
-                return loaded
-            }
+        if (!Files.notExists(stateFile.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            val loaded = json.decodeFromString<SoulStateDto>(Files.readString(stateFile.toPath()))
+            mirrorToMarkdownFiles(loaded)
+            return loaded
         }
         val legacyText = if (memorySoulFile.exists()) memorySoulFile.readText().trim() else ""
         val defaultMirror = renderMirrorMarkdown(SoulStateDto()).trim()
@@ -425,8 +429,17 @@ class CloudSoulStore(
 
     private fun mirrorToMarkdownFiles(state: SoulStateDto) {
         val markdown = renderMirrorMarkdown(state)
-        atomicWrite(memorySoulFile, markdown)
-        workspaceSoulFile?.let { atomicWrite(it, markdown) }
+        mirrorsNeedRepair = false
+        for (target in listOfNotNull(memorySoulFile, workspaceSoulFile)) {
+            try {
+                atomicWrite(target, markdown)
+            } catch (error: IOException) {
+                // agent_soul.json already committed. A mirror cannot invalidate that revision.
+                mirrorsNeedRepair = true
+                val mirror = if (target == memorySoulFile) "memory" else "workspace"
+                logger.warn("Soul mirror write failed for {} at revision {} ({})", mirror, state.revision, error.javaClass.simpleName)
+            }
+        }
     }
 
     private fun renderMirrorMarkdown(state: SoulStateDto): String {

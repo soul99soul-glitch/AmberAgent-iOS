@@ -10,6 +10,7 @@ extension ChatViewModel {
     func generateResponse(
         inputDigest: String,
         conversationId: KotlinUuid?,
+        slotId: String = UUID().uuidString.lowercased(),
         phoneControlUserInitiated: Bool = false,
         anchorUserMessageId: String? = nil,
         allowsConcurrentBackgroundJob: Bool = false,
@@ -109,6 +110,7 @@ extension ChatViewModel {
         )
         let slotBridge = suppressTools ? IosToolExposureBridge(tools: []) : lastAssembledToolExposureBridge
         let slot = ChatAsyncTaskSlot(
+            slotId: slotId,
             conversationId: targetConversationId,
             inputDigest: inputDigest,
             anchorUserMessageId: resolvedAnchorId,
@@ -1129,11 +1131,13 @@ extension ChatViewModel {
         generatedMessageIndex: Int,
         snapshot: [UIMessage]
     ) async -> Bool {
-        guard let store = conversationStore else { return false }
+        guard let store = conversationStore, let conversation = store.currentConversation else { return false }
+        let node = conversation.messageNodes[targetMessageIndex]
         let pending = PendingAssistantRegeneration(
             conversationId: conversationId,
-            targetMessageIndex: targetMessageIndex,
-            generatedMessageIndex: generatedMessageIndex
+            targetNodeId: node.id, selectedMessageId: node.currentMessage.id,
+            precedingUserId: snapshot[generatedMessageIndex - 1].id,
+            originalTail: Array(conversation.currentMessages.dropFirst(generatedMessageIndex))
         )
         pendingAssistantRegeneration = pending
         messages = snapshot
@@ -1141,6 +1145,7 @@ extension ChatViewModel {
             snapshot,
             targetConversationId: conversationId,
             pendingRegeneration: pending,
+            regenerationOutput: Array(snapshot.dropFirst(generatedMessageIndex)),
             store: store,
             writeBaseline: store.writeBaseline(for: conversationId)
         )

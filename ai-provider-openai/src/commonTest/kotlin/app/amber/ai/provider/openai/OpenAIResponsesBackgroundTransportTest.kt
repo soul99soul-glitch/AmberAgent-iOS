@@ -102,12 +102,14 @@ class OpenAIResponsesBackgroundTransportTest {
         )
         processor.consume(
             """
-            {"type":"response.output_text.delta","sequence_number":1,"item_id":"item_1","delta":"你好"}
+            {"type":"response.output_text.delta",
+            "sequence_number":1,"item_id":"item_1","delta":"你好"}
             """.trimIndent(),
         )
         processor.consume(
             """
-            {"type":"response.completed","sequence_number":2,"response":{"id":"resp_123","status":"completed","output":[]}}
+            {"type":"response.completed",
+            "sequence_number":2,"response":{"id":"resp_123","status":"completed","output":[]}}
             """.trimIndent(),
         )
 
@@ -138,13 +140,34 @@ class OpenAIResponsesBackgroundTransportTest {
         )
         val error = assertFailsWith<OpenAIResponsesBackgroundTerminalFailure> {
             processor.consume(
-                """{"type":"response.failed","sequence_number":1,"response":{"id":"resp_123","status":"failed","error":{"message":"upstream unavailable"}}}""",
+                """{"type":"response.failed",
+            "sequence_number":1,"response":{"id":"resp_123","status":"failed","error":{"message":"upstream unavailable"}}}""",
             )
         }
 
         assertTrue(error.message.orEmpty().contains("upstream unavailable"))
         assertEquals(listOf("checkpoint:resp_123:0", "checkpoint:resp_123:1"), events)
         assertFalse(events.contains("complete"))
+    }
+
+    @Test
+    fun explicitErrorIsTerminalEvenBeforeCreatedAndCheckpointsWhenPossible() {
+        for (id in listOf(null, "resp_1")) {
+            val events = mutableListOf<String>()
+            val processor = OpenAIResponsesBackgroundEventProcessor(
+                provider = OpenAIKmpProvider(),
+                onChunk = { events += "chunk" },
+                onCheckpoint = { responseId, sequence -> events += "$responseId:$sequence" },
+                onComplete = { events += "complete" },
+                initialResponseId = id,
+            )
+            val failure = assertFailsWith<OpenAIResponsesBackgroundTerminalFailure> {
+                processor.consume("""{"type":"error","message":"model rejected","sequence_number":8}
+                    data: [DONE]""")
+            }
+            assertTrue("model rejected" in failure.message.orEmpty())
+            assertEquals(if (id == null) emptyList() else listOf("resp_1:8"), events)
+        }
     }
 
     @Test

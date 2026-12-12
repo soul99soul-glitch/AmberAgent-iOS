@@ -58,6 +58,8 @@ enum DesktopConversationBlobResolver {
         let hash = components[0]
         let ext = components[1]
         guard hash.count == 64, hash.allSatisfy({ $0.isHexDigit }) else { return false }
-        return ["png", "jpeg", "gif", "webp", "heic"].contains(String(ext))
+        // Match ConversationBlobs.kt for both restored media and inline images.
+        return ["png", "jpeg", "gif", "webp", "heic", "mp4", "mov", "webm", "mpeg", "3gp",
+                "mp3", "wav", "aac", "m4a", "ogg", "flac", "weba"].contains(String(ext))
     }
 }

@@ -9,6 +9,9 @@ enum DesktopMediaURLResolver {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.hasPrefix("amber-missing-blob://") else { return nil }
+        if trimmed.hasPrefix(DesktopConversationBlobResolver.schemePrefix) {
+            return DesktopConversationBlobResolver.resolvedFileURL(from: trimmed)
+        }
         if trimmed.lowercased().hasPrefix("data:") {
             return resolveDataURL(trimmed, defaultExtension: defaultExtension)
         }

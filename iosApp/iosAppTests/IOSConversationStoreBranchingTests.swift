@@ -297,6 +297,29 @@ final class IOSConversationStoreBranchingTests: XCTestCase {
         XCTAssertEqual(reopened.variantInfo(forMessageIndex: 1)?.variantCount, 2)
     }
 
+    func testRegenerationRejectsChangedSelectionWithoutTruncatingLaterTurns() async throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        await seedUserAssistantPair(store)
+        let original = try XCTUnwrap(store.currentConversation)
+        let pending = PendingAssistantRegeneration(
+            conversationId: original.id, targetNodeId: original.messageNodes[1].id,
+            selectedMessageId: original.currentMessages[1].id, precedingUserId: original.currentMessages[0].id,
+            originalTail: [original.currentMessages[1]]
+        )
+        _ = await store.appendVariant(messageIndex: 1, message: UIMessage.companion.assistant(prompt: "selected"))
+        let expected = store.currentMessages + [UIMessage.companion.user(prompt: "later turn")]
+        await store.saveCurrent(messages: expected)
+        let saved = await store.appendVariantAndTruncateAfter(
+            regeneration: pending, message: UIMessage.companion.assistant(prompt: "stale result"),
+            conversationId: original.id
+        )
+        XCTAssertFalse(saved)
+        let reloaded = try await store.storage.loadConversation(id: original.id)
+        XCTAssertEqual(reloaded?.currentMessages.map(\.id), expected.map(\.id))
+        XCTAssertEqual(reloaded?.messageNodes[1].messages.count, 2)
+    }
+
     func testPendingAssistantRegenerateWithoutAssistantOutputDoesNotPersistPrefix() async throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }

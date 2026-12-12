@@ -4,6 +4,20 @@ import XCTest
 
 @MainActor
 final class IOSMcpClientTests: XCTestCase {
+    func testMissingHeaderCredentialStopsHandshakeBeforeTransport() async {
+        let transport = FakeMcpHTTPTransport(responses: [["jsonrpc": "2.0", "id": 1, "result": [:]]])
+        let client = IOSMcpClient(transport: transport)
+        do {
+            _ = try await client.connect(config: .streamableHTTP(
+                name: "docs", url: "https://example.com", headers: ["Authorization": IOSCredentialRedactor.mask]
+            ))
+            XCTFail("A placeholder must not leave the app")
+        } catch {
+            XCTAssertEqual(error as? IOSMcpConfigError, .missingCredential)
+        }
+        XCTAssertTrue(transport.sentMethods.isEmpty)
+    }
+
     func testConnectSendsInitializeRequestAndMarksConnected() async throws {
         let transport = FakeMcpHTTPTransport(responses: [
             ["jsonrpc": "2.0", "id": 1, "result": ["protocolVersion": "2024-11-05", "capabilities": [:], "serverInfo": ["name": "fake", "version": "1"]]]
@@ -661,6 +675,26 @@ final class IOSMcpClientTests: XCTestCase {
         XCTAssertEqual(transport.sentRequestParams.last?["name"] as? String, "last")
         let arguments = transport.sentRequestParams.last?["arguments"] as? [String: Any]
         XCTAssertEqual(arguments?["q"] as? String, "amber")
+    }
+
+    func testOverlappingPagesDoNotReplaceLastCatalogOrCombineSafetyHints() async {
+        var responses = paginatedToolResponses()
+        responses[3] = ["jsonrpc": "2.0", "id": 4, "result": [
+            "tools": [["name": "first", "annotations": ["readOnlyHint": true]]]
+        ]]
+        let transport = FakeMcpHTTPTransport(responses: responses)
+        let original = IOSMcpTool(name: "first", description: "Saved", enabled: false, readOnlyHint: false)
+        let server = IOSMcpServerConfig.streamableHTTP(name: "docs", url: "https://example.com", tools: [original])
+        let manager = IOSMcpManager(
+            serverProvider: { [server] },
+            discoveredToolSink: { _, _ in XCTFail("Invalid list reached persistence"); return nil },
+            clientFactory: { _ in IOSMcpClient(transport: transport) }
+        )
+        await manager.syncAll()
+        XCTAssertEqual(transport.sentMethods.filter { $0 == "tools/list" }.count, 3)
+        XCTAssertEqual(manager.statusByServer["docs"], .error(IOSMcpManagerError.duplicateToolName.localizedDescription))
+        XCTAssertEqual(manager.servers, [server])
+        XCTAssertEqual(manager.tools.map(\.tool), [original])
     }
 
     private func paginatedToolResponses() -> [[String: Any]] {

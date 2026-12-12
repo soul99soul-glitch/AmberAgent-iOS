@@ -274,6 +274,37 @@ import XCTest
         XCTAssertEqual(savedMessages.map(\.id), finalMessages.map(\.id))
     }
 
+    func testTerminationKeepsTaskCPendingUntilQuitIsCancelled() async throws {
+        let (workspace, provider, _, owner, _) = try setup(tools: true)
+        workspace.maxConcurrentTasks = 2
+        workspace.draft = "task B"
+        workspace.send()
+        workspace.draft = "task C"
+        workspace.send()
+        let queued = try XCTUnwrap(workspace.selectedQueuedMessages.first)
+        XCTAssertEqual(queued.kind, .newTask)
+        XCTAssertEqual(provider.runs.count, 2)
+
+        workspace.isTerminating = true
+        workspace.stopAll()
+        XCTAssertTrue(workspace.queuedRequestTasks.isEmpty)
+        _ = await workspace.flush()
+        workspace.startNextQueuedNewTasks()
+        XCTAssertFalse(workspace.isGenerating)
+        XCTAssertEqual(provider.runs.count, 2)
+        XCTAssertEqual(workspace.selectedQueuedMessages.first?.status, .pending)
+        XCTAssertNil(workspace.selectedConversation?.messages.first { $0.id == queued.id })
+
+        // A failure elsewhere in the quit flush can leave this owner ready to resume.
+        workspace.resumeAfterCancelledTermination()
+        XCTAssertFalse(workspace.isTerminating)
+        XCTAssertEqual(provider.runs.count, 3)
+        XCTAssertEqual(provider.contexts.last?.conversationID, owner)
+        XCTAssertEqual(provider.inputs.last?.filter { $0.id == queued.id }.count, 1)
+        workspace.stopAll()
+        _ = await workspace.flush()
+    }
+
     func testStoppingTaskAOnlyStopsTaskBContinuesAndConcurrencyLimitQueuesTaskC() async throws {
         let (workspace, provider, storage, owner, _) = try setup(tools: true)
         workspace.maxConcurrentTasks = 2
@@ -338,4 +369,62 @@ import XCTest
             ]
         )
     }
+    private func queuedImage() -> DesktopImportedDocument {
+        .init(id: UUID(), name: "photo.png", sourceURL: nil, kind: .image, byteCount: 3, text: "",
+              image: .init(dataURL: "data:image/png;base64,YWJj", thumbnailData: Data("abc".utf8),
+                           pixelWidth: 1, pixelHeight: 1, mimeType: "image/png"),
+              pageCount: nil, note: nil)
+    }
+
+    func testWithdrawImageOnlyNewTaskPreservesAttachmentAndProtectsLaterDraft() async throws {
+        let (workspace, _, _, owner, _) = try setup()
+        workspace.maxConcurrentTasks = 1
+        let image = queuedImage()
+        try workspace.addGeneratedImageAttachments([image], to: owner)
+        workspace.send()
+        let queued = try XCTUnwrap(workspace.selectedQueuedMessages.first)
+        XCTAssertEqual(queued.kind, .newTask)
+        XCTAssertTrue(queued.text.isEmpty)
+        workspace.draft = "later"
+        workspace.withdrawQueuedInstruction(queued.id)
+        XCTAssertEqual(workspace.draft, "later")
+        XCTAssertTrue(workspace.pendingAttachments.isEmpty)
+        XCTAssertEqual(workspace.selectedQueuedMessages, [queued])
+        workspace.draft = ""
+        workspace.withdrawQueuedInstruction(queued.id)
+        XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
+        XCTAssertTrue(workspace.draft.isEmpty)
+        XCTAssertEqual(workspace.pendingAttachments, [image])
+        workspace.stop()
+        _ = await workspace.flush()
+    }
+
+    func testWithdrawInterleavedImagesRestoresRawDraftAndAnchorsOnOriginalConversation() async throws {
+        let (workspace, _, _, owner, other) = try setup()
+        workspace.maxConcurrentTasks = 1
+        let images = [queuedImage(), queuedImage()]
+        let anchors = [images[0].id: "甲", images[1].id: "甲乙"]
+        let raw = "甲乙丙  "
+        try workspace.addGeneratedImageAttachments(images, to: owner)
+        workspace.attachmentDraftAnchors[owner] = anchors
+        workspace.draft = raw
+        workspace.send()
+        let queued = try XCTUnwrap(workspace.selectedQueuedMessages.first)
+        XCTAssertTrue(queued.text.contains("attachment://"))
+        workspace.select(other)
+        workspace.draft = "unrelated"
+        workspace.withdrawQueuedInstruction(queued.id)
+        XCTAssertEqual(workspace.draft, "unrelated")
+        workspace.select(owner)
+        XCTAssertEqual(workspace.draft, raw)
+        XCTAssertEqual(workspace.pendingAttachments, images)
+        XCTAssertEqual(workspace.attachmentDraftAnchors[owner], anchors)
+        XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
+        workspace.send()
+        XCTAssertEqual(workspace.selectedQueuedMessages.first?.text, queued.text)
+        XCTAssertEqual(workspace.selectedQueuedMessages.first?.attachments, queued.attachments)
+        workspace.stopAll()
+        _ = await workspace.flush()
+    }
+
 }

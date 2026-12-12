@@ -411,6 +411,21 @@ extension ChatViewModel {
         }
     }
 
+    /// A device call or delegation can start as a card and finish as attributed prose.
+    /// Other card and message keys (e.g. handoffs) keep their separate identities.
+    private static func crossDeviceMessageIndex(in messages: [UIMessage], key: String, isCard: Bool) -> Int? {
+        let sharedResult = key.hasPrefix("device-call:") || key.hasPrefix("result:")
+        func lookup(_ candidate: String) -> Int? {
+            messages.lastIndex { message in
+                if isCard || sharedResult, ChatCrossDeviceCardMetadata.card(for: message)?.cardId == candidate {
+                    return true
+                }
+                return (!isCard || sharedResult) && ChatCrossDeviceAttributionMetadata.dedupeKey(for: message) == candidate
+            }
+        }
+        return lookup(key) ?? UnifiedDelegationResultKey.legacyKey(for: key).flatMap(lookup)
+    }
+
     /// Inserts or updates a persisted §4 `crossDeviceCard` message in the current or specified conversation.
     /// Card text is written in human- and Agent-readable form so local Agent turns after restart can read it directly.
     @discardableResult
@@ -426,7 +441,7 @@ extension ChatViewModel {
             ? currentRun.state : targetUUID.flatMap { runRegistry.run(for: $0)?.state }
         if let owner = liveOwner {
             guard owner.conversationId != nil else { return false }
-            if let existingIndex = owner.messages.lastIndex(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == card.cardId }) {
+            if let existingIndex = Self.crossDeviceMessageIndex(in: owner.messages, key: card.cardId, isCard: true) {
                 if card.status == .running, ChatCrossDeviceCardMetadata.card(for: owner.messages[existingIndex])?.status != .running {
                     return true
                 }
@@ -448,7 +463,7 @@ extension ChatViewModel {
             return false
         }
         var updatedMessages = conversation.currentMessages
-        if let existingIndex = updatedMessages.lastIndex(where: { ChatCrossDeviceCardMetadata.card(for: $0)?.cardId == card.cardId }) {
+        if let existingIndex = Self.crossDeviceMessageIndex(in: updatedMessages, key: card.cardId, isCard: true) {
             if card.status == .running, ChatCrossDeviceCardMetadata.card(for: updatedMessages[existingIndex])?.status != .running {
                 return true
             }
@@ -481,7 +496,7 @@ extension ChatViewModel {
             ? currentRun.state : targetUUID.flatMap { runRegistry.run(for: $0)?.state }
         if let owner = liveOwner {
             guard owner.conversationId != nil else { return false }
-            if let existingIndex = owner.messages.lastIndex(where: { ChatCrossDeviceAttributionMetadata.dedupeKey(for: $0) == dedupeKey }) {
+            if let existingIndex = Self.crossDeviceMessageIndex(in: owner.messages, key: dedupeKey, isCard: false) {
                 let existingId = owner.messages[existingIndex].id
                 owner.messages[existingIndex] = ChatCrossDeviceAttributionMetadata.makeMessage(
                     dedupeKey: dedupeKey,
@@ -513,7 +528,7 @@ extension ChatViewModel {
             return false
         }
         var updatedMessages = conversation.currentMessages
-        if let existingIndex = updatedMessages.lastIndex(where: { ChatCrossDeviceAttributionMetadata.dedupeKey(for: $0) == dedupeKey }) {
+        if let existingIndex = Self.crossDeviceMessageIndex(in: updatedMessages, key: dedupeKey, isCard: false) {
             let existingId = updatedMessages[existingIndex].id
             updatedMessages[existingIndex] = ChatCrossDeviceAttributionMetadata.makeMessage(
                 dedupeKey: dedupeKey,
@@ -2127,20 +2142,17 @@ extension ChatViewModel {
 
     // MARK: - Steer 队列（P1-a）
 
-    func approvePendingMemoryTool() {
-        kernelRunHost.approvePendingMemoryTool()
-    }
-
-    func denyPendingMemoryTool() {
-        kernelRunHost.denyPendingMemoryTool()
+    @discardableResult
+    func resolveComposerApproval(_ card: ChatApprovalCards.Card, allow: Bool) -> Bool {
+        let run = currentRun
+        guard run.state.approvalCards.visible(card.category) === card,
+              let host = run.host(forRunId: card.runId) else { return false }
+        return host.resolveComposerApproval(card, allow: allow)
     }
 
     func approvePendingSearchTool() {
-        kernelRunHost.approvePendingSearchTool()
-    }
-
-    func denyPendingSearchTool() {
-        kernelRunHost.denyPendingSearchTool()
+        guard let card = currentRun.state.approvalCards.visible(.search) else { return }
+        resolveComposerApproval(card, allow: true)
     }
 
     func approvePendingWebMountTool(requestId: String) {
@@ -2149,14 +2161,6 @@ extension ChatViewModel {
 
     func denyPendingWebMountTool(requestId: String) {
         kernelRunHost.denyPendingWebMountTool(requestId: requestId)
-    }
-
-    func approvePendingWorkspaceTool() {
-        kernelRunHost.approvePendingWorkspaceTool()
-    }
-
-    func denyPendingWorkspaceTool() {
-        kernelRunHost.denyPendingWorkspaceTool()
     }
 
     func approvePendingIshHandoffTool(
@@ -2219,14 +2223,6 @@ extension ChatViewModel {
 
     func denyPendingRecipeTool(requestId: String) {
         kernelRunHost.denyPendingRecipeTool(requestId: requestId)
-    }
-
-    func approvePendingCouncilTool() {
-        kernelRunHost.approvePendingCouncilTool()
-    }
-
-    func denyPendingCouncilTool() {
-        kernelRunHost.denyPendingCouncilTool()
     }
 
     @discardableResult
@@ -2333,6 +2329,10 @@ extension ChatViewModel {
                     run.state.messages.removeAll {
                         ChatMessageProjector.messageId(for: $0) == placeholderId
                     }
+                }
+                if let pending = run.state.pendingAssistantRegeneration, pending.slotId == slot.slotId {
+                    run.state.messages = pending.restoringOriginalTail(in: run.state.messages)
+                    run.state.pendingAssistantRegeneration = nil
                 }
                 slot.isTerminal = true
                 if let roundtrip = slot.roundtripReplyContext {
@@ -2481,6 +2481,9 @@ extension ChatViewModel {
         clearMessageMutationPendingErrorIfNeeded(for: conversationId)
         defer { clearMessageMutationPendingErrorIfNeeded(for: conversationId) }
         let targetNode = conversation.messageNodes[index]
+        let nodes = conversation.messageNodes
+        guard let precedingUser = nodes[...index].lastIndex(where: { $0.role == .user }),
+              canResendMedia(in: nodes[precedingUser].currentMessage) else { return false }
         if targetNode.role == MessageRole.user {
             let needsTruncation = index + 1 < conversation.messageNodes.count
             let didTruncate = await store.truncateAfter(
@@ -2503,20 +2506,19 @@ extension ChatViewModel {
             // Do not start an invisible run after a user switched to another chat.
             guard isCurrentConversation(conversationId) else { return false }
             // Keep the original assistant node; the new answer is appended as a variant.
-            let nodes = Array(conversation.messageNodes.prefix(index))
-            guard let precedingUser = nodes.lastIndex(where: { $0.role == MessageRole.user }) else {
-                return false
-            }
             let uploadMessages = Array(conversation.currentMessages.prefix(precedingUser + 1))
-            state.pendingAssistantRegeneration = PendingAssistantRegeneration(
+            let pending = PendingAssistantRegeneration(
                 conversationId: conversation.id,
-                targetMessageIndex: index,
-                generatedMessageIndex: uploadMessages.count
+                targetNodeId: targetNode.id, selectedMessageId: targetNode.currentMessage.id,
+                precedingUserId: nodes[precedingUser].currentMessage.id,
+                originalTail: Array(conversation.currentMessages.dropFirst(uploadMessages.count))
             )
+            state.pendingAssistantRegeneration = pending
             state.messages = uploadMessages
             bumpMessageRevision(reason: .branchChange)
             let digest = chatInputDigest(for: regenerateDigestSeed())
-            generateResponse(inputDigest: digest, conversationId: conversation.id, phoneControlUserInitiated: true)
+            generateResponse(inputDigest: digest, conversationId: conversation.id, slotId: pending.slotId,
+                             phoneControlUserInitiated: true)
         }
         let didStart = (runRegistry.run(for: conversationId)?.hasActiveOrQueuedTask == true)
             || (host(for: conversationId)?.isRunning == true)
@@ -2531,24 +2533,45 @@ extension ChatViewModel {
         return didStart
     }
 
+    /// Historical rows only observe their own streaming state. Check the whole
+    /// conversation on a tap and again when the editor submits.
+    func editableMessageIndex(for messageId: String) -> Int? {
+        guard let store = conversationStore else { return nil }
+        let reason: String
+        if isGenerationActive {
+            reason = "请等当前回复结束后再编辑或发送。"
+        } else if rejectMessageMutationIfNeeded() || rejectIntelligentUISubmissionMutationIfNeeded() {
+            reason = configurationError ?? IOSConversationStore.messageMutationPendingMessage
+        } else if rejectVisionRecognitionMutationIfNeeded() {
+            reason = Self.visionRecognitionPendingMessage
+        } else if currentConversationIsOrchestratedChild {
+            reason = "此会话由父线程编排，暂不支持编辑消息。"
+        } else if let index = store.currentMessages.firstIndex(where: {
+            $0.role == .user && ChatMessageProjector.messageId(for: $0) == messageId
+        }) {
+            return index
+        } else {
+            reason = "原消息已变化，请重新选择要编辑的消息。"
+        }
+        store.publishUserVisibleError(IOSUserVisibleError(title: "暂时无法编辑消息", message: reason, severity: .info))
+        return nil
+    }
+
+    func editMessage(atMessageIndex index: Int, newText: String) {
+        guard messages.indices.contains(index) else { return }
+        editMessage(messageId: ChatMessageProjector.messageId(for: messages[index]), newText: newText)
+    }
+
     /// Edit a user message in place and re-run generation from it. The edited
     /// text replaces the selected variant; the conversation is truncated after
     /// the edited user turn (Android's editMessage = append-variant + re-run).
-    func editMessage(atMessageIndex index: Int, newText: String) {
-        guard !rejectMessageMutationIfNeeded(), !rejectIntelligentUISubmissionMutationIfNeeded(), !rejectVisionRecognitionMutationIfNeeded(), !isGenerationActive,
-              !currentConversationIsOrchestratedChild else { return }
+    func editMessage(messageId: String, newText: String, onSaved: @escaping () -> Void = {}) {
         let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        guard let store = conversationStore,
-              let conversation = store.currentConversation,
-              index >= 0, index < conversation.messageNodes.count else { return }
-
-        let node = conversation.messageNodes[index]
-        guard node.role == MessageRole.user else { return }
-
-        let original = store.currentMessages.indices.contains(index)
-            ? store.currentMessages[index]
-            : node.messages[Int(node.selectIndex)]
+        guard let index = editableMessageIndex(for: messageId),
+              let store = conversationStore, let conversation = store.currentConversation else { return }
+        let original = conversation.messageNodes[index].currentMessage
+        guard canResendMedia(in: original) else { return }
         let edited = Self.editedUserMessage(original: original, newText: trimmed)
         let conversationId = conversation.id
         let state = currentRun.state
@@ -2561,12 +2584,11 @@ extension ChatViewModel {
                 message: edited,
                 conversationId: conversationId
             )
-            guard saved,
-                  self.applyPersistedBranchIfCurrent(
-                      conversationId: conversationId,
-                      state: state,
-                      store: store
-                  ) else { return }
+            guard saved else { return }
+            onSaved()
+            guard self.applyPersistedBranchIfCurrent(
+                conversationId: conversationId, state: state, store: store
+            ) else { return }
             state.pendingAssistantRegeneration = nil
             let digest = chatInputDigest(for: trimmed)
             self.generateResponse(inputDigest: digest, conversationId: conversationId, phoneControlUserInitiated: true)
@@ -2575,28 +2597,8 @@ extension ChatViewModel {
 
     /// Delete a single message (and its node). No generation.
     func deleteMessage(atMessageIndex index: Int) {
-        guard !rejectMessageMutationIfNeeded(), !rejectIntelligentUISubmissionMutationIfNeeded(), !rejectVisionRecognitionMutationIfNeeded(), !isGenerationActive,
-              !currentConversationIsOrchestratedChild,
-              let store = conversationStore,
-              let conversation = store.currentConversation,
-              index >= 0, index < conversation.messageNodes.count else { return }
-        let conversationId = conversation.id
-        let state = currentRun.state
-        clearMessageMutationPendingErrorIfNeeded(for: conversationId)
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.clearMessageMutationPendingErrorIfNeeded(for: conversationId) }
-            let deleted = await store.deleteMessage(
-                messageIndex: index,
-                conversationId: conversationId
-            )
-            guard deleted else { return }
-            _ = self.applyPersistedBranchIfCurrent(
-                conversationId: conversationId,
-                state: state,
-                store: store
-            )
-        }
+        guard messages.indices.contains(index) else { return }
+        deleteMessage(messageId: ChatMessageProjector.messageId(for: messages[index]))
     }
 
     /// Switch the visible variant of a node (no generation).
@@ -2661,11 +2663,6 @@ extension ChatViewModel {
         regenerate(atMessageIndex: index)
     }
 
-    func editMessage(messageId: String, newText: String) {
-        guard let index = messageIndex(forMessageId: messageId) else { return }
-        editMessage(atMessageIndex: index, newText: newText)
-    }
-
     func deleteMessage(messageId: String) {
         guard !rejectIntelligentUISubmissionMutationIfNeeded(),
               !rejectVisionRecognitionMutationIfNeeded(),
@@ -2695,7 +2692,9 @@ extension ChatViewModel {
             let deleted = await store.deleteMessage(
                 messageId: messageId,
                 conversationId: conversationId
-            )
+            ) { removedIDs in
+                self.removeDeletedFollowups(removedIDs, from: state)
+            }
             guard deleted else { return }
             _ = self.applyPersistedBranchIfCurrent(
                 conversationId: conversationId,

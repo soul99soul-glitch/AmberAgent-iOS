@@ -677,6 +677,38 @@ final class ChatScheduledWakeTests: XCTestCase {
         XCTAssertFalse(store.summaries.contains { $0.id == executionUUID })
     }
 
+    func testConclusionAfterPagingAndSwitchPreservesEntireParentHistory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        let parent = try XCTUnwrap(store.currentConversation?.id)
+        let original = (0..<200).map { UIMessage.companion.user(prompt: "parent-\($0)") }
+        await store.saveCurrent(messages: original)
+        await store.selectConversation(id: parent)
+        let prepended = await store.loadOlderPage(for: parent)
+        XCTAssertEqual(prepended, 60)
+        let viewModel = makeViewModel(store: store, provider: Provider())
+        var task = makeTask(conversationID: parent, userMessage: original[199])
+        task.executionConversationID = await store.createExecutionLine(parent: parent, title: task.title)?.toHexDashString()
+        await store.newConversation()
+        let other = try XCTUnwrap(store.currentConversation?.id)
+        let untouched = UIMessage.companion.user(prompt: "other")
+        await store.saveCurrent(messages: [untouched])
+        viewModel.reloadFromStore()
+        for _ in 0..<2 {
+            let saved = await viewModel.ensureWakeConclusionCard(
+                for: task, runID: "paged", terminalStatus: .completed, rawResult: "done", attemptNumber: 0
+            )
+            XCTAssertTrue(saved)
+        }
+        let exported = try await store.messagesForExport(for: parent)
+        let cardID = IOSWakeTaskOutput.conclusionCardMessageID(taskID: task.id, runID: "paged")
+        XCTAssertEqual(exported?.map(\.id), original.map(\.id) + [cardID])
+        XCTAssertEqual(store.currentConversation?.id, other)
+        XCTAssertEqual(store.currentMessages.map(\.id), [untouched.id])
+    }
+
     func testRecurringWatchTriggeredInsertsSingleIdempotentConclusionCardAndTruncatesOver600Chars() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -988,5 +1020,135 @@ final class ChatScheduledWakeTests: XCTestCase {
         XCTAssertEqual(relayEntry.botRelayCard?.senderName, "研究员")
         XCTAssertEqual(relayEntry.botRelayCard?.hop, 1)
         XCTAssertEqual(relayEntry.botRelayCard?.body, "已完成竞品调研摘要。")
+    }
+}
+
+extension ChatScheduledWakeTests {
+    func testNewAndReusedWakeLineFollowParentHubForPromptAndMemoryTools() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        let parent = try XCTUnwrap(store.currentConversation?.id)
+        let user = UIMessage.companion.user(prompt: "继续检查进度")
+        await store.saveCurrent(messages: [user])
+        await store.newConversation()
+        var task = makeTask(conversationID: parent, userMessage: user)
+        let hubs = AmberHubStore.shared
+        let originalHubs = hubs.hubs
+        let memories = IosMemoryFactory.shared
+        let originalRecords = memories.getAllRecords()
+        defer {
+            hubs.hubs = originalHubs
+            memories.replaceAll(records: originalRecords)
+        }
+        let marker = "wake-core-\(UUID().uuidString)"
+        memories.replaceAll(records: [])
+        memories.addMemory(scope: .core, kind: .note, content: marker, assistantId: memories.GLOBAL_MEMORY_ID)
+        let isolatedHub = AmberHubItem(
+            title: "独立项目", memoryPolicy: .hubIsolated, conversationIds: [parent.toHexDashString()]
+        )
+        for (attempt, isolated) in [true, false, true].enumerated() {
+            hubs.hubs = isolated ? originalHubs + [isolatedHub] : originalHubs
+            task.attemptNumber = attempt
+            let provider = Provider(hold: true)
+            defer { provider.release() }
+            let viewModel = makeViewModel(store: store, provider: provider)
+            let runID = UUID().uuidString
+            let started = await viewModel.startWakeTask(task, runID: runID, isClaimCurrent: { true })
+            XCTAssertEqual(started, .started)
+            let lines = try await store.storage.executionLineIds(parentId: parent)
+            XCTAssertEqual(lines.count, 1)
+            let line = try XCTUnwrap(lines.first)
+            task.executionConversationID = line.toHexDashString()
+            let bridge = try XCTUnwrap(viewModel.runRegistry.run(for: line)?.state.toolExposureBridge)
+            let names = bridge.fullToolDeclarations().map(\.name)
+            XCTAssertEqual(names.contains("memory_tool"), !isolated)
+            XCTAssertTrue(names.contains("wake_schedule"))
+            provider.release()
+            let terminal = try await waitForTerminal(viewModel, runID: runID)
+            XCTAssertEqual(terminal?.status, .completed)
+            XCTAssertEqual(terminal?.conversationId, line.toHexDashString())
+            XCTAssertEqual(provider.request.0.contains { $0.toText().contains(marker) }, !isolated)
+            if isolated {
+                let output = IOSMemoryToolExecutor.execute(
+                    input: #"{"action":"create","scope":"core","kind":"note","content":"不应保存"}"#,
+                    runtime: viewModel.sharedSettings.agentRuntime, writePolicy: .allow,
+                    conversationId: line.toHexDashString()
+                )
+                XCTAssertTrue(output.contains("isolated"))
+                XCTAssertEqual(memories.getAllRecords().map(\.content), [marker])
+            }
+        }
+    }
+
+    func testLegacyNestedWakeResolvesRootForRescheduleConclusionAndDeletion() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory.appendingPathComponent("conversations"))
+        await store.bootstrap()
+        let parent = try XCTUnwrap(store.currentConversation?.id)
+        let user = UIMessage.companion.user(prompt: "继续关注后续结果")
+        await store.saveCurrent(messages: [user])
+        let url = directory.appendingPathComponent("tasks.json")
+        let legacy = IOSWakeTaskStore(fileURL: url)
+        let origin = IOSWakeOrigin(userMessageID: user.id.toHexDashString(), userText: user.toText())
+        var owner = parent
+        var lines: [KotlinUuid] = []
+        for index in 1...2 {
+            let task = try legacy.schedule(
+                conversationID: owner.toHexDashString(), sourceRunID: "src-\(index)", origin: origin,
+                title: "任务 \(index)", prompt: "检查", fireAt: Date().addingTimeInterval(-10),
+                event: nil, requiresForeground: false, requestID: "req-\(index)"
+            )
+            let created = await store.createExecutionLine(parent: owner, title: task.title)
+            owner = try XCTUnwrap(created)
+            lines.append(owner)
+            try legacy.bindExecutionConversationID(owner.toHexDashString(), for: task.id)
+        }
+        let restored = IOSWakeTaskStore(fileURL: url)
+        let scheduler = IOSWakeScheduler(store: restored)
+        let viewModel = makeViewModel(store: store, provider: Provider(), wakeScheduler: scheduler)
+        scheduler.attach(chatViewModel: viewModel)
+        let hubs = AmberHubStore.shared
+        let previousHubs = hubs.hubs
+        defer { hubs.hubs = previousHubs }
+        hubs.hubs.append(AmberHubItem(
+            title: "独立项目", memoryPolicy: .hubIsolated, conversationIds: [parent.toHexDashString()]
+        ))
+        XCTAssertFalse(hubs.allowsGlobalMemory(conversationId: owner.toHexDashString()))
+        let nested = try XCTUnwrap(restored.tasks.last)
+        XCTAssertEqual(nested.conversationID, parent.toHexDashString())
+        let runID = UUID().uuidString
+        let running = try restored.claim(id: nested.id, runID: runID)
+        let call = UIMessagePart.Tool(
+            toolCallId: "continue", toolName: "wake_schedule",
+            input: #"{"title":"下次检查","prompt":"再查一次","event":"next"}"#,
+            output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        _ = await IOSWakeToolExecutor.execute(
+            tool: call, runID: runID, conversationID: owner.toHexDashString(), messages: [], scheduler: scheduler
+        )
+        let saved = IOSWakeTaskStore(fileURL: url)
+        XCTAssertEqual(saved.tasks.count, 3)
+        XCTAssertEqual(saved.tasks.last?.sourceRunID, runID)
+        XCTAssertEqual(saved.tasks.last?.conversationID, parent.toHexDashString())
+        XCTAssertEqual(saved.tasks.last?.origin, origin)
+        for _ in 0..<2 {
+            let accepted = await viewModel.ensureWakeConclusionCard(
+                for: running, runID: runID, terminalStatus: .completed, rawResult: "已完成", attemptNumber: 0
+            )
+            XCTAssertTrue(accepted)
+        }
+        let cards = store.currentMessages.compactMap { ChatExecutionCardMetadata.decode(from: $0) }
+        XCTAssertEqual(cards.map(\.executionConversationId), [owner.toHexDashString()])
+        var affected: [KotlinUuid] = []
+        let deleted = await store.deleteConversation(id: parent) { affected = $0 }
+        XCTAssertTrue(deleted)
+        let exported = try await store.storage.exportedConversationIds()
+        for id in [parent] + lines {
+            XCTAssertTrue(affected.contains(id))
+            XCTAssertFalse(exported.contains(id))
+        }
     }
 }

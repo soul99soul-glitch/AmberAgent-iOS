@@ -346,11 +346,109 @@ final class ChatEpisodeTests: XCTestCase {
         }
     }
 
+    func testEpisodeDigestSurvivesMemoryRestrictionsAndPermissionChanges() async throws {
+        enum Restriction: CaseIterable {
+            case isolated, noWrite, noExtraction, coreOnly, changedDuringRequest, polluted, pollutedAfterSwitch
+        }
+        for restriction in Restriction.allCases {
+            for online in [true, false] {
+                try await withFixture { f in
+                    let id = try XCTUnwrap(f.conversationStore.currentConversation?.id)
+                    let key = id.toHexDashString()
+                    if restriction == .polluted {
+                        let marked = await f.conversationStore.markConversationMemoryPolluted(id)
+                        XCTAssertTrue(marked)
+                    }
+                    let hubs = AmberHubStore.shared
+                    let originalHubs = hubs.hubs
+                    defer { hubs.hubs = originalHubs }
+                    if restriction == .isolated {
+                        hubs.hubs.append(AmberHubItem(title: "sandbox", memoryPolicy: .hubIsolated, conversationIds: [key]))
+                    }
+                    if restriction == .coreOnly {
+                        f.settings.setMemoryRuntimeEnabled(core: true, shortTerm: false, longTerm: false)
+                    }
+                    f.settings.setMemoryExtractionSettings(enabled: restriction != .noExtraction)
+                    let store = ChatEpisodeStore(baseDirectoryURL: f.root.appendingPathComponent("episodes"))
+                    let messages = [
+                        UIMessage.companion.user(prompt: "我偏好用中文整理每周项目进度。"),
+                        UIMessage.companion.assistant(prompt: "好的。"),
+                        UIMessage.companion.user(prompt: "检查这份配置 api_key=fixture_credential"),
+                        UIMessage.companion.assistant(prompt: "收到了。")
+                    ]
+                    let episode = try XCTUnwrap(store.sealCurrentEpisodeIfNeeded(
+                        conversationId: key, messages: messages, reason: .manualNewTopic, nowMillis: 1_730_680_000_000
+                    ))
+                    let provider = EpisodeStubProvider { prompt in
+                        XCTAssertFalse(prompt.contains("fixture_credential"))
+                        XCTAssertEqual(prompt.contains("memories"), restriction == .changedDuringRequest || restriction == .pollutedAfterSwitch)
+                        if restriction == .changedDuringRequest {
+                            f.settings.setMemoryExtractionSettings(enabled: false)
+                        } else if restriction == .pollutedAfterSwitch {
+                            await f.conversationStore.newConversation()
+                            XCTAssertNotEqual(f.conversationStore.currentConversation?.id, id)
+                            let marked = await f.conversationStore.markConversationMemoryPolluted(id)
+                            XCTAssertTrue(marked)
+                            XCTAssertEqual(f.conversationStore.allSummaries.first { $0.id == id }?.memoryMode, .polluted)
+                        }
+                        guard online else { return "" }
+                        return #"{"title":"周报","summary":"每周进度","memories":[{"scope":"LONG_TERM","kind":"USER","content":"我偏好用中文整理每周项目进度"}]}"#
+                    }
+                    let distiller = ChatEpisodeDistiller(
+                        episodeStore: store, memoryPersistence: f.persistence, auditStore: f.audit, textProvider: provider,
+                        extraction: f.extraction(writesEnabled: { restriction != .noWrite }), defaults: f.defaults
+                    )
+                    let outcome = await distiller.distill(episode: episode, episodeMessages: messages, sharedSettings: f.settings)
+                    XCTAssertEqual(outcome.totalMutated, 0)
+                    XCTAssertTrue(f.persistence.records.isEmpty)
+                    let archived = try XCTUnwrap(store.episode(id: episode.id, in: key))
+                    XCTAssertFalse(archived.summary.isEmpty)
+                    XCTAssertEqual(archived.distillationStatus, online ? .completedModel : .completedDeterministic)
+                }
+            }
+        }
+    }
+
+    func testOfflineSimilarFactsNeitherReinforceOppositePreferenceNorReplaceUnrelatedMeeting() async throws {
+        try await withFixture { f in
+            let key = try XCTUnwrap(f.conversationStore.currentConversation?.id.toHexDashString())
+            let store = ChatEpisodeStore(baseDirectoryURL: f.root.appendingPathComponent("episodes"))
+            let originals = ["我喜欢每天早上喝一杯不加糖的咖啡", "我负责北京团队每周一上午9点的例会"]
+            let additions = ["我不喜欢每天早上喝一杯不加糖的咖啡", "我负责上海团队每周一上午10点的例会"]
+            let records = originals.map { content in
+                IosMemoryFactory.shared.addDetailedMemory(
+                    scope: .longTerm, kind: .user, content: content, assistantId: IosMemoryFactory.shared.LONG_TERM_MEMORY_ID,
+                    sourceConversationId: nil, sourceMessageIds: [], supersedesIds: [],
+                    expiresAt: nil, confidence: 1, pinned: false, archived: false
+                )
+            }
+            XCTAssertTrue(f.persistence.persist(previousRecords: []))
+            f.settings.setMemoryExtractionSettings(enabled: true)
+            let messages = additions.flatMap { [UIMessage.companion.user(prompt: $0), UIMessage.companion.assistant(prompt: "好的。")] }
+            let episode = try XCTUnwrap(store.sealCurrentEpisodeIfNeeded(
+                conversationId: key, messages: messages, reason: .manualNewTopic, nowMillis: 1_730_680_000_000
+            ))
+            let distiller = ChatEpisodeDistiller(
+                episodeStore: store, memoryPersistence: f.persistence, auditStore: f.audit,
+                textProvider: EpisodeStubProvider { _ in "" }, extraction: f.extraction(), defaults: f.defaults
+            )
+            let outcome = await distiller.distill(episode: episode, episodeMessages: messages, sharedSettings: f.settings)
+            XCTAssertEqual(outcome.addedCount, 2)
+            XCTAssertEqual(outcome.reinforcedCount, 0)
+            XCTAssertEqual(outcome.supersededCount, 0)
+            for record in records {
+                XCTAssertEqual(f.persistence.records.first { $0.id == record.id }, record)
+            }
+            XCTAssertEqual(Set(f.persistence.records.filter { !$0.archived }.map(\.content)), Set(originals + additions))
+        }
+    }
+
     func testBackgroundDistillationRequiresTwoTurnsAndDeduplicatesOrSupersedesMemories() async throws {
         try await withFixture { f in
             let tempEpisodeDir = f.root.appendingPathComponent("episodes-distill", isDirectory: true)
             let episodeStore = ChatEpisodeStore(baseDirectoryURL: tempEpisodeDir)
-            let convKey = UUID().uuidString.lowercased()
+            let convKey = try XCTUnwrap(f.conversationStore.currentConversation?.id.toHexDashString())
+            f.settings.setMemoryExtractionSettings(enabled: true)
 
             // Seed existing memories: one preference to be reinforced, one project metric to be superseded.
             let existingPref = IosMemoryFactory.shared.addDetailedMemory(
@@ -389,6 +487,7 @@ final class ChatEpisodeTests: XCTestCase {
                 memoryPersistence: f.persistence,
                 auditStore: f.audit,
                 textProvider: stubProvider,
+                extraction: f.extraction(),
                 defaults: f.defaults
             )
 
@@ -439,7 +538,7 @@ final class ChatEpisodeTests: XCTestCase {
                 nowMillis: 1_730_680_610_000
             )
             XCTAssertEqual(modelCallCount, 1)
-            XCTAssertEqual(outcome.reinforcedCount, 1, "Exact/near-duplicate preference should reinforce existing record")
+            XCTAssertEqual(outcome.reinforcedCount, 1, "Exact duplicate preference should reinforce existing record")
             XCTAssertEqual(outcome.supersededCount, 1, "Updated numeric fact should supersede outdated record")
             XCTAssertEqual(outcome.addedCount, 1, "Brand new project focus should be added once")
 
@@ -1176,6 +1275,13 @@ final class ChatEpisodeTests: XCTestCase {
         let audit: IOSMemoryWriteAuditStore
         let model: Model
         let providerSetting: ProviderSetting
+
+        @MainActor
+        func extraction(writesEnabled: @escaping () -> Bool = { true }) -> IOSMemoryExtractionCoordinator {
+            let coordinator = IOSMemoryExtractionCoordinator(defaults: defaults, persistence: persistence, audit: audit)
+            coordinator.configure(settings: settings, conversations: conversationStore, writesEnabled: writesEnabled)
+            return coordinator
+        }
     }
 
     private func withFixture(_ body: @MainActor (Fixture) async throws -> Void) async throws {

@@ -758,7 +758,7 @@ struct SyncBackupView: View {
                     threadEdges: threadEdges
                 )
             }
-            guard sharedSettings.restoreSnapshot(result.settings) else {
+            guard try sharedSettings.restoreBackupSnapshot(result.settings) else {
                 let detail = sharedSettings.credentialPersistenceError ?? "备份设置未能安全保存。"
                 throw NSError(domain: "IOSSyncBackup", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: restoredConversationCount > 0
@@ -775,7 +775,10 @@ struct SyncBackupView: View {
             let conversationNote = restoredConversationCount > 0
                 ? "，恢复 \(restoredConversationCount) 个对话"
                 : ""
-            alert = .success("已应用备份恢复：\(result.preview.manifest.appVersionName)\(conversationNote)")
+            let changedOrigin = zip(result.settings.providers, sharedSettings.snapshot.providers)
+                .contains { $0.id != $1.id }
+            let credentialNote = changedOrigin ? "。请为地址变更或新增的服务商重新配置凭据。" : ""
+            alert = .success("已应用备份恢复：\(result.preview.manifest.appVersionName)\(conversationNote)\(credentialNote)")
         } catch {
             sharedSettings.recordRemoteSyncError(error)
             refreshRemoteStatus()

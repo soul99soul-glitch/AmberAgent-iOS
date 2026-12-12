@@ -1,5 +1,7 @@
 package app.amber.cloud
 
+import app.amber.ai.core.TokenUsage
+import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessage
 import app.amber.cloud.gateway.AgentCentricApi
 import app.amber.cloud.gateway.CloudGatewayState
@@ -23,6 +25,8 @@ import app.amber.cloud.proactive.RestraintVerdict
 import app.amber.cloud.proactive.TriggerCategory
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
+import app.amber.cloud.runtime.MemoryBatchOpDto
+import app.amber.cloud.runtime.SyncMemoryDto
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.client.request.patch
@@ -34,6 +38,7 @@ import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -78,7 +83,7 @@ class ProactiveAntiSpamAndInsightTest {
         val modelStarted = CompletableDeferred<Unit>()
         val modelReply = CompletableDeferred<UIMessage>()
         val todoPush = CompletableDeferred<PushMessagePayload>()
-        val kernel = CloudAgentKernel(dir, CloudModelClient { messages, _ ->
+        val kernel = CloudAgentKernel(dir, insightModel { messages, _ ->
             if (messages.any { it.toText().contains("<untrusted_insight_context>") }) {
                 modelStarted.complete(Unit)
                 modelReply.await()
@@ -116,6 +121,92 @@ class ProactiveAntiSpamAndInsightTest {
             closeKernel(kernel)
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun disabledHeartbeatRejectsAnInflightInsightBeforeDedupAndDelivery(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("insight-off").toFile()
+        val now = epochMsAt(2026, 12, 12, 10, 0)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val kernel = CloudAgentKernel(dir, insightModel { _, _ ->
+            started.complete(Unit)
+            release.await()
+            UIMessage.assistant("""{"should_send":true,"category":"unclosed_followup","topic_key":"出发",
+                "title":"车票","body":"出发前记得带上车票。","followup_id":"ticket"}""")
+        }, masterSecretOverride = "insight-off", clockMs = { now })
+        try {
+            val gate = kernel.proactiveEngine.restraintGate
+            gate.updateConfig(heartbeatIntervalMinutes = 30, nowEpochMs = now)
+            kernel.proactiveFollowupStore.upsertBatch("phone", listOf(
+                ProactiveFollowupCandidate("ticket", subject = "带上车票", windowStartMs = now - 1,
+                    windowEndMs = now + 7_200_000L),
+            ), now)
+            val cycle = async { kernel.runProactiveCycle(now) }
+            withTimeout(5_000) { started.await() }
+            gate.updateConfig(heartbeatIntervalMinutes = 0, nowEpochMs = now)
+            release.complete(Unit)
+            assertTrue(cycle.await().isEmpty())
+            assertEquals("ticket", kernel.proactiveFollowupStore.listDue(now).single().id)
+            assertTrue(kernel.orchestrationStore.dialogue.page(0, 100).items.none { it.proactive != null })
+            assertEquals(0, gate.statusSnapshot(now).pushesToday)
+            gate.updateConfig(heartbeatIntervalMinutes = 30, nowEpochMs = now)
+            assertIs<ProactiveRunResult.PushedAtL3>(kernel.runProactiveCycle(now + 3_600_000L).single())
+        } finally { release.complete(Unit); closeKernel(kernel); dir.deleteRecursively() }
+    }
+
+    private fun insightModel(reply: suspend (List<UIMessage>, List<Tool>) -> UIMessage) = object : CloudModelClient {
+        override val supportsBoundedOutput = true
+        override suspend fun generateReply(messages: List<UIMessage>, tools: List<Tool>): UIMessage =
+            error("Unexpected unbounded insight request")
+        override suspend fun generateReplyBounded(
+            messages: List<UIMessage>, tools: List<Tool>, maxOutputTokens: Int,
+        ): UIMessage {
+            check(maxOutputTokens == 512 && tools.isEmpty())
+            return reply(messages, tools)
+        }
+    }
+
+    @Test
+    fun insightSkipsZeroAndExhaustedBudgetsAndSettlesSilentOrFailedCalls() = runBlocking {
+        val dir = Files.createTempDirectory("insight-budget").toFile()
+        val t = epochMsAt(2026, 12, 12, 9, 0)
+        var calls = 0
+        val prompts = mutableListOf<String>()
+        val kernel = CloudAgentKernel(dir, insightModel { messages, _ ->
+            prompts += messages.last().toText()
+            if (++calls == 2) throw java.net.SocketTimeoutException()
+            UIMessage.assistant("""{"should_send":false}""").copy(
+                usage = TokenUsage(promptTokens = 99, completionTokens = 1, totalTokens = 100),
+            )
+        }, masterSecretOverride = "insight-budget", clockMs = { t })
+        try {
+            val gate = kernel.proactiveEngine.restraintGate
+            val source = kernel.proactiveInsightCheckinSource
+            kernel.memoryStore.upsertMemory("本周五记得查看行程")
+            val expired = SyncMemoryDto("expired", scope = "core", kind = "user", content = "过期置顶行程",
+                pinned = true, expiresAt = t, createdAtMs = t - 1, updatedAtMs = t - 1)
+            kernel.memoryStore.applySyncBatch(
+                listOf(MemoryBatchOpDto("expire", expired.uid, op = "upsert", record = expired)), "phone",
+            )
+            assertTrue(kernel.memoryStore.listMemories(includeArchived = true).any { it.content == expired.content })
+            gate.updateConfig(heartbeatIntervalMinutes = 30, heartbeatMaxTokensPerDay = 0, nowEpochMs = t)
+            assertTrue(source.pollAll(t).isEmpty())
+            assertEquals(0, calls)
+            gate.updateConfig(heartbeatMaxTokensPerDay = 60_000, nowEpochMs = t)
+            assertTrue(source.pollAll(t + 3_600_000L).isEmpty())
+            assertEquals(100, gate.statusSnapshot(t).heartbeatTokensUsedToday)
+            assertTrue(prompts.single().contains("本周五记得查看行程"))
+            assertFalse(prompts.single().contains(expired.content))
+            gate.updateConfig(heartbeatMaxTokensPerDay = 100, nowEpochMs = t)
+            assertTrue(source.pollAll(t + 7_200_000L).isEmpty())
+            assertEquals(1, calls)
+            gate.updateConfig(heartbeatMaxTokensPerDay = 60_000, nowEpochMs = t)
+            assertTrue(source.pollAll(t + 10_800_000L).isEmpty())
+            assertEquals(2, calls)
+            assertTrue(gate.statusSnapshot(t).heartbeatTokensUsedToday > 100)
+            assertEquals(0, gate.statusSnapshot(t).heartbeatTokensReservedToday)
+        } finally { closeKernel(kernel); dir.deleteRecursively() }
     }
 
     private fun pairIosWithPush(
@@ -425,7 +516,7 @@ class ProactiveAntiSpamAndInsightTest {
         )
         val capturedPushes = CopyOnWriteArrayList<PushMessagePayload>()
         val nowRef = AtomicReference(epochMsAt(2026, 12, 12, 10, 0))
-        val model = CloudModelClient { _, tools ->
+        val model = insightModel { _, tools ->
             assertTrue(tools.isEmpty(), "洞察留言模型调用不得携带外部工具")
             modelCalls.incrementAndGet()
             UIMessage.assistant(modelReply.get())
@@ -636,7 +727,7 @@ class ProactiveAntiSpamAndInsightTest {
         )
         val kernel = CloudAgentKernel(
             dataDir = dir,
-            modelClient = CloudModelClient { messages, _ ->
+            modelClient = insightModel { messages, _ ->
                 capturedPrompts.add(messages.joinToString("\n") { it.toText() })
                 UIMessage.assistant(modelReply.get())
             },
@@ -813,7 +904,7 @@ class ProactiveAntiSpamAndInsightTest {
         )
         val kernel = CloudAgentKernel(
             dataDir = dir,
-            modelClient = CloudModelClient { messages, _ ->
+            modelClient = insightModel { messages, _ ->
                 capturedPrompts.add(messages.joinToString("\n") { it.toText() })
                 UIMessage.assistant(modelReply.get())
             },

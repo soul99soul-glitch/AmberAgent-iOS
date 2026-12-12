@@ -102,6 +102,9 @@ final class IOSChatBackgroundGenerationCoordinator {
     let payloadWriter = IOSChatBackgroundPayloadWriter()
     var pendingPayloadWrites: [String: UUID] = [:]
     var subAgentTimeoutTasks: [String: Task<Void, Never>] = [:]
+    /// Checkpointing makes a response recoverable after process death. It does
+    /// not transfer the live stream away from the foreground host.
+    private var foregroundResponseRunIds: Set<String> = []
     private(set) var activeDetachedResponseTasks: [String: Task<Void, Never>] = [:]
     var activeDetachedResponseJobs: [String: Kotlinx_coroutines_coreJob] = [:]
     var activeDetachedResponseCompletions: [String: IOSChatDurableResumeCompletion] = [:]
@@ -484,17 +487,20 @@ final class IOSChatBackgroundGenerationCoordinator {
             leaseId: chatBackgroundAudioLeaseId(for: requestId)
         )
         activeBackgroundTasks[requestId] = execution
-        beginChatBackgroundKeepAlive(
-            requestId: requestId,
-            subtitle: subtitle,
-            submitSystemFallback: false,
-            allowsAudioLeg: activeJobs[requestId].map { Self.allowsAudioLeg(for: $0) } ?? true,
-            onExpire: { [weak self, weak execution] in
-                guard let self, let execution,
-                      self.activeBackgroundTasks[requestId] === execution else { return }
-                execution.expirationHandler?()
-            }
-        )
+        let onExpire = { [weak self, weak execution] in
+            guard let self, let execution,
+                  self.activeBackgroundTasks[requestId] === execution else { return }
+            execution.expirationHandler?()
+        }
+        let allowsAudio = activeJobs[requestId].map { Self.allowsAudioLeg(for: $0) } ?? true
+        let leaseId = chatBackgroundAudioLeaseId(for: requestId)
+        if keepAlive.holdsLease(leaseId) {
+            keepAlive.rebindForLocalExecution(leaseId, allowsAudioLeg: allowsAudio, onExpire: onExpire)
+        } else {
+            beginChatBackgroundKeepAlive(
+                requestId: requestId, subtitle: subtitle, allowsAudioLeg: allowsAudio, onExpire: onExpire
+            )
+        }
         Task { @MainActor [weak self] in
             guard let self, self.activeBackgroundTasks[requestId] === execution else { return }
             await self.handle(execution)
@@ -522,9 +528,14 @@ final class IOSChatBackgroundGenerationCoordinator {
             NSLog("[AmberChatBG] Failed to persist durable response checkpoint: \(error)")
             return false
         }
+        foregroundResponseRunIds.insert(handoff.runId)
         remember(runId: handoff.runId, requestId: requestId)
         refreshCachedCheckpoint(handoff, requestId: requestId)
         return true
+    }
+
+    func releaseForegroundResponse(runId: String) {
+        foregroundResponseRunIds.remove(runId)
     }
 
     /// Persist the first server-owned Responses cursor without submitting a
@@ -595,8 +606,9 @@ final class IOSChatBackgroundGenerationCoordinator {
 #if DEBUG
         if let override = resumeDetachedResponsesOverrideForTesting { override(); return }
 #endif
-        for (requestId, _) in taskMap() {
-            guard pendingPayloadWrites[requestId] == nil,
+        for (requestId, runId) in taskMap() {
+            guard !foregroundResponseRunIds.contains(runId),
+                  pendingPayloadWrites[requestId] == nil,
                   activeBackgroundTasks[requestId] == nil,
                   activeDetachedResponseTasks[requestId] == nil,
                   let job = job(for: requestId),
@@ -877,9 +889,10 @@ final class IOSChatBackgroundGenerationCoordinator {
             } else {
                 job = originalJob
             }
-            let latestMessages = Self.reconciledMessages(
-                resultMessages: job.messagesSnapshot.messages,
-                uploadMessageCount: job.uploadMessages.count,
+            // The Responses accumulator already publishes the display prefix.
+            let snapshot = job.messagesSnapshot.messages
+            let latestMessages = job.mode == .resumeResponse ? snapshot : Self.reconciledMessages(
+                resultMessages: snapshot, uploadMessageCount: job.uploadMessages.count,
                 displayMessages: job.displayMessages
             )
             let cancelledMessages: [UIMessage]
@@ -1567,7 +1580,9 @@ final class IOSChatBackgroundGenerationCoordinator {
         NotificationCenter.default.post(
             name: .amberChatBackgroundJobDidTerminate,
             object: IOSChatBackgroundJobTerminalEvent(
-                conversationId: String(describing: job.conversationId)
+                conversationId: job.conversationId.toHexDashString(),
+                runId: job.runId,
+                isScheduledWake: ChatRuntimeContextBuilder.isScheduledWakeConversation(job.runDisplayBaseline)
             )
         )
     }

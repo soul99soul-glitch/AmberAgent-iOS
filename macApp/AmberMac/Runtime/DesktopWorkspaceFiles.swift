@@ -42,6 +42,14 @@ actor DesktopWorkspaceFiles {
     }
 
     func listing(conversationID: UUID, limit: Int = DesktopWorkspaceFiles.listingLimit) throws -> DesktopWorkspaceListing {
+        try enumerate(conversationID: conversationID, listingLimit: limit)
+    }
+
+    func backupFiles(conversationID: UUID) throws -> [DesktopWorkspaceFile] {
+        try enumerate(conversationID: conversationID, listingLimit: nil).files
+    }
+
+    private func enumerate(conversationID: UUID, listingLimit: Int?) throws -> DesktopWorkspaceListing {
         let directory = try ownerDirectory(conversationID, create: false)
         guard manager.fileExists(atPath: directory.path) else { return DesktopWorkspaceListing(files: [], truncated: false) }
         var entries: [DesktopWorkspaceFile] = []
@@ -53,16 +61,17 @@ actor DesktopWorkspaceFiles {
             for child in children {
                 guard !truncated else { return }
                 let name = child.lastPathComponent
-                guard name != ".DS_Store", !name.hasPrefix(".amber-") else { continue }
+                guard name != ".DS_Store", !name.hasPrefix(".amber-import-"), !name.hasPrefix(".amber-export-") else { continue }
+                if listingLimit != nil && name.hasPrefix(".amber-") { continue }
                 // Links are never followed (see location(_:path:createParents:)), so they are not listed either.
                 let values = try child.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
                 if values.isSymbolicLink == true { continue }
                 let path = prefix + name
                 if values.isDirectory == true {
-                    guard depth < Self.listingDepth, !Self.skippedDirectories.contains(name) else { continue }
+                    if listingLimit != nil && (depth >= Self.listingDepth || Self.skippedDirectories.contains(name)) { continue }
                     try collect(child, prefix: path + "/", depth: depth + 1)
                 } else if values.isRegularFile == true {
-                    guard entries.count < limit else { truncated = true; return }
+                    if let listingLimit, entries.count >= listingLimit { truncated = true; return }
                     entries.append(try entry(child, path: path))
                 }
             }

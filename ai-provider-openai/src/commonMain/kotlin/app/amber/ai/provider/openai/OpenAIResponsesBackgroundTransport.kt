@@ -305,15 +305,14 @@ internal class OpenAIResponsesBackgroundEventProcessor(
     private val onComplete: OpenAIResponsesBackgroundCompletionCallback,
     initialResponseId: String? = null,
 ) {
-    private val json = Json { ignoreUnknownKeys = true }
     private val isResumedStream = initialResponseId != null
     private var responseId: String? = initialResponseId
     private var terminalObserved = false
     private var completionDelivered = false
 
     fun consume(data: String) {
-        normalizePayloads(data).forEach { payload ->
-            if (payload == "[DONE]") {
+        openAISsePayloads(data).forEach { obj ->
+            if (obj == null) {
                 // A resumed stream may begin after the terminal event was
                 // persisted. In that case `[DONE]` alone leaves the prior
                 // response state unknown (for example, a crash between a
@@ -327,8 +326,6 @@ internal class OpenAIResponsesBackgroundEventProcessor(
                 return@forEach
             }
 
-            val obj = runCatching { json.parseToJsonElement(payload) as? JsonObject }.getOrNull()
-                ?: return@forEach
             val type = obj.string("type")
             obj.responseId()?.let { responseId = it }
             val sequenceNumber = obj.long("sequence_number")
@@ -339,20 +336,19 @@ internal class OpenAIResponsesBackgroundEventProcessor(
             // Parse first so all visible chunks for this event are delivered in
             // order. If parsing raises for a terminal error, the checkpoint is
             // still emitted below before the error reaches onError.
-            val parsed = runCatching { provider.parseResponsesStreamData(payload) }
-            parsed.getOrNull().orEmpty()
-                .filter { it.hasCallbackPayload() }
-                .forEach(onChunk)
+            val parsed = runCatching { provider.parseResponsesStreamObject(obj) }
+            parsed.getOrNull()?.takeIf { it.hasCallbackPayload() }?.let(onChunk)
 
-            sequenceNumber?.let { sequence ->
+            // An explicit error can be the first event, before a response ID exists.
+            if (sequenceNumber != null && (responseId != null || type != "error")) {
                 val id = responseId ?: throw IllegalStateException(
                     "OpenAI Responses checkpoint is missing response id"
                 )
-                onCheckpoint(id, sequence)
+                onCheckpoint(id, sequenceNumber)
             }
 
             parsed.exceptionOrNull()?.let { error ->
-                if (type == "response.failed" || type == "response.incomplete") {
+                if (type == "error" || type == "response.failed" || type == "response.incomplete") {
                     throw OpenAIResponsesBackgroundTerminalFailure(
                         error.message ?: "OpenAI Responses ended with a terminal failure"
                     )
@@ -379,17 +375,6 @@ internal class OpenAIResponsesBackgroundEventProcessor(
         completionDelivered = true
         onComplete()
     }
-
-    private fun normalizePayloads(data: String): List<String> = data.lineSequence()
-        .map { it.trim() }
-        .filter { it.isNotBlank() }
-        .map { value ->
-            var payload = value
-            while (payload.startsWith("data:")) payload = payload.removePrefix("data:").trimStart()
-            payload
-        }
-        .filter { it.isNotBlank() }
-        .toList()
 
     private fun JsonObject.string(key: String): String? =
         (this[key] as? JsonPrimitive)?.contentOrNull

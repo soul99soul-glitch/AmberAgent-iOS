@@ -821,6 +821,8 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
     private var finishedTurns: Set<String> = []
     private var seenDelegationItemIds: Set<String> = []
     private var assistantTurnIDs = RealtimeAssistantTurnIDs()
+    private var remoteVolume: Double = 1
+    private var playbackInterrupted = false
     private var activeDelegationItemId: String?
     private(set) var activeDelegationPrompt: String?
     #if os(iOS)
@@ -967,7 +969,19 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
     }
 
     func setRemoteVolume(_ value: Double) {
-        peerEngine.setRemoteVolume(value)
+        remoteVolume = value
+        if !playbackInterrupted { peerEngine.setRemoteVolume(value) }
+    }
+
+    func interruptPlayback() {
+        playbackInterrupted = true
+        peerEngine.setRemoteVolume(0)
+    }
+
+    private func resumePlaybackIfInterrupted() {
+        guard playbackInterrupted else { return }
+        playbackInterrupted = false
+        peerEngine.setRemoteVolume(remoteVolume)
     }
 
     func toggleSpeakerRoute() {
@@ -1012,6 +1026,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         seenDelegationItemIds.removeAll()
         assistantTurnIDs = RealtimeAssistantTurnIDs()
         disconnectPeer()
+        resumePlaybackIfInterrupted()
         let previousDisconnect = reconnectDisconnectTask
         reconnectDisconnectTask = Task { [client = signalingClient] in
             await previousDisconnect?.value
@@ -1107,7 +1122,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             callbacks?.onUserTranscriptDelta?(id, text)
 
         case .outputTranscriptAdded(let id, let text):
-            guard !text.isEmpty else { return }
+            guard !playbackInterrupted, !text.isEmpty else { return }
             let acknowledgement = assistantTurnIDs.receive(id, delegating: activeDelegationItemId != nil)
             if let onDelta = callbacks?.onAssistantTranscriptDelta {
                 onDelta(text, acknowledgement)
@@ -1123,8 +1138,11 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
                 callbacks?.onUserTurnCompleted?(id, trimmed)
             case .assistant:
                 let wasAcknowledgement = assistantTurnIDs.finish(id, delegating: activeDelegationItemId != nil)
+                // The WebRTC track carries all turns. Restore only after the assistant boundary.
+                let spokenTranscript = playbackInterrupted ? "" : trimmed
+                resumePlaybackIfInterrupted()
                 if let completed = callbacks?.onAssistantTranscriptCompleted {
-                    completed(trimmed, wasAcknowledgement)
+                    completed(spokenTranscript, wasAcknowledgement)
                 } else {
                     callbacks?.onAssistantTurnCompleted()
                 }
@@ -1156,6 +1174,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
                 return
             }
             #endif
+            resumePlaybackIfInterrupted()
             callbacks?.onAssistantTurnFailed(localized)
 
         case .unknown:
@@ -1341,7 +1360,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
                 guard let self, !self.isStopped else { return }
                 let levels = await self.peerEngine.pollAudioLevels()
                 guard !Task.isCancelled, !self.isStopped else { return }
-                self.callbacks?.onAudioLevelsChanged?(levels.inputLevel, levels.outputLevel)
+                self.callbacks?.onAudioLevelsChanged?(levels.inputLevel, self.playbackInterrupted ? 0 : levels.outputLevel)
                 try? await Task.sleep(for: .milliseconds(120))
             }
         }

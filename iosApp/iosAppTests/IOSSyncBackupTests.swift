@@ -3,6 +3,78 @@ import XCTest
 import Shared
 
 final class IOSSyncBackupTests: XCTestCase {
+    func testRestoreOnlyReusesProviderCredentialsAndRequestHeadersForSameOrigin() throws {
+        let suite = "BackupOrigin-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var keys: [String: String] = [:]
+        func makeStore() -> IOSSharedSettingsStore {
+            IOSSharedSettingsStore(
+                userDefaults: defaults,
+                loadCredential: { keys[$0] },
+                storeCredential: { keys[$0] = $1; return true },
+                deleteCredential: { keys[$0] = nil; return true }
+            )
+        }
+        let store = makeStore()
+        let provider = store.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Backup", apiKey: "archive-key", baseUrl: "https://one.example/v1",
+            modelName: "Example", modelId: "test-model"
+        ))
+        let providerID = provider.id.description()
+        let modelID = try XCTUnwrap(provider.models.first?.id.description())
+        store.selectChatModelAsDefault(modelID)
+        func updateModelHeader(_ value: String) throws {
+            _ = try XCTUnwrap(store.upsertProviderChatModel(
+                providerId: providerID, modelUuid: modelID, modelId: "test-model", displayName: "Example",
+                contextWindowTokens: nil, modelType: .chat, headers: [("X-Api-Key", value)]
+            ))
+        }
+        try updateModelHeader("archive-header")
+        let data = try IOSSyncBackup.export(settings: store.snapshot, passphrase: "test")
+        let backup = try IOSSyncBackup.import(data: data, passphrase: "test")
+        XCTAssertTrue(IOSProviderRequestHeaderStore.save(
+            providerId: providerID, userAgent: nil, extra: [.init(name: "X-Vendor-Auth", value: "local-header")]
+        ))
+        defer { IOSProviderRequestHeaderStore.save(providerId: providerID, userAgent: nil, extra: []) }
+        func updateEndpoint(_ endpoint: String) {
+            XCTAssertTrue(store.updateProviderConfiguration(
+                providerId: providerID, name: "Backup", enabled: true, apiKey: "current-key",
+                baseUrl: endpoint, chatCompletionsPath: "/chat/completions", useResponseApi: false,
+                promptCaching: false
+            ))
+        }
+        updateEndpoint("https://ONE.example:443/v2")
+        try updateModelHeader("current-header")
+        XCTAssertTrue(try store.restoreBackupSnapshot(backup.settings))
+        let model = try XCTUnwrap(store.snapshot.getCurrentChatModel())
+        let same = try XCTUnwrap(ChatProviderConfiguration.provider(for: model, providers: store.snapshot.providers))
+        XCTAssertEqual(same.id.description(), providerID)
+        XCTAssertEqual(ChatProviderConfiguration.apiKey(of: same), "current-key")
+        XCTAssertEqual(Set(ChatProviderConfiguration.requestHeaders(for: same, model: model.customHeaders).map(\.value)),
+                       ["local-header", "current-header"])
+
+        updateEndpoint("https://two.example/v1")
+        let keyRef = IOSCredentialSideTable.providerApiKey(providerId: providerID)
+        XCTAssertTrue(keys.contains { $0.key.hasPrefix("settings.root.providers[") && $0.value == "current-key" })
+        for _ in 0..<2 {
+            XCTAssertTrue(try store.restoreBackupSnapshot(backup.settings))
+            for checked in [store, makeStore()] {
+                let restored = try XCTUnwrap(checked.snapshot.getCurrentChatModel())
+                XCTAssertEqual(restored.id.description(), modelID)
+                let route = try XCTUnwrap(ChatProviderConfiguration.provider(
+                    for: restored, providers: checked.snapshot.providers
+                ))
+                XCTAssertEqual(ChatProviderConfiguration.baseURL(of: route), "https://one.example/v1")
+                XCTAssertEqual(ChatProviderConfiguration.issue(for: restored, provider: route), .missingAPIKey)
+                XCTAssertTrue(ChatProviderConfiguration.requestHeaders(for: route, model: restored.customHeaders)
+                    .allSatisfy { $0.value.isEmpty })
+            }
+            XCTAssertEqual(keys[keyRef], "current-key")
+            XCTAssertEqual(IOSProviderRequestHeaderStore.headers(for: providerID).first?.value, "local-header")
+        }
+    }
+
     func testTtsCredentialRehydratesWithoutLeavingMaskInRuntime() throws {
         let suiteName = "IOSSyncBackupTTS-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -167,7 +239,7 @@ final class IOSSyncBackupTests: XCTestCase {
         XCTAssertNotEqual(IosSettingsJsonBridge.shared.encode(settings: store.snapshot), originalJson)
 
         let result = try IOSSyncBackup.import(data: archive, passphrase: "apply")
-        store.restoreSnapshot(result.settings)
+        XCTAssertTrue(try store.restoreBackupSnapshot(result.settings))
         let snapshot = makeSnapshot(fileName: "remote.amberbackup", revision: "remote-rev", manifest: result.preview.manifest)
         store.recordRemoteDownload(snapshot: snapshot, preview: result.preview)
 

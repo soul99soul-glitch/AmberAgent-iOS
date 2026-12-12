@@ -142,7 +142,9 @@ class CloudMemoryStore(
         val all = loadEnvelope().entries
             .filter { !it.deleted && it.agentId == agentId }
             .map { it.record }
-        return if (includeArchived) all else all.filterNot { it.archived }
+        if (includeArchived) return all
+        val now = clockMs()
+        return all.filter { !it.archived && (it.expiresAt?.let { expiry -> expiry > now } ?: true) }
     }
 
     @Synchronized

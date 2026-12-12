@@ -13,6 +13,7 @@ import app.amber.cloud.orchestration.WorkItemState
 import app.amber.cloud.orchestration.WorkItemSubmissionSpec
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
+import app.amber.cloud.runtime.CloudContextManager
 import app.amber.cloud.runtime.CloudToolDefinition
 import app.amber.cloud.runtime.ToolEffect
 import app.amber.core.model.MemoryKind
@@ -121,6 +122,29 @@ class WorkerContextProjectionTest {
             )
         )
     )
+
+    @Test
+    fun compactSummaryFitsItsBudgetAndKeepsLateEvidenceInSmallerRequests() {
+        val dir = Files.createTempDirectory("compact-limit").toFile()
+        try {
+            val manager = CloudContextManager(dir)
+            val messages = List(60) { UIMessage.user("工作记录".repeat(45)) } +
+                UIMessage.assistant("error /tmp/important.log") +
+                List(3) { UIMessage.assistant("近期回复") } + UIMessage.user("最新输入")
+            manager.compactIfNeeded("limited", messages, 2400)
+            val cp = assertNotNull(manager.loadLatestCheckpoint("limited"))
+            assertTrue(cp.compact.summary.isNotBlank())
+            assertEquals(manager.estimateTextTokens(cp.compact.summary), cp.compact.tokenEstimate)
+            assertTrue(cp.compact.tokenEstimate <= 2000)
+            for (budget in listOf(2200, 400)) {
+                val prepared = manager.prepareRequestMessages("system", emptyList(), "limited", messages,
+                    tokenBudget = budget, includeCurrentTime = false)
+                assertTrue(manager.estimateTokens(prepared) <= budget)
+                assertTrue(prepared.last().toText().contains("最新输入"))
+                assertTrue(prepared.any { it.toText().contains("error /tmp/important.log") })
+            }
+        } finally { dir.deleteRecursively() }
+    }
 
     @Test
     fun worker_reads_followup_attachment_from_its_own_workspace() = runBlocking {

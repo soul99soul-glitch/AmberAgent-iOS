@@ -33,12 +33,20 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+
+@Serializable
+private data class ScheduleCalendar(
+    val hour: Int? = null,
+    val minute: Int? = null,
+    val weekdays: List<Int>? = null,
+)
 
 @Serializable
 private data class PairRequest(
@@ -420,7 +428,15 @@ fun Application.configureCloudGateway(
             val prompt = body["prompt"]?.jsonPrimitive?.contentOrNull
             val rule = body["rule"]?.jsonPrimitive?.contentOrNull
             val intervalMinutes = body["intervalMinutes"]?.jsonPrimitive?.intOrNull
+            val calendar = try {
+                gatewayJson.decodeFromJsonElement<ScheduleCalendar>(body)
+            } catch (_: SerializationException) {
+                return@post call.respondError(400, "日历任务时间或星期格式无效")
+            }
             val (status, result) = state.createSchedule(
+                hour = calendar.hour,
+                minute = calendar.minute,
+                weekdays = calendar.weekdays,
                 name = name,
                 prompt = prompt,
                 rule = rule,

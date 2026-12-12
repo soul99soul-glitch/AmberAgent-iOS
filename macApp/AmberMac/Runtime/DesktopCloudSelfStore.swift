@@ -18,9 +18,16 @@ import Observation
 
     private static let connectionKey = "desktop.cloudSelf.connection.v1"
     private static let tokenKey = "cloudSelf.deviceToken"
+    private static let cleanupKey = "desktop.cloudSelf.credentialCleanupPending"
     static let deviceName = Host.current().localizedName ?? "Mac"
 
     private(set) var connection: DesktopCloudConnection?
+    private var credentialCleanupPending = false {
+        didSet { defaults.set(credentialCleanupPending, forKey: Self.cleanupKey) }
+    }
+    var credentialCleanupError: String? {
+        credentialCleanupPending ? "已断开连接，但未能从本机钥匙串删除云端凭据。" : nil
+    }
     private(set) var status: DesktopCloudStatus?
     /// nil until the first refresh after launch or pairing.
     private(set) var isReachable: Bool?
@@ -285,6 +292,8 @@ import Observation
            let token = tokens.load(key: Self.tokenKey) {
             connection = saved
             install(saved, token: token)
+        } else {
+            credentialCleanupPending = defaults.bool(forKey: Self.cleanupKey)
         }
     }
 
@@ -432,6 +441,7 @@ import Observation
                 notice = Notice(text: "无法把配对凭据写入钥匙串", isError: true)
                 return
             }
+            credentialCleanupPending = false
             let saved = DesktopCloudConnection(gatewayId: response.gatewayId, name: response.gatewayName,
                 addrs: payload.addrs, port: payload.port, fingerprint: payload.fp, deviceId: response.deviceId)
             if let importKey { pins.pin(importKey.kid, forGateway: saved.gatewayId) }
@@ -460,17 +470,23 @@ import Observation
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
+        let previousClient = client
+        forget()
         // Best effort: if the cloud is unreachable the device stays listed there until revoked server-side.
         // 401 means the cloud already dropped this device, which is the outcome we wanted.
         var reached = true
         do {
-            try await client?.unpair()
+            try await previousClient?.unpair()
         } catch DesktopCloudError.unauthorized {
         } catch {
             reached = false
         }
-        forget()
-        notice = reached ? nil : Notice(text: "已在本机取消配对。云端当前不可达，可在云端用 amber-cli devices 核对后再吊销此设备", isError: false)
+        notice = reached ? nil : Notice(text: "云端当前不可达，请在云端核对并移除此设备。", isError: false)
+    }
+
+    func retryCredentialCleanup() {
+        guard credentialCleanupPending, connection == nil, !isBusy else { return }
+        credentialCleanupPending = !tokens.delete(key: Self.tokenKey)
     }
 
     // MARK: - Status & remote config
@@ -1064,7 +1080,6 @@ import Observation
     }
 
     private func forget() {
-        tokens.delete(key: Self.tokenKey)
         let revokedGatewayId = connection?.gatewayId
         if let gatewayId = revokedGatewayId {
             DesktopCloudPinnedKidStore(defaults: defaults).unpin(forGateway: gatewayId)
@@ -1144,5 +1159,6 @@ import Observation
         lastConfiguredSecrets = nil
         isReachable = nil
         poll?.cancel(); poll = nil
+        credentialCleanupPending = !tokens.delete(key: Self.tokenKey)
     }
 }

@@ -378,6 +378,7 @@ final class DesktopVoiceCallSession {
     @ObservationIgnored private var resumableCallContext: ResumableCallContext?
 
     var isActive: Bool { phase.isActive }
+    var callOwnerID: UUID? { isActive ? activeConversationID : nil }
     var keepsCallSurfaceVisible: Bool { phase.keepsCallSurfaceVisible }
 
     var formattedDuration: String {
@@ -404,6 +405,7 @@ final class DesktopVoiceCallSession {
     }
 
     func startCall(workspace: DesktopWorkspace, resumeIfPossible: Bool = false) async {
+        guard workspace.allowConversationWrite() else { return }
         guard !isActive else { return }
         boundWorkspace = workspace
         speechPlayer = speechPlayer ?? workspace.speech
@@ -423,12 +425,8 @@ final class DesktopVoiceCallSession {
             resumableCallContext = nil
         }
 
-        let displayName = workspace.agentSoul.isDefault
-            ? workspace.settings.assistantDisplayName
-            : workspace.agentSoul.displayName
-        self.agentDisplayName = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? DesktopAgentSoulStore.defaultDisplayName
-            : displayName
+        let identity = workspace.voiceIdentity(for: activeConversationID)
+        agentDisplayName = identity.name
 
         let voicePrefs = workspace.settings.voiceSettings
         callEngineMode = voicePrefs.callEngineMode
@@ -470,9 +468,9 @@ final class DesktopVoiceCallSession {
             )
             let instructions = DesktopCodexRealtimePromptBuilder.buildInstructions(
                 agentName: self.agentDisplayName,
-                soulMarkdown: workspace.agentSoul.soulMarkdown
+                soulMarkdown: identity.instructions
             )
-            let history = workspace.selectedConversation?.messages ?? []
+            let history = workspace.conversations.first { $0.id == activeConversationID }?.messages ?? []
             let initialItems = DesktopCodexRealtimePromptBuilder.buildInitialItems(from: history)
             resolvedTransport = DesktopCodexRealtimeVoiceTransport(
                 signalingClient: signalingClient,
@@ -520,6 +518,7 @@ final class DesktopVoiceCallSession {
         }
 
         speechPlayer?.stop()
+        speechPlayer?.voiceCall = self
         sleepPreventer.begin()
         VoiceCallRuntimeRegistry.shared.activate(conversationId: activeConversationID?.uuidString.lowercased())
         registeredRuntimeCall = true
@@ -1318,6 +1317,24 @@ final class DesktopVoiceCallSession {
             self.updatePipelineSpeakingGate()
             self.updateSpeakingASR()
         }
+        audioPipeline.onEngineRecovered = { [weak self] in
+            guard let self, self.isActive, self.didStartCascadedAudioPipeline else { return }
+            self.audioRoute = self.audioPipeline.currentRoute
+            self.updatePipelineSpeakingGate()
+            if self.phase == .speaking {
+                self.updateSpeakingASR()
+            } else if self.phase.acceptsUserSpeech, !self.isMuted,
+                      self.interruptMode != .pushToTalk || self.isPushToTalkActive {
+                self.startASR()
+            }
+        }
+        // On macOS the pipeline signals interruption only after exhausting engine recovery.
+        audioPipeline.onSessionInterrupted = { [weak self] began in
+            guard began, let self, self.isActive, self.didStartCascadedAudioPipeline else { return }
+            self.cleanupRuntimeState(appendTimelineSummary: self.turnCount > 0,
+                durationSeconds: self.elapsedSeconds, turns: self.turnCount)
+            self.failInline(message: "通话音频中断后未能恢复，请检查音频设备后重试。", requiresSettings: false)
+        }
     }
 
     private func wireASRCallbacks() {
@@ -1483,6 +1500,14 @@ final class DesktopVoiceCallSession {
 }
 
 extension DesktopWorkspace {
+    func voiceIdentity(for conversationID: UUID?) -> (name: String, instructions: String) {
+        if let conversationID, let bot = specialistBots.find(conversationID: conversationID) {
+            return (bot.name, bot.instructions)
+        }
+        let name = agentSoul.isDefault ? settings.assistantDisplayName : agentSoul.displayName
+        return (DesktopAgentSoulStore.resolvedDisplayName(name), agentSoul.soulMarkdown)
+    }
+
     func voiceCallExecutor(for conversationID: UUID) -> @MainActor @Sendable (String) async -> String {
         let epoch = voiceCall.toolEpoch(for: conversationID)
         return { [weak self] input in

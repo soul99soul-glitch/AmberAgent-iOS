@@ -25,11 +25,20 @@ data class NativeTaskRequest(
     val executorKind: String? = null,
     val executorId: String? = null,
     val targetDeviceId: String? = null,
-)
+) {
+    companion object {
+        const val MAX_TITLE_LENGTH = 200
+        const val MAX_TEXT_LENGTH = 24_000
+
+        fun validTitle(title: String) = title.isNotBlank() && title.length <= MAX_TITLE_LENGTH
+        fun validText(text: String) = text.isNotBlank() && text.length <= MAX_TEXT_LENGTH
+    }
+}
 
 @Serializable
 data class NativeTaskReceipt(val workItem: PublicWorkItem, val replayed: Boolean)
 
+class NativeTaskTargetUnsupported : IllegalArgumentException("暂不支持指定目标设备")
 class NativeTaskConflict : IllegalStateException("同一设备的 requestId 已用于不同任务")
 class NativeTaskAgentMissing : IllegalArgumentException("agent 不存在")
 
@@ -41,8 +50,9 @@ class NativeTaskApi(private val api: AgentCentricApi) {
 
     suspend fun submit(device: PairedDevice, request: NativeTaskRequest): NativeTaskReceipt = submissions.withLock {
         require(Regex("[A-Za-z0-9._:-]{1,128}").matches(request.requestId)) { "无效 requestId" }
-        require(request.text.isNotBlank() && request.text.length <= 24_000) { "text 必须为 1..24000 字符" }
-        require(request.title.isNotBlank() && request.title.length <= 200) { "title 必须为 1..200 字符" }
+        require(NativeTaskRequest.validText(request.text)) { "text 必须为 1..${NativeTaskRequest.MAX_TEXT_LENGTH} 字符" }
+        require(NativeTaskRequest.validTitle(request.title)) { "title 必须为 1..${NativeTaskRequest.MAX_TITLE_LENGTH} 字符" }
+        if (!request.targetDeviceId.isNullOrBlank()) throw NativeTaskTargetUnsupported()
         val kernel = api.kernel
         val store = kernel.orchestrationStore
         // Namespace by authenticated device. Caller-supplied IDs never select another source or operation.
@@ -65,14 +75,11 @@ class NativeTaskApi(private val api: AgentCentricApi) {
             sessionId = PRIMARY_CONVERSATION_ID.toString(), messageId = operationId,
             senderId = device.id, channelId = "c3", rawTextHash = fingerprint, createdAtEpochMs = now,
         ), sourceText)
-        val targetNode = request.targetDeviceId?.trim()?.takeIf { it.isNotEmpty() }
-            ?.let { ExecutionTargetNode.PairedMacNode(deviceId = it) }
-            ?: ExecutionTargetNode.CloudSubagent(rolePrompt = "")
         val result = kernel.orchestrationKernel.submitWorkBatch(
             principal = CloudPrincipal.OwnerUser(device.id, "c3"), requestId = operationId,
             contextMessageIds = listOf(operationId), items = listOf(WorkItemSubmissionSpec(
                 taskKey = operationId, title = CredentialRedactor.redact(request.title), brief = request.text,
-                targetNode = targetNode, agentId = request.agentId,
+                targetNode = ExecutionTargetNode.CloudSubagent(rolePrompt = ""), agentId = request.agentId,
                 conversationId = request.conversationId,
                 parentRunId = request.parentRunId,
                 executorKind = request.executorKind,

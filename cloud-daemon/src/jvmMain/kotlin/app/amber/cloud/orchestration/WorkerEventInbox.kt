@@ -7,10 +7,19 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
 import kotlin.uuid.Uuid
 
 /** Signals are only wakeups; the SQLite inbox is the source of truth. */
 class WorkerEventInbox(private val kernel:DefaultCloudOrchestrationKernel) {
+    // Each runner may prepare several rounds. A late arrival must never be attributed
+    // to an earlier failed model request, even when that request throws.
+    internal class Attempt(var inputIds: Set<String>) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<Attempt>
+    }
+
     private val signals=ConcurrentHashMap<String,Channel<Unit>>()
     private val stopping=ConcurrentHashMap.newKeySet<String>()
     private val wakeListeners=ConcurrentHashMap<String,CopyOnWriteArrayList<() -> Unit>>()
@@ -35,7 +44,8 @@ class WorkerEventInbox(private val kernel:DefaultCloudOrchestrationKernel) {
         includeSource: Boolean = false,
         attachmentParts: suspend (String, DialogueInput) -> List<UIMessagePart> = { _, _ -> emptyList() },
     ): List<DialogueInput> {
-        val inputs=pending(item.workItemId)
+        val inputs = pending(item.workItemId)
+        coroutineContext[Attempt]?.inputIds = inputs.mapTo(mutableSetOf()) { it.id }
         val sources = if (includeSource) item.sourceProvenance
             .filter { it.channelId == "app" && it.messageId.startsWith("native:") }
             .mapNotNull { kernel.store.dialogue.findById(it.messageId.removePrefix("native:")) }

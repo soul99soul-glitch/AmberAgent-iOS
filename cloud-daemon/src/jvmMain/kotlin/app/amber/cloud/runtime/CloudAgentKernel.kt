@@ -231,7 +231,7 @@ class CloudAgentKernel(
         zoneIdProvider = { proactiveEngine.restraintGate.budgetConfig.zoneId },
     )
     val proactiveFollowupStore = ProactiveFollowupStore(proactiveDir = proactiveDir)
-    val memoryStore = CloudMemoryStore(memoryDir)
+    val memoryStore = CloudMemoryStore(memoryDir, clockMs = clockMs)
     val proceduralRuleStore = app.amber.cloud.rules.ProceduralRuleStore(dataDir)
     val soulStore = app.amber.cloud.soul.CloudSoulStore(dataDir = dataDir, memoryDir = memoryDir, workspaceDir = workspaceDir).also { s ->
         memoryStore.onSoulPromptSaved = { md ->
@@ -253,6 +253,7 @@ class CloudAgentKernel(
         dataDir,
         soulRevisionProvider = { soulStore.currentRevision() },
         memoryRevProvider = { memoryStore.currentMemoryRev() },
+        timezone = timezone,
     )
     internal val dialogueAttachmentContent = DialogueAttachmentContent(
         relay = gatewayState.relayStore,
@@ -717,6 +718,8 @@ class CloudAgentKernel(
                 modelClient = modelClient,
                 modelSnapshot = { configurationManager?.snapshot()?.model ?: modelClient },
                 routerTools = { r.routerTools },
+                contextManager = contextManager,
+                contextWindowTokens = contextWindowTokens,
                 contextMessages = { input -> routerIngress.contextMessages(input) },
                 zoneIdProvider = { timezone },
                 clockMs = clockMs,
@@ -969,6 +972,12 @@ class CloudAgentKernel(
             nowOverrideMs = nowOverrideMs,
         )
         val delivered = if (res is ProactiveRunResult.PushedAtL3) deliverProactiveCardToOwner(res) else res
+        if (signal is ProactiveTriggerSignal.WebhookInboundSignal &&
+            delivered is ProactiveRunResult.PushedAtL3 && delivered.durablyRecorded == false
+        ) {
+            proactiveEngine.restraintGate.refundFailedWebhook(signal, delivered.restraintVerdict.silentDelivery)
+            proactiveEngine.l1Filter.releaseFailedWebhook(signal)
+        }
         proactiveRunHistoryStore.recordFromResult(delivered, fallbackSignal = signal, timestampEpochMs = evalNowMs)
         return delivered
     }

@@ -629,9 +629,26 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
     fun disposition(id: String): String = synchronized(lock) {
         db.prepare("SELECT consumed FROM dialogue_inputs WHERE id=?").use {
             it.bindText(1, id)
-            when (if (it.step()) it.getLong(0) else 0L) { 1L -> "consumed"; 2L -> "cancelled"; else -> "received" }
+            when (if (it.step()) it.getLong(0) else 0L) {
+                1L -> "consumed"
+                2L -> "cancelled"
+                3L -> "failed"
+                else -> "received"
+            }
         }
     }
+    // The failed receipt and terminal work item share this connection and commit together.
+    internal fun failWorkerInputs(ids: Set<String>, settle: () -> Unit = {}) = transaction {
+        db.prepare("UPDATE dialogue_inputs SET consumed=3 WHERE id=? AND consumed=0").use { update ->
+            for (id in ids) {
+                update.bindText(1, id)
+                update.step()
+                update.reset()
+            }
+        }
+        settle()
+    }
+
     fun abandonPending(workItemId: String) = transaction {
         upsertWorkItemLifecycleLocked(workItemId, WorkItemLifecycle.CANCELLED)
         pending(workItemId = workItemId).filter { it.kind != "stop" }.forEach { input ->

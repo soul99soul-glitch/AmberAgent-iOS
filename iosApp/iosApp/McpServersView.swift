@@ -487,20 +487,25 @@ struct McpAddView: View {
             VStack(spacing: 0) {
                 McpDraftHeader(title: isReadOnly ? (editingServer?.name ?? "服务器工具") : (editingServer == nil ? "手动添加" : "编辑服务器"), doneTitle: isReadOnly ? "完成" : "保存") {
                     guard !isReadOnly else { dismiss(); return }
-                    guard let server = draftServer else {
-                        saveError = saveValidationMessage
+                    do {
+                        guard let server = try draftServer() else {
+                            saveError = saveValidationMessage
+                            selectedTab = .edit
+                            return
+                        }
+                        guard !configStore.servers.contains(where: {
+                            $0.name == server.name && $0.name != editingServer?.name
+                        }) else {
+                            saveError = "已存在同名服务器，请更换名称。"
+                            selectedTab = .edit
+                            return
+                        }
+                        try configStore.upsert(server, replacing: editingServer?.name)
+                        dismiss()
+                    } catch {
+                        saveError = error.localizedDescription
                         selectedTab = .edit
-                        return
                     }
-                    guard !configStore.servers.contains(where: {
-                        $0.name == server.name && $0.name != editingServer?.name
-                    }) else {
-                        saveError = "已存在同名服务器，请更换名称。"
-                        selectedTab = .edit
-                        return
-                    }
-                    configStore.upsert(server, replacing: editingServer?.name)
-                    dismiss()
                 }
 
                 if editingServer != nil && !isReadOnly {
@@ -532,6 +537,7 @@ struct McpAddView: View {
         .toolbar(.hidden, for: .navigationBar)
         .onChange(of: name) { _, _ in saveError = nil }
         .onChange(of: serverURL) { _, _ in saveError = nil }
+        .onChange(of: headers) { _, _ in saveError = nil }
     }
 
     private var connectionSection: some View {
@@ -710,11 +716,11 @@ struct McpAddView: View {
         }
     }
 
-    private var draftServer: IOSMcpServerConfig? {
+    private func draftServer() throws -> IOSMcpServerConfig? {
         let trimmedName = name.trimmed
         let trimmedURL = serverURL.trimmed
         guard !trimmedName.isEmpty, !trimmedURL.isEmpty else { return nil }
-        let headerMap = Dictionary(uniqueKeysWithValues: validHeaders.map { ($0.name.trimmed, $0.value.trimmed) })
+        let headerMap = try McpHeaderDraft.validatedHeaders(headers)
         // Read the current persisted value so saving connection fields after
         // changing a tool toggle cannot restore the stale sheet snapshot.
         let preservedTools = persistedTools
@@ -1185,10 +1191,25 @@ private enum McpTransportOption: String, CaseIterable, Identifiable {
     }
 }
 
-private struct McpHeaderDraft: Identifiable, Hashable {
+struct McpHeaderDraft: Identifiable, Hashable {
     let id = UUID()
     var name: String
     var value: String
+
+    static func validatedHeaders(_ drafts: [Self]) throws -> [String: String] {
+        var rows: [String: Int] = [:]
+        var headers: [String: String] = [:]
+        for (index, draft) in drafts.enumerated() {
+            let name = draft.name.trimmed
+            let value = draft.value.trimmed
+            guard !name.isEmpty, !value.isEmpty else { continue }
+            if let first = rows.updateValue(index + 1, forKey: name.lowercased()) {
+                throw IOSMcpConfigError.duplicateHeader(first, index + 1)
+            }
+            headers[name] = value
+        }
+        return headers
+    }
 }
 
 private struct McpDraftTextFieldRow: View {

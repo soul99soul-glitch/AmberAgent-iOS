@@ -70,6 +70,7 @@ targets:
       - path: ../iosApp/iosApp/IOSSharedExtensions.swift
       - path: ../iosApp/iosApp/IOSWebDAVClient.swift
       - path: ../iosApp/iosApp/IOSSyncBackupError.swift
+      - path: ../iosApp/iosApp/Chat/Media/ConversationMediaExport.swift
       - path: ../iosApp/iosApp/IOSFreeSearchAggregator.swift
       - path: ../iosApp/iosApp/Search/IOSSearchHTTPProtocol.swift
       - path: ../iosApp/iosApp/Infrastructure/Networking/IOSPublicURLPolicy.swift

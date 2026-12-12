@@ -13,6 +13,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import kotlin.test.Test
@@ -66,6 +67,23 @@ class OpenAIResponsesForeignReasoningTest {
             Json.parseToJsonElement("""[{"role":"user","content":"hello"},{"role":"user","content":"continue"}]"""),
             input(history),
         )
+    }
+
+    @Test
+    fun responseOutputRoundTripsEachNativeReasoningItemOnceIncludingEmptySummary() {
+        val raw = Json.parseToJsonElement("""{"id":"resp_1","status":"completed","output":[
+            {"type":"reasoning","id":"rs_1","encrypted_content":"opaque1","summary":[
+                {"type":"summary_text","text":"first"},{"type":"summary_text","text":"second"}]},
+            {"type":"reasoning","id":"rs_2","encrypted_content":"opaque2","summary":[]},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}
+        ]}""").jsonObject
+        val message = OpenAIKmpProvider().parseResponseOutput(raw).choices.single().message!!
+        assertEquals(Json.parseToJsonElement("""[
+            {"type":"reasoning","id":"rs_1","encrypted_content":"opaque1","summary":[{"type":"summary_text","text":"first\nsecond"}]},
+            {"type":"reasoning","id":"rs_2","encrypted_content":"opaque2","summary":[{"type":"summary_text","text":""}]},
+            {"role":"assistant","content":"answer"},
+            {"role":"user","content":"continue"}
+        ]"""), input(listOf(message, UIMessage.user("continue"))))
     }
 
     @Test

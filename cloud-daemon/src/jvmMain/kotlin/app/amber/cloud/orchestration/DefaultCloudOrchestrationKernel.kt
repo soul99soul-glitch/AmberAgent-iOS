@@ -34,6 +34,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -403,8 +404,10 @@ class DefaultCloudOrchestrationKernel(
             try {
                 while (!store.isClosed && store.getWorkItem(item.workItemId)?.state?.isTerminal == false) {
                     val current = store.getWorkItem(item.workItemId) ?: break
-                    val report = try { runner(current, workerPrincipal) }
-                    catch (t: Exception) {
+                    val attempt = WorkerEventInbox.Attempt(workerEvents.pending(item.workItemId).mapTo(mutableSetOf()) { it.id })
+                    val report = try {
+                        withContext(attempt) { runner(current, workerPrincipal) }
+                    } catch (t: Exception) {
                         if (t is CancellationException) throw t
                         if (store.isClosed) throw CancellationException("store closed")
                         store.appendDiagnosticEvent(current.workerSessionId ?: current.workItemId, current.workItemId,
@@ -412,7 +415,10 @@ class DefaultCloudOrchestrationKernel(
                         WorkerSettlementReport(item.workItemId,"failed",app.amber.cloud.runtime.cloudFailureSummary(t))
                     } ?: break
                     if (store.isClosed) break
-                    val settled=reportWorkerSettlement(workerPrincipal, report, clockMs())
+                    val settled = rollupCoordinator.reportWorkerSettlement(
+                        workerPrincipal, report, clockMs(),
+                        failedInputIds = if (report.outcome == "failed") attempt.inputIds else emptySet(),
+                    )
                     if(settled.state.isTerminal)break
                 }
             } finally {

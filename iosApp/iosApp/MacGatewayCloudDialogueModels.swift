@@ -522,7 +522,8 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
     }
 
     var isUnifiedDelegationTerminal: Bool {
-        kind == .taskResult || (kind == .assistantReply && workItemId == nil && !isUpfrontAcknowledgement)
+        guard outcomeUnknown != true, outcome != .unknown else { return false }
+        return kind == .taskResult || (kind == .assistantReply && workItemId == nil && !isUpfrontAcknowledgement)
     }
 
     var isSuccessfulReplyCompletion: Bool {
@@ -582,6 +583,21 @@ struct MacGatewayCloudDialogueEventsPage: Codable, Equatable, Sendable {
     }
 }
 
+enum UnifiedDelegationResultKey {
+    static func make(role: MacGatewayEndpointRole, conversationId: String, requestId: String, workItemId: String?) -> String {
+        let requestKey = "result:\(role.rawValue):\(requestId)"
+        guard let workItemId, !workItemId.isEmpty else { return requestKey }
+        return "\(requestKey)#\(conversationId.lowercased())#\(workItemId)"
+    }
+
+    /// '#' is excluded by the dialogue request ID contract. Only an unclaimed
+    /// request-level result may be upgraded to a work-item key on replay.
+    static func legacyKey(for key: String) -> String? {
+        guard key.hasPrefix("result:"), let delimiter = key.firstIndex(of: "#") else { return nil }
+        return String(key[..<delimiter])
+    }
+}
+
 enum MacGatewayCloudDialogueOutcomeUnknownResolution: String, Codable, Equatable, Sendable {
     case rechecked
     case retried
@@ -599,6 +615,8 @@ struct MacGatewayCloudDialogueWorkItemProgress: Codable, Equatable, Identifiable
     var lastEventSeq: Int64
     var outcome: MacGatewayCloudDialogueOutcome?
     var isStopRequested: Bool = false
+    /// Only the local request that set the optimistic flag may roll it back.
+    var optimisticStopRequestId: String?
     var isStopTooLate: Bool = false
     var isOutcomeUnknown: Bool = false
     var outcomeUnknownResolution: MacGatewayCloudDialogueOutcomeUnknownResolution? = nil

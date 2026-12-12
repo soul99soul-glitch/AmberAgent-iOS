@@ -445,6 +445,69 @@ final class DesktopMacDialogueTests: XCTestCase {
         XCTAssertEqual(resultB.outcome, "cancelled")
     }
 
+    func testMacRunTaskReportsRelayFailureAlongsideDeliveredFiles() async throws {
+        let executor = DesktopDeviceToolExecutor(consentStore: .init(defaults: UserDefaults(suiteName: UUID().uuidString)!))
+        let large = Data(repeating: 0x25, count: 80 * 1024)
+        executor.uploadRelayMedia = { _, _, _, name, _ in
+            if name == "sent.pdf" { return "rly_success" }
+            throw DesktopRuntimeError.message("private transport diagnostics")
+        }
+        let payload = await executor.buildMacTaskFinalResultPayload(
+            workItemId: "task", succeeded: true, summary: "整理完成", detailText: "已生成两份报告",
+            artifacts: [.init(name: "sent.pdf", mimeType: "application/pdf", data: large),
+                        .init(name: "missing.pdf", mimeType: "application/pdf", data: large)], durationMs: 10)
+        XCTAssertEqual(payload.status, "ok")
+        let result = try XCTUnwrap(payload.result.objectValue)
+        XCTAssertEqual(result["relayId"]?.stringValue, "rly_success")
+        guard case .array(let attachments) = result["attachments"] else { return XCTFail("Missing delivered file") }
+        XCTAssertEqual(attachments.map { $0.objectValue?["name"]?.stringValue }, ["sent.pdf"])
+        XCTAssertTrue(result["summary"]?.stringValue?.contains("整理完成") == true)
+        XCTAssertTrue(result["detailText"]?.stringValue?.contains("已生成两份报告") == true)
+        for key in ["summary", "detailText"] {
+            let text = try XCTUnwrap(result[key]?.stringValue)
+            XCTAssertTrue(text.contains("missing.pdf") && text.contains("中继上传失败"))
+            XCTAssertFalse(text.contains("sent.pdf") || text.contains("private transport diagnostics"))
+        }
+    }
+
+    func testMacRunTaskShrinksDetailBeforeDroppingAnAttachmentOrRelayReference() async throws {
+        let executor = DesktopDeviceToolExecutor(consentStore: .init(defaults: UserDefaults(suiteName: UUID().uuidString)!))
+        let detail = String(repeating: "报告", count: 6_000)
+        let artifacts = [
+            DesktopMacTaskOutputArtifact(name: "preview.txt", mimeType: "text/plain", data: Data(repeating: 1, count: 47 * 1024)),
+            DesktopMacTaskOutputArtifact(name: "report.pdf", mimeType: "application/pdf", data: Data(repeating: 2, count: 80 * 1024))
+        ]
+        executor.uploadRelayMedia = { _, _, _, name, _ in
+            XCTAssertEqual(name, "report.pdf")
+            return "rly_full"
+        }
+        let payload = await executor.buildMacTaskFinalResultPayload(
+            workItemId: "task", succeeded: true, summary: "整理完成", detailText: detail,
+            artifacts: artifacts, durationMs: 10)
+        XCTAssertLessThanOrEqual(try payload.encodeJSONData().count, DesktopDeviceToolExecutor.maxPayloadBytes)
+        let result = try XCTUnwrap(payload.result.objectValue)
+        XCTAssertEqual(result["summary"]?.stringValue, "整理完成")
+        XCTAssertLessThan(try XCTUnwrap(result["detailText"]?.stringValue).count, detail.count)
+        guard case .array(let attachments) = result["attachments"] else { return XCTFail("Missing attachments") }
+        XCTAssertEqual(attachments.count, 2)
+        XCTAssertNotNil(attachments.first?.objectValue?["dataBase64"])
+        XCTAssertEqual(attachments.last?.objectValue?["relayId"]?.stringValue, "rly_full")
+
+        executor.uploadRelayMedia = { _, _, _, _, _ in String(repeating: "x", count: 2_000) }
+        let partial = await executor.buildMacTaskFinalResultPayload(
+            workItemId: "task", succeeded: true, summary: "整理完成", detailText: detail,
+            artifacts: artifacts, durationMs: 10)
+        XCTAssertLessThanOrEqual(try partial.encodeJSONData().count, DesktopDeviceToolExecutor.maxPayloadBytes)
+        XCTAssertEqual(partial.status, "ok")
+        let fields = try XCTUnwrap(partial.result.objectValue)
+        XCTAssertNil(fields["relayId"])
+        let summary = try XCTUnwrap(fields["summary"]?.stringValue)
+        XCTAssertTrue(summary.contains("整理完成") && summary.contains("report.pdf") && summary.contains("64 KiB"))
+        guard case .array(let kept) = fields["attachments"] else { return XCTFail("Missing preview") }
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertEqual(kept.first?.objectValue?["name"]?.stringValue, "preview.txt")
+    }
+
     private func waitUntil(timeout: TimeInterval = 3, condition: @MainActor () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {

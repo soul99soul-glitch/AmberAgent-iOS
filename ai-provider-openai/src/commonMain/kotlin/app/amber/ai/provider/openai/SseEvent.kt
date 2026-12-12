@@ -80,7 +80,7 @@ internal class OpenAISseLineParser {
         val trimmed = line.trim()
         if (!trimmed.startsWith("data:") && trimmed.isStandaloneOpenAIPayload()) {
             dataLines += trimmed
-            return flush()
+            return if (dataLines.size == 1) flush() else null
         }
 
         val colonIndex = line.indexOf(':')
@@ -92,7 +92,7 @@ internal class OpenAISseLineParser {
             "event" -> type = value
             "data" -> {
                 dataLines += value
-                if (value.isStandaloneOpenAIPayload()) return flush()
+                if (dataLines.size == 1 && value.isStandaloneOpenAIPayload()) return flush()
             }
         }
         return null
@@ -119,6 +119,20 @@ internal class OpenAISseLineParser {
     }
 }
 
+/** Null denotes [DONE]. Try the whole event before accepting a proxy batch of JSON lines. */
+internal fun openAISsePayloads(data: String): List<JsonObject?> = buildList {
+    fun decode(value: String): Boolean {
+        val payload = value.trim().withoutSseDataPrefix()
+        if (payload == "[DONE]") {
+            add(null)
+        } else {
+            add(runCatching { Json.parseToJsonElement(payload) as? JsonObject }.getOrNull() ?: return false)
+        }
+        return true
+    }
+    if (!decode(data) && ('\n' in data || '\r' in data)) data.lineSequence().forEach { decode(it) }
+}
+
 internal enum class OpenAIStreamKind {
     CHAT_COMPLETIONS,
     RESPONSES,
@@ -129,23 +143,15 @@ internal enum class OpenAIStreamKind {
 internal class OpenAIStreamTerminalState(
     private val kind: OpenAIStreamKind,
 ) {
-    private companion object {
-        val json = Json { ignoreUnknownKeys = true }
-    }
-
     private var completed = false
 
     /** Observe protocol markers and pass the same JSON objects to the message decoder. */
     fun observe(data: String): List<JsonObject> = buildList {
-        for (line in data.lineSequence()) {
-            val payload = line.trim().withoutSseDataPrefix()
-            if (payload.isEmpty()) continue
-            if (payload == "[DONE]") {
+        for (objectPayload in openAISsePayloads(data)) {
+            if (objectPayload == null) {
                 if (kind != OpenAIStreamKind.RESPONSES_SIWC) completed = true
                 continue
             }
-            val objectPayload = runCatching { json.parseToJsonElement(payload) as? JsonObject }
-                .getOrNull() ?: continue
             completed = completed || when (kind) {
                 OpenAIStreamKind.CHAT_COMPLETIONS ->
                     (objectPayload["choices"] as? JsonArray).orEmpty().any { choice ->

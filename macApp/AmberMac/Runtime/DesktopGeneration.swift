@@ -194,7 +194,7 @@ struct DesktopRunContext: Sendable {
     let persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)?
     let drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])?
     /// Stored transcript plus the ids the active summary covers, for the read-only history tools.
-    let historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))?
+    let historySnapshot: DesktopHistorySnapshotProvider?
     let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
     let applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)?
     let executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)?
@@ -215,7 +215,7 @@ struct DesktopRunContext: Sendable {
         isSpecialistBot: Bool = false, relayHop: Int = 0, taskTitle: String? = nil,
         persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
         drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil,
-        historySnapshot: (@MainActor @Sendable () -> (messages: [DesktopMessage], coveredIDs: Set<UUID>))? = nil,
+        historySnapshot: DesktopHistorySnapshotProvider? = nil,
         executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)? = nil,
         applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil,
         executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)? = nil,

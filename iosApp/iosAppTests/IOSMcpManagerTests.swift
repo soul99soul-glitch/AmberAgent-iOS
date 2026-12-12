@@ -3,6 +3,31 @@ import XCTest
 
 @MainActor
 final class IOSMcpManagerTests: XCTestCase {
+    func testConflictingCachedToolsAreDiscardedBeforePublishingOrMerging() async throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "IOSMcpManagerTests.\(UUID().uuidString)"))
+        let keep = IOSMcpTool(name: "read", description: "Existing", enabled: false)
+        let cached = IOSMcpServerConfig.sse(name: "docs", url: "https://example.com", tools: [
+            IOSMcpTool(name: "update", description: nil, readOnlyHint: true), keep,
+            IOSMcpTool(name: "update", description: nil, readOnlyHint: false)
+        ])
+        defaults.set(try JSONEncoder().encode([IOSMcpStoredServer(cached)]), forKey: "app.amber.ios.mcpServers")
+        let store = IOSMcpConfigStore(userDefaults: defaults)
+        XCTAssertEqual(store.servers.first?.tools, [keep])
+        XCTAssertNil(store.mergeDiscoveredTools(named: "docs", tools: cached.tools))
+        let fresh = IOSMcpTool(name: "update", description: "Current", readOnlyHint: false)
+        let manager = IOSMcpManager(
+            serverProvider: { [cached] },
+            discoveredToolSink: { store.mergeDiscoveredTools(named: $0, tools: $1) },
+            clientFactory: { _ in FakeIOSMcpClient(tools: [fresh, keep.withEnabled(true)]) }
+        )
+        manager.loadPersistedCatalogIfNeeded()
+        XCTAssertEqual(manager.tools.map(\.tool), [keep])
+        await manager.sync(serverName: "docs")
+        XCTAssertEqual(manager.statusByServer["docs"], .connected)
+        XCTAssertEqual(manager.tools.map(\.tool), [fresh, keep])
+        XCTAssertEqual(IOSMcpConfigStore(userDefaults: defaults).servers.first?.tools, [fresh, keep])
+    }
+
     func testSyncAllConnectsEnabledServersAndPublishesTools() async {
         let fakeClient = FakeIOSMcpClient(tools: [IOSMcpTool(name: "search", description: "Search docs")])
         let manager = IOSMcpManager(

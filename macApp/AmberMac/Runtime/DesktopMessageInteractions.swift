@@ -380,83 +380,107 @@ struct DesktopMessageInteractionMetadata: Codable, Equatable, Sendable {
     var isEmpty: Bool { originRef == nil && replyTo == nil && reactions.isEmpty && botRelay == nil }
 }
 
+typealias DesktopMessageInteractions = [String: DesktopMessageInteractionMetadata]
+
+extension DesktopConversation {
+    func interactions(merging prior: DesktopMessageInteractions = [:]) -> DesktopMessageInteractions {
+        var result = prior
+        for message in messages {
+            let meta = DesktopMessageInteractionMetadata(originRef: message.originRef, replyTo: message.replyTo,
+                reactions: message.reactions, botRelay: message.botRelay)
+            // A cleared reaction or reference is authoritative only for this selected message.
+            result[message.id.uuidString.lowercased()] = meta.isEmpty ? nil : meta
+        }
+        return result
+    }
+
+    var interactionKeys: Set<String> {
+        Set(messages.flatMap { [$0.id] + $0.variantIDs }.map { $0.uuidString.lowercased() })
+    }
+
+    func hydrated(with byMessage: DesktopMessageInteractions) -> DesktopConversation {
+        var copy = self
+        for idx in copy.messages.indices {
+            let msgKey = copy.messages[idx].id.uuidString.lowercased()
+            guard let meta = byMessage[msgKey] else { continue }
+            copy.messages[idx].originRef = meta.originRef
+            copy.messages[idx].replyTo = meta.replyTo
+            copy.messages[idx].reactions = meta.reactions
+            copy.messages[idx].botRelay = meta.botRelay
+        }
+        return copy
+    }
+}
+
 /// Atomic sidecar persisting `originRef`, `replyTo`, and `reactions` per `(conversationID, messageID)`
 /// alongside KMP conversation storage without altering KMP `Shared.framework` ABI.
 final class DesktopMessageInteractionSidecarStore: @unchecked Sendable {
     private let fileURL: URL
     private let lock = NSLock()
-    private var cache: [String: [String: DesktopMessageInteractionMetadata]]?
+    private var cache: [String: DesktopMessageInteractions]?
 
     init(directory: URL) {
         self.fileURL = directory.appendingPathComponent("message-interactions-v1.json")
     }
 
-    func record(conversation: DesktopConversation) throws {
+    func metadata(for id: UUID) throws -> DesktopMessageInteractions {
         lock.lock()
         defer { lock.unlock() }
-        var root = loadLocked()
-        let convKey = conversation.id.uuidString.lowercased()
-        let variantKeys = Set(conversation.messages.flatMap(\.variantIDs).map { $0.uuidString.lowercased() })
-        let prior = root[convKey] ?? [:]
-        var byMessage = prior.filter { variantKeys.contains($0.key) }
-        for message in conversation.messages {
-            let meta = DesktopMessageInteractionMetadata(
-                originRef: message.originRef,
-                replyTo: message.replyTo,
-                reactions: message.reactions,
-                botRelay: message.botRelay
-            )
-            byMessage[message.id.uuidString.lowercased()] = meta.isEmpty ? nil : meta
+        return try loadLocked()[id.uuidString.lowercased()] ?? [:]
+    }
+
+    func record(conversation: DesktopConversation, confirmed: DesktopConversation? = nil,
+                replacingAll: Bool = false, restored: DesktopMessageInteractions = [:]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var root = try loadLocked()
+        let key = conversation.id.uuidString.lowercased()
+        let prior = root[key] ?? [:]
+        var merged = conversation.interactions(merging: restored.isEmpty ? prior : restored)
+        if !merged.isEmpty, let confirmed {
+            let valid = confirmed.interactionKeys
+            if replacingAll {
+                merged = merged.filter { valid.contains($0.key) }
+            } else {
+                // Only a successful branch change can confirm removal from a partial window.
+                for key in conversation.interactionKeys.subtracting(valid) { merged[key] = nil }
+            }
         }
-        guard byMessage != prior else { return }
-        if byMessage.isEmpty {
-            root.removeValue(forKey: convKey)
-        } else {
-            root[convKey] = byMessage
-        }
+        guard merged != prior else { return }
+        root[key] = merged.isEmpty ? nil : merged
         try persistLocked(root)
     }
 
-    func hydrate(_ conversation: DesktopConversation) -> DesktopConversation {
-        lock.lock()
-        defer { lock.unlock() }
-        let root = loadLocked()
-        let convKey = conversation.id.uuidString.lowercased()
-        guard let byMessage = root[convKey], !byMessage.isEmpty else { return conversation }
-        var copy = conversation
-        for idx in copy.messages.indices {
-            let msgKey = copy.messages[idx].id.uuidString.lowercased()
-            guard let meta = byMessage[msgKey] else { continue }
-            if copy.messages[idx].originRef == nil { copy.messages[idx].originRef = meta.originRef }
-            if copy.messages[idx].replyTo == nil { copy.messages[idx].replyTo = meta.replyTo }
-            if copy.messages[idx].reactions.isEmpty { copy.messages[idx].reactions = meta.reactions }
-            if copy.messages[idx].botRelay == nil { copy.messages[idx].botRelay = meta.botRelay }
-        }
-        return copy
+    func hydrate(_ conversation: DesktopConversation) throws -> DesktopConversation {
+        let byMessage = try metadata(for: conversation.id)
+        return byMessage.isEmpty ? conversation : conversation.hydrated(with: byMessage)
     }
 
     func removeConversation(_ id: UUID) throws {
         lock.lock()
         defer { lock.unlock() }
-        var root = loadLocked()
-        let convKey = id.uuidString.lowercased()
-        if root.removeValue(forKey: convKey) != nil {
+        var root = try loadLocked()
+        if root.removeValue(forKey: id.uuidString.lowercased()) != nil {
             try persistLocked(root)
         }
     }
 
-    private func loadLocked() -> [String: [String: DesktopMessageInteractionMetadata]] {
+    private func loadLocked() throws -> [String: DesktopMessageInteractions] {
         if let cache { return cache }
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([String: [String: DesktopMessageInteractionMetadata]].self, from: data) else {
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let decoded = try JSONDecoder().decode([String: DesktopMessageInteractions].self, from: data)
+            cache = decoded
+            return decoded
+        } catch CocoaError.fileReadNoSuchFile {
             cache = [:]
             return [:]
+        } catch {
+            throw DesktopRuntimeError.message("无法读取消息互动记录，原文件已保留。请检查文件或读取权限。")
         }
-        cache = decoded
-        return decoded
     }
 
-    private func persistLocked(_ root: [String: [String: DesktopMessageInteractionMetadata]]) throws {
+    private func persistLocked(_ root: [String: DesktopMessageInteractions]) throws {
         let dir = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try JSONEncoder().encode(root).write(to: fileURL, options: .atomic)

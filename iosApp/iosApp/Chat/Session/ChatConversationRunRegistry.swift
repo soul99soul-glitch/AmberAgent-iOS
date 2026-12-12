@@ -218,6 +218,7 @@ final class ChatConversationRunRegistry {
             let shouldKeep = run === selected
                 || run.hasActiveOrQueuedTask
                 || run.hasPendingToolApproval
+                || run.state.pendingDeleteMessageCount > 0
                 || run.state.routingTail != nil
                 || run.state.steerQueueAutoContinueTask != nil
                 || run.state.waitingForChildRunId != nil

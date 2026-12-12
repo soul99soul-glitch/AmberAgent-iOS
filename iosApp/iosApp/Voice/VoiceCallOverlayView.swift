@@ -482,6 +482,7 @@ struct VoiceCallImmersiveOverlayView: View {
                 ) {
                     handleOrbTap()
                 }
+                .disabled(session.isRealtimeFullDuplex && !canInterrupt)
 
                 Spacer(minLength: 20)
 
@@ -570,27 +571,29 @@ struct VoiceCallImmersiveOverlayView: View {
 
             Spacer()
 
-            Menu {
-                ForEach(IOSVoiceCallInterruptMode.allCases) { mode in
-                    Button {
-                        session.updateInterruptMode(mode)
-                    } label: {
-                        HStack {
-                            Text(mode.title)
-                            if session.interruptMode == mode {
-                                Image(systemName: "checkmark")
+            if !session.isRealtimeFullDuplex {
+                Menu {
+                    ForEach(IOSVoiceCallInterruptMode.allCases) { mode in
+                        Button {
+                            session.updateInterruptMode(mode)
+                        } label: {
+                            HStack {
+                                Text(mode.title)
+                                if session.interruptMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
                             }
                         }
                     }
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(AmberTheme.foreground2)
+                        .frame(width: 42, height: 42)
+                        .composerDockGlass(cornerRadius: 21)
                 }
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(AmberTheme.foreground2)
-                    .frame(width: 42, height: 42)
-                    .composerDockGlass(cornerRadius: 21)
+                .accessibilityLabel("切换通话打断模式")
             }
-            .accessibilityLabel("切换通话打断模式")
         }
     }
 
@@ -796,10 +799,14 @@ struct VoiceCallImmersiveOverlayView: View {
         }
     }
 
+    private var canInterrupt: Bool {
+        session.phase == .speaking || session.phase == .thinking || session.phase == .acting
+    }
+
     private func handleOrbTap() {
-        if session.phase == .speaking || session.phase == .thinking || session.phase == .acting {
+        if canInterrupt {
             session.interruptAndListen()
-        } else if session.interruptMode == .pushToTalk {
+        } else if !session.isRealtimeFullDuplex && session.interruptMode == .pushToTalk {
             AmberHaptics.trigger(.lightImpact)
             if session.isPushToTalkActive {
                 session.endPushToTalk()

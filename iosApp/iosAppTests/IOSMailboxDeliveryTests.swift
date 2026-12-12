@@ -274,8 +274,10 @@ final class IOSMailboxDeliveryTests: XCTestCase {
         let dao = makeMailboxDao(directory: root)
         let viewModel = makeViewModel(conversationStore: store, mailboxDao: dao)
         try await enqueue(dao, envelope(id: "pending-variant-result", recipient: id, payload: "keep this pending", createdAt: 1))
+        let target = KotlinUuid.companion.random()
         viewModel.currentRun.state.pendingAssistantRegeneration = PendingAssistantRegeneration(
-            conversationId: id, targetMessageIndex: 1, generatedMessageIndex: 1
+            conversationId: id, targetNodeId: target, selectedMessageId: KotlinUuid.companion.random(),
+            precedingUserId: KotlinUuid.companion.random(), originalTail: []
         )
         var writes = 0
         store.beforePersistForTesting = { _ in writes += 1 }
@@ -285,7 +287,7 @@ final class IOSMailboxDeliveryTests: XCTestCase {
         XCTAssertTrue(drained.isEmpty)
         XCTAssertEqual(writes, 0)
         XCTAssertEqual(pending, ["pending-variant-result"])
-        XCTAssertEqual(viewModel.currentRun.state.pendingAssistantRegeneration?.targetMessageIndex, 1)
+        XCTAssertEqual(viewModel.currentRun.state.pendingAssistantRegeneration?.targetNodeId, target)
     }
 
     func testBackgroundMailboxSaveFailureDoesNotAcknowledgeOrFoldResult() async throws {
