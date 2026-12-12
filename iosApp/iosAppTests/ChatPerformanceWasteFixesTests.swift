@@ -300,6 +300,7 @@ final class ChatPerformanceWasteFixesTests: ChatNativeTimelineReplayTestCase {
         XCTAssertNotEqual(sigA, sigSame)
 
         // Verify zero-alloc Substring refactor in ChatSegmentedMarkdownCommitPolicy matches fenced code + math.
+        let formula = String(repeating: "x + ", count: 45) + "y"
         let sample = """
         导语。
 
@@ -310,7 +311,7 @@ final class ChatPerformanceWasteFixesTests: ChatNativeTimelineReplayTestCase {
         ```
 
         $$
-        a + b = c
+        \(formula)
 
         d + e = f
         $$
@@ -327,7 +328,7 @@ final class ChatPerformanceWasteFixesTests: ChatNativeTimelineReplayTestCase {
         ```
 
         $$
-        a + b = c
+        \(formula)
 
         d + e = f
         $$

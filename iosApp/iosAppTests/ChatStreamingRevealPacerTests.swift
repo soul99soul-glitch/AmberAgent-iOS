@@ -239,11 +239,11 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
             ""
         )
 
-        // 2. 完整段落按原文在空行边界提交，未完成尾段暂存
+        // 2. 短段落和未完成尾段一起保留到收尾
         let twoParagraphsWithPartialTail = "第一段完整内容。\n\n第二段完整内容。\n\n第三段还在生成中"
         XCTAssertEqual(
             ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: twoParagraphsWithPartialTail, isStreaming: true),
-            "第一段完整内容。\n\n第二段完整内容。"
+            ""
         )
 
         // 3. 长段落不硬切：即使远超软目标字数，未到自然段落边界前绝不从中间截断
@@ -254,7 +254,7 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
                 in: "导语段落。\n\n" + longParagraph,
                 isStreaming: true
             ),
-            "导语段落。"
+            ""
         )
         XCTAssertEqual(
             ChatSegmentedMarkdownCommitPolicy.committedPrefix(
@@ -278,11 +278,11 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         """
         XCTAssertEqual(
             ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: openCodeBlock, isStreaming: true),
-            "说明段落。"
+            ""
         )
 
         let closedCodeBlockWithTail = openCodeBlock + "\n```\n\n收尾段落还未写完"
-        let expectedClosedCode = openCodeBlock + "\n```"
+        let expectedClosedCode = ""
         XCTAssertEqual(
             ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: closedCodeBlockWithTail, isStreaming: true),
             expectedClosedCode
@@ -293,6 +293,91 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
             ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: closedCodeBlockWithTail, isStreaming: false),
             closedCodeBlockWithTail
         )
+    }
+
+    func testSegmentedUpdateCountIncludesFinalFlushAndResetsAtEachBubble() {
+        for (length, expected) in [(100, 1), (300, 2), (500, 3), (800, 3), (2500, 5)] {
+            var scanner = ChatSegmentedMarkdownCommitScanner()
+            var text = ""
+            var shown = 0
+            var updates = 0
+            func append(_ delta: String, streaming: Bool = true) {
+                text += delta
+                let next = scanner.committedUTF16Count(in: text, isStreaming: streaming)
+                let reference = ChatSegmentedMarkdownCommitPolicy.legacyFullScanCommittedUTF16CountForTesting(
+                    in: text, isStreaming: streaming
+                )
+                XCTAssertEqual(next, reference)
+                XCTAssertGreaterThanOrEqual(next, shown)
+                if next > shown { updates += 1 }
+                shown = next
+            }
+            for bubble in 0..<2 {
+                updates = 0
+                for _ in 0..<(length / 25) {
+                    append(String(repeating: "文", count: 25) + "\n")
+                    append("\n")
+                }
+                XCTAssertEqual(updates, expected - 1)
+                if bubble == 0 {
+                    let lastContent = text.utf16.count - 2
+                    append("<amber-split/>\n")
+                    XCTAssertEqual(shown, lastContent)
+                } else {
+                    append("", streaming: false)
+                    XCTAssertEqual(shown, text.utf16.count)
+                }
+                XCTAssertEqual(updates, expected, "每个气泡 \(length) 字")
+            }
+        }
+    }
+
+    func testSegmentedThresholdsCountTrimmedUTF16Only() {
+        var scanner = ChatSegmentedMarkdownCommitScanner()
+        var text = ""
+        var committed = 0
+        for threshold in [160, 280, 450, 700] {
+            text += "  " + String(repeating: "文", count: threshold - 3) + "🙂  \n\n"
+            XCTAssertEqual(scanner.committedUTF16Count(in: text, isStreaming: true), committed)
+            text += "字\n\n"
+            committed = text.utf16.count - 2
+            XCTAssertEqual(scanner.committedUTF16Count(in: text, isStreaming: true), committed)
+        }
+        text += String(repeating: "余文", count: 500) + "\n\n"
+        XCTAssertEqual(scanner.committedUTF16Count(in: text, isStreaming: true), committed)
+        XCTAssertEqual(scanner.committedUTF16Count(in: text, isStreaming: false), text.utf16.count)
+    }
+
+    func testSegmentedLeadInsAndLooseListStayTogether() {
+        let body = String(repeating: "文", count: 159)
+        for lead in ["# 标题", "###### 小标题", "---", "***", "___", "说明:", "说明：", "**说明:**", "**说明：**"] {
+            let start = body + "\n" + lead + "\n\n"
+            XCTAssertEqual(ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: start, isStreaming: true), "")
+            XCTAssertEqual(ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: start + "正文\n\n", isStreaming: true),
+                           start + "正文")
+        }
+        var scanner = ChatSegmentedMarkdownCommitScanner()
+        var source = "# 标题\n\n**要点：**\n\n"
+        for marker in ["- ", "* ", "+ ", "4. ", "5) ", "    "] {
+            source += marker + String(repeating: "内容", count: 32) + "\n\n"
+            XCTAssertEqual(scanner.committedUTF16Count(in: source, isStreaming: true), 0)
+        }
+        let endOfList = source.utf16.count - 2
+        source += String(repeating: "后", count: 279) + "\n\n"
+        XCTAssertEqual(scanner.committedUTF16Count(in: source, isStreaming: true), endOfList)
+        source += "续\n\n"
+        XCTAssertEqual(scanner.committedUTF16Count(in: source, isStreaming: true), source.utf16.count - 2)
+    }
+
+    func testSegmentedFencesAndMathRespectThresholdsAndIgnoreEmbeddedSplits() {
+        for fence in ["```", "~~~", "$$"] {
+            let short = "说明：\n\n" + fence + "\n短行\n\n短行\n" + fence + "\n"
+            XCTAssertEqual(ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: short, isStreaming: true), "")
+            let open = fence + "\n" + String(repeating: "文", count: 180) + "\n\n<amber-split/>\n"
+            XCTAssertEqual(ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: open, isStreaming: true), "")
+            let closed = open + fence
+            XCTAssertEqual(ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: closed + "\n", isStreaming: true), closed)
+        }
     }
 
     func testSegmentedDeliveryModeCommitsCompletedParagraphsAndFlushesFinalTextInView() async throws {
@@ -325,17 +410,22 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         try await pump(host: host, milliseconds: 120)
         XCTAssertEqual(paragraphText(in: host.view), "", "分段呈现下未完成首段不得提前上屏")
 
-        stream.text = "第一段完整落定。\n\n第二段正在生成但尚未闭合"
-        try await waitUntil(host: host) { self.paragraphText(in: host.view).contains("第一段完整落定。") }
-        XCTAssertEqual(paragraphText(in: host.view), "第一段完整落定。", "仅已完成段落上屏，未闭合尾段保持缓冲")
+        stream.text = "第一段完整落定。\n\n第二段半截"
+        try await pump(host: host, milliseconds: 80)
+        XCTAssertEqual(paragraphText(in: host.view), "", "短段落不应单独呈现")
 
-        let finalSource = "第一段完整落定。\n\n第二段正在生成但尚未闭合，现已收尾完成。"
+        let first = String(repeating: "第一段完整落定。", count: 20)
+        stream.text = first + "\n\n第二段正在生成但尚未闭合"
+        try await waitUntil(host: host) { self.paragraphText(in: host.view) == first }
+        XCTAssertEqual(paragraphText(in: host.view), first, "仅已完成段落上屏，未闭合尾段保持缓冲")
+
+        let finalSource = first + "\n\n第二段正在生成但尚未闭合，现已收尾完成。"
         stream.text = finalSource
         stream.isStreaming = false
         try await waitUntil(host: host) { self.paragraphText(in: host.view).contains("现已收尾完成。") }
         XCTAssertEqual(
             paragraphText(in: host.view),
-            "第一段完整落定。第二段正在生成但尚未闭合，现已收尾完成。",
+            first + "第二段正在生成但尚未闭合，现已收尾完成。",
             "结束 flush 后两段完整正文必须全部上屏且与源内容一致"
         )
     }
@@ -449,7 +539,9 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         XCTAssertEqual(paragraphText(in: host.view), "")
 
         // `\n\n` 到达，但异步解析被 gate 挂起：此时 readiness 仍为 false，状态行仍保留，空气泡绝不提前入场
-        stream.text = "第一段完整内容。\n\n第二段半截"
+        let first = String(repeating: "第一段完整内容。", count: 20)
+        let second = String(repeating: "第二段完整内容。", count: 35)
+        stream.text = first + "\n\n第二段半截"
         try await pump(host: host, milliseconds: 80)
         bubbleHost.view.layoutIfNeeded()
         XCTAssertEqual(
@@ -481,7 +573,7 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         )
         XCTAssertEqual(
             paragraphText(in: host.view),
-            "第一段完整内容。",
+            first,
             "气泡就绪的同一帧必须已经持有首段已排版正文，不得经过空气泡再闪出文字"
         )
         XCTAssertFalse(initialEntry.isAwaitingSegmentedFirstBlock)
@@ -495,11 +587,11 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         ChatSegmentedBubbleReadiness.prewarmGateForTesting = {
             await secondGate.wait()
         }
-        stream.text = "第一段完整内容。\n\n第二段完整内容。\n\n第三段半截"
+        stream.text = first + "\n\n" + second + "\n\n第三段半截"
         try await pump(host: host, milliseconds: 80)
         XCTAssertEqual(
             paragraphText(in: host.view),
-            "第一段完整内容。",
+            first,
             "后续分段后台预热排版期间，已上屏的前序段落必须稳定保持，不得闪烁或插入空块"
         )
         await secondGate.open()
@@ -507,7 +599,7 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         try await waitUntil(host: host) {
             self.paragraphText(in: host.view).contains("第二段完整内容。")
         }
-        XCTAssertEqual(paragraphText(in: host.view), "第一段完整内容。第二段完整内容。")
+        XCTAssertEqual(paragraphText(in: host.view), first + second)
     }
 
     func testLiveStreamingBubbleBottomEdgeStaysAnchoredDuringContinuousHeightGrowthRespectsUserScrollPauseAndSettlesCleanly() async throws {
@@ -792,7 +884,8 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
                 modelId: nil, usage: nil, translation: nil
             )
         }
-        state.message = splitMessage("第一张气泡。\n\n")
+        let firstBubble = "第一张气泡。\n\n<amber-split/>\n\n"
+        state.message = splitMessage(firstBubble)
         state.isGenerating = true
         let firstKey = "\(splitID):text:0:segmented-card:0"
         let secondKey = "\(splitID):text:0:segmented-card:1"
@@ -800,7 +893,8 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         let secondParseGate = SegmentedGateBox()
         defer { Task { await secondParseGate.open() } }
         ChatSegmentedBubbleReadiness.prewarmGateForTesting = { await secondParseGate.wait() }
-        state.message = splitMessage("第一张气泡。\n\n<amber-split/>\n\n## 第二张气泡\n\n这里是第二张的正文。\n\n未闭合的尾段")
+        let secondBody = String(repeating: "这里是第二张的正文。", count: 16)
+        state.message = splitMessage(firstBubble + "## 第二张气泡\n\n" + secondBody + "\n\n未闭合的尾段")
         try await pump(host: host, milliseconds: 100)
         XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(secondKey))
         await secondParseGate.open()
@@ -1089,7 +1183,7 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
     }
 
     func testSegmentedScannerDiscardsCachedCommitWhenAnInteriorBoundaryChanges() {
-        let head = String(repeating: "a", count: 80)
+        let head = String(repeating: "a", count: 160)
         let tail = String(repeating: "b", count: 300)
         var scanner = ChatSegmentedMarkdownCommitScanner()
         XCTAssertEqual(scanner.committedUTF16Count(in: head + "\n\n" + tail, isStreaming: true), head.utf16.count)

@@ -33,7 +33,8 @@ final class ChatNativeTimelineReplayCompletionTests: ChatNativeTimelineReplayTes
                 fixture.model.send(finished ? .assistantStreamClosed : .streamDelta)
             }
             let first = "连续正文开始。第一条消息。"
-            let second = "这句另起一个气泡。"
+            let secondPrefix = "这句另起一个气泡。"
+            let second = mode == .segmentedBlocks ? secondPrefix + "\n\n" + String(repeating: "补充完整正文。", count: 24) : secondPrefix
             let separator = "\n<amber-split/>\n"
             fixture.model.isGenerationActive = true
             fixture.model.messages = [user]
@@ -51,9 +52,15 @@ final class ChatNativeTimelineReplayCompletionTests: ChatNativeTimelineReplayTes
             }, "The first block must become visible while generation is still active")
             let firstParagraph = try XCTUnwrap(ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: first))
             pump(seconds: 0.4)
+            if mode == .segmentedBlocks {
+                deliver(first + separator + secondPrefix + "\n\n")
+                pump(seconds: 0.2)
+                XCTAssertNil(ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: secondPrefix))
+                XCTAssertTrue(ScrollFrameProbe.streamingParagraph(in: fixture.host.view) === firstParagraph)
+            }
             deliver(first + separator + second + "\n\n")
             XCTAssertTrue(pumpUntil(timeout: 2) {
-                ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: second) != nil
+                ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: secondPrefix) != nil
             }, "The split bubble must also appear before completion")
             pump(seconds: 0.4)
 

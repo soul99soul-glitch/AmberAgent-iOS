@@ -154,82 +154,15 @@ final class ChatStreamingPerfBaselineTests: XCTestCase {
             cursor = next
         }
 
-        // 1. Exact pre-Wave-5 O(L²) full-scan baseline (verbatim line walk + per-line NSRegularExpression).
-        let legacyRegex = try! NSRegularExpression(pattern: #"(?i)<amber-split\s*/?>"#)
+        // Compare both walkers under the same per-bubble commit rules.
         let legacyStart = Self.mainThreadCPUNanos()
         var legacyResults: [Int] = []
         legacyResults.reserveCapacity(deltas.count)
-        var prevLegacy = 0
         for delta in deltas {
-            let totalUTF16 = delta.utf16.count
-            let safePrev = min(max(0, prevLegacy), totalUTF16)
-            var fence = ChatStreamingMarkdownFenceState()
-            var insideMath = false
-            var lastNonBlankEnd = delta.startIndex
-            var hasUncommitted = false
-            var committedIdx = delta.startIndex
-            var lineStart = delta.startIndex
-            while lineStart < delta.endIndex {
-                var lineContentEnd = lineStart
-                while lineContentEnd < delta.endIndex, !delta[lineContentEnd].isNewline {
-                    lineContentEnd = delta.index(after: lineContentEnd)
-                }
-                guard lineContentEnd < delta.endIndex else { break }
-                let lineEnd = delta.index(after: lineContentEnd)
-                let slice = delta[lineStart..<lineContentEnd]
-                let trimmed = slice.trimmingCharacters(in: .whitespaces)
-                let wasFence = fence.isInsideFence
-                if fence.consumesCodeLine(slice) {
-                    lastNonBlankEnd = lineContentEnd
-                    hasUncommitted = true
-                    if wasFence && !fence.isInsideFence && !insideMath {
-                        committedIdx = lineContentEnd
-                        hasUncommitted = false
-                    }
-                    lineStart = lineEnd
-                    continue
-                }
-                if trimmed.hasPrefix("$$") {
-                    if !(trimmed.count >= 4 && trimmed.hasSuffix("$$")) { insideMath.toggle() }
-                    lastNonBlankEnd = lineContentEnd
-                    hasUncommitted = true
-                    if !insideMath {
-                        committedIdx = lineContentEnd
-                        hasUncommitted = false
-                    }
-                    lineStart = lineEnd
-                    continue
-                }
-                if insideMath {
-                    lastNonBlankEnd = lineContentEnd
-                    hasUncommitted = true
-                    lineStart = lineEnd
-                    continue
-                }
-                let nsRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-                if let m = legacyRegex.firstMatch(in: trimmed, range: nsRange),
-                   m.range.location == 0 && m.range.length == nsRange.length {
-                    if hasUncommitted {
-                        committedIdx = lastNonBlankEnd
-                        hasUncommitted = false
-                    }
-                    lineStart = lineEnd
-                    continue
-                }
-                if trimmed.isEmpty {
-                    if hasUncommitted {
-                        committedIdx = lastNonBlankEnd
-                        hasUncommitted = false
-                    }
-                } else {
-                    lastNonBlankEnd = lineContentEnd
-                    hasUncommitted = true
-                }
-                lineStart = lineEnd
-            }
-            let committed = max(safePrev, committedIdx.utf16Offset(in: delta))
+            let committed = ChatSegmentedMarkdownCommitPolicy.legacyFullScanCommittedUTF16CountForTesting(
+                in: delta, isStreaming: true, previouslyCommittedUTF16Count: legacyResults.last ?? 0
+            )
             legacyResults.append(committed)
-            prevLegacy = committed
         }
         let legacyNanos = Self.mainThreadCPUNanos() - legacyStart
 

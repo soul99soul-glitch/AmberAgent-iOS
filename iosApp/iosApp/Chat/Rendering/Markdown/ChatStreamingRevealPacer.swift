@@ -1072,37 +1072,124 @@ enum ChatStreamingSourcePrefix {
     }
 }
 
+/// Both line walkers use the same rules. Only completed lines can advance a streaming prefix.
+private struct ChatSegmentedCommitState: Sendable {
+    private static let thresholds = [160, 280, 450, 700]
+    private static let maxStreamingCommitsPerBubble = thresholds.count
+
+    private(set) var committedUTF16Count = 0
+    private var commitsInCurrentBubble = 0
+    private var uncommittedVisibleLength = 0
+    private var lastContentEndUTF16 = 0
+    private var pendingListCommitEndUTF16: Int?
+    private var inList = false
+    private var needsFollowingContent = false
+    private var fence = ChatStreamingMarkdownFenceState()
+    private var insideMath = false
+
+    var isInsideCodeFence: Bool { fence.isInsideFence }
+
+    private mutating func commitIfReady(at end: Int) {
+        guard commitsInCurrentBubble < Self.maxStreamingCommitsPerBubble,
+              uncommittedVisibleLength >= Self.thresholds[commitsInCurrentBubble] else { return }
+        committedUTF16Count = end
+        commitsInCurrentBubble += 1
+        uncommittedVisibleLength = 0
+    }
+
+    mutating func consume(_ line: Substring, endUTF16: Int) {
+        var trimmed = line.drop(while: { $0.isWhitespace })
+        while trimmed.last?.isWhitespace == true { trimmed.removeLast() }
+        guard !trimmed.isEmpty else {
+            guard !fence.isInsideFence, !insideMath, !needsFollowingContent else { return }
+            if inList {
+                // Blank lines add no length. Decide before counting the next nonblank line.
+                pendingListCommitEndUTF16 = lastContentEndUTF16
+            } else {
+                commitIfReady(at: lastContentEndUTF16)
+            }
+            return
+        }
+
+        if !fence.isInsideFence && !insideMath {
+            if trimmed.first == "<", isStandaloneAssistantBubbleSplitLine(String(trimmed)) {
+                let end = max(committedUTF16Count, lastContentEndUTF16)
+                self = Self()
+                committedUTF16Count = end
+                return
+            }
+            inList = (inList && trimmed.startIndex != line.startIndex) || Self.isListItem(trimmed)
+            if let end = pendingListCommitEndUTF16 {
+                if !inList { commitIfReady(at: end) }
+                pendingListCommitEndUTF16 = nil
+            }
+        }
+
+        let length = trimmed.utf16.count
+        uncommittedVisibleLength += length
+        lastContentEndUTF16 = endUTF16
+        needsFollowingContent = false
+        if !insideMath && fence.consumesCodeLine(trimmed) {
+            if !fence.isInsideFence && !inList { commitIfReady(at: endUTF16) }
+            return
+        }
+        if trimmed.hasPrefix("$$") {
+            if length < 4 || !trimmed.hasSuffix("$$") { insideMath.toggle() }
+            if !insideMath && !inList { commitIfReady(at: endUTF16) }
+            return
+        }
+        guard !insideMath else { return }
+        needsFollowingContent = Self.isLeadIn(trimmed, length: length)
+    }
+
+    private static func isListItem(_ text: Substring) -> Bool {
+        let afterMarker: Substring
+        if text.first == "-" || text.first == "*" || text.first == "+" {
+            afterMarker = text.dropFirst()
+        } else {
+            let digits = text.prefix { $0 >= "0" && $0 <= "9" }
+            guard !digits.isEmpty else { return false }
+            let suffix = text[digits.endIndex...]
+            guard suffix.first == "." || suffix.first == ")" else { return false }
+            afterMarker = suffix.dropFirst()
+        }
+        return afterMarker.first?.isWhitespace == true
+    }
+
+    private static func isLeadIn(_ text: Substring, length: Int) -> Bool {
+        if text.first == "#" {
+            let hashes = text.prefix { $0 == "#" }
+            return hashes.count <= 6 && text[hashes.endIndex...].first?.isWhitespace == true
+        }
+        if length >= 3, let first = text.first, first == "-" || first == "*" || first == "_",
+           text.allSatisfy({ $0 == first }) { return true }
+        guard length <= 60 else { return false }
+        let last = text.hasSuffix("**") ? text.dropLast(2).last : text.last
+        return last == ":" || last == "："
+    }
+}
+
 /// Tracks completed lines, fences and UTF-16 offsets so appends scan only new Markdown.
 struct ChatSegmentedMarkdownCommitScanner: Sendable {
     private(set) var processedUTF8Offset: Int = 0
     private(set) var processedUTF16Offset: Int = 0
     private(set) var scannedUTF8Offset: Int = 0
     private(set) var scannedUTF16Count: Int = 0
-    private(set) var committedUTF16Count: Int = 0
     private(set) var totalScannedUTF8Count: Int = 0
     private(set) var didReset: Bool = false
 
-    private var fenceMarkerByte: UInt8 = 0
-    private var fenceRunLength: Int = 0
-    private var insideMathBlock: Bool = false
-    private var lastNonBlankContentEndUTF16: Int = 0
-    private var hasUncommittedBlockContent: Bool = false
-
+    private var state = ChatSegmentedCommitState()
+    var committedUTF16Count: Int { state.committedUTF16Count }
     private var lastSource: String?
 
-    var isInsideCodeFence: Bool { fenceMarkerByte != 0 }
+    var isInsideCodeFence: Bool { state.isInsideCodeFence }
 
     mutating func reset() {
         processedUTF8Offset = 0
         processedUTF16Offset = 0
         scannedUTF8Offset = 0
         scannedUTF16Count = 0
-        committedUTF16Count = 0
-        fenceMarkerByte = 0
-        fenceRunLength = 0
-        insideMathBlock = false
-        lastNonBlankContentEndUTF16 = 0
-        hasUncommittedBlockContent = false
+        state = ChatSegmentedCommitState()
         lastSource = nil
     }
 
@@ -1257,13 +1344,9 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
                 let lineContentEndUTF16 = runningUTF16
                 let nextLineStart = i + newlineBytes
                 let nextLineStartUTF16 = runningUTF16 + newlineUTF16
-                consumeCompletedLine(
-                    in: buffer,
-                    source: source,
-                    start: lineStart,
-                    end: lineContentEnd,
-                    endUTF16: lineContentEndUTF16
-                )
+                let lower = source.utf8.index(source.utf8.startIndex, offsetBy: lineStart)
+                let upper = source.utf8.index(source.utf8.startIndex, offsetBy: lineContentEnd)
+                state.consume(source[lower..<upper], endUTF16: lineContentEndUTF16)
                 processedUTF8Offset = nextLineStart
                 processedUTF16Offset = nextLineStartUTF16
                 lineStart = nextLineStart
@@ -1278,155 +1361,6 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
             }
             i += 1
         }
-    }
-
-    private mutating func consumeCompletedLine(
-        in buffer: UnsafeBufferPointer<UInt8>,
-        source: String,
-        start: Int,
-        end: Int,
-        endUTF16: Int
-    ) {
-        let (trimmedStart, trimmedEnd) = trimWhitespaceBounds(in: buffer, source: source, start: start, end: end)
-        let trimmedLen = trimmedEnd - trimmedStart
-
-        // 1. Fenced code blocks (` ``` ` / `~~~`).
-        if fenceMarkerByte != 0 {
-            var run = 0
-            while trimmedStart + run < trimmedEnd, buffer[trimmedStart + run] == fenceMarkerByte {
-                run += 1
-            }
-            if run >= fenceRunLength && run == trimmedLen {
-                fenceMarkerByte = 0
-                fenceRunLength = 0
-            }
-            lastNonBlankContentEndUTF16 = endUTF16
-            hasUncommittedBlockContent = true
-            if fenceMarkerByte == 0 && !insideMathBlock {
-                committedUTF16Count = endUTF16
-                hasUncommittedBlockContent = false
-            }
-            return
-        }
-
-        if trimmedLen >= 3 {
-            let first = buffer[trimmedStart]
-            if first == 0x60 || first == 0x7E { // '`' or '~'
-                var run = 1
-                while trimmedStart + run < trimmedEnd, buffer[trimmedStart + run] == first {
-                    run += 1
-                }
-                if run >= 3 {
-                    fenceMarkerByte = first
-                    fenceRunLength = run
-                    lastNonBlankContentEndUTF16 = endUTF16
-                    hasUncommittedBlockContent = true
-                    return
-                }
-            }
-        }
-
-        // 2. Display math blocks (`$$`).
-        if trimmedLen >= 2 && buffer[trimmedStart] == 0x24 && buffer[trimmedStart + 1] == 0x24 {
-            let isSingleLine = trimmedLen >= 4
-                && buffer[trimmedEnd - 2] == 0x24
-                && buffer[trimmedEnd - 1] == 0x24
-            if !isSingleLine {
-                insideMathBlock.toggle()
-            }
-            lastNonBlankContentEndUTF16 = endUTF16
-            hasUncommittedBlockContent = true
-            if !insideMathBlock {
-                committedUTF16Count = endUTF16
-                hasUncommittedBlockContent = false
-            }
-            return
-        }
-
-        if insideMathBlock {
-            lastNonBlankContentEndUTF16 = endUTF16
-            hasUncommittedBlockContent = true
-            return
-        }
-
-        // 3. Standalone `<amber-split/>` marker line (fast `<` byte gate).
-        if trimmedLen >= 13 && buffer[trimmedStart] == 0x3C {
-            let isSplit: Bool
-            if let fast = isStandaloneAssistantBubbleSplitUTF8(buffer, start: trimmedStart, end: trimmedEnd) {
-                isSplit = fast
-            } else {
-                let utf8 = source.utf8
-                let lower = utf8.index(utf8.startIndex, offsetBy: trimmedStart)
-                let upper = utf8.index(utf8.startIndex, offsetBy: trimmedEnd)
-                isSplit = isStandaloneAssistantBubbleSplitLine(String(source[lower..<upper]))
-            }
-            if isSplit {
-                if hasUncommittedBlockContent {
-                    committedUTF16Count = lastNonBlankContentEndUTF16
-                    hasUncommittedBlockContent = false
-                }
-                return
-            }
-        }
-
-        // 4. Top-level blank line commits the preceding block.
-        if trimmedLen == 0 {
-            if hasUncommittedBlockContent {
-                committedUTF16Count = lastNonBlankContentEndUTF16
-                hasUncommittedBlockContent = false
-            }
-        } else {
-            lastNonBlankContentEndUTF16 = endUTF16
-            hasUncommittedBlockContent = true
-        }
-    }
-
-    private func trimWhitespaceBounds(
-        in buffer: UnsafeBufferPointer<UInt8>,
-        source: String,
-        start: Int,
-        end: Int
-    ) -> (Int, Int) {
-        var s = start
-        var e = end
-        while s < e {
-            let b = buffer[s]
-            if b == 0x20 || b == 0x09 {
-                s += 1
-            } else if b >= 0x80 {
-                // Rare non-ASCII leading character: check Unicode whitespace cleanly.
-                let utf8 = source.utf8
-                var idx = utf8.index(utf8.startIndex, offsetBy: s)
-                let endIdx = utf8.index(utf8.startIndex, offsetBy: e)
-                while idx < endIdx, source[idx].isWhitespace {
-                    idx = source.index(after: idx)
-                }
-                s = utf8.distance(from: utf8.startIndex, to: idx)
-                break
-            } else {
-                break
-            }
-        }
-        while e > s {
-            let b = buffer[e - 1]
-            if b == 0x20 || b == 0x09 {
-                e -= 1
-            } else if b >= 0x80 {
-                let utf8 = source.utf8
-                let startIdx = utf8.index(utf8.startIndex, offsetBy: s)
-                var idx = utf8.index(utf8.startIndex, offsetBy: e)
-                while idx > startIdx {
-                    let prev = source.index(before: idx)
-                    guard source[prev].isWhitespace else { break }
-                    idx = prev
-                }
-                e = utf8.distance(from: utf8.startIndex, to: idx)
-                break
-            } else {
-                break
-            }
-        }
-        return (s, e)
     }
 
     private func canAppend(to buffer: UnsafeBufferPointer<UInt8>) -> Bool {
@@ -1496,20 +1430,13 @@ private final class ChatSegmentedCommitScannerPool: @unchecked Sendable {
 
 /// 分段呈现（`IOSChatReplyDeliveryMode.segmentedBlocks`）的自然结构边界提交策略。
 ///
-/// 规则：
-/// 1. 仅在已完成的 Markdown 自然结构边界（闭合围栏代码块/数学块、顶层空行分隔的完整段落/列表/表格/标题）提交；
-/// 2. 未完成句/段不提交；长段落不设硬字数切割，完整后一次显示；代码块与数学块即使内部含空行也不从中间切开；
-/// 3. 流式结束（`isStreaming == false`）时立即全量排空（flush），确保最终文本与源完全一致。
+/// 每个气泡在自然边界最多提交四次。分气泡标记结束当前气泡，流式结束时立即显示全部余文。
 enum ChatSegmentedMarkdownCommitPolicy {
-    static let defaultSoftTargetCharacters = 120
-
     static func committedUTF16Count(
         in text: String,
         isStreaming: Bool,
-        previouslyCommittedUTF16Count: Int = 0,
-        softTargetCharacters: Int = defaultSoftTargetCharacters
+        previouslyCommittedUTF16Count: Int = 0
     ) -> Int {
-        _ = softTargetCharacters
         return ChatSegmentedCommitScannerPool.shared.committedUTF16Count(
             in: text,
             isStreaming: isStreaming,
@@ -1520,14 +1447,12 @@ enum ChatSegmentedMarkdownCommitPolicy {
     static func committedPrefix(
         in text: String,
         isStreaming: Bool,
-        previouslyCommittedUTF16Count: Int = 0,
-        softTargetCharacters: Int = defaultSoftTargetCharacters
+        previouslyCommittedUTF16Count: Int = 0
     ) -> String {
         let count = committedUTF16Count(
             in: text,
             isStreaming: isStreaming,
-            previouslyCommittedUTF16Count: previouslyCommittedUTF16Count,
-            softTargetCharacters: softTargetCharacters
+            previouslyCommittedUTF16Count: previouslyCommittedUTF16Count
         )
         return ChatStreamingRevealTiming.slicedPrefix(of: text, utf16Count: count)
     }
@@ -1543,114 +1468,23 @@ enum ChatSegmentedMarkdownCommitPolicy {
         guard isStreaming else { return totalUTF16 }
         guard totalUTF16 > 0 else { return 0 }
 
-        let safePrevious = min(max(0, previouslyCommittedUTF16Count), totalUTF16)
-        var fenceState = ChatStreamingMarkdownFenceState()
-        var insideMathBlock = false
-        var lastNonBlankContentEnd = text.startIndex
-        var hasUncommittedBlockContent = false
-        var committedIndex = text.startIndex
-
+        var state = ChatSegmentedCommitState()
         var lineStart = text.startIndex
-        while lineStart < text.endIndex {
-            var lineContentEnd = lineStart
-            while lineContentEnd < text.endIndex, !text[lineContentEnd].isNewline {
-                lineContentEnd = text.index(after: lineContentEnd)
-            }
-
-            let hasNewline = lineContentEnd < text.endIndex
-            let lineEnd = hasNewline ? text.index(after: lineContentEnd) : lineContentEnd
-            let lineSlice = text[lineStart..<lineContentEnd]
-
-            guard hasNewline else { break }
-
-            let trimmed = trimmingWhitespaces(lineSlice)
-
-            let wasInsideCodeFence = fenceState.isInsideFence
-            if fenceState.consumesCodeLine(lineSlice) {
-                lastNonBlankContentEnd = lineContentEnd
-                hasUncommittedBlockContent = true
-                if wasInsideCodeFence && !fenceState.isInsideFence && !insideMathBlock {
-                    committedIndex = lineContentEnd
-                    hasUncommittedBlockContent = false
-                }
-                lineStart = lineEnd
-                continue
-            }
-
-            if isDisplayMathFenceLine(trimmed) {
-                if !isSingleLineDisplayMath(trimmed) {
-                    insideMathBlock.toggle()
-                }
-                lastNonBlankContentEnd = lineContentEnd
-                hasUncommittedBlockContent = true
-                if !insideMathBlock {
-                    committedIndex = lineContentEnd
-                    hasUncommittedBlockContent = false
-                }
-                lineStart = lineEnd
-                continue
-            }
-
-            if insideMathBlock {
-                lastNonBlankContentEnd = lineContentEnd
-                hasUncommittedBlockContent = true
-                lineStart = lineEnd
-                continue
-            }
-
-            if isStandaloneAssistantBubbleSplitLine(String(trimmed)) {
-                if hasUncommittedBlockContent {
-                    committedIndex = lastNonBlankContentEnd
-                    hasUncommittedBlockContent = false
-                }
-                lineStart = lineEnd
-                continue
-            }
-
-            if trimmed.isEmpty {
-                if hasUncommittedBlockContent {
-                    committedIndex = lastNonBlankContentEnd
-                    hasUncommittedBlockContent = false
-                }
-            } else {
-                lastNonBlankContentEnd = lineContentEnd
-                hasUncommittedBlockContent = true
-            }
-
-            lineStart = lineEnd
+        for index in text.indices where text[index].isNewline {
+            // Hold a trailing CR until we know whether LF follows in the next delta.
+            let next = text.index(after: index)
+            if next == text.endIndex && text[index] == "\r" { break }
+            state.consume(text[lineStart..<index], endUTF16: index.utf16Offset(in: text))
+            lineStart = next
         }
-
-        let computedUTF16 = committedIndex.utf16Offset(in: text)
-        return max(safePrevious, computedUTF16)
+        let scanned = totalUTF16 - (text.utf8.last == 0x0D ? 1 : 0)
+        return max(min(previouslyCommittedUTF16Count, scanned), state.committedUTF16Count)
     }
 
     static func resetScannerPoolForTesting() {
         ChatSegmentedCommitScannerPool.shared.resetForTesting()
     }
     #endif
-
-    private static func trimmingWhitespaces(_ slice: Substring) -> Substring {
-        var start = slice.startIndex
-        let end = slice.endIndex
-        while start < end, slice[start].isWhitespace {
-            start = slice.index(after: start)
-        }
-        var sliceEnd = end
-        while sliceEnd > start {
-            let prev = slice.index(before: sliceEnd)
-            guard slice[prev].isWhitespace else { break }
-            sliceEnd = prev
-        }
-        return slice[start..<sliceEnd]
-    }
-
-    private static func isDisplayMathFenceLine(_ trimmed: Substring) -> Bool {
-        trimmed.hasPrefix("$$")
-    }
-
-    private static func isSingleLineDisplayMath(_ trimmed: Substring) -> Bool {
-        trimmed.count >= 4 && trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$")
-    }
 }
 
 /// pacer 的调节参数。放在非泛型类型里：Swift 不允许泛型类型持有静态存储属性。
