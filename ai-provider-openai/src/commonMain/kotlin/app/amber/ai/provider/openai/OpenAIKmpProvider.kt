@@ -43,6 +43,8 @@ import app.amber.ai.ui.UIMessageChoice
 import app.amber.ai.ui.UIMessagePart
 import app.amber.ai.ui.historicalPlaceholderText
 import io.ktor.client.HttpClient
+import io.ktor.client.request.forms.MultiPartFormDataContent
+import io.ktor.client.request.forms.formData
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -50,6 +52,8 @@ import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.Headers
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
@@ -76,6 +80,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid
 
 /**
@@ -99,6 +104,8 @@ private val OFFICIAL_OPENAI_AUDIO_FORMATS = setOf("wav", "mp3")
  * Do not flip the whole provider to Responses: sibling models on the same
  * OpenCode entry (DeepSeek, MiMo) stay on Completions.
  */
+private const val SIWC_AUDIO_REJECTED =
+    "ChatGPT 登录通道拒绝了音频输入。可换用支持音频的服务商，或关闭模型的音频输入后仅发送视频画面。"
 private const val CHATGPT_SIWC_API_BASE_URL = "https://api.openai.com/v1"
 internal const val CHATGPT_SIWC_RESPONSES_URL = "$CHATGPT_SIWC_API_BASE_URL/responses"
 internal const val CHATGPT_SIWC_USAGE_SETTINGS_URL = "https://chatgpt.com/settings/usage"
@@ -127,6 +134,7 @@ private val CHATGPT_SIWC_UNSUPPORTED_FIELDS = setOf(
 
 private val CHATGPT_SIWC_UNSUPPORTED_HOSTED_TOOL_TYPES = setOf(
     "image_generation",
+    "video_read",
     "file_search",
     "code_interpreter",
     "computer",
@@ -1076,7 +1084,7 @@ class OpenAIKmpProvider internal constructor(
                 usage = message.usage,
             )
         }
-        val requestBody = buildResponsesRequestBody(providerSetting, messages, params, stream = false)
+        val requestBody = prepareResponsesRequest(providerSetting, messages, params, stream = false)
         val url = "${providerSetting.baseUrl}/responses"
         val response = httpClient.post(url) {
             contentType(ContentType.Application.Json)
@@ -1098,19 +1106,19 @@ class OpenAIKmpProvider internal constructor(
     ): Flow<MessageChunk> {
         val streamAssistantId = Uuid.random()
         val isChatGptSiwc = providerSetting.authMode == OpenAIAuthMode.CHATGPT_SIWC
-        val requestBody = buildResponsesRequestBody(providerSetting, messages, params, stream = true)
         val url = if (isChatGptSiwc) {
             CHATGPT_SIWC_RESPONSES_URL
         } else {
             "${providerSetting.baseUrl}/responses"
         }
-        val events = sseClient.sseFlow(url) {
-            method = HttpMethod.Post
-            contentType(ContentType.Application.Json)
-            configureGenerationAuth(providerSetting, messages, params.customHeaders)
-            setBody(json.encodeToString(requestBody))
-        }
         return flow {
+            val requestBody = prepareResponsesRequest(providerSetting, messages, params, stream = true)
+            val events = sseClient.sseFlow(url) {
+                method = HttpMethod.Post
+                contentType(ContentType.Application.Json)
+                configureGenerationAuth(providerSetting, messages, params.customHeaders)
+                setBody(json.encodeToString(requestBody))
+            }
             val terminal = OpenAIStreamTerminalState(
                 if (isChatGptSiwc) OpenAIStreamKind.RESPONSES_SIWC else OpenAIStreamKind.RESPONSES,
             )
@@ -1124,6 +1132,10 @@ class OpenAIKmpProvider internal constructor(
                     is SseEvent.Failure -> {
                         val failure = event.throwable ?: Exception("Stream failed")
                         if (isChatGptSiwc) {
+                            if (failure is OpenAISseHttpFailure && failure.statusCode == 400 &&
+                                failure.message.orEmpty().contains("unsupported content type", ignoreCase = true) &&
+                                messages.any { it.role == MessageRole.USER && it.parts.any { part -> part is UIMessagePart.Audio } }
+                            ) throw IllegalStateException(SIWC_AUDIO_REJECTED, failure)
                             siwcFriendlyErrorMessageFromText(failure.message)?.let { friendly ->
                                 throw IllegalStateException(friendly, failure)
                             }
@@ -1230,6 +1242,9 @@ class OpenAIKmpProvider internal constructor(
             "subscription_sharing_usage_unavailable" in lower ->
                 siwcFriendlyErrorMessageForCode("subscription_sharing_usage_unavailable")
 
+            ("input_audio" in lower || "audio_url" in lower) &&
+                ("http 400" in lower || "unsupported" in lower || "invalid" in lower) -> SIWC_AUDIO_REJECTED
+
             else -> null
         }
     }
@@ -1259,11 +1274,71 @@ class OpenAIKmpProvider internal constructor(
 
     // ---- Responses request building (port of buildRequestBody) ----
 
+    private suspend fun prepareResponsesRequest(
+        setting: ProviderSetting.OpenAI,
+        messages: List<UIMessage>,
+        params: TextGenerationParams,
+        stream: Boolean,
+    ): JsonObject {
+        val files = mutableMapOf<String, String>()
+        if (setting.authMode == OpenAIAuthMode.API_KEY && Modality.VIDEO in params.model.inputModalities) {
+            for (message in messages) {
+                if (message.role != MessageRole.USER) continue
+                for (video in message.parts.filterIsInstance<UIMessagePart.Video>()) {
+                    if (video.url in files) continue
+                    val mime = video.url.substringBefore(';').removePrefix("data:")
+                    val ext = when (mime) {
+                        "video/mp4" -> "mp4"
+                        "video/quicktime" -> "mov"
+                        "video/webm" -> "webm"
+                        "video/mpeg" -> "mpeg"
+                        "video/3gpp" -> "3gp"
+                        "video/x-m4v" -> "m4v"
+                        else -> continue
+                    }
+                    val bytes = decodeInlineMedia(video.url, mime) ?: continue
+                    val response = httpClient.post("${setting.baseUrl.trimEnd('/')}/files") {
+                        configureAuth(setting, params.customHeaders)
+                        setBody(MultiPartFormDataContent(formData {
+                            append("purpose", "user_data")
+                            append("file", bytes, Headers.build {
+                                append(HttpHeaders.ContentType, mime)
+                                append(HttpHeaders.ContentDisposition, "filename=video.$ext")
+                            })
+                        }))
+                    }
+                    val result = response.bodyAsText()
+                    check(response.status.isSuccess()) { "视频上传失败（HTTP ${response.status.value}），请检查文件格式和服务商权限。" }
+                    files[video.url] = json.parseToJsonElement(result).obj()?.str("id")?.takeIf { it.isNotBlank() }
+                        ?: error("视频上传失败，服务商未返回文件编号。")
+                }
+            }
+        }
+        return buildResponsesRequestBody(setting, messages, params, stream, files)
+    }
+
+    private fun decodeInlineMedia(url: String, mime: String): ByteArray? {
+        val prefix = "data:$mime;base64,"
+        if (!url.startsWith(prefix) || url.length == prefix.length) return null
+        return try {
+            Base64.decode(url, startIndex = prefix.length)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    private fun validResponsesAudio(url: String): Boolean {
+        val mime = url.substringBefore(';').removePrefix("data:")
+        return mime in setOf("audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/webm") &&
+            decodeInlineMedia(url, mime) != null
+    }
+
     internal fun buildResponsesRequestBody(
         providerSetting: ProviderSetting.OpenAI,
         messages: List<UIMessage>,
         params: TextGenerationParams,
         stream: Boolean,
+        videoFiles: Map<String, String> = emptyMap(),
     ): JsonObject {
         val host = hostOf(providerSetting.baseUrl)
         val capabilities = resolveResponseProviderCapabilities(host, providerSetting.brand)
@@ -1328,6 +1403,7 @@ class OpenAIKmpProvider internal constructor(
                     model = params.model,
                     toolPlan = toolPlan,
                     authMode = providerSetting.authMode,
+                    videoFiles = videoFiles,
                 ),
             )
 
@@ -1381,6 +1457,13 @@ class OpenAIKmpProvider internal constructor(
                 })
 
                 OpenAIAuthMode.CHATGPT_SIWC -> sanitizeChatGptSiwcResponsesBody(body)
+                OpenAIAuthMode.API_KEY -> if (videoFiles.isEmpty()) body else {
+                    val tools = body["tools"].arr().orEmpty().filterNot { it.obj()?.str("type") == "video_read" }
+                    JsonObject(body + ("tools" to JsonArray(tools + buildJsonObject {
+                        put("type", "video_read")
+                        put("execution", "server")
+                    })))
+                }
                 else -> body
             }
         }
@@ -1452,6 +1535,7 @@ class OpenAIKmpProvider internal constructor(
         model: Model,
         toolPlan: PromptToolPlan,
         authMode: OpenAIAuthMode = OpenAIAuthMode.API_KEY,
+        videoFiles: Map<String, String>,
     ): JsonArray = buildJsonArray {
         messages
             .filter {
@@ -1486,7 +1570,7 @@ class OpenAIKmpProvider internal constructor(
                     }
 
                     MessageRole.ASSISTANT -> addResponsesAssistantItems(message)
-                    else -> addResponsesUserItems(message)
+                    else -> addResponsesUserItems(message, model, videoFiles)
                 }
             }
     }
@@ -1615,29 +1699,35 @@ class OpenAIKmpProvider internal constructor(
         }
     }
 
-    private fun JsonArrayBuilder.addResponsesUserItems(message: UIMessage) {
+    private fun JsonArrayBuilder.addResponsesUserItems(message: UIMessage, model: Model, videoFiles: Map<String, String>) {
         val contentParts = message.parts.mapNotNull { part ->
             when (part) {
                 is UIMessagePart.Text, is UIMessagePart.Image -> part
-                is UIMessagePart.Video -> UIMessagePart.Text(part.historicalPlaceholderText())
-                is UIMessagePart.Audio -> UIMessagePart.Text(part.historicalPlaceholderText())
+                is UIMessagePart.Video -> if (message.role == MessageRole.USER && part.url in videoFiles) part
+                    else UIMessagePart.Text(part.historicalPlaceholderText())
+                is UIMessagePart.Audio -> if (message.role == MessageRole.USER &&
+                    Modality.AUDIO in model.inputModalities && validResponsesAudio(part.url)
+                ) part else UIMessagePart.Text(part.historicalPlaceholderText())
                 else -> null
             }
         }
         if (contentParts.isNotEmpty()) {
-            addResponsesContentItem(message.role, contentParts)
+            addResponsesContentItem(message.role, contentParts, videoFiles)
         }
     }
 
-    private fun JsonArrayBuilder.addResponsesContentItem(role: MessageRole, parts: List<UIMessagePart>) {
+    private fun JsonArrayBuilder.addResponsesContentItem(
+        role: MessageRole,
+        parts: List<UIMessagePart>,
+        videoFiles: Map<String, String> = emptyMap(),
+    ) {
         if (parts.isEmpty()) return
-        val texts = parts.filterIsInstance<UIMessagePart.Text>()
-        val images = parts.filterIsInstance<UIMessagePart.Image>()
+        val text = parts.singleOrNull() as? UIMessagePart.Text
 
         add(buildJsonObject {
             put("role", role.name.lowercase())
-            if (images.isEmpty() && texts.size == 1) {
-                put("content", texts.first().text)
+            if (text != null) {
+                put("content", text.text)
             } else {
                 putJsonArray("content") {
                     parts.forEach { part ->
@@ -1645,6 +1735,17 @@ class OpenAIKmpProvider internal constructor(
                             is UIMessagePart.Text -> add(buildJsonObject {
                                 put("type", if (role == MessageRole.USER) "input_text" else "output_text")
                                 put("text", part.text)
+                            })
+
+                            is UIMessagePart.Audio -> add(buildJsonObject {
+                                put("type", "input_audio")
+                                put("audio_url", part.url)
+                            })
+
+                            is UIMessagePart.Video -> add(buildJsonObject {
+                                put("type", "input_video_reference")
+                                put("execution", "server")
+                                put("file_id", videoFiles.getValue(part.url))
                             })
 
                             is UIMessagePart.Image -> {

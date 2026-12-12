@@ -511,148 +511,8 @@ extension ChatViewModel {
         model: Model,
         provider: ProviderSetting?
     ) async throws -> [UIMessage] {
-        let hasMedia = messages.contains { msg in
-            msg.parts.contains { $0 is UIMessagePart.Video || $0 is UIMessagePart.Audio }
-        }
-        guard hasMedia else { return messages }
-
-        let modelSupportsVideo = modelSupportsVideoInput(model)
-        let modelSupportsAudio = modelSupportsAudioInput(model)
-        let providerSupportsVideo: Bool
-        let providerSupportsAudio: Bool
-        let isOfficialOpenAI: Bool
-        if provider is ProviderSetting.Claude {
-            providerSupportsVideo = false
-            providerSupportsAudio = false
-            isOfficialOpenAI = false
-        } else if let openAI = provider as? ProviderSetting.OpenAI {
-            let wireId = model.modelId.split(separator: "/").last.map(String.init)?.lowercased() ?? model.modelId.lowercased()
-            let usesResponses = openAI.useResponseApi
-                || openAI.authMode == OpenAIAuthMode.codexOauth
-                || openAI.authMode == OpenAIAuthMode.chatgptSiwc
-                || wireId.hasPrefix("muse-spark")
-            let host = URL(string: openAI.baseUrl)?.host?.lowercased() ?? ""
-            isOfficialOpenAI = host == "api.openai.com"
-            providerSupportsAudio = !usesResponses
-            providerSupportsVideo = !usesResponses && !isOfficialOpenAI
-        } else {
-            providerSupportsVideo = true
-            providerSupportsAudio = true
-            isOfficialOpenAI = false
-        }
-
-        let allowVideo = modelSupportsVideo && providerSupportsVideo
-        let allowAudio = modelSupportsAudio && providerSupportsAudio
-        let lastUserIndex = messages.lastIndex { $0.role == MessageRole.user }
-        nonisolated(unsafe) let sourceMessages = messages
-
-        return try await Task.detached(priority: .userInitiated) {
-            try sourceMessages.enumerated().map { index, message in
-                guard message.parts.contains(where: { $0 is UIMessagePart.Video || $0 is UIMessagePart.Audio }) else {
-                    return message
-                }
-                let isLatestUserTurn = (index == lastUserIndex)
-                let newParts: [UIMessagePart] = try message.parts.map { part in
-                    if let video = part as? UIMessagePart.Video {
-                        if !allowVideo || video.isMissingBlobPlaceholder() {
-                            return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: false), metadata: nil)
-                        }
-                        if video.url.hasPrefix("data:") || video.url.hasPrefix("http://") || video.url.hasPrefix("https://") {
-                            return video
-                        }
-                        if let fileURL = URL(string: video.url), fileURL.isFileURL {
-                            if !FileManager.default.fileExists(atPath: fileURL.path) {
-                                return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: false), metadata: nil)
-                            }
-                            do {
-                                let dataURL = try Self.encodeLocalMediaFileToDataURL(
-                                    fileURL: fileURL,
-                                    mimeType: video.mime.isEmpty ? "video/mp4" : video.mime,
-                                    displayName: video.displayFileName()
-                                )
-                                return video.withUrl(newUrl: dataURL)
-                            } catch {
-                                if isLatestUserTurn { throw error }
-                                return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: false), metadata: nil)
-                            }
-                        }
-                        return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: false), metadata: nil)
-                    }
-                    if let audio = part as? UIMessagePart.Audio {
-                        let ext = Self.normalizedAudioFormat(mimeType: audio.mime, fileName: audio.fileName)
-                        let formatAllowed = !isOfficialOpenAI || ext == "wav" || ext == "mp3"
-                        if !allowAudio || !formatAllowed || audio.isMissingBlobPlaceholder() {
-                            return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)
-                        }
-                        if audio.url.hasPrefix("data:") {
-                            return audio
-                        }
-                        if let fileURL = URL(string: audio.url), fileURL.isFileURL {
-                            if !FileManager.default.fileExists(atPath: fileURL.path) {
-                                return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)
-                            }
-                            do {
-                                let dataURL = try Self.encodeLocalMediaFileToDataURL(
-                                    fileURL: fileURL,
-                                    mimeType: audio.mime.isEmpty ? "audio/mpeg" : audio.mime,
-                                    displayName: audio.displayFileName()
-                                )
-                                return audio.withUrl(newUrl: dataURL)
-                            } catch {
-                                if isLatestUserTurn { throw error }
-                                return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)
-                            }
-                        }
-                        return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)
-                    }
-                    return part
-                }
-                return UIMessage(
-                    id: message.id,
-                    role: message.role,
-                    parts: newParts,
-                    annotations: message.annotations,
-                    createdAt: message.createdAt,
-                    finishedAt: message.finishedAt,
-                    modelId: message.modelId,
-                    usage: message.usage,
-                    translation: message.translation
-                )
-            }
-        }.value
-    }
-
-    private nonisolated static func encodeLocalMediaFileToDataURL(
-        fileURL: URL,
-        mimeType: String,
-        displayName: String
-    ) throws -> String {
-        let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey])
-        if let size = values?.fileSize, Int64(size) > ChatViewModel.maxLocalInlineMediaBytes {
-            throw NSError(
-                domain: "AmberAgent.MediaAttachment",
-                code: 413,
-                userInfo: [NSLocalizedDescriptionKey: "媒体附件「\(displayName)」超过 15 MB 上限，无法发送。"]
-            )
-        }
-        let data = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
-        guard !data.isEmpty else {
-            throw NSError(
-                domain: "AmberAgent.MediaAttachment",
-                code: 422,
-                userInfo: [NSLocalizedDescriptionKey: "媒体附件「\(displayName)」内容为空，无法发送。"]
-            )
-        }
-        guard Int64(data.count) <= ChatViewModel.maxLocalInlineMediaBytes else {
-            throw NSError(
-                domain: "AmberAgent.MediaAttachment",
-                code: 413,
-                userInfo: [NSLocalizedDescriptionKey: "媒体附件「\(displayName)」超过 15 MB 上限，无法发送。"]
-            )
-        }
-        let cleanMime = mimeType.split(separator: ";").first.map(String.init)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? mimeType
-        return "data:\(cleanMime);base64,\(data.base64EncodedString())"
+        try await OutboundMedia.prepare(messages, model: model, provider: provider,
+                                        modalities: resolvedModalities(for: model))
     }
 
 #if DEBUG
@@ -1168,6 +1028,7 @@ extension ChatViewModel {
 
     static func userFacingGenerationError(_ rawMessage: String, modelId: String? = nil) -> String {
         let raw = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.contains(OutboundMedia.rejectedAudio) { return OutboundMedia.rejectedAudio }
         if isLocalBackgroundLifecycleMessage(raw) {
             return raw
         }

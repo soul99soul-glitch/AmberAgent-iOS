@@ -131,7 +131,6 @@ import CryptoKit
             name: configuration.name, baseUrl: baseURL, apiKey: apiKey, authMode: configuration.authMode.rawValue)
         var input = try bridge.agentRequestHistory(messages: bridge.messages(json: DesktopJSON.encode(messages)))
         let rawParams = try bridge.paramsFromJSON(json: DesktopJSON.encode(model))
-        input = try DesktopMediaRequestPreparation.prepareForOutbound(input, model: rawParams.model, provider: provider)
         // Scheduled runs carry their own policy; they never see the tools that create or edit tasks.
         let scheduling = scheduler != nil && context.approvalPolicy == nil
         var declarations = DesktopToolRegistry.agentDeclarations(
@@ -242,6 +241,8 @@ import CryptoKit
                     currentPairedDeviceIDs: context.currentPairedDeviceIDs,
                     roundtripId: context.roundtripId)
                 if scheduling { executor.scheduler = scheduler }
+                let input = try await OutboundMedia.prepare(input, model: rawParams.model, provider: provider)
+                try Task.checkCancellation()
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id)
                 let result = await self.resume(ResumeWiring(provider: provider, params: params, exposure: exposure,

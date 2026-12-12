@@ -50,6 +50,7 @@ targets:
       - path: ../iosApp/iosApp/IOSImageGenerationModels.swift
       - path: ../iosApp/iosApp/IOSImageGenerationRepository.swift
       - path: ../iosApp/iosApp/Chat/Media/ChatGeneratedImageURL.swift
+      - path: ../iosApp/iosApp/Chat/Media/OutboundMedia.swift
       - path: ../iosApp/iosApp/IOSCodexProviderResolver.swift
       - path: ../iosApp/iosApp/IOSGrokOAuthClient.swift
       - path: ../iosApp/iosApp/IOSGrokWebProvider.swift

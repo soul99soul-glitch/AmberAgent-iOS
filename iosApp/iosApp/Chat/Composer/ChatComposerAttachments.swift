@@ -503,7 +503,7 @@ extension ChatViewModel {
 
     // MARK: - Media attachments (Images, Video, Audio)
 
-    nonisolated static let maxLocalInlineMediaBytes: Int64 = 15 * 1024 * 1024
+    nonisolated static let maxLocalInlineMediaBytes = Int64(OutboundMedia.maxBytes)
     nonisolated static let maxRemoteRelayMediaBytes: Int64 = 8 * 1024 * 1024
 
     struct PendingChatImage: Identifiable, Equatable {
@@ -729,9 +729,7 @@ extension ChatViewModel {
     ) -> String? {
         validateVideoAudioCapabilities(
             hasVideo: media.contains { $0.kind == .video },
-            audioFormats: media.filter { $0.kind == .audio }.map {
-                normalizedAudioFormat(mimeType: $0.mimeType, fileName: $0.fileName)
-            },
+            hasAudio: media.contains { $0.kind == .audio },
             model: model, provider: provider
         )
     }
@@ -747,7 +745,7 @@ extension ChatViewModel {
             let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers)
             reason = Self.validateVideoAudioCapabilities(
                 hasVideo: !videos.isEmpty,
-                audioFormats: audios.map { Self.normalizedAudioFormat(mimeType: $0.mime, fileName: $0.fileName) },
+                hasAudio: !audios.isEmpty,
                 model: model, provider: provider
             )
         } else {
@@ -761,9 +759,8 @@ extension ChatViewModel {
     }
 
     private static func validateVideoAudioCapabilities(
-        hasVideo: Bool, audioFormats: [String], model: Model, provider: ProviderSetting?
+        hasVideo: Bool, hasAudio: Bool, model: Model, provider: ProviderSetting?
     ) -> String? {
-        let hasAudio = !audioFormats.isEmpty
         guard hasVideo || hasAudio else { return nil }
 
         // Layer A — Model declared inputModalities
@@ -793,54 +790,14 @@ extension ChatViewModel {
                 || openAI.authMode == OpenAIAuthMode.codexOauth
                 || openAI.authMode == OpenAIAuthMode.chatgptSiwc
                 || wireId.hasPrefix("muse-spark")
-            if usesResponses {
+            if hasVideo && !usesResponses && URL(string: openAI.baseUrl)?.host?.lowercased() == "api.openai.com" {
                 return IOSAppLocalization.string(
-                    "当前 OpenAI Responses 协议暂不支持原生视频/音频附件，请关闭 Responses 模式（仅音频）或切换 Gemini 模型。",
-                    defaultValue: "当前 OpenAI Responses 协议暂不支持原生视频/音频附件，请关闭 Responses 模式（仅音频）或切换 Gemini 模型。"
+                    "OpenAI 官方接口暂不支持直接发送视频，请开启 Responses 模式或切换 Gemini。",
+                    defaultValue: "OpenAI 官方接口暂不支持直接发送视频，请开启 Responses 模式或切换 Gemini。"
                 )
-            }
-            let host = URL(string: openAI.baseUrl)?.host?.lowercased() ?? ""
-            if host == "api.openai.com" {
-                if hasVideo {
-                    return IOSAppLocalization.string(
-                        "OpenAI 官方接口暂不支持直接发送视频文件，请切换 Gemini 等支持视频的模型。",
-                        defaultValue: "OpenAI 官方接口暂不支持直接发送视频文件，请切换 Gemini 等支持视频的模型。"
-                    )
-                }
-                if audioFormats.contains(where: { $0 != "wav" && $0 != "mp3" }) {
-                    return IOSAppLocalization.string(
-                        "OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。",
-                        defaultValue: "OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。"
-                    )
-                }
             }
         }
         return nil
-    }
-
-    nonisolated static func normalizedAudioFormat(mimeType: String, fileName: String) -> String {
-        let clean = mimeType.split(separator: ";").first.map(String.init)?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        switch clean {
-        case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave": return "wav"
-        case "audio/mpeg", "audio/mp3": return "mp3"
-        case "audio/mp4", "audio/x-m4a", "audio/m4a": return "m4a"
-        case "audio/aac", "audio/x-aac": return "aac"
-        case "audio/ogg", "audio/opus", "audio/vorbis": return "ogg"
-        case "audio/flac", "audio/x-flac": return "flac"
-        case "audio/webm": return "webm"
-        default: break
-        }
-        switch (fileName as NSString).pathExtension.lowercased() {
-        case "wav", "wave": return "wav"
-        case "mp3": return "mp3"
-        case "m4a", "mp4": return "m4a"
-        case "aac": return "aac"
-        case "ogg", "oga", "opus": return "ogg"
-        case "flac": return "flac"
-        case "webm", "weba": return "webm"
-        default: return "mp3"
-        }
     }
 
     nonisolated static func formatOversizeMessage(bytes: Int64, limitBytes: Int64, isRemote: Bool) -> String {

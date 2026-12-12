@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import CoreTransferable
 import UniformTypeIdentifiers
 import XCTest
@@ -241,11 +242,129 @@ final class IOSAudioVideoAttachmentsTests: XCTestCase {
         // Layer B: protocol checks
         XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video, m4a], model: fullMultimodal, provider: geminiProvider))
         XCTAssertTrue(ChatViewModel.validateVideoAudioCapabilities(media: [mp3], model: fullMultimodal, provider: claudeProvider)?.contains("Claude") == true)
-        XCTAssertTrue(ChatViewModel.validateVideoAudioCapabilities(media: [mp3], model: fullMultimodal, provider: responsesOpenAI)?.contains("Responses") == true)
+        XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video, m4a], model: fullMultimodal, provider: responsesOpenAI))
+        XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video, m4a], model: fullMultimodal, provider: login(.chatgptSiwc)))
+        XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video], model: fullMultimodal, provider: login(.codexOauth)))
+        XCTAssertNotNil(ChatViewModel.validateVideoAudioCapabilities(media: [video], model: textOnly, provider: login(.chatgptSiwc)))
         XCTAssertTrue(ChatViewModel.validateVideoAudioCapabilities(media: [video], model: fullMultimodal, provider: officialOpenAI)?.contains("OpenAI 官方接口暂不支持直接发送视频") == true)
-        XCTAssertTrue(ChatViewModel.validateVideoAudioCapabilities(media: [m4a], model: fullMultimodal, provider: officialOpenAI)?.contains("MP3 / WAV") == true)
+        XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [m4a], model: fullMultimodal, provider: officialOpenAI))
         XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [mp3], model: fullMultimodal, provider: officialOpenAI))
         XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video, m4a], model: fullMultimodal, provider: openRouter))
+    }
+
+    private func login(_ mode: OpenAIAuthMode) -> ProviderSetting.OpenAI {
+        ProviderSetting.OpenAI(
+            id: KotlinUuid.companion.random(), enabled: true, name: "OpenAI", models: [],
+            balanceOption: BalanceOption(enabled: false, apiPath: "", resultPath: ""), builtIn: false,
+            descriptionText: "", shortDescriptionText: "", apiKey: "test", baseUrl: "https://api.openai.com/v1",
+            chatCompletionsPath: "/chat/completions", useResponseApi: false, authMode: mode, brand: .openai
+        )
+    }
+
+    private func user(_ part: UIMessagePart) -> UIMessage {
+        UIMessage(id: KotlinUuid.companion.random(), role: .user, parts: [part], annotations: [],
+                  createdAt: chatNowLocalDateTime(), finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+    }
+
+    private func makeM4A(_ url: URL) throws {
+        let file = try AVAudioFile(forWriting: url, settings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44_100, AVNumberOfChannelsKey: 2
+        ])
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 44_100))
+        buffer.frameLength = buffer.frameCapacity
+        for channel in 0..<2 {
+            let samples = try XCTUnwrap(buffer.floatChannelData?[channel])
+            for index in 0..<44_100 { samples[index] = sin(Float(index) * 0.06) * 0.2 }
+        }
+        try file.write(from: buffer)
+    }
+
+    private func assertWAV(_ part: UIMessagePart?) throws {
+        let audio = try XCTUnwrap(part as? UIMessagePart.Audio)
+        XCTAssertTrue(audio.url.hasPrefix("data:audio/wav;base64,"))
+        let data = try XCTUnwrap(Data(base64Encoded: String(audio.url.split(separator: ",")[1])))
+        XCTAssertEqual(String(decoding: data.prefix(4), as: UTF8.self), "RIFF")
+        XCTAssertEqual(Array(data[20..<28]), [1, 0, 1, 0, 128, 62, 0, 0]) // PCM, mono, 16 kHz
+        XCTAssertEqual(Array(data[34..<36]), [16, 0])
+        XCTAssertTrue((30_000...36_000).contains(data.count))
+        XCTAssertTrue(data.dropFirst(44).contains { $0 != 0 })
+    }
+
+    func testM4ATranscodeAndHistoryAreRequestOnly() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try makeM4A(url)
+        let original = user(UIMessagePart.Audio(url: url.absoluteString, fileName: "test.m4a", mime: "audio/mp4", metadata: nil))
+        let history = user(UIMessagePart.Video(url: "data:video/mp4;base64,AAAA", mime: "video/mp4", metadata: nil))
+        let prepared = try await ChatViewModel.prepareOutboundMediaAttachments(
+            [history, .companion.user(prompt: "下一轮"), original],
+            model: makeModel(id: "gpt-6.3-astra", modalities: [.text, .audio, .video]), provider: login(.apiKey)
+        )
+        XCTAssertTrue((prepared.first?.parts.first as? UIMessagePart.Text)?.text.contains("早期视频") == true)
+        try assertWAV(prepared.last?.parts.first)
+        XCTAssertEqual((original.parts.first as? UIMessagePart.Audio)?.url, url.absoluteString)
+        XCTAssertTrue(history.parts.first is UIMessagePart.Video)
+    }
+
+    func testLoginVideoFramesAndAudioTrack() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let silent = dir.appendingPathComponent("silent.mp4")
+        let sound = dir.appendingPathComponent("sound.m4a")
+        let video = dir.appendingPathComponent("clip.mp4")
+        try makeM4A(sound)
+        let writer = try AVAssetWriter(outputURL: silent, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 160, AVVideoHeightKey: 96
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        for index in 0..<6 {
+            var pixel: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, 160, 96, kCVPixelFormatType_32BGRA, nil, &pixel), kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pixel)
+            CVPixelBufferLockBaseAddress(buffer, [])
+            memset(CVPixelBufferGetBaseAddress(buffer), Int32(index * 40), CVPixelBufferGetDataSize(buffer))
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            while !input.isReadyForMoreMediaData && writer.status == .writing {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            if let error = writer.error { throw error }
+            XCTAssertTrue(adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: 6)))
+        }
+        writer.endSession(atSourceTime: CMTime(value: 1, timescale: 1))
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+        let mix = AVMutableComposition()
+        let range = CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 1))
+        for (type, url) in [(AVMediaType.video, silent), (.audio, sound)] {
+            let asset = AVURLAsset(url: url)
+            let tracks = try await asset.loadTracks(withMediaType: type)
+            let target = try XCTUnwrap(mix.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid))
+            try target.insertTimeRange(range, of: XCTUnwrap(tracks.first), at: .zero)
+        }
+        let export = try XCTUnwrap(AVAssetExportSession(asset: mix, presetName: AVAssetExportPresetPassthrough))
+        try await export.export(to: video, as: .mp4)
+        let source = user(UIMessagePart.Video(url: video.absoluteString, mime: "video/mp4", metadata: nil))
+        let model = makeModel(id: "gpt-6.3-astra", modalities: [.text, .image, .video, .audio])
+        let prepared = try await ChatViewModel.prepareOutboundMediaAttachments([source], model: model, provider: login(.chatgptSiwc))
+        let parts = try XCTUnwrap(prepared.first?.parts)
+        let frames = parts.compactMap { ($0 as? UIMessagePart.Image)?.url }
+        XCTAssertEqual(frames.count, 6)
+        XCTAssertTrue(frames.allSatisfy { $0.hasPrefix("data:image/jpeg;base64,/9j/") })
+        XCTAssertGreaterThan(Set(frames).count, 1)
+        XCTAssertEqual(parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.filter { $0.hasSuffix(" 秒") }.count, 6)
+        try assertWAV(parts.last)
+        XCTAssertTrue(source.parts.first is UIMessagePart.Video)
+        let data = "data:video/mp4;base64," + (try Data(contentsOf: silent)).base64EncodedString()
+        let silentSource = user(UIMessagePart.Video(url: data, mime: "video/mp4", metadata: nil))
+        let silentResult = try await ChatViewModel.prepareOutboundMediaAttachments([silentSource], model: model, provider: login(.codexOauth))
+        XCTAssertTrue((silentResult[0].parts.first as? UIMessagePart.Text)?.text.contains("仅画面关键帧") == true)
+        XCTAssertFalse(silentResult[0].parts.contains { $0 is UIMessagePart.Audio })
     }
 
     func testMediaBudgetDowngradesOlderTurnsAndUsesDurationTokenFormula() {

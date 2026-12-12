@@ -195,6 +195,7 @@ class OpenAIKmpProviderSiwcTest {
             })
             listOf(
                 "image_generation",
+                "video_read",
                 "file_search",
                 "code_interpreter",
                 "computer",

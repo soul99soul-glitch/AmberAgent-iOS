@@ -1,0 +1,217 @@
+@preconcurrency import AVFoundation
+import Foundation
+import ImageIO
+@preconcurrency import Shared
+import UniformTypeIdentifiers
+
+/// A request-only projection. Neither extracted frames nor converted audio belong in saved messages.
+struct OutboundMedia: Sendable {
+    static let maxBytes = 15 * 1_024 * 1_024
+    static let rejectedAudio = "ChatGPT 登录通道拒绝了音频输入。可换用支持音频的服务商，或关闭模型的音频输入后仅发送视频画面。"
+    private let video: Bool
+    private let audio: Bool
+    private let extractFrames: Bool
+    private let convertAudio: Bool
+
+    @MainActor
+    static func prepare(
+        _ messages: [UIMessage], model: Model, provider: ProviderSetting?,
+        modalities: [Modality]? = nil
+    ) async throws -> [UIMessage] {
+        guard messages.contains(where: { $0.parts.contains { $0 is UIMessagePart.Video || $0 is UIMessagePart.Audio } })
+        else { return messages }
+
+        let inputs = (modalities ?? model.inputModalities).map(\.name)
+        let openAI = provider as? ProviderSetting.OpenAI
+        let login = openAI?.authMode == .codexOauth || openAI?.authMode == .chatgptSiwc
+        let official = openAI.flatMap { URL(string: $0.baseUrl)?.host?.lowercased() } == "api.openai.com"
+        let responses = login || openAI?.useResponseApi == true ||
+            model.modelId.split(separator: "/").last?.lowercased().hasPrefix("muse-spark") == true
+        let allowed = !(provider is ProviderSetting.Claude)
+        let projection = OutboundMedia(
+            video: allowed && inputs.contains("VIDEO") && (!official || responses),
+            audio: allowed && inputs.contains("AUDIO"), extractFrames: login, convertAudio: official || login
+        )
+        nonisolated(unsafe) let source = messages
+        let task = Task.detached(priority: .userInitiated) { try await projection.project(source) }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    private func project(_ messages: [UIMessage]) async throws -> [UIMessage] {
+        let recent = messages.indices.filter { messages[$0].role == .user }.suffix(2)
+        var result = messages
+        for (index, message) in messages.enumerated() {
+            guard message.parts.contains(where: { $0 is UIMessagePart.Video || $0 is UIMessagePart.Audio }) else { continue }
+            var parts: [UIMessagePart] = []
+            for part in message.parts {
+                try Task.checkCancellation()
+                let earlier = !recent.contains(index)
+                let fallback: String
+                if let clip = part as? UIMessagePart.Video {
+                    fallback = clip.historicalPlaceholderText(earlier: earlier)
+                } else if let sound = part as? UIMessagePart.Audio {
+                    fallback = sound.historicalPlaceholderText(earlier: earlier)
+                } else {
+                    parts.append(part)
+                    continue
+                }
+                if !earlier {
+                    do {
+                        if let clip = part as? UIMessagePart.Video, video, !clip.isMissingBlobPlaceholder() {
+                            if extractFrames {
+                                parts += try await frames(clip)
+                            } else {
+                                let url = try inline(clip.url, mime: clip.mime.isEmpty ? "video/mp4" : clip.mime)
+                                parts.append(clip.withUrl(newUrl: url))
+                            }
+                            continue
+                        }
+                        if let sound = part as? UIMessagePart.Audio, audio, !sound.isMissingBlobPlaceholder() {
+                            parts.append(try await audioPart(sound))
+                            continue
+                        }
+                    } catch {
+                        try Task.checkCancellation()
+                        if index == recent.last { throw error }
+                    }
+                }
+                parts.append(UIMessagePart.Text(text: fallback, metadata: nil))
+            }
+            result[index] = UIMessage(
+                id: message.id, role: message.role, parts: parts, annotations: message.annotations,
+                createdAt: message.createdAt, finishedAt: message.finishedAt,
+                modelId: message.modelId, usage: message.usage, translation: message.translation
+            )
+        }
+        return result
+    }
+
+    private func inline(_ source: String, mime: String) throws -> String {
+        if source.hasPrefix("data:") || source.hasPrefix("https://") || source.hasPrefix("http://") { return source }
+        let url = try localFile(source)
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard !data.isEmpty, data.count <= Self.maxBytes else { throw MediaError("媒体文件为空或超过 15 MB。") }
+        return "data:\(mime.prefix { $0 != ";" });base64,\(data.base64EncodedString())"
+    }
+
+    private func localFile(_ source: String) throws -> URL {
+        guard let url = URL(string: source), url.isFileURL else { throw MediaError("无法读取本地媒体附件。") }
+        if let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > Self.maxBytes {
+            throw MediaError("媒体附件超过 15 MB 上限，请压缩后再发送。")
+        }
+        return url
+    }
+
+    private func assetFile(_ source: String, extension ext: String) throws -> URL {
+        guard source.hasPrefix("data:") else { return try localFile(source) }
+        guard let marker = source.range(of: ";base64,"),
+              let data = Data(base64Encoded: String(source[marker.upperBound...])),
+              !data.isEmpty, data.count <= Self.maxBytes else { throw MediaError("媒体附件损坏或超过 15 MB。") }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    private func audioPart(_ part: UIMessagePart.Audio) async throws -> UIMessagePart.Audio {
+        let mime = part.mime.lowercased().components(separatedBy: ";")[0]
+        let ext = (part.fileName as NSString).pathExtension.lowercased()
+        let isWav = ["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"].contains(mime)
+        let isMP3 = mime == "audio/mp3" || mime == "audio/mpeg"
+        if convertAudio && !isWav && !isMP3 && !["wav", "mp3"].contains(ext) {
+            let url = try assetFile(part.url, extension: ext.isEmpty ? "m4a" : ext)
+            defer { if part.url.hasPrefix("data:") { try? FileManager.default.removeItem(at: url) } }
+            guard let wav = try await wavAudio(AVURLAsset(url: url)) else {
+                throw MediaError("未找到音轨或音频超过 3 分钟，请剪短后再发送。")
+            }
+            return wav
+        }
+        let type = isWav ? "audio/wav" : (isMP3 || mime.isEmpty ? "audio/mpeg" : mime)
+        return part.withUrl(newUrl: try inline(part.url, mime: type))
+    }
+
+    private func frames(_ video: UIMessagePart.Video) async throws -> [UIMessagePart] {
+        let url = try assetFile(video.url, extension: video.mime == "video/quicktime" ? "mov" : "mp4")
+        defer { if video.url.hasPrefix("data:") { try? FileManager.default.removeItem(at: url) } }
+        let asset = AVURLAsset(url: url)
+        let seconds = try await asset.load(.duration).seconds
+        guard seconds.isFinite, seconds > 0 else { throw MediaError("无法读取视频时长。") }
+        let count = Int(min(12, max(6, ceil(seconds / 8))))
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 1024, height: 1024)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        var parts: [UIMessagePart] = []
+        for i in 0..<count {
+            try Task.checkCancellation()
+            let time = CMTime(seconds: seconds * (Double(i) + 0.5) / Double(count), preferredTimescale: 600)
+            let (image, actual) = try await generator.image(at: time)
+            let jpeg = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil)
+            else { throw MediaError("无法编码视频画面。") }
+            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else { throw MediaError("无法编码视频画面。") }
+            parts.append(UIMessagePart.Text(text: String(format: "%.2f 秒", actual.seconds), metadata: nil))
+            parts.append(UIMessagePart.Image(url: "data:image/jpeg;base64," + jpeg.base64EncodedString(), metadata: nil))
+        }
+        let track = audio ? try await wavAudio(asset) : nil
+        let summary = "视频「\(video.displayFileName())」，共 \(String(format: "%.1f", seconds)) 秒，按时间采样 \(count) 帧，"
+            + (track == nil ? "仅画面关键帧。" : "附原视频音轨。")
+        parts.insert(UIMessagePart.Text(text: summary, metadata: nil), at: 0)
+        if let track { parts.append(track) }
+        return parts
+    }
+
+    private func wavAudio(_ asset: AVAsset) async throws -> UIMessagePart.Audio? {
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first,
+              try await track.load(.timeRange).duration.seconds <= 180 else { return nil }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false
+        ])
+        guard reader.canAdd(output) else { throw MediaError("无法读取音轨。") }
+        reader.add(output)
+        guard reader.startReading() else { throw MediaError("无法开始转换音轨。") }
+        var pcm = Data()
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { throw MediaError("音轨数据不完整。") }
+            let length = CMBlockBufferGetDataLength(block)
+            if length == 0 { continue }
+            guard pcm.count + length <= 180 * 32_000 else { reader.cancelReading(); return nil }
+            let offset = pcm.count
+            pcm.count += length
+            let status = pcm.withUnsafeMutableBytes { bytes in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: bytes.baseAddress!.advanced(by: offset))
+            }
+            guard status == noErr else { throw MediaError("音轨数据不完整。") }
+        }
+        guard reader.status == .completed else { throw MediaError("音轨转换失败。") }
+        guard !pcm.isEmpty else { return nil }
+        var wav = Data("RIFF".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) }
+        }
+        append(UInt32(pcm.count + 36))
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(16))
+        append(UInt16(1))
+        append(UInt16(1))
+        append(UInt32(16_000))
+        append(UInt32(32_000))
+        append(UInt16(2))
+        append(UInt16(16))
+        wav.append(contentsOf: "data".utf8)
+        append(UInt32(pcm.count))
+        wav.append(pcm)
+        return UIMessagePart.Audio(url: "data:audio/wav;base64," + wav.base64EncodedString(),
+                                   fileName: "audio.wav", mime: "audio/wav", metadata: nil)
+    }
+
+    private struct MediaError: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+}

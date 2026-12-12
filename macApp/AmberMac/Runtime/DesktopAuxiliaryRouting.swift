@@ -1,7 +1,7 @@
 import Foundation
 
 @MainActor enum DesktopAuxiliaryRouting {
-    static let maxLocalInlineMediaBytes = 15 * 1_024 * 1_024
+    static let maxLocalInlineMediaBytes = OutboundMedia.maxBytes
 
     static func chatConfiguration(
         settings: DesktopSettings,
@@ -71,55 +71,14 @@ import Foundation
         switch provider.kind {
         case .claude:
             throw DesktopRuntimeError.message("当前 Claude 协议暂不支持原生视频/音频附件，请切换 Gemini 或支持该能力的模型。")
-        case .responses:
-            throw DesktopRuntimeError.message("当前 OpenAI Responses 协议暂不支持原生视频/音频附件，请关闭 Responses 模式（仅音频）或切换 Gemini 模型。")
-        case .openAI:
-            let wireId = model.modelID.split(separator: "/").last.map(String.init)?.lowercased() ?? model.modelID.lowercased()
-            if provider.authMode == .codexOAuth || provider.authMode == .chatgptSiwc || wireId.hasPrefix("muse-spark") {
-                throw DesktopRuntimeError.message("当前 OpenAI Responses 协议暂不支持原生视频/音频附件，请关闭 Responses 模式（仅音频）或切换 Gemini 模型。")
-            }
-            let host = URL(string: provider.baseURL)?.host?.lowercased() ?? ""
-            if host == "api.openai.com" {
-                if hasVideo {
-                    throw DesktopRuntimeError.message("OpenAI 官方接口暂不支持直接发送视频文件，请切换 Gemini 等支持视频的模型。")
-                }
-                if hasAudio {
-                    let unsupported = media.filter { $0.kind == .audio }.contains { doc in
-                        let fmt = normalizedAudioFormat(mimeType: doc.mimeType, name: doc.name)
-                        return fmt != "wav" && fmt != "mp3"
-                    }
-                    if unsupported {
-                        throw DesktopRuntimeError.message("OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。")
-                    }
-                }
-            }
-        case .gemini:
+        case .responses, .gemini:
             break
-        }
-    }
-
-    nonisolated static func normalizedAudioFormat(mimeType: String, name: String) -> String {
-        let clean = mimeType.split(separator: ";").first.map(String.init)?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        switch clean {
-        case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave": return "wav"
-        case "audio/mpeg", "audio/mp3": return "mp3"
-        case "audio/mp4", "audio/x-m4a", "audio/m4a": return "m4a"
-        case "audio/aac", "audio/x-aac": return "aac"
-        case "audio/ogg", "audio/opus", "audio/vorbis": return "ogg"
-        case "audio/flac", "audio/x-flac": return "flac"
-        case "audio/webm": return "webm"
-        default: break
-        }
-        switch (name as NSString).pathExtension.lowercased() {
-        case "wav", "wave": return "wav"
-        case "mp3": return "mp3"
-        case "m4a", "mp4": return "m4a"
-        case "aac": return "aac"
-        case "ogg", "oga", "opus": return "ogg"
-        case "flac": return "flac"
-        case "webm", "weba": return "webm"
-        default: return "mp3"
+        case .openAI:
+            let wireId = model.modelID.split(separator: "/").last?.lowercased() ?? ""
+            if hasVideo, provider.authMode != .codexOAuth, provider.authMode != .chatgptSiwc,
+               !wireId.hasPrefix("muse-spark"), URL(string: provider.baseURL)?.host?.lowercased() == "api.openai.com" {
+                throw DesktopRuntimeError.message("OpenAI 官方接口暂不支持直接发送视频，请开启 Responses 模式或切换 Gemini。")
+            }
         }
     }
 }

@@ -8,6 +8,9 @@ import app.amber.ai.provider.TextGenerationParams
 import app.amber.ai.ui.MessageChunk
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.provider.Modality
+import io.ktor.client.engine.mock.toByteArray
+import kotlinx.serialization.json.*
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -22,6 +25,57 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class OpenAIResponsesGenerationTest {
+    @Test
+    fun onlyApiKeyUploadsVideoAndSiwcReportsRejectedAudio() = runBlocking {
+        val params = TextGenerationParams(model = Model(
+            modelId = "gpt-6.3-astra", inputModalities = listOf(Modality.TEXT, Modality.AUDIO, Modality.VIDEO),
+        ))
+        val input = UIMessage(role = MessageRole.USER, parts = listOf(
+            UIMessagePart.Text("解释"),
+            UIMessagePart.Video("data:video/mp4;base64,VklERU8="),
+            UIMessagePart.Audio("data:audio/wav;base64,UklGRg=="),
+        ))
+        for (mode in listOf(OpenAIAuthMode.API_KEY, OpenAIAuthMode.CHATGPT_SIWC, OpenAIAuthMode.CODEX_OAUTH)) {
+            val paths = mutableListOf<String>()
+            val client = HttpClient(MockEngine { request ->
+                paths.add(request.url.encodedPath)
+                val raw = request.body.toByteArray().decodeToString()
+                if (request.url.encodedPath == "/v1/files") {
+                    assertEquals("Bearer sk-test", request.headers[HttpHeaders.Authorization])
+                    assertTrue(raw.contains("user_data") && raw.contains("video/mp4") && raw.contains("VIDEO"))
+                    respond("""{"id":"file-test"}""")
+                } else {
+                    val body = Json.parseToJsonElement(raw).jsonObject
+                    val content = body["input"]!!.jsonArray.last().jsonObject["content"]!!.jsonArray
+                    assertEquals("data:audio/wav;base64,UklGRg==", content.last().jsonObject["audio_url"]!!.jsonPrimitive.content)
+                    if (mode == OpenAIAuthMode.API_KEY) {
+                        assertEquals(Json.parseToJsonElement("""{"type":"input_video_reference","execution":"server","file_id":"file-test"}"""), content[1])
+                        assertEquals(Json.parseToJsonElement("""[{"type":"video_read","execution":"server"}]"""), body["tools"])
+                        respond("""{"status":"completed","output_text":"ok","output":[]}""")
+                    } else {
+                        assertTrue("video_read" !in raw && "input_video_reference" !in raw)
+                        respond("""{"error":{"message":"unsupported input_audio"}}""", HttpStatusCode.BadRequest)
+                    }
+                }
+            })
+            val provider = OpenAIKmpProvider(client, client)
+            val setting = ProviderSetting.OpenAI(apiKey = "sk-test", baseUrl = "https://api.openai.com/v1",
+                useResponseApi = true, authMode = mode)
+            try {
+                if (mode == OpenAIAuthMode.API_KEY) {
+                    provider.generateText(setting, listOf(input), params)
+                    assertEquals(listOf("/v1/files", "/v1/responses"), paths)
+                } else {
+                    val error = assertFailsWith<Exception> { provider.generateText(setting, listOf(input), params) }
+                    if (mode == OpenAIAuthMode.CHATGPT_SIWC) assertTrue(error.message.orEmpty().contains("拒绝了音频"))
+                    assertEquals(listOf("/v1/responses"), paths)
+                }
+            } finally {
+                client.close()
+            }
+        }
+    }
+
     @Test
     fun failedResponseSurfacesProviderMessageDespiteHttpSuccess() = runBlocking {
         val error = assertFailsWith<IllegalStateException> {

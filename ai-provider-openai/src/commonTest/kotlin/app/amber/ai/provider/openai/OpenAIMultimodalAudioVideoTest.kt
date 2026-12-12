@@ -19,6 +19,28 @@ class OpenAIMultimodalAudioVideoTest {
     private val provider = OpenAIKmpProvider()
 
     @Test
+    fun responsesAudioUsesFullDataUrlAndInvalidSourcesStayPlaceholders() {
+        val audio = "data:audio/wav;base64,UklGRg=="
+        val input = UIMessage(role = MessageRole.USER, parts = listOf(
+            UIMessagePart.Text("听一下"),
+            UIMessagePart.Audio(audio),
+            UIMessagePart.Audio("data:audio/wav;base64,%%%","broken.wav"),
+            UIMessagePart.Audio("https://example.org/a.mp3","remote.mp3"),
+        ))
+        val body = provider.buildResponsesRequestBody(
+            ProviderSetting.OpenAI(apiKey = "key", useResponseApi = true),
+            listOf(input), TextGenerationParams(model = Model(
+                modelId = "gpt-6.3-astra", inputModalities = listOf(Modality.TEXT, Modality.AUDIO),
+            )), stream = true,
+        )
+        val parts = body["input"]!!.jsonArray.single().jsonObject["content"]!!.jsonArray
+        assertEquals("input_audio", parts[1].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals(audio, parts[1].jsonObject["audio_url"]!!.jsonPrimitive.content)
+        assertTrue(parts[2].toString().contains("broken.wav"))
+        assertTrue(parts[3].toString().contains("remote.mp3"))
+    }
+
+    @Test
     fun officialOpenAIEncodesMp3InputAudioAndDegradesM4aAndVideo() {
         val setting = ProviderSetting.OpenAI(
             apiKey = "sk-test",
