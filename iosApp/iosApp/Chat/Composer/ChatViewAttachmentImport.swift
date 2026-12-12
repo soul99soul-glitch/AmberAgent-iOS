@@ -135,6 +135,19 @@ extension ChatView {
         }
     }
 
+    nonisolated static func isPickedVideo(_ types: [UTType]) -> Bool {
+        // A Live Photo can also advertise its paired movie.
+        guard !types.contains(where: { $0.conforms(to: .image) || $0.conforms(to: .livePhoto) }) else {
+            return false
+        }
+        return types.contains { $0.conforms(to: .movie) || $0.conforms(to: .video) }
+    }
+
+    nonisolated static func pickedVideoErrorMessage(_ error: Error) -> String {
+        (error as? ChatMediaAttachmentImporter.ImportError)?.errorDescription
+            ?? "无法导入所选视频，请重试或换一个视频。"
+    }
+
     func handlePhotoPickerSelection(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty, let selection = attachmentPickerState.photoSelection else { return }
         attachmentPickerState.photoSelection = nil
@@ -148,29 +161,23 @@ extension ChatView {
             var images: [ChatViewModel.PendingChatImage] = []
             var mediaItems: [ChatViewModel.PendingChatMedia] = []
             for item in items {
-                let isVideo = item.supportedContentTypes.contains {
-                    $0.conforms(to: .movie) || $0.conforms(to: .video)
-                }
-                if isVideo {
+                if Self.isPickedVideo(item.supportedContentTypes) {
                     if selection.voiceCallId != nil {
                         firstError = firstError ?? "语音通话暂不支持附加视频。"
                         continue
                     }
                     do {
-                        if let picked = try await item.loadTransferable(type: ChatPickedMovieTransferable.self) {
-                            defer { try? FileManager.default.removeItem(at: picked.tempFileURL) }
-                            let imported = try await ChatMediaAttachmentImporter.importFromFileURL(
-                                picked.tempFileURL,
-                                explicitKind: .video
-                            )
-                            guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
-                            mediaItems.append(imported)
-                        } else {
-                            failedCount += 1
-                        }
+                        let url = try await ChatPickedMovieTransferable.loadFile(from: item)
+                        defer { try? FileManager.default.removeItem(at: url) }
+                        let imported = try await ChatMediaAttachmentImporter.importFromFileURL(
+                            url,
+                            explicitKind: .video
+                        )
+                        guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
+                        mediaItems.append(imported)
                     } catch {
                         guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
-                        firstError = firstError ?? error.localizedDescription
+                        firstError = firstError ?? Self.pickedVideoErrorMessage(error)
                     }
                     continue
                 }

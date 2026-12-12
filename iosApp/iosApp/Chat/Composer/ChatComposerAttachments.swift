@@ -3,6 +3,7 @@ import Foundation
 import CryptoKit
 import Observation
 import OSLog
+import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -1028,28 +1029,57 @@ enum ChatMediaAttachmentImporter {
     }
 }
 
-/// File-based `Transferable` for `PhotosPicker` videos so movie bytes copy directly
-/// to disk without loading multi-MB video data into RAM.
+/// Prefer a file transfer so large movies can be rejected before reading their bytes.
 struct ChatPickedMovieTransferable: Transferable {
-    let tempFileURL: URL
+    // Core Transferable can wrap thrown import errors, losing the size-limit message.
+    let tempFile: Result<URL, Error>
 
     static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(importedContentType: .movie) { received in
-            let fm = FileManager.default
-            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
-            let dest = fm.temporaryDirectory.appendingPathComponent("amber-picked-\(UUID().uuidString).\(ext)")
-            if fm.fileExists(atPath: dest.path) {
-                try? fm.removeItem(at: dest)
+        FileRepresentation(importedContentType: .quickTimeMovie, importing: copyFile)
+        FileRepresentation(importedContentType: .mpeg4Movie, importing: copyFile)
+        FileRepresentation(importedContentType: .movie, importing: copyFile)
+        FileRepresentation(importedContentType: .video, importing: copyFile)
+    }
+
+    static func loadFile(from item: PhotosPickerItem) async throws -> URL {
+        if let picked = try? await item.loadTransferable(type: Self.self) {
+            return try picked.tempFile.get()
+        }
+        // Some providers offer only bytes. Never retry a failed file copy or size check.
+        try Task.checkCancellation()
+        guard let data = try await item.loadTransferable(type: Data.self) else {
+            throw ChatMediaAttachmentImporter.ImportError.unsupportedType
+        }
+        try checkSize(data.count)
+        let movieType = item.supportedContentTypes.first {
+            $0.conforms(to: .movie) && $0.preferredFilenameExtension != nil
+        }
+        let url = temporaryURL(extension: movieType?.preferredFilenameExtension ?? "mov")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    private static func copyFile(_ received: ReceivedTransferredFile) -> Self {
+        Self(tempFile: Result {
+            if let size = try received.file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                try checkSize(size)
             }
-            let values = try? received.file.resourceValues(forKeys: [.fileSizeKey])
-            if let size = values?.fileSize, Int64(size) > ChatViewModel.maxLocalInlineMediaBytes {
-                throw ChatMediaAttachmentImporter.ImportError.oversize(
-                    bytes: Int64(size),
-                    limitBytes: ChatViewModel.maxLocalInlineMediaBytes
-                )
-            }
-            try fm.copyItem(at: received.file, to: dest)
-            return Self(tempFileURL: dest)
+            let url = temporaryURL(extension: received.file.pathExtension)
+            try FileManager.default.copyItem(at: received.file, to: url)
+            return url
+        })
+    }
+
+    private static func temporaryURL(extension ext: String) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("amber-picked-\(UUID().uuidString)")
+            .appendingPathExtension(ext.isEmpty ? "mov" : ext)
+    }
+
+    private static func checkSize(_ size: Int) throws {
+        let limit = ChatViewModel.maxLocalInlineMediaBytes
+        if Int64(size) > limit {
+            throw ChatMediaAttachmentImporter.ImportError.oversize(bytes: Int64(size), limitBytes: limit)
         }
     }
 }

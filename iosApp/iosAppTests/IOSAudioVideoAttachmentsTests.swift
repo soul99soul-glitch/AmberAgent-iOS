@@ -1,9 +1,49 @@
+import CoreTransferable
+import UniformTypeIdentifiers
 import XCTest
 @testable import iosApp
 @preconcurrency import Shared
 
 @MainActor
 final class IOSAudioVideoAttachmentsTests: XCTestCase {
+
+    func testPhotoPickerPrefersImagesEvenWithMovieTrack() {
+        XCTAssertFalse(ChatView.isPickedVideo([.heic, .livePhoto, .quickTimeMovie]))
+        XCTAssertFalse(ChatView.isPickedVideo([.movie, .livePhoto]))
+        XCTAssertFalse(ChatView.isPickedVideo([.video, .jpeg]))
+        XCTAssertFalse(ChatView.isPickedVideo([.data]))
+    }
+
+    func testPhotoPickerAcceptsPureVideoRepresentations() {
+        let supported = ChatPickedMovieTransferable.importedContentTypes()
+        for type in [UTType.mpeg4Movie, .quickTimeMovie, .video, .movie] {
+            XCTAssertTrue(ChatView.isPickedVideo([type]), type.identifier)
+            XCTAssertTrue(supported.contains(type), type.identifier)
+        }
+    }
+
+    func testPickedVideoErrorHidesTransferType() {
+        let systemError = NSError(domain: "CoreTransferable", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "无法导入 ChatPickedMovieTransferable。"
+        ])
+        XCTAssertEqual(ChatView.pickedVideoErrorMessage(systemError), "无法导入所选视频，请重试或换一个视频。")
+    }
+
+    func testPickedMoviePreservesSizeErrorThroughFileTransfer() async throws {
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        try Data().write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let limit = ChatViewModel.maxLocalInlineMediaBytes
+        let file = try FileHandle(forWritingTo: source)
+        try file.truncate(atOffset: UInt64(limit + 1))
+        try file.close()
+
+        let picked = try await ChatPickedMovieTransferable(importing: source, contentType: .mpeg4Movie)
+        XCTAssertThrowsError(try picked.tempFile.get()) { error in
+            let oversize = ChatMediaAttachmentImporter.ImportError.oversize(bytes: limit + 1, limitBytes: limit)
+            XCTAssertEqual(ChatView.pickedVideoErrorMessage(error), oversize.localizedDescription)
+        }
+    }
 
     private func makeModel(id: String, modalities: [Modality]) -> Model {
         Model(

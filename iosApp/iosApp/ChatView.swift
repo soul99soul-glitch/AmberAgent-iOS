@@ -377,7 +377,8 @@ struct ChatView: View {
             isPresented: $attachmentPickerState.isPhotoPickerPresented,
             selection: $attachmentPickerState.photoPickerItems,
             maxSelectionCount: ChatViewModel.maxImagesPerMessage,
-            matching: .any(of: [.images, .videos])
+            matching: .any(of: [.images, .videos]),
+            preferredItemEncoding: .compatible
         )
         .onChange(of: attachmentPickerState.photoPickerItems) { _, items in
             handlePhotoPickerSelection(items)
