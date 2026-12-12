@@ -63,6 +63,9 @@ import Foundation
         if hasVideo && !model.supportsVideoInput {
             throw DesktopRuntimeError.message("当前模型未开启视频输入能力，请切换支持视频的模型，或在「编辑模型」中勾选视频。")
         }
+        if hasAudio && provider.authMode == .chatgptSiwc {
+            throw DesktopRuntimeError.message(OutboundMedia.unsupportedAudio)
+        }
         if hasAudio && !model.supportsAudioInput {
             throw DesktopRuntimeError.message("当前模型未开启音频输入能力，请切换支持音频的模型，或在「编辑模型」中勾选音频。")
         }

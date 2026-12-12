@@ -23,7 +23,7 @@ struct ChatVideoDescriptor: Equatable, Identifiable, Sendable {
         let bridge = IosToolOutputJsonBridge.shared
         func value(_ key: String) -> String? { bridge.metadataString(part: part, key: "app.amber.media.\(key)") }
         let fileName = bridge.metadataString(part: part, key: MessageKt.MEDIA_METADATA_FILE_NAME_KEY)
-        let title = value("title") ?? fileName ?? "视频"
+        let title = OutboundMedia.videoName(value("title") ?? fileName ?? "视频")
         let poster = value("posterURL") ?? part.thumbnailPathValue()
         let durationVal: Double? = value("duration").flatMap(Double.init)
             ?? part.durationSecondsValue()?.doubleValue

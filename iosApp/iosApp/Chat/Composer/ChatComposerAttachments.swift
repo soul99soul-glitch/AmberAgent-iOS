@@ -770,6 +770,9 @@ extension ChatViewModel {
                 defaultValue: "当前模型未开启视频输入能力，请切换支持视频的模型，或在「编辑模型」中勾选视频。"
             )
         }
+        if hasAudio, (provider as? ProviderSetting.OpenAI)?.authMode == .chatgptSiwc {
+            return OutboundMedia.unsupportedAudio
+        }
         if hasAudio && !modelSupportsAudioInput(model) {
             return IOSAppLocalization.string(
                 "当前模型未开启音频输入能力，请切换支持音频的模型，或在「编辑模型」中勾选音频。",
@@ -930,7 +933,8 @@ enum ChatMediaAttachmentImporter {
                 try? fm.removeItem(at: destURL)
                 throw ImportError.unreadable("文件为空。")
             }
-            return (destURL, kind, mime, originalName.isEmpty ? destName : originalName, finalSize)
+            let name = originalName.isEmpty ? destName : originalName
+            return (destURL, kind, mime, kind == .video ? OutboundMedia.videoName(name) : name, finalSize)
         }.value
 
         let asset = AVURLAsset(url: copied.url)

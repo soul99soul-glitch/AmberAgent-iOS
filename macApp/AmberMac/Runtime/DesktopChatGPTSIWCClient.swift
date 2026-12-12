@@ -58,7 +58,7 @@ enum DesktopSIWCError: LocalizedError, Equatable, Sendable {
     case credentialStoreFailed
     case usageLimitExceeded
     case usageUnavailable
-    case audioRejected
+    case unsupportedInput
 
     var errorDescription: String? {
         switch self {
@@ -90,8 +90,8 @@ enum DesktopSIWCError: LocalizedError, Equatable, Sendable {
             "ID Token 安全校验失败：\(detail)"
         case .credentialStoreFailed:
             "无法将 ChatGPT 登录凭证保存到系统钥匙串，请解锁钥匙串后重试。"
-        case .audioRejected:
-            OutboundMedia.rejectedAudio
+        case .unsupportedInput:
+            OutboundMedia.unsupportedInput
         case .usageLimitExceeded:
             "已达到 ChatGPT 套餐共享用量上限（subscription_sharing_usage_limit_exceeded）。请前往 https://chatgpt.com/settings/usage 查看或管理用量。"
         case .usageUnavailable:
@@ -100,7 +100,9 @@ enum DesktopSIWCError: LocalizedError, Equatable, Sendable {
     }
 
     static func planError(in message: String) -> Self? {
-        if message.contains(OutboundMedia.rejectedAudio) { return .audioRejected }
+        if message.contains(OutboundMedia.unsupportedInput) || message.contains("subscription_sharing_unsupported_capability") {
+            return .unsupportedInput
+        }
         if message.contains("subscription_sharing_usage_limit_exceeded") { return .usageLimitExceeded }
         if message.contains("subscription_sharing_usage_unavailable") { return .usageUnavailable }
         if message.contains("chatgpt.tokens.use.direct") { return .planScopeUnavailable }

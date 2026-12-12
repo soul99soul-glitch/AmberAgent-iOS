@@ -7,7 +7,18 @@ import UniformTypeIdentifiers
 /// A request-only projection. Neither extracted frames nor converted audio belong in saved messages.
 struct OutboundMedia: Sendable {
     static let maxBytes = 15 * 1_024 * 1_024
-    static let rejectedAudio = "ChatGPT 登录通道拒绝了音频输入。可换用支持音频的服务商，或关闭模型的音频输入后仅发送视频画面。"
+    static let unsupportedAudio = "ChatGPT 官方登录暂不支持音频附件，请切换到 OpenAI API Key 或 Gemini 模型。"
+    static let unsupportedInput = "ChatGPT 官方登录不支持这类输入，请移除相关附件或切换到 OpenAI API Key。"
+
+    static func videoName(_ name: String) -> String {
+        let prefix = "amber-picked-"
+        guard name.hasPrefix(prefix) else { return name }
+        let stem = (name as NSString).deletingPathExtension
+        guard UUID(uuidString: String(stem.dropFirst(prefix.count))) != nil else { return name }
+        let ext = (name as NSString).pathExtension
+        return ext.isEmpty ? "相册视频" : "相册视频." + ext
+    }
+
     private let video: Bool
     private let audio: Bool
     private let extractFrames: Bool
@@ -30,7 +41,8 @@ struct OutboundMedia: Sendable {
         let allowed = !(provider is ProviderSetting.Claude)
         let projection = OutboundMedia(
             video: allowed && inputs.contains("VIDEO") && (!official || responses),
-            audio: allowed && inputs.contains("AUDIO"), extractFrames: login, convertAudio: official || login
+            audio: allowed && openAI?.authMode != .chatgptSiwc && inputs.contains("AUDIO"),
+            extractFrames: login, convertAudio: official || login
         )
         nonisolated(unsafe) let source = messages
         let task = Task.detached(priority: .userInitiated) { try await projection.project(source) }
@@ -155,8 +167,8 @@ struct OutboundMedia: Sendable {
             parts.append(UIMessagePart.Image(url: "data:image/jpeg;base64," + jpeg.base64EncodedString(), metadata: nil))
         }
         let track = audio ? try await wavAudio(asset) : nil
-        let summary = "视频「\(video.displayFileName())」，共 \(String(format: "%.1f", seconds)) 秒，按时间采样 \(count) 帧，"
-            + (track == nil ? "仅画面关键帧。" : "附原视频音轨。")
+        let summary = "视频「\(Self.videoName(video.displayFileName()))」，共 \(String(format: "%.1f", seconds)) 秒，按时间采样 \(count) 帧，"
+            + (track == nil ? "仅画面关键帧，不含声音。" : "附原视频音轨。")
         parts.insert(UIMessagePart.Text(text: summary, metadata: nil), at: 0)
         if let track { parts.append(track) }
         return parts

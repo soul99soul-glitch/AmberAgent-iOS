@@ -1028,7 +1028,9 @@ extension ChatViewModel {
 
     static func userFacingGenerationError(_ rawMessage: String, modelId: String? = nil) -> String {
         let raw = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.contains(OutboundMedia.rejectedAudio) { return OutboundMedia.rejectedAudio }
+        if raw.contains(OutboundMedia.unsupportedInput) || raw.contains("subscription_sharing_unsupported_capability") {
+            return OutboundMedia.unsupportedInput
+        }
         if isLocalBackgroundLifecycleMessage(raw) {
             return raw
         }

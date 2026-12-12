@@ -104,8 +104,8 @@ private val OFFICIAL_OPENAI_AUDIO_FORMATS = setOf("wav", "mp3")
  * Do not flip the whole provider to Responses: sibling models on the same
  * OpenCode entry (DeepSeek, MiMo) stay on Completions.
  */
-private const val SIWC_AUDIO_REJECTED =
-    "ChatGPT 登录通道拒绝了音频输入。可换用支持音频的服务商，或关闭模型的音频输入后仅发送视频画面。"
+private const val SIWC_UNSUPPORTED_CAPABILITY =
+    "ChatGPT 官方登录不支持这类输入，请移除相关附件或切换到 OpenAI API Key。"
 private const val CHATGPT_SIWC_API_BASE_URL = "https://api.openai.com/v1"
 internal const val CHATGPT_SIWC_RESPONSES_URL = "$CHATGPT_SIWC_API_BASE_URL/responses"
 internal const val CHATGPT_SIWC_USAGE_SETTINGS_URL = "https://chatgpt.com/settings/usage"
@@ -1132,10 +1132,6 @@ class OpenAIKmpProvider internal constructor(
                     is SseEvent.Failure -> {
                         val failure = event.throwable ?: Exception("Stream failed")
                         if (isChatGptSiwc) {
-                            if (failure is OpenAISseHttpFailure && failure.statusCode == 400 &&
-                                failure.message.orEmpty().contains("unsupported content type", ignoreCase = true) &&
-                                messages.any { it.role == MessageRole.USER && it.parts.any { part -> part is UIMessagePart.Audio } }
-                            ) throw IllegalStateException(SIWC_AUDIO_REJECTED, failure)
                             siwcFriendlyErrorMessageFromText(failure.message)?.let { friendly ->
                                 throw IllegalStateException(friendly, failure)
                             }
@@ -1221,6 +1217,8 @@ class OpenAIKmpProvider internal constructor(
     }
 
     private fun siwcFriendlyErrorMessageForCode(code: String?): String? = when (code?.trim()?.lowercase()) {
+        "subscription_sharing_unsupported_capability" -> SIWC_UNSUPPORTED_CAPABILITY
+
         "subscription_sharing_usage_limit_exceeded" ->
             "ChatGPT 套餐共享额度已达上限（subscription_sharing_usage_limit_exceeded）。" +
                 "请前往 $CHATGPT_SIWC_USAGE_SETTINGS_URL 查看或管理用量，或切换为 OpenAI API Key。"
@@ -1242,8 +1240,7 @@ class OpenAIKmpProvider internal constructor(
             "subscription_sharing_usage_unavailable" in lower ->
                 siwcFriendlyErrorMessageForCode("subscription_sharing_usage_unavailable")
 
-            ("input_audio" in lower || "audio_url" in lower) &&
-                ("http 400" in lower || "unsupported" in lower || "invalid" in lower) -> SIWC_AUDIO_REJECTED
+            "subscription_sharing_unsupported_capability" in lower -> SIWC_UNSUPPORTED_CAPABILITY
 
             else -> null
         }
@@ -1570,7 +1567,11 @@ class OpenAIKmpProvider internal constructor(
                     }
 
                     MessageRole.ASSISTANT -> addResponsesAssistantItems(message)
-                    else -> addResponsesUserItems(message, model, videoFiles)
+                    else -> addResponsesUserItems(
+                        message,
+                        allowAudio = authMode != OpenAIAuthMode.CHATGPT_SIWC && Modality.AUDIO in model.inputModalities,
+                        videoFiles = videoFiles,
+                    )
                 }
             }
     }
@@ -1699,14 +1700,14 @@ class OpenAIKmpProvider internal constructor(
         }
     }
 
-    private fun JsonArrayBuilder.addResponsesUserItems(message: UIMessage, model: Model, videoFiles: Map<String, String>) {
+    private fun JsonArrayBuilder.addResponsesUserItems(message: UIMessage, allowAudio: Boolean, videoFiles: Map<String, String>) {
         val contentParts = message.parts.mapNotNull { part ->
             when (part) {
                 is UIMessagePart.Text, is UIMessagePart.Image -> part
                 is UIMessagePart.Video -> if (message.role == MessageRole.USER && part.url in videoFiles) part
                     else UIMessagePart.Text(part.historicalPlaceholderText())
                 is UIMessagePart.Audio -> if (message.role == MessageRole.USER &&
-                    Modality.AUDIO in model.inputModalities && validResponsesAudio(part.url)
+                    allowAudio && validResponsesAudio(part.url)
                 ) part else UIMessagePart.Text(part.historicalPlaceholderText())
                 else -> null
             }

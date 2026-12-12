@@ -243,7 +243,12 @@ final class IOSAudioVideoAttachmentsTests: XCTestCase {
         XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video, m4a], model: fullMultimodal, provider: geminiProvider))
         XCTAssertTrue(ChatViewModel.validateVideoAudioCapabilities(media: [mp3], model: fullMultimodal, provider: claudeProvider)?.contains("Claude") == true)
         XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video, m4a], model: fullMultimodal, provider: responsesOpenAI))
-        XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video, m4a], model: fullMultimodal, provider: login(.chatgptSiwc)))
+        let siwc = login(.chatgptSiwc)
+        XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video], model: fullMultimodal, provider: siwc))
+        for attachments in [[mp3], [video, m4a]] {
+            XCTAssertEqual(ChatViewModel.validateVideoAudioCapabilities(media: attachments, model: fullMultimodal,
+                                                                        provider: siwc), OutboundMedia.unsupportedAudio)
+        }
         XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video], model: fullMultimodal, provider: login(.codexOauth)))
         XCTAssertNotNil(ChatViewModel.validateVideoAudioCapabilities(media: [video], model: textOnly, provider: login(.chatgptSiwc)))
         XCTAssertTrue(ChatViewModel.validateVideoAudioCapabilities(media: [video], model: fullMultimodal, provider: officialOpenAI)?.contains("OpenAI 官方接口暂不支持直接发送视频") == true)
@@ -306,13 +311,32 @@ final class IOSAudioVideoAttachmentsTests: XCTestCase {
         XCTAssertTrue(history.parts.first is UIMessagePart.Video)
     }
 
+    func testSIWCRejectsAudioWithoutLeakingProviderErrorsOrTemporaryNames() async throws {
+        let raw = #"HTTP 400: {"error":{"code":"subscription_sharing_unsupported_capability","param":"input"}}"#
+        XCTAssertEqual(ChatViewModel.userFacingGenerationError(raw), OutboundMedia.unsupportedInput)
+        let original = user(UIMessagePart.Audio(url: "data:audio/wav;base64,UklGRg==",
+                                                fileName: "录音.wav", mime: "audio/wav", metadata: nil))
+        let model = makeModel(id: "gpt-6.3-astra", modalities: [.text, .audio])
+        let history = try await ChatViewModel.prepareOutboundMediaAttachments(
+            [original, .companion.user(prompt: "继续")], model: model, provider: login(.chatgptSiwc)
+        )
+        XCTAssertTrue((history[0].parts.first as? UIMessagePart.Text)?.text.contains("录音.wav") == true)
+        XCTAssertTrue(original.parts.first is UIMessagePart.Audio)
+        let name = "amber-picked-\(UUID()).mov"
+        let video = MessageKt.mediaVideoPart(url: "file:///video.mov", mime: "video/quicktime", fileName: name,
+                                             fileSizeBytes: nil, durationSeconds: nil, thumbnailPath: nil)
+        XCTAssertEqual(ChatVideoDescriptor(part: video, id: "old").title, "相册视频.mov")
+        XCTAssertEqual(video.displayFileName(), name)
+        XCTAssertEqual(OutboundMedia.videoName("amber-picked-旅途.mov"), "amber-picked-旅途.mov")
+    }
+
     func testLoginVideoFramesAndAudioTrack() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let silent = dir.appendingPathComponent("silent.mp4")
         let sound = dir.appendingPathComponent("sound.m4a")
-        let video = dir.appendingPathComponent("clip.mp4")
+        let video = dir.appendingPathComponent("amber-picked-\(UUID()).mp4")
         try makeM4A(sound)
         let writer = try AVAssetWriter(outputURL: silent, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -349,6 +373,12 @@ final class IOSAudioVideoAttachmentsTests: XCTestCase {
         }
         let export = try XCTUnwrap(AVAssetExportSession(asset: mix, presetName: AVAssetExportPresetPassthrough))
         try await export.export(to: video, as: .mp4)
+        let imported = try await ChatMediaAttachmentImporter.importFromFileURL(video, explicitKind: .video)
+        defer {
+            try? FileManager.default.removeItem(at: imported.fileURL)
+            if let thumbnail = imported.thumbnailURL { try? FileManager.default.removeItem(at: thumbnail) }
+        }
+        XCTAssertEqual(imported.fileName, "相册视频.mp4")
         let source = user(UIMessagePart.Video(url: video.absoluteString, mime: "video/mp4", metadata: nil))
         let model = makeModel(id: "gpt-6.3-astra", modalities: [.text, .image, .video, .audio])
         let prepared = try await ChatViewModel.prepareOutboundMediaAttachments([source], model: model, provider: login(.chatgptSiwc))
@@ -358,7 +388,11 @@ final class IOSAudioVideoAttachmentsTests: XCTestCase {
         XCTAssertTrue(frames.allSatisfy { $0.hasPrefix("data:image/jpeg;base64,/9j/") })
         XCTAssertGreaterThan(Set(frames).count, 1)
         XCTAssertEqual(parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.filter { $0.hasSuffix(" 秒") }.count, 6)
-        try assertWAV(parts.last)
+        XCTAssertTrue(parts.allSatisfy { $0 is UIMessagePart.Text || $0 is UIMessagePart.Image })
+        let header = try XCTUnwrap((parts.first as? UIMessagePart.Text)?.text)
+        XCTAssertTrue(header.contains("相册视频.mp4") && header.contains("不含声音"))
+        let codex = try await ChatViewModel.prepareOutboundMediaAttachments([source], model: model, provider: login(.codexOauth))
+        try assertWAV(codex[0].parts.last)
         XCTAssertTrue(source.parts.first is UIMessagePart.Video)
         let data = "data:video/mp4;base64," + (try Data(contentsOf: silent)).base64EncodedString()
         let silentSource = user(UIMessagePart.Video(url: data, mime: "video/mp4", metadata: nil))

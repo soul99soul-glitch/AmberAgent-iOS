@@ -26,7 +26,7 @@ import kotlin.test.assertTrue
 
 class OpenAIResponsesGenerationTest {
     @Test
-    fun onlyApiKeyUploadsVideoAndSiwcReportsRejectedAudio() = runBlocking {
+    fun onlyApiKeyUploadsVideoAndSiwcOmitsAudioAndExplainsCapabilityErrors() = runBlocking {
         val params = TextGenerationParams(model = Model(
             modelId = "gpt-6.3-astra", inputModalities = listOf(Modality.TEXT, Modality.AUDIO, Modality.VIDEO),
         ))
@@ -47,14 +47,19 @@ class OpenAIResponsesGenerationTest {
                 } else {
                     val body = Json.parseToJsonElement(raw).jsonObject
                     val content = body["input"]!!.jsonArray.last().jsonObject["content"]!!.jsonArray
-                    assertEquals("data:audio/wav;base64,UklGRg==", content.last().jsonObject["audio_url"]!!.jsonPrimitive.content)
+                    if (mode == OpenAIAuthMode.CHATGPT_SIWC) {
+                        assertTrue("input_audio" !in raw && "data:audio" !in raw)
+                        assertTrue(content.last().jsonObject["text"]!!.jsonPrimitive.content.contains("历史音频附件"))
+                    } else {
+                        assertEquals("data:audio/wav;base64,UklGRg==", content.last().jsonObject["audio_url"]!!.jsonPrimitive.content)
+                    }
                     if (mode == OpenAIAuthMode.API_KEY) {
                         assertEquals(Json.parseToJsonElement("""{"type":"input_video_reference","execution":"server","file_id":"file-test"}"""), content[1])
                         assertEquals(Json.parseToJsonElement("""[{"type":"video_read","execution":"server"}]"""), body["tools"])
                         respond("""{"status":"completed","output_text":"ok","output":[]}""")
                     } else {
                         assertTrue("video_read" !in raw && "input_video_reference" !in raw)
-                        respond("""{"error":{"message":"unsupported input_audio"}}""", HttpStatusCode.BadRequest)
+                        respond("""{"error":{"code":"subscription_sharing_unsupported_capability","param":"input","type":"invalid_request_error","message":"User subscription sharing supports text, image, and file input."}}""", HttpStatusCode.BadRequest)
                     }
                 }
             })
@@ -67,7 +72,9 @@ class OpenAIResponsesGenerationTest {
                     assertEquals(listOf("/v1/files", "/v1/responses"), paths)
                 } else {
                     val error = assertFailsWith<Exception> { provider.generateText(setting, listOf(input), params) }
-                    if (mode == OpenAIAuthMode.CHATGPT_SIWC) assertTrue(error.message.orEmpty().contains("拒绝了音频"))
+                    if (mode == OpenAIAuthMode.CHATGPT_SIWC) {
+                        assertEquals("ChatGPT 官方登录不支持这类输入，请移除相关附件或切换到 OpenAI API Key。", error.message)
+                    }
                     assertEquals(listOf("/v1/responses"), paths)
                 }
             } finally {
