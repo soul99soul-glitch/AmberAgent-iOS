@@ -7,6 +7,7 @@ struct DesktopCatalogModel: Codable, Equatable, Identifiable, Sendable {
     var contextWindowTokens: Int?
     var maxOutputTokens: Int? = nil
     var supportsVision: Bool?
+    var inputModalities: [String]? = nil
     var metadataLabel: String? = nil
     var supportedReasoningLevels: [String]? = nil
     var id: String { modelID }
@@ -98,6 +99,7 @@ enum DesktopModelCatalogMerge {
                 contextWindowTokens: item.contextWindowTokens,
                 maxOutputTokens: item.maxOutputTokens,
                 supportsVision: item.supportsVision,
+                inputModalities: DesktopInputModality.parse(item.inputModalities),
                 supportedReasoningLevels: DesktopThinkingPolicy.parseDeclaredLevels(item.supportedReasoningLevels)
             )
         }

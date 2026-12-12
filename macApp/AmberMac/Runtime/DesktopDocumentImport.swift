@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Foundation
 import ImageIO
 import PDFKit
@@ -6,7 +7,7 @@ import UniformTypeIdentifiers
 import zlib
 
 struct DesktopImportedDocument: Identifiable, Equatable, Sendable {
-    enum Kind: String, Codable, Sendable { case text, pdf, document, presentation, image, file }
+    enum Kind: String, Codable, Sendable { case text, pdf, document, presentation, image, video, audio, file }
     struct Image: Equatable, Sendable {
         let dataURL: String
         let thumbnailData: Data
@@ -25,6 +26,9 @@ struct DesktopImportedDocument: Identifiable, Equatable, Sendable {
     let note: String?
     let mimeType: String
     let preservedFileURL: URL?
+    let durationSeconds: Double?
+    let thumbnailURL: URL?
+    let mediaThumbnailData: Data?
 
     init(
         id: UUID,
@@ -37,7 +41,10 @@ struct DesktopImportedDocument: Identifiable, Equatable, Sendable {
         pageCount: Int?,
         note: String?,
         mimeType: String? = nil,
-        preservedFileURL: URL? = nil
+        preservedFileURL: URL? = nil,
+        durationSeconds: Double? = nil,
+        thumbnailURL: URL? = nil,
+        mediaThumbnailData: Data? = nil
     ) {
         self.id = id
         self.name = name
@@ -56,13 +63,20 @@ struct DesktopImportedDocument: Identifiable, Equatable, Sendable {
             self.mimeType = DesktopDocumentImport.resolveMimeType(name: name, kind: kind)
         }
         self.preservedFileURL = preservedFileURL ?? sourceURL
+        self.durationSeconds = durationSeconds
+        self.thumbnailURL = thumbnailURL
+        self.mediaThumbnailData = mediaThumbnailData
     }
 }
 
 enum DesktopDocumentImport {
     static let maximumFileBytes = 32 * 1_024 * 1_024
+    static let maximumInlineMediaBytes = 15 * 1_024 * 1_024
 
     static func read(_ url: URL) async throws -> DesktopImportedDocument {
+        if let media = detectMediaKind(name: url.lastPathComponent, remoteType: nil) {
+            return try await readMediaFile(url, kind: media.kind, mimeType: media.mimeType)
+        }
         let task = Task.detached(priority: .userInitiated) { try readSynchronously(url) }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
@@ -84,10 +98,190 @@ enum DesktopDocumentImport {
     }
 
     static func readAttachment(_ data: Data, name: String, mimeType: String) async throws -> DesktopImportedDocument {
+        if let media = detectMediaKind(name: name, remoteType: UTType(mimeType: mimeType), explicitMime: mimeType) {
+            return try await readMediaData(data, name: name, kind: media.kind, mimeType: media.mimeType)
+        }
         let task = Task.detached(priority: .userInitiated) {
             try readContents(data, name: name, sourceURL: nil, remoteType: UTType(mimeType: mimeType))
         }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    static func detectMediaKind(
+        name: String,
+        remoteType: UTType?,
+        explicitMime: String? = nil
+    ) -> (kind: DesktopImportedDocument.Kind, mimeType: String)? {
+        if let explicit = explicitMime?.split(separator: ";").first.map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if explicit.hasPrefix("video/") { return (.video, explicit) }
+            if explicit.hasPrefix("audio/") { return (.audio, explicit) }
+        }
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "mp4", "m4v": return (.video, "video/mp4")
+        case "mov": return (.video, "video/quicktime")
+        case "webm": return (.video, "video/webm")
+        case "mpeg", "mpg": return (.video, "video/mpeg")
+        case "3gp", "3gpp": return (.video, "video/3gpp")
+        case "mp3": return (.audio, "audio/mpeg")
+        case "wav", "wave": return (.audio, "audio/wav")
+        case "m4a": return (.audio, "audio/mp4")
+        case "aac": return (.audio, "audio/aac")
+        case "ogg", "oga", "opus": return (.audio, "audio/ogg")
+        case "flac": return (.audio, "audio/flac")
+        case "weba": return (.audio, "audio/webm")
+        default: break
+        }
+        let inferred = UTType(filenameExtension: ext) ?? remoteType
+        if let inferred {
+            if inferred.conforms(to: .movie) || inferred.conforms(to: .video) {
+                return (.video, inferred.preferredMIMEType ?? "video/mp4")
+            }
+            if inferred.conforms(to: .audio) {
+                return (.audio, inferred.preferredMIMEType ?? "audio/mpeg")
+            }
+        }
+        return nil
+    }
+
+    private static func readMediaFile(
+        _ url: URL,
+        kind: DesktopImportedDocument.Kind,
+        mimeType: String
+    ) async throws -> DesktopImportedDocument {
+        let copied = try await Task.detached(priority: .userInitiated) { () throws -> (url: URL, size: Int) in
+            try Task.checkCancellation()
+            let granted = url.startAccessingSecurityScopedResource()
+            defer { if granted { url.stopAccessingSecurityScopedResource() } }
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true else { throw failure("请选择普通文件。") }
+            if let size = values.fileSize, size > maximumInlineMediaBytes {
+                let mb = String(format: "%.1f", Double(size) / (1024.0 * 1024.0))
+                throw failure("附件大小超过 15 MB 上限（当前 \(mb) MB），请压缩后再发送。")
+            }
+            guard let target = copyOriginalFile(from: url, name: url.lastPathComponent) else {
+                throw failure("无法保存所选媒体文件。")
+            }
+            let attrs = try FileManager.default.attributesOfItem(atPath: target.path)
+            let finalSize = (attrs[.size] as? NSNumber)?.intValue ?? (values.fileSize ?? 0)
+            if finalSize > maximumInlineMediaBytes {
+                try? FileManager.default.removeItem(at: target)
+                let mb = String(format: "%.1f", Double(finalSize) / (1024.0 * 1024.0))
+                throw failure("附件大小超过 15 MB 上限（当前 \(mb) MB），请压缩后再发送。")
+            }
+            guard finalSize > 0 else {
+                try? FileManager.default.removeItem(at: target)
+                throw failure("媒体文件内容为空。")
+            }
+            return (target, finalSize)
+        }.value
+        return await buildImportedMediaDocument(
+            name: url.lastPathComponent,
+            sourceURL: url,
+            preservedURL: copied.url,
+            kind: kind,
+            mimeType: mimeType,
+            byteCount: copied.size
+        )
+    }
+
+    private static func readMediaData(
+        _ data: Data,
+        name: String,
+        kind: DesktopImportedDocument.Kind,
+        mimeType: String
+    ) async throws -> DesktopImportedDocument {
+        guard data.count <= maximumInlineMediaBytes else {
+            let mb = String(format: "%.1f", Double(data.count) / (1024.0 * 1024.0))
+            throw failure("附件大小超过 15 MB 上限（当前 \(mb) MB），请压缩后再发送。")
+        }
+        guard !data.isEmpty else { throw failure("媒体文件内容为空。") }
+        guard let preserved = persistOriginalFile(data: data, name: name) else {
+            throw failure("无法保存媒体附件。")
+        }
+        return await buildImportedMediaDocument(
+            name: name,
+            sourceURL: nil,
+            preservedURL: preserved,
+            kind: kind,
+            mimeType: mimeType,
+            byteCount: data.count
+        )
+    }
+
+    private static func buildImportedMediaDocument(
+        name: String,
+        sourceURL: URL?,
+        preservedURL: URL,
+        kind: DesktopImportedDocument.Kind,
+        mimeType: String,
+        byteCount: Int
+    ) async -> DesktopImportedDocument {
+        let asset = AVURLAsset(url: preservedURL)
+        var durationSeconds: Double?
+        if let duration = try? await asset.load(.duration) {
+            let secs = CMTimeGetSeconds(duration)
+            if secs.isFinite && secs > 0 { durationSeconds = secs }
+        }
+        var thumbURL: URL?
+        var thumbData: Data?
+        if kind == .video {
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 480, height: 480)
+            if let cgImage = try? await withCheckedThrowingContinuation({ (cont: CheckedContinuation<CGImage, Error>) in
+                generator.generateCGImageAsynchronously(for: .zero) { image, _, error in
+                    if let image { cont.resume(returning: image) }
+                    else { cont.resume(throwing: error ?? URLError(.cannotDecodeContentData)) }
+                }
+            }) {
+                let rep = NSBitmapImageRep(cgImage: cgImage)
+                if let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72]) {
+                    let target = preservedURL.deletingPathExtension().appendingPathExtension("thumb.jpg")
+                    try? jpeg.write(to: target, options: .atomic)
+                    thumbURL = target
+                    thumbData = jpeg
+                }
+            }
+        }
+        return DesktopImportedDocument(
+            id: UUID(),
+            name: name,
+            sourceURL: sourceURL,
+            kind: kind,
+            byteCount: byteCount,
+            text: "",
+            image: nil,
+            pageCount: nil,
+            note: nil,
+            mimeType: mimeType,
+            preservedFileURL: preservedURL,
+            durationSeconds: durationSeconds,
+            thumbnailURL: thumbURL,
+            mediaThumbnailData: thumbData
+        )
+    }
+
+    private static func copyOriginalFile(from source: URL, name: String) -> URL? {
+        let sanitized = name
+            .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            .last
+            .map(String.init)
+            .flatMap { $0 == "." || $0 == ".." || $0.isEmpty ? nil : $0 } ?? "attachment"
+        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = baseDir
+            .appendingPathComponent("AmberMacAttachments", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let target = dir.appendingPathComponent(sanitized)
+            try FileManager.default.copyItem(at: source, to: target)
+            return target
+        } catch {
+            return nil
+        }
     }
 
     private static func readSynchronously(_ url: URL) throws -> DesktopImportedDocument {
@@ -225,6 +419,18 @@ enum DesktopDocumentImport {
         case "jpg", "jpeg": return "image/jpeg"
         case "webp": return "image/webp"
         case "gif": return "image/gif"
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "webm": return "video/webm"
+        case "mpeg", "mpg": return "video/mpeg"
+        case "3gp", "3gpp": return "video/3gpp"
+        case "mp3": return "audio/mpeg"
+        case "wav", "wave": return "audio/wav"
+        case "m4a": return "audio/mp4"
+        case "aac": return "audio/aac"
+        case "ogg", "oga", "opus": return "audio/ogg"
+        case "flac": return "audio/flac"
+        case "weba": return "audio/webm"
         case "txt", "md", "markdown": return "text/plain"
         case "json": return "application/json"
         case "csv": return "text/csv"

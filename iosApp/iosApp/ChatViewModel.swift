@@ -147,6 +147,7 @@ final class ChatViewModel {
     var isAttachingSelectedFile: Bool = false
     var pendingSelectedFilePreview: SelectedDocumentReadResult?
     var pendingImages: [PendingChatImage] = []
+    var pendingMedia: [PendingChatMedia] = []
     var isRecognizingImages = false
     var selectedFileContextError: String?
     var reasoningLevel: ReasoningLevel = .off
@@ -229,7 +230,7 @@ final class ChatViewModel {
     func requestCompletionVerification() {
         let prompt = IOSJevCompletionCheckService.verificationPrompt
         let draft = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard draft.isEmpty, pendingImages.isEmpty, pendingSelectedFilePreview == nil else {
+        guard draft.isEmpty, pendingImages.isEmpty, pendingMedia.isEmpty, pendingSelectedFilePreview == nil else {
             if !draft.contains(prompt) { inputText = draft.isEmpty ? prompt : draft + "\n" + prompt }
             return
         }
@@ -526,6 +527,9 @@ final class ChatViewModel {
 
     private var occupancyExtraWeightedChars: Int {
         var extra = pendingImages.count * 4_500
+        for item in pendingMedia {
+            extra += item.estimatedTokens * 4
+        }
         if let file = pendingSelectedFilePreview {
             extra += max(Int(file.characterCount), file.preview.count)
         }
@@ -798,7 +802,7 @@ final class ChatViewModel {
 
     /// The settings entry must not discard a composer draft or queue a blocked navigation.
     func prepareForThemeGeneration() -> String? {
-        guard inputText.isEmpty, pendingImages.isEmpty, pendingSelectedFilePreview == nil,
+        guard inputText.isEmpty, pendingImages.isEmpty, pendingMedia.isEmpty, pendingSelectedFilePreview == nil,
               !isAttachingSelectedFile, !isRecognizingImages else {
             return "聊天中还有未发送的文字或附件，请先发送或清空草稿，再生成主题。"
         }
@@ -1038,7 +1042,7 @@ final class ChatViewModel {
     /// One derived contract shared by the composer and the send action.
     func composerSendBlockReason(for text: String) -> ChatComposerSendBlockReason? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !pendingImages.isEmpty || pendingSelectedFilePreview != nil else {
+        guard !trimmed.isEmpty || !pendingImages.isEmpty || !pendingMedia.isEmpty || pendingSelectedFilePreview != nil else {
             return .emptyInput
         }
         // P1-e: 编排子线程只读（存在 thread_edge 即拦截，含生成中/已取消/已完成；

@@ -142,6 +142,7 @@ enum ChatTaskMessageSegment: Identifiable {
     case groupedTools(id: String, mediaBearingTools: [UIMessagePart.Tool])
     case imageGallery(id: String, startIndex: Int, images: [UIMessagePart.Image])
     case video(id: String, partIndex: Int, part: UIMessagePart.Video)
+    case audio(id: String, partIndex: Int, part: UIMessagePart.Audio)
     case miniApp(id: String, partIndex: Int, part: UIMessagePart.MiniApp)
 
     var id: String {
@@ -151,6 +152,7 @@ enum ChatTaskMessageSegment: Identifiable {
         case .groupedTools(let id, _): return id
         case .imageGallery(let id, _, _): return id
         case .video(let id, _, _): return id
+        case .audio(let id, _, _): return id
         case .miniApp(let id, _, _): return id
         }
     }
@@ -312,6 +314,12 @@ enum ChatTaskStreamGrouping {
 
             if let video = part as? UIMessagePart.Video {
                 result.append(.video(id: "\(messageID):video:\(index)", partIndex: index, part: video))
+                index += 1
+                continue
+            }
+
+            if let audio = part as? UIMessagePart.Audio {
+                result.append(.audio(id: "\(messageID):audio:\(index)", partIndex: index, part: audio))
                 index += 1
                 continue
             }

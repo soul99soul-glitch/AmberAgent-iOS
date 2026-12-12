@@ -130,6 +130,8 @@ import CryptoKit
         let provider = try bridge.configurationWithAuth(kind: configuration.kind.rawValue, id: configuration.id.uuidString,
             name: configuration.name, baseUrl: baseURL, apiKey: apiKey, authMode: configuration.authMode.rawValue)
         var input = try bridge.agentRequestHistory(messages: bridge.messages(json: DesktopJSON.encode(messages)))
+        let rawParams = try bridge.paramsFromJSON(json: DesktopJSON.encode(model))
+        input = try DesktopMediaRequestPreparation.prepareForOutbound(input, model: rawParams.model, provider: provider)
         // Scheduled runs carry their own policy; they never see the tools that create or edit tasks.
         let scheduling = scheduler != nil && context.approvalPolicy == nil
         var declarations = DesktopToolRegistry.agentDeclarations(

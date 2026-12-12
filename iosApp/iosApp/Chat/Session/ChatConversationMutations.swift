@@ -51,6 +51,7 @@ extension ChatViewModel {
             return false
         }
         let hasImages = !pendingImages.isEmpty
+        let hasMedia = !pendingMedia.isEmpty
         if let blockReason = composerSendBlockReason(for: text) {
             if case .configuration(let issue) = blockReason {
                 configurationError = issue.message
@@ -63,22 +64,26 @@ extension ChatViewModel {
                 configurationError = "所选任务已结束，请重新选择任务或发送为新需求。"
                 return false
             }
+            if hasMedia {
+                selectedFileContextError = "生成进行中暂不支持中途插话附带音视频，请等本轮完成后发送。"
+                return false
+            }
             if hasImages, pendingImages.count > Self.maxImagesPerMessage {
                 selectedFileContextError = "一次最多发送 \(Self.maxImagesPerMessage) 张图片"
                 return false
             }
             return sendLiveInterjection(text: prompt)
         }
-        // 空闲发送：按模型视觉能力判断（对齐安卓 ImageAttachmentValidator）：
-        // ready→直接发；fallback→先用视觉模型识别成文字再发；blocked→拦下提示，绝不静默丢弃。
-        if hasImages {
+        // 空闲发送：双层能力+协议门控 & 混合附件 AND 校验（合同 §2.2）：
+        // ready→直接发；fallback→图片走视觉模型兜底（音视频已通过校验）；blocked→整条拦截、保留草稿与全部附件。
+        if hasImages || hasMedia {
             switch imageAttachmentState {
             case .blocked(let reason):
                 selectedFileContextError = reason
                 return false
             case .fallback:
                 configurationError = nil
-                startVisionFallbackAndSend(text: prompt, images: pendingImages, metadata: metadata)
+                startVisionFallbackAndSend(text: prompt, images: pendingImages, media: pendingMedia, metadata: metadata)
                 return true
             case .ready, .none:
                 break
@@ -88,6 +93,7 @@ extension ChatViewModel {
         sendUserMessage(
             text: prompt,
             images: pendingImages,
+            media: pendingMedia,
             metadata: metadata,
             startsGenerationAfterInsertion: startsGenerationAfterInsertion
         )
@@ -1897,6 +1903,7 @@ extension ChatViewModel {
         guard !hasActiveChatGeneration,
               inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               pendingImages.isEmpty,
+              pendingMedia.isEmpty,
               pendingSelectedFilePreview == nil,
               !isAttachingSelectedFile,
               !isRecognizingImages,
@@ -1941,6 +1948,7 @@ extension ChatViewModel {
               !hasActiveChatGeneration,
               inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               pendingImages.isEmpty,
+              pendingMedia.isEmpty,
               pendingSelectedFilePreview == nil,
               !isAttachingSelectedFile,
               !isRecognizingImages,
@@ -1995,6 +2003,7 @@ extension ChatViewModel {
     func appendUserMessage(
         text: String,
         images: [PendingChatImage],
+        media: [PendingChatMedia] = [],
         metadata: [String: Kotlinx_serialization_jsonJsonElement]? = nil,
         consumesComposer: Bool = true,
         persistsImmediately: Bool = true
@@ -2007,8 +2016,9 @@ extension ChatViewModel {
         let nowMillis = Int64(Date().timeIntervalSince1970 * 1_000.0)
         _ = sealActiveEpisodeIfNeeded(trigger: .userSend, incomingMillis: nowMillis)
         let prompt = Self.promptText(userText: text, selectedFilePreview: consumesComposer ? pendingSelectedFilePreview : nil)
-        let digest = chatInputDigest(for: prompt.isEmpty ? "[image]" : prompt)
-        let userMsg = makeUserMessage(prompt: prompt, images: images, metadata: metadata)
+        let digestFallback = media.first.map { $0.kind == .video ? "[video]" : "[audio]" } ?? "[image]"
+        let digest = chatInputDigest(for: prompt.isEmpty ? digestFallback : prompt)
+        let userMsg = makeUserMessage(prompt: prompt, images: images, media: media, metadata: metadata)
         let messageId = ChatMessageProjector.messageId(for: userMsg)
         recordEpisodeMessageTimestamp(userMsg, conversationId: currentConversationId, timestampMillis: nowMillis)
         pendingAssistantRegeneration = nil
@@ -2043,13 +2053,14 @@ extension ChatViewModel {
     private func sendUserMessage(
         text: String,
         images: [PendingChatImage],
+        media: [PendingChatMedia] = [],
         metadata: [String: Kotlinx_serialization_jsonJsonElement]? = nil,
         startsGenerationAfterInsertion: Bool = false,
         consumesComposer: Bool = true
     ) {
         guard startsGenerationAfterInsertion, autoGenerateResponses else {
             let (digest, conversationId, messageId) = appendUserMessage(
-                text: text, images: images, metadata: metadata, consumesComposer: consumesComposer
+                text: text, images: images, media: media, metadata: metadata, consumesComposer: consumesComposer
             )
             guard autoGenerateResponses else { return }
             generateResponse(
@@ -2063,7 +2074,7 @@ extension ChatViewModel {
         }
         let token = UUID()
         let (digest, conversationId, messageId) = appendUserMessage(
-            text: text, images: images, metadata: metadata, consumesComposer: consumesComposer
+            text: text, images: images, media: media, metadata: metadata, consumesComposer: consumesComposer
         )
         deferredGenerationStart = DeferredGenerationStart(
             token: token,

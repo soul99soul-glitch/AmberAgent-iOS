@@ -41,6 +41,7 @@ import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageAnnotation
 import app.amber.ai.ui.UIMessageChoice
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.historicalPlaceholderText
 import io.ktor.client.HttpClient
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.get
@@ -89,6 +90,7 @@ import kotlin.uuid.Uuid
 /// Responses API 的 `incomplete_details.reason`:输出写满了调用方设定的上限。
 /// 这是正常终态而非失败,见 `throwIfResponsesTerminalFailure`。
 private const val RESPONSES_OUTPUT_CAP_REASON = "max_output_tokens"
+private val OFFICIAL_OPENAI_AUDIO_FORMATS = setOf("wav", "mp3")
 
 /**
  * OpenCode Go/Zen and Meta serve `muse-spark*` only on `/v1/responses`.
@@ -455,6 +457,8 @@ class OpenAIKmpProvider internal constructor(
                 transcript = transcript,
                 capabilities = capabilities,
                 toolPlan = toolPlan,
+                model = params.model,
+                isOfficialOpenAI = host == "api.openai.com",
                 isMiMo = isMiMo,
                 echoEmptyToolReasoning = providerSetting.brand == OpenAIBrand.DEEPSEEK || host.endsWith("deepseek.com"),
             ),
@@ -519,6 +523,8 @@ class OpenAIKmpProvider internal constructor(
         transcript: PromptTranscriptView,
         capabilities: PromptTranscriptCapabilities,
         toolPlan: PromptToolPlan,
+        model: Model,
+        isOfficialOpenAI: Boolean = false,
         isMiMo: Boolean = false,
         echoEmptyToolReasoning: Boolean = false,
     ): JsonArray = buildJsonArray {
@@ -553,7 +559,7 @@ class OpenAIKmpProvider internal constructor(
                     })
                 }
                 if (message.role != MessageRole.SYSTEM || message.toText().isNotEmpty() || event == null) {
-                    addNonAssistantMessage(message)
+                    addNonAssistantMessage(message, model = model, isOfficialOpenAI = isOfficialOpenAI)
                 }
             }
         }
@@ -718,26 +724,77 @@ class OpenAIKmpProvider internal constructor(
         }
     }
 
-    private fun JsonArrayBuilder.addNonAssistantMessage(message: UIMessage) {
+    private fun JsonArrayBuilder.addNonAssistantMessage(
+        message: UIMessage,
+        model: Model,
+        isOfficialOpenAI: Boolean,
+    ) {
         add(buildJsonObject {
             put("role", message.role.name.lowercase())
             val texts = message.parts.filterIsInstance<UIMessagePart.Text>()
-            // Images: the iOS composer encodes each attachment as a `data:` URL
-            // (or passes an http(s) URL); OpenAI accepts both directly.
-            val images = message.parts.filterIsInstance<UIMessagePart.Image>()
-                .mapNotNull { it.imageUrlBlock() }
-            when {
-                message.role == MessageRole.SYSTEM && texts.isNotEmpty() ->
-                    put("content", texts.joinToString("\n\n") { it.text })
-                images.isNotEmpty() -> putJsonArray("content") {
-                    texts.forEach { add(buildJsonObject { put("type", "text"); put("text", it.text) }) }
-                    images.forEach { add(it) }
+            if (message.role == MessageRole.SYSTEM && texts.isNotEmpty()) {
+                put("content", texts.joinToString("\n\n") { it.text })
+                return@buildJsonObject
+            }
+
+            val allowAudio = Modality.AUDIO in model.inputModalities
+            val allowVideo = !isOfficialOpenAI && Modality.VIDEO in model.inputModalities
+            val hasMediaParts = message.parts.any {
+                it is UIMessagePart.Image || it is UIMessagePart.Video || it is UIMessagePart.Audio
+            }
+            if (!hasMediaParts) {
+                when {
+                    texts.size == 1 -> put("content", texts.first().text)
+                    texts.isEmpty() -> put("content", "")
+                    else -> putJsonArray("content") {
+                        texts.forEach { add(buildJsonObject { put("type", "text"); put("text", it.text) }) }
+                    }
                 }
-                texts.size == 1 -> put("content", texts.first().text)
-                texts.isEmpty() -> put("content", "")
-                else -> putJsonArray("content") {
-                    texts.forEach { add(buildJsonObject { put("type", "text"); put("text", it.text) }) }
+                return@buildJsonObject
+            }
+
+            val blocks = buildList<JsonObject> {
+                for (part in message.parts) {
+                    when (part) {
+                        is UIMessagePart.Text -> add(buildJsonObject {
+                            put("type", "text")
+                            put("text", part.text)
+                        })
+
+                        is UIMessagePart.Image -> part.imageUrlBlock()?.let(::add)
+
+                        is UIMessagePart.Audio -> {
+                            val block = if (allowAudio) part.inputAudioBlock(isOfficialOpenAI) else null
+                            if (block != null) {
+                                add(block)
+                            } else {
+                                add(buildJsonObject {
+                                    put("type", "text")
+                                    put("text", part.historicalPlaceholderText())
+                                })
+                            }
+                        }
+
+                        is UIMessagePart.Video -> {
+                            val block = if (allowVideo) part.videoUrlBlock() else null
+                            if (block != null) {
+                                add(block)
+                            } else {
+                                add(buildJsonObject {
+                                    put("type", "text")
+                                    put("text", part.historicalPlaceholderText())
+                                })
+                            }
+                        }
+
+                        else -> Unit
+                    }
                 }
+            }
+            if (blocks.isEmpty()) {
+                put("content", "")
+            } else {
+                putJsonArray("content") { blocks.forEach { add(it) } }
             }
         })
     }
@@ -748,6 +805,62 @@ class OpenAIKmpProvider internal constructor(
         return buildJsonObject {
             put("type", "image_url")
             put("image_url", buildJsonObject { put("url", url) })
+        }
+    }
+
+    /** OpenAI-compatible video_url block from a `data:` base64 URL or an http(s) URL; null otherwise. */
+    private fun UIMessagePart.Video.videoUrlBlock(): JsonObject? {
+        if (!(url.startsWith("data:") || url.startsWith("http://") || url.startsWith("https://"))) return null
+        return buildJsonObject {
+            put("type", "video_url")
+            put("video_url", buildJsonObject { put("url", url) })
+        }
+    }
+
+    /**
+     * OpenAI Chat Completions `input_audio` block.
+     * Official `api.openai.com` accepts only `"wav"` and `"mp3"`; third-party gateways accept normalized extensions.
+     * `data` MUST be raw base64 without any `data:...;base64,` prefix.
+     */
+    private fun UIMessagePart.Audio.inputAudioBlock(isOfficialOpenAI: Boolean): JsonObject? {
+        if (!url.startsWith("data:")) return null
+        val marker = ";base64,"
+        val markerIdx = url.indexOf(marker)
+        if (markerIdx < 0) return null
+        val rawBase64 = url.substring(markerIdx + marker.length).trim()
+        if (rawBase64.isEmpty()) return null
+        val headerMime = url.substring("data:".length, markerIdx).substringBefore(';').trim()
+        val format = normalizeOpenAIAudioFormat(headerMime.ifBlank { mime }, fileName)
+        if (isOfficialOpenAI && format !in OFFICIAL_OPENAI_AUDIO_FORMATS) return null
+        return buildJsonObject {
+            put("type", "input_audio")
+            put("input_audio", buildJsonObject {
+                put("data", rawBase64)
+                put("format", format)
+            })
+        }
+    }
+
+    private fun normalizeOpenAIAudioFormat(mimeType: String, fileName: String): String {
+        val cleanMime = mimeType.substringBefore(';').trim().lowercase()
+        when (cleanMime) {
+            "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave" -> return "wav"
+            "audio/mpeg", "audio/mp3" -> return "mp3"
+            "audio/mp4", "audio/x-m4a", "audio/m4a" -> return "m4a"
+            "audio/aac", "audio/x-aac" -> return "aac"
+            "audio/ogg", "audio/opus", "audio/vorbis" -> return "ogg"
+            "audio/flac", "audio/x-flac" -> return "flac"
+            "audio/webm" -> return "webm"
+        }
+        return when (fileName.substringAfterLast('.', "").trim().lowercase()) {
+            "wav", "wave" -> "wav"
+            "mp3" -> "mp3"
+            "m4a", "mp4" -> "m4a"
+            "aac" -> "aac"
+            "ogg", "oga", "opus" -> "ogg"
+            "flac" -> "flac"
+            "webm", "weba" -> "webm"
+            else -> "mp3"
         }
     }
 
@@ -1500,8 +1613,13 @@ class OpenAIKmpProvider internal constructor(
     }
 
     private fun JsonArrayBuilder.addResponsesUserItems(message: UIMessage) {
-        val contentParts = message.parts.filter {
-            it is UIMessagePart.Text || it is UIMessagePart.Image
+        val contentParts = message.parts.mapNotNull { part ->
+            when (part) {
+                is UIMessagePart.Text, is UIMessagePart.Image -> part
+                is UIMessagePart.Video -> UIMessagePart.Text(part.historicalPlaceholderText())
+                is UIMessagePart.Audio -> UIMessagePart.Text(part.historicalPlaceholderText())
+                else -> null
+            }
         }
         if (contentParts.isNotEmpty()) {
             addResponsesContentItem(message.role, contentParts)

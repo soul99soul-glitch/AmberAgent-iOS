@@ -665,11 +665,21 @@ struct DesktopSettingsView: View {
                 authMode: draft.authMode
             )) { Text($0.title).tag($0) }
         }
-        Picker("图片理解", selection: modelBinding(id, \.supportsVision, fallback: nil)) {
-            Text("自动识别能力").tag(nil as Bool?)
-            Text("支持图片").tag(Optional(true))
-            Text("仅文本").tag(Optional(false))
+        VStack(alignment: .leading, spacing: 6) {
+            Text("输入能力")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(DesktopTheme.inkSecondary)
+            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 6) {
+                ForEach(DesktopInputModality.allCases) { modality in
+                    Toggle(modality.title, isOn: modalityBinding(id: id, modality: modality))
+                        .toggleStyle(.checkbox)
+                }
+            }
+            Text("附件支持图片、视频和音频，按模型勾选的能力直传。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(DesktopTheme.inkTertiary)
         }
+        .padding(.vertical, 2)
         DisclosureGroup("自定义请求覆盖") {
             VStack(alignment: .leading, spacing: 8) {
                 Text("请求头 · JSON 字符串字典").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
@@ -994,6 +1004,27 @@ struct DesktopSettingsView: View {
         Binding(get: { draft.models.first(where: { $0.id == id })?[keyPath: path] ?? fallback }, set: { value in
             if let index = draft.models.firstIndex(where: { $0.id == id }) { draft.models[index][keyPath: path] = value }
         })
+    }
+
+    private func modalityBinding(id: UUID, modality: DesktopInputModality) -> Binding<Bool> {
+        Binding(
+            get: {
+                draft.models.first(where: { $0.id == id })?.effectiveInputModalities.contains(modality) ?? (modality == .text)
+            },
+            set: { enabled in
+                guard let index = draft.models.firstIndex(where: { $0.id == id }) else { return }
+                var current = draft.models[index].effectiveInputModalities
+                if enabled {
+                    current.insert(modality)
+                } else {
+                    current.remove(modality)
+                }
+                if current.isEmpty { current.insert(.text) }
+                let ordered = DesktopInputModality.allCases.filter { current.contains($0) }
+                draft.models[index].inputModalities = ordered
+                draft.models[index].supportsVision = current.contains(.image)
+            }
+        )
     }
     private func parameterBinding(_ id: UUID, _ path: WritableKeyPath<ModelParameters, String>) -> Binding<String> {
         Binding(get: { parameters[id]?[keyPath: path] ?? "" }, set: { value in

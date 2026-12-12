@@ -10,9 +10,30 @@ enum DesktopContextBudget {
     /// Headroom kept for the reply when the model has no explicit output cap.
     static let defaultOutputReserve = 8_192
     private static let minimumBudget = 1_024
-    // Match the media estimates used by the KMP DesktopMessage projection.
+    // Match the media estimates used by the KMP DesktopMessage projection (Contract §3.2).
     private static let imageTokens = 1_600
-    private static let audioVideoTokens = 1_125
+    private static let defaultVideoTokens = 2_400
+    private static let defaultAudioTokens = 1_125
+
+    static func estimatedVideoTokens(durationSeconds: Double?, fileSizeBytes: Int64?) -> Int {
+        if let durationSeconds, durationSeconds.isFinite, durationSeconds > 0 {
+            return min(max(Int(ceil(durationSeconds)) * 260, 1_200), 32_000)
+        }
+        if let fileSizeBytes, fileSizeBytes > 0 {
+            return min(max(max(2_400, Int(fileSizeBytes / 2_048)), 2_400), 32_000)
+        }
+        return defaultVideoTokens
+    }
+
+    static func estimatedAudioTokens(durationSeconds: Double?, fileSizeBytes: Int64?) -> Int {
+        if let durationSeconds, durationSeconds.isFinite, durationSeconds > 0 {
+            return min(max(Int(ceil(durationSeconds)) * 32, 400), 16_000)
+        }
+        if let fileSizeBytes, fileSizeBytes > 0 {
+            return min(max(max(1_125, Int(fileSizeBytes / 4_096)), 1_125), 16_000)
+        }
+        return defaultAudioTokens
+    }
 
     struct Fit: Equatable, Sendable {
         let messages: [DesktopMessage]
@@ -54,8 +75,16 @@ enum DesktopContextBudget {
                     structuredTextTokens += textTokens(value)
                 case "image":
                     extraMediaTokens += imageTokens
-                case "video", "audio":
-                    extraMediaTokens += audioVideoTokens
+                case "video":
+                    let meta = part["metadata"] as? [String: Any]
+                    let duration = (meta?["durationSeconds"] as? NSNumber)?.doubleValue
+                    let size = (meta?["fileSizeBytes"] as? NSNumber)?.int64Value
+                    extraMediaTokens += estimatedVideoTokens(durationSeconds: duration, fileSizeBytes: size)
+                case "audio":
+                    let meta = part["metadata"] as? [String: Any]
+                    let duration = (meta?["durationSeconds"] as? NSNumber)?.doubleValue
+                    let size = (meta?["fileSizeBytes"] as? NSNumber)?.int64Value
+                    extraMediaTokens += estimatedAudioTokens(durationSeconds: duration, fileSizeBytes: size)
                 case "file", "document":
                     extraMediaTokens += 256
                     if let text = part["text"] as? String, !text.isEmpty {
@@ -78,8 +107,16 @@ enum DesktopContextBudget {
                     structuredTextTokens += textTokens(part.text ?? "")
                 case .image:
                     extraMediaTokens += imageTokens
-                case .video, .audio:
-                    extraMediaTokens += audioVideoTokens
+                case .video:
+                    extraMediaTokens += estimatedVideoTokens(
+                        durationSeconds: part.video?.durationSeconds,
+                        fileSizeBytes: part.video?.fileSizeBytes
+                    )
+                case .audio:
+                    extraMediaTokens += estimatedAudioTokens(
+                        durationSeconds: part.audio?.durationSeconds,
+                        fileSizeBytes: part.audio?.fileSizeBytes
+                    )
                 case .tool:
                     if let tool = part.tool {
                         structuredTextTokens += textTokens(tool.input + tool.output)
@@ -89,7 +126,8 @@ enum DesktopContextBudget {
             return max(baseTextTokens, structuredTextTokens) + extraMediaTokens
         }
         extraMediaTokens = message.images.count * imageTokens
-            + (message.videos.count + message.audios.count) * audioVideoTokens
+            + message.videos.reduce(0) { $0 + estimatedVideoTokens(durationSeconds: $1.durationSeconds, fileSizeBytes: $1.fileSizeBytes) }
+            + message.audios.reduce(0) { $0 + estimatedAudioTokens(durationSeconds: $1.durationSeconds, fileSizeBytes: $1.fileSizeBytes) }
         return baseTextTokens + extraMediaTokens
     }
 

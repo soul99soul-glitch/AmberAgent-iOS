@@ -2,6 +2,7 @@ package desktop
 
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.estimateTokens
 
 // Approximate request size, using iOS's weighted-character rule and unknown-image budget.
 internal fun estimateDesktopMessageTokens(message: UIMessage): Int =
@@ -12,7 +13,8 @@ private fun estimatedPartChars(part: UIMessagePart): Int = when (part) {
     is UIMessagePart.Reasoning -> weightedTokenChars(part.reasoning)
     is UIMessagePart.Tool -> weightedTokenChars(part.input) + part.output.sumOf(::estimatedPartChars)
     is UIMessagePart.Image -> 1_600 * 4
-    is UIMessagePart.Audio, is UIMessagePart.Video -> 4_500
+    is UIMessagePart.Audio -> part.estimateTokens() * 4
+    is UIMessagePart.Video -> part.estimateTokens() * 4
     is UIMessagePart.Document -> part.fileName.length + 80
     is UIMessagePart.MiniApp -> weightedTokenChars(part.title) + weightedTokenChars(part.description) + 120
 }

@@ -834,25 +834,25 @@
         }
       }
     },
-    "当前附件仅支持图片；视频和音频仅记录模型能力。": {
+    "附件支持图片、视频和音频，按模型勾选的能力直传。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Attachments currently support images only; video and audio are recorded as model capabilities."
+            "value": "Attachments support images, video, and audio, sent directly according to the selected model capabilities."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前附件仅支持图片；视频和音频仅记录模型能力。"
+            "value": "附件支持图片、视频和音频，按模型勾选的能力直传。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "目前附件僅支援圖片；影片和音訊僅記錄模型能力。"
+            "value": "附件支援圖片、影片和音訊，依模型勾選的能力直傳。"
           }
         }
       }

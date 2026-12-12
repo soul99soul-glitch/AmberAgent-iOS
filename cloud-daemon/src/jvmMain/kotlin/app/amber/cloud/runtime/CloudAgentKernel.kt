@@ -3,6 +3,7 @@ package app.amber.cloud.runtime
 import app.amber.ai.core.MessageRole
 import app.amber.core.settings.PromptRendererVersion
 import app.amber.ai.core.Tool
+import app.amber.ai.provider.Modality
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
@@ -141,6 +142,9 @@ fun interface CloudModelClient {
     val supportsBoundedOutput: Boolean
         get() = false
 
+    val supportedMediaModalities: Set<Modality>
+        get() = setOf(Modality.IMAGE, Modality.AUDIO, Modality.VIDEO)
+
     suspend fun generateReplyBounded(
         messages: List<UIMessage>,
         tools: List<Tool>,
@@ -250,7 +254,11 @@ class CloudAgentKernel(
         soulRevisionProvider = { soulStore.currentRevision() },
         memoryRevProvider = { memoryStore.currentMemoryRev() },
     )
-    internal val dialogueAttachmentContent = DialogueAttachmentContent(gatewayState.relayStore, taskWorkspace)
+    internal val dialogueAttachmentContent = DialogueAttachmentContent(
+        relay = gatewayState.relayStore,
+        workspace = taskWorkspace,
+        supportedModalities = { modelClient.supportedMediaModalities },
+    )
     val deviceToolExecutor = DeviceToolInvokeExecutor(gatewayState = gatewayState, memoryStore = memoryStore, clockMs = clockMs)
     private val approvalHelper = ToolApprovalHelper(vault, gatewayState, conversationStorage)
     val orchestrationStore = CloudOrchestrationStore(dataDir).also { store ->

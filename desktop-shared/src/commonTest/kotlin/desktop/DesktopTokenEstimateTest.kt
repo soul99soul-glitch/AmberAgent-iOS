@@ -22,10 +22,44 @@ class DesktopTokenEstimateTest {
             parts = listOf(UIMessagePart.Image(canonicalInlineImageFixture())))))
         assertEquals(1_126, estimateDesktopMessageTokens(UIMessage(role = MessageRole.USER,
             parts = listOf(UIMessagePart.Audio("file:///audio.m4a")))))
-        assertEquals(1_126, estimateDesktopMessageTokens(UIMessage(role = MessageRole.USER,
+        assertEquals(2_401, estimateDesktopMessageTokens(UIMessage(role = MessageRole.USER,
             parts = listOf(UIMessagePart.Video("file:///video.mp4")))))
         assertEquals(22, estimateDesktopMessageTokens(UIMessage(role = MessageRole.USER,
             parts = listOf(UIMessagePart.Document("file:///doc.txt", "doc.txt")))))
+    }
+
+    @Test
+    fun audioAndVideoUseDurationAndFileSizeFormulas() {
+        val videoByDuration = UIMessage(role = MessageRole.USER, parts = listOf(
+            UIMessagePart.Video(
+                url = "file:///clip.mp4",
+                mime = "video/mp4",
+                metadata = app.amber.ai.ui.mediaAttachmentMetadata(durationSeconds = 18.2),
+            ),
+        ))
+        // ceil(18.2) * 260 = 19 * 260 = 4940 tokens; + role.name.length(4)/4 = 4941
+        assertEquals(4_941, estimateDesktopMessageTokens(videoByDuration))
+
+        val audioByDuration = UIMessage(role = MessageRole.USER, parts = listOf(
+            UIMessagePart.Audio(
+                url = "file:///voice.m4a",
+                fileName = "voice.m4a",
+                mime = "audio/mp4",
+                metadata = app.amber.ai.ui.mediaAttachmentMetadata(durationSeconds = 60.0),
+            ),
+        ))
+        // ceil(60) * 32 = 1920 tokens; + 1 = 1921
+        assertEquals(1_921, estimateDesktopMessageTokens(audioByDuration))
+
+        val videoByBytes = UIMessage(role = MessageRole.USER, parts = listOf(
+            UIMessagePart.Video(
+                url = "file:///big.mp4",
+                mime = "video/mp4",
+                metadata = app.amber.ai.ui.mediaAttachmentMetadata(fileSizeBytes = 10L * 1024 * 1024),
+            ),
+        ))
+        // 10_485_760 / 2048 = 5120 tokens; + 1 = 5121
+        assertEquals(5_121, estimateDesktopMessageTokens(videoByBytes))
     }
 
     @Test

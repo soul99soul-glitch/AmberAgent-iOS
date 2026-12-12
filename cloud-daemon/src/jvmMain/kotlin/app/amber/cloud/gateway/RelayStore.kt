@@ -303,7 +303,7 @@ class RelayStore(
         const val DEFAULT_TTL_SECONDS: Int = 900
         const val MAX_TTL_SECONDS: Int = 3600
 
-        val ALLOWED_KINDS = setOf("clipboard", "image", "file", "video")
+        val ALLOWED_KINDS = setOf("clipboard", "image", "file", "video", "audio")
         private val MIME_TYPE = Regex("[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+")
 
         internal fun isValidMimeType(value: String): Boolean =

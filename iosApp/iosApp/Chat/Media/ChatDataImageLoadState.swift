@@ -20,6 +20,18 @@ enum IOSConversationBlobResolver {
         "gif": "image/gif",
         "webp": "image/webp",
         "heic": "image/heic",
+        "mp4": "video/mp4",
+        "mov": "video/quicktime",
+        "webm": "video/webm",
+        "mpeg": "video/mpeg",
+        "3gp": "video/3gpp",
+        "mp3": "audio/mpeg",
+        "wav": "audio/wav",
+        "aac": "audio/aac",
+        "m4a": "audio/mp4",
+        "ogg": "audio/ogg",
+        "flac": "audio/flac",
+        "weba": "audio/webm",
     ]
 
     private static let defaultBaseDirectory: URL = {
@@ -131,6 +143,12 @@ enum IOSConversationBlobResolver {
             if let image = part as? UIMessagePart.Image, isBlobURL(image.url) {
                 return true
             }
+            if let video = part as? UIMessagePart.Video, isBlobURL(video.url) {
+                return true
+            }
+            if let audio = part as? UIMessagePart.Audio, isBlobURL(audio.url) {
+                return true
+            }
             if let tool = part as? UIMessagePart.Tool, containsBlobURL(in: tool.output) {
                 return true
             }
@@ -185,6 +203,34 @@ enum IOSConversationBlobResolver {
                     url: ConversationBlobsKt.MISSING_BLOB_PLACEHOLDER_URL,
                     metadata: image.metadata
                 )
+            }
+            if let video = part as? UIMessagePart.Video, isBlobURL(video.url) {
+                let hydrated: String?
+                if let cached = cache[video.url] {
+                    hydrated = cached
+                } else {
+                    let resolved = hydrateBlobURLToDataURL(video.url)
+                    cache[video.url] = resolved
+                    hydrated = resolved
+                }
+                if let dataURL = hydrated {
+                    return video.withUrl(newUrl: dataURL)
+                }
+                return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: false), metadata: nil)
+            }
+            if let audio = part as? UIMessagePart.Audio, isBlobURL(audio.url) {
+                let hydrated: String?
+                if let cached = cache[audio.url] {
+                    hydrated = cached
+                } else {
+                    let resolved = hydrateBlobURLToDataURL(audio.url)
+                    cache[audio.url] = resolved
+                    hydrated = resolved
+                }
+                if let dataURL = hydrated {
+                    return audio.withUrl(newUrl: dataURL)
+                }
+                return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)
             }
             if let tool = part as? UIMessagePart.Tool, containsBlobURL(in: tool.output) {
                 let hydratedOutput = hydrateParts(tool.output, inToolOutput: true, cache: &cache)

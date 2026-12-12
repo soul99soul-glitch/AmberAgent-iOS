@@ -4,6 +4,8 @@ import app.amber.ai.core.MessageRole
 import app.amber.ai.core.Tool
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.estimateTokens
+import app.amber.ai.ui.historicalPlaceholderText
 import app.amber.cloud.config.CloudDaemonConfig
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.core.context.CompactPlan
@@ -78,8 +80,8 @@ class CloudContextManager(
         is UIMessagePart.Tool -> weightedChars(part.toolName) + weightedChars(part.input) +
             part.output.sumOf(::estimatePartChars)
         is UIMessagePart.Image -> max(1_600 * 4, inlinePayloadChars(part.url))
-        is UIMessagePart.Audio -> max(4_500, inlinePayloadChars(part.url))
-        is UIMessagePart.Video -> max(4_500, inlinePayloadChars(part.url))
+        is UIMessagePart.Audio -> part.estimateTokens() * 4
+        is UIMessagePart.Video -> part.estimateTokens() * 4
         is UIMessagePart.Document -> weightedChars(part.fileName) + 80 + inlinePayloadChars(part.url)
         is UIMessagePart.MiniApp -> weightedChars(part.title) + weightedChars(part.description) + 120
     }
@@ -343,7 +345,9 @@ class CloudContextManager(
         val checkpoint = if (includeCheckpoint) loadLatestCheckpoint(conversationId) else null
         val coveredIds = checkpoint?.compact?.sourceMessageIds?.toSet().orEmpty()
         val nonSystemHistory = historyMessages.filter { it.role != MessageRole.SYSTEM }
-        val uncoveredHistory = nonSystemHistory.filterNot { it.id.toString() in coveredIds }
+        val uncoveredHistory = downgradeOlderMediaParts(
+            nonSystemHistory.filterNot { it.id.toString() in coveredIds },
+        )
 
         val handoffMessage = checkpoint?.let { cp ->
             val handoffText = buildString {
@@ -529,6 +533,30 @@ class CloudContextManager(
      * and any immediately following `MessageRole.TOOL` result messages are never split
      * across budget trimming, and leading orphan `MessageRole.TOOL` messages are never emitted.
      */
+    /**
+     * Downgrades older turns' Video/Audio parts to lightweight text placeholders in the outbound
+     * request copy (retaining binary payloads only on the latest user turn and the previous 1 user turn).
+     * Never mutates persisted history.
+     */
+    private fun downgradeOlderMediaParts(messages: List<UIMessage>): List<UIMessage> {
+        val userIndices = messages.mapIndexedNotNull { idx, msg -> if (msg.role == MessageRole.USER) idx else null }
+        val preservedIndices = userIndices.takeLast(2).toSet()
+        return messages.mapIndexed { idx, msg ->
+            if (idx in preservedIndices) return@mapIndexed msg
+            val hasMedia = msg.parts.any { it is UIMessagePart.Video || it is UIMessagePart.Audio }
+            if (!hasMedia) return@mapIndexed msg
+            msg.copy(
+                parts = msg.parts.map { part ->
+                    when (part) {
+                        is UIMessagePart.Video -> UIMessagePart.Text(part.historicalPlaceholderText(earlier = true))
+                        is UIMessagePart.Audio -> UIMessagePart.Text(part.historicalPlaceholderText(earlier = true))
+                        else -> part
+                    }
+                },
+            )
+        }
+    }
+
     private fun groupAtomicHistoryUnits(messages: List<UIMessage>): List<List<UIMessage>> {
         val units = mutableListOf<List<UIMessage>>()
         var index = 0

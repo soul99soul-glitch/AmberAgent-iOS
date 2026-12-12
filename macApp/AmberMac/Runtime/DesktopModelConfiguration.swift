@@ -385,6 +385,29 @@ enum DesktopModelRouting {
     }
 }
 
+enum DesktopInputModality: String, Codable, CaseIterable, Identifiable, Sendable {
+    case text, image, video, audio
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .text: "文本"
+        case .image: "图片"
+        case .video: "视频"
+        case .audio: "音频"
+        }
+    }
+
+    static func parse(_ raw: [String]?) -> [DesktopInputModality]? {
+        guard let raw else { return nil }
+        let parsed = raw.compactMap { DesktopInputModality(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+        var ordered: [DesktopInputModality] = []
+        for item in parsed where !ordered.contains(item) { ordered.append(item) }
+        return ordered.isEmpty ? nil : ordered
+    }
+}
+
 struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
     var id = UUID()
     var modelID: String
@@ -397,11 +420,46 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
     var customHeaders: [String: String] = [:]
     var customBody: String?
     var supportsVision: Bool?
+    var inputModalities: [DesktopInputModality]? = nil
     var supportedReasoningLevels: [DesktopReasoningLevel]? = nil
 
     var displayName: String { name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? modelID : name }
     var isCustomRoutingGroup: Bool { DesktopModelRouting.isCustomRoutingGroup(modelID: modelID) }
     var isRoutingGroup: Bool { DesktopModelRouting.isRoutingGroup(modelID: modelID) }
+
+    /// Effective 4-modality input capability set (compatible with legacy `supportsVision` configs).
+    var effectiveInputModalities: Set<DesktopInputModality> {
+        if let inputModalities, !inputModalities.isEmpty {
+            return Set(inputModalities)
+        }
+        var set = Self.inferredDefaultModalities(for: modelID)
+        if let supportsVision {
+            if supportsVision { set.insert(.image) } else { set.remove(.image) }
+        }
+        return set
+    }
+
+    var supportsImageInput: Bool { effectiveInputModalities.contains(.image) }
+    var supportsVideoInput: Bool { effectiveInputModalities.contains(.video) }
+    var supportsAudioInput: Bool { effectiveInputModalities.contains(.audio) }
+
+    static func inferredDefaultModalities(for modelID: String) -> Set<DesktopInputModality> {
+        let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("gemini") {
+            return [.text, .image, .video, .audio]
+        }
+        if lower.contains("audio") || lower.contains("omni") {
+            return [.text, .image, .audio]
+        }
+        if lower.contains("qwen-vl") || lower.contains("qwen2.5-vl") || lower.contains("qwen3-vl") {
+            return [.text, .image, .video]
+        }
+        if lower.contains("claude") || lower.contains("gpt-4") || lower.contains("gpt-5") || lower.contains("gpt-6")
+            || lower.contains("o1") || lower.contains("o3") || lower.contains("o4") || lower.contains("grok") {
+            return [.text, .image]
+        }
+        return [.text]
+    }
 
     func validated(for kind: DesktopProviderKind) throws -> DesktopModelConfiguration {
         var value = self
@@ -438,7 +496,7 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
 extension DesktopModelConfiguration {
     private enum CodingKeys: String, CodingKey {
         case id, modelID, name, enabled, contextWindowTokens, temperature, maxOutputTokens, reasoning
-        case customHeaders, customBody, supportsVision, supportedReasoningLevels
+        case customHeaders, customBody, supportsVision, inputModalities, supportedReasoningLevels
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -453,6 +511,7 @@ extension DesktopModelConfiguration {
         customHeaders = try values.decodeIfPresent([String: String].self, forKey: .customHeaders) ?? [:]
         customBody = try values.decodeIfPresent(String.self, forKey: .customBody)
         supportsVision = try values.decodeIfPresent(Bool.self, forKey: .supportsVision)
+        inputModalities = try values.decodeIfPresent([DesktopInputModality].self, forKey: .inputModalities)
         supportedReasoningLevels = try values.decodeIfPresent([DesktopReasoningLevel].self, forKey: .supportedReasoningLevels)
     }
 }

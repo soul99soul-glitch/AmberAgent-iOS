@@ -113,12 +113,14 @@ extension ChatView {
                             .transition(browserTaskTransition)
                         }
 
-                        if !viewModel.pendingImages.isEmpty {
-                            ComposerPendingImageStrip(
-                                items: viewModel.pendingImages.map {
+                        if !viewModel.pendingImages.isEmpty || !viewModel.pendingMedia.isEmpty {
+                            ComposerPendingMediaStrip(
+                                images: viewModel.pendingImages.map {
                                     .init(id: $0.id, previewData: $0.previewData)
                                 },
-                                onRemove: { viewModel.removePendingImage($0) },
+                                media: viewModel.pendingMedia,
+                                onRemoveImage: { viewModel.removePendingImage($0) },
+                                onRemoveMedia: { viewModel.removePendingMedia($0) },
                                 status: chatImageAttachmentStatus
                             )
                         }
@@ -900,7 +902,7 @@ extension ChatView {
     private func sendEnabled(for text: String) -> Bool {
         if isCloudMainDialogueActive || isUnifiedMacDelegationTargeted {
             let hasContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                !viewModel.pendingImages.isEmpty || viewModel.pendingSelectedFilePreview != nil
+                !viewModel.pendingImages.isEmpty || !viewModel.pendingMedia.isEmpty || viewModel.pendingSelectedFilePreview != nil
             return hasContent && !viewModel.isAttachingSelectedFile && !composerState.isSubmittingCloudDialogue
         }
         _ = sharedSettings.revision
@@ -998,8 +1000,9 @@ extension ChatView {
             return
         }
         let pendingImages = viewModel.pendingImages
+        let pendingMedia = viewModel.pendingMedia
         let pendingFile = viewModel.pendingSelectedFilePreview
-        let hasAttachments = !pendingImages.isEmpty || pendingFile != nil
+        let hasAttachments = !pendingImages.isEmpty || !pendingMedia.isEmpty || pendingFile != nil
         let validationDraft = MacGatewayCloudDialogueInputRequest(
             text: text,
             conversationId: conversationId,
@@ -1028,7 +1031,7 @@ extension ChatView {
             let preparedAttachments: [MacGatewayDialogueAttachmentInput]?
             do {
                 preparedAttachments = try await prepareRemoteDialogueAttachments(
-                    requestId: requestId, images: pendingImages, file: pendingFile, slot: targetSlot, client: targetClient
+                    requestId: requestId, images: pendingImages, media: pendingMedia, file: pendingFile, slot: targetSlot, client: targetClient
                 )
             } catch {
                 if currentConversationIdString == conversationId {
@@ -1057,7 +1060,7 @@ extension ChatView {
             )
             if viewModel.inputText != currentDraft { viewModel.inputText = currentDraft }
             if case .success(let receipt) = result, receipt.state != .cancelled {
-                clearSentDialogueAttachments(images: pendingImages, file: pendingFile)
+                clearSentDialogueAttachments(images: pendingImages, media: pendingMedia, file: pendingFile)
                 if activeUnifiedDelegationRole == targetRole, composerState.unifiedMacFollowupWorkItemId == workItemId {
                     _ = composerState.takeUnifiedRemoteTarget(executionTarget: effectiveExecutionTarget)
                 }
@@ -1070,19 +1073,20 @@ extension ChatView {
 
     private func remoteSubmissionContext(client: MacGatewayClient, conversationId: String?) -> String {
         let imageIDs = viewModel.pendingImages.map { $0.id.uuidString }.joined(separator: ",")
+        let mediaIDs = viewModel.pendingMedia.map { $0.id.uuidString }.joined(separator: ",")
         let file = viewModel.pendingSelectedFilePreview.map { String($0.hashValue) } ?? ""
-        return "\(ObjectIdentifier(client))|\(conversationId ?? "")|\(imageIDs)|\(file)"
+        return "\(ObjectIdentifier(client))|\(conversationId ?? "")|\(imageIDs)|\(mediaIDs)|\(file)"
     }
 
     private func prepareRemoteDialogueAttachments(
-        requestId: String, images: [ChatViewModel.PendingChatImage], file: SelectedDocumentReadResult?,
+        requestId: String, images: [ChatViewModel.PendingChatImage], media: [ChatViewModel.PendingChatMedia] = [], file: SelectedDocumentReadResult?,
         slot: MacGatewayStore, client: MacGatewayClient
     ) async throws -> [MacGatewayDialogueAttachmentInput]? {
-        guard !images.isEmpty || file != nil else { return nil }
+        guard !images.isEmpty || !media.isEmpty || file != nil else { return nil }
         if let prepared = composerState.preparedDialogueAttachments, prepared.requestId == requestId { return prepared.items }
         do {
             let items = try await IOSDialogueAttachmentUploader.prepareAttachments(
-                imageDataURLs: images.map(\.dataUrl), selectedFile: file, client: client
+                imageDataURLs: images.map(\.dataUrl), mediaItems: media, selectedFile: file, client: client
             )
             guard slot.client === client, composerState.activeCloudDialogueRequestId == requestId else { throw CancellationError() }
             composerState.preparedDialogueAttachments = (requestId, items)
@@ -1093,9 +1097,11 @@ extension ChatView {
         }
     }
 
-    private func clearSentDialogueAttachments(images: [ChatViewModel.PendingChatImage], file: SelectedDocumentReadResult?) {
+    private func clearSentDialogueAttachments(images: [ChatViewModel.PendingChatImage], media: [ChatViewModel.PendingChatMedia] = [], file: SelectedDocumentReadResult?) {
         let ids = Set(images.map(\.id))
         if !ids.isEmpty { viewModel.pendingImages.removeAll { ids.contains($0.id) } }
+        let mediaIDs = Set(media.map(\.id))
+        if !mediaIDs.isEmpty { viewModel.pendingMedia.removeAll { mediaIDs.contains($0.id) } }
         if let file, viewModel.pendingSelectedFilePreview == file { viewModel.pendingSelectedFilePreview = nil }
     }
 
@@ -1112,6 +1118,7 @@ extension ChatView {
             return
         }
         let pendingImages = viewModel.pendingImages
+        let pendingMedia = viewModel.pendingMedia
         let pendingFile = viewModel.pendingSelectedFilePreview
         composerState.isSubmittingCloudDialogue = true
         composerState.cloudDialogueErrorMessage = nil
@@ -1125,6 +1132,7 @@ extension ChatView {
             do {
                 let prepared = try await IOSDialogueAttachmentUploader.prepareAttachments(
                     imageDataURLs: pendingImages.map(\.dataUrl),
+                    mediaItems: pendingMedia,
                     selectedFile: pendingFile,
                     client: cloudClient,
                     targetDeviceId: macDevice.deviceId
@@ -1132,7 +1140,7 @@ extension ChatView {
                 inputRelayIds = prepared.compactMap { $0.relayId.map(CrossDeviceJSONValue.string) }
             } catch {
                 if currentConversationIdString == conversationId {
-                    composerState.cloudDialogueErrorMessage = macGatewayL("附件发送失败，草稿已保留，请重试")
+                    composerState.cloudDialogueErrorMessage = error.localizedDescription
                 }
                 return
             }
@@ -1165,7 +1173,7 @@ extension ChatView {
                     if (composerInputController.currentText() ?? viewModel.inputText).trimmingCharacters(in: .whitespacesAndNewlines) == text {
                         viewModel.inputText = ""
                     }
-                    clearSentDialogueAttachments(images: pendingImages, file: pendingFile)
+                    clearSentDialogueAttachments(images: pendingImages, media: pendingMedia, file: pendingFile)
                 }
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
                 let accepted = response.result?.objectValue?["accepted"] == .bool(true)
@@ -1245,6 +1253,7 @@ extension ChatView {
         let submittedCloudScope = store.cloudMainConversationScope
         let submissionScope = scopedDraft?.scope.conversationId ?? submittedCloudScope
         let pendingImages = viewModel.pendingImages
+        let pendingMedia = viewModel.pendingMedia
         let pendingFile = viewModel.pendingSelectedFilePreview
         let resolvedTarget = scopedDraft == nil ? effectiveCloudDialogueTarget : nil
         let targetWorkItemId = resolvedTarget?.workItemId
@@ -1269,7 +1278,7 @@ extension ChatView {
             let preparedAttachments: [MacGatewayDialogueAttachmentInput]?
             do {
                 preparedAttachments = try await prepareRemoteDialogueAttachments(
-                    requestId: submission.requestId, images: pendingImages, file: pendingFile, slot: store, client: submittedClient
+                    requestId: submission.requestId, images: pendingImages, media: pendingMedia, file: pendingFile, slot: store, client: submittedClient
                 )
             } catch {
                 if currentConversationIdString == submittedConversationId {
@@ -1324,7 +1333,7 @@ extension ChatView {
                 viewModel.inputText = currentDraft
             }
             if case .success(let receipt) = result, receipt.state != .cancelled {
-                clearSentDialogueAttachments(images: pendingImages, file: pendingFile)
+                clearSentDialogueAttachments(images: pendingImages, media: pendingMedia, file: pendingFile)
             }
             if let scopedDraft {
                 if case let .success(receipt) = result, receipt.state != .cancelled, composerState.scopedCloudReply == scopedDraft {
@@ -1645,6 +1654,7 @@ extension ChatView {
     private var hasComposerSendableContent: Bool {
         !viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !viewModel.pendingImages.isEmpty
+            || !viewModel.pendingMedia.isEmpty
             || viewModel.pendingSelectedFilePreview != nil
     }
 
@@ -1973,7 +1983,7 @@ private struct ChatComposerInputDockRow: View {
         @Bindable var bindableViewModel = viewModel
         let currentInputText = viewModel.inputText
         let trimmedNonEmpty = !currentInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasPendingAttachments = !viewModel.pendingImages.isEmpty || viewModel.pendingSelectedFilePreview != nil
+        let hasPendingAttachments = !viewModel.pendingImages.isEmpty || !viewModel.pendingMedia.isEmpty || viewModel.pendingSelectedFilePreview != nil
         let hasSendableContent = trimmedNonEmpty || hasPendingAttachments
         let _ = sharedSettings.revision
         let isSendEnabled = isRemoteSendTarget

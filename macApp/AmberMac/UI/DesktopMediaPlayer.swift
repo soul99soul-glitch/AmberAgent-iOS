@@ -7,16 +7,21 @@ import SwiftUI
 enum DesktopMediaURLResolver {
     static func resolve(_ raw: String, defaultExtension: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("amber-missing-blob://") else { return nil }
         if trimmed.lowercased().hasPrefix("data:") {
             return resolveDataURL(trimmed, defaultExtension: defaultExtension)
         }
         if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
            ["http", "https", "file"].contains(scheme) {
+            if scheme == "file" && !FileManager.default.fileExists(atPath: url.path) {
+                return nil
+            }
             return url
         }
         if trimmed.hasPrefix("/") || trimmed.hasPrefix("./") || trimmed.hasPrefix("../") {
-            return URL(fileURLWithPath: trimmed)
+            let fileURL = URL(fileURLWithPath: trimmed)
+            return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL : nil
         }
         return URL(string: trimmed)
     }

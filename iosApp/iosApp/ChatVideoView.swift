@@ -22,9 +22,14 @@ struct ChatVideoDescriptor: Equatable, Identifiable, Sendable {
     init(part: UIMessagePart.Video, id: String) {
         let bridge = IosToolOutputJsonBridge.shared
         func value(_ key: String) -> String? { bridge.metadataString(part: part, key: "app.amber.media.\(key)") }
-        self.init(id: id, url: part.url, title: value("title") ?? "视频", posterURL: value("posterURL"),
+        let fileName = bridge.metadataString(part: part, key: MessageKt.MEDIA_METADATA_FILE_NAME_KEY)
+        let title = value("title") ?? fileName ?? "视频"
+        let poster = value("posterURL") ?? part.thumbnailPathValue()
+        let durationVal: Double? = value("duration").flatMap(Double.init)
+            ?? part.durationSecondsValue()?.doubleValue
+        self.init(id: id, url: part.url, title: title, posterURL: poster,
                   sourceURL: value("sourceURL"), width: value("width").flatMap(Double.init),
-                  height: value("height").flatMap(Double.init), duration: value("duration").flatMap(Double.init))
+                  height: value("height").flatMap(Double.init), duration: durationVal)
     }
 
     var aspectRatio: CGFloat {
@@ -33,8 +38,14 @@ struct ChatVideoDescriptor: Equatable, Identifiable, Sendable {
     }
 
     var playbackURL: URL? {
+        if url == ConversationBlobsKt.MISSING_VIDEO_BLOB_PLACEHOLDER_URL { return nil }
+        if IOSConversationBlobResolver.isBlobURL(url) {
+            return IOSConversationBlobResolver.resolvedFileURL(from: url)
+        }
         guard let result = URL(string: url), let scheme = result.scheme?.lowercased() else { return nil }
-        if scheme == "file" { return result }
+        if scheme == "file" {
+            return FileManager.default.fileExists(atPath: result.path) ? result : nil
+        }
         return ["https", "http"].contains(scheme) && result.host != nil ? result : nil
     }
 
@@ -68,7 +79,7 @@ struct ChatVideoCard: View {
             .buttonStyle(.plain)
             .disabled(video.playbackURL == nil)
             .accessibilityLabel("播放\(video.title)")
-            Text(video.playbackURL == nil ? "视频地址不可用" : video.title)
+            Text(video.playbackURL == nil ? "视频文件已不可用" : video.title)
                 .font(.caption).foregroundStyle(AmberTheme.muted).lineLimit(2)
             if let source = video.sourceURL, let url = ChatMediaURL.external(source) {
                 Link(destination: url) { Label("查看来源", systemImage: "arrow.up.right") }
@@ -393,5 +404,234 @@ private struct ChatSystemVideoPlayer: UIViewControllerRepresentable {
 
     static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: ()) {
         controller.player = nil
+    }
+}
+
+// MARK: - Inline Audio Attachment Card (Contract §4.1 & §5.1)
+
+struct ChatAudioDescriptor: Equatable, Identifiable, Sendable {
+    let id: String
+    let url: String
+    let fileName: String
+    let mimeType: String
+    let fileSizeBytes: Int64?
+    let durationSeconds: Double?
+
+    init(part: UIMessagePart.Audio, id: String) {
+        self.id = id
+        self.url = part.url
+        let displayName = part.displayFileName()
+        self.fileName = displayName.isEmpty ? "音频" : displayName
+        self.mimeType = part.mime
+        self.fileSizeBytes = part.fileSizeBytesValue()?.int64Value
+        self.durationSeconds = part.durationSecondsValue()?.doubleValue
+    }
+
+    var playbackURL: URL? {
+        if url == ConversationBlobsKt.MISSING_AUDIO_BLOB_PLACEHOLDER_URL { return nil }
+        if IOSConversationBlobResolver.isBlobURL(url) {
+            return IOSConversationBlobResolver.resolvedFileURL(from: url)
+        }
+        guard let result = URL(string: url), let scheme = result.scheme?.lowercased() else { return nil }
+        if scheme == "file" {
+            return FileManager.default.fileExists(atPath: result.path) ? result : nil
+        }
+        return ["https", "http"].contains(scheme) && result.host != nil ? result : nil
+    }
+
+    var sizeLabel: String? {
+        guard let fileSizeBytes, fileSizeBytes > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
+    }
+
+    static func formatTime(_ seconds: Double?) -> String {
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        return total >= 3600
+            ? String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+            : String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+@MainActor @Observable
+final class ChatAudioPlayback {
+    private(set) var isPlaying = false
+    private(set) var currentTime: Double = 0
+    private(set) var totalDuration: Double = 0
+    private(set) var failure: String?
+
+    private var player: AVPlayer?
+    private var timeObserver: Any?
+    private var endObserver: NSObjectProtocol?
+    private var loadedURL: URL?
+    private var audioOwner: String?
+
+    func toggle(url: URL, fallbackDuration: Double?) {
+        if isPlaying {
+            pause()
+            return
+        }
+        failure = nil
+        if loadedURL != url || player == nil {
+            stop()
+            loadedURL = url
+            if let fallbackDuration, fallbackDuration.isFinite, fallbackDuration > 0 {
+                totalDuration = fallbackDuration
+            }
+            let owner = "audio-\(UUID().uuidString)"
+            audioOwner = owner
+            BackgroundAudioKeepAlive.shared.suspend(for: owner)
+            BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({
+                let session = AVAudioSession.sharedInstance()
+                try? session.setCategory(.playback, mode: .default)
+                try? session.setActive(true)
+                BackgroundAudioKeepAlive.recordMediaSessionActivation()
+            }, {})
+
+            let item = AVPlayerItem(url: url)
+            let newPlayer = AVPlayer(playerItem: item)
+            player = newPlayer
+
+            let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
+            timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let secs = CMTimeGetSeconds(time)
+                    if secs.isFinite && secs >= 0 { self.currentTime = secs }
+                    if let itemDuration = self.player?.currentItem?.duration {
+                        let total = CMTimeGetSeconds(itemDuration)
+                        if total.isFinite && total > 0 { self.totalDuration = total }
+                    }
+                }
+            }
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isPlaying = false
+                    self.currentTime = 0
+                    self.player?.seek(to: .zero)
+                }
+            }
+        }
+        player?.play()
+        isPlaying = true
+    }
+
+    func pause() {
+        player?.pause()
+        isPlaying = false
+    }
+
+    func stop() {
+        isPlaying = false
+        currentTime = 0
+        if let obs = timeObserver, let player {
+            player.removeTimeObserver(obs)
+        }
+        timeObserver = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        loadedURL = nil
+        if let owner = audioOwner {
+            audioOwner = nil
+            BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }, {
+                Task { @MainActor in
+                    BackgroundAudioKeepAlive.shared.resume(for: owner)
+                }
+            })
+        }
+    }
+}
+
+struct ChatAudioAttachmentCard: View {
+    let audio: ChatAudioDescriptor
+    @State private var playback = ChatAudioPlayback()
+
+    private var effectiveDuration: Double {
+        if playback.totalDuration > 0 { return playback.totalDuration }
+        return audio.durationSeconds ?? 0
+    }
+
+    private var progressRatio: Double {
+        guard effectiveDuration > 0 else { return 0 }
+        return min(max(playback.currentTime / effectiveDuration, 0), 1)
+    }
+
+    var body: some View {
+        let playableURL = audio.playbackURL
+        HStack(spacing: 12) {
+            Button {
+                if let playableURL {
+                    playback.toggle(url: playableURL, fallbackDuration: audio.durationSeconds)
+                }
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(playableURL == nil ? AmberTheme.surface2 : AmberTheme.accent)
+                        .frame(width: 36, height: 36)
+                    Image(systemName: playableURL == nil ? "waveform.slash" : (playback.isPlaying ? "pause.fill" : "play.fill"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(playableURL == nil ? AmberTheme.muted : .white)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(playableURL == nil)
+            .accessibilityLabel(playback.isPlaying ? "暂停音频 \(audio.fileName)" : "播放音频 \(audio.fileName)")
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(playableURL == nil ? "音频文件已不可用" : audio.fileName)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(playableURL == nil ? AmberTheme.muted : AmberTheme.foreground)
+                    .lineLimit(1)
+
+                if playableURL != nil {
+                    ProgressView(value: progressRatio)
+                        .tint(AmberTheme.accent)
+                }
+
+                HStack(spacing: 6) {
+                    if playableURL != nil {
+                        let timeText = effectiveDuration > 0
+                            ? "\(ChatAudioDescriptor.formatTime(playback.currentTime)) / \(ChatAudioDescriptor.formatTime(effectiveDuration))"
+                            : ChatAudioDescriptor.formatTime(playback.currentTime)
+                        Text(timeText)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(AmberTheme.muted)
+                    }
+                    if let size = audio.sizeLabel {
+                        Text(size)
+                            .font(.caption2)
+                            .foregroundStyle(AmberTheme.muted)
+                    }
+                    if let failure = playback.failure {
+                        Text(failure)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 280, alignment: .leading)
+        .background(AmberTheme.surface2.opacity(0.9), in: RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous)
+                .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
+        )
+        .onDisappear { playback.stop() }
     }
 }

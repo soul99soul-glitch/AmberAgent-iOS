@@ -1,8 +1,11 @@
+import AVFoundation
 import Foundation
 import CryptoKit
 import Observation
 import OSLog
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 @preconcurrency import Shared
 
 extension ChatViewModel {
@@ -11,11 +14,12 @@ extension ChatViewModel {
     /// a recognition indicator runs on the user side while the vision model reads each
     /// image, then the main model responds. On failure the message stays and an error shows.
     func startVisionFallbackAndSend(
-        text: String, images: [PendingChatImage], metadata: [String: Kotlinx_serialization_jsonJsonElement]? = nil,
+        text: String, images: [PendingChatImage], media: [PendingChatMedia] = [],
+        metadata: [String: Kotlinx_serialization_jsonJsonElement]? = nil,
         consumesComposer: Bool = true, onResponseStarting: ((ChatAsyncTaskSlot?, String?) -> Void)? = nil
     ) {
         let (digest, conversationId, userMessageId) = appendUserMessage(
-            text: text, images: images, metadata: metadata, consumesComposer: consumesComposer
+            text: text, images: images, media: media, metadata: metadata, consumesComposer: consumesComposer
         )
         guard autoGenerateResponses else { return }
         let requestId = UUID()
@@ -287,14 +291,15 @@ extension ChatViewModel {
         )
     }
 
-    /// Builds the user message: a plain text message when there are no images, or a
-    /// multi-part message (text + `UIMessagePart.Image`) the KMP providers turn into
-    /// real image blocks. Image URLs are self-contained `data:` URLs.
+    /// Builds the user message: a plain text message when there are no media parts, or a
+    /// multi-part message (text + `UIMessagePart.Image` / `Video` / `Audio`) the providers
+    /// turn into native multimodal blocks. Video/Audio store sandbox `file://` URLs.
     func makeUserMessage(
         prompt: String, images: [PendingChatImage],
+        media: [PendingChatMedia] = [],
         metadata: [String: Kotlinx_serialization_jsonJsonElement]? = nil
     ) -> UIMessage {
-        guard !images.isEmpty || metadata != nil else {
+        guard !images.isEmpty || !media.isEmpty || metadata != nil else {
             return UIMessage.companion.user(prompt: prompt)
         }
         var parts: [UIMessagePart] = []
@@ -303,6 +308,27 @@ extension ChatViewModel {
         }
         for image in images {
             parts.append(UIMessagePart.Image(url: image.dataUrl, metadata: nil))
+        }
+        for item in media {
+            switch item.kind {
+            case .video:
+                parts.append(MessageKt.mediaVideoPart(
+                    url: item.fileURL.absoluteString,
+                    mime: item.mimeType,
+                    fileName: item.fileName,
+                    fileSizeBytes: KotlinLong(value: item.fileSizeBytes),
+                    durationSeconds: item.durationSeconds.map { KotlinDouble(value: $0) },
+                    thumbnailPath: item.thumbnailURL?.absoluteString
+                ))
+            case .audio:
+                parts.append(MessageKt.mediaAudioPart(
+                    url: item.fileURL.absoluteString,
+                    fileName: item.fileName,
+                    mime: item.mimeType,
+                    fileSizeBytes: KotlinLong(value: item.fileSizeBytes),
+                    durationSeconds: item.durationSeconds.map { KotlinDouble(value: $0) }
+                ))
+            }
         }
         return UIMessage(
             id: KotlinUuid.companion.random(),
@@ -474,9 +500,10 @@ extension ChatViewModel {
         selectedFileContextError = nil
     }
 
-    // MARK: - Image attachments
+    // MARK: - Media attachments (Images, Video, Audio)
 
-
+    nonisolated static let maxLocalInlineMediaBytes: Int64 = 15 * 1024 * 1024
+    nonisolated static let maxRemoteRelayMediaBytes: Int64 = 8 * 1024 * 1024
 
     struct PendingChatImage: Identifiable, Equatable {
         let id = UUID()
@@ -484,14 +511,66 @@ extension ChatViewModel {
         let dataUrl: String
         /// Small JPEG bytes used only to render the composer thumbnail.
         let previewData: Data
+
+        var estimatedRawByteCount: Int64 {
+            if let marker = dataUrl.range(of: ";base64,") {
+                let b64Len = Int64(dataUrl[marker.upperBound...].utf8.count)
+                return max(0, (b64Len * 3) / 4)
+            }
+            return Int64(previewData.count)
+        }
+    }
+
+    struct PendingChatMedia: Identifiable, Equatable, Sendable {
+        enum Kind: String, Equatable, Sendable { case video, audio }
+
+        let id = UUID()
+        let kind: Kind
+        /// Sandbox `file://` URL inside `Application Support/ChatMedia/`. Never holds base64 in memory.
+        let fileURL: URL
+        let mimeType: String
+        let fileName: String
+        let fileSizeBytes: Int64
+        let durationSeconds: Double?
+        /// Optional video first-frame thumbnail `file://` URL.
+        let thumbnailURL: URL?
+        /// Small JPEG thumbnail bytes for composer chip rendering.
+        let previewData: Data?
+
+        var durationLabel: String? {
+            guard let durationSeconds, durationSeconds.isFinite, durationSeconds > 0 else { return nil }
+            let total = max(1, Int(durationSeconds.rounded()))
+            return total >= 3600
+                ? String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+                : String(format: "%d:%02d", total / 60, total % 60)
+        }
+
+        var sizeLabel: String {
+            ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
+        }
+
+        var estimatedTokens: Int {
+            switch kind {
+            case .video:
+                return Int(MessageKt.estimateVideoTokensForValues(
+                    durationSeconds: durationSeconds.map { KotlinDouble(value: $0) },
+                    fileSizeBytes: KotlinLong(value: fileSizeBytes)
+                ))
+            case .audio:
+                return Int(MessageKt.estimateAudioTokensForValues(
+                    durationSeconds: durationSeconds.map { KotlinDouble(value: $0) },
+                    fileSizeBytes: KotlinLong(value: fileSizeBytes)
+                ))
+            }
+        }
     }
 
     enum ImageAttachmentState: Equatable {
         case none
-        /// The current chat model accepts image input — send the image directly.
+        /// The current chat model accepts all attached media directly.
         case ready
-        /// The current model is text-only but a vision model is configured — the image
-        /// is recognized into text by the vision model first, then sent to the current model.
+        /// The current model is text-only for images (vision fallback runs for images);
+        /// any attached video/audio still passed Layer A + Layer B checks.
         case fallback
         case blocked(String)
     }
@@ -510,11 +589,15 @@ extension ChatViewModel {
     }
 #endif
 
+    var totalPendingMediaCount: Int {
+        pendingImages.count + pendingMedia.count
+    }
+
     func addPendingImage(dataUrl: String, previewData: Data) {
-        guard pendingImages.count < Self.maxImagesPerMessage else {
+        guard totalPendingMediaCount < Self.maxImagesPerMessage else {
             selectedFileContextError = IOSAppLocalization.formatted(
-                "一次最多发送 %lld 张图片",
-                defaultValue: "一次最多发送 %lld 张图片",
+                "一次最多发送 %lld 个媒体附件",
+                defaultValue: "一次最多发送 %lld 个媒体附件",
                 arguments: [Int64(Self.maxImagesPerMessage)]
             )
             return
@@ -523,19 +606,91 @@ extension ChatViewModel {
         selectedFileContextError = nil
     }
 
+    func addPendingMedia(_ item: PendingChatMedia) {
+        guard totalPendingMediaCount < Self.maxImagesPerMessage else {
+            selectedFileContextError = IOSAppLocalization.formatted(
+                "一次最多发送 %lld 个媒体附件",
+                defaultValue: "一次最多发送 %lld 个媒体附件",
+                arguments: [Int64(Self.maxImagesPerMessage)]
+            )
+            return
+        }
+        let projectedBytes = pendingMedia.reduce(item.fileSizeBytes) { $0 + $1.fileSizeBytes }
+            + pendingImages.reduce(Int64(0)) { $0 + $1.estimatedRawByteCount }
+        if item.fileSizeBytes > Self.maxLocalInlineMediaBytes || projectedBytes > Self.maxLocalInlineMediaBytes {
+            selectedFileContextError = Self.formatOversizeMessage(bytes: max(item.fileSizeBytes, projectedBytes), limitBytes: Self.maxLocalInlineMediaBytes, isRemote: false)
+            return
+        }
+        pendingMedia.append(item)
+        selectedFileContextError = nil
+    }
+
     func removePendingImage(_ id: PendingChatImage.ID) {
         pendingImages.removeAll { $0.id == id }
     }
 
-    func clearPendingImages() {
-        pendingImages.removeAll()
+    func removePendingMedia(_ id: PendingChatMedia.ID) {
+        pendingMedia.removeAll { $0.id == id }
     }
 
-    /// Mirrors Android `ImageAttachmentValidator`: the current model having image input
-    /// means the image is ready to send; otherwise a configured vision model is required,
-    /// and failing that the send is blocked with a prompt (never silently dropped).
+    func clearPendingImages() {
+        pendingImages.removeAll()
+        pendingMedia.removeAll()
+    }
+
+    /// Mirrors Android `ImageAttachmentValidator` + unified Video/Audio dual-layer gate (Contract §2.2).
     var imageAttachmentState: ImageAttachmentState {
-        imageAttachmentState(forImageCount: pendingImages.count)
+        attachmentValidationState(isRemoteTarget: false)
+    }
+
+    func attachmentValidationState(isRemoteTarget: Bool) -> ImageAttachmentState {
+        let imagesCount = pendingImages.count
+        let mediaItems = pendingMedia
+        guard imagesCount > 0 || !mediaItems.isEmpty else { return .none }
+        let totalCount = imagesCount + mediaItems.count
+        if totalCount > Self.maxImagesPerMessage {
+            return .blocked(IOSAppLocalization.formatted(
+                "一次最多发送 %lld 个媒体附件",
+                defaultValue: "一次最多发送 %lld 个媒体附件",
+                arguments: [Int64(Self.maxImagesPerMessage)]
+            ))
+        }
+
+        let totalBytes = mediaItems.reduce(Int64(0)) { $0 + $1.fileSizeBytes }
+            + pendingImages.reduce(Int64(0)) { $0 + $1.estimatedRawByteCount }
+        let limitBytes = isRemoteTarget ? Self.maxRemoteRelayMediaBytes : Self.maxLocalInlineMediaBytes
+        if let oversize = mediaItems.first(where: { $0.fileSizeBytes > limitBytes }) {
+            return .blocked(Self.formatOversizeMessage(bytes: oversize.fileSizeBytes, limitBytes: limitBytes, isRemote: isRemoteTarget))
+        }
+        if totalBytes > limitBytes {
+            return .blocked(Self.formatOversizeMessage(bytes: totalBytes, limitBytes: limitBytes, isRemote: isRemoteTarget))
+        }
+
+        if isRemoteTarget {
+            return .ready
+        }
+
+        let snapshot = sharedSettings.snapshot
+        guard let model = snapshot.getCurrentChatModel() else {
+            return .blocked(IOSAppLocalization.string("请先选择模型", defaultValue: "请先选择模型"))
+        }
+        let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers)
+
+        // Mixed attachment AND rule: every present modality MUST pass Layer A + Layer B + size.
+        if !mediaItems.isEmpty {
+            if let mediaBlock = Self.validateVideoAudioCapabilities(
+                media: mediaItems,
+                model: model,
+                provider: provider
+            ) {
+                return .blocked(mediaBlock)
+            }
+        }
+
+        if imagesCount > 0 {
+            return imageAttachmentState(forImageCount: imagesCount)
+        }
+        return .ready
     }
 
     func imageAttachmentState(forImageCount imageCount: Int) -> ImageAttachmentState {
@@ -566,13 +721,308 @@ extension ChatViewModel {
         ))
     }
 
+    static func validateVideoAudioCapabilities(
+        media: [PendingChatMedia],
+        model: Model,
+        provider: ProviderSetting?
+    ) -> String? {
+        let hasVideo = media.contains { $0.kind == .video }
+        let hasAudio = media.contains { $0.kind == .audio }
+        guard hasVideo || hasAudio else { return nil }
+
+        // Layer A — Model declared inputModalities
+        if hasVideo && !modelSupportsVideoInput(model) {
+            return IOSAppLocalization.string(
+                "当前模型未开启视频输入能力，请切换支持视频的模型，或在「编辑模型」中勾选视频。",
+                defaultValue: "当前模型未开启视频输入能力，请切换支持视频的模型，或在「编辑模型」中勾选视频。"
+            )
+        }
+        if hasAudio && !modelSupportsAudioInput(model) {
+            return IOSAppLocalization.string(
+                "当前模型未开启音频输入能力，请切换支持音频的模型，或在「编辑模型」中勾选音频。",
+                defaultValue: "当前模型未开启音频输入能力，请切换支持音频的模型，或在「编辑模型」中勾选音频。"
+            )
+        }
+
+        // Layer B — Provider protocol transport capability
+        if provider is ProviderSetting.Claude {
+            return IOSAppLocalization.string(
+                "当前 Claude 协议暂不支持原生视频/音频附件，请切换 Gemini 或支持该能力的模型。",
+                defaultValue: "当前 Claude 协议暂不支持原生视频/音频附件，请切换 Gemini 或支持该能力的模型。"
+            )
+        }
+        if let openAI = provider as? ProviderSetting.OpenAI {
+            let wireId = model.modelId.split(separator: "/").last.map(String.init)?.lowercased() ?? model.modelId.lowercased()
+            let usesResponses = openAI.useResponseApi
+                || openAI.authMode == OpenAIAuthMode.codexOauth
+                || openAI.authMode == OpenAIAuthMode.chatgptSiwc
+                || wireId.hasPrefix("muse-spark")
+            if usesResponses {
+                return IOSAppLocalization.string(
+                    "当前 OpenAI Responses 协议暂不支持原生视频/音频附件，请关闭 Responses 模式（仅音频）或切换 Gemini 模型。",
+                    defaultValue: "当前 OpenAI Responses 协议暂不支持原生视频/音频附件，请关闭 Responses 模式（仅音频）或切换 Gemini 模型。"
+                )
+            }
+            let host = URL(string: openAI.baseUrl)?.host?.lowercased() ?? ""
+            if host == "api.openai.com" {
+                if hasVideo {
+                    return IOSAppLocalization.string(
+                        "OpenAI 官方接口暂不支持直接发送视频文件，请切换 Gemini 等支持视频的模型。",
+                        defaultValue: "OpenAI 官方接口暂不支持直接发送视频文件，请切换 Gemini 等支持视频的模型。"
+                    )
+                }
+                if hasAudio {
+                    let hasUnsupportedFormat = media
+                        .filter { $0.kind == .audio }
+                        .contains { item in
+                            let ext = Self.normalizedAudioFormat(mimeType: item.mimeType, fileName: item.fileName)
+                            return ext != "wav" && ext != "mp3"
+                        }
+                    if hasUnsupportedFormat {
+                        return IOSAppLocalization.string(
+                            "OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。",
+                            defaultValue: "OpenAI 官方接口音频仅支持 MP3 / WAV 格式，请转换格式或切换 Gemini 模型。"
+                        )
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func normalizedAudioFormat(mimeType: String, fileName: String) -> String {
+        let clean = mimeType.split(separator: ";").first.map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch clean {
+        case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave": return "wav"
+        case "audio/mpeg", "audio/mp3": return "mp3"
+        case "audio/mp4", "audio/x-m4a", "audio/m4a": return "m4a"
+        case "audio/aac", "audio/x-aac": return "aac"
+        case "audio/ogg", "audio/opus", "audio/vorbis": return "ogg"
+        case "audio/flac", "audio/x-flac": return "flac"
+        case "audio/webm": return "webm"
+        default: break
+        }
+        switch (fileName as NSString).pathExtension.lowercased() {
+        case "wav", "wave": return "wav"
+        case "mp3": return "mp3"
+        case "m4a", "mp4": return "m4a"
+        case "aac": return "aac"
+        case "ogg", "oga", "opus": return "ogg"
+        case "flac": return "flac"
+        case "webm", "weba": return "webm"
+        default: return "mp3"
+        }
+    }
+
+    nonisolated static func formatOversizeMessage(bytes: Int64, limitBytes: Int64, isRemote: Bool) -> String {
+        let mb = String(format: "%.1f", Double(bytes) / (1024.0 * 1024.0))
+        let limitMB = Int(limitBytes / (1024 * 1024))
+        if isRemote {
+            return "云端/Mac 模式单次附件上限为 \(limitMB) MB（当前 \(mb) MB），请压缩或切换本机模型发送。"
+        }
+        return "附件大小超过 \(limitMB) MB 上限（当前 \(mb) MB），请压缩后再发送。"
+    }
+
+    static func resolvedModalities(for model: Model) -> [Modality] {
+        if !model.inputModalities.isEmpty { return model.inputModalities }
+        return ModelRegistry.shared.MODEL_INPUT_MODALITIES.getData(modelId: model.modelId) as? [Modality] ?? []
+    }
+
     static func modelSupportsImageInput(_ model: Model) -> Bool {
-        let modalities = model.inputModalities.isEmpty
-            ? (ModelRegistry.shared.MODEL_INPUT_MODALITIES.getData(modelId: model.modelId) as? [Modality] ?? [])
-            : model.inputModalities
-        return modalities.contains { $0.name == "IMAGE" }
+        resolvedModalities(for: model).contains { $0.name == "IMAGE" }
+    }
+
+    static func modelSupportsVideoInput(_ model: Model) -> Bool {
+        resolvedModalities(for: model).contains { $0.name == "VIDEO" }
+    }
+
+    static func modelSupportsAudioInput(_ model: Model) -> Bool {
+        resolvedModalities(for: model).contains { $0.name == "AUDIO" }
     }
 
     // MARK: - 审批入口
 
+}
+
+/// Streams picked/imported video and audio files into `Application Support/ChatMedia/`
+/// with upfront file-size checks (zero full-file memory load) and async AVURLAsset metadata.
+enum ChatMediaAttachmentImporter {
+    enum ImportError: LocalizedError {
+        case oversize(bytes: Int64, limitBytes: Int64)
+        case unsupportedType
+        case unreadable(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .oversize(let bytes, let limit):
+                return ChatViewModel.formatOversizeMessage(bytes: bytes, limitBytes: limit, isRemote: false)
+            case .unsupportedType:
+                return "不支持该音视频格式。"
+            case .unreadable(let detail):
+                return "读取媒体文件失败：\(detail)"
+            }
+        }
+    }
+
+    static let mediaDirectory: URL = {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return appSupport.appendingPathComponent("ChatMedia", isDirectory: true)
+    }()
+
+    static func detectMediaKind(for url: URL) -> (kind: ChatViewModel.PendingChatMedia.Kind, mimeType: String)? {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "mp4", "m4v": return (.video, "video/mp4")
+        case "mov": return (.video, "video/quicktime")
+        case "webm": return (.video, "video/webm")
+        case "mpeg", "mpg": return (.video, "video/mpeg")
+        case "3gp", "3gpp": return (.video, "video/3gpp")
+        case "mp3": return (.audio, "audio/mpeg")
+        case "wav", "wave": return (.audio, "audio/wav")
+        case "m4a": return (.audio, "audio/mp4")
+        case "aac": return (.audio, "audio/aac")
+        case "ogg", "oga", "opus": return (.audio, "audio/ogg")
+        case "flac": return (.audio, "audio/flac")
+        case "weba": return (.audio, "audio/webm")
+        default: break
+        }
+        if let type = UTType(filenameExtension: ext) {
+            if type.conforms(to: .movie) || type.conforms(to: .video) {
+                return (.video, type.preferredMIMEType ?? "video/mp4")
+            }
+            if type.conforms(to: .audio) {
+                return (.audio, type.preferredMIMEType ?? "audio/mpeg")
+            }
+        }
+        return nil
+    }
+
+    static func importFromFileURL(
+        _ sourceURL: URL,
+        explicitKind: ChatViewModel.PendingChatMedia.Kind? = nil,
+        explicitMimeType: String? = nil,
+        suggestedFileName: String? = nil,
+        limitBytes: Int64 = ChatViewModel.maxLocalInlineMediaBytes
+    ) async throws -> ChatViewModel.PendingChatMedia {
+        let copied = try await Task.detached(priority: .userInitiated) { () throws -> (url: URL, kind: ChatViewModel.PendingChatMedia.Kind, mime: String, fileName: String, size: Int64) in
+            let scoped = sourceURL.startAccessingSecurityScopedResource()
+            defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+
+            let detected = detectMediaKind(for: sourceURL)
+            guard let kind = explicitKind ?? detected?.kind else {
+                throw ImportError.unsupportedType
+            }
+            let mime = explicitMimeType ?? detected?.mimeType ?? (kind == .video ? "video/mp4" : "audio/mpeg")
+            let values = try sourceURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if let fileSize = values.fileSize, Int64(fileSize) > limitBytes {
+                throw ImportError.oversize(bytes: Int64(fileSize), limitBytes: limitBytes)
+            }
+
+            let fm = FileManager.default
+            try fm.createDirectory(at: mediaDirectory, withIntermediateDirectories: true)
+            let originalName = (suggestedFileName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? suggestedFileName!
+                : sourceURL.lastPathComponent
+            let ext = (originalName as NSString).pathExtension.isEmpty
+                ? (kind == .video ? "mp4" : "m4a")
+                : (originalName as NSString).pathExtension
+            let destName = "\(UUID().uuidString.lowercased()).\(ext)"
+            let destURL = mediaDirectory.appendingPathComponent(destName)
+            if fm.fileExists(atPath: destURL.path) {
+                try? fm.removeItem(at: destURL)
+            }
+            try fm.copyItem(at: sourceURL, to: destURL)
+
+            let destAttrs = try fm.attributesOfItem(atPath: destURL.path)
+            let finalSize = (destAttrs[.size] as? NSNumber)?.int64Value ?? Int64(values.fileSize ?? 0)
+            if finalSize > limitBytes {
+                try? fm.removeItem(at: destURL)
+                throw ImportError.oversize(bytes: finalSize, limitBytes: limitBytes)
+            }
+            guard finalSize > 0 else {
+                try? fm.removeItem(at: destURL)
+                throw ImportError.unreadable("文件为空。")
+            }
+            return (destURL, kind, mime, originalName.isEmpty ? destName : originalName, finalSize)
+        }.value
+
+        let asset = AVURLAsset(url: copied.url)
+        let durationSeconds: Double? = {
+            nil
+        }()
+        var resolvedDuration = durationSeconds
+        if let duration = try? await asset.load(.duration) {
+            let secs = CMTimeGetSeconds(duration)
+            if secs.isFinite && secs > 0 {
+                resolvedDuration = secs
+            }
+        }
+
+        var thumbnailURL: URL? = nil
+        var previewData: Data? = nil
+        if copied.kind == .video {
+            let generated = await extractVideoThumbnail(asset: asset, videoURL: copied.url)
+            thumbnailURL = generated?.fileURL
+            previewData = generated?.jpegData
+        }
+
+        return ChatViewModel.PendingChatMedia(
+            kind: copied.kind,
+            fileURL: copied.url,
+            mimeType: copied.mime,
+            fileName: copied.fileName,
+            fileSizeBytes: copied.size,
+            durationSeconds: resolvedDuration,
+            thumbnailURL: thumbnailURL,
+            previewData: previewData
+        )
+    }
+
+    private static func extractVideoThumbnail(asset: AVURLAsset, videoURL: URL) async -> (fileURL: URL, jpegData: Data)? {
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 480, height: 480)
+        guard let cgImage = try? await withCheckedThrowingContinuation({ (cont: CheckedContinuation<CGImage, Error>) in
+            generator.generateCGImageAsynchronously(for: .zero) { image, _, error in
+                if let image { cont.resume(returning: image) }
+                else { cont.resume(throwing: error ?? URLError(.cannotDecodeContentData)) }
+            }
+        }) else { return nil }
+
+        return await Task.detached(priority: .utility) {
+            let uiImage = UIImage(cgImage: cgImage)
+            guard let jpeg = uiImage.jpegData(compressionQuality: 0.72) else { return nil }
+            let thumbURL = videoURL.deletingPathExtension().appendingPathExtension("thumb.jpg")
+            try? jpeg.write(to: thumbURL, options: .atomic)
+            return (thumbURL, jpeg)
+        }.value
+    }
+}
+
+/// File-based `Transferable` for `PhotosPicker` videos so movie bytes copy directly
+/// to disk without loading multi-MB video data into RAM.
+struct ChatPickedMovieTransferable: Transferable {
+    let tempFileURL: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            let fm = FileManager.default
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+            let dest = fm.temporaryDirectory.appendingPathComponent("amber-picked-\(UUID().uuidString).\(ext)")
+            if fm.fileExists(atPath: dest.path) {
+                try? fm.removeItem(at: dest)
+            }
+            let values = try? received.file.resourceValues(forKeys: [.fileSizeKey])
+            if let size = values?.fileSize, Int64(size) > ChatViewModel.maxLocalInlineMediaBytes {
+                throw ChatMediaAttachmentImporter.ImportError.oversize(
+                    bytes: Int64(size),
+                    limitBytes: ChatViewModel.maxLocalInlineMediaBytes
+                )
+            }
+            try fm.copyItem(at: received.file, to: dest)
+            return Self(tempFileURL: dest)
+        }
+    }
 }

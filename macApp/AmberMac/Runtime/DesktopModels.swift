@@ -157,12 +157,26 @@ struct DesktopVideoMedia: Codable, Equatable, Sendable {
     var title: String? = nil
     var posterURL: String? = nil
     var sourceURL: String? = nil
+    var mimeType: String? = nil
+    var fileSizeBytes: Int64? = nil
+    var durationSeconds: Double? = nil
 
-    init(url: String, title: String? = nil, posterURL: String? = nil, sourceURL: String? = nil) {
+    init(
+        url: String,
+        title: String? = nil,
+        posterURL: String? = nil,
+        sourceURL: String? = nil,
+        mimeType: String? = nil,
+        fileSizeBytes: Int64? = nil,
+        durationSeconds: Double? = nil
+    ) {
         self.url = url
         self.title = title
         self.posterURL = posterURL
         self.sourceURL = sourceURL
+        self.mimeType = mimeType
+        self.fileSizeBytes = fileSizeBytes
+        self.durationSeconds = durationSeconds
     }
 
     var displayTitle: String {
@@ -180,11 +194,24 @@ struct DesktopAudioMedia: Codable, Equatable, Sendable {
     let url: String
     var fileName: String = ""
     var title: String? = nil
+    var mimeType: String? = nil
+    var fileSizeBytes: Int64? = nil
+    var durationSeconds: Double? = nil
 
-    init(url: String, fileName: String = "", title: String? = nil) {
+    init(
+        url: String,
+        fileName: String = "",
+        title: String? = nil,
+        mimeType: String? = nil,
+        fileSizeBytes: Int64? = nil,
+        durationSeconds: Double? = nil
+    ) {
         self.url = url
         self.fileName = fileName
         self.title = title
+        self.mimeType = mimeType
+        self.fileSizeBytes = fileSizeBytes
+        self.durationSeconds = durationSeconds
     }
 
     var displayTitle: String {

@@ -1364,7 +1364,14 @@ final class DesktopWorkspace {
             let owner = conversationID ?? selectedID
             let hasImages = conversations.first(where: { $0.id == owner })?.messages.contains(where: { !$0.images.isEmpty }) == true
                 || (owner == selectedID && pendingAttachments.contains(where: { $0.kind == .image }))
-            configuration = try DesktopAuxiliaryRouting.chatConfiguration(settings: settings, hasImages: hasImages)
+            let pendingMedia = owner == selectedID
+                ? pendingAttachments.filter { $0.kind == .video || $0.kind == .audio }
+                : []
+            configuration = try DesktopAuxiliaryRouting.chatConfiguration(
+                settings: settings,
+                hasImages: hasImages,
+                pendingMedia: pendingMedia
+            )
         }
         guard let config = configuration else { throw DesktopRuntimeError.message("请先在设置中添加并选择服务商。") }
         return try validatedRequest(config)

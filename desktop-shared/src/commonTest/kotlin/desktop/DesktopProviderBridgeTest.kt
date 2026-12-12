@@ -321,10 +321,13 @@ class DesktopProviderBridgeTest {
                 app.amber.ai.ui.UIMessagePart.Image(img3, kotlinx.serialization.json.buildJsonObject {
                     put("fileName", kotlinx.serialization.json.JsonPrimitive("third.png"))
                 }),
-                app.amber.ai.ui.UIMessagePart.Video("https://example.com/demo.mp4", kotlinx.serialization.json.buildJsonObject {
-                    put("app.amber.media.title", kotlinx.serialization.json.JsonPrimitive("Demo Video"))
-                    put("app.amber.media.posterURL", kotlinx.serialization.json.JsonPrimitive("https://example.com/poster.jpg"))
-                }),
+                app.amber.ai.ui.UIMessagePart.Video(
+                    url = "https://example.com/demo.mp4",
+                    metadata = kotlinx.serialization.json.buildJsonObject {
+                        put("app.amber.media.title", kotlinx.serialization.json.JsonPrimitive("Demo Video"))
+                        put("app.amber.media.posterURL", kotlinx.serialization.json.JsonPrimitive("https://example.com/poster.jpg"))
+                    },
+                ),
                 app.amber.ai.ui.UIMessagePart.Audio("https://example.com/clip.mp3", "clip.mp3"),
                 app.amber.ai.ui.UIMessagePart.Tool(
                     toolCallId = "search-1",
@@ -422,5 +425,33 @@ class DesktopCodingPlanBridgeTest {
                 "chatgptSiwc",
             )
         }
+    }
+
+    @kotlin.test.Test
+    fun desktopUserMessageBridgesVideoAndAudioFromLocalPathAndFourModalities() {
+        val attachmentsJSON = """[
+            {"name":"clip.mp4","mimeType":"video/mp4","kind":"video","localPath":"/tmp/clip.mp4","byteCount":2097152,"durationSeconds":12.5,"thumbnailPath":"/tmp/thumb.jpg"},
+            {"name":"memo.m4a","mimeType":"audio/mp4","kind":"audio","localPath":"/tmp/memo.m4a","byteCount":524288,"durationSeconds":30.0}
+        ]"""
+        val msg = desktopUserMessage("00000000-0000-0000-0000-000000000099", "帮我看看和听听", attachmentsJSON)
+        assertEquals(1, msg.videos.size)
+        assertEquals("file:///tmp/clip.mp4", msg.videos.single().url)
+        assertEquals("video/mp4", msg.videos.single().mimeType)
+        assertEquals("file:///tmp/thumb.jpg", msg.videos.single().posterURL)
+        assertEquals(12.5, msg.videos.single().durationSeconds)
+        assertEquals(1, msg.audios.size)
+        assertEquals("file:///tmp/memo.m4a", msg.audios.single().url)
+        assertEquals("audio/mp4", msg.audios.single().mimeType)
+        assertEquals(30.0, msg.audios.single().durationSeconds)
+
+        val roundTripped = msg.toMessage()
+        val video = roundTripped.parts.filterIsInstance<app.amber.ai.ui.UIMessagePart.Video>().single()
+        val audio = roundTripped.parts.filterIsInstance<app.amber.ai.ui.UIMessagePart.Audio>().single()
+        assertEquals("video/mp4", video.mime)
+        assertEquals("audio/mp4", audio.mime)
+
+        val params = desktopModelParams("""{"id":"00000000-0000-0000-0000-000000000010","modelID":"gemini-2.5-pro","inputModalities":["text","image","video","audio"]}""")
+        assertTrue(app.amber.ai.provider.Modality.VIDEO in params.model.inputModalities)
+        assertTrue(app.amber.ai.provider.Modality.AUDIO in params.model.inputModalities)
     }
 }

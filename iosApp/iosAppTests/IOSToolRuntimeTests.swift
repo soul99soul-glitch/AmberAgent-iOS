@@ -449,7 +449,7 @@ final class IOSToolRuntimeTests: XCTestCase {
             updates: ["app.amber.media.origin": "fixture"]
         )
         let image = UIMessagePart.Image(url: "https://example.com/image.png", metadata: nil)
-        let video = UIMessagePart.Video(url: "https://example.com/clip.mp4", metadata: nil)
+        let video = UIMessagePart.Video(url: "https://example.com/clip.mp4", mime: "video/mp4", metadata: nil)
         let capped = ChatToolOutputFormatter.cappedToolOutputParts([image, text, video], maxChars: 512)
 
         XCTAssertEqual(capped.count, 3, "Truncating one JSON text must preserve surrounding media")

@@ -357,3 +357,64 @@ enum IOSImageTokenEstimate {
         return max(claude, openAI, gemini)
     }
 }
+
+/// Request-only cross-turn budget for user Video/Audio attachments (Contract §3.3 & §5.1).
+/// Keeps raw Video/Audio payloads only on the latest user turn and the previous 1 user turn;
+/// older turns and missing local files/blobs degrade to lightweight text placeholders in the
+/// outbound request copy without mutating persisted history.
+enum IOSMediaAttachmentRequestBudget {
+    static let keepRecentUserTurns = 2
+
+    static func apply(_ messages: [UIMessage], keepRecentTurns: Int = keepRecentUserTurns) -> [UIMessage] {
+        let userIndices = messages.enumerated().compactMap { $0.element.role == MessageRole.user ? $0.offset : nil }
+        let keptIndices = Set(userIndices.suffix(max(keepRecentTurns, 1)))
+        var anyChanged = false
+        let mapped = messages.enumerated().map { index, message -> UIMessage in
+            let hasMedia = message.parts.contains { $0 is UIMessagePart.Video || $0 is UIMessagePart.Audio }
+            guard hasMedia else { return message }
+            let isKeptTurn = keptIndices.contains(index)
+            var partsChanged = false
+            let newParts: [UIMessagePart] = message.parts.map { part in
+                if let video = part as? UIMessagePart.Video {
+                    if video.isMissingBlobPlaceholder() || isMissingLocalFile(video.url) {
+                        partsChanged = true
+                        return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: false), metadata: nil)
+                    }
+                    if !isKeptTurn {
+                        partsChanged = true
+                        return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: true), metadata: nil)
+                    }
+                } else if let audio = part as? UIMessagePart.Audio {
+                    if audio.isMissingBlobPlaceholder() || isMissingLocalFile(audio.url) {
+                        partsChanged = true
+                        return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)
+                    }
+                    if !isKeptTurn {
+                        partsChanged = true
+                        return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: true), metadata: nil)
+                    }
+                }
+                return part
+            }
+            guard partsChanged else { return message }
+            anyChanged = true
+            return UIMessage(
+                id: message.id,
+                role: message.role,
+                parts: newParts,
+                annotations: message.annotations,
+                createdAt: message.createdAt,
+                finishedAt: message.finishedAt,
+                modelId: message.modelId,
+                usage: message.usage,
+                translation: message.translation
+            )
+        }
+        return anyChanged ? mapped : messages
+    }
+
+    static func isMissingLocalFile(_ rawURL: String) -> Bool {
+        guard let url = URL(string: rawURL), url.isFileURL else { return false }
+        return !FileManager.default.fileExists(atPath: url.path)
+    }
+}

@@ -3,6 +3,8 @@ import Foundation
 struct DesktopMessageAttachment: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
         case image
+        case video
+        case audio
         case text
         case inlineText = "inline_text"
         case file
@@ -14,6 +16,8 @@ struct DesktopMessageAttachment: Codable, Equatable, Sendable {
     let text: String?
     let localPath: String?
     let byteCount: Int?
+    let durationSeconds: Double?
+    let thumbnailPath: String?
 
     init(
         name: String,
@@ -22,7 +26,9 @@ struct DesktopMessageAttachment: Codable, Equatable, Sendable {
         dataURL: String? = nil,
         text: String? = nil,
         localPath: String? = nil,
-        byteCount: Int? = nil
+        byteCount: Int? = nil,
+        durationSeconds: Double? = nil,
+        thumbnailPath: String? = nil
     ) {
         self.name = name
         self.mimeType = mimeType
@@ -31,6 +37,8 @@ struct DesktopMessageAttachment: Codable, Equatable, Sendable {
         self.text = text
         self.localPath = localPath
         self.byteCount = byteCount
+        self.durationSeconds = durationSeconds
+        self.thumbnailPath = thumbnailPath
     }
 
     init(_ document: DesktopImportedDocument) {
@@ -38,9 +46,19 @@ struct DesktopMessageAttachment: Codable, Equatable, Sendable {
         mimeType = document.mimeType
         localPath = document.preservedFileURL?.path
         byteCount = document.byteCount
+        durationSeconds = document.durationSeconds
+        thumbnailPath = document.thumbnailURL?.path
         if document.image != nil {
             kind = .image
             dataURL = document.image?.dataURL
+            text = nil
+        } else if document.kind == .video {
+            kind = .video
+            dataURL = nil
+            text = nil
+        } else if document.kind == .audio {
+            kind = .audio
+            dataURL = nil
             text = nil
         } else if document.kind == .file || (document.text.isEmpty && document.preservedFileURL != nil) {
             kind = .file
@@ -124,6 +142,29 @@ extension DesktopTextProvider {
                     throw DesktopRuntimeError.message("图片附件缺少内容数据。")
                 }
                 return .image(DesktopMessageImage(url: url, name: attachment.name))
+            case .video:
+                let url = attachment.localPath.map { URL(fileURLWithPath: $0).absoluteString } ?? attachment.dataURL ?? ""
+                guard !url.isEmpty else { throw DesktopRuntimeError.message("视频附件缺少文件路径。") }
+                let poster = attachment.thumbnailPath.map { URL(fileURLWithPath: $0).absoluteString }
+                return .video(DesktopVideoMedia(
+                    url: url,
+                    title: attachment.name,
+                    posterURL: poster,
+                    mimeType: attachment.mimeType,
+                    fileSizeBytes: attachment.byteCount.map(Int64.init),
+                    durationSeconds: attachment.durationSeconds
+                ))
+            case .audio:
+                let url = attachment.localPath.map { URL(fileURLWithPath: $0).absoluteString } ?? attachment.dataURL ?? ""
+                guard !url.isEmpty else { throw DesktopRuntimeError.message("音频附件缺少文件路径。") }
+                return .audio(DesktopAudioMedia(
+                    url: url,
+                    fileName: attachment.name,
+                    title: attachment.name,
+                    mimeType: attachment.mimeType,
+                    fileSizeBytes: attachment.byteCount.map(Int64.init),
+                    durationSeconds: attachment.durationSeconds
+                ))
             case .text:
                 let meta = attachment.localPath.map { "\n[原始文件：\($0) (\(attachment.mimeType))]" } ?? ""
                 let doc = "\n\n--- \(attachment.name) ---\(meta)\n\(attachment.text ?? "")\n---\n"
@@ -176,6 +217,8 @@ extension DesktopTextProvider {
 
         let joinedText = parts.compactMap { $0.kind == .text ? $0.text : nil }.joined()
         let images = parts.compactMap { $0.kind == .image ? $0.image : nil }
-        return DesktopMessage(id: id, role: .user, text: joinedText, images: images, parts: parts)
+        let videos = parts.compactMap { $0.kind == .video ? $0.video : nil }
+        let audios = parts.compactMap { $0.kind == .audio ? $0.audio : nil }
+        return DesktopMessage(id: id, role: .user, text: joinedText, images: images, videos: videos, audios: audios, parts: parts)
     }
 }

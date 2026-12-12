@@ -264,7 +264,12 @@ enum IOSDialogueAttachmentUploader {
            let rawData = try? Data(contentsOf: URL(fileURLWithPath: path)),
            !rawData.isEmpty {
             let mime = selectedFile.resolvedMimeType
-            let kind = mime.lowercased().hasPrefix("image/") ? "image" : "file"
+            let lower = mime.lowercased()
+            let kind: String
+            if lower.hasPrefix("image/") { kind = "image" }
+            else if lower.hasPrefix("video/") { kind = "video" }
+            else if lower.hasPrefix("audio/") { kind = "audio" }
+            else { kind = "file" }
             return (rawData, mime, kind)
         }
         let previewData = Data(selectedFile.preview.utf8)
@@ -277,11 +282,12 @@ enum IOSDialogueAttachmentUploader {
     /// Payloads larger than 128 KiB are uploaded to `/v2/relay/items` first to obtain a `relayId`.
     static func prepareAttachments(
         imageDataURLs: [String],
+        mediaItems: [ChatViewModel.PendingChatMedia] = [],
         selectedFile: SelectedDocumentReadResult?,
         client: MacGatewayClient,
         targetDeviceId: String? = nil
     ) async throws -> [MacGatewayDialogueAttachmentInput] {
-        guard imageDataURLs.count + (selectedFile == nil ? 0 : 1) <= 6 else {
+        guard imageDataURLs.count + mediaItems.count + (selectedFile == nil ? 0 : 1) <= 6 else {
             throw MacGatewayError.server(macGatewayL("一次最多发送 6 个附件，草稿已保留。"))
         }
         let images = try imageDataURLs.map { url in
@@ -290,15 +296,29 @@ enum IOSDialogueAttachmentUploader {
             }
             return parsed
         }
+        for item in mediaItems {
+            if item.fileSizeBytes > Int64(MacGatewayClient.relayMaxDecodedBytes) {
+                throw MacGatewayError.server(ChatViewModel.formatOversizeMessage(
+                    bytes: item.fileSizeBytes,
+                    limitBytes: Int64(MacGatewayClient.relayMaxDecodedBytes),
+                    isRemote: true
+                ))
+            }
+        }
         let resolvedFile = selectedFile.flatMap { resolveSelectedFilePayload($0) }
         if selectedFile != nil && resolvedFile == nil {
             throw MacGatewayError.server(macGatewayL("无法读取所选文件内容，草稿已保留。"))
         }
-        let totalBytes = images.reduce(resolvedFile?.data.count ?? 0) { $0 + $1.decodedByteCount }
-        guard totalBytes <= MacGatewayClient.relayMaxDecodedBytes else {
-            throw MacGatewayError.server(macGatewayL("附件总大小超过 8 MiB，草稿已保留。"))
+        let mediaBytes = mediaItems.reduce(Int64(0)) { $0 + $1.fileSizeBytes }
+        let totalBytes = Int64(images.reduce(resolvedFile?.data.count ?? 0) { $0 + $1.decodedByteCount }) + mediaBytes
+        guard totalBytes <= Int64(MacGatewayClient.relayMaxDecodedBytes) else {
+            throw MacGatewayError.server(ChatViewModel.formatOversizeMessage(
+                bytes: totalBytes,
+                limitBytes: Int64(MacGatewayClient.relayMaxDecodedBytes),
+                isRemote: true
+            ))
         }
-        guard !images.isEmpty || resolvedFile != nil else { return [] }
+        guard !images.isEmpty || !mediaItems.isEmpty || resolvedFile != nil else { return [] }
         if targetDeviceId == nil { try await client.requireDialogueAttachments() }
 
         var attachments: [MacGatewayDialogueAttachmentInput] = []
@@ -329,6 +349,51 @@ enum IOSDialogueAttachmentUploader {
                         mimeType: parsed.mimeType,
                         filename: filename,
                         dataBase64: parsed.base64
+                    )
+                )
+            }
+        }
+
+        for item in mediaItems {
+            let rawData: Data
+            do {
+                rawData = try Data(contentsOf: item.fileURL, options: [.mappedIfSafe])
+            } catch {
+                throw MacGatewayError.server("无法读取附件「\(item.fileName)」，草稿已保留。")
+            }
+            guard !rawData.isEmpty, rawData.count <= MacGatewayClient.relayMaxDecodedBytes else {
+                throw MacGatewayError.server(ChatViewModel.formatOversizeMessage(
+                    bytes: Int64(rawData.count),
+                    limitBytes: Int64(MacGatewayClient.relayMaxDecodedBytes),
+                    isRemote: true
+                ))
+            }
+            let b64 = rawData.base64EncodedString()
+            let kind = item.kind == .video ? "video" : "audio"
+            if targetDeviceId != nil || rawData.count > MacGatewayClient.relayInlineAttachmentThresholdBytes {
+                let meta = try await client.createRelayItem(
+                    IOSRelayItemCreateRequest(
+                        kind: kind,
+                        targetDeviceId: targetDeviceId,
+                        mimeType: item.mimeType,
+                        filename: item.fileName,
+                        dataBase64: b64,
+                        ttlSeconds: 3600
+                    )
+                )
+                attachments.append(
+                    MacGatewayDialogueAttachmentInput(
+                        relayId: meta.id,
+                        mimeType: item.mimeType,
+                        filename: item.fileName
+                    )
+                )
+            } else {
+                attachments.append(
+                    MacGatewayDialogueAttachmentInput(
+                        mimeType: item.mimeType,
+                        filename: item.fileName,
+                        dataBase64: b64
                     )
                 )
             }

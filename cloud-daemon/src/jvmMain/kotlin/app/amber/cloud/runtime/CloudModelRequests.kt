@@ -5,6 +5,7 @@ import app.amber.ai.core.Tool
 import app.amber.ai.provider.*
 import app.amber.ai.provider.claude.claudeProviderWithClient
 import app.amber.ai.provider.openai.openAIProviderWithClient
+import app.amber.ai.registry.ModelRegistry
 import app.amber.ai.ui.MessageStreamAccumulator
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
@@ -70,6 +71,32 @@ class KmpProviderModelClient(
             else -> false
         }
 
+    override val supportedMediaModalities: Set<Modality>
+        get() {
+            val registered = ModelRegistry.MODEL_INPUT_MODALITIES.getData(modelId).toSet()
+            return when (providerSetting) {
+                is ProviderSetting.Claude -> setOf(Modality.IMAGE)
+                is ProviderSetting.OpenAI -> {
+                    val usesResponses = providerSetting.useResponseApi ||
+                        providerSetting.authMode == OpenAIAuthMode.CODEX_OAUTH ||
+                        providerSetting.authMode == OpenAIAuthMode.CHATGPT_SIWC ||
+                        modelId.substringAfterLast('/').lowercase().startsWith("muse-spark")
+                    if (usesResponses) {
+                        setOf(Modality.IMAGE)
+                    } else {
+                        val baseUrl = providerSetting.baseUrl
+                        val host = runCatching { java.net.URI(baseUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+                        buildSet {
+                            add(Modality.IMAGE)
+                            if (Modality.AUDIO in registered) add(Modality.AUDIO)
+                            if (host != "api.openai.com" && Modality.VIDEO in registered) add(Modality.VIDEO)
+                        }
+                    }
+                }
+                else -> registered.intersect(setOf(Modality.IMAGE, Modality.AUDIO, Modality.VIDEO)) + Modality.IMAGE
+            }
+        }
+
     override suspend fun generateReply(messages: List<UIMessage>, tools: List<Tool>): UIMessage =
         generateReplyInternal(messages, tools, maxOutputTokens = null)
 
@@ -89,7 +116,11 @@ class KmpProviderModelClient(
         maxOutputTokens: Int?,
     ): UIMessage {
         val params = TextGenerationParams(
-            model = Model(modelId = modelId, abilities = if (tools.isEmpty()) emptyList() else listOf(ModelAbility.TOOL)),
+            model = Model(
+                modelId = modelId,
+                inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(modelId),
+                abilities = if (tools.isEmpty()) emptyList() else listOf(ModelAbility.TOOL),
+            ),
             tools = tools,
             maxTokens = maxOutputTokens,
         )
@@ -122,6 +153,7 @@ class KmpProviderModelClient(
     ): UIMessage {
         val model = Model(
             modelId = modelId,
+            inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(modelId),
             abilities = if (tools.isEmpty()) emptyList() else listOf(ModelAbility.TOOL),
         )
         val params = TextGenerationParams(model = model, tools = tools)

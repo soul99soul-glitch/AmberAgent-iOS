@@ -371,7 +371,7 @@ struct ChatView: View {
             isPresented: $attachmentPickerState.isPhotoPickerPresented,
             selection: $attachmentPickerState.photoPickerItems,
             maxSelectionCount: ChatViewModel.maxImagesPerMessage,
-            matching: .images
+            matching: .any(of: [.images, .videos])
         )
         .onChange(of: attachmentPickerState.photoPickerItems) { _, items in
             handlePhotoPickerSelection(items)
@@ -1205,7 +1205,8 @@ struct ChatView: View {
     }
 
     var chatImageAttachmentStatus: ComposerAttachmentStatus? {
-        switch viewModel.imageAttachmentState {
+        let isRemote = isCloudMainDialogueActive || isUnifiedMacDelegationTargeted
+        switch viewModel.attachmentValidationState(isRemoteTarget: isRemote) {
         case .blocked(let message):
             return .warning(message)
         case .fallback:

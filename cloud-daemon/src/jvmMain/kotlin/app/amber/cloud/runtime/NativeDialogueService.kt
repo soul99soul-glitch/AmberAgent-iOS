@@ -79,7 +79,12 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                     ?: throw IllegalArgumentException("invalid_attachment")
                 require(mime.isNotEmpty()) { "invalid_attachment" }
                 inline += RelayItemCreateRequest(
-                    kind = if (mime.startsWith("image/", ignoreCase = true)) "image" else "file",
+                    kind = when {
+                        mime.startsWith("image/", ignoreCase = true) -> "image"
+                        mime.startsWith("video/", ignoreCase = true) -> "video"
+                        mime.startsWith("audio/", ignoreCase = true) -> "audio"
+                        else -> "file"
+                    },
                     mimeType = mime,
                     filename = att.filename,
                     dataBase64 = b64,

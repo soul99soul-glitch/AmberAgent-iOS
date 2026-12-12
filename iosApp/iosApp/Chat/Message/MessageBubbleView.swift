@@ -1307,6 +1307,8 @@ private struct MessageBubbleStatefulContent: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             case .video(_, let partIndex, let video):
                 ChatVideoCard(video: ChatVideoDescriptor(part: video, id: "\(message.id):video:\(partIndex)"))
+            case .audio(_, let partIndex, let audio):
+                ChatAudioAttachmentCard(audio: ChatAudioDescriptor(part: audio, id: "\(message.id):audio:\(partIndex)"))
             case .miniApp(_, _, let miniApp):
                 IOSMiniAppChatCard(
                     part: miniApp,
@@ -1371,6 +1373,8 @@ private struct MessageBubbleStatefulContent: View {
             ForEach(Array(tool.output.enumerated()), id: \.offset) { index, output in
                 if let video = output as? UIMessagePart.Video {
                     ChatVideoCard(video: ChatVideoDescriptor(part: video, id: "\(tool.toolCallId):video:\(index)"))
+                } else if let audio = output as? UIMessagePart.Audio {
+                    ChatAudioAttachmentCard(audio: ChatAudioDescriptor(part: audio, id: "\(tool.toolCallId):audio:\(index)"))
                 }
             }
         } else {
@@ -1483,6 +1487,10 @@ private struct MessageBubbleStatefulContent: View {
                 }
             } else if let video = part as? UIMessagePart.Video {
                 ChatVideoCard(video: ChatVideoDescriptor(part: video, id: "\(message.id):video:\(partIndex)"))
+                    .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+            } else if let audio = part as? UIMessagePart.Audio {
+                ChatAudioAttachmentCard(audio: ChatAudioDescriptor(part: audio, id: "\(message.id):audio:\(partIndex)"))
+                    .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
             } else if let miniApp = part as? UIMessagePart.MiniApp {
                 IOSMiniAppChatCard(
                     part: miniApp,
@@ -1508,6 +1516,8 @@ private struct MessageBubbleStatefulContent: View {
                     ForEach(Array(tool.output.enumerated()), id: \.offset) { index, output in
                         if let video = output as? UIMessagePart.Video {
                             ChatVideoCard(video: ChatVideoDescriptor(part: video, id: "\(tool.toolCallId):video:\(index)"))
+                        } else if let audio = output as? UIMessagePart.Audio {
+                            ChatAudioAttachmentCard(audio: ChatAudioDescriptor(part: audio, id: "\(tool.toolCallId):audio:\(index)"))
                         }
                     }
                 } else {

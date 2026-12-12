@@ -35,6 +35,7 @@ internal data class DesktopModelOptions(
     val customHeaders: Map<String, String> = emptyMap(),
     val customBody: String? = null,
     val supportsVision: Boolean? = null,
+    val inputModalities: List<String>? = null,
 )
 
 @Serializable
@@ -44,6 +45,7 @@ internal data class DesktopCatalogModel(
     val contextWindowTokens: Int? = null,
     val maxOutputTokens: Int? = null,
     val supportsVision: Boolean? = null,
+    val inputModalities: List<String>? = null,
     val metadataLabel: String? = null,
     val supportedReasoningLevels: List<String>? = null,
 )
@@ -61,11 +63,26 @@ internal fun desktopModelParams(json: String): TextGenerationParams {
     // for model IDs it does not recognise (gateway aliases, new releases).
     abilities += ModelAbility.TOOL
     if (options.reasoning.isEnabled) abilities += ModelAbility.REASONING
-    val inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(wireID).toMutableSet()
-    when (options.supportsVision) {
-        true -> inputModalities += Modality.IMAGE
-        false -> inputModalities -= Modality.IMAGE
-        null -> Unit
+    val inputModalities = if (options.inputModalities != null) {
+        options.inputModalities.mapNotNull { token ->
+            when (token.trim().lowercase()) {
+                "text" -> Modality.TEXT
+                "image" -> Modality.IMAGE
+                "audio" -> Modality.AUDIO
+                "video" -> Modality.VIDEO
+                else -> null
+            }
+        }.toMutableSet().also { parsed ->
+            if (parsed.isEmpty()) parsed += Modality.TEXT
+        }
+    } else {
+        ModelRegistry.MODEL_INPUT_MODALITIES.getData(wireID).toMutableSet().also { defaults ->
+            when (options.supportsVision) {
+                true -> defaults += Modality.IMAGE
+                false -> defaults -= Modality.IMAGE
+                null -> Unit
+            }
+        }
     }
     val headers = options.customHeaders.map { (name, value) ->
         require(name.isNotBlank() && name.all { it.isLetterOrDigit() && it.code < 128 || it in "!#$%&'*+-.^_`|~" }) { "Invalid header name" }
@@ -91,14 +108,19 @@ internal fun desktopModelParams(json: String): TextGenerationParams {
 
 internal fun desktopCatalogJSON(models: List<Model>, authMode: OpenAIAuthMode? = null): String = modelJson.encodeToString(models.map { model ->
     val hasExplicitRichMetadata = model.metadataLabel != null
-    val supportsVision = Modality.IMAGE in model.inputModalities ||
-        (!hasExplicitRichMetadata && authMode != OpenAIAuthMode.CHATGPT_SIWC && Modality.IMAGE in ModelRegistry.MODEL_INPUT_MODALITIES.getData(model.modelId))
+    val resolvedModalities = if (model.inputModalities.size > 1 || hasExplicitRichMetadata || authMode == OpenAIAuthMode.CHATGPT_SIWC) {
+        model.inputModalities
+    } else {
+        (model.inputModalities + ModelRegistry.MODEL_INPUT_MODALITIES.getData(model.modelId)).distinct()
+    }
+    val supportsVision = Modality.IMAGE in resolvedModalities
     DesktopCatalogModel(
         modelID = model.modelId,
         name = model.displayName.ifBlank { model.modelId },
         contextWindowTokens = model.contextWindowTokens ?: ModelRegistry.MODEL_CONTEXT_WINDOW.getData(model.modelId),
         maxOutputTokens = model.maxOutputTokens,
         supportsVision = supportsVision,
+        inputModalities = resolvedModalities.map { it.name.lowercase() },
         metadataLabel = model.metadataLabel,
         supportedReasoningLevels = model.supportedReasoningLevels,
     )

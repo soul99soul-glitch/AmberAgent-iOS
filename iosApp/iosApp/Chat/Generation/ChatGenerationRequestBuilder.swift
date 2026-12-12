@@ -452,40 +452,205 @@ extension ChatViewModel {
         } else {
             hydratedMessages = messages
         }
-        guard !Self.modelSupportsImageInput(model) else { return hydratedMessages }
-        let imageURLs = hydratedMessages.flatMap(\.parts).compactMap { ($0 as? UIMessagePart.Image)?.url }
-        guard !imageURLs.isEmpty else { return hydratedMessages }
-        let texts = try await performVisionRecognition(
-            imageURLs: imageURLs,
-            settings: settings,
-            conversationId: conversationId
-        ).get()
-        try Task.checkCancellation()
-        cacheVisionRecognitionTexts(texts)
-        return try hydratedMessages.map { message in
-            guard message.parts.contains(where: { $0 is UIMessagePart.Image }) else { return message }
-            let newParts: [UIMessagePart] = try message.parts.map { part in
-                guard let image = part as? UIMessagePart.Image else { return part }
-                guard let recognized = texts[image.url] else {
-                    throw VisionRecognitionError(message: IOSAppLocalization.string(
-                        "视觉识别模型没有返回可用内容",
-                        defaultValue: "视觉识别模型没有返回可用内容"
-                    ))
+        let imageHandledMessages: [UIMessage]
+        if Self.modelSupportsImageInput(model) {
+            imageHandledMessages = hydratedMessages
+        } else {
+            let imageURLs = hydratedMessages.flatMap(\.parts).compactMap { ($0 as? UIMessagePart.Image)?.url }
+            if imageURLs.isEmpty {
+                imageHandledMessages = hydratedMessages
+            } else {
+                let texts = try await performVisionRecognition(
+                    imageURLs: imageURLs,
+                    settings: settings,
+                    conversationId: conversationId
+                ).get()
+                try Task.checkCancellation()
+                cacheVisionRecognitionTexts(texts)
+                imageHandledMessages = try hydratedMessages.map { message in
+                    guard message.parts.contains(where: { $0 is UIMessagePart.Image }) else { return message }
+                    let newParts: [UIMessagePart] = try message.parts.map { part in
+                        guard let image = part as? UIMessagePart.Image else { return part }
+                        guard let recognized = texts[image.url] else {
+                            throw VisionRecognitionError(message: IOSAppLocalization.string(
+                                "视觉识别模型没有返回可用内容",
+                                defaultValue: "视觉识别模型没有返回可用内容"
+                            ))
+                        }
+                        return UIMessagePart.Text(text: recognized, metadata: nil)
+                    }
+                    return UIMessage(
+                        id: message.id,
+                        role: message.role,
+                        parts: newParts,
+                        annotations: message.annotations,
+                        createdAt: message.createdAt,
+                        finishedAt: message.finishedAt,
+                        modelId: message.modelId,
+                        usage: message.usage,
+                        translation: message.translation
+                    )
                 }
-                return UIMessagePart.Text(text: recognized, metadata: nil)
             }
-            return UIMessage(
-                id: message.id,
-                role: message.role,
-                parts: newParts,
-                annotations: message.annotations,
-                createdAt: message.createdAt,
-                finishedAt: message.finishedAt,
-                modelId: message.modelId,
-                usage: message.usage,
-                translation: message.translation
+        }
+        return try await Self.prepareOutboundMediaAttachments(
+            imageHandledMessages,
+            model: model,
+            provider: ChatProviderConfiguration.provider(for: model, providers: settings.providers)
+        )
+    }
+
+    /// Outbound-only media encoding & protocol compatibility projection (Contract §1.2, §2.1, §2.2.4).
+    /// Reads `file://` Video/Audio off the main actor right before HTTP submission, enforces the 15 MB
+    /// cap before loading bytes, and degrades incompatible historical turns to text placeholders without
+    /// mutating persisted conversation history.
+    static func prepareOutboundMediaAttachments(
+        _ messages: [UIMessage],
+        model: Model,
+        provider: ProviderSetting?
+    ) async throws -> [UIMessage] {
+        let hasMedia = messages.contains { msg in
+            msg.parts.contains { $0 is UIMessagePart.Video || $0 is UIMessagePart.Audio }
+        }
+        guard hasMedia else { return messages }
+
+        let modelSupportsVideo = modelSupportsVideoInput(model)
+        let modelSupportsAudio = modelSupportsAudioInput(model)
+        let providerSupportsVideo: Bool
+        let providerSupportsAudio: Bool
+        let isOfficialOpenAI: Bool
+        if provider is ProviderSetting.Claude {
+            providerSupportsVideo = false
+            providerSupportsAudio = false
+            isOfficialOpenAI = false
+        } else if let openAI = provider as? ProviderSetting.OpenAI {
+            let wireId = model.modelId.split(separator: "/").last.map(String.init)?.lowercased() ?? model.modelId.lowercased()
+            let usesResponses = openAI.useResponseApi
+                || openAI.authMode == OpenAIAuthMode.codexOauth
+                || openAI.authMode == OpenAIAuthMode.chatgptSiwc
+                || wireId.hasPrefix("muse-spark")
+            let host = URL(string: openAI.baseUrl)?.host?.lowercased() ?? ""
+            isOfficialOpenAI = host == "api.openai.com"
+            providerSupportsAudio = !usesResponses
+            providerSupportsVideo = !usesResponses && !isOfficialOpenAI
+        } else {
+            providerSupportsVideo = true
+            providerSupportsAudio = true
+            isOfficialOpenAI = false
+        }
+
+        let allowVideo = modelSupportsVideo && providerSupportsVideo
+        let allowAudio = modelSupportsAudio && providerSupportsAudio
+        let lastUserIndex = messages.lastIndex { $0.role == MessageRole.user }
+        nonisolated(unsafe) let sourceMessages = messages
+
+        return try await Task.detached(priority: .userInitiated) {
+            try sourceMessages.enumerated().map { index, message in
+                guard message.parts.contains(where: { $0 is UIMessagePart.Video || $0 is UIMessagePart.Audio }) else {
+                    return message
+                }
+                let isLatestUserTurn = (index == lastUserIndex)
+                let newParts: [UIMessagePart] = try message.parts.map { part in
+                    if let video = part as? UIMessagePart.Video {
+                        if !allowVideo || video.isMissingBlobPlaceholder() {
+                            return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: false), metadata: nil)
+                        }
+                        if video.url.hasPrefix("data:") || video.url.hasPrefix("http://") || video.url.hasPrefix("https://") {
+                            return video
+                        }
+                        if let fileURL = URL(string: video.url), fileURL.isFileURL {
+                            if !FileManager.default.fileExists(atPath: fileURL.path) {
+                                return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: false), metadata: nil)
+                            }
+                            do {
+                                let dataURL = try Self.encodeLocalMediaFileToDataURL(
+                                    fileURL: fileURL,
+                                    mimeType: video.mime.isEmpty ? "video/mp4" : video.mime,
+                                    displayName: video.displayFileName()
+                                )
+                                return video.withUrl(newUrl: dataURL)
+                            } catch {
+                                if isLatestUserTurn { throw error }
+                                return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: false), metadata: nil)
+                            }
+                        }
+                        return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: false), metadata: nil)
+                    }
+                    if let audio = part as? UIMessagePart.Audio {
+                        let ext = Self.normalizedAudioFormat(mimeType: audio.mime, fileName: audio.fileName)
+                        let formatAllowed = !isOfficialOpenAI || ext == "wav" || ext == "mp3"
+                        if !allowAudio || !formatAllowed || audio.isMissingBlobPlaceholder() {
+                            return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)
+                        }
+                        if audio.url.hasPrefix("data:") {
+                            return audio
+                        }
+                        if let fileURL = URL(string: audio.url), fileURL.isFileURL {
+                            if !FileManager.default.fileExists(atPath: fileURL.path) {
+                                return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)
+                            }
+                            do {
+                                let dataURL = try Self.encodeLocalMediaFileToDataURL(
+                                    fileURL: fileURL,
+                                    mimeType: audio.mime.isEmpty ? "audio/mpeg" : audio.mime,
+                                    displayName: audio.displayFileName()
+                                )
+                                return audio.withUrl(newUrl: dataURL)
+                            } catch {
+                                if isLatestUserTurn { throw error }
+                                return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)
+                            }
+                        }
+                        return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)
+                    }
+                    return part
+                }
+                return UIMessage(
+                    id: message.id,
+                    role: message.role,
+                    parts: newParts,
+                    annotations: message.annotations,
+                    createdAt: message.createdAt,
+                    finishedAt: message.finishedAt,
+                    modelId: message.modelId,
+                    usage: message.usage,
+                    translation: message.translation
+                )
+            }
+        }.value
+    }
+
+    private nonisolated static func encodeLocalMediaFileToDataURL(
+        fileURL: URL,
+        mimeType: String,
+        displayName: String
+    ) throws -> String {
+        let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey])
+        if let size = values?.fileSize, Int64(size) > ChatViewModel.maxLocalInlineMediaBytes {
+            throw NSError(
+                domain: "AmberAgent.MediaAttachment",
+                code: 413,
+                userInfo: [NSLocalizedDescriptionKey: "媒体附件「\(displayName)」超过 15 MB 上限，无法发送。"]
             )
         }
+        let data = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
+        guard !data.isEmpty else {
+            throw NSError(
+                domain: "AmberAgent.MediaAttachment",
+                code: 422,
+                userInfo: [NSLocalizedDescriptionKey: "媒体附件「\(displayName)」内容为空，无法发送。"]
+            )
+        }
+        guard Int64(data.count) <= ChatViewModel.maxLocalInlineMediaBytes else {
+            throw NSError(
+                domain: "AmberAgent.MediaAttachment",
+                code: 413,
+                userInfo: [NSLocalizedDescriptionKey: "媒体附件「\(displayName)」超过 15 MB 上限，无法发送。"]
+            )
+        }
+        let cleanMime = mimeType.split(separator: ";").first.map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? mimeType
+        return "data:\(cleanMime);base64,\(data.base64EncodedString())"
     }
 
 #if DEBUG

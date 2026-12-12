@@ -208,7 +208,7 @@ final class ChatMediaTests: XCTestCase {
             message(.assistant, [UIMessagePart.Text(text: "图片、视频和文字应保持稳定的纵向排版。", metadata: nil)]),
             message(.user, [UIMessagePart.Image(url: imageURL, metadata: nil)]),
             message(.assistant, [UIMessagePart.Image(url: "data:image/png;base64,YmFk", metadata: nil)]),
-            message(.assistant, [UIMessagePart.Video(url: "https://example.com/video.mp4", metadata: nil)])
+            message(.assistant, [UIMessagePart.Video(url: "https://example.com/video.mp4", mime: "video/mp4", metadata: nil)])
         ]
         let timeline = NativeChatTimelineView(
             signal: ChatMessageUpdateSignal(revision: 0, reason: .initialLoad), configurationIssue: nil,

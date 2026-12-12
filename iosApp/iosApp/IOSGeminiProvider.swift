@@ -36,6 +36,7 @@ enum IOSGeminiError: LocalizedError, Equatable {
     case unsupportedModel(String)
     case httpStatus(Int, String = "")
     case stream(String)
+    case mediaEncodingFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -66,6 +67,8 @@ enum IOSGeminiError: LocalizedError, Equatable {
                 ? "Gemini 请求未能完成，请检查网络或模型配置后重试。"
                 : "Gemini 请求未能完成：\(detail)"
         case .stream(let message):
+            return message
+        case .mediaEncodingFailed(let message):
             return message
         }
     }
@@ -238,14 +241,25 @@ enum IOSGeminiPayloadBuilder {
         return ["parts": [["text": text]]]
     }
 
+    static let maxInlineMediaBytes = 15 * 1024 * 1024
+
     static func makeContents(_ messages: [UIMessage]) -> [[String: Any]] {
+        (try? makeContentsThrowing(messages)) ?? []
+    }
+
+    static func makeContentsThrowing(_ messages: [UIMessage]) throws -> [[String: Any]] {
         var contents: [[String: Any]] = []
         for message in messages where message.role != MessageRole.system {
             if message.role == MessageRole.assistant {
-                appendModelMessage(message, to: &contents)
+                try appendModelMessage(message, to: &contents)
             } else {
                 // USER and TOOL roles both map to Gemini "user" turns.
-                let parts = message.parts.compactMap(partToJSON)
+                var parts: [[String: Any]] = []
+                for part in message.parts {
+                    if let json = try partToJSONThrowing(part) {
+                        parts.append(json)
+                    }
+                }
                 guard !parts.isEmpty else { continue }
                 contents.append(["role": "user", "parts": parts])
             }
@@ -253,7 +267,7 @@ enum IOSGeminiPayloadBuilder {
         return contents
     }
 
-    private static func appendModelMessage(_ message: UIMessage, to contents: inout [[String: Any]]) {
+    private static func appendModelMessage(_ message: UIMessage, to contents: inout [[String: Any]]) throws {
         var modelParts: [[String: Any]] = []
         var responseParts: [[String: Any]] = []
         func flushGroup() {
@@ -277,7 +291,7 @@ enum IOSGeminiPayloadBuilder {
                 }
                 continue
             }
-            if let json = partToJSON(part) {
+            if let json = try partToJSONThrowing(part) {
                 if !responseParts.isEmpty { flushGroup() }
                 modelParts.append(json)
             }
@@ -305,15 +319,92 @@ enum IOSGeminiPayloadBuilder {
         return ["functionResponse": response]
     }
 
-    private static func partToJSON(_ part: UIMessagePart) -> [String: Any]? {
+    private static func partToJSONThrowing(_ part: UIMessagePart) throws -> [String: Any]? {
         if let text = part as? UIMessagePart.Text {
             return ["text": text.text]
         }
         if let image = part as? UIMessagePart.Image {
             return inlineImagePart(image)
         }
-        // Audio/video/other modalities are not supported by the iOS Gemini transport yet.
+        if let video = part as? UIMessagePart.Video {
+            if video.url == "amber-missing-blob://video" {
+                return ["text": video.historicalPlaceholderText(earlier: false)]
+            }
+            return try inlineMediaPart(
+                url: video.url,
+                fallbackMime: video.mime.isEmpty ? "video/mp4" : video.mime,
+                expectedPrefix: "video/",
+                displayName: video.displayFileName()
+            )
+        }
+        if let audio = part as? UIMessagePart.Audio {
+            if audio.url == "amber-missing-blob://audio" {
+                return ["text": audio.historicalPlaceholderText(earlier: false)]
+            }
+            return try inlineMediaPart(
+                url: audio.url,
+                fallbackMime: audio.mime.isEmpty ? "audio/mpeg" : audio.mime,
+                expectedPrefix: "audio/",
+                displayName: audio.displayFileName()
+            )
+        }
         return nil
+    }
+
+    private static func inlineMediaPart(
+        url: String,
+        fallbackMime: String,
+        expectedPrefix: String,
+        displayName: String
+    ) throws -> [String: Any] {
+        let prefix = "data:"
+        if url.hasPrefix(prefix),
+           let separator = url.range(of: ";base64,"),
+           separator.lowerBound > url.startIndex {
+            let headerMime = String(url[url.index(url.startIndex, offsetBy: prefix.count)..<separator.lowerBound])
+                .split(separator: ";").first.map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let mimeType = headerMime.lowercased().hasPrefix(expectedPrefix) ? headerMime : fallbackMime
+            let data = String(url[separator.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard mimeType.lowercased().hasPrefix(expectedPrefix), !data.isEmpty else {
+                throw IOSGeminiError.mediaEncodingFailed("无法编码媒体附件「\(displayName)」：数据为空或格式不受支持。")
+            }
+            let approxBytes = (data.utf8.count * 3) / 4
+            guard approxBytes <= maxInlineMediaBytes else {
+                throw IOSGeminiError.mediaEncodingFailed("媒体附件「\(displayName)」超过 15 MB 上限，无法发送。")
+            }
+            return ["inlineData": ["mimeType": mimeType, "data": data]]
+        }
+
+        if let fileURL = URL(string: url), fileURL.isFileURL {
+            guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                throw IOSGeminiError.mediaEncodingFailed("媒体附件「\(displayName)」的本地文件不存在或已被移除。")
+            }
+            let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey])
+            if let fileSize = values?.fileSize, fileSize > maxInlineMediaBytes {
+                throw IOSGeminiError.mediaEncodingFailed("媒体附件「\(displayName)」超过 15 MB 上限，无法发送。")
+            }
+            let rawData: Data
+            do {
+                rawData = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
+            } catch {
+                throw IOSGeminiError.mediaEncodingFailed("读取媒体附件「\(displayName)」失败：\(error.localizedDescription)")
+            }
+            guard !rawData.isEmpty else {
+                throw IOSGeminiError.mediaEncodingFailed("媒体附件「\(displayName)」内容为空。")
+            }
+            guard rawData.count <= maxInlineMediaBytes else {
+                throw IOSGeminiError.mediaEncodingFailed("媒体附件「\(displayName)」超过 15 MB 上限，无法发送。")
+            }
+            let cleanMime = fallbackMime.split(separator: ";").first.map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? fallbackMime
+            guard cleanMime.lowercased().hasPrefix(expectedPrefix) else {
+                throw IOSGeminiError.mediaEncodingFailed("媒体附件「\(displayName)」的 MIME 类型（\(cleanMime)）不受支持。")
+            }
+            return ["inlineData": ["mimeType": cleanMime, "data": rawData.base64EncodedString()]]
+        }
+
+        throw IOSGeminiError.mediaEncodingFailed("媒体附件「\(displayName)」缺少可用的本地文件或内联数据。")
     }
 
     private static func inlineImagePart(_ part: UIMessagePart) -> [String: Any]? {
@@ -420,6 +511,14 @@ enum IOSGeminiPayloadBuilder {
         params: TextGenerationParams,
         includeThinkingConfig: Bool = true
     ) -> [String: Any] {
+        (try? makeBodyThrowing(messages: messages, params: params, includeThinkingConfig: includeThinkingConfig)) ?? [:]
+    }
+
+    static func makeBodyThrowing(
+        messages: [UIMessage],
+        params: TextGenerationParams,
+        includeThinkingConfig: Bool = true
+    ) throws -> [String: Any] {
         var body: [String: Any] = [:]
         if let system = systemInstruction(from: messages) {
             body["systemInstruction"] = system
@@ -428,7 +527,7 @@ enum IOSGeminiPayloadBuilder {
         if !generation.isEmpty {
             body["generationConfig"] = generation
         }
-        body["contents"] = makeContents(messages)
+        body["contents"] = try makeContentsThrowing(messages)
         if !params.tools.isEmpty {
             let declarations = functionDeclarations(tools: params.tools)
             if !declarations.isEmpty {
@@ -1050,7 +1149,7 @@ final class IOSGeminiClient {
         messages: [UIMessage],
         params: TextGenerationParams
     ) async throws -> (URLRequest, String) {
-        let inner = IOSGeminiPayloadBuilder.makeBody(
+        let inner = try IOSGeminiPayloadBuilder.makeBodyThrowing(
             messages: messages,
             params: params,
             includeThinkingConfig: !IOSGeminiProviderResolver.isAntigravityOAuth(provider)

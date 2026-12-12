@@ -10,9 +10,13 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.TokenUsage
 import app.amber.ai.core.merge
@@ -295,7 +299,9 @@ data class UIMessage(
     }
 
     fun hasBase64Part(): Boolean = parts.any {
-        it is UIMessagePart.Image && it.url.startsWith("data:")
+        (it is UIMessagePart.Image && it.url.startsWith("data:")) ||
+            (it is UIMessagePart.Video && it.url.startsWith("data:")) ||
+            (it is UIMessagePart.Audio && it.url.startsWith("data:"))
     }
 
     operator fun plus(chunk: MessageChunk): UIMessage {
@@ -491,6 +497,7 @@ sealed class UIMessagePart {
     @SerialName("video")
     data class Video(
         val url: String,
+        val mime: String = "video/mp4",
         override var metadata: JsonObject? = null
     ) : UIMessagePart()
 
@@ -498,12 +505,8 @@ sealed class UIMessagePart {
     @SerialName("audio")
     data class Audio(
         val url: String,
-        // Default so old persisted JSON without this field still deserializes. Render
-        // layer falls back to the URL's last path segment when fileName is blank.
-        // (mime intentionally not stored — every audio encoder downstream hard-codes
-        // `audio/mp3` today, so plumbing a per-file mime would be a half-wired
-        // feature. Add it when an encoder actually starts honouring it.)
         val fileName: String = "",
+        val mime: String = "audio/mpeg",
         override var metadata: JsonObject? = null
     ) : UIMessagePart()
 
@@ -864,3 +867,177 @@ data class UIMessageChoice(
     val message: UIMessage?,
     val finishReason: String?
 )
+
+const val MEDIA_METADATA_FILE_NAME_KEY = "fileName"
+const val MEDIA_METADATA_FILE_SIZE_BYTES_KEY = "fileSizeBytes"
+const val MEDIA_METADATA_DURATION_SECONDS_KEY = "durationSeconds"
+const val MEDIA_METADATA_THUMBNAIL_PATH_KEY = "thumbnailPath"
+
+fun mediaAttachmentMetadata(
+    fileName: String? = null,
+    fileSizeBytes: Long? = null,
+    durationSeconds: Double? = null,
+    thumbnailPath: String? = null,
+): JsonObject? {
+    val cleanFileName = fileName?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanSize = fileSizeBytes?.takeIf { it > 0L }
+    val cleanDuration = durationSeconds?.takeIf { it.isFinite() && it > 0.0 }
+    val cleanThumb = thumbnailPath?.trim()?.takeIf { it.isNotEmpty() }
+    if (cleanFileName == null && cleanSize == null && cleanDuration == null && cleanThumb == null) return null
+    return buildJsonObject {
+        cleanFileName?.let { put(MEDIA_METADATA_FILE_NAME_KEY, it) }
+        cleanSize?.let { put(MEDIA_METADATA_FILE_SIZE_BYTES_KEY, it) }
+        cleanDuration?.let { put(MEDIA_METADATA_DURATION_SECONDS_KEY, it) }
+        cleanThumb?.let { put(MEDIA_METADATA_THUMBNAIL_PATH_KEY, it) }
+    }
+}
+
+fun JsonObject?.mediaFileName(): String? =
+    this?.get(MEDIA_METADATA_FILE_NAME_KEY)?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        ?: this?.get("app.amber.media.title")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+
+fun JsonObject?.mediaFileSizeBytes(): Long? =
+    this?.get(MEDIA_METADATA_FILE_SIZE_BYTES_KEY)?.jsonPrimitive?.longOrNull?.takeIf { it > 0L }
+
+fun JsonObject?.mediaDurationSeconds(): Double? =
+    this?.get(MEDIA_METADATA_DURATION_SECONDS_KEY)?.jsonPrimitive?.doubleOrNull?.takeIf { it.isFinite() && it > 0.0 }
+
+fun JsonObject?.mediaThumbnailPath(): String? =
+    this?.get(MEDIA_METADATA_THUMBNAIL_PATH_KEY)?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        ?: this?.get("app.amber.media.posterURL")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+
+fun UIMessagePart.Video.displayFileName(): String {
+    metadata.mediaFileName()?.let { return it }
+    if (!url.startsWith("data:") && !url.startsWith("amber-blob://") && !url.startsWith("amber-missing-blob://")) {
+        val tail = url.substringBefore('?').substringBefore('#').substringAfterLast('/').trim()
+        if (tail.isNotEmpty()) return tail
+    }
+    return "video"
+}
+
+fun UIMessagePart.Audio.displayFileName(): String {
+    fileName.trim().takeIf { it.isNotEmpty() }?.let { return it }
+    metadata.mediaFileName()?.let { return it }
+    if (!url.startsWith("data:") && !url.startsWith("amber-blob://") && !url.startsWith("amber-missing-blob://")) {
+        val tail = url.substringBefore('?').substringBefore('#').substringAfterLast('/').trim()
+        if (tail.isNotEmpty()) return tail
+    }
+    return "audio"
+}
+
+fun formatMediaDurationBrief(seconds: Double?): String? {
+    if (seconds == null || !seconds.isFinite() || seconds <= 0.0) return null
+    val total = seconds.roundToInt().coerceAtLeast(1)
+    val hours = total / 3600
+    val minutes = (total % 3600) / 60
+    val secs = total % 60
+    val secStr = if (secs < 10) "0$secs" else "$secs"
+    return if (hours > 0) {
+        val minStr = if (minutes < 10) "0$minutes" else "$minutes"
+        "$hours:$minStr:$secStr"
+    } else {
+        "$minutes:$secStr"
+    }
+}
+
+fun decodedDataUrlByteSize(url: String): Long? {
+    if (!url.startsWith("data:")) return null
+    val marker = ";base64,"
+    val index = url.indexOf(marker)
+    if (index < 0) return null
+    val payloadLen = (url.length - index - marker.length).toLong()
+    if (payloadLen <= 0L) return null
+    return ((payloadLen * 3L) / 4L).coerceAtLeast(1L)
+}
+
+fun estimateVideoTokensForValues(durationSeconds: Double?, fileSizeBytes: Long?): Int {
+    if (durationSeconds != null && durationSeconds.isFinite() && durationSeconds > 0.0) {
+        return (ceil(durationSeconds).toLong() * 260L).coerceIn(1_200L, 32_000L).toInt()
+    }
+    if (fileSizeBytes != null && fileSizeBytes > 0L) {
+        return maxOf(2_400L, fileSizeBytes / 2_048L).coerceIn(2_400L, 32_000L).toInt()
+    }
+    return 2_400
+}
+
+fun estimateAudioTokensForValues(durationSeconds: Double?, fileSizeBytes: Long?): Int {
+    if (durationSeconds != null && durationSeconds.isFinite() && durationSeconds > 0.0) {
+        return (ceil(durationSeconds).toLong() * 32L).coerceIn(400L, 16_000L).toInt()
+    }
+    if (fileSizeBytes != null && fileSizeBytes > 0L) {
+        return maxOf(1_125L, fileSizeBytes / 4_096L).coerceIn(1_125L, 16_000L).toInt()
+    }
+    return 1_125
+}
+
+fun estimateVideoTokens(metadata: JsonObject?, fallbackBytes: Long? = null): Int =
+    estimateVideoTokensForValues(metadata.mediaDurationSeconds(), metadata.mediaFileSizeBytes() ?: fallbackBytes)
+
+fun estimateAudioTokens(metadata: JsonObject?, fallbackBytes: Long? = null): Int =
+    estimateAudioTokensForValues(metadata.mediaDurationSeconds(), metadata.mediaFileSizeBytes() ?: fallbackBytes)
+
+/**
+ * Swift-safe constructors and accessors for [UIMessagePart.Video] and [UIMessagePart.Audio].
+ * Keeps Kotlin [JsonObject] inside Kotlin/Native so Swift never bridges `[String: JsonElement]`
+ * as `NSDictionary` (which crashes `JsonObject.get` on Kotlin/Native).
+ */
+fun mediaVideoPart(
+    url: String,
+    mime: String = "video/mp4",
+    fileName: String? = null,
+    fileSizeBytes: Long? = null,
+    durationSeconds: Double? = null,
+    thumbnailPath: String? = null,
+): UIMessagePart.Video = UIMessagePart.Video(
+    url = url,
+    mime = mime,
+    metadata = mediaAttachmentMetadata(
+        fileName = fileName,
+        fileSizeBytes = fileSizeBytes,
+        durationSeconds = durationSeconds,
+        thumbnailPath = thumbnailPath,
+    ),
+)
+
+fun mediaAudioPart(
+    url: String,
+    fileName: String = "",
+    mime: String = "audio/mpeg",
+    fileSizeBytes: Long? = null,
+    durationSeconds: Double? = null,
+): UIMessagePart.Audio = UIMessagePart.Audio(
+    url = url,
+    fileName = fileName,
+    mime = mime,
+    metadata = mediaAttachmentMetadata(
+        fileName = fileName.takeIf { it.isNotBlank() },
+        fileSizeBytes = fileSizeBytes,
+        durationSeconds = durationSeconds,
+    ),
+)
+
+fun UIMessagePart.Video.withUrl(newUrl: String): UIMessagePart.Video = copy(url = newUrl)
+fun UIMessagePart.Audio.withUrl(newUrl: String): UIMessagePart.Audio = copy(url = newUrl)
+fun UIMessagePart.Video.durationSecondsValue(): Double? = metadata.mediaDurationSeconds()
+fun UIMessagePart.Video.fileSizeBytesValue(): Long? = metadata.mediaFileSizeBytes()
+fun UIMessagePart.Video.thumbnailPathValue(): String? = metadata.mediaThumbnailPath()
+fun UIMessagePart.Audio.durationSecondsValue(): Double? = metadata.mediaDurationSeconds()
+fun UIMessagePart.Audio.fileSizeBytesValue(): Long? = metadata.mediaFileSizeBytes()
+
+fun UIMessagePart.Video.estimateTokens(): Int = estimateVideoTokens(metadata, decodedDataUrlByteSize(url))
+
+fun UIMessagePart.Audio.estimateTokens(): Int = estimateAudioTokens(metadata, decodedDataUrlByteSize(url))
+
+fun UIMessagePart.Video.historicalPlaceholderText(earlier: Boolean = false): String {
+    val name = displayFileName()
+    if (!earlier) return "[历史视频附件: $name]"
+    val dur = formatMediaDurationBrief(metadata.mediaDurationSeconds())
+    return if (dur != null) "[早期视频附件: $name, $dur]" else "[早期视频附件: $name]"
+}
+
+fun UIMessagePart.Audio.historicalPlaceholderText(earlier: Boolean = false): String {
+    val name = displayFileName()
+    if (!earlier) return "[历史音频附件: $name]"
+    val dur = formatMediaDurationBrief(metadata.mediaDurationSeconds())
+    return if (dur != null) "[早期音频附件: $name, $dur]" else "[早期音频附件: $name]"
+}

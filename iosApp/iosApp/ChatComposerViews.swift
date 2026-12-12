@@ -365,6 +365,145 @@ struct ComposerPendingImageStrip: View {
     }
 }
 
+/// 统一待发媒体条：图片缩略图 + 视频首帧/时长/大小芯片 + 音频图标/文件名/时长大小芯片。
+struct ComposerPendingMediaStrip: View {
+    let images: [ComposerPendingImageStrip.Item]
+    let media: [ChatViewModel.PendingChatMedia]
+    let onRemoveImage: (UUID) -> Void
+    let onRemoveMedia: (UUID) -> Void
+    var status: ComposerAttachmentStatus? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(images) { item in
+                        ComposerPendingImageThumbnail(item: item, onRemove: onRemoveImage)
+                    }
+                    ForEach(media) { item in
+                        switch item.kind {
+                        case .video:
+                            ComposerPendingVideoChip(item: item, onRemove: onRemoveMedia)
+                        case .audio:
+                            ComposerPendingAudioChip(item: item, onRemove: onRemoveMedia)
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+            if let status {
+                ComposerAttachmentStatusLabel(status: status)
+            }
+        }
+    }
+}
+
+private struct ComposerPendingVideoChip: View {
+    let item: ChatViewModel.PendingChatMedia
+    let onRemove: (UUID) -> Void
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .bottomLeading) {
+                if let data = item.previewData, let ui = UIImage(data: data) {
+                    Image(uiImage: ui)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 72, height: 56)
+                        .clipped()
+                } else {
+                    AmberTheme.surface2
+                        .frame(width: 72, height: 56)
+                }
+                Color.black.opacity(0.22)
+                    .frame(width: 72, height: 56)
+                Image(systemName: "play.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 72, height: 56)
+                HStack(spacing: 3) {
+                    Text(item.durationLabel ?? item.sizeLabel)
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .padding(4)
+            }
+            .frame(width: 72, height: 56)
+            .clipShape(RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous)
+                    .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
+            )
+
+            Button {
+                onRemove(item.id)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.white, .black.opacity(0.55))
+                    .padding(3)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除视频 \(item.fileName)")
+        }
+    }
+}
+
+private struct ComposerPendingAudioChip: View {
+    let item: ChatViewModel.PendingChatMedia
+    let onRemove: (UUID) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill(AmberTheme.accent.opacity(0.14))
+                    .frame(width: 32, height: 32)
+                Image(systemName: "waveform")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(AmberTheme.accent)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.fileName)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(AmberTheme.foreground)
+                    .lineLimit(1)
+                let meta = [item.durationLabel, item.sizeLabel].compactMap { $0 }.joined(separator: " · ")
+                Text(meta)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(AmberTheme.muted)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: 130, alignment: .leading)
+            Button {
+                onRemove(item.id)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(AmberTheme.muted)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除音频 \(item.fileName)")
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 4)
+        .frame(height: 56)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous)
+                .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
+        )
+    }
+}
+
 private struct ComposerPendingImageThumbnail: View {
     let item: ComposerPendingImageStrip.Item
     let onRemove: (UUID) -> Void

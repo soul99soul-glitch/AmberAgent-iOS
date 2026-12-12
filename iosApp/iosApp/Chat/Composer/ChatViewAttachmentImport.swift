@@ -27,6 +27,28 @@ extension ChatView {
                 viewModel.selectedFileContextError = message
                 return
             }
+            // Route audio/* and video/* files directly into native sandbox media attachments
+            // instead of text document preview (Contract §4.1).
+            if let detectedMedia = ChatMediaAttachmentImporter.detectMediaKind(for: url) {
+                guard !attachmentPickerState.isProcessingSelectedFile else { return }
+                attachmentPickerState.isProcessingSelectedFile = true
+                Task { @MainActor in
+                    defer { attachmentPickerState.isProcessingSelectedFile = false }
+                    do {
+                        let imported = try await ChatMediaAttachmentImporter.importFromFileURL(
+                            url,
+                            explicitKind: detectedMedia.kind,
+                            explicitMimeType: detectedMedia.mimeType
+                        )
+                        guard selectionConversationId == currentConversationIdString else { return }
+                        viewModel.addPendingMedia(imported)
+                    } catch {
+                        guard selectionConversationId == currentConversationIdString else { return }
+                        viewModel.selectedFileContextError = error.localizedDescription
+                    }
+                }
+                return
+            }
             // A selected-file grant is singleton state. Keep this whole path
             // (grant -> Workspace copy -> preview attach) exclusive so a
             // second picker result cannot replace the grant mid-import.
@@ -121,9 +143,37 @@ extension ChatView {
         let task = Task { @MainActor in
             await previousTask?.value
             guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
-            var failedImageCount = 0
+            var failedCount = 0
+            var firstError: String?
             var images: [ChatViewModel.PendingChatImage] = []
+            var mediaItems: [ChatViewModel.PendingChatMedia] = []
             for item in items {
+                let isVideo = item.supportedContentTypes.contains {
+                    $0.conforms(to: .movie) || $0.conforms(to: .video)
+                }
+                if isVideo {
+                    if selection.voiceCallId != nil {
+                        firstError = firstError ?? "语音通话暂不支持附加视频。"
+                        continue
+                    }
+                    do {
+                        if let picked = try await item.loadTransferable(type: ChatPickedMovieTransferable.self) {
+                            defer { try? FileManager.default.removeItem(at: picked.tempFileURL) }
+                            let imported = try await ChatMediaAttachmentImporter.importFromFileURL(
+                                picked.tempFileURL,
+                                explicitKind: .video
+                            )
+                            guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
+                            mediaItems.append(imported)
+                        } else {
+                            failedCount += 1
+                        }
+                    } catch {
+                        guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
+                        firstError = firstError ?? error.localizedDescription
+                    }
+                    continue
+                }
                 let encoded: (dataUrl: String, previewData: Data)?
                 do {
                     if let data = try await item.loadTransferable(type: Data.self) {
@@ -136,17 +186,22 @@ extension ChatView {
                 }
                 guard !Task.isCancelled, imagePickerSelectionIsCurrent(selection) else { return }
                 guard let encoded else {
-                    failedImageCount += 1
+                    failedCount += 1
                     continue
                 }
                 images.append(ChatViewModel.PendingChatImage(dataUrl: encoded.dataUrl, previewData: encoded.previewData))
             }
             deliverPickedImages(images, for: selection)
-            if failedImageCount > 0 {
+            for media in mediaItems {
+                viewModel.addPendingMedia(media)
+            }
+            if let firstError {
+                reportImagePickerError(firstError, for: selection)
+            } else if failedCount > 0 {
                 let message = IOSAppLocalization.formatted(
-                    "有 %lld 张图片处理失败。",
-                    defaultValue: "有 %lld 张图片处理失败。",
-                    arguments: [Int64(failedImageCount)]
+                    "有 %lld 个媒体附件处理失败。",
+                    defaultValue: "有 %lld 个媒体附件处理失败。",
+                    arguments: [Int64(failedCount)]
                 )
                 reportImagePickerError(message, for: selection)
             }

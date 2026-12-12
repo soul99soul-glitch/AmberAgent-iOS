@@ -21,6 +21,8 @@ internal fun credentialSafeModel(delegate: CloudModelClient, credentials: Collec
         override val mailDestination get() = delegate.mailDestination
         override val supportsBoundedOutput: Boolean
             get() = delegate.supportsBoundedOutput
+        override val supportedMediaModalities
+            get() = delegate.supportedMediaModalities
 
         override suspend fun generateReply(
             messages: List<UIMessage>,

@@ -50,6 +50,10 @@ const val MISSING_BLOB_METADATA_KEY = "amberMissingBlobRef"
 const val MISSING_BLOB_PLACEHOLDER_URL =
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 
+/** Stable public contract: placeholder urls when a video/audio blob cannot be resolved. */
+const val MISSING_VIDEO_BLOB_PLACEHOLDER_URL = "amber-missing-blob://video"
+const val MISSING_AUDIO_BLOB_PLACEHOLDER_URL = "amber-missing-blob://audio"
+
 /** Bijective mime <-> extension map; the extension must reproduce the exact data URL header. */
 private val EXTENSION_BY_MIME = mapOf(
     "image/png" to "png",
@@ -57,9 +61,21 @@ private val EXTENSION_BY_MIME = mapOf(
     "image/gif" to "gif",
     "image/webp" to "webp",
     "image/heic" to "heic",
+    "video/mp4" to "mp4",
+    "video/quicktime" to "mov",
+    "video/webm" to "webm",
+    "video/mpeg" to "mpeg",
+    "video/3gpp" to "3gp",
+    "audio/mpeg" to "mp3",
+    "audio/wav" to "wav",
+    "audio/aac" to "aac",
+    "audio/mp4" to "m4a",
+    "audio/ogg" to "ogg",
+    "audio/flac" to "flac",
+    "audio/webm" to "weba",
 )
 private val MIME_BY_EXTENSION = EXTENSION_BY_MIME.entries.associate { (mime, ext) -> ext to mime }
-private val BLOB_NAME_PATTERN = Regex("^[0-9a-f]{64}\\.(png|jpeg|gif|webp|heic)$")
+private val BLOB_NAME_PATTERN = Regex("^[0-9a-f]{64}\\.(png|jpeg|gif|webp|heic|mp4|mov|webm|mpeg|3gp|mp3|wav|aac|m4a|ogg|flac|weba)$")
 private const val BASE64_MARKER = ";base64,"
 
 @InternalConversationStorageApi
@@ -104,8 +120,13 @@ fun extractNodeBlobNames(node: MessageNode, ownerConversationId: Uuid? = null): 
     val result = mutableSetOf<String>()
     fun collect(part: UIMessagePart) {
         when (part) {
-            is UIMessagePart.Image -> {
-                val parsed = parseBlobRef(part.url) ?: return
+            is UIMessagePart.Image, is UIMessagePart.Video, is UIMessagePart.Audio -> {
+                val url = when (part) {
+                    is UIMessagePart.Image -> part.url
+                    is UIMessagePart.Video -> part.url
+                    is UIMessagePart.Audio -> part.url
+                }
+                val parsed = parseBlobRef(url) ?: return
                 if (ownerConversationId == null || parsed.conversationId == null || parsed.conversationId == ownerConversationId) {
                     result += parsed.blobName
                 }
@@ -192,6 +213,12 @@ class BlobRefMemo(private val maxEntries: Int = DEFAULT_MAX_ENTRIES) {
  */
 fun UIMessagePart.Image.isMissingBlobPlaceholder(): Boolean =
     url == MISSING_BLOB_PLACEHOLDER_URL || metadata?.containsKey(MISSING_BLOB_METADATA_KEY) == true
+
+fun UIMessagePart.Video.isMissingBlobPlaceholder(): Boolean =
+    url == MISSING_VIDEO_BLOB_PLACEHOLDER_URL || metadata?.containsKey(MISSING_BLOB_METADATA_KEY) == true
+
+fun UIMessagePart.Audio.isMissingBlobPlaceholder(): Boolean =
+    url == MISSING_AUDIO_BLOB_PLACEHOLDER_URL || metadata?.containsKey(MISSING_BLOB_METADATA_KEY) == true
 
 @InternalConversationStorageApi
 class ConversationBlobCodec(private val baseDir: ConversationFile) {
@@ -293,9 +320,15 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
             val version: ConversationFileVersion?,
         )
 
-        fun keepReference(part: UIMessagePart.Image, ref: String, metadata: JsonObject?): UIMessagePart.Image {
+        data class ExternalizedUrl(
+            val url: String,
+            val metadata: JsonObject?,
+            val changed: Boolean,
+        )
+
+        fun keepReference(url: String, ref: String, metadata: JsonObject?, originalMetadata: JsonObject?): ExternalizedUrl {
             ref.removePrefix(BLOB_URL_SCHEME).takeIf(::isValidBlobName)?.let { referenced += it }
-            return part.copy(url = ref, metadata = metadata)
+            return ExternalizedUrl(ref, metadata, changed = url != ref || metadata !== originalMetadata)
         }
 
         fun validateBlob(file: ConversationFile, ref: String, expectedSize: Int? = null): BlobValidation {
@@ -309,32 +342,36 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
             return BlobValidation(sha256Hex(bytes) == name.substringBeforeLast('.'), after)
         }
 
-        fun externalizeImage(part: UIMessagePart.Image, position: String): UIMessagePart.Image {
-            val url = part.url
-            val missingRef = part.metadata?.get(MISSING_BLOB_METADATA_KEY)
+        fun externalizeMediaUrl(
+            url: String,
+            metadata: JsonObject?,
+            placeholderUrl: String,
+            position: String,
+        ): ExternalizedUrl {
+            val missingRef = metadata?.get(MISSING_BLOB_METADATA_KEY)
                 ?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
             if (missingRef != null) {
                 needsLazyRehydration = true
-                val metadataWithoutMarker = part.metadata
-                    ?.let { JsonObject(it - MISSING_BLOB_METADATA_KEY) }
-                    ?.takeIf { it.isNotEmpty() }
-                if (url == MISSING_BLOB_PLACEHOLDER_URL) {
+                val metadataWithoutMarker = metadata
+                    .let { JsonObject(it - MISSING_BLOB_METADATA_KEY) }
+                    .takeIf { it.isNotEmpty() }
+                if (url == placeholderUrl) {
                     // Untouched placeholder: keep the original reference on disk.
                     containsPlaceholder = true
-                    return keepReference(part, missingRef, metadataWithoutMarker)
+                    return keepReference(url, missingRef, metadataWithoutMarker, metadata)
                 }
-                // An upper layer replaced the image; the marker no longer applies.
-                return externalizeImage(part.copy(metadata = metadataWithoutMarker), position)
+                // An upper layer replaced the media; the marker no longer applies.
+                return externalizeMediaUrl(url, metadataWithoutMarker, placeholderUrl, position)
             }
-            if (url == MISSING_BLOB_PLACEHOLDER_URL) {
+            if (url == placeholderUrl) {
                 // Placeholder rebuilt without metadata: recover the reference by position.
                 containsPlaceholder = true
                 needsLazyRehydration = true
-                val ref = knownPlaceholders?.get(position) ?: return part
-                return keepReference(part, ref, part.metadata)
+                val ref = knownPlaceholders?.get(position) ?: return ExternalizedUrl(url, metadata, changed = false)
+                return keepReference(url, ref, metadata, metadata)
             }
             if (url.startsWith(BLOB_URL_SCHEME)) {
-                val parsed = parseBlobRef(url) ?: return part
+                val parsed = parseBlobRef(url) ?: return ExternalizedUrl(url, metadata, changed = false)
                 val canonicalRef = BLOB_URL_SCHEME + parsed.blobName
                 if (parsed.conversationId != conversationId) {
                     needsLazyRehydration = true
@@ -346,7 +383,7 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
                     if (!validateBlob(targetFile, canonicalRef).matches) {
                         val bytes = sourceFile.readBytesOrNull()
                         if (bytes == null || sha256Hex(bytes) != parsed.blobName.substringBeforeLast('.')) {
-                            throw ConversationStorageException("Cannot copy conversation image: ${parsed.blobName}")
+                            throw ConversationStorageException("Cannot copy conversation media: ${parsed.blobName}")
                         }
                         val copied = runCatching {
                             directory.mkdirs()
@@ -354,14 +391,18 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
                         }.isSuccess
                         if (!copied) {
                             val mime = MIME_BY_EXTENSION.getValue(parsed.blobName.substringAfterLast('.'))
-                            return part.copy(url = "data:$mime$BASE64_MARKER${Base64.encode(bytes)}")
+                            val inlined = "data:$mime$BASE64_MARKER${Base64.encode(bytes)}"
+                            return ExternalizedUrl(inlined, metadata, changed = true)
                         }
                     }
                 }
                 referenced += parsed.blobName
-                return if (url == canonicalRef) part else part.copy(url = canonicalRef)
+                return if (url == canonicalRef) ExternalizedUrl(url, metadata, changed = false)
+                else ExternalizedUrl(canonicalRef, metadata, changed = true)
             }
-            if (url.length < INLINE_DATA_URL_THRESHOLD_CHARS || !url.startsWith("data:")) return part
+            if (url.length < INLINE_DATA_URL_THRESHOLD_CHARS || !url.startsWith("data:")) {
+                return ExternalizedUrl(url, metadata, changed = false)
+            }
 
             val knownEntry = memo.getEntry(url) ?: previousMemo?.getEntry(url)
             if (knownEntry != null) {
@@ -382,18 +423,22 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
                     memo.put(url, knownRef, if (validation.matches) validation.version else file.fileVersion())
                     referenced += name
                     needsLazyRehydration = true
-                    return part.copy(url = knownRef)
+                    return ExternalizedUrl(knownRef, metadata, changed = true)
                 }
-                return part
+                return ExternalizedUrl(url, metadata, changed = false)
             }
 
             val markerIndex = url.indexOf(BASE64_MARKER)
-            if (markerIndex < 0) return part
-            val ext = EXTENSION_BY_MIME[url.substring("data:".length, markerIndex)] ?: return part
+            if (markerIndex < 0) return ExternalizedUrl(url, metadata, changed = false)
+            val ext = EXTENSION_BY_MIME[url.substring("data:".length, markerIndex)]
+                ?: return ExternalizedUrl(url, metadata, changed = false)
             val payload = url.substring(markerIndex + BASE64_MARKER.length)
-            val bytes = runCatching { Base64.decode(payload) }.getOrNull() ?: return part
+            val bytes = runCatching { Base64.decode(payload) }.getOrNull()
+                ?: return ExternalizedUrl(url, metadata, changed = false)
             // Only canonical base64 is externalized, so resolve() reproduces the exact string.
-            if (bytes.isEmpty() || Base64.encode(bytes) != payload) return part
+            if (bytes.isEmpty() || Base64.encode(bytes) != payload) {
+                return ExternalizedUrl(url, metadata, changed = false)
+            }
             val name = "${sha256Hex(bytes)}.$ext"
             val file = directory.child(name)
             val ok = runCatching {
@@ -402,16 +447,27 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
                     file.writeBytesDurably(bytes)
                 }
             }.isSuccess
-            if (!ok) return part
+            if (!ok) return ExternalizedUrl(url, metadata, changed = false)
             val ref = BLOB_URL_SCHEME + name
             memo.put(url, ref, file.fileVersion())
             referenced += name
             needsLazyRehydration = true
-            return part.copy(url = ref)
+            return ExternalizedUrl(ref, metadata, changed = true)
         }
 
         fun externalizePart(part: UIMessagePart, position: String): UIMessagePart = when (part) {
-            is UIMessagePart.Image -> externalizeImage(part, position)
+            is UIMessagePart.Image -> {
+                val res = externalizeMediaUrl(part.url, part.metadata, MISSING_BLOB_PLACEHOLDER_URL, position)
+                if (!res.changed && res.metadata === part.metadata) part else part.copy(url = res.url, metadata = res.metadata)
+            }
+            is UIMessagePart.Video -> {
+                val res = externalizeMediaUrl(part.url, part.metadata, MISSING_VIDEO_BLOB_PLACEHOLDER_URL, position)
+                if (!res.changed && res.metadata === part.metadata) part else part.copy(url = res.url, metadata = res.metadata)
+            }
+            is UIMessagePart.Audio -> {
+                val res = externalizeMediaUrl(part.url, part.metadata, MISSING_AUDIO_BLOB_PLACEHOLDER_URL, position)
+                if (!res.changed && res.metadata === part.metadata) part else part.copy(url = res.url, metadata = res.metadata)
+            }
             is UIMessagePart.Tool -> {
                 val output = part.output.mapIndexedPreservingIdentity { index, child ->
                     externalizePart(child, "$position/o$index")
@@ -460,20 +516,29 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
         node: MessageNode,
         diskRefs: MutableSet<String>?,
     ): MessageNode {
-        fun qualifyImage(part: UIMessagePart.Image): UIMessagePart.Image {
-            val url = part.url
-            if (!url.startsWith(BLOB_URL_SCHEME)) return part
-            val parsed = parseBlobRef(url) ?: return part
+        fun qualifyUrl(url: String): String {
+            if (!url.startsWith(BLOB_URL_SCHEME)) return url
+            val parsed = parseBlobRef(url) ?: return url
             val ownerId = parsed.conversationId ?: conversationId
             if (diskRefs != null && ownerId == conversationId) {
                 diskRefs += parsed.blobName
             }
-            val qualified = qualifiedBlobRef(ownerId, parsed.blobName)
-            return if (url == qualified) part else part.copy(url = qualified)
+            return qualifiedBlobRef(ownerId, parsed.blobName)
         }
 
         fun qualifyPart(part: UIMessagePart, @Suppress("UNUSED_PARAMETER") position: String): UIMessagePart = when (part) {
-            is UIMessagePart.Image -> qualifyImage(part)
+            is UIMessagePart.Image -> {
+                val qualified = qualifyUrl(part.url)
+                if (qualified == part.url) part else part.copy(url = qualified)
+            }
+            is UIMessagePart.Video -> {
+                val qualified = qualifyUrl(part.url)
+                if (qualified == part.url) part else part.copy(url = qualified)
+            }
+            is UIMessagePart.Audio -> {
+                val qualified = qualifyUrl(part.url)
+                if (qualified == part.url) part else part.copy(url = qualified)
+            }
             is UIMessagePart.Tool -> {
                 val output = part.output.mapIndexedPreservingIdentity { index, child ->
                     qualifyPart(child, "$position/o$index")
@@ -515,9 +580,15 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
         val diskRefs = mutableSetOf<String>()
         val failures = HashMap<String, String>()
 
-        fun resolveImage(part: UIMessagePart.Image, position: String): UIMessagePart.Image {
-            val url = part.url
-            if (!url.startsWith(BLOB_URL_SCHEME)) return part
+        data class ResolvedMedia(val url: String, val metadata: JsonObject?, val changed: Boolean)
+
+        fun resolveMediaUrl(
+            url: String,
+            metadata: JsonObject?,
+            placeholderUrl: String,
+            position: String,
+        ): ResolvedMedia {
+            if (!url.startsWith(BLOB_URL_SCHEME)) return ResolvedMedia(url, metadata, changed = false)
             val parsed = parseBlobRef(url)
             val name = parsed?.blobName ?: url.removePrefix(BLOB_URL_SCHEME)
             val valid = parsed != null
@@ -536,7 +607,7 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
                     val afterVersion = file.fileVersion()
                     val validatedVersion = beforeVersion?.takeIf { it == afterVersion }
                     memo.put(dataUrl, canonicalRef, validatedVersion)
-                    return part.copy(url = dataUrl)
+                    return ResolvedMedia(dataUrl, metadata, changed = true)
                 }
                 if (failOnUnreadable) {
                     throw ConversationStorageException("Blob content hash mismatch: ${file.path}")
@@ -546,12 +617,23 @@ class ConversationBlobCodec(private val baseDir: ConversationFile) {
                 throw ConversationStorageException("Blob exists but could not be read: ${file.path}")
             }
             failures[position] = canonicalRef
-            val metadata = JsonObject((part.metadata ?: emptyMap()) + (MISSING_BLOB_METADATA_KEY to JsonPrimitive(canonicalRef)))
-            return part.copy(url = MISSING_BLOB_PLACEHOLDER_URL, metadata = metadata)
+            val updatedMetadata = JsonObject((metadata ?: emptyMap()) + (MISSING_BLOB_METADATA_KEY to JsonPrimitive(canonicalRef)))
+            return ResolvedMedia(placeholderUrl, updatedMetadata, changed = true)
         }
 
         fun resolvePart(part: UIMessagePart, position: String): UIMessagePart = when (part) {
-            is UIMessagePart.Image -> resolveImage(part, position)
+            is UIMessagePart.Image -> {
+                val res = resolveMediaUrl(part.url, part.metadata, MISSING_BLOB_PLACEHOLDER_URL, position)
+                if (!res.changed) part else part.copy(url = res.url, metadata = res.metadata)
+            }
+            is UIMessagePart.Video -> {
+                val res = resolveMediaUrl(part.url, part.metadata, MISSING_VIDEO_BLOB_PLACEHOLDER_URL, position)
+                if (!res.changed) part else part.copy(url = res.url, metadata = res.metadata)
+            }
+            is UIMessagePart.Audio -> {
+                val res = resolveMediaUrl(part.url, part.metadata, MISSING_AUDIO_BLOB_PLACEHOLDER_URL, position)
+                if (!res.changed) part else part.copy(url = res.url, metadata = res.metadata)
+            }
             is UIMessagePart.Tool -> {
                 val output = part.output.mapIndexedPreservingIdentity { index, child ->
                     resolvePart(child, "$position/o$index")

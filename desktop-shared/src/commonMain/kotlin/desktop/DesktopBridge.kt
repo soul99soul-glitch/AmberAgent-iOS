@@ -10,8 +10,15 @@ import app.amber.ai.provider.TextGenerationParams
 import app.amber.ai.ui.ToolApprovalState
 import app.amber.ai.provider.openai.OpenAIKmpProvider
 import app.amber.ai.provider.claude.ClaudeKmpProvider
+import app.amber.ai.ui.MEDIA_METADATA_DURATION_SECONDS_KEY
+import app.amber.ai.ui.MEDIA_METADATA_FILE_NAME_KEY
+import app.amber.ai.ui.MEDIA_METADATA_FILE_SIZE_BYTES_KEY
+import app.amber.ai.ui.MEDIA_METADATA_THUMBNAIL_PATH_KEY
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.mediaDurationSeconds
+import app.amber.ai.ui.mediaFileSizeBytes
+import app.amber.ai.ui.mediaThumbnailPath
 import app.amber.core.agent.utils.JsonInstant
 import app.amber.core.model.Conversation
 import app.amber.core.model.DEFAULT_ASSISTANT_ID
@@ -58,6 +65,9 @@ internal data class DesktopVideoMedia(
     val title: String? = null,
     val posterURL: String? = null,
     val sourceURL: String? = null,
+    val mimeType: String? = null,
+    val fileSizeBytes: Long? = null,
+    val durationSeconds: Double? = null,
 )
 
 @Serializable
@@ -65,6 +75,9 @@ internal data class DesktopAudioMedia(
     val url: String,
     val fileName: String = "",
     val title: String? = null,
+    val mimeType: String? = null,
+    val fileSizeBytes: Long? = null,
+    val durationSeconds: Double? = null,
 )
 
 @Serializable
@@ -104,15 +117,21 @@ private fun UIMessagePart.Image.toDesktopImage(): DesktopMessageImage = DesktopM
 
 private fun UIMessagePart.Video.toDesktopVideo(): DesktopVideoMedia = DesktopVideoMedia(
     url = url,
-    title = metadata.metadataString("app.amber.media.title") ?: metadata.metadataString("fileName"),
-    posterURL = metadata.metadataString("app.amber.media.posterURL"),
+    title = metadata.metadataString("app.amber.media.title") ?: metadata.metadataString(MEDIA_METADATA_FILE_NAME_KEY),
+    posterURL = metadata.mediaThumbnailPath(),
     sourceURL = metadata.metadataString("app.amber.media.sourceURL"),
+    mimeType = mime.takeIf { it.isNotBlank() },
+    fileSizeBytes = metadata.mediaFileSizeBytes(),
+    durationSeconds = metadata.mediaDurationSeconds(),
 )
 
 private fun UIMessagePart.Audio.toDesktopAudio(): DesktopAudioMedia = DesktopAudioMedia(
     url = url,
     fileName = fileName,
     title = metadata.metadataString("app.amber.media.title") ?: fileName.takeIf { it.isNotBlank() },
+    mimeType = mime.takeIf { it.isNotBlank() },
+    fileSizeBytes = metadata.mediaFileSizeBytes(),
+    durationSeconds = metadata.mediaDurationSeconds(),
 )
 
 /** Display-only view of a tool call; the canonical part stays in `canonicalJSON`. */
@@ -218,16 +237,32 @@ internal data class DesktopMessage(
                                 }.takeIf { it.isNotEmpty() })
                             }
                             "video" -> part.video?.let { vid ->
-                                UIMessagePart.Video(vid.url, buildJsonObject {
-                                    vid.title?.let { put("app.amber.media.title", it) }
-                                    vid.posterURL?.let { put("app.amber.media.posterURL", it) }
-                                    vid.sourceURL?.let { put("app.amber.media.sourceURL", it) }
-                                }.takeIf { it.isNotEmpty() })
+                                UIMessagePart.Video(
+                                    url = vid.url,
+                                    mime = vid.mimeType?.takeIf { it.isNotBlank() } ?: "video/mp4",
+                                    metadata = buildJsonObject {
+                                        vid.title?.let { put("app.amber.media.title", it) }
+                                        vid.posterURL?.let {
+                                            put("app.amber.media.posterURL", it)
+                                            put(MEDIA_METADATA_THUMBNAIL_PATH_KEY, it)
+                                        }
+                                        vid.sourceURL?.let { put("app.amber.media.sourceURL", it) }
+                                        vid.fileSizeBytes?.takeIf { it > 0L }?.let { put(MEDIA_METADATA_FILE_SIZE_BYTES_KEY, it) }
+                                        vid.durationSeconds?.takeIf { it.isFinite() && it > 0.0 }?.let { put(MEDIA_METADATA_DURATION_SECONDS_KEY, it) }
+                                    }.takeIf { it.isNotEmpty() },
+                                )
                             }
                             "audio" -> part.audio?.let { aud ->
-                                UIMessagePart.Audio(aud.url, aud.fileName, buildJsonObject {
-                                    aud.title?.let { put("app.amber.media.title", it) }
-                                }.takeIf { it.isNotEmpty() })
+                                UIMessagePart.Audio(
+                                    url = aud.url,
+                                    fileName = aud.fileName,
+                                    mime = aud.mimeType?.takeIf { it.isNotBlank() } ?: "audio/mpeg",
+                                    metadata = buildJsonObject {
+                                        aud.title?.let { put("app.amber.media.title", it) }
+                                        aud.fileSizeBytes?.takeIf { it > 0L }?.let { put(MEDIA_METADATA_FILE_SIZE_BYTES_KEY, it) }
+                                        aud.durationSeconds?.takeIf { it.isFinite() && it > 0.0 }?.let { put(MEDIA_METADATA_DURATION_SECONDS_KEY, it) }
+                                    }.takeIf { it.isNotEmpty() },
+                                )
                             }
                             else -> null
                         }
@@ -242,10 +277,18 @@ internal data class DesktopMessage(
                             add(UIMessagePart.Image(img.url, img.name?.let { buildJsonObject { put("fileName", it) } }))
                         }
                         for (vid in videos) {
-                            add(UIMessagePart.Video(vid.url, vid.title?.let { buildJsonObject { put("app.amber.media.title", it) } }))
+                            add(UIMessagePart.Video(
+                                url = vid.url,
+                                mime = vid.mimeType?.takeIf { it.isNotBlank() } ?: "video/mp4",
+                                metadata = vid.title?.let { buildJsonObject { put("app.amber.media.title", it) } },
+                            ))
                         }
                         for (aud in audios) {
-                            add(UIMessagePart.Audio(aud.url, aud.fileName))
+                            add(UIMessagePart.Audio(
+                                url = aud.url,
+                                fileName = aud.fileName,
+                                mime = aud.mimeType?.takeIf { it.isNotBlank() } ?: "audio/mpeg",
+                            ))
                         }
                     }
                 },

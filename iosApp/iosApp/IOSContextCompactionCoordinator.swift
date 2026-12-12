@@ -188,9 +188,12 @@ final class IOSContextCompactionCoordinator {
             from: uploadMessages,
             conversationId: conversationId?.toHexDashString()
         )
-        // Request-only: older tool-result images become placeholders before any budgeting,
-        // so compaction plans against what is actually uploaded. Storage is unchanged.
-        let uploadMessages = IOSToolImageRequestBudget.apply(activeEpisodeMessages)
+        // Request-only: older tool-result images and older turns' video/audio become
+        // placeholders before any budgeting, so compaction plans against what is actually
+        // uploaded. Storage is unchanged.
+        let uploadMessages = IOSMediaAttachmentRequestBudget.apply(
+            IOSToolImageRequestBudget.apply(activeEpisodeMessages)
+        )
         let policy = IOSCompactPolicy(settings.agentRuntime.contextCompaction)
         let contextMessageSize = Int(settings.resolveSessionDefaults(
             assistant: settings.getCurrentAssistant(),
@@ -1093,8 +1096,16 @@ final class ContextTokenEstimateMemo: @unchecked Sendable {
             }
             // Chars are tokens x 4 throughout this estimator.
             return IOSImageTokenEstimate.estimatedTokens(url: image.url) * 4
-        case is UIMessagePart.Video, is UIMessagePart.Audio:
-            return 4_500
+        case let video as UIMessagePart.Video:
+            if video.isMissingBlobPlaceholder() {
+                return video.historicalPlaceholderText(earlier: false).weightedTokenChars
+            }
+            return Int(video.estimateTokens()) * 4
+        case let audio as UIMessagePart.Audio:
+            if audio.isMissingBlobPlaceholder() {
+                return audio.historicalPlaceholderText(earlier: false).weightedTokenChars
+            }
+            return Int(audio.estimateTokens()) * 4
         default:
             return String(describing: part).count
         }

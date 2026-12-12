@@ -167,8 +167,8 @@ struct ProviderModelEditorSheet: View {
                                     }
                                 }
                                 Text(IOSAppLocalization.string(
-                                    "当前附件仅支持图片；视频和音频仅记录模型能力。",
-                                    defaultValue: "当前附件仅支持图片；视频和音频仅记录模型能力。"
+                                    "附件支持图片、视频和音频，按模型勾选的能力直传。",
+                                    defaultValue: "附件支持图片、视频和音频，按模型勾选的能力直传。"
                                 ))
                                     .font(.caption)
                                     .foregroundStyle(AmberTheme.muted)

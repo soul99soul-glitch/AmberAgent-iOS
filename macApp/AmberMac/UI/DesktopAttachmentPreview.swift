@@ -6,7 +6,7 @@ struct DesktopAttachmentThumbnail: View {
 
     var body: some View {
         Group {
-            if let data = document.image?.thumbnailData, let image = NSImage(data: data) {
+            if let data = document.image?.thumbnailData ?? document.mediaThumbnailData, let image = NSImage(data: data) {
                 Image(nsImage: image).resizable().scaledToFill()
             } else {
                 Image(systemName: document.symbolName).foregroundStyle(DesktopTheme.inkTertiary)
@@ -47,6 +47,34 @@ struct DesktopAttachmentPreview: View {
                     } else {
                         ProgressView("正在读取图片…").frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                } else if document.kind == .video, let url = document.preservedFileURL ?? document.sourceURL {
+                    DesktopVideoCard(
+                        video: DesktopVideoMedia(
+                            url: url.absoluteString,
+                            title: document.name,
+                            posterURL: document.thumbnailURL?.absoluteString,
+                            mimeType: document.mimeType,
+                            fileSizeBytes: Int64(document.byteCount),
+                            durationSeconds: document.durationSeconds
+                        ),
+                        maxWidth: 620
+                    )
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if document.kind == .audio, let url = document.preservedFileURL ?? document.sourceURL {
+                    DesktopAudioCard(
+                        audio: DesktopAudioMedia(
+                            url: url.absoluteString,
+                            fileName: document.name,
+                            title: document.name,
+                            mimeType: document.mimeType,
+                            fileSizeBytes: Int64(document.byteCount),
+                            durationSeconds: document.durationSeconds
+                        ),
+                        maxWidth: 580
+                    )
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         Text(document.text)
@@ -83,6 +111,8 @@ private extension DesktopImportedDocument {
     var symbolName: String {
         switch kind {
         case .image: "photo"
+        case .video: "film"
+        case .audio: "waveform"
         case .pdf: "doc.richtext"
         case .presentation: "rectangle.stack"
         case .document: "doc.richtext"
@@ -94,8 +124,13 @@ private extension DesktopImportedDocument {
     var details: String {
         var values = [ByteCountFormatter.string(fromByteCount: Int64(byteCount), countStyle: .file)]
         if let image { values.append("\(image.pixelWidth) × \(image.pixelHeight)") }
+        if let durationSeconds { values.append(DesktopMediaURLResolver.formatDuration(durationSeconds)) }
         if let pageCount { values.append("\(pageCount) 页") }
-        if image == nil { values.append("\(text.count) 字符，将作为文字上下文发送") }
+        if kind == .video || kind == .audio {
+            values.append(mimeType)
+        } else if image == nil {
+            values.append("\(text.count) 字符，将作为文字上下文发送")
+        }
         return values.joined(separator: " · ")
     }
 }

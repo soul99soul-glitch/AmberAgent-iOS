@@ -1014,6 +1014,91 @@ struct DesktopComposer: View {
             }
             .transition(.opacity)
             .help(attachment.name)
+        } else if attachment.kind == .video {
+            ZStack(alignment: .topTrailing) {
+                Button { previewedAttachment = attachment } label: {
+                    ZStack(alignment: .bottomLeading) {
+                        if let thumbData = attachment.mediaThumbnailData, let nsImage = NSImage(data: thumbData) {
+                            Image(nsImage: nsImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 72, height: 54)
+                                .clipped()
+                        } else {
+                            DesktopTheme.paperSide
+                                .frame(width: 72, height: 54)
+                        }
+                        Color.black.opacity(0.24)
+                            .frame(width: 72, height: 54)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 72, height: 54)
+                        Text(attachment.durationSeconds.map(DesktopMediaURLResolver.formatDuration)
+                             ?? ByteCountFormatter.string(fromByteCount: Int64(attachment.byteCount), countStyle: .file))
+                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1.5)
+                            .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                            .padding(4)
+                    }
+                    .frame(width: 72, height: 54)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("预览视频 \(attachment.name)")
+
+                Button { workspace.removeAttachment(attachment.id) } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.white)
+                        .frame(width: 17, height: 17)
+                        .background(Color.black.opacity(0.68), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(3.5)
+                .accessibilityLabel("移除视频 \(attachment.name)")
+            }
+            .transition(.opacity)
+            .help(attachment.name)
+        } else if attachment.kind == .audio {
+            HStack(spacing: 6) {
+                Button { previewedAttachment = attachment } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.accent)
+                        Text(attachment.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 150)
+                        if let duration = attachment.durationSeconds {
+                            Text(DesktopMediaURLResolver.formatDuration(duration))
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(DesktopTheme.inkTertiary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("预览音频 \(attachment.name)")
+                Button { workspace.removeAttachment(attachment.id) } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("移除音频 \(attachment.name)")
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(DesktopTheme.inkSecondary)
+            .padding(.leading, 8).padding(.trailing, 6)
+            .frame(height: 32)
+            .background(DesktopTheme.paperSide, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+            .transition(.opacity)
+            .help(attachment.name)
         } else {
             HStack(spacing: 6) {
                 Button { previewedAttachment = attachment } label: {

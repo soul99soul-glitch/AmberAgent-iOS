@@ -27,6 +27,7 @@ import app.amber.ai.ui.MessageChunk
 import app.amber.ai.ui.UIMessage
 import app.amber.ai.ui.UIMessageChoice
 import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.ui.historicalPlaceholderText
 import app.amber.ai.ui.CLAUDE_REDACTED_THINKING_METADATA_KEY
 import app.amber.ai.ui.CLAUDE_THINKING_BLOCK_INDEX_METADATA_KEY
 import app.amber.ai.util.parseErrorDetail
@@ -753,6 +754,19 @@ class ClaudeKmpProvider internal constructor(
         // base64 URL (or passes an http(s) URL), so the provider can emit an
         // Anthropic image block directly — no platform base64 helper needed.
         is UIMessagePart.Image -> imageContentBlock(url)
+
+        // Anthropic Messages API does not natively support video/audio blocks;
+        // degrade historical media parts to a lightweight text placeholder so
+        // switching to Claude in a multi-turn chat never causes a 400.
+        is UIMessagePart.Video -> buildJsonObject {
+            put("type", "text")
+            put("text", historicalPlaceholderText())
+        }
+
+        is UIMessagePart.Audio -> buildJsonObject {
+            put("type", "text")
+            put("text", historicalPlaceholderText())
+        }
 
         else -> null
     }
