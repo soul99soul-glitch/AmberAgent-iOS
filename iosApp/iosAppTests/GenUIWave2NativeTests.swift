@@ -29,7 +29,8 @@ final class GenUIWave2NativeTests: XCTestCase {
             slidesMagazineFontPack: "source-han-serif-sc-regular",
             slidesSwissFontPack: "source-han-sans-sc-regular",
             enableSemanticGeneration: enableSemanticGeneration,
-            enableToolDirectBinding: enableToolDirectBinding
+            enableToolDirectBinding: enableToolDirectBinding,
+            enableLiveWidgets: true
         )
     }
 
@@ -234,7 +235,8 @@ final class GenUIWave2NativeTests: XCTestCase {
             slidesMagazineFontPack: "source-han-serif-sc-regular",
             slidesSwissFontPack: "source-han-sans-sc-regular",
             enableSemanticGeneration: true,
-            enableToolDirectBinding: false
+            enableToolDirectBinding: false,
+            enableLiveWidgets: true
         )
         let skipped = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
             toolName: "calendar_events_list",

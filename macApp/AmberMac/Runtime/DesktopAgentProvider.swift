@@ -143,6 +143,9 @@ import CryptoKit
             if declaration.name == GenUINativeSurface.renderNativeToolName {
                 return context.toolsEnabled && context.genUIPolicy.semanticGeneration
             }
+            if declaration.name == GenUINativeSurface.renderLiveToolName {
+                return context.toolsEnabled && context.genUIPolicy.liveWidgets
+            }
             if DesktopBotCollaborationConstants.allToolNames.contains(declaration.name) {
                 return context.executeBotTool != nil
                     && (!context.isSpecialistBot || declaration.name != DesktopBotCollaborationConstants.botCreateToolName)
@@ -182,6 +185,7 @@ import CryptoKit
                                  DesktopPersonalTodoTools.listToolName,
                                  DesktopLeaveNoteTool.toolName,
                                  GenUINativeSurface.renderNativeToolName,
+                                 GenUINativeSurface.renderLiveToolName,
                                  DesktopBotCollaborationConstants.botListToolName,
                                  DesktopBotCollaborationConstants.botSendMessageToolName,
                                  CrossDeviceToolNames.deviceList,
@@ -705,6 +709,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         DesktopPersonalTodoTools.listToolName,
         DesktopLeaveNoteTool.toolName,
         GenUINativeSurface.renderNativeToolName,
+        GenUINativeSurface.renderLiveToolName,
         VoiceCallTool.name,
         CrossDeviceToolNames.deviceList,
         CrossDeviceToolNames.deviceCall,
@@ -987,6 +992,17 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                         toolCallID: tool.toolCallId,
                         sourceMessageID: assistantResponseID,
                         enabled: genUIPolicy.semanticGeneration,
+                        arbiter: genUiTurnArbiter
+                    )
+                }
+                return .filledParts(parts)
+            case GenUINativeSurface.renderLiveToolName:
+                let parts = genUiLock.withLock {
+                    DesktopGenUIWave2Runtime.executeRenderLiveWidgetTool(
+                        arguments: tool.input,
+                        toolCallID: tool.toolCallId,
+                        sourceMessageID: assistantResponseID,
+                        enabled: genUIPolicy.liveWidgets,
                         arbiter: genUiTurnArbiter
                     )
                 }

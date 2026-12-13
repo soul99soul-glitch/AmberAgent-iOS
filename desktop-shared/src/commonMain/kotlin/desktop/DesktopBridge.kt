@@ -743,6 +743,8 @@ object DesktopProviderBridge {
         surfaceIdPrefix: String,
         succeeded: Boolean = true,
         allowFence: Boolean = true,
+        allowLiveFence: Boolean = true,
+        maxLiveChars: Int = GenUiNativeContract.DEFAULT_MAX_LIVE_CHARS,
     ): String {
         val dto = desktopJson.decodeFromString<DesktopMessage>(messageJSON)
         val canonical = dto.toMessage()
@@ -775,6 +777,8 @@ object DesktopProviderBridge {
                         surfaceIdPrefix = "${surfaceIdPrefix}_p${partCounter++}",
                         sourceMessageId = canonical.id.toString(),
                         succeeded = canPublishFence,
+                        maxLiveChars = maxLiveChars,
+                        allowLiveMode = allowLiveFence,
                     )
                     val replaced = segments.size > 1 || segments.any { it.surfaceJson != null } ||
                         (segments.size == 1 && segments[0].text != part.text)

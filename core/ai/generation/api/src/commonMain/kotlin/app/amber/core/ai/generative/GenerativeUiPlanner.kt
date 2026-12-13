@@ -68,6 +68,8 @@ object GenerativeUiPlanner {
         hasNativeUiTool: Boolean = false,
         allowGenUiFence: Boolean = false,
         hasCompetingPrimarySurface: Boolean = false,
+        hasLiveWidgetTool: Boolean = false,
+        allowLiveFence: Boolean = false,
     ): String {
         if (!setting.enabled) return ""
         val latestUserText = latestUserText(messages)
@@ -140,12 +142,19 @@ object GenerativeUiPlanner {
                             messages = messages,
                             hasCompetingPrimarySurface = hasCompetingPrimarySurface,
                         )
-                    if (allowAutonomousNative) {
+                    val allowAutonomousLive = (hasLiveWidgetTool || allowLiveFence) &&
+                        shouldOfferAutonomousLiveWidget(
+                            setting = setting,
+                            messages = messages,
+                            hasCompetingPrimarySurface = hasCompetingPrimarySurface,
+                        )
+                    if (allowAutonomousNative || allowAutonomousLive) {
                         appendLine(
                             GenUiCatalog.buildPromptGuidance(
-                                hasNativeTool = hasNativeUiTool,
-                                allowFenceFallback = allowGenUiFence,
-                                hasLiveTool = false,
+                                hasNativeTool = hasNativeUiTool && allowAutonomousNative,
+                                allowFenceFallback = allowGenUiFence && allowAutonomousNative,
+                                hasLiveTool = hasLiveWidgetTool && allowAutonomousLive,
+                                allowLiveFence = allowLiveFence && allowAutonomousLive,
                             ),
                         )
                     } else {
@@ -178,6 +187,23 @@ object GenerativeUiPlanner {
         if (PLAIN_TEXT_ONLY_REGEX.containsMatchIn(lower)) return false
         if (isCasualOrSimpleFact(lower)) return false
         return true
+    }
+
+    /**
+     * Independent degradation switch & mutually exclusive gate for `render_live_widget` (§4.1, §5).
+     * Never offered when `enableLiveWidgets` is false or when the turn is plain-text / casual / competing.
+     */
+    fun shouldOfferAutonomousLiveWidget(
+        setting: GenerativeUiSetting,
+        messages: List<UIMessage>,
+        hasCompetingPrimarySurface: Boolean = false,
+    ): Boolean {
+        if (!setting.enableLiveWidgets) return false
+        return shouldOfferAutonomousNativeUi(
+            setting = setting,
+            messages = messages,
+            hasCompetingPrimarySurface = hasCompetingPrimarySurface,
+        )
     }
 
     internal fun isCasualOrSimpleFact(lowerTrimmed: String): Boolean {

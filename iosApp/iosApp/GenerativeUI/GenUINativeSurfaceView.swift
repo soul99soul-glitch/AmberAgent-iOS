@@ -138,6 +138,19 @@ struct GenUINativeSurfaceView: View {
     }
 
     var body: some View {
+        if surface.isLiveMode {
+            GenUILiveSurfaceView(
+                surface: surface,
+                isPreview: isPreview,
+                isSourceMessageComplete: isSourceMessageComplete,
+                sourceMessageID: sourceMessageID
+            )
+        } else {
+            nativeCardBody
+        }
+    }
+
+    private var nativeCardBody: some View {
         VStack(alignment: .leading, spacing: 12) {
             if surface.nodes[surface.root] != nil {
                 renderNode(id: surface.root, depth: 0)

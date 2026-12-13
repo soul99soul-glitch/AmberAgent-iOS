@@ -6,15 +6,22 @@ protocol IOSWidgetPreviewClient: AnyObject {
     var isActive: Bool { get }
     var isVisible: Bool { get }
     var canSnapshot: Bool { get }
+    /// Interactive Live GenUI v2 WebViews share the total 4-slot pool while staying capped at 2 (§3.2).
+    var isInteractiveLive: Bool { get }
     func mount()
     func captureSnapshot(_ completion: @escaping @MainActor (UIImage?) -> Void)
     func suspend(with image: UIImage)
+}
+
+extension IOSWidgetPreviewClient {
+    var isInteractiveLive: Bool { false }
 }
 
 @MainActor
 final class IOSWidgetPreviewPool {
     static let shared = IOSWidgetPreviewPool()
     static let maxLiveWebViews = 4
+    static let maxInteractiveLiveWebViews = 2
     static let defaultOffscreenGraceNanoseconds: UInt64 = 2_000_000_000
 
     private let offscreenGraceNanoseconds: UInt64
@@ -26,6 +33,10 @@ final class IOSWidgetPreviewPool {
     private var failedSnapshots: Set<ObjectIdentifier> = []
     private var offscreenGraceTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var capturing: (any IOSWidgetPreviewClient)?
+
+    var residentCount: Int { residents.count }
+    var interactiveLiveResidentCount: Int { residents.filter(\.isInteractiveLive).count }
+    var waitingCount: Int { waiting.count }
 
     init(offscreenGraceNanoseconds: UInt64 = IOSWidgetPreviewPool.defaultOffscreenGraceNanoseconds) {
         self.offscreenGraceNanoseconds = offscreenGraceNanoseconds
@@ -69,7 +80,7 @@ final class IOSWidgetPreviewPool {
     }
 
     func reconcile() {
-        while residents.count < Self.maxLiveWebViews, let next = nextRequest {
+        while residents.count < Self.maxLiveWebViews, let next = nextMountableRequest {
             waiting.removeAll { $0 === next }
             residents.append(next)
             next.mount()
@@ -143,6 +154,12 @@ final class IOSWidgetPreviewPool {
         waiting.first(where: \.isActive) ?? waiting.first(where: \.isVisible) ?? waiting.first
     }
 
+    private var nextMountableRequest: (any IOSWidgetPreviewClient)? {
+        let liveCount = interactiveLiveResidentCount
+        let mountable = waiting.filter { !$0.isInteractiveLive || liveCount < Self.maxInteractiveLiveWebViews }
+        return mountable.first(where: \.isActive) ?? mountable.first(where: \.isVisible) ?? mountable.first
+    }
+
     private var nextVictim: (any IOSWidgetPreviewClient)? {
         guard !pressureTargets.isEmpty || !waiting.isEmpty else { return nil }
         let candidates = residents.filter {
@@ -151,10 +168,20 @@ final class IOSWidgetPreviewPool {
         if let pressure = candidates.first(where: { pressureTargets.contains(ObjectIdentifier($0)) }) {
             return pressure
         }
-        guard let nextRequest else { return nil }
+        let liveAtCap = interactiveLiveResidentCount >= Self.maxInteractiveLiveWebViews
+        let hasEvictableLive = candidates.contains(where: \.isInteractiveLive)
+        let actionableWaiting = waiting.filter { !$0.isInteractiveLive || !liveAtCap || hasEvictableLive }
+        guard let targetRequest = actionableWaiting.first(where: \.isActive)
+            ?? actionableWaiting.first(where: \.isVisible)
+            ?? actionableWaiting.first else {
+            return nil
+        }
+        // If an interactive Live card is waiting and the Live sub-cap (2) is full, evict another Live resident first.
+        let scopedCandidates: [any IOSWidgetPreviewClient] =
+            (targetRequest.isInteractiveLive && liveAtCap) ? candidates.filter(\.isInteractiveLive) : candidates
         // Background measurement must never displace the visible preview it just loaded.
-        if nextRequest.isActive || nextRequest.isVisible { return candidates.first }
-        return candidates.first { !$0.isVisible }
+        if targetRequest.isActive || targetRequest.isVisible { return scopedCandidates.first }
+        return scopedCandidates.first { !$0.isVisible }
     }
 }
 

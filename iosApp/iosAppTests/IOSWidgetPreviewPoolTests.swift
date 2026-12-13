@@ -46,6 +46,40 @@ final class IOSWidgetPreviewPoolTests: XCTestCase {
         XCTAssertEqual(cards[1].mounts, 2)
     }
 
+    func testInteractiveLiveSubCapTwoWithinFourSlotBudgetAndOffscreenGrace() async throws {
+        let pool = IOSWidgetPreviewPool(offscreenGraceNanoseconds: 60_000_000)
+        let staticCard1 = PoolClient(isInteractiveLive: false)
+        let staticCard2 = PoolClient(isInteractiveLive: false)
+        let live1 = PoolClient(isInteractiveLive: true)
+        let live2 = PoolClient(isInteractiveLive: true)
+        let live3 = PoolClient(isInteractiveLive: true)
+
+        pool.request(staticCard1)
+        pool.request(staticCard2)
+        pool.request(live1)
+        pool.request(live2)
+        XCTAssertEqual(pool.residentCount, 4)
+        XCTAssertEqual(pool.interactiveLiveResidentCount, 2)
+
+        // 3rd Live card triggers eviction of oldest idle Live card (live1), never exceeding 2 Live slots
+        pool.request(live3)
+        XCTAssertFalse(live3.live)
+        XCTAssertNotNil(live1.completeSnapshot)
+        live1.finish(UIImage())
+        XCTAssertFalse(live1.live)
+        XCTAssertTrue(live3.live)
+        XCTAssertEqual(pool.interactiveLiveResidentCount, 2)
+
+        // Offscreen grace freezes invisible idle Live card
+        live3.isVisible = false
+        pool.reconcile()
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertNotNil(live3.completeSnapshot)
+        live3.finish(UIImage())
+        XCTAssertFalse(live3.live)
+        XCTAssertEqual(pool.interactiveLiveResidentCount, 1)
+    }
+
     func testCardKeepsSnapshotAndHeightUntilReloadAndCountsExpandedView() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive })
@@ -130,12 +164,17 @@ final class IOSWidgetPreviewPoolTests: XCTestCase {
 
 @MainActor
 private final class PoolClient: IOSWidgetPreviewClient {
+    let isInteractiveLive: Bool
     var live = false
     var mounts = 0
     var isActive = false
     var isVisible = true
     var canSnapshot: Bool { live }
     var completeSnapshot: (@MainActor (UIImage?) -> Void)?
+
+    init(isInteractiveLive: Bool = false) {
+        self.isInteractiveLive = isInteractiveLive
+    }
 
     func mount() {
         live = true

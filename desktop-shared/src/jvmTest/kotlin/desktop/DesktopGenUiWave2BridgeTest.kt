@@ -139,5 +139,43 @@ class DesktopGenUiWave2BridgeTest {
         assertEquals(finalizedDto.parts.map { it.text }, unofferedFence.parts.map { it.text })
         assertTrue(unofferedFence.parts.none { it.genUiSurfaceJSON != null })
         assertFalse(unofferedFence.canonicalJSON!!.contains(GenUiNativeContract.SURFACE_METADATA_KEY))
+
+        // Live mode genui fence round-trip as zero-DDL string JSON + allowLiveFence degradation
+        val liveFencedText = """
+            先看结论。
+
+            ```genui
+            {"v":2,"op":"open","mode":"live","fallback":"双摆模拟器：可拖动调整角度。","initialHeight":300}
+            {"op":"patch","ops":[{"op":"add","path":"/live/html","value":"<!DOCTYPE html><body><canvas id=\"c\"></canvas></body>"},{"op":"add","path":"/live/runtime","value":["three"]}]}
+            {"op":"seal"}
+            ```
+        """.trimIndent()
+        val liveMsg = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text(liveFencedText)))
+        val liveFinalized = json.decodeFromString<DesktopMessage>(
+            DesktopProviderBridge.finalizeGenUiFenceInMessage(
+                messageJSON = json.encodeToString(DesktopMessage.from(liveMsg)),
+                surfaceIdPrefix = "live_surf",
+                succeeded = true,
+                allowFence = true,
+                allowLiveFence = true,
+            ),
+        )
+        assertEquals(2, liveFinalized.parts.size)
+        assertEquals("双摆模拟器：可拖动调整角度。", liveFinalized.parts[1].text)
+        assertTrue(liveFinalized.parts[1].genUiSurfaceJSON?.contains("\"mode\":\"live\"") == true)
+        val liveCanonical = JsonInstant.decodeFromString<UIMessage>(liveFinalized.canonicalJSON!!)
+        val liveMeta = (liveCanonical.parts[1] as UIMessagePart.Text).metadata?.get(GenUiNativeContract.SURFACE_METADATA_KEY)
+        assertTrue((liveMeta as? JsonPrimitive)?.isString == true)
+
+        val liveDisabled = json.decodeFromString<DesktopMessage>(
+            DesktopProviderBridge.finalizeGenUiFenceInMessage(
+                messageJSON = json.encodeToString(DesktopMessage.from(liveMsg)),
+                surfaceIdPrefix = "live_surf",
+                succeeded = true,
+                allowFence = true,
+                allowLiveFence = false,
+            ),
+        )
+        assertTrue(liveDisabled.parts.none { it.genUiSurfaceJSON != null })
     }
 }

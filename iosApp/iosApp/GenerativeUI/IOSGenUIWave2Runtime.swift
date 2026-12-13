@@ -139,6 +139,62 @@ enum IOSGenUIWave2Runtime {
         return [merged]
     }
 
+    /// Executes `render_live_widget` tool call under single-turn lock & independent `enableLiveWidgets` gate (§2.1, §4.1).
+    static func executeRenderLiveWidgetTool(
+        arguments: String,
+        toolCallID: String,
+        sourceMessageID: String,
+        setting: GenerativeUiSetting,
+        arbiter: GenUiTurnArbiter?
+    ) -> [UIMessagePart] {
+        guard setting.enabled, setting.enableSemanticGeneration, setting.enableLiveWidgets else {
+            return [UIMessagePart.Text(
+                text: #"{"ok":false,"status":"disabled","note":"Inline live widgets are disabled in settings."}"#,
+                metadata: nil
+            )]
+        }
+        let surfaceID = "live_\(toolCallID)"
+        if let arbiter {
+            let decision = arbiter.reserve(
+                kind: .liveWidget,
+                sourceId: toolCallID,
+                candidateSurfaceId: surfaceID
+            )
+            if decision.alreadyHandled {
+                return [UIMessagePart.Text(text: GenUiTurnArbiter.companion.ALREADY_HANDLED_TOOL_OUTPUT_JSON, metadata: nil)]
+            }
+            if !decision.granted {
+                return [UIMessagePart.Text(
+                    text: #"{"ok":false,"status":"deferred","note":"Another primary surface is being adjudicated for this turn."}"#,
+                    metadata: nil
+                )]
+            }
+        }
+        let normalized = GenUINativeBridgeClient.normalizeRenderLiveTool(
+            toolInputJson: arguments,
+            surfaceId: surfaceID,
+            sourceMessageId: sourceMessageID,
+            sourceToolCallId: toolCallID,
+            maxLiveChars: Int(setting.maxWidgetCodeChars)
+        )
+        guard let surface = normalized.surface, let surfaceJSON = surface.toJSONString() else {
+            arbiter?.releaseOrDegrade(sourceId: toolCallID)
+            return [UIMessagePart.Text(text: normalized.fallbackText, metadata: nil)]
+        }
+        arbiter?.markShown(
+            kind: .liveWidget,
+            sourceId: toolCallID,
+            shownSurfaceId: surface.surfaceId,
+            shownRevision: Int32(surface.revision)
+        )
+        let summaryPart = UIMessagePart.Text(text: surface.fallback, metadata: nil)
+        let merged = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+            part: summaryPart,
+            updates: [GenUINativeSurface.metadataKey: surfaceJSON]
+        )
+        return [merged]
+    }
+
     /// Attempts deterministic direct-binding for a trusted local iOS business tool result (§4.2).
     /// Merges `metadata["amber.genui.surface"]` into the existing `Text` part without clobbering
     /// original output text, `app.amber.media.images`, thumbnails, or `toolCallId`.
@@ -163,7 +219,8 @@ enum IOSGenUIWave2Runtime {
             enableStructuredRenderers: setting.enableStructuredRenderers,
             enableInteractiveCharts: setting.enableInteractiveCharts,
             slidesMagazineFontPack: setting.slidesMagazineFontPack, slidesSwissFontPack: setting.slidesSwissFontPack,
-            enableSemanticGeneration: true, enableToolDirectBinding: setting.enableToolDirectBinding
+            enableSemanticGeneration: true, enableToolDirectBinding: setting.enableToolDirectBinding,
+            enableLiveWidgets: setting.enableLiveWidgets
         )
         guard GenerativeUiPlanner.shared.shouldOfferAutonomousNativeUi(
             setting: intentSetting,
@@ -267,7 +324,9 @@ enum IOSGenUIWave2Runtime {
                     markdown: textPart.text,
                     surfaceIdPrefix: "fence_\(msgID.prefix(8))_p\(partCounter)",
                     sourceMessageId: msgID,
-                    succeeded: allowSurface
+                    succeeded: allowSurface,
+                    maxLiveChars: setting.maxWidgetCodeChars,
+                    allowLiveMode: setting.enableLiveWidgets
                 )
                 partCounter += 1
                 let didSplit = segments.count > 1

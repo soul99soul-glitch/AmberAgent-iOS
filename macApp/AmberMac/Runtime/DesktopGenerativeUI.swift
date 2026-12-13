@@ -52,8 +52,15 @@ struct DesktopGenerativeUiPlan: Equatable, Sendable {
 struct DesktopGenUIRunPolicy: Equatable, Sendable {
     let semanticGeneration: Bool
     let toolDirectBinding: Bool
+    let liveWidgets: Bool
 
-    static let disabled = Self(semanticGeneration: false, toolDirectBinding: false)
+    init(semanticGeneration: Bool, toolDirectBinding: Bool, liveWidgets: Bool? = nil) {
+        self.semanticGeneration = semanticGeneration
+        self.toolDirectBinding = toolDirectBinding
+        self.liveWidgets = liveWidgets ?? semanticGeneration
+    }
+
+    static let disabled = Self(semanticGeneration: false, toolDirectBinding: false, liveWidgets: false)
 }
 
 /// Bridges macOS `DesktopSettings.intelligentUIEnabled` and conversation turns to the shared KMP
@@ -67,17 +74,19 @@ enum DesktopGenerativeUiRequestPolicy {
         enabled: Bool,
         enableSemanticGeneration: Bool,
         enableToolDirectBinding: Bool,
-        hasCompetingPrimarySurface: Bool
+        hasCompetingPrimarySurface: Bool,
+        enableLiveWidgets: Bool = true
     ) -> DesktopGenUIRunPolicy {
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
         let eligible = GenerativeUiPlanner.shared.shouldOfferAutonomousNativeUi(
-            setting: sharedSetting(enabled: enabled),
+            setting: sharedSetting(enabled: enabled, enableLiveWidgets: enableLiveWidgets),
             messages: plannerInputMessages(from: messages),
             hasCompetingPrimarySurface: hasCompetingPrimarySurface
         )
         return DesktopGenUIRunPolicy(
             semanticGeneration: eligible && enableSemanticGeneration,
-            toolDirectBinding: eligible && enableToolDirectBinding
+            toolDirectBinding: eligible && enableToolDirectBinding,
+            liveWidgets: eligible && enableSemanticGeneration && enableLiveWidgets
         )
         #else
         return .disabled
@@ -92,7 +101,8 @@ enum DesktopGenerativeUiRequestPolicy {
     static func sharedSetting(
         enabled: Bool,
         enableSemanticGeneration: Bool = true,
-        enableToolDirectBinding: Bool = true
+        enableToolDirectBinding: Bool = true,
+        enableLiveWidgets: Bool = true
     ) -> GenerativeUiSetting {
         GenerativeUiSetting(
             enabled: enabled,
@@ -104,7 +114,8 @@ enum DesktopGenerativeUiRequestPolicy {
             slidesMagazineFontPack: "playfair_inter",
             slidesSwissFontPack: "system_sans",
             enableSemanticGeneration: enableSemanticGeneration,
-            enableToolDirectBinding: enableToolDirectBinding
+            enableToolDirectBinding: enableToolDirectBinding,
+            enableLiveWidgets: enableLiveWidgets
         )
     }
 
@@ -120,10 +131,16 @@ enum DesktopGenerativeUiRequestPolicy {
         prefersNativeUI: Bool = false,
         hasNativeUiTool: Bool = false,
         allowGenUiFence: Bool = false,
-        enableSemanticGeneration: Bool = true
+        enableSemanticGeneration: Bool = true,
+        hasLiveWidgetTool: Bool = false,
+        enableLiveWidgets: Bool = true
     ) -> DesktopGenerativeUiPlan {
         guard enabled else { return .empty }
-        let setting = sharedSetting(enabled: true, enableSemanticGeneration: enableSemanticGeneration)
+        let setting = sharedSetting(
+            enabled: true,
+            enableSemanticGeneration: enableSemanticGeneration,
+            enableLiveWidgets: enableLiveWidgets
+        )
         let kmpMessages = plannerInputMessages(from: messages)
         guard !kmpMessages.isEmpty else { return .empty }
 
@@ -139,7 +156,9 @@ enum DesktopGenerativeUiRequestPolicy {
                 hasImageGenTool: hasImageGenTool,
                 hasNativeUiTool: hasNativeUiTool,
                 allowGenUiFence: allowGenUiFence,
-                hasCompetingPrimarySurface: sharedRequirement.required
+                hasCompetingPrimarySurface: sharedRequirement.required,
+                hasLiveWidgetTool: hasLiveWidgetTool,
+                allowLiveFence: allowGenUiFence && enableLiveWidgets
             ).trimmingCharacters(in: .whitespacesAndNewlines)
         let isPlainProseRoute = rawRoutePrompt.contains("Answer in normal Markdown. Do NOT create a widget")
         let previousAssistantHadWidget: Bool = {
@@ -236,7 +255,9 @@ enum DesktopGenerativeUiRequestPolicy {
         prefersNativeUI: Bool = false,
         hasNativeUiTool: Bool = false,
         allowGenUiFence: Bool = false,
-        enableSemanticGeneration: Bool = true
+        enableSemanticGeneration: Bool = true,
+        hasLiveWidgetTool: Bool = false,
+        enableLiveWidgets: Bool = true
     ) -> DesktopGenerativeUiPlan {
         .empty
     }
@@ -429,6 +450,20 @@ enum DesktopGenUIWave2Runtime {
         )
     }()
 
+    static let renderLiveWidgetDeclaration: DesktopToolDeclaration = {
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        let schema = GenUiCatalog.shared.renderLiveWidgetToolSchemaJson()
+        #else
+        let schema = #"{"type":"object","properties":{"fallback":{"type":"string"},"html":{"type":"string"},"runtime":{"type":"array","items":{"type":"string"}}},"required":["fallback","html"],"additionalProperties":false}"#
+        #endif
+        return DesktopToolDeclaration(
+            name: GenUINativeSurface.renderLiveToolName,
+            description: "Render one strictly offline inline interactive live widget (continuous simulation, canvas drag, or 3D) ONLY when native controls cannot express it.",
+            parametersJSON: schema,
+            needsApproval: false
+        )
+    }()
+
     static func searchStructuredJSON(query: String, hits: [DesktopSearchHit]) -> String? {
         let items: [[String: Any]] = hits.map { hit in
             let host = URL(string: hit.url)?.host ?? hit.sourceService ?? ""
@@ -508,7 +543,8 @@ enum DesktopGenUIWave2Runtime {
     static func finalizeAssistantGenUIFences(
         in message: DesktopMessage,
         succeeded: Bool,
-        enabled: Bool
+        enabled: Bool,
+        allowLiveFence: Bool = true
     ) -> DesktopMessage {
         guard message.role == .assistant else { return message }
         let containsFence = message.text.contains("genui")
@@ -522,7 +558,9 @@ enum DesktopGenUIWave2Runtime {
                 messageJSON: String(decoding: encoded, as: UTF8.self),
                 surfaceIdPrefix: "mac_fence_\(message.id.uuidString.prefix(8).lowercased())",
                 succeeded: succeeded,
-                allowFence: enabled
+                allowFence: enabled,
+                allowLiveFence: allowLiveFence,
+                maxLiveChars: 12_000
               ),
               let decoded = try? JSONDecoder().decode(DesktopMessage.self, from: Data(updatedJSON.utf8)),
               decoded.canonicalJSON != message.canonicalJSON else {
@@ -583,6 +621,61 @@ enum DesktopGenUIWave2Runtime {
         }
         arbiter?.markShown(
             kind: .nativeUi,
+            sourceId: toolCallID,
+            shownSurfaceId: surface.surfaceId,
+            shownRevision: Int32(surface.revision)
+        )
+        let merged = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+            part: UIMessagePart.Text(text: surface.fallback, metadata: nil),
+            updates: [GenUINativeSurface.metadataKey: surfaceJSON]
+        )
+        return [merged]
+    }
+
+    static func executeRenderLiveWidgetTool(
+        arguments: String,
+        toolCallID: String,
+        sourceMessageID: String,
+        enabled: Bool,
+        arbiter: GenUiTurnArbiter?,
+        maxLiveChars: Int = 12_000
+    ) -> [UIMessagePart] {
+        guard enabled else {
+            return [UIMessagePart.Text(
+                text: #"{"ok":false,"status":"disabled","note":"Inline live widgets are disabled in settings."}"#,
+                metadata: nil
+            )]
+        }
+        let surfaceID = "mac_live_\(toolCallID)"
+        if let arbiter {
+            let decision = arbiter.reserve(
+                kind: .liveWidget,
+                sourceId: toolCallID,
+                candidateSurfaceId: surfaceID
+            )
+            if decision.alreadyHandled {
+                return [UIMessagePart.Text(text: GenUiTurnArbiter.companion.ALREADY_HANDLED_TOOL_OUTPUT_JSON, metadata: nil)]
+            }
+            if !decision.granted {
+                return [UIMessagePart.Text(
+                    text: #"{"ok":false,"status":"deferred","note":"Another primary surface is being adjudicated for this turn."}"#,
+                    metadata: nil
+                )]
+            }
+        }
+        let normalized = GenUINativeBridgeClient.normalizeRenderLiveTool(
+            toolInputJson: arguments,
+            surfaceId: surfaceID,
+            sourceMessageId: sourceMessageID,
+            sourceToolCallId: toolCallID,
+            maxLiveChars: maxLiveChars
+        )
+        guard let surface = normalized.surface, let surfaceJSON = surface.toJSONString() else {
+            arbiter?.releaseOrDegrade(sourceId: toolCallID)
+            return [UIMessagePart.Text(text: normalized.fallbackText, metadata: nil)]
+        }
+        arbiter?.markShown(
+            kind: .liveWidget,
             sourceId: toolCallID,
             shownSurfaceId: surface.surfaceId,
             shownRevision: Int32(surface.revision)

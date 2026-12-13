@@ -1759,7 +1759,9 @@ final class DesktopWorkspace {
                 model: model,
                 hasImageGenTool: toolsEnabled && plugins.isCoreEnabled(.imageGeneration),
                 prefersNativeUI: prefersNativeUI,
-                hasNativeUiTool: hasNativeUiTool
+                hasNativeUiTool: hasNativeUiTool,
+                hasLiveWidgetTool: genUIPolicy.liveWidgets,
+                enableLiveWidgets: settings.genUILiveWidgetsEnabled
             )
             if !generativePlan.basePrompt.isEmpty {
                 layer4BModules.append(generativePlan.basePrompt)
@@ -1799,7 +1801,9 @@ final class DesktopWorkspace {
                 model: model,
                 hasImageGenTool: toolsEnabled && plugins.isCoreEnabled(.imageGeneration),
                 prefersNativeUI: prefersNativeUI,
-                hasNativeUiTool: hasNativeUiTool
+                hasNativeUiTool: hasNativeUiTool,
+                hasLiveWidgetTool: genUIPolicy.liveWidgets,
+                enableLiveWidgets: settings.genUILiveWidgetsEnabled
             ).routePrompt
         } else {
             generativeRoutePart = ""
@@ -1910,7 +1914,9 @@ final class DesktopWorkspace {
                 messages: history,
                 model: model,
                 hasImageGenTool: agentTasks.toolsEnabled && plugins.isCoreEnabled(.imageGeneration),
-                hasNativeUiTool: genUIPolicy.semanticGeneration
+                hasNativeUiTool: genUIPolicy.semanticGeneration,
+                hasLiveWidgetTool: genUIPolicy.liveWidgets,
+                enableLiveWidgets: settings.genUILiveWidgetsEnabled
             )
             mainSessionPrompts = [
                 DesktopIntelligentUIRequestPolicy.systemPrompt(

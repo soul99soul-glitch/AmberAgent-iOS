@@ -286,6 +286,7 @@ enum IOSGenerativeUiRequestPolicy {
         }
         let hasImageGenTool = params.tools.contains(where: { $0.name == "generate_image" })
         let hasNativeUiTool = params.tools.contains(where: { $0.name == GenUiNativeContract.shared.RENDER_NATIVE_UI_TOOL_NAME })
+        let hasLiveWidgetTool = params.tools.contains(where: { $0.name == GenUiNativeContract.shared.RENDER_LIVE_WIDGET_TOOL_NAME })
         let sharedRequirement = GenerativeUiPlanner.shared.widgetRequirement(
             setting: setting,
             messages: messages
@@ -294,10 +295,11 @@ enum IOSGenerativeUiRequestPolicy {
             && GenerativeUiPlanner.shared.shouldOfferAutonomousNativeUi(
                 setting: setting, messages: messages, hasCompetingPrimarySurface: sharedRequirement.required
             )
+        let allowLiveFence = allowGenUiFence && setting.enableLiveWidgets
         // G6: keyword routing only injects prompt guidance — it never clears
         // the tool catalog. Whether the model uses tools is its own choice.
         let basePrompt = GenerativeUiPromptCatalog.shared.build(setting: setting, model: params.model)
-        let nativeV2Active = hasNativeUiTool || allowGenUiFence
+        let nativeV2Active = hasNativeUiTool || hasLiveWidgetTool || allowGenUiFence
         // Blueprint §1 / §2.4: never dual-inject legacy v1 `task-ui` syntax alongside v2 Native UI.
         let taskPrompt = nativeV2Active ? "" : IOSIntelligentUIRequestPolicy.prompt(setting: setting)
         let prefersNativeUI = !taskPrompt.isEmpty && IOSIntelligentUIRequestPolicy.prefersNativeUI(
@@ -309,7 +311,9 @@ enum IOSGenerativeUiRequestPolicy {
             hasImageGenTool: hasImageGenTool,
             hasNativeUiTool: hasNativeUiTool,
             allowGenUiFence: allowGenUiFence,
-            hasCompetingPrimarySurface: sharedRequirement.required
+            hasCompetingPrimarySurface: sharedRequirement.required,
+            hasLiveWidgetTool: hasLiveWidgetTool,
+            allowLiveFence: allowLiveFence
         )
         let prompt = [basePrompt, routePrompt]
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }

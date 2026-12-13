@@ -57,7 +57,9 @@ final class IOSIntelligentUIRequestPolicyTests: XCTestCase {
                 hasImageGenTool: false,
                 hasNativeUiTool: false,
                 allowGenUiFence: false,
-                hasCompetingPrimarySurface: legacy.required
+                hasCompetingPrimarySurface: legacy.required,
+                hasLiveWidgetTool: false,
+                allowLiveFence: false
             )
             XCTAssertTrue(try XCTUnwrap(plan.uploadMessages.first?.toText()).contains(route), text)
             XCTAssertEqual(plan.params.tools.map(\.name), params.tools.map(\.name))
@@ -84,7 +86,9 @@ final class IOSIntelligentUIRequestPolicyTests: XCTestCase {
                 hasImageGenTool: false,
                 hasNativeUiTool: false,
                 allowGenUiFence: false,
-                hasCompetingPrimarySurface: legacy.required
+                hasCompetingPrimarySurface: legacy.required,
+                hasLiveWidgetTool: false,
+                allowLiveFence: false
             )
             XCTAssertTrue(try XCTUnwrap(plan.uploadMessages.first?.toText()).contains(route), text)
         }
@@ -236,7 +240,7 @@ final class IOSIntelligentUIRequestPolicyTests: XCTestCase {
             enableActions: enableActions, enableStructuredRenderers: true,
             enableInteractiveCharts: true, slidesMagazineFontPack: "source-han-serif-sc-regular",
             slidesSwissFontPack: "source-han-sans-sc-regular",
-            enableSemanticGeneration: true, enableToolDirectBinding: true
+            enableSemanticGeneration: true, enableToolDirectBinding: true, enableLiveWidgets: true
         )
     }
 

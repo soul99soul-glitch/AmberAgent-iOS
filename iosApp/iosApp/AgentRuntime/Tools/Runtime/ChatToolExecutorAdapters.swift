@@ -322,6 +322,21 @@ extension ChatToolRuntime {
                 return .filledParts(parts)
             }
         }
+        if availableToolNames.contains(GenUINativeSurface.renderLiveToolName) {
+            executors[GenUINativeSurface.renderLiveToolName] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] call in
+                guard let self else { return .failed("Chat runtime is unavailable.") }
+                let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
+                let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: messages)
+                let parts = IOSGenUIWave2Runtime.executeRenderLiveWidgetTool(
+                    arguments: call.input,
+                    toolCallID: call.toolCallId,
+                    sourceMessageID: "",
+                    setting: setting,
+                    arbiter: arbiter
+                )
+                return .filledParts(parts)
+            }
+        }
         if availableToolNames.contains(IOSWeatherToolCatalog.toolName) {
             executors[IOSWeatherToolCatalog.toolName] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] call in
                 guard !IOSWeatherToolExecutor.requestsCurrentLocation(input: call.input) else {
@@ -836,6 +851,24 @@ extension ChatToolRuntime {
                     let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
                     let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: currentMessages)
                     let parts = IOSGenUIWave2Runtime.executeRenderNativeUITool(
+                        arguments: call.input,
+                        toolCallID: call.toolCallId,
+                        sourceMessageID: sourceMsgID,
+                        setting: setting,
+                        arbiter: arbiter
+                    )
+                    return .filledParts(parts)
+                }
+                continue
+            }
+            if name == GenUINativeSurface.renderLiveToolName {
+                executors[name] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] call in
+                    guard let self else { return .failed("Chat runtime is unavailable.") }
+                    let currentMessages = baseMessagesProvider()
+                    let sourceMsgID = currentMessages.last(where: { $0.role == MessageRole.assistant })?.id.toHexDashString() ?? ""
+                    let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
+                    let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: currentMessages)
+                    let parts = IOSGenUIWave2Runtime.executeRenderLiveWidgetTool(
                         arguments: call.input,
                         toolCallID: call.toolCallId,
                         sourceMessageID: sourceMsgID,

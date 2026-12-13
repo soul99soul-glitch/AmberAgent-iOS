@@ -441,6 +441,7 @@ struct DesktopTranscript: View {
                 .environment(\.genUINativeBranchNodeID, conversation.genUINativeBranchID)
                 .environment(\.genUINativeBusy, isGeneratingOrMutating)
                 .environment(\.genUINativeActionsEnabled, workspace.settings.intelligentUIEnabled)
+                .environment(\.genUILiveWidgetsEnabled, workspace.settings.genUILiveWidgetsEnabled)
                 .environment(\.desktopGenerativeWidgetActionHandler, workspace.generativeWidgetActionHandler)
             }
             .modifier(DesktopTranscriptScrollPositionModifier(controller: scrollPositionController))

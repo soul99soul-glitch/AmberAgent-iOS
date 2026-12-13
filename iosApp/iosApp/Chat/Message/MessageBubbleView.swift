@@ -1281,6 +1281,8 @@ private struct MessageBubbleStatefulContent: View {
                         isSourceMessageComplete: !isLiveStream,
                         sourceMessageID: messageID
                     )
+                    .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
+                    .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                     .id("genui-surface:\(messageID):\(surface.surfaceId):\(surface.revision)")
                 } else {
                     // 逐字平滑吐字：上游 delta 成块到达，直接整块上屏会一次撑高多行，
@@ -1397,6 +1399,8 @@ private struct MessageBubbleStatefulContent: View {
                     isSourceMessageComplete: !(isGenerating && isLastMessage),
                     sourceMessageID: messageHexID
                 )
+                .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
+                .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                 .id("genui-tool-surface:\(messageHexID):\(tool.toolCallId):\(surface.surfaceId):\(surface.revision)")
             }
             ChatToolMediaGallery(tool: tool).equatable()
@@ -1501,6 +1505,8 @@ private struct MessageBubbleStatefulContent: View {
                         isSourceMessageComplete: !isLiveStream,
                         sourceMessageID: messageHexID
                     )
+                    .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
+                    .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                     .id("genui-surface:\(messageHexID):\(surface.surfaceId):\(surface.revision)")
                 } else {
                     // 逐字平滑吐字：上游 delta 成块到达，直接整块上屏会一次撑高多行，
@@ -1563,6 +1569,8 @@ private struct MessageBubbleStatefulContent: View {
                             isSourceMessageComplete: !isLiveStream,
                             sourceMessageID: messageHexID
                         )
+                        .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
+                        .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                         .id("genui-tool-surface:\(messageHexID):\(tool.toolCallId):\(surface.surfaceId):\(surface.revision)")
                     }
                     ChatToolMediaGallery(tool: tool).equatable()

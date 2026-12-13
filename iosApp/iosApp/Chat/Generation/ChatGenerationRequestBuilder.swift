@@ -800,16 +800,27 @@ extension ChatViewModel {
         // skill management, … — is exposed on demand via tool_search). The
         // bridge instance is handed to the run coordinator, which owns it for
         // the whole run so hits become callable on the NEXT round.
+        let competingPrimary = snapshot.agentRuntime.miniApp.enabled
+            && ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) != nil
         let offersNativeUI = modelAbilities.contains(.tool) && !state.isOrchestratedChild
             && GenerativeUiPlanner.shared.shouldOfferAutonomousNativeUi(
                 setting: snapshot.agentRuntime.generativeUi, messages: messages,
-                hasCompetingPrimarySurface: snapshot.agentRuntime.miniApp.enabled
-                    && ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) != nil
+                hasCompetingPrimarySurface: competingPrimary
+            )
+        let offersLiveWidget = modelAbilities.contains(.tool) && !state.isOrchestratedChild
+            && GenerativeUiPlanner.shared.shouldOfferAutonomousLiveWidget(
+                setting: snapshot.agentRuntime.generativeUi, messages: messages,
+                hasCompetingPrimarySurface: competingPrimary
             )
         let nativeTool = GenUiNativeContract.shared.RENDER_NATIVE_UI_TOOL_NAME
+        let liveTool = GenUiNativeContract.shared.RENDER_LIVE_WIDGET_TOOL_NAME
         let declaresNativeUI = offersNativeUI && !excludedToolNames.contains(nativeTool)
+        let declaresLiveWidget = offersLiveWidget && !excludedToolNames.contains(liveTool)
+        var extraGenUiTools: [Tool] = []
+        if declaresNativeUI { extraGenUiTools.append(GenUiCatalog.shared.renderNativeUiToolDeclaration()) }
+        if declaresLiveWidget { extraGenUiTools.append(GenUiCatalog.shared.renderLiveWidgetToolDeclaration()) }
         let exposureBridge = IosToolExposureBridge(
-            tools: cachedCatalog.toolDeclarations + (declaresNativeUI ? [GenUiCatalog.shared.renderNativeUiToolDeclaration()] : []),
+            tools: cachedCatalog.toolDeclarations + extraGenUiTools,
             recipeSearchInfo: cachedCatalog.recipeSearchInfo
         )
         exposureBridge.exposeToolNames(names: IOSCurrentTimeToolCatalog.supportedToolNames.sorted())
@@ -843,6 +854,9 @@ extension ChatViewModel {
             }
             if declaresNativeUI {
                 residentTools.append(nativeTool)
+            }
+            if declaresLiveWidget {
+                residentTools.append(liveTool)
             }
             if !excludedToolNames.isEmpty {
                 residentTools.removeAll { excludedToolNames.contains($0) }

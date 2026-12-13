@@ -174,6 +174,7 @@ final class DesktopSettings {
     var intelligentUIEnabled: Bool { didSet { persist() } }
     var genUISemanticGenerationEnabled: Bool { didSet { persist() } }
     var genUIToolDirectBindingEnabled: Bool { didSet { persist() } }
+    var genUILiveWidgetsEnabled: Bool { didSet { persist() } }
     /// Transiently prepends `<current_time>...</current_time>` to the current turn's user message at request time (default on).
     var injectCurrentTimePerTurn: Bool { didSet { persist() } }
     var sendShortcut: DesktopSendShortcut { didSet { persist() } }
@@ -255,6 +256,7 @@ final class DesktopSettings {
         var intelligentUIEnabled: Bool?
         var genUISemanticGenerationEnabled: Bool?
         var genUIToolDirectBindingEnabled: Bool?
+        var genUILiveWidgetsEnabled: Bool?
         var injectCurrentTimePerTurn: Bool?
         var sendShortcut: DesktopSendShortcut?
         var notificationsEnabled: Bool?
@@ -307,6 +309,7 @@ final class DesktopSettings {
         intelligentUIEnabled = record?.intelligentUIEnabled ?? true
         genUISemanticGenerationEnabled = record?.genUISemanticGenerationEnabled ?? true
         genUIToolDirectBindingEnabled = record?.genUIToolDirectBindingEnabled ?? true
+        genUILiveWidgetsEnabled = record?.genUILiveWidgetsEnabled ?? true
         injectCurrentTimePerTurn = record?.injectCurrentTimePerTurn ?? true
         sendShortcut = record?.sendShortcut ?? .commandReturn
         storedAgentToolRoundLimit = DesktopAgentRunLimits.clampedRounds(record?.agentToolRoundLimit ?? DesktopAgentRunLimits.defaultRounds)
@@ -560,6 +563,7 @@ final class DesktopSettings {
             intelligentUIEnabled: intelligentUIEnabled,
             genUISemanticGenerationEnabled: genUISemanticGenerationEnabled,
             genUIToolDirectBindingEnabled: genUIToolDirectBindingEnabled,
+            genUILiveWidgetsEnabled: genUILiveWidgetsEnabled,
             injectCurrentTimePerTurn: injectCurrentTimePerTurn,
             sendShortcut: sendShortcut, notificationsEnabled: notificationsEnabled,
             speechVoiceIdentifier: speechVoiceIdentifier, speechRate: speechRate,

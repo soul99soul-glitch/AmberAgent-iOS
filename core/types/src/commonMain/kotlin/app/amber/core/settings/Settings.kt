@@ -198,6 +198,7 @@ data class GenerativeUiSetting(
     val slidesSwissFontPack: String = "source-han-sans-sc-regular",
     val enableSemanticGeneration: Boolean = true,
     val enableToolDirectBinding: Boolean = true,
+    val enableLiveWidgets: Boolean = true,
 )
 
 @Serializable

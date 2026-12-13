@@ -70,8 +70,14 @@ final class ChatToolRuntime {
                     guard let tool = part as? UIMessagePart.Tool,
                           let raw = IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool),
                           let surface = GenUINativeSurface.decodeValidated(from: raw) else { continue }
-                    let kind: GenUiSurfaceSourceKind = GenUiNativeContract.shared.isRenderToolName(name: tool.toolName)
-                        ? .nativeUi : .toolDirectBinding
+                    let kind: GenUiSurfaceSourceKind
+                    if tool.toolName == GenUINativeSurface.renderLiveToolName {
+                        kind = .liveWidget
+                    } else if tool.toolName == GenUINativeSurface.renderNativeToolName {
+                        kind = .nativeUi
+                    } else {
+                        kind = .toolDirectBinding
+                    }
                     _ = arbiter.markShown(
                         kind: kind, sourceId: tool.toolCallId,
                         shownSurfaceId: surface.surfaceId, shownRevision: Int32(surface.revision)

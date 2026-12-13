@@ -587,7 +587,8 @@ extension DesktopWorkspace {
             enableToolDirectBinding: settings.genUIToolDirectBindingEnabled,
             hasCompetingPrimarySurface: generativeUiRequirement.required
                 || generativeUiRepairAttempted || isSpecialistBotForPlanning
-                || voiceCallID != nil || autoGreetContinuityId != nil
+                || voiceCallID != nil || autoGreetContinuityId != nil,
+            enableLiveWidgets: settings.genUILiveWidgetsEnabled
         )
         let originalHistory = generativeUiRequirement.required && !generativeUiRepairAttempted ? providerHistory : nil
         do {

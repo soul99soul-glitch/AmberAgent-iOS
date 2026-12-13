@@ -110,6 +110,22 @@ enum GenUIJSONValue: Codable, Hashable, Sendable {
 
 // MARK: - Protocol Snapshots & Receipts
 
+struct GenUILivePayload: Codable, Equatable, Sendable {
+    let html: String
+    let runtime: [String]
+
+    init(html: String, runtime: [String] = []) {
+        self.html = html
+        self.runtime = runtime
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        html = try c.decodeIfPresent(String.self, forKey: .html) ?? ""
+        runtime = try c.decodeIfPresent([String].self, forKey: .runtime) ?? []
+    }
+}
+
 struct GenUINativeSurface: Codable, Equatable, Sendable {
     static let metadataKey = "amber.genui.surface"
     static let eventMetadataKey = "amber.genui.event"
@@ -130,6 +146,11 @@ struct GenUINativeSurface: Codable, Equatable, Sendable {
     let nodes: [String: [String: GenUIJSONValue]]
     let data: [String: GenUIJSONValue]
     let computed: [String: GenUIJSONValue]
+    let live: GenUILivePayload?
+
+    var isLiveMode: Bool {
+        mode == "live" && live != nil && !(live?.html.isEmpty ?? true)
+    }
 
     init(
         v: Int = 2,
@@ -144,7 +165,8 @@ struct GenUINativeSurface: Codable, Equatable, Sendable {
         root: String = "root",
         nodes: [String: [String: GenUIJSONValue]] = [:],
         data: [String: GenUIJSONValue] = [:],
-        computed: [String: GenUIJSONValue] = [:]
+        computed: [String: GenUIJSONValue] = [:],
+        live: GenUILivePayload? = nil
     ) {
         self.v = v
         self.surfaceId = surfaceId
@@ -159,6 +181,7 @@ struct GenUINativeSurface: Codable, Equatable, Sendable {
         self.nodes = nodes
         self.data = data
         self.computed = computed
+        self.live = live
     }
 
     init(from decoder: Decoder) throws {
@@ -176,11 +199,19 @@ struct GenUINativeSurface: Codable, Equatable, Sendable {
         nodes = try c.decodeIfPresent([String: [String: GenUIJSONValue]].self, forKey: .nodes) ?? [:]
         data = try c.decodeIfPresent([String: GenUIJSONValue].self, forKey: .data) ?? [:]
         computed = try c.decodeIfPresent([String: GenUIJSONValue].self, forKey: .computed) ?? [:]
+        live = try c.decodeIfPresent(GenUILivePayload.self, forKey: .live)
     }
 
     static func decodeValidated(from rawJSON: String) -> GenUINativeSurface? {
+        decodeValidated(from: rawJSON, maxLiveChars: 12_000)
+    }
+
+    static func decodeValidated(from rawJSON: String, maxLiveChars: Int) -> GenUINativeSurface? {
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
-        let outcomeJSON = GenUiNativeBridge.shared.validatePersistedSurface(surfaceJson: rawJSON)
+        let outcomeJSON = GenUiNativeBridge.shared.validatePersistedSurface(
+            surfaceJson: rawJSON,
+            maxLiveChars: Int32(maxLiveChars)
+        )
         guard let data = outcomeJSON.data(using: .utf8),
               let outcome = try? JSONDecoder().decode(GenUIValidationOutcomeDTO.self, from: data),
               outcome.valid,
@@ -191,8 +222,13 @@ struct GenUINativeSurface: Codable, Equatable, Sendable {
         #else
         guard let data = rawJSON.data(using: .utf8),
               let surface = try? JSONDecoder().decode(GenUINativeSurface.self, from: data),
-              surface.v == 2, surface.mode == "native", !surface.fallback.isEmpty,
-              surface.nodes[surface.root] != nil else {
+              surface.v == 2, !surface.fallback.isEmpty else {
+            return nil
+        }
+        if surface.mode == "live" {
+            return surface.isLiveMode ? surface : nil
+        }
+        guard surface.mode == "native", surface.nodes[surface.root] != nil else {
             return nil
         }
         return surface
@@ -430,7 +466,9 @@ enum GenUINativeBridgeClient {
         surfaceId: String,
         sourceMessageId: String,
         isStreaming: Bool,
-        succeeded: Bool = true
+        succeeded: Bool = true,
+        maxLiveChars: Int = 12_000,
+        allowLiveMode: Bool = true
     ) -> GenUIReducerStateDTO? {
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
         let raw = GenUiNativeBridge.shared.parseAndValidateFence(
@@ -439,7 +477,9 @@ enum GenUINativeBridgeClient {
             sourceMessageId: sourceMessageId,
             revision: 1,
             isStreaming: isStreaming,
-            succeeded: succeeded
+            succeeded: succeeded,
+            maxLiveChars: Int32(maxLiveChars),
+            allowLiveMode: allowLiveMode
         )
         guard let data = raw.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(GenUIReducerStateDTO.self, from: data)
@@ -469,6 +509,32 @@ enum GenUINativeBridgeClient {
         return (outcome.valid ? outcome.snapshot : nil, outcome.fallbackText)
         #else
         return (nil, "界面暂不可用。")
+        #endif
+    }
+
+    static func normalizeRenderLiveTool(
+        toolInputJson: String,
+        surfaceId: String,
+        sourceMessageId: String,
+        sourceToolCallId: String,
+        maxLiveChars: Int = 12_000
+    ) -> (surface: GenUINativeSurface?, fallbackText: String) {
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        let raw = GenUiNativeBridge.shared.normalizeRenderLiveTool(
+            toolInputJson: toolInputJson,
+            surfaceId: surfaceId,
+            sourceMessageId: sourceMessageId,
+            sourceToolCallId: sourceToolCallId,
+            revision: 1,
+            maxLiveChars: Int32(maxLiveChars)
+        )
+        guard let data = raw.data(using: .utf8),
+              let outcome = try? JSONDecoder().decode(GenUIValidationOutcomeDTO.self, from: data) else {
+            return (nil, "实时交互页面格式无效。")
+        }
+        return (outcome.valid ? outcome.snapshot : nil, outcome.fallbackText)
+        #else
+        return (nil, "实时交互页面暂不可用。")
         #endif
     }
 
@@ -620,7 +686,7 @@ enum GenUIFenceSegmentParser {
                     surfaceId: surfaceId,
                     sourceMessageId: sourceMessageId,
                     isStreaming: true
-                ), let snap = reduced.snapshot, snap.nodes[snap.root] != nil {
+                ), let snap = reduced.snapshot, snap.mode == "native", snap.nodes[snap.root] != nil {
                     segments.append(.surface(snap, isPreview: true))
                 } else {
                     segments.append(.loading(fallback: nil))
@@ -928,6 +994,33 @@ final class GenUINativeHost: Equatable {
         }
         return result
     }
+
+    /// Submits a user-confirmed `ui/message` from a Live surface through the exact same
+    /// Wave 2 durable receipt loop (`metadata["amber.genui.event"]`) without bypassing confirmation (§3.3).
+    func submitLiveMessage(
+        source: GenUINativeSource,
+        surface: GenUINativeSurface,
+        receipt: GenUINativeEventReceipt,
+        naturalText: String
+    ) async -> GenUINativeSubmitResult {
+        let key = source.receiptKey
+        guard !pendingSources.contains(key) else {
+            return .failure("正在提交，请稍候。")
+        }
+        if completedAskEventIDs.contains(receipt.eventId) {
+            return .failure("该消息已发送。")
+        }
+        pendingSources.insert(key)
+        defer { pendingSources.remove(key) }
+        let result = await submitHandler(source, surface, receipt, naturalText)
+        switch result {
+        case .started, .saved:
+            completedAskEventIDs.insert(receipt.eventId)
+        case .failure:
+            break
+        }
+        return result
+    }
 }
 
 // MARK: - SwiftUI Environment Keys
@@ -938,4 +1031,6 @@ extension EnvironmentValues {
     @Entry var genUINativeBranchNodeID: String? = nil
     @Entry var genUINativeBusy: Bool = false
     @Entry var genUINativeActionsEnabled: Bool = true
+    @Entry var genUILiveWidgetsEnabled: Bool = true
+    @Entry var genUIMaxLiveHeight: CGFloat = 720
 }

@@ -52,6 +52,8 @@ object GenUiNativeContract {
     const val MAX_NODES: Int = 160
     const val MAX_DEPTH: Int = 8
     const val MAX_NATIVE_BYTES: Int = 64 * 1024
+    const val MAX_LIVE_BYTES: Int = 64 * 1024
+    const val DEFAULT_MAX_LIVE_CHARS: Int = 12_000
     const val MAX_LINE_BYTES: Int = 16 * 1024
     const val MAX_PATCH_OPS: Int = 32
     const val MAX_FORMULA_DEPTH: Int = 6
@@ -66,6 +68,7 @@ object GenUiNativeContract {
     )
     val ALLOWED_ACTIONS: Set<String> = setOf("submit", "ask", "reset")
     val ALLOWED_CHART_KINDS: Set<String> = setOf("line", "bar")
+    val ALLOWED_LIVE_RUNTIMES: Set<String> = setOf("three", "motion", "lucide")
 
     internal val VALID_ID_REGEX = Regex("^[A-Za-z][A-Za-z0-9_-]{0,47}$")
 
@@ -306,6 +309,84 @@ object GenUiCatalog {
         execute = { emptyList() },
     )
 
+    fun renderLiveWidgetInputSchema(): InputSchema.Obj = liveInputSchema
+
+    private val liveInputSchema: InputSchema.Obj by lazy {
+        val runtimeEnum = buildJsonArray {
+            for (rt in GenUiNativeContract.ALLOWED_LIVE_RUNTIMES) {
+                add(JsonPrimitive(rt))
+            }
+        }
+        val properties = buildJsonObject {
+            put(
+                "fallback",
+                buildJsonObject {
+                    put("type", "string")
+                    put("minLength", 1)
+                    put("description", "Concise, self-contained plain-text summary shown when the live widget is frozen, disabled, or unavailable.")
+                },
+            )
+            put(
+                "initialHeight",
+                buildJsonObject {
+                    put("type", "integer")
+                    put("minimum", 96)
+                    put("maximum", 720)
+                    put("description", "Optional initial inline height in points (clamped to platform cap).")
+                },
+            )
+            put(
+                "aspectRatio",
+                buildJsonObject {
+                    put("type", "number")
+                    put("minimum", 0.25)
+                    put("maximum", 4.0)
+                    put("description", "Optional width/height ratio hint.")
+                },
+            )
+            put(
+                "html",
+                buildJsonObject {
+                    put("type", "string")
+                    put("minLength", 1)
+                    put("description", "Self-contained offline HTML/CSS/JS document using CSS theme vars (--bg,--fg,--surface,--primary) and optional local runtimes. No remote URLs, fetch, iframes, or inline event attributes.")
+                },
+            )
+            put(
+                "runtime",
+                buildJsonObject {
+                    put("type", "array")
+                    put("description", "Optional local bundled runtimes required by the widget (e.g. [\"three\"]).")
+                    put(
+                        "items",
+                        buildJsonObject {
+                            put("type", "string")
+                            put("enum", runtimeEnum)
+                        },
+                    )
+                },
+            )
+        }
+        InputSchema.Obj(
+            properties = properties,
+            required = listOf("fallback", "html"),
+            description = "Render one strictly offline interactive inline live widget (continuous simulation, canvas drag, or 3D) when native controls cannot express it.",
+            additionalProperties = false,
+        )
+    }
+
+    fun renderLiveWidgetToolSchemaJson(): String =
+        GenUiNativeContract.json.encodeToString(InputSchema.serializer(), renderLiveWidgetInputSchema())
+
+    fun renderLiveWidgetToolDeclaration(): Tool = Tool(
+        name = GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME,
+        description = "Render one strictly offline inline interactive live widget (continuous curve, free dragging, physics simulator, or 3D) ONLY when native controls cannot express it. Never use for tables, basic charts, forms, or progress indicators.",
+        parameters = { renderLiveWidgetInputSchema() },
+        needsApproval = false,
+        allowsAutoApproval = true,
+        execute = { emptyList() },
+    )
+
     /**
      * Shortest model-facing guidance derived from the single 16-primitive catalog (§4.1).
      * Never dual-injects legacy v1 `task-ui` syntax.
@@ -314,23 +395,28 @@ object GenUiCatalog {
         hasNativeTool: Boolean,
         allowFenceFallback: Boolean,
         hasLiveTool: Boolean = false,
+        allowLiveFence: Boolean = false,
     ): String {
-        if (!hasNativeTool && !allowFenceFallback) return ""
+        if (!hasNativeTool && !allowFenceFallback && !hasLiveTool && !allowLiveFence) return ""
         val primitiveList = supportedRenderKeys().joinToString(", ")
         return buildString {
             appendLine("**Amber Native UI v2**")
             appendLine("先用一两句给出结论。闲聊和简单问题只用文字。已有工具结果能直接显示时，别再重抄一张卡。")
             if (hasNativeTool) {
-                appendLine("用户需要选择、比较、填参、多方案取舍或多段行程时，调用 `${GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME}`。")
+                appendLine("用户需要选择、比较、填参、多方案取舍或多段行程时，调用 `${GenUiNativeContract.RENDER_NATIVE_UI_TOOL_NAME}`。普通表和简单图优先原生。")
             } else if (allowFenceFallback) {
                 appendLine("用户需要选择、比较、填参、多方案取舍时，可用独占行 `genui` JSONL 围栏（首行 `{\"v\":2,\"op\":\"open\",\"mode\":\"native\",\"fallback\":\"...\"}`，后续 `patch` 仅操作 `/nodes/{id}`、`/data/{key}`、`/computed/{key}`，末行 `{\"op\":\"seal\"}`）。")
             }
             if (hasLiveTool) {
-                appendLine("只有拖动或连续变化本身能帮助理解、且原生控件无法表达时，才用 `${GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME}`。")
+                appendLine("只有连续推演、自由拖动、物理模拟器或 3D 本身能帮助理解、且原生控件无法表达时，才用 `${GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME}`（纯离线 HTML，严禁外网/CDN/inline 事件属性，可选本地 runtime: [\"three\"]）。")
+            } else if (allowLiveFence) {
+                appendLine("只有连续推演、自由拖动、模拟器或 3D 且原生控件无法表达时，可用 `genui` 围栏 `mode:\"live\"`（仅整项 `add /live/html` 与可选 `add /live/runtime`，末行 `seal`）。")
             }
             appendLine("每轮最多选一个主交互面，绝不把等待进度做成卡。")
-            appendLine("可用原语（共 16 个）：$primitiveList。根节点固定 id=\"root\"，提供非空 fallback，ActionBar 仅允许 submit/ask/reset 并显式声明 fields。")
-            appendLine("本地公式仅支持结构化树 {fn,args} / {ref:\"/data/...\"} / 常量，函数限 add/sub/mul/div/min/max/round/count/if/eq。")
+            if (hasNativeTool || allowFenceFallback) {
+                appendLine("可用原语（共 16 个）：$primitiveList。根节点固定 id=\"root\"，提供非空 fallback，ActionBar 仅允许 submit/ask/reset 并显式声明 fields。")
+                appendLine("本地公式仅支持结构化树 {fn,args} / {ref:\"/data/...\"} / 常量，函数限 add/sub/mul/div/min/max/round/count/if/eq。")
+            }
         }.trim()
     }
 }

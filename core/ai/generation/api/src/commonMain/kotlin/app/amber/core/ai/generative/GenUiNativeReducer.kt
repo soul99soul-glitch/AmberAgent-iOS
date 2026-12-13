@@ -219,10 +219,39 @@ object GenUiValidator {
         "permission", "permissions", "privilege", "privileges", "script", "eval", "javascript", "autoExecute", "bypassApproval",
     )
 
+    private val LIVE_FORBIDDEN_PATTERNS: List<Pair<Regex, String>> = listOf(
+        Regex("""file://""", RegexOption.IGNORE_CASE) to "live_forbidden_file_scheme",
+        Regex("""content://""", RegexOption.IGNORE_CASE) to "live_forbidden_content_scheme",
+        Regex("""intent://""", RegexOption.IGNORE_CASE) to "live_forbidden_intent_scheme",
+        Regex("""amber-full-html-resource://""", RegexOption.IGNORE_CASE) to "live_forbidden_remote_proxy",
+        Regex("""\bwindow\.open\s*\(""", RegexOption.IGNORE_CASE) to "live_forbidden_popup",
+        Regex("""\btarget\s*=\s*["']_blank["']""", RegexOption.IGNORE_CASE) to "live_forbidden_new_window",
+        Regex("""<a\b[^>]*\bdownload(?:\s|=|>)""", RegexOption.IGNORE_CASE) to "live_forbidden_download",
+        Regex("""<iframe\b|<object\b|<embed\b|<base\b""", RegexOption.IGNORE_CASE) to "live_forbidden_embed_or_base",
+        Regex("""<form\b|<input\b[^>]*\btype\s*=\s*["']file["']""", RegexOption.IGNORE_CASE) to "live_forbidden_form",
+        Regex("""<meta\b[^>]*http-equiv\s*=\s*["']?refresh\b""", RegexOption.IGNORE_CASE) to "live_forbidden_meta_refresh",
+        Regex("""\bfetch\s*\(""", RegexOption.IGNORE_CASE) to "live_forbidden_fetch",
+        Regex("""\bXMLHttpRequest\b""", RegexOption.IGNORE_CASE) to "live_forbidden_xhr",
+        Regex("""\bWebSocket\s*\(""", RegexOption.IGNORE_CASE) to "live_forbidden_websocket",
+        Regex("""\bEventSource\s*\(""", RegexOption.IGNORE_CASE) to "live_forbidden_eventsource",
+        Regex("""\bnavigator\.serviceWorker\b""", RegexOption.IGNORE_CASE) to "live_forbidden_service_worker",
+        Regex("""\bnavigator\.geolocation\b""", RegexOption.IGNORE_CASE) to "live_forbidden_geolocation",
+        Regex("""\bgetUserMedia\s*\(""", RegexOption.IGNORE_CASE) to "live_forbidden_media_capture",
+        Regex("""\bNotification\.requestPermission\b""", RegexOption.IGNORE_CASE) to "live_forbidden_notification",
+        Regex("""\bmodulepreload\b""", RegexOption.IGNORE_CASE) to "live_forbidden_modulepreload",
+        Regex("""\bjavascript\s*:""", RegexOption.IGNORE_CASE) to "live_forbidden_javascript_url",
+        Regex("""<[a-zA-Z][^>]*\s+on[a-zA-Z]{2,24}\s*=""", RegexOption.IGNORE_CASE) to "live_forbidden_inline_event_attr",
+    )
+
+    private val LIVE_REMOTE_URL_REGEX = Regex(
+        """(?i)(?:https?|wss?|ftp)://(?!amberagent\.local/(?:full-html|guizang)/(?:motion|lucide|three)\.min\.js\b)[^\s"'<>`)]+""",
+    )
+
     fun validateAndAutoFix(
         snapshot: GenUiSurfaceSnapshot,
         isSealed: Boolean,
         byteCount: Int = 0,
+        maxLiveChars: Int = GenUiNativeContract.DEFAULT_MAX_LIVE_CHARS,
     ): GenUiValidationOutcome {
         val mark = TimeSource.Monotonic.markNow()
         val codes = mutableListOf<String>()
@@ -247,10 +276,20 @@ object GenUiValidator {
                 elapsedMs = mark.elapsedNow().inWholeMilliseconds,
             )
         }
+        if (snapshot.mode == GenUiNativeContract.MODE_LIVE) {
+            return validateLiveSnapshot(
+                snapshot = snapshot,
+                fallback = fallback,
+                isSealed = isSealed,
+                byteCount = byteCount,
+                maxLiveChars = maxLiveChars,
+                mark = mark,
+            )
+        }
         if (snapshot.mode != GenUiNativeContract.MODE_NATIVE) {
             return degrade(
                 fallback = fallback,
-                codes = listOf("unsupported_mode_in_native_validator"),
+                codes = listOf("unsupported_mode"),
                 byteCount = byteCount,
                 fixCount = 0,
                 elapsedMs = mark.elapsedNow().inWholeMilliseconds,
@@ -767,6 +806,120 @@ object GenUiValidator {
         return !rest.contains('/') && GenUiNativeContract.isValidIdentifier(rest)
     }
 
+    private fun validateLiveSnapshot(
+        snapshot: GenUiSurfaceSnapshot,
+        fallback: String,
+        isSealed: Boolean,
+        byteCount: Int,
+        maxLiveChars: Int,
+        mark: TimeSource.Monotonic.ValueTimeMark,
+    ): GenUiValidationOutcome {
+        val codes = mutableListOf<String>()
+        var fixCount = 0
+        val effectiveCharCap = maxLiveChars.coerceIn(1_000, GenUiNativeContract.MAX_LIVE_BYTES)
+        val clampedHeight = snapshot.initialHeight?.coerceIn(96, 720)
+        val clampedRatio = snapshot.aspectRatio?.takeIf { it.isFinite() && it in 0.25..4.0 }
+
+        if (!isSealed) {
+            // Live mode MUST never publish or execute half-received HTML before seal (§2.1).
+            val skeleton = snapshot.copy(
+                fallback = fallback,
+                initialHeight = clampedHeight,
+                aspectRatio = clampedRatio,
+                nodes = emptyMap(),
+                data = emptyMap(),
+                computed = emptyMap(),
+                live = buildJsonObject {},
+            )
+            return GenUiValidationOutcome(
+                snapshot = skeleton,
+                fallbackText = fallback,
+                valid = true,
+                degradedToFallback = false,
+                diagnostics = GenUiValidationDiagnostics(codes, byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds),
+            )
+        }
+
+        val liveObj = snapshot.live
+            ?: return degrade(fallback, listOf("missing_live_payload"), byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
+
+        if (liveObj.keys.any { it != "html" && it != "runtime" }) {
+            return degrade(fallback, listOf("invalid_live_keys"), byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
+        }
+
+        val rawHtml = (liveObj["html"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+        if (rawHtml.isEmpty()) {
+            return degrade(fallback, listOf("missing_live_html"), byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
+        }
+        val htmlBytes = rawHtml.encodeToByteArray().size
+        // Dual cap: maxWidgetCodeChars AND 64 KiB (§2.2). Bundled local runtimes do not count.
+        if (rawHtml.length > effectiveCharCap) {
+            return degrade(fallback, listOf("live_html_chars_exceeded"), byteCount.coerceAtLeast(htmlBytes), fixCount, mark.elapsedNow().inWholeMilliseconds)
+        }
+        if (htmlBytes > GenUiNativeContract.MAX_LIVE_BYTES) {
+            return degrade(fallback, listOf("live_html_bytes_exceeded"), htmlBytes, fixCount, mark.elapsedNow().inWholeMilliseconds)
+        }
+
+        val runtimes = mutableListOf<String>()
+        if ("runtime" in liveObj) {
+            val rtArray = liveObj["runtime"] as? JsonArray
+                ?: return degrade(fallback, listOf("invalid_live_runtime"), byteCount.coerceAtLeast(htmlBytes), fixCount, mark.elapsedNow().inWholeMilliseconds)
+            val seen = LinkedHashSet<String>()
+            for (el in rtArray) {
+                val rt = (el as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase()
+                    ?: return degrade(fallback, listOf("invalid_live_runtime_item"), byteCount.coerceAtLeast(htmlBytes), fixCount, mark.elapsedNow().inWholeMilliseconds)
+                if (rt !in GenUiNativeContract.ALLOWED_LIVE_RUNTIMES) {
+                    return degrade(fallback, listOf("unsupported_live_runtime"), byteCount.coerceAtLeast(htmlBytes), fixCount, mark.elapsedNow().inWholeMilliseconds)
+                }
+                if (seen.add(rt)) {
+                    runtimes.add(rt)
+                } else {
+                    codes.add("deduplicated_live_runtime")
+                    fixCount++
+                }
+            }
+        }
+
+        // Strict offline boundary & safety validation
+        for ((regex, code) in LIVE_FORBIDDEN_PATTERNS) {
+            if (regex.containsMatchIn(rawHtml)) {
+                return degrade(fallback, listOf(code), byteCount.coerceAtLeast(htmlBytes), fixCount, mark.elapsedNow().inWholeMilliseconds)
+            }
+        }
+        if (LIVE_REMOTE_URL_REGEX.containsMatchIn(rawHtml)) {
+            return degrade(fallback, listOf("live_forbidden_remote_url"), byteCount.coerceAtLeast(htmlBytes), fixCount, mark.elapsedNow().inWholeMilliseconds)
+        }
+
+        val canonicalLive = buildJsonObject {
+            put("html", rawHtml)
+            if (runtimes.isNotEmpty()) {
+                put("runtime", buildJsonArray { runtimes.forEach { add(JsonPrimitive(it)) } })
+            }
+        }
+        val finalSnapshot = snapshot.copy(
+            mode = GenUiNativeContract.MODE_LIVE,
+            fallback = fallback,
+            initialHeight = clampedHeight,
+            aspectRatio = clampedRatio,
+            nodes = emptyMap(),
+            data = emptyMap(),
+            computed = emptyMap(),
+            live = canonicalLive,
+        )
+        return GenUiValidationOutcome(
+            snapshot = finalSnapshot,
+            fallbackText = fallback,
+            valid = true,
+            degradedToFallback = false,
+            diagnostics = GenUiValidationDiagnostics(
+                codes = codes,
+                byteCount = byteCount.coerceAtLeast(htmlBytes),
+                fixCount = fixCount,
+                elapsedMs = mark.elapsedNow().inWholeMilliseconds,
+            ),
+        )
+    }
+
     private fun degrade(
         fallback: String,
         codes: List<String>,
@@ -805,6 +958,8 @@ class GenUiStreamReducer(
     private val sourceToolCallId: String? = null,
     private val revision: Int = 1,
     private val honorIncomingSeq: Boolean = false,
+    private val maxLiveChars: Int = GenUiNativeContract.DEFAULT_MAX_LIVE_CHARS,
+    private val allowLiveMode: Boolean = true,
 ) {
     private var rawAccumulatedText: String = ""
     private var processedOffset: Int = 0
@@ -822,6 +977,7 @@ class GenUiStreamReducer(
     private var nodes = LinkedHashMap<String, JsonObject>()
     private var data = LinkedHashMap<String, JsonElement>()
     private var computed = LinkedHashMap<String, JsonElement>()
+    private var live = LinkedHashMap<String, JsonElement>()
     private var publishedSnapshot: GenUiSurfaceSnapshot? = null
     private val diagnosticCodes = mutableListOf<String>()
     private var fixCount: Int = 0
@@ -924,6 +1080,7 @@ class GenUiStreamReducer(
         nodes.clear()
         data.clear()
         computed.clear()
+        live.clear()
         publishedSnapshot = null
         diagnosticCodes.clear()
         fixCount = 0
@@ -951,12 +1108,15 @@ class GenUiStreamReducer(
     private fun applyLine(rawLine: String, hasNewline: Boolean = false) {
         if (lifecycle == GenUiSurfaceLifecycle.REBUILD_REQUIRED) return
         val lineBytes = rawLine.encodeToByteArray().size
-        if (lineBytes > GenUiNativeContract.MAX_LINE_BYTES) {
+        // Live mode allows a single JSONL line up to total budget (64 KiB) for complete HTML (§2.2).
+        val lineLimit = if (mode == GenUiNativeContract.MODE_LIVE) GenUiNativeContract.MAX_LIVE_BYTES else GenUiNativeContract.MAX_LINE_BYTES
+        val totalLimit = if (mode == GenUiNativeContract.MODE_LIVE) GenUiNativeContract.MAX_LIVE_BYTES else GenUiNativeContract.MAX_NATIVE_BYTES
+        if (lineBytes > lineLimit) {
             requireRebuild("line_bytes_exceeded")
             return
         }
         totalBytes += lineBytes + if (hasNewline) 1 else 0
-        if (totalBytes > GenUiNativeContract.MAX_NATIVE_BYTES) {
+        if (totalBytes > totalLimit) {
             requireRebuild("total_bytes_exceeded")
             return
         }
@@ -1038,8 +1198,10 @@ class GenUiStreamReducer(
                     return
                 }
                 val openMode = (obj["mode"] as? JsonPrimitive)?.contentOrNull
-                if (openMode != GenUiNativeContract.MODE_NATIVE) {
-                    diagnosticCodes.add("unsupported_mode")
+                val isSupportedMode = openMode == GenUiNativeContract.MODE_NATIVE ||
+                    (openMode == GenUiNativeContract.MODE_LIVE && allowLiveMode)
+                if (!isSupportedMode) {
+                    diagnosticCodes.add(if (openMode == GenUiNativeContract.MODE_LIVE) "live_mode_disabled" else "unsupported_mode")
                     return
                 }
                 val openFallback = (obj["fallback"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
@@ -1062,10 +1224,16 @@ class GenUiStreamReducer(
                 nodes.clear()
                 data.clear()
                 computed.clear()
+                live.clear()
                 lifecycle = GenUiSurfaceLifecycle.OPEN
                 acceptedBySeq[effectiveSeq] = canonicalBody
                 nextSeq = effectiveSeq + 1
-                publishedSnapshot = buildWorkingSnapshot(nodes, data, computed)
+                publishedSnapshot = buildWorkingSnapshot(
+                    currentNodes = nodes,
+                    currentData = data,
+                    currentComputed = computed,
+                    currentLive = if (mode == GenUiNativeContract.MODE_LIVE) emptyMap() else null,
+                )
             }
 
             "patch" -> {
@@ -1080,6 +1248,32 @@ class GenUiStreamReducer(
                     }
                 if (opsArray.isEmpty() || opsArray.size > GenUiNativeContract.MAX_PATCH_OPS) {
                     diagnosticCodes.add("patch_ops_limit_violated")
+                    return
+                }
+                if (mode == GenUiNativeContract.MODE_LIVE) {
+                    // Live mode strictly allows ONLY whole-item `add /live/html` and `add /live/runtime` (§2.1).
+                    val draftLive = LinkedHashMap<String, JsonElement>(live)
+                    for (opEl in opsArray) {
+                        val patchObj = opEl as? JsonObject ?: run {
+                            diagnosticCodes.add("invalid_patch_entry")
+                            return
+                        }
+                        val patchErr = applyLivePatchOp(patchObj, draftLive)
+                        if (patchErr != null) {
+                            diagnosticCodes.add(patchErr)
+                            return // Atomic rollback
+                        }
+                    }
+                    live = draftLive
+                    // Never publish unsealed live HTML; keep skeleton until `seal` validates atomically.
+                    publishedSnapshot = buildWorkingSnapshot(
+                        currentNodes = emptyMap(),
+                        currentData = emptyMap(),
+                        currentComputed = emptyMap(),
+                        currentLive = emptyMap(),
+                    )
+                    acceptedBySeq[effectiveSeq] = canonicalBody
+                    nextSeq = effectiveSeq + 1
                     return
                 }
                 // Copy-on-write atomic batch validation (§2.1)
@@ -1099,11 +1293,12 @@ class GenUiStreamReducer(
                     }
                 }
 
-                val candidate = buildWorkingSnapshot(draftNodes, draftData, draftComputed)
+                val candidate = buildWorkingSnapshot(draftNodes, draftData, draftComputed, null)
                 val validation = GenUiValidator.validateAndAutoFix(
                     snapshot = candidate,
                     isSealed = false,
                     byteCount = totalBytes,
+                    maxLiveChars = maxLiveChars,
                 )
                 if (!validation.valid || validation.snapshot == null) {
                     diagnosticCodes.addAll(validation.diagnostics.codes)
@@ -1124,11 +1319,17 @@ class GenUiStreamReducer(
                     diagnosticCodes.add("seal_before_open_rejected")
                     return
                 }
-                val candidate = buildWorkingSnapshot(nodes, data, computed)
+                val candidate = buildWorkingSnapshot(
+                    currentNodes = nodes,
+                    currentData = data,
+                    currentComputed = computed,
+                    currentLive = if (mode == GenUiNativeContract.MODE_LIVE) live else null,
+                )
                 val validation = GenUiValidator.validateAndAutoFix(
                     snapshot = candidate,
                     isSealed = true,
                     byteCount = totalBytes,
+                    maxLiveChars = maxLiveChars,
                 )
                 acceptedBySeq[effectiveSeq] = canonicalBody
                 nextSeq = effectiveSeq + 1
@@ -1138,6 +1339,7 @@ class GenUiStreamReducer(
                     nodes = LinkedHashMap(validation.snapshot.nodes)
                     data = LinkedHashMap(validation.snapshot.data)
                     computed = LinkedHashMap(validation.snapshot.computed)
+                    live = validation.snapshot.live?.let { LinkedHashMap(it) } ?: LinkedHashMap()
                     publishedSnapshot = validation.snapshot
                     lifecycle = GenUiSurfaceLifecycle.SEALED
                 } else {
@@ -1258,10 +1460,48 @@ class GenUiStreamReducer(
         }
     }
 
+    private fun applyLivePatchOp(
+        patchObj: JsonObject,
+        draftLive: MutableMap<String, JsonElement>,
+    ): String? {
+        val op = (patchObj["op"] as? JsonPrimitive)?.contentOrNull
+        if (op != "add") {
+            return "live_patch_only_allows_add"
+        }
+        val path = (patchObj["path"] as? JsonPrimitive)?.contentOrNull
+            ?: return "missing_patch_path"
+        val value = patchObj["value"] ?: return "missing_patch_value"
+        return when (path) {
+            "/live/html" -> {
+                if ("html" in draftLive) return "duplicate_live_html"
+                val html = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: return "live_html_must_be_string"
+                if (html.isBlank()) return "missing_live_html"
+                draftLive["html"] = JsonPrimitive(html)
+                null
+            }
+            "/live/runtime" -> {
+                if ("runtime" in draftLive) return "duplicate_live_runtime"
+                val arr = value as? JsonArray ?: return "live_runtime_must_be_array"
+                for (el in arr) {
+                    val rt = (el as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase()
+                        ?: return "invalid_live_runtime_item"
+                    if (rt !in GenUiNativeContract.ALLOWED_LIVE_RUNTIMES) {
+                        return "unsupported_live_runtime"
+                    }
+                }
+                draftLive["runtime"] = arr
+                null
+            }
+            else -> "invalid_live_patch_path"
+        }
+    }
+
     private fun buildWorkingSnapshot(
         currentNodes: Map<String, JsonObject>,
         currentData: Map<String, JsonElement>,
         currentComputed: Map<String, JsonElement>,
+        currentLive: Map<String, JsonElement>? = null,
     ): GenUiSurfaceSnapshot = GenUiSurfaceSnapshot(
         v = GenUiNativeContract.PROTOCOL_VERSION,
         surfaceId = surfaceId,
@@ -1276,6 +1516,7 @@ class GenUiStreamReducer(
         nodes = LinkedHashMap(currentNodes),
         data = LinkedHashMap(currentData),
         computed = LinkedHashMap(currentComputed),
+        live = currentLive?.let { JsonObject(LinkedHashMap(it)) },
     )
 
     companion object {
@@ -1377,6 +1618,97 @@ class GenUiStreamReducer(
             )
             return GenUiValidator.validateAndAutoFix(snapshot = snapshot, isSealed = true, byteCount = byteCount)
         }
+
+        /**
+         * Normalize `render_live_widget` tool call arguments `{fallback, initialHeight?, aspectRatio?, html, runtime?}`
+         * into a validated `GenUiSurfaceSnapshot(mode="live", live={html, runtime})` (§2.1, §2.2, §2.4).
+         */
+        fun fromRenderLiveToolInput(
+            toolInputJson: String,
+            surfaceId: String,
+            sourceMessageId: String = "",
+            sourceToolCallId: String? = null,
+            revision: Int = 1,
+            maxLiveChars: Int = GenUiNativeContract.DEFAULT_MAX_LIVE_CHARS,
+        ): GenUiValidationOutcome {
+            val raw = toolInputJson.trim()
+            val byteCount = raw.encodeToByteArray().size
+            if (byteCount > GenUiNativeContract.MAX_LIVE_BYTES) {
+                return GenUiValidationOutcome(
+                    snapshot = null,
+                    fallbackText = "实时交互页面超出 64 KiB 限制。",
+                    valid = false,
+                    degradedToFallback = true,
+                    diagnostics = GenUiValidationDiagnostics(listOf("live_total_bytes_exceeded"), byteCount, 0, 0),
+                )
+            }
+            val scanErr = GenUiJsonSafetyScanner.check(raw)
+            if (scanErr != null) {
+                return GenUiValidationOutcome(
+                    snapshot = null,
+                    fallbackText = "实时交互页面格式无效。",
+                    valid = false,
+                    degradedToFallback = true,
+                    diagnostics = GenUiValidationDiagnostics(listOf(scanErr), byteCount, 0, 0),
+                )
+            }
+            val obj = runCatching { GenUiNativeContract.json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                ?: return GenUiValidationOutcome(
+                    snapshot = null,
+                    fallbackText = "实时交互页面格式无效。",
+                    valid = false,
+                    degradedToFallback = true,
+                    diagnostics = GenUiValidationDiagnostics(listOf("invalid_tool_json"), byteCount, 0, 0),
+                )
+            val fallback = (obj["fallback"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+            val safeFallback = fallback.ifEmpty { "实时交互页面暂不可用。" }
+            val html = (obj["html"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+            val runtimeArr = obj["runtime"] as? JsonArray
+            val initialHeight = (obj["initialHeight"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+            val aspectRatio = (obj["aspectRatio"] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull
+            if (fallback.isEmpty() || html.isNullOrEmpty() ||
+                obj.keys.any { it !in GenUiCatalog.renderLiveWidgetInputSchema().properties } ||
+                ("runtime" in obj && runtimeArr == null) ||
+                ("initialHeight" in obj && initialHeight == null) ||
+                ("aspectRatio" in obj && aspectRatio == null)
+            ) {
+                return GenUiValidationOutcome(
+                    snapshot = null,
+                    fallbackText = safeFallback,
+                    valid = false,
+                    degradedToFallback = true,
+                    diagnostics = GenUiValidationDiagnostics(listOf("invalid_live_tool_fields"), byteCount, 0, 0),
+                )
+            }
+            val liveObj = buildJsonObject {
+                put("html", html)
+                if (runtimeArr != null) {
+                    put("runtime", runtimeArr)
+                }
+            }
+            val snapshot = GenUiSurfaceSnapshot(
+                v = GenUiNativeContract.PROTOCOL_VERSION,
+                surfaceId = surfaceId,
+                mode = GenUiNativeContract.MODE_LIVE,
+                revision = revision,
+                sourceMessageId = sourceMessageId,
+                sourceToolCallId = sourceToolCallId,
+                fallback = fallback,
+                initialHeight = initialHeight,
+                aspectRatio = aspectRatio,
+                root = GenUiNativeContract.ROOT_NODE_ID,
+                nodes = emptyMap(),
+                data = emptyMap(),
+                computed = emptyMap(),
+                live = liveObj,
+            )
+            return GenUiValidator.validateAndAutoFix(
+                snapshot = snapshot,
+                isSealed = true,
+                byteCount = byteCount,
+                maxLiveChars = maxLiveChars,
+            )
+        }
     }
 }
 
@@ -1394,6 +1726,8 @@ object GenUiNativeBridge {
 
     fun renderNativeUiToolSchemaJson(): String = GenUiCatalog.renderNativeUiToolSchemaJson()
 
+    fun renderLiveWidgetToolSchemaJson(): String = GenUiCatalog.renderLiveWidgetToolSchemaJson()
+
     fun parseAndValidateFence(
         fenceBody: String,
         surfaceId: String,
@@ -1401,11 +1735,15 @@ object GenUiNativeBridge {
         revision: Int = 1,
         isStreaming: Boolean = false,
         succeeded: Boolean = true,
+        maxLiveChars: Int = GenUiNativeContract.DEFAULT_MAX_LIVE_CHARS,
+        allowLiveMode: Boolean = true,
     ): String {
         val reducer = GenUiStreamReducer(
             surfaceId = surfaceId,
             sourceMessageId = sourceMessageId,
             revision = revision,
+            maxLiveChars = maxLiveChars,
+            allowLiveMode = allowLiveMode,
         )
         reducer.feedCumulativeText(fenceBody)
         val state = if (isStreaming) reducer.currentState() else reducer.finish(succeeded)
@@ -1426,7 +1764,26 @@ object GenUiNativeBridge {
         revision = revision,
     ).toJsonString()
 
-    fun validatePersistedSurface(surfaceJson: String): String {
+    fun normalizeRenderLiveTool(
+        toolInputJson: String,
+        surfaceId: String,
+        sourceMessageId: String = "",
+        sourceToolCallId: String? = null,
+        revision: Int = 1,
+        maxLiveChars: Int = GenUiNativeContract.DEFAULT_MAX_LIVE_CHARS,
+    ): String = GenUiStreamReducer.fromRenderLiveToolInput(
+        toolInputJson = toolInputJson,
+        surfaceId = surfaceId,
+        sourceMessageId = sourceMessageId,
+        sourceToolCallId = sourceToolCallId,
+        revision = revision,
+        maxLiveChars = maxLiveChars,
+    ).toJsonString()
+
+    fun validatePersistedSurface(
+        surfaceJson: String,
+        maxLiveChars: Int = GenUiNativeContract.DEFAULT_MAX_LIVE_CHARS,
+    ): String {
         val byteCount = surfaceJson.encodeToByteArray().size
         if (byteCount > GenUiNativeContract.MAX_NATIVE_BYTES) {
             return GenUiValidationOutcome(
@@ -1455,7 +1812,12 @@ object GenUiNativeBridge {
                 degradedToFallback = true,
                 diagnostics = GenUiValidationDiagnostics(listOf("invalid_surface_json"), byteCount, 0, 0),
             ).toJsonString()
-        return GenUiValidator.validateAndAutoFix(parsed, isSealed = true, byteCount = byteCount).toJsonString()
+        return GenUiValidator.validateAndAutoFix(
+            snapshot = parsed,
+            isSealed = true,
+            byteCount = byteCount,
+            maxLiveChars = maxLiveChars,
+        ).toJsonString()
     }
 
     fun evaluateFormulas(
@@ -1492,6 +1854,8 @@ object GenUiNativeBridge {
         surfaceIdPrefix: String,
         sourceMessageId: String,
         succeeded: Boolean = true,
+        maxLiveChars: Int = GenUiNativeContract.DEFAULT_MAX_LIVE_CHARS,
+        allowLiveMode: Boolean = true,
     ): List<GenUiSplitTextSegment> {
         if (!markdown.contains("genui")) {
             return listOf(GenUiSplitTextSegment(text = markdown, surfaceJson = null))
@@ -1528,6 +1892,8 @@ object GenUiNativeBridge {
                             surfaceId = "${surfaceIdPrefix}_$fenceIndex",
                             sourceMessageId = sourceMessageId,
                             revision = 1,
+                            maxLiveChars = maxLiveChars,
+                            allowLiveMode = allowLiveMode,
                         )
                         reducer.feedCumulativeText(fenceBody.toString())
                         val state = reducer.finish(succeeded)
@@ -1579,6 +1945,8 @@ object GenUiNativeBridge {
                 surfaceId = "${surfaceIdPrefix}_$fenceIndex",
                 sourceMessageId = sourceMessageId,
                 revision = 1,
+                maxLiveChars = maxLiveChars,
+                allowLiveMode = allowLiveMode,
             )
             reducer.feedCumulativeText(fenceBody.toString())
             val state = reducer.finish(succeeded = false)
