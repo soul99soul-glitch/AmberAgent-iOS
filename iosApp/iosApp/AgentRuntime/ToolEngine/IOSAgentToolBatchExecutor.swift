@@ -137,12 +137,14 @@ struct IOSAgentToolBatchExecutor {
 
         // Blueprint §4.1: when render tools (`render_native_ui` / `render_live_widget`) arrive
         // in the same batch as business tools, hold render candidates until business tools settle
-        // so deterministic direct-binding can adjudicate the single-turn lock first.
+        // so direct binding can run first, then try Native before Live within the same batch.
         let orderedTools: [UIMessagePart.Tool]
         if tools.contains(where: { GenUiNativeContract.shared.isRenderToolName(name: $0.toolName) }) {
             let businessTools = tools.filter { !GenUiNativeContract.shared.isRenderToolName(name: $0.toolName) }
             let renderTools = tools.filter { GenUiNativeContract.shared.isRenderToolName(name: $0.toolName) }
-            orderedTools = businessTools + renderTools
+            let nativeTools = renderTools.filter { $0.toolName == GenUiNativeContract.shared.RENDER_NATIVE_UI_TOOL_NAME }
+            let liveTools = renderTools.filter { $0.toolName == GenUiNativeContract.shared.RENDER_LIVE_WIDGET_TOOL_NAME }
+            orderedTools = businessTools + nativeTools + liveTools
         } else {
             orderedTools = tools
         }

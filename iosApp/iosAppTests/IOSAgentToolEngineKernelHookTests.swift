@@ -388,6 +388,31 @@ final class IOSAgentToolEngineKernelHookTests: XCTestCase {
         XCTAssertEqual(result.stepsExecuted, 2)
     }
 
+    func testSameBatchRunsBusinessThenNativeThenLive() async {
+        let names = ["render_live_widget", "tool_a", "render_native_ui"]
+        let batch = F.assistantMessage(parts: names.map { name in
+            UIMessagePart.Tool(
+                toolCallId: name, toolName: name, input: "{}", output: [],
+                approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+            )
+        })
+        let provider = UploadRecordingProvider([batch, F.assistantText("done")])
+        let executor = OrderRecordingExecutor()
+        let engine = IOSAgentToolEngine(
+            provider: provider,
+            executors: Dictionary(uniqueKeysWithValues: names.map { ($0, executor as any IOSToolExecutor) }),
+            configuration: .init(maxSteps: 4)
+        )
+
+        let result = await engine.run(
+            providerSetting: F.makeProviderSetting(), messages: [F.userMessage("compare options")],
+            params: F.makeParams(toolNames: names)
+        )
+
+        XCTAssertEqual(executor.invocations, ["tool_a", "render_native_ui", "render_live_widget"])
+        XCTAssertTrue(F.toolOutputText(toolCallId: "render_live_widget", in: result.messages).contains("render_live_widget"))
+    }
+
     func testSteerDuringToolFinishesAtomicActionAndPairsSkippedSiblingsBeforeReplan() async throws {
         let batch = F.assistantMessage(parts: ["first", "second"].flatMap {
             makeToolMessage(toolCallId: $0, toolName: $0).parts

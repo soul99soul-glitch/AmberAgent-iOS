@@ -13,17 +13,20 @@ final class GenUILiveRuntimeStateStore {
     static let shared = GenUILiveRuntimeStateStore()
     static let maxCachedStates = 32
 
-    private struct Key: Hashable {
+    struct Key: Hashable {
+        let conversationID: String
+        let branchNodeID: String
+        let messageID: String
         let surfaceID: String
         let revision: Int
     }
 
     private var exportedStates: [Key: String] = [:]
     private var order: [Key] = []
+    private var closingExports: [Key: (id: UUID, task: Task<Void, Never>)] = [:]
 
-    func saveState(_ json: String, surfaceID: String, revision: Int) {
+    func saveState(_ json: String, for key: Key) {
         guard !json.isEmpty, json.utf8.count <= GenUIMCPAppsBridgeScript.maxExportedStateBytes else { return }
-        let key = Key(surfaceID: surfaceID, revision: revision)
         if exportedStates[key] == nil {
             order.append(key)
             if order.count > Self.maxCachedStates {
@@ -34,14 +37,23 @@ final class GenUILiveRuntimeStateStore {
         exportedStates[key] = json
     }
 
-    func state(surfaceID: String, revision: Int) -> String? {
-        exportedStates[Key(surfaceID: surfaceID, revision: revision)]
+    func state(for key: Key) async -> String? {
+        await closingExports[key]?.task.value
+        return exportedStates[key]
     }
 
-    func clear(surfaceID: String, revision: Int) {
-        let key = Key(surfaceID: surfaceID, revision: revision)
-        exportedStates.removeValue(forKey: key)
-        order.removeAll { $0 == key }
+    func exportClosingState(for key: Key, from bridge: GenUIMCPAppsBridgeController) -> Task<Void, Never> {
+        let id = UUID()
+        bridge.stopAcceptingBusinessMessages()
+        let task = Task { @MainActor in
+            let state = await bridge.exportState()
+            await bridge.finishResourceTeardown()
+            guard self.closingExports[key]?.id == id else { return }
+            if let state { self.saveState(state, for: key) }
+            self.closingExports.removeValue(forKey: key)
+        }
+        closingExports[key] = (id, task)
+        return task
     }
 }
 
@@ -75,6 +87,7 @@ struct GenUILiveSurfaceView: View {
     @Environment(\.genUINativeActionsEnabled) private var actionsEnabled
     @Environment(\.genUILiveWidgetsEnabled) private var liveWidgetsEnabled
     @Environment(\.genUIMaxLiveHeight) private var configuredMaxLiveHeight
+    @Environment(\.genUIMaxLiveChars) private var configuredMaxLiveChars
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if !os(macOS)
     @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
@@ -94,6 +107,10 @@ struct GenUILiveSurfaceView: View {
     @State private var didSeedInitialHeight = false
     @State private var reloadNonce = 0
     @State private var crashMessage: String?
+    @State private var presentation = GenUILivePresentation()
+    @State private var restoreExpandButtonFocus = false
+    @FocusState private var expandButtonFocused: Bool
+    @AccessibilityFocusState private var expandButtonAccessibilityFocused: Bool
 
     private var livePayload: GenUILivePayload? {
         surface.live
@@ -140,9 +157,6 @@ struct GenUILiveSurfaceView: View {
                     crashedFallbackCard(message: crashMessage)
                 } else if !shouldAutoMountInline {
                     disabledDegradedCard
-                } else if isExpanded {
-                    // Equal-height placeholder remains in timeline while fullscreen owns the live slot (§3.1)
-                    expandedOriginPlaceholder
                 } else {
                     inlineLiveHost(payload: payload)
                 }
@@ -152,7 +166,7 @@ struct GenUILiveSurfaceView: View {
                     .foregroundStyle(AmberTheme.foreground)
             }
 
-            if let pending = pendingConfirmation {
+            if !isExpanded, let pending = pendingConfirmation {
                 messageConfirmationBanner(pending)
             }
 
@@ -184,17 +198,13 @@ struct GenUILiveSurfaceView: View {
             heightPolicy.updateWidth(newWidth)
         }
         #if os(macOS)
-        .sheet(isPresented: $isExpanded) {
-            if let payload = livePayload {
-                fullscreenModal(payload: payload)
-            }
+        .sheet(isPresented: $isExpanded, onDismiss: restorePresentationFocus) {
+            fullscreenModal
         }
         #else
-        .fullScreenCover(isPresented: $isExpanded) {
-            if let payload = livePayload {
-                fullscreenModal(payload: payload)
-                    .modifier(GenUILiveZoomDestinationModifier(id: transitionSourceID, namespace: expandNamespace))
-            }
+        .fullScreenCover(isPresented: $isExpanded, onDismiss: restorePresentationFocus) {
+            fullscreenModal
+                .modifier(GenUILiveZoomDestinationModifier(id: transitionSourceID, namespace: expandNamespace))
         }
         #endif
     }
@@ -229,13 +239,16 @@ struct GenUILiveSurfaceView: View {
             }
             if !isPreview, livePayload != nil, crashMessage == nil, shouldAutoMountInline {
                 Button {
-                    isExpanded = true
+                    restoreExpandButtonFocus = true
+                    _ = handleDisplayModeRequest(.fullscreen)
                 } label: {
                     Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
                         .font(.caption.weight(.medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .focused($expandButtonFocused)
+                .accessibilityFocused($expandButtonAccessibilityFocused)
                 .accessibilityIdentifier("genui-live-expand-button")
             }
         }
@@ -316,35 +329,45 @@ struct GenUILiveSurfaceView: View {
             surfaceID: surface.surfaceId,
             revision: surface.revision,
             sessionID: conversationID ?? "session",
+            branchNodeID: branchNodeID ?? "main",
+            sourceMessageID: sourceMessageID ?? surface.sourceMessageId,
             html: payload.html,
             runtimes: payload.runtime,
             fallback: surface.fallback,
             theme: themeTokens,
-            displayMode: .inline,
             isVisible: isVisibleInScroll && !isExpanded,
-            isProtected: isPreview || isReceiptPending || pendingConfirmation != nil || isExpanded,
+            isProtected: !isSourceMessageComplete || isReceiptPending || pendingConfirmation != nil || isExpanded,
             maxInlineHeight: heightPolicy.maxInlineHeight,
+            maxHTMLChars: configuredMaxLiveChars,
             reloadNonce: reloadNonce
         )
-        #if os(macOS)
-        GenUILiveMacWebRepresentable(
-            configuration: config,
-            onMeasuredHeight: handleMeasuredHeight(_:generation:activeGeneration:),
-            onRequestDisplayMode: handleDisplayModeRequest(_:),
-            onMessageConfirmation: handleIncomingMessageConfirmation(_:),
-            onTerminalCrash: handleTerminalCrash(_:)
-        )
+        Group {
+            #if os(macOS)
+            GenUILiveMacWebRepresentable(
+                configuration: config,
+                presentation: presentation,
+                onMeasuredHeight: handleMeasuredHeight(_:generation:activeGeneration:),
+                onRequestDisplayMode: handleDisplayModeRequest(_:),
+                onMessageConfirmation: handleIncomingMessageConfirmation(_:),
+                onTerminalCrash: handleTerminalCrash(_:)
+            )
+            #else
+            GenUILiveIOSWebRepresentable(
+                configuration: config,
+                presentation: presentation,
+                onMeasuredHeight: handleMeasuredHeight(_:generation:activeGeneration:),
+                onRequestDisplayMode: handleDisplayModeRequest(_:),
+                onMessageConfirmation: handleIncomingMessageConfirmation(_:),
+                onTerminalCrash: handleTerminalCrash(_:)
+            )
+            #endif
+        }
         .frame(height: measuredHeight)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        #else
-        GenUILiveIOSWebRepresentable(
-            configuration: config,
-            onMeasuredHeight: handleMeasuredHeight(_:generation:activeGeneration:),
-            onRequestDisplayMode: handleDisplayModeRequest(_:),
-            onMessageConfirmation: handleIncomingMessageConfirmation(_:),
-            onTerminalCrash: handleTerminalCrash(_:)
-        )
-        .frame(height: measuredHeight)
+        .allowsHitTesting(!isExpanded)
+        .accessibilityHidden(isExpanded)
+        .overlay {
+            if isExpanded { expandedOriginPlaceholder }
+        }
         .onGeometryChange(for: Bool.self) { proxy in
             guard let viewport = proxy.bounds(of: .scrollView(axis: .vertical)) else { return true }
             return viewport.intersects(CGRect(origin: .zero, size: proxy.size))
@@ -352,25 +375,9 @@ struct GenUILiveSurfaceView: View {
             isVisibleInScroll = visible
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        #endif
     }
 
-    @ViewBuilder
-    private func fullscreenModal(payload: GenUILivePayload) -> some View {
-        let config = GenUILiveWebHostConfiguration(
-            surfaceID: surface.surfaceId,
-            revision: surface.revision,
-            sessionID: conversationID ?? "session",
-            html: payload.html,
-            runtimes: payload.runtime,
-            fallback: surface.fallback,
-            theme: themeTokens,
-            displayMode: .fullscreen,
-            isVisible: true,
-            isProtected: true,
-            maxInlineHeight: 2_400,
-            reloadNonce: reloadNonce
-        )
+    private var fullscreenModal: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text(surface.fallback)
@@ -378,7 +385,7 @@ struct GenUILiveSurfaceView: View {
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 Button("完成") {
-                    isExpanded = false
+                    _ = handleDisplayModeRequest(.inline)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -389,25 +396,12 @@ struct GenUILiveSurfaceView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             Divider()
-            #if os(macOS)
-            GenUILiveMacWebRepresentable(
-                configuration: config,
-                onMeasuredHeight: { _, _, _ in },
-                onRequestDisplayMode: handleDisplayModeRequest(_:),
-                onMessageConfirmation: handleIncomingMessageConfirmation(_:),
-                onTerminalCrash: handleTerminalCrash(_:)
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            #else
-            GenUILiveIOSWebRepresentable(
-                configuration: config,
-                onMeasuredHeight: { _, _, _ in },
-                onRequestDisplayMode: handleDisplayModeRequest(_:),
-                onMessageConfirmation: handleIncomingMessageConfirmation(_:),
-                onTerminalCrash: handleTerminalCrash(_:)
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            #endif
+            GenUILiveFullscreenRepresentable(presentation: presentation)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let pending = pendingConfirmation {
+                messageConfirmationBanner(pending)
+                    .padding(12)
+            }
         }
         #if os(macOS)
         .frame(minWidth: 720, idealWidth: 920, minHeight: 520, idealHeight: 680)
@@ -425,6 +419,15 @@ struct GenUILiveSurfaceView: View {
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            if !pending.stagedModelContext.isEmpty {
+                DisclosureGroup("同时发送的参数") {
+                    ForEach(pending.stagedModelContext.keys.sorted(), id: \.self) { key in
+                        Text("\(key)：\(pending.stagedModelContext[key]?.displayText ?? "")")
+                            .font(.caption)
+                    }
+                }
+                .font(.caption)
+            }
             HStack(spacing: 8) {
                 Button("取消") {
                     markLiveRowDirty(layoutInvalidationID)
@@ -438,7 +441,7 @@ struct GenUILiveSurfaceView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(!actionsEnabled || isBusy || host == nil || source == nil)
+                .disabled(!isSourceMessageComplete || !actionsEnabled || isBusy || isReceiptPending || host == nil || source == nil)
             }
         }
         .padding(10)
@@ -457,6 +460,7 @@ struct GenUILiveSurfaceView: View {
     }
 
     private func handleMeasuredHeight(_ rawHeight: CGFloat, generation: Int, activeGeneration: Int) {
+        guard !isExpanded else { return }
         if let updated = heightPolicy.applyReportedHeight(
             rawHeight,
             reportedGeneration: generation,
@@ -477,10 +481,24 @@ struct GenUILiveSurfaceView: View {
         return isExpanded ? .fullscreen : .inline
     }
 
-    private func handleIncomingMessageConfirmation(_ confirmation: GenUIMCPPendingMessageConfirmation) {
+    private func restorePresentationFocus() {
+        presentation.dismissFullscreen()
+        if restoreExpandButtonFocus {
+            restoreExpandButtonFocus = false
+            expandButtonFocused = true
+            expandButtonAccessibilityFocused = true
+        } else {
+            presentation.restoreInlineFocus()
+        }
+    }
+
+    private func handleIncomingMessageConfirmation(_ confirmation: GenUIMCPPendingMessageConfirmation) -> Bool {
+        guard actionsEnabled, pendingConfirmation == nil, !isReceiptPending,
+              confirmation.surfaceID == surface.surfaceId, confirmation.revision == surface.revision else { return false }
         markLiveRowDirty(layoutInvalidationID)
         pendingConfirmation = confirmation
         submitErrorMessage = nil
+        return true
     }
 
     private func handleTerminalCrash(_ message: String) {
@@ -490,6 +508,7 @@ struct GenUILiveSurfaceView: View {
     }
 
     private func confirmAndSend(_ confirmation: GenUIMCPPendingMessageConfirmation) {
+        guard pendingConfirmation?.id == confirmation.id, isSourceMessageComplete, !isBusy, !isReceiptPending else { return }
         guard let host, let source else {
             submitErrorMessage = "当前会话暂不支持提交交互消息。"
             return
@@ -503,7 +522,7 @@ struct GenUILiveSurfaceView: View {
         submitErrorMessage = nil
         submitStatusMessage = "正在发送…"
         let receipt = GenUINativeEventReceipt(
-            eventId: "live_\(UUID().uuidString.lowercased())",
+            eventId: "live_\(confirmation.id.uuidString.lowercased())",
             surfaceId: surface.surfaceId,
             revision: surface.revision,
             sourceMessageId: source.messageID,
@@ -518,12 +537,14 @@ struct GenUILiveSurfaceView: View {
                 receipt: receipt,
                 naturalText: confirmation.text
             )
+            markLiveRowDirty(layoutInvalidationID)
             switch result {
             case .started:
                 submitStatusMessage = "已发送，等待助手回复…"
             case .saved:
                 submitStatusMessage = "已记录。"
             case .failure(let reason):
+                pendingConfirmation = confirmation
                 submitStatusMessage = nil
                 submitErrorMessage = reason
             }
@@ -571,36 +592,111 @@ struct GenUILiveWebHostConfiguration: Equatable {
     let surfaceID: String
     let revision: Int
     let sessionID: String
+    var branchNodeID: String = "main"
+    var sourceMessageID: String = ""
     let html: String
     let runtimes: [String]
     let fallback: String
     let theme: GenUILiveThemeTokens
-    let displayMode: GenUIMCPDisplayMode
     let isVisible: Bool
     let isProtected: Bool
     let maxInlineHeight: CGFloat
+    var maxHTMLChars: Int = GenUILiveSandbox.defaultMaxLiveChars
     let reloadNonce: Int
+
+    var stateKey: GenUILiveRuntimeStateStore.Key {
+        .init(conversationID: sessionID, branchNodeID: branchNodeID, messageID: sourceMessageID,
+              surfaceID: surfaceID, revision: revision)
+    }
 }
 
 // MARK: - Platform WebView Hosts (Pooled, Offline Nonce CSP, Lossless Freeze/Restore, Crash Guard)
 
 #if os(macOS)
+typealias GenUILivePlatformView = NSView
+typealias GenUILivePlatformHost = GenUILiveMacHostView
+#else
+typealias GenUILivePlatformView = UIView
+typealias GenUILivePlatformHost = GenUILiveIOSHostView
+#endif
+
+@MainActor
+final class GenUILivePresentation {
+    private weak var inlineHost: GenUILivePlatformHost?
+    private weak var fullscreenContainer: GenUILivePlatformView?
+
+    func bind(_ host: GenUILivePlatformHost) {
+        inlineHost = host
+        if let fullscreenContainer { host.setFullscreenContainer(fullscreenContainer) }
+    }
+
+    func present(in container: GenUILivePlatformView) {
+        fullscreenContainer = container
+        inlineHost?.setFullscreenContainer(container)
+    }
+
+    func dismissFullscreen(from container: GenUILivePlatformView? = nil) {
+        guard let fullscreenContainer, container == nil || container === fullscreenContainer else { return }
+        self.fullscreenContainer = nil
+        inlineHost?.setFullscreenContainer(nil)
+    }
+
+    func restoreInlineFocus() {
+        inlineHost?.restoreInlineFocus()
+    }
+}
+
+private extension WKWebView {
+    func trackLiveFullscreen(_ fullscreen: Bool) {
+        callAsyncJavaScript(
+            "window.__amberTrackLiveFullscreen?.(fullscreen);",
+            arguments: ["fullscreen": fullscreen], in: nil, in: .defaultClient, completionHandler: nil
+        )
+    }
+
+    func restoreLiveInlineFocus() {
+        evaluateJavaScript("window.__amberRestoreLiveInlineFocus?.();", in: nil, in: .defaultClient) { _ in }
+    }
+}
+
+#if os(macOS)
+
+private struct GenUILiveFullscreenRepresentable: NSViewRepresentable {
+    let presentation: GenUILivePresentation
+
+    func makeCoordinator() -> GenUILivePresentation { presentation }
+
+    func makeNSView(context: Context) -> NSView {
+        let container = NSView()
+        presentation.present(in: container)
+        return container
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    static func dismantleNSView(_ view: NSView, coordinator: GenUILivePresentation) {
+        coordinator.dismissFullscreen(from: view)
+    }
+}
 
 private struct GenUILiveMacWebRepresentable: NSViewRepresentable {
     let configuration: GenUILiveWebHostConfiguration
+    let presentation: GenUILivePresentation
     let onMeasuredHeight: @MainActor (CGFloat, Int, Int) -> Void
     let onRequestDisplayMode: @MainActor (GenUIMCPDisplayMode) -> GenUIMCPDisplayMode
-    let onMessageConfirmation: @MainActor (GenUIMCPPendingMessageConfirmation) -> Void
+    let onMessageConfirmation: @MainActor (GenUIMCPPendingMessageConfirmation) -> Bool
     let onTerminalCrash: @MainActor (String) -> Void
 
     func makeNSView(context: Context) -> GenUILiveMacHostView {
-        GenUILiveMacHostView(
+        let host = GenUILiveMacHostView(
             configuration: configuration,
             onMeasuredHeight: onMeasuredHeight,
             onRequestDisplayMode: onRequestDisplayMode,
             onMessageConfirmation: onMessageConfirmation,
             onTerminalCrash: onTerminalCrash
         )
+        presentation.bind(host)
+        return host
     }
 
     func updateNSView(_ host: GenUILiveMacHostView, context: Context) {
@@ -620,10 +716,11 @@ private struct GenUILiveMacWebRepresentable: NSViewRepresentable {
 
 @MainActor
 final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDelegate, WKUIDelegate {
+    private let pool: DesktopWidgetWebPool
     private var configuration: GenUILiveWebHostConfiguration
     private var onMeasuredHeight: @MainActor (CGFloat, Int, Int) -> Void
     private var onRequestDisplayMode: @MainActor (GenUIMCPDisplayMode) -> GenUIMCPDisplayMode
-    private var onMessageConfirmation: @MainActor (GenUIMCPPendingMessageConfirmation) -> Void
+    private var onMessageConfirmation: @MainActor (GenUIMCPPendingMessageConfirmation) -> Bool
     private var onTerminalCrash: @MainActor (String) -> Void
 
     private var webView: DesktopScrollForwardingWKWebView?
@@ -631,8 +728,15 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
     private var loadTask: Task<Void, Never>?
     private var pendingDocumentURL: URL?
     private var rendered = false
+    private weak var fullscreenContainer: GenUILivePlatformView?
+    private weak var inlineResponder: GenUILivePlatformView?
+
+    private var displayMode: GenUIMCPDisplayMode {
+        fullscreenContainer == nil ? .inline : .fullscreen
+    }
     private var requested = false
     private var crashRecoveryAttempts = 0
+    private var closing = false
     private var frozenThemeSignature: String?
 
     private let placeholderImageView = NSImageView()
@@ -641,11 +745,13 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
 
     init(
         configuration: GenUILiveWebHostConfiguration,
+        pool: DesktopWidgetWebPool = .shared,
         onMeasuredHeight: @escaping @MainActor (CGFloat, Int, Int) -> Void,
         onRequestDisplayMode: @escaping @MainActor (GenUIMCPDisplayMode) -> GenUIMCPDisplayMode,
-        onMessageConfirmation: @escaping @MainActor (GenUIMCPPendingMessageConfirmation) -> Void,
+        onMessageConfirmation: @escaping @MainActor (GenUIMCPPendingMessageConfirmation) -> Bool,
         onTerminalCrash: @escaping @MainActor (String) -> Void
     ) {
+        self.pool = pool
         self.configuration = configuration
         self.onMeasuredHeight = onMeasuredHeight
         self.onRequestDisplayMode = onRequestDisplayMode
@@ -661,7 +767,6 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
         fallbackLabel.stringValue = configuration.fallback
         fallbackLabel.font = .systemFont(ofSize: 12.5)
         fallbackLabel.textColor = .secondaryLabelColor
-        fallbackLabel.isHidden = true
         addSubview(fallbackLabel)
 
         placeholderButton.title = ""
@@ -678,11 +783,13 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
     required init?(coder: NSCoder) { nil }
 
     var isActive: Bool {
-        configuration.displayMode == .fullscreen || configuration.isProtected || window?.firstResponder === webView
+        if closing || displayMode == .fullscreen || configuration.isProtected { return true }
+        guard let webView, let responder = window?.firstResponder as? NSView else { return false }
+        return responder === webView || responder.isDescendant(of: webView)
     }
 
     var isVisible: Bool {
-        configuration.displayMode == .fullscreen || configuration.isVisible
+        displayMode == .fullscreen || configuration.isVisible
     }
 
     var canSnapshot: Bool {
@@ -691,12 +798,12 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
 
     override func layout() {
         super.layout()
-        webView?.frame = bounds
+        if let webView, webView.superview === self { webView.frame = bounds }
         placeholderImageView.frame = bounds
         placeholderButton.frame = bounds
         fallbackLabel.frame = bounds.insetBy(dx: 12, dy: 12)
         if rendered {
-            DesktopWidgetWebPool.shared.reconcile()
+            self.pool.reconcile()
         }
     }
 
@@ -704,11 +811,51 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
         requestPoolSlot()
     }
 
+    func setFullscreenContainer(_ container: NSView?) {
+        guard !closing, fullscreenContainer !== container else { return }
+        if fullscreenContainer == nil {
+            inlineResponder = nil
+            if let webView, let responder = window?.firstResponder as? NSView,
+               responder === webView || responder.isDescendant(of: webView) {
+                inlineResponder = responder
+            }
+        }
+        fullscreenContainer = container
+        if let webView {
+            webView.trackLiveFullscreen(container != nil)
+            placeWebView(webView)
+            bridge?.updateHostContext(makeHostContext(for: configuration))
+        }
+        if container != nil { requestPoolSlot() }
+    }
+
+    func restoreInlineFocus() {
+        guard !closing, fullscreenContainer == nil, let webView else { return }
+        if let inlineResponder, inlineResponder.window === window {
+            window?.makeFirstResponder(inlineResponder)
+        }
+        inlineResponder = nil
+        webView.restoreLiveInlineFocus()
+    }
+
+    private func placeWebView(_ webView: DesktopScrollForwardingWKWebView) {
+        webView.removeFromSuperview()
+        let container = fullscreenContainer ?? self
+        webView.frame = container.bounds
+        webView.autoresizingMask = [.width, .height]
+        webView.forwardsVerticalScrollToParent = fullscreenContainer == nil
+        if container === self {
+            addSubview(webView, positioned: .below, relativeTo: placeholderImageView)
+        } else {
+            container.addSubview(webView)
+        }
+    }
+
     func update(
         configuration next: GenUILiveWebHostConfiguration,
         onMeasuredHeight: @escaping @MainActor (CGFloat, Int, Int) -> Void,
         onRequestDisplayMode: @escaping @MainActor (GenUIMCPDisplayMode) -> GenUIMCPDisplayMode,
-        onMessageConfirmation: @escaping @MainActor (GenUIMCPPendingMessageConfirmation) -> Void,
+        onMessageConfirmation: @escaping @MainActor (GenUIMCPPendingMessageConfirmation) -> Bool,
         onTerminalCrash: @escaping @MainActor (String) -> Void
     ) {
         let old = self.configuration
@@ -729,13 +876,15 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
 
         // Theme / displayMode hot-swap without reloading document (§3.3)
         if let webView, let bridge {
-            webView.forwardsVerticalScrollToParent = next.displayMode == .inline
             webView.appearance = NSAppearance(named: next.theme.isDark ? .darkAqua : .aqua)
-            if old.theme != next.theme || old.displayMode != next.displayMode {
+            if old.theme != next.theme {
                 bridge.updateHostContext(makeHostContext(for: next))
             }
-            if old.html != next.html || old.runtimes != next.runtimes || old.reloadNonce != next.reloadNonce {
-                loadValidatedDocument(into: webView, bridge: bridge)
+            if old.stateKey != next.stateKey || old.html != next.html || old.maxHTMLChars != next.maxHTMLChars
+                || old.runtimes != next.runtimes || old.reloadNonce != next.reloadNonce {
+                crashRecoveryAttempts = 0
+                unmount(sendTeardown: true)
+                mount()
             }
         }
 
@@ -744,13 +893,13 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
         if !requested || becameVisibleOrActive || old.reloadNonce != next.reloadNonce {
             requestPoolSlot()
         } else {
-            DesktopWidgetWebPool.shared.reconcile()
+            self.pool.reconcile()
         }
     }
 
     private func requestPoolSlot() {
         requested = true
-        DesktopWidgetWebPool.shared.request(self)
+        self.pool.request(self)
     }
 
     func mount() {
@@ -763,46 +912,41 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
             hostContext: makeHostContext(for: configuration)
         )
         bridge.callbacks.onInitialized = { [weak self, weak bridge] in
-            guard let self, let bridge else { return }
-            if let saved = GenUILiveRuntimeStateStore.shared.state(
-                surfaceID: self.configuration.surfaceID,
-                revision: self.configuration.revision
-            ) {
-                bridge.restoreState(saved)
-            }
-            if !self.rendered {
-                self.rendered = true
-                self.placeholderImageView.image = nil
-                self.placeholderImageView.isHidden = true
-                self.fallbackLabel.isHidden = true
-                self.placeholderButton.isHidden = true
-                self.frozenThemeSignature = nil
-                DesktopWidgetWebPool.shared.didRender(self)
+            Task { @MainActor in
+                guard let self, let bridge else { return }
+                let key = self.configuration.stateKey
+                if let saved = await GenUILiveRuntimeStateStore.shared.state(for: key),
+                   self.bridge === bridge, !self.closing {
+                    await bridge.restoreState(saved)
+                }
+                guard self.bridge === bridge, !self.closing else { return }
+                if !self.rendered {
+                    self.rendered = true
+                    self.placeholderImageView.image = nil
+                    self.placeholderImageView.isHidden = true
+                    self.fallbackLabel.isHidden = true
+                    self.placeholderButton.isHidden = true
+                    self.frozenThemeSignature = nil
+                    self.pool.didRender(self)
+                }
             }
         }
         bridge.callbacks.onSizeChanged = { [weak self, weak bridge] height, gen in
-            guard let self, let bridge else { return }
+            guard let self, let bridge, self.fullscreenContainer == nil else { return }
             self.onMeasuredHeight(height, gen, bridge.activeGeneration)
         }
         bridge.callbacks.onRequestDisplayMode = { [weak self] mode in
             self?.onRequestDisplayMode(mode) ?? .inline
         }
         bridge.callbacks.onMessageRequested = { [weak self] confirmation in
-            self?.onMessageConfirmation(confirmation)
+            self?.onMessageConfirmation(confirmation) ?? false
         }
         bridge.callbacks.onLiveStateSynced = { [weak self] stateJSON in
             guard let self else { return }
-            GenUILiveRuntimeStateStore.shared.saveState(
-                stateJSON,
-                surfaceID: self.configuration.surfaceID,
-                revision: self.configuration.revision
-            )
+            GenUILiveRuntimeStateStore.shared.saveState(stateJSON, for: self.configuration.stateKey)
         }
 
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.setURLSchemeHandler(GenUILiveRuntimeSchemeHandler(), forURLScheme: GenUILiveSandbox.liveScheme)
+        let config = GenUILiveSandbox.makeWebViewConfiguration()
         // Register handler strictly in `.defaultClient` (isolated from page world, §3.3)
         config.userContentController.addScriptMessageHandler(
             bridge,
@@ -814,31 +958,28 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
         )
 
         let wv = DesktopScrollForwardingWKWebView(frame: bounds, configuration: config)
-        wv.forwardsVerticalScrollToParent = configuration.displayMode == .inline
         wv.setValue(false, forKey: "drawsBackground")
         wv.appearance = NSAppearance(named: configuration.theme.isDark ? .darkAqua : .aqua)
         wv.navigationDelegate = self
         wv.uiDelegate = self
         self.webView = wv
         self.bridge = bridge
-        addSubview(wv, positioned: .below, relativeTo: placeholderImageView)
+        placeWebView(wv)
         loadValidatedDocument(into: wv, bridge: bridge, channelToken: channelToken)
     }
 
     private func loadValidatedDocument(
         into webView: WKWebView,
         bridge: GenUIMCPAppsBridgeController,
-        channelToken: String? = nil
+        channelToken: String
     ) {
-        loadTask?.cancel()
-        rendered = false
-        let token = channelToken ?? GenUILiveSandbox.generateNonce()
         let outcome = GenUILiveSandbox.prepareInlineDocument(
             rawHTML: configuration.html,
             runtimes: configuration.runtimes,
             theme: configuration.theme,
-            displayMode: configuration.displayMode.rawValue,
-            channelToken: token
+            displayMode: displayMode.rawValue,
+            channelToken: channelToken,
+            maxChars: configuration.maxHTMLChars
         )
         guard outcome.valid, let prepared = outcome.prepared else {
             onTerminalCrash("离线边界校验未通过（\(outcome.reason ?? "invalid")），已回退为文字摘要。")
@@ -859,10 +1000,7 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
                 url: prepared.baseURL,
                 statusCode: 200,
                 httpVersion: "HTTP/1.1",
-                headerFields: [
-                    "Content-Type": "text/html; charset=utf-8",
-                    "Content-Security-Policy": prepared.contentSecurityPolicy,
-                ]
+                headerFields: prepared.responseHeaders
             ) {
                 webView.loadSimulatedRequest(
                     URLRequest(url: prepared.baseURL),
@@ -877,8 +1015,8 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
 
     func captureSnapshot(_ completion: @escaping @MainActor (NSImage?) -> Void) {
         guard let webView, let bridge else { completion(nil); return }
-        let expectedSurfaceID = configuration.surfaceID
-        let expectedRevision = configuration.revision
+        let expectedKey = configuration.stateKey
+        let expectedTheme = configuration.theme
         let expectedGeneration = bridge.activeGeneration
         let snapshotBounds = webView.bounds
         guard snapshotBounds.width > 1, snapshotBounds.height > 1 else { completion(nil); return }
@@ -887,24 +1025,22 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
             guard let self, let webView, let bridge,
                   self.webView === webView,
                   bridge.activeGeneration == expectedGeneration,
-                  self.configuration.surfaceID == expectedSurfaceID,
-                  self.configuration.revision == expectedRevision else {
+                  self.configuration.stateKey == expectedKey else {
                 completion(nil)
                 return
             }
             // Export bounded local state with short timeout before bounded bounds snapshot (§3.2)
-            if let exported = await bridge.exportState(timeoutNanoseconds: 350_000_000) {
-                GenUILiveRuntimeStateStore.shared.saveState(
-                    exported,
-                    surfaceID: expectedSurfaceID,
-                    revision: expectedRevision
-                )
-            }
+            let exported = await bridge.exportState()
             guard self.webView === webView,
                   bridge.activeGeneration == expectedGeneration,
+                  self.configuration.stateKey == expectedKey,
+                  self.configuration.theme == expectedTheme,
                   !self.isActive else {
                 completion(nil)
                 return
+            }
+            if let exported {
+                GenUILiveRuntimeStateStore.shared.saveState(exported, for: expectedKey)
             }
             let snapConfig = WKSnapshotConfiguration()
             // Strictly bound to current inline bounds; NEVER stretch to scrollHeight (§3.2)
@@ -914,8 +1050,8 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
                     guard let self, let webView, let bridge,
                           self.webView === webView,
                           bridge.activeGeneration == expectedGeneration,
-                          self.configuration.surfaceID == expectedSurfaceID,
-                          self.configuration.revision == expectedRevision,
+                          self.configuration.stateKey == expectedKey,
+                          self.configuration.theme == expectedTheme,
                           !self.isActive else {
                         completion(nil)
                         return
@@ -958,30 +1094,35 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
         bridge = nil
         pendingDocumentURL = nil
         rendered = false
+        if frozenThemeSignature == nil {
+            fallbackLabel.isHidden = false
+        }
     }
 
     func close() {
-        // Persist latest bounded state on teardown (e.g. inline -> fullscreen handoff)
-        if let bridge {
-            let sid = configuration.surfaceID
-            let rev = configuration.revision
-            Task { @MainActor in
-                if let state = await bridge.exportState(timeoutNanoseconds: 250_000_000) {
-                    GenUILiveRuntimeStateStore.shared.saveState(state, surfaceID: sid, revision: rev)
-                }
-            }
+        guard !closing else { return }
+        closing = true
+        guard let bridge, bridge.isInitializedForActiveGeneration else {
+            unmount(sendTeardown: false)
+            self.pool.remove(self)
+            return
         }
-        unmount(sendTeardown: true)
-        DesktopWidgetWebPool.shared.remove(self)
+        let key = configuration.stateKey
+        let export = GenUILiveRuntimeStateStore.shared.exportClosingState(for: key, from: bridge)
+        Task { @MainActor in
+            await export.value
+            unmount(sendTeardown: false)
+            self.pool.remove(self)
+        }
     }
 
     private func makeHostContext(for cfg: GenUILiveWebHostConfiguration) -> GenUIMCPHostContext {
         GenUIMCPHostContext(
             theme: cfg.theme,
-            viewportWidth: max(bounds.width, 320),
+            viewportWidth: max((fullscreenContainer ?? self).bounds.width, 320),
             safeAreaTop: 0,
             safeAreaBottom: 0,
-            displayMode: cfg.displayMode,
+            displayMode: displayMode,
             platform: "macos",
             surfaceID: cfg.surfaceID,
             revision: cfg.revision
@@ -1012,12 +1153,14 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         // Recover at most once from host-cached state; never infinite reload loop (§3.2)
-        if crashRecoveryAttempts == 0, let bridge {
+        guard self.webView === webView, !closing else { return }
+        if crashRecoveryAttempts == 0 {
             crashRecoveryAttempts += 1
-            loadValidatedDocument(into: webView, bridge: bridge)
+            unmount(sendTeardown: false)
+            mount()
         } else {
             unmount(sendTeardown: false)
-            DesktopWidgetWebPool.shared.remove(self)
+            pool.remove(self)
             onTerminalCrash("交互渲染进程已退出，已保留内容摘要。")
         }
     }
@@ -1043,21 +1186,42 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
 
 #else
 
+private struct GenUILiveFullscreenRepresentable: UIViewRepresentable {
+    let presentation: GenUILivePresentation
+
+    func makeCoordinator() -> GenUILivePresentation { presentation }
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        presentation.present(in: container)
+        return container
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {}
+
+    static func dismantleUIView(_ view: UIView, coordinator: GenUILivePresentation) {
+        coordinator.dismissFullscreen(from: view)
+    }
+}
+
 private struct GenUILiveIOSWebRepresentable: UIViewRepresentable {
     let configuration: GenUILiveWebHostConfiguration
+    let presentation: GenUILivePresentation
     let onMeasuredHeight: @MainActor (CGFloat, Int, Int) -> Void
     let onRequestDisplayMode: @MainActor (GenUIMCPDisplayMode) -> GenUIMCPDisplayMode
-    let onMessageConfirmation: @MainActor (GenUIMCPPendingMessageConfirmation) -> Void
+    let onMessageConfirmation: @MainActor (GenUIMCPPendingMessageConfirmation) -> Bool
     let onTerminalCrash: @MainActor (String) -> Void
 
     func makeUIView(context: Context) -> GenUILiveIOSHostView {
-        GenUILiveIOSHostView(
+        let host = GenUILiveIOSHostView(
             configuration: configuration,
             onMeasuredHeight: onMeasuredHeight,
             onRequestDisplayMode: onRequestDisplayMode,
             onMessageConfirmation: onMessageConfirmation,
             onTerminalCrash: onTerminalCrash
         )
+        presentation.bind(host)
+        return host
     }
 
     func updateUIView(_ host: GenUILiveIOSHostView, context: Context) {
@@ -1077,10 +1241,11 @@ private struct GenUILiveIOSWebRepresentable: UIViewRepresentable {
 
 @MainActor
 final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDelegate, WKUIDelegate {
+    private let pool: IOSWidgetPreviewPool
     private var configuration: GenUILiveWebHostConfiguration
     private var onMeasuredHeight: @MainActor (CGFloat, Int, Int) -> Void
     private var onRequestDisplayMode: @MainActor (GenUIMCPDisplayMode) -> GenUIMCPDisplayMode
-    private var onMessageConfirmation: @MainActor (GenUIMCPPendingMessageConfirmation) -> Void
+    private var onMessageConfirmation: @MainActor (GenUIMCPPendingMessageConfirmation) -> Bool
     private var onTerminalCrash: @MainActor (String) -> Void
 
     private var webView: WKWebView?
@@ -1088,9 +1253,16 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
     private var loadTask: Task<Void, Never>?
     private var pendingDocumentURL: URL?
     private var rendered = false
+    private weak var fullscreenContainer: GenUILivePlatformView?
+    private weak var inlineResponder: GenUILivePlatformView?
+
+    private var displayMode: GenUIMCPDisplayMode {
+        fullscreenContainer == nil ? .inline : .fullscreen
+    }
     private var requested = false
     private var touching = false
     private var crashRecoveryAttempts = 0
+    private var closing = false
     private var frozenThemeSignature: String?
 
     private let placeholderButton = UIButton(type: .custom)
@@ -1098,11 +1270,13 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
 
     init(
         configuration: GenUILiveWebHostConfiguration,
+        pool: IOSWidgetPreviewPool = .shared,
         onMeasuredHeight: @escaping @MainActor (CGFloat, Int, Int) -> Void,
         onRequestDisplayMode: @escaping @MainActor (GenUIMCPDisplayMode) -> GenUIMCPDisplayMode,
-        onMessageConfirmation: @escaping @MainActor (GenUIMCPPendingMessageConfirmation) -> Void,
+        onMessageConfirmation: @escaping @MainActor (GenUIMCPPendingMessageConfirmation) -> Bool,
         onTerminalCrash: @escaping @MainActor (String) -> Void
     ) {
+        self.pool = pool
         self.configuration = configuration
         self.onMeasuredHeight = onMeasuredHeight
         self.onRequestDisplayMode = onRequestDisplayMode
@@ -1119,7 +1293,7 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
             if down, self.webView != nil {
                 self.requestPoolSlot()
             } else {
-                IOSWidgetPreviewPool.shared.reconcile()
+                self.pool.reconcile()
             }
         }
         addGestureRecognizer(touchObs)
@@ -1128,7 +1302,6 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
         fallbackLabel.font = .preferredFont(forTextStyle: .footnote)
         fallbackLabel.textColor = .secondaryLabel
         fallbackLabel.text = configuration.fallback
-        fallbackLabel.isHidden = true
         addSubview(fallbackLabel)
 
         placeholderButton.imageView?.contentMode = .scaleToFill
@@ -1149,14 +1322,14 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
     var isInteractiveLive: Bool { true }
 
     var isActive: Bool {
-        configuration.displayMode == .fullscreen
+        closing || displayMode == .fullscreen
             || configuration.isProtected
             || touching
             || placeholderButton.accessibilityElementIsFocused()
     }
 
     var isVisible: Bool {
-        configuration.displayMode == .fullscreen || configuration.isVisible
+        displayMode == .fullscreen || configuration.isVisible
     }
 
     var canSnapshot: Bool {
@@ -1165,19 +1338,57 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        webView?.frame = bounds
+        if let webView, webView.superview === self { webView.frame = bounds }
         placeholderButton.frame = bounds
         fallbackLabel.frame = bounds.insetBy(dx: 12, dy: 12)
         if rendered {
-            IOSWidgetPreviewPool.shared.reconcile()
+            self.pool.reconcile()
         }
+    }
+
+    func setFullscreenContainer(_ container: UIView?) {
+        guard !closing, fullscreenContainer !== container else { return }
+        if fullscreenContainer == nil {
+            inlineResponder = webView.flatMap(firstResponder(in:))
+        }
+        fullscreenContainer = container
+        if let webView {
+            webView.trackLiveFullscreen(container != nil)
+            placeWebView(webView)
+            bridge?.updateHostContext(makeHostContext(for: configuration))
+        }
+        if container != nil { requestPoolSlot() }
+    }
+
+    func restoreInlineFocus() {
+        guard !closing, fullscreenContainer == nil, let webView else { return }
+        if let inlineResponder, inlineResponder.window != nil {
+            inlineResponder.becomeFirstResponder()
+        }
+        inlineResponder = nil
+        webView.restoreLiveInlineFocus()
+    }
+
+    private func firstResponder(in view: UIView) -> UIView? {
+        if view.isFirstResponder { return view }
+        return view.subviews.lazy.compactMap { self.firstResponder(in: $0) }.first
+    }
+
+    private func placeWebView(_ webView: WKWebView) {
+        webView.removeFromSuperview()
+        let container = fullscreenContainer ?? self
+        webView.frame = container.bounds
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // The transcript owns vertical scrolling in the inline presentation.
+        webView.scrollView.isScrollEnabled = fullscreenContainer != nil
+        container.insertSubview(webView, at: 0)
     }
 
     func update(
         configuration next: GenUILiveWebHostConfiguration,
         onMeasuredHeight: @escaping @MainActor (CGFloat, Int, Int) -> Void,
         onRequestDisplayMode: @escaping @MainActor (GenUIMCPDisplayMode) -> GenUIMCPDisplayMode,
-        onMessageConfirmation: @escaping @MainActor (GenUIMCPPendingMessageConfirmation) -> Void,
+        onMessageConfirmation: @escaping @MainActor (GenUIMCPPendingMessageConfirmation) -> Bool,
         onTerminalCrash: @escaping @MainActor (String) -> Void
     ) {
         let old = self.configuration
@@ -1196,13 +1407,15 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
         }
 
         // Theme / displayMode hot-swap without reloading document (§3.3)
-        if let webView, let bridge {
-            webView.scrollView.isScrollEnabled = next.displayMode == .fullscreen
-            if old.theme != next.theme || old.displayMode != next.displayMode {
+        if webView != nil, let bridge {
+            if old.theme != next.theme {
                 bridge.updateHostContext(makeHostContext(for: next))
             }
-            if old.html != next.html || old.runtimes != next.runtimes || old.reloadNonce != next.reloadNonce {
-                loadValidatedDocument(into: webView, bridge: bridge)
+            if old.stateKey != next.stateKey || old.html != next.html || old.maxHTMLChars != next.maxHTMLChars
+                || old.runtimes != next.runtimes || old.reloadNonce != next.reloadNonce {
+                crashRecoveryAttempts = 0
+                unmount(sendTeardown: true)
+                mount()
             }
         }
 
@@ -1211,13 +1424,13 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
         if !requested || becameVisibleOrActive || old.reloadNonce != next.reloadNonce {
             requestPoolSlot()
         } else {
-            IOSWidgetPreviewPool.shared.reconcile()
+            self.pool.reconcile()
         }
     }
 
     private func requestPoolSlot() {
         requested = true
-        IOSWidgetPreviewPool.shared.request(self)
+        self.pool.request(self)
     }
 
     func mount() {
@@ -1230,45 +1443,40 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
             hostContext: makeHostContext(for: configuration)
         )
         bridge.callbacks.onInitialized = { [weak self, weak bridge] in
-            guard let self, let bridge else { return }
-            if let saved = GenUILiveRuntimeStateStore.shared.state(
-                surfaceID: self.configuration.surfaceID,
-                revision: self.configuration.revision
-            ) {
-                bridge.restoreState(saved)
-            }
-            if !self.rendered {
-                self.rendered = true
-                self.placeholderButton.setImage(nil, for: .normal)
-                self.placeholderButton.isHidden = true
-                self.fallbackLabel.isHidden = true
-                self.frozenThemeSignature = nil
-                IOSWidgetPreviewPool.shared.didRender(self)
+            Task { @MainActor in
+                guard let self, let bridge else { return }
+                let key = self.configuration.stateKey
+                if let saved = await GenUILiveRuntimeStateStore.shared.state(for: key),
+                   self.bridge === bridge, !self.closing {
+                    await bridge.restoreState(saved)
+                }
+                guard self.bridge === bridge, !self.closing else { return }
+                if !self.rendered {
+                    self.rendered = true
+                    self.placeholderButton.setImage(nil, for: .normal)
+                    self.placeholderButton.isHidden = true
+                    self.fallbackLabel.isHidden = true
+                    self.frozenThemeSignature = nil
+                    self.pool.didRender(self)
+                }
             }
         }
         bridge.callbacks.onSizeChanged = { [weak self, weak bridge] height, gen in
-            guard let self, let bridge else { return }
+            guard let self, let bridge, self.fullscreenContainer == nil else { return }
             self.onMeasuredHeight(height, gen, bridge.activeGeneration)
         }
         bridge.callbacks.onRequestDisplayMode = { [weak self] mode in
             self?.onRequestDisplayMode(mode) ?? .inline
         }
         bridge.callbacks.onMessageRequested = { [weak self] confirmation in
-            self?.onMessageConfirmation(confirmation)
+            self?.onMessageConfirmation(confirmation) ?? false
         }
         bridge.callbacks.onLiveStateSynced = { [weak self] stateJSON in
             guard let self else { return }
-            GenUILiveRuntimeStateStore.shared.saveState(
-                stateJSON,
-                surfaceID: self.configuration.surfaceID,
-                revision: self.configuration.revision
-            )
+            GenUILiveRuntimeStateStore.shared.saveState(stateJSON, for: self.configuration.stateKey)
         }
 
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.setURLSchemeHandler(GenUILiveRuntimeSchemeHandler(), forURLScheme: GenUILiveSandbox.liveScheme)
+        let config = GenUILiveSandbox.makeWebViewConfiguration()
         config.userContentController.addScriptMessageHandler(
             bridge,
             contentWorld: .defaultClient,
@@ -1282,31 +1490,28 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
         wv.isOpaque = false
         wv.backgroundColor = .clear
         // Inline live widgets disable vertical WKScrollView scrolling so timeline pan & edge-back work (§3.2)
-        wv.scrollView.isScrollEnabled = configuration.displayMode == .fullscreen
         wv.scrollView.bounces = false
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.navigationDelegate = self
         wv.uiDelegate = self
         self.webView = wv
         self.bridge = bridge
-        insertSubview(wv, at: 0)
+        placeWebView(wv)
         loadValidatedDocument(into: wv, bridge: bridge, channelToken: channelToken)
     }
 
     private func loadValidatedDocument(
         into webView: WKWebView,
         bridge: GenUIMCPAppsBridgeController,
-        channelToken: String? = nil
+        channelToken: String
     ) {
-        loadTask?.cancel()
-        rendered = false
-        let token = channelToken ?? GenUILiveSandbox.generateNonce()
         let outcome = GenUILiveSandbox.prepareInlineDocument(
             rawHTML: configuration.html,
             runtimes: configuration.runtimes,
             theme: configuration.theme,
-            displayMode: configuration.displayMode.rawValue,
-            channelToken: token
+            displayMode: displayMode.rawValue,
+            channelToken: channelToken,
+            maxChars: configuration.maxHTMLChars
         )
         guard outcome.valid, let prepared = outcome.prepared else {
             onTerminalCrash("离线边界校验未通过（\(outcome.reason ?? "invalid")），已回退为文字摘要。")
@@ -1327,10 +1532,7 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
                 url: prepared.baseURL,
                 statusCode: 200,
                 httpVersion: "HTTP/1.1",
-                headerFields: [
-                    "Content-Type": "text/html; charset=utf-8",
-                    "Content-Security-Policy": prepared.contentSecurityPolicy,
-                ]
+                headerFields: prepared.responseHeaders
             ) {
                 webView.loadSimulatedRequest(
                     URLRequest(url: prepared.baseURL),
@@ -1345,8 +1547,8 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
 
     func captureSnapshot(_ completion: @escaping @MainActor (UIImage?) -> Void) {
         guard let webView, let bridge else { completion(nil); return }
-        let expectedSurfaceID = configuration.surfaceID
-        let expectedRevision = configuration.revision
+        let expectedKey = configuration.stateKey
+        let expectedTheme = configuration.theme
         let expectedGeneration = bridge.activeGeneration
         let snapshotBounds = webView.bounds
         guard snapshotBounds.width > 1, snapshotBounds.height > 1 else { completion(nil); return }
@@ -1355,23 +1557,21 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
             guard let self, let webView, let bridge,
                   self.webView === webView,
                   bridge.activeGeneration == expectedGeneration,
-                  self.configuration.surfaceID == expectedSurfaceID,
-                  self.configuration.revision == expectedRevision else {
+                  self.configuration.stateKey == expectedKey else {
                 completion(nil)
                 return
             }
-            if let exported = await bridge.exportState(timeoutNanoseconds: 350_000_000) {
-                GenUILiveRuntimeStateStore.shared.saveState(
-                    exported,
-                    surfaceID: expectedSurfaceID,
-                    revision: expectedRevision
-                )
-            }
+            let exported = await bridge.exportState()
             guard self.webView === webView,
                   bridge.activeGeneration == expectedGeneration,
+                  self.configuration.stateKey == expectedKey,
+                  self.configuration.theme == expectedTheme,
                   !self.isActive else {
                 completion(nil)
                 return
+            }
+            if let exported {
+                GenUILiveRuntimeStateStore.shared.saveState(exported, for: expectedKey)
             }
             let snapConfig = WKSnapshotConfiguration()
             snapConfig.rect = snapshotBounds
@@ -1380,8 +1580,8 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
                     guard let self, let webView, let bridge,
                           self.webView === webView,
                           bridge.activeGeneration == expectedGeneration,
-                          self.configuration.surfaceID == expectedSurfaceID,
-                          self.configuration.revision == expectedRevision,
+                          self.configuration.stateKey == expectedKey,
+                          self.configuration.theme == expectedTheme,
                           !self.isActive else {
                         completion(nil)
                         return
@@ -1423,29 +1623,35 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
         bridge = nil
         pendingDocumentURL = nil
         rendered = false
+        if frozenThemeSignature == nil {
+            fallbackLabel.isHidden = false
+        }
     }
 
     func close() {
-        if let bridge {
-            let sid = configuration.surfaceID
-            let rev = configuration.revision
-            Task { @MainActor in
-                if let state = await bridge.exportState(timeoutNanoseconds: 250_000_000) {
-                    GenUILiveRuntimeStateStore.shared.saveState(state, surfaceID: sid, revision: rev)
-                }
-            }
+        guard !closing else { return }
+        closing = true
+        guard let bridge, bridge.isInitializedForActiveGeneration else {
+            unmount(sendTeardown: false)
+            self.pool.remove(self)
+            return
         }
-        unmount(sendTeardown: true)
-        IOSWidgetPreviewPool.shared.remove(self)
+        let key = configuration.stateKey
+        let export = GenUILiveRuntimeStateStore.shared.exportClosingState(for: key, from: bridge)
+        Task { @MainActor in
+            await export.value
+            unmount(sendTeardown: false)
+            self.pool.remove(self)
+        }
     }
 
     private func makeHostContext(for cfg: GenUILiveWebHostConfiguration) -> GenUIMCPHostContext {
         GenUIMCPHostContext(
             theme: cfg.theme,
-            viewportWidth: max(bounds.width, 320),
+            viewportWidth: max((fullscreenContainer ?? self).bounds.width, 320),
             safeAreaTop: safeAreaInsets.top,
             safeAreaBottom: safeAreaInsets.bottom,
-            displayMode: cfg.displayMode,
+            displayMode: displayMode,
             platform: "ios",
             surfaceID: cfg.surfaceID,
             revision: cfg.revision
@@ -1475,12 +1681,14 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if crashRecoveryAttempts == 0, let bridge {
+        guard self.webView === webView, !closing else { return }
+        if crashRecoveryAttempts == 0 {
             crashRecoveryAttempts += 1
-            loadValidatedDocument(into: webView, bridge: bridge)
+            unmount(sendTeardown: false)
+            mount()
         } else {
             unmount(sendTeardown: false)
-            IOSWidgetPreviewPool.shared.remove(self)
+            pool.remove(self)
             onTerminalCrash("交互渲染进程已退出，已保留内容摘要。")
         }
     }

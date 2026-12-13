@@ -1282,6 +1282,7 @@ private struct MessageBubbleStatefulContent: View {
                         sourceMessageID: messageID
                     )
                     .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
+                    .environment(\.genUIMaxLiveChars, Int(generativeUiSetting?.maxWidgetCodeChars ?? 12_000))
                     .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                     .id("genui-surface:\(messageID):\(surface.surfaceId):\(surface.revision)")
                 } else {
@@ -1400,6 +1401,7 @@ private struct MessageBubbleStatefulContent: View {
                     sourceMessageID: messageHexID
                 )
                 .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
+                .environment(\.genUIMaxLiveChars, Int(generativeUiSetting?.maxWidgetCodeChars ?? 12_000))
                 .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                 .id("genui-tool-surface:\(messageHexID):\(tool.toolCallId):\(surface.surfaceId):\(surface.revision)")
             }
@@ -1506,6 +1508,7 @@ private struct MessageBubbleStatefulContent: View {
                         sourceMessageID: messageHexID
                     )
                     .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
+                    .environment(\.genUIMaxLiveChars, Int(generativeUiSetting?.maxWidgetCodeChars ?? 12_000))
                     .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                     .id("genui-surface:\(messageHexID):\(surface.surfaceId):\(surface.revision)")
                 } else {
@@ -1570,6 +1573,7 @@ private struct MessageBubbleStatefulContent: View {
                             sourceMessageID: messageHexID
                         )
                         .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
+                        .environment(\.genUIMaxLiveChars, Int(generativeUiSetting?.maxWidgetCodeChars ?? 12_000))
                         .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                         .id("genui-tool-surface:\(messageHexID):\(tool.toolCallId):\(surface.surfaceId):\(surface.revision)")
                     }

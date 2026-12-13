@@ -145,6 +145,7 @@ struct GenUINativeSurfaceView: View {
                 isSourceMessageComplete: isSourceMessageComplete,
                 sourceMessageID: sourceMessageID
             )
+            .id(source)
         } else {
             nativeCardBody
         }

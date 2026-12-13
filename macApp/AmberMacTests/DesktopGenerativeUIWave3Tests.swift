@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import XCTest
 @preconcurrency import WebKit
 @testable import AmberMac
@@ -130,6 +131,11 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
             "<!DOCTYPE html><body><a href=\"#\" download>dl</a></body>",
             "<!DOCTYPE html><body><script src=\"https://cdn.example.com/lib.js\"></script></body>",
             "<!DOCTYPE html><body><style>@import url('https://fonts.googleapis.com/css');</style></body>",
+            "<script>const peer = RTCPeerConnection;</script>",
+            "<script>const peer = webkitRTCPeerConnection;</script>",
+            "<script>const channel = RTCDataChannel;</script>",
+            "<script>const beacon = navigator.sendBeacon;</script>",
+            "<script>const eventStream = EventSource;</script>",
         ]
         for bad in blockedSamples {
             let res = GenUILiveSandbox.prepareInlineDocument(
@@ -201,7 +207,12 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
         }
         bridge.callbacks.onMessageRequested = { confirmation in
             lastConfirmation = confirmation
+            return true
         }
+
+        let readyNotification: [String: Any] = ["jsonrpc": "2.0", "method": "ui/notifications/initialized"]
+        XCTAssertNil(bridge.handleInboundMessage(readyNotification, fromGeneration: gen1))
+        XCTAssertFalse(bridge.isInitializedForActiveGeneration)
 
         // 1. ui/initialize returns negotiated capabilities WITHOUT tools/call
         let initReply = bridge.handleInboundMessage([
@@ -215,6 +226,11 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
         XCTAssertNotNil(initResult)
         XCTAssertNil(hostCaps?["tools/call"], "tools/call must NOT be declared in hostCapabilities")
         XCTAssertFalse(bridge.isInitializedForActiveGeneration)
+        let earlyMessage = bridge.handleInboundMessage([
+            "jsonrpc": "2.0", "id": 20, "method": "ui/message", "params": ["text": "示例消息"]
+        ], fromGeneration: gen1)
+        XCTAssertEqual((earlyMessage?["error"] as? [String: Any])?["code"] as? Int, -32001)
+        XCTAssertNil(lastConfirmation)
 
         // Duplicate request ID rejected (at-most-once completion)
         let dupReply = bridge.handleInboundMessage([
@@ -233,6 +249,7 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
         ], fromGeneration: gen1)
         XCTAssertNil(notifReply)
         XCTAssertTrue(bridge.isInitializedForActiveGeneration)
+        XCTAssertNil(bridge.handleInboundMessage(readyNotification, fromGeneration: gen1))
         XCTAssertEqual(initializedCount, 1)
 
         // 3. tools/call denied by policy (-32001)
@@ -276,10 +293,12 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
             "jsonrpc": "2.0",
             "id": 6,
             "method": "ui/update-model-context",
-            "params": ["content": ["angle": 45, "token": "secret", "__proto__": "bad"]]
+            "params": ["content": ["angle": 45, "count": 1, "enabled": true, "token": "secret", "__proto__": "bad"]]
         ], fromGeneration: gen1)
         XCTAssertEqual((ctxReply?["result"] as? [String: Any])?["accepted"] as? Bool, true)
         XCTAssertEqual(bridge.stagedModelContext["angle"], .double(45))
+        XCTAssertEqual(bridge.stagedModelContext["count"], .double(1))
+        XCTAssertEqual(bridge.stagedModelContext["enabled"], .bool(true))
         XCTAssertNil(bridge.stagedModelContext["token"])
         XCTAssertNil(bridge.stagedModelContext["__proto__"])
 
@@ -293,6 +312,12 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
         XCTAssertEqual((msgReply?["result"] as? [String: Any])?["status"] as? String, "pending_user_confirmation")
         XCTAssertEqual(lastConfirmation?.text, "按 45° 角继续推演")
 
+        bridge.callbacks.onMessageRequested = { _ in false }
+        let unavailable = bridge.handleInboundMessage([
+            "jsonrpc": "2.0", "id": 21, "method": "ui/message", "params": ["text": "示例消息"]
+        ], fromGeneration: gen1)
+        XCTAssertEqual((unavailable?["error"] as? [String: Any])?["code"] as? Int, -32001)
+
         // 8. Size change accepted for active generation, rejected for stale generation
         _ = bridge.handleInboundMessage([
             "jsonrpc": "2.0",
@@ -303,6 +328,8 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
 
         let gen2 = bridge.beginGeneration(for: wv)
         XCTAssertGreaterThan(gen2, gen1)
+        XCTAssertTrue(bridge.stagedModelContext.isEmpty)
+        XCTAssertFalse(bridge.isInitializedForActiveGeneration)
         let staleReply = bridge.handleInboundMessage([
             "jsonrpc": "2.0",
             "id": 8,
@@ -325,6 +352,7 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
           <input id="gain" type="range" min="0" max="100" value="30" />
           <div id="themeLog">light</div>
           <script>
+            window.policyReadyAtFirstScript = window.networkAPIsLockedAtDocumentStart === true;
             window.addEventListener('amber:theme-change', function(e) {
               document.getElementById('themeLog').textContent = e.detail.theme;
             });
@@ -343,7 +371,7 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
         let channelToken = GenUILiveSandbox.generateNonce()
         let prepared = try XCTUnwrap(GenUILiveSandbox.prepareInlineDocument(
             rawHTML: html,
-            runtimes: [],
+            runtimes: ["lucide"],
             theme: lightTheme,
             channelToken: channelToken
         ).prepared)
@@ -364,10 +392,18 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
             revision: 1,
             hostContext: hostCtx
         )
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.setURLSchemeHandler(GenUILiveRuntimeSchemeHandler(), forURLScheme: GenUILiveSandbox.liveScheme)
+        let config = GenUILiveSandbox.makeWebViewConfiguration()
+        config.userContentController.addUserScript(WKUserScript(source: """
+            (() => {
+              const locked = (owner, key) => {
+                const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+                return descriptor && descriptor.value === undefined && !descriptor.writable && !descriptor.configurable;
+              };
+              window.networkAPIsLockedAtDocumentStart = ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'EventSource']
+                .every(key => locked(window, key)) && locked(navigator, 'sendBeacon')
+                && locked(Navigator.prototype, 'sendBeacon');
+            })();
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
         config.userContentController.addScriptMessageHandler(
             bridge,
             contentWorld: .defaultClient,
@@ -383,19 +419,85 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
             url: prepared.baseURL,
             statusCode: 200,
             httpVersion: "HTTP/1.1",
-            headerFields: [
-                "Content-Type": "text/html; charset=utf-8",
-                "Content-Security-Policy": prepared.contentSecurityPolicy
-            ]
+            headerFields: prepared.responseHeaders
         ))
+        // Verify the simulated HTTP response's CSP independently of the fallback meta elements.
+        let responseHTML = prepared.html.replacingOccurrences(
+            of: #"<meta http-equiv="Content-Security-Policy"[^>]*>"#,
+            with: "",
+            options: .regularExpression
+        )
         webView.loadSimulatedRequest(
             URLRequest(url: prepared.baseURL),
             response: response,
-            responseData: Data(prepared.html.utf8)
+            responseData: Data(responseHTML.utf8)
         )
 
         // Wait for SEP-1865 handshake to complete over the two-world postMessage relay
         try await waitUntil { bridge.isInitializedForActiveGeneration }
+        let lockedAtStart = try await webView.evaluateJavaScript("window.policyReadyAtFirstScript") as? Bool
+        XCTAssertEqual(lockedAtStart, true)
+        let runtimeLoaded = try await webView.evaluateJavaScript("typeof window.lucide === 'object'") as? Bool
+        XCTAssertEqual(runtimeLoaded, true)
+        let result = try await webView.evaluateJavaScript("""
+            const sample = document.createElement('script');
+            sample.textContent = 'document.body.dataset.scriptRan = "yes"';
+            document.body.appendChild(sample);
+            const button = document.createElement('button');
+            button.setAttribute('onclick', 'document.body.dataset.handlerRan = "yes"');
+            document.body.appendChild(button);
+            button.click();
+            Boolean(document.body.dataset.scriptRan || document.body.dataset.handlerRan);
+            """) as? Bool
+        XCTAssertEqual(result, false)
+
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters, on: .any)
+        defer { listener.cancel() }
+        var acceptedConnections = 0
+        listener.newConnectionHandler = { connection in
+            MainActor.assumeIsolated { acceptedConnections += 1 }
+            connection.cancel()
+        }
+        listener.start(queue: .main)
+        try await waitUntil("assigned loopback port") { (listener.port?.rawValue ?? 0) > 0 }
+        let listenerPort = try XCTUnwrap(listener.port)
+        let control = NWConnection(host: "127.0.0.1", port: listenerPort, using: .tcp)
+        defer { control.cancel() }
+        control.start(queue: .main)
+        try await waitUntil("loopback control connection") { acceptedConnections == 1 }
+        let port = listenerPort.rawValue
+        let blockedAPIs = try await webView.evaluateJavaScript("""
+            window.cspViolations = [];
+            document.addEventListener('securitypolicyviolation', event => cspViolations.push(event.effectiveDirective));
+            const loopback = 'https://127.0.0.1:\(port)/';
+            fetch(loopback + 'fetch').catch(() => {});
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', loopback + 'xhr');
+            xhr.send();
+            try { new WebSocket('wss://127.0.0.1:\(port)/socket'); } catch (_) {}
+            const sampleImage = document.createElement('img');
+            sampleImage.src = loopback + 'image.png';
+            document.body.appendChild(sampleImage);
+            const sampleFont = new FontFace('Sample', 'url(' + loopback + 'font.woff2)');
+            sampleFont.load().catch(() => {});
+            const sampleStyle = document.createElement('style');
+            sampleStyle.textContent = '@import url(' + loopback + 'style.css);';
+            document.head.appendChild(sampleStyle);
+            if (typeof navigator.sendBeacon === 'function') navigator.sendBeacon(loopback + 'beacon');
+            if (typeof EventSource === 'function') new EventSource(loopback + 'events').close();
+            [typeof RTCPeerConnection, typeof webkitRTCPeerConnection, typeof RTCDataChannel,
+             typeof navigator.sendBeacon, typeof EventSource, self.origin];
+            """) as? [String]
+        XCTAssertEqual(blockedAPIs, ["undefined", "undefined", "undefined", "undefined", "undefined", "null"])
+        var violations: [String] = []
+        try await waitUntil("CSP categories") {
+            violations = (try? await webView.evaluateJavaScript("window.cspViolations")) as? [String] ?? []
+            return violations.contains("connect-src") && violations.contains("img-src") && violations.contains("font-src")
+                && violations.contains(where: { $0.hasPrefix("style-src") })
+        }
+        XCTAssertGreaterThanOrEqual(violations.filter { $0 == "connect-src" }.count, 2, "\(violations)")
 
         // Mutate slider to 78, then hot-swap to dark theme WITHOUT reloading document
         _ = try await webView.evaluateJavaScript("document.getElementById('gain').value = '78';")
@@ -416,16 +518,115 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
         let exported = try XCTUnwrap(exportedRaw)
         XCTAssertTrue(exported.contains("78"))
         _ = try await webView.evaluateJavaScript("document.getElementById('gain').value = '10';")
-        bridge.restoreState(exported)
+        await bridge.restoreState(exported)
         try await waitUntil {
             (try? await webView.evaluateJavaScript("document.getElementById('gain').value")) as? String == "78"
         }
+
+        _ = try await webView.evaluateJavaScript("""
+            amberMcpApps.onNotification((msg) => { document.body.dataset.lastNotification = msg.method; });
+            void 0;
+            """)
+        await bridge.finishResourceTeardown()
+        let teardown = try await webView.evaluateJavaScript("document.body.dataset.lastNotification") as? String
+        XCTAssertEqual(teardown, "ui/resource-teardown")
+        XCTAssertEqual(acceptedConnections, 1, "Only the native control connection should reach the listener")
 
         // Cleanup
         webView.configuration.userContentController.removeScriptMessageHandler(
             forName: GenUIMCPAppsBridgeScript.handlerName,
             contentWorld: .defaultClient
         )
+    }
+
+    func testLiveHostExportsBeforeDismantleAndRestoresOnlyWithinTheSameConversation() async throws {
+        let session = UUID().uuidString
+        let html = #"<input id="gain" type="range" value="30">"#
+        func makeHost(sessionID: String) -> GenUILiveMacHostView {
+            GenUILiveMacHostView(
+                configuration: GenUILiveWebHostConfiguration(
+                    surfaceID: "handoff", revision: 1, sessionID: sessionID, sourceMessageID: "message",
+                    html: html, runtimes: [], fallback: "参数", theme: .current(isDark: false),
+                    isVisible: true, isProtected: false, maxInlineHeight: 520,
+                    reloadNonce: 0
+                ),
+                onMeasuredHeight: { _, _, _ in }, onRequestDisplayMode: { $0 },
+                onMessageConfirmation: { _ in false }, onTerminalCrash: { XCTFail($0) }
+            )
+        }
+
+        let inline = makeHost(sessionID: session)
+        defer { inline.close() }
+        let inlineWebView = try XCTUnwrap(inline.subviews.compactMap { $0 as? WKWebView }.first)
+        let inlineFallback = try XCTUnwrap(inline.subviews.compactMap { $0 as? NSTextField }.first)
+        try await waitUntil { inlineFallback.isHidden }
+        // No pointer or change event has populated the periodic cache.
+        _ = try await inlineWebView.evaluateJavaScript("document.getElementById('gain').value = '78';")
+        inline.close()
+
+        let expanded = makeHost(sessionID: session)
+        defer { expanded.close() }
+        let expandedWebView = try XCTUnwrap(expanded.subviews.compactMap { $0 as? WKWebView }.first)
+        let expandedFallback = try XCTUnwrap(expanded.subviews.compactMap { $0 as? NSTextField }.first)
+        try await waitUntil { expandedFallback.isHidden }
+        let restored = try await expandedWebView.evaluateJavaScript("document.getElementById('gain').value") as? String
+        XCTAssertEqual(restored, "78")
+
+        let otherConversation = makeHost(sessionID: session + "-other")
+        defer { otherConversation.close() }
+        let otherWebView = try XCTUnwrap(otherConversation.subviews.compactMap { $0 as? WKWebView }.first)
+        let otherFallback = try XCTUnwrap(otherConversation.subviews.compactMap { $0 as? NSTextField }.first)
+        try await waitUntil { otherFallback.isHidden }
+        let isolated = try await otherWebView.evaluateJavaScript("document.getElementById('gain').value") as? String
+        XCTAssertEqual(isolated, "30")
+    }
+
+    func testFullscreenReturnsSameLiveSlotAndInlineFocus() async throws {
+        let pool = DesktopWidgetWebPool()
+        let inline = GenUILiveMacHostView(
+            configuration: GenUILiveWebHostConfiguration(
+                surfaceID: "fullscreen", revision: 1, sessionID: UUID().uuidString,
+                html: #"<button id="control">Focus</button><button id="other">Other</button><canvas id="chart"></canvas>"#,
+                runtimes: [], fallback: "Focus", theme: .current(isDark: false),
+                isVisible: true, isProtected: false, maxInlineHeight: 520, reloadNonce: 0
+            ),
+            pool: pool, onMeasuredHeight: { _, _, _ in }, onRequestDisplayMode: { $0 },
+            onMessageConfirmation: { _ in false }, onTerminalCrash: { XCTFail($0) }
+        )
+        defer { inline.close() }
+        inline.frame = NSRect(x: 0, y: 0, width: 320, height: 210)
+        let fullscreen = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let presentation = GenUILivePresentation()
+        presentation.bind(inline)
+        let webView = try XCTUnwrap(inline.subviews.compactMap { $0 as? WKWebView }.first)
+        let placeholder = try XCTUnwrap(inline.subviews.compactMap { $0 as? NSTextField }.first)
+        try await waitUntil { placeholder.isHidden }
+        _ = try await webView.evaluateJavaScript("document.querySelector('#control').focus(); document.querySelector('#chart').sample = 78;")
+        XCTAssertEqual(pool.residentCount, 1)
+
+        presentation.present(in: fullscreen)
+        XCTAssertTrue(webView.superview === fullscreen)
+        XCTAssertEqual(webView.frame.size, fullscreen.bounds.size)
+        XCTAssertEqual(inline.frame.height, 210)
+        pool.handleMemoryPressure()
+        XCTAssertEqual(pool.residentCount, 1)
+        try await waitUntil("fullscreen display mode") {
+            (try? await webView.evaluateJavaScript("document.body.dataset.amberDisplayMode")) as? String == "fullscreen"
+        }
+        _ = try await webView.evaluateJavaScript("document.querySelector('#other').focus();")
+        let expandedFocus = try await webView.evaluateJavaScript("document.activeElement.id") as? String
+        XCTAssertEqual(expandedFocus, "other")
+
+        presentation.dismissFullscreen(from: fullscreen)
+        presentation.restoreInlineFocus()
+        XCTAssertTrue(webView.superview === inline)
+        XCTAssertEqual(webView.frame.height, 210)
+        XCTAssertEqual(pool.residentCount, 1)
+        try await waitUntil("inline focus") {
+            (try? await webView.evaluateJavaScript("document.activeElement.id")) as? String == "control"
+        }
+        let canvasState = try await webView.evaluateJavaScript("document.querySelector('#chart').sample") as? Int
+        XCTAssertEqual(canvasState, 78)
     }
 
     // MARK: - 5. Height Cap (520pt Mac), Oscillation Lock, Scroll-Wheel Forwarding & Degradation Switch
@@ -520,11 +721,11 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
     }
     #endif
 
-    private func waitUntil(timeoutSeconds: Double = 6.0, _ predicate: @escaping @MainActor () async -> Bool) async throws {
+    private func waitUntil(_ label: String = "Live WebView condition", timeoutSeconds: Double = 6.0, _ predicate: @escaping @MainActor () async -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(timeoutSeconds)
         while !(await predicate()) {
             guard ContinuousClock.now < deadline else {
-                XCTFail("Timed out waiting for async Live WebView condition")
+                XCTFail("Timed out waiting for \(label)")
                 return
             }
             try await Task.sleep(for: .milliseconds(30))

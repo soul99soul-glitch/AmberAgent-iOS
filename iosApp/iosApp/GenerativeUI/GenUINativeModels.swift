@@ -1033,4 +1033,5 @@ extension EnvironmentValues {
     @Entry var genUINativeActionsEnabled: Bool = true
     @Entry var genUILiveWidgetsEnabled: Bool = true
     @Entry var genUIMaxLiveHeight: CGFloat = 720
+    @Entry var genUIMaxLiveChars: Int = GenUILiveSandbox.defaultMaxLiveChars
 }

@@ -168,6 +168,14 @@ struct GenUILivePreparedDocument: Equatable, Sendable {
     let contentSecurityPolicy: String
     let baseURL: URL
     let declaredRuntimes: [String]
+
+    var responseHeaders: [String: String] {
+        [
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Security-Policy": "\(contentSecurityPolicy); sandbox allow-scripts; webrtc 'block', \(GenUILiveSandbox.scriptSourcePolicy)",
+            "X-DNS-Prefetch-Control": "off",
+        ]
+    }
 }
 
 enum GenUILiveSandbox {
@@ -176,6 +184,39 @@ enum GenUILiveSandbox {
     static let maxLiveBytes = 64 * 1024
     static let defaultMaxLiveChars = 12_000
     static let offlineRuleListIdentifier = "amber-genui-live-offline-v1"
+    // The policies intersect. A nonce allows inline code but cannot authorize a remote script URL.
+    static let scriptSourcePolicy = "script-src 'unsafe-inline' amber-full-html://runtime/"
+
+    @MainActor
+    static func makeWebViewConfiguration() -> WKWebViewConfiguration {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.preferences.isElementFullscreenEnabled = false
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.setURLSchemeHandler(GenUILiveRuntimeSchemeHandler(), forURLScheme: liveScheme)
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: """
+            (() => {
+              const disabled = { value: undefined, writable: false, configurable: false };
+              function disable(target, name) {
+                for (let owner = Object.getPrototypeOf(target); owner; owner = Object.getPrototypeOf(owner)) {
+                  if (Object.getOwnPropertyDescriptor(owner, name)) Object.defineProperty(owner, name, disabled);
+                }
+                Object.defineProperty(target, name, disabled);
+              }
+              for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'EventSource']) {
+                disable(window, name);
+              }
+              disable(navigator, 'sendBeacon');
+            })();
+            """,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            in: .page
+        ))
+        return configuration
+    }
 
     /// Blocks every network scheme and the legacy remote resource proxy on inline Live channels (§3.3).
     static let offlineContentRuleListJSON = """
@@ -249,18 +290,22 @@ enum GenUILiveSandbox {
         BlockedPattern(regex: #"<a\b[^>]*\bdownload(?:\s|=|>)"#, reason: "downloads are forbidden"),
         BlockedPattern(regex: #"<iframe\b|<object\b|<embed\b|<base\b"#, reason: "embedded frames and base tags are forbidden"),
         BlockedPattern(regex: #"<form\b|<input\b[^>]*\btype\s*=\s*(['"])file\1"#, reason: "forms and file inputs are forbidden"),
-        BlockedPattern(regex: #"<meta\b[^>]*http-equiv\s*=\s*(['"]?)refresh\b"#, reason: "meta refresh redirects are forbidden"),
+        BlockedPattern(regex: #"<meta\b(?:"[^"]*"|'[^']*'|[^'"<>])*\bhttp-equiv\s*="#,
+                       reason: "model-supplied HTTP metadata is forbidden"),
+        BlockedPattern(regex: #"<link\b"#, reason: "linked resources are forbidden"),
         BlockedPattern(regex: #"\bfetch\s*\("#, reason: "network fetch is forbidden"),
         BlockedPattern(regex: #"\bXMLHttpRequest\b"#, reason: "XMLHttpRequest is forbidden"),
         BlockedPattern(regex: #"\bWebSocket\s*\("#, reason: "WebSocket is forbidden"),
-        BlockedPattern(regex: #"\bEventSource\s*\("#, reason: "EventSource is forbidden"),
-        BlockedPattern(regex: #"\bnavigator\.sendBeacon\b"#, reason: "sendBeacon is forbidden"),
+        BlockedPattern(regex: #"\b(?:RTCPeerConnection|webkitRTCPeerConnection|RTCDataChannel)\b|\b(?:stuns?|turns?):"#,
+                       reason: "WebRTC is forbidden"),
+        BlockedPattern(regex: #"\b(?:EventSource|sendBeacon)\b"#, reason: "network event streams and beacons are forbidden"),
         BlockedPattern(regex: #"\bnavigator\.serviceWorker\b"#, reason: "service workers are forbidden"),
         BlockedPattern(regex: #"\bnavigator\.geolocation\b"#, reason: "geolocation is forbidden"),
         BlockedPattern(regex: #"\bgetUserMedia\s*\("#, reason: "camera/microphone access is forbidden"),
         BlockedPattern(regex: #"\bNotification\.requestPermission\b"#, reason: "notifications are forbidden"),
         BlockedPattern(regex: #"\bmodulepreload\b"#, reason: "module preloads are forbidden"),
         BlockedPattern(regex: #"\bjavascript\s*:"#, reason: "javascript: URLs are forbidden"),
+        BlockedPattern(regex: #"<svg\b(?:(?!</svg\s*>)[\s\S])*?<script\b"#, reason: "SVG scripts are forbidden"),
         BlockedPattern(regex: #"<[a-zA-Z][^>]*\s+on[a-zA-Z]{2,24}\s*="#, reason: "inline HTML event attributes are forbidden under nonce CSP"),
         BlockedPattern(regex: #"<(?:img|image|source|video|audio|track|link)\b[^>]*(?:src|href|srcset)\s*=\s*(['"]?)\s*(?:https?:|//|blob:)"#, reason: "remote or blob media/stylesheets are forbidden in offline live widgets"),
         BlockedPattern(regex: #"url\(\s*(['"]?)\s*(?:https?:|//|blob:|amber-full-html-resource:)"#, reason: "remote CSS url() is forbidden in offline live widgets"),
@@ -282,7 +327,7 @@ enum GenUILiveSandbox {
             return ValidationOutcome(valid: false, reason: "empty live html", prepared: nil)
         }
         let effectiveMaxChars = min(max(maxChars, 1_000), maxLiveBytes)
-        guard trimmed.count <= effectiveMaxChars else {
+        guard trimmed.utf16.count <= effectiveMaxChars else {
             return ValidationOutcome(valid: false, reason: "live html exceeds maxWidgetCodeChars (\(effectiveMaxChars))", prepared: nil)
         }
         guard trimmed.utf8.count <= maxLiveBytes else {
@@ -315,11 +360,8 @@ enum GenUILiveSandbox {
         let nonce = generateNonce()
         let csp = contentSecurityPolicy(nonce: nonce)
 
-        // Strip any model-supplied CSP meta tags so host CSP is sole authority
-        let withoutModelCSP = stripCSPMetaTags(rewritten)
-
         // Tag every validated <script> tag with our cryptographic per-document nonce
-        guard let noncedHTML = injectNonceIntoScripts(withoutModelCSP, nonce: nonce) else {
+        guard let noncedHTML = injectNonceIntoScripts(rewritten, nonce: nonce) else {
             return ValidationOutcome(valid: false, reason: "could not safely assign script nonces", prepared: nil)
         }
 
@@ -327,6 +369,7 @@ enum GenUILiveSandbox {
         let runtimeTags = buildMissingRuntimeScriptTags(in: noncedHTML, runtimes: normalizedRuntimes, nonce: nonce)
 
         let cspMeta = #"<meta http-equiv="Content-Security-Policy" content="\#(escapeAttribute(csp))">"#
+        let scriptSourceMeta = #"<meta http-equiv="Content-Security-Policy" content="\#(escapeAttribute(scriptSourcePolicy))">"#
         let viewportMeta = #"<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">"#
         let themeStyle = theme.initialStyleBlock()
         let pageBootstrap = GenUIMCPAppsBridgeScript.pageWorldBootstrapHTML(
@@ -337,6 +380,7 @@ enum GenUILiveSandbox {
 
         let headInjection = """
         \(cspMeta)
+        \(scriptSourceMeta)
         \(viewportMeta)
         \(themeStyle)
         \(pageBootstrap)
@@ -413,16 +457,11 @@ enum GenUILiveSandbox {
         return nil
     }
 
-    private static func stripCSPMetaTags(_ html: String) -> String {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"<meta\b[^>]*http-equiv\s*=\s*(?:"Content-Security-Policy"|'Content-Security-Policy'|Content-Security-Policy)[^>]*>"#,
-            options: [.caseInsensitive]
-        ) else { return html }
-        return regex.stringByReplacingMatches(in: html, range: NSRange(html.startIndex..., in: html), withTemplate: "")
-    }
-
     private static func injectNonceIntoScripts(_ html: String, nonce: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"<script\b[^>]*>"#, options: [.caseInsensitive]) else {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<script(?=[\t\n\f\r />])(?:"[^"]*"|'[^']*'|[^'"<>])*>"#,
+            options: [.caseInsensitive]
+        ) else {
             return nil
         }
         let ns = html as NSString

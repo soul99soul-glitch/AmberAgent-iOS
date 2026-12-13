@@ -90,6 +90,14 @@ final class GenUIWave3LiveTests: XCTestCase {
         )
         XCTAssertFalse(badProxy.valid)
 
+        let customSizeHTML = "<p>" + String(repeating: "x", count: 12_100) + "</p>"
+        XCTAssertFalse(GenUILiveSandbox.prepareInlineDocument(
+            rawHTML: customSizeHTML, runtimes: [], theme: theme, channelToken: "ios-tok"
+        ).valid)
+        XCTAssertTrue(GenUILiveSandbox.prepareInlineDocument(
+            rawHTML: customSizeHTML, runtimes: [], theme: theme, channelToken: "ios-tok", maxChars: 13_000
+        ).valid)
+
         // SEP-1865 bridge handshake + tools/call denial + ui/message -> GenUINativeHost receipt submission
         let ctx = GenUIMCPHostContext(
             theme: theme,
@@ -111,10 +119,14 @@ final class GenUIWave3LiveTests: XCTestCase {
         let gen = bridge.beginGeneration(for: wv)
 
         var pendingConfirmation: GenUIMCPPendingMessageConfirmation?
-        bridge.callbacks.onMessageRequested = { pendingConfirmation = $0 }
+        bridge.callbacks.onMessageRequested = {
+            pendingConfirmation = $0
+            return true
+        }
 
         let initReply = bridge.handleInboundMessage(
-            ["jsonrpc": "2.0", "id": 1, "method": "ui/initialize", "params": [:]],
+            ["jsonrpc": "2.0", "id": 1, "method": "ui/initialize",
+             "params": ["protocolVersion": GenUIMCPAppsBridgeScript.protocolVersion]],
             fromGeneration: gen
         )
         XCTAssertNil(((initReply?["result"] as? [String: Any])?["hostCapabilities"] as? [String: Any])?["tools/call"])
@@ -199,7 +211,7 @@ final class GenUIWave3LiveTests: XCTestCase {
 
     // MARK: - 4. WebContent Crash Recovers Once From Host State Then Stops Without Infinite Loop
 
-    func testWebContentCrashRecoversOnceThenDegradesToFallbackWithoutLoop() {
+    func testWebContentCrashRecoversOnceThenDegradesToFallbackWithoutLoop() async throws {
         let theme = GenUILiveThemeTokens.current(isDark: false)
         let cfg = GenUILiveWebHostConfiguration(
             surfaceID: "crash_live_1",
@@ -209,7 +221,6 @@ final class GenUIWave3LiveTests: XCTestCase {
             runtimes: [],
             fallback: "崩溃后保留的摘要",
             theme: theme,
-            displayMode: .inline,
             isVisible: true,
             isProtected: false,
             maxInlineHeight: 440,
@@ -220,17 +231,72 @@ final class GenUIWave3LiveTests: XCTestCase {
             configuration: cfg,
             onMeasuredHeight: { _, _, _ in },
             onRequestDisplayMode: { _ in .inline },
-            onMessageConfirmation: { _ in },
+            onMessageConfirmation: { _ in false },
             onTerminalCrash: { msg in terminalCrashMessages.append(msg) }
         )
         defer { host.close() }
-        let dummyWV = WKWebView(frame: .zero)
-        // First crash triggers single recovery attempt (no terminal crash yet)
-        host.webViewWebContentProcessDidTerminate(dummyWV)
+        let initialView = try XCTUnwrap(host.subviews.compactMap { $0 as? WKWebView }.first)
+        host.webViewWebContentProcessDidTerminate(initialView)
         XCTAssertTrue(terminalCrashMessages.isEmpty)
-        // Second crash stops reload loop and reports terminal fallback
-        host.webViewWebContentProcessDidTerminate(dummyWV)
+        let recoveredView = try XCTUnwrap(host.subviews.compactMap { $0 as? WKWebView }.first)
+        XCTAssertFalse(initialView === recoveredView)
+        // The new production WebView must negotiate over its newly installed relay.
+        let fallback = try XCTUnwrap(host.subviews.compactMap { $0 as? UILabel }.first)
+        for _ in 0..<100 where !fallback.isHidden {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(fallback.isHidden)
+        host.webViewWebContentProcessDidTerminate(initialView)
+        XCTAssertTrue(terminalCrashMessages.isEmpty)
+        host.webViewWebContentProcessDidTerminate(recoveredView)
         XCTAssertEqual(terminalCrashMessages.count, 1)
+    }
+
+    func testFullscreenReturnsSameLiveSlotAndInlineFocus() async throws {
+        let pool = IOSWidgetPreviewPool()
+        let inline = GenUILiveIOSHostView(
+            configuration: GenUILiveWebHostConfiguration(
+                surfaceID: "fullscreen", revision: 1, sessionID: UUID().uuidString,
+                html: #"<button id="control">Focus</button><button id="other">Other</button><canvas id="chart"></canvas>"#,
+                runtimes: [], fallback: "Focus", theme: .current(isDark: false),
+                isVisible: true, isProtected: false, maxInlineHeight: 440, reloadNonce: 0
+            ),
+            pool: pool, onMeasuredHeight: { _, _, _ in }, onRequestDisplayMode: { $0 },
+            onMessageConfirmation: { _ in false }, onTerminalCrash: { XCTFail($0) }
+        )
+        defer { inline.close() }
+        inline.frame = CGRect(x: 0, y: 0, width: 320, height: 210)
+        let fullscreen = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 750))
+        let presentation = GenUILivePresentation()
+        presentation.bind(inline)
+        let webView = try XCTUnwrap(inline.subviews.compactMap { $0 as? WKWebView }.first)
+        let placeholder = try XCTUnwrap(inline.subviews.compactMap { $0 as? UILabel }.first)
+        for _ in 0..<100 where !placeholder.isHidden { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(placeholder.isHidden)
+        _ = try await webView.evaluateJavaScript("document.querySelector('#control').focus(); document.querySelector('#chart').sample = 78;")
+        XCTAssertEqual(pool.interactiveLiveResidentCount, 1)
+
+        presentation.present(in: fullscreen)
+        XCTAssertTrue(webView.superview === fullscreen)
+        XCTAssertEqual(webView.frame.size, fullscreen.bounds.size)
+        XCTAssertEqual(inline.frame.height, 210)
+        XCTAssertTrue(webView.scrollView.isScrollEnabled)
+        pool.handleMemoryWarning()
+        XCTAssertEqual(pool.residentCount, 1)
+        _ = try await webView.evaluateJavaScript("document.querySelector('#other').focus();")
+        let expandedFocus = try await webView.evaluateJavaScript("document.activeElement.id") as? String
+        XCTAssertEqual(expandedFocus, "other")
+
+        presentation.dismissFullscreen(from: fullscreen)
+        presentation.restoreInlineFocus()
+        XCTAssertTrue(webView.superview === inline)
+        XCTAssertEqual(webView.frame.height, 210)
+        XCTAssertFalse(webView.scrollView.isScrollEnabled)
+        XCTAssertEqual(pool.residentCount, 1)
+        let focus = try await webView.evaluateJavaScript("document.activeElement.id") as? String
+        XCTAssertEqual(focus, "control")
+        let canvasState = try await webView.evaluateJavaScript("document.querySelector('#chart').sample") as? Int
+        XCTAssertEqual(canvasState, 78)
     }
 
     // MARK: - 5. iOS `render_live_widget` Tool Execution & `enableLiveWidgets` Degradation Switch
