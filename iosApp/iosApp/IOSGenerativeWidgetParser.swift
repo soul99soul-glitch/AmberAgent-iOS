@@ -783,7 +783,7 @@ enum IOSGenerativeWidgetParser {
         while lineStart < text.endIndex {
             let nextLineStart: String.Index
             let lineEnd: String.Index
-            if let newline = text[lineStart...].firstIndex(of: "\n") {
+            if let newline = text[lineStart...].firstIndex(where: \.isNewline) {
                 lineEnd = newline
                 nextLineStart = text.index(after: newline)
             } else {
@@ -807,7 +807,7 @@ enum IOSGenerativeWidgetParser {
 
     private static func hasPartialWidgetFenceAtEnd(_ text: String) -> Bool {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let lastLine = normalized.split(separator: "\n", omittingEmptySubsequences: false).last else {
+        guard let lastLine = normalized.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).last else {
             return false
         }
         let trimmed = lastLine.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r"))
@@ -824,7 +824,7 @@ enum IOSGenerativeWidgetParser {
         var lineStart = text.startIndex
         var last: Range<String.Index>?
         while lineStart < text.endIndex {
-            let lineEnd = text[lineStart...].firstIndex(of: "\n") ?? text.endIndex
+            let lineEnd = text[lineStart...].firstIndex(where: \.isNewline) ?? text.endIndex
             let next = lineEnd < text.endIndex ? text.index(after: lineEnd) : text.endIndex
             let line = text[lineStart..<lineEnd].trimmingCharacters(in: CharacterSet(charactersIn: " \t\r"))
             if line.hasPrefix("```") {
@@ -894,7 +894,7 @@ enum IOSGenerativeWidgetParser {
             cursor = text.index(after: cursor)
         }
         guard text[cursor...].hasPrefix("```") else { return start }
-        return text[cursor...].firstIndex(of: "\n").map { text.index(after: $0) } ?? text.endIndex
+        return text[cursor...].firstIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.endIndex
     }
 
     static func extractJsonStringValue(_ source: String, key: String, allowUnclosed: Bool) -> String? {
@@ -1003,7 +1003,7 @@ extension String {
 
     func singleFenceBodyOrSelf() -> String {
         guard hasPrefix("```") else { return self }
-        guard let firstLineEnd = firstIndex(of: "\n") else {
+        guard let firstLineEnd = firstIndex(where: \.isNewline) else {
             return String(dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let body = self[index(after: firstLineEnd)...]

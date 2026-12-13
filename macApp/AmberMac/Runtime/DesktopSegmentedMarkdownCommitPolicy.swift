@@ -61,19 +61,40 @@ enum DesktopSegmentedMarkdownCommitPolicy {
         return false
     }
 
-    static func committedUTF16Count(
+    struct SegmentedCommitDecision: Equatable, Sendable {
+        let committedUTF16Count: Int
+        let activeGenUIFence: GenUISegmentedFenceFilter.ActiveGenUIFence?
+        let hasIsolatedGenUIFence: Bool
+    }
+
+    static func evaluate(
         in text: String,
         isStreaming: Bool,
+        flushTextImmediately: Bool = false,
         previouslyCommittedUTF16Count: Int = 0
-    ) -> Int {
+    ) -> SegmentedCommitDecision {
         let totalUTF16 = text.utf16.count
-        guard isStreaming else { return totalUTF16 }
-        guard totalUTF16 > 0 else { return 0 }
+        guard isStreaming else {
+            return SegmentedCommitDecision(
+                committedUTF16Count: totalUTF16,
+                activeGenUIFence: nil,
+                hasIsolatedGenUIFence: false
+            )
+        }
+        guard totalUTF16 > 0 else {
+            return SegmentedCommitDecision(
+                committedUTF16Count: 0,
+                activeGenUIFence: nil,
+                hasIsolatedGenUIFence: false
+            )
+        }
 
         let safePrevious = min(max(0, previouslyCommittedUTF16Count), totalUTF16)
 
         var fenceMarker: Character?
         var fenceLength = 0
+        var activeGenUIFence: GenUISegmentedFenceFilter.ActiveGenUIFence?
+        var hasIsolatedGenUIFence = false
         var insideMathBlock = false
         var insideTable = false
         var lastNonBlankContentEnd = text.startIndex
@@ -89,15 +110,25 @@ enum DesktopSegmentedMarkdownCommitPolicy {
 
             let hasNewline = lineContentEnd < text.endIndex
             guard hasNewline else {
+                // Inside an inline-previewable whitelisted GenUI fence (e.g. single-line JSON SVG
+                // or task-ui payload), stream the trailing incomplete line live unless it might be
+                // the start of the closing fence.
+                if let genUI = activeGenUIFence, genUI.streamsInlinePreview, !hasIsolatedGenUIFence {
+                    let trailingSlice = text[lineStart..<lineContentEnd]
+                    if !GenUISegmentedFenceFilter.trailingLineMayBecomeClosingFence(trailingSlice, marker: genUI.marker) {
+                        committedIndex = lineContentEnd
+                    }
+                    break
+                }
                 // Even before the trailing line finishes its newline, if it already unambiguously
                 // begins a new block (e.g. next list item, heading, code/math fence, or bubble split),
                 // the preceding completed line is guaranteed final and can commit cleanly.
-                if hasUncommittedContent, fenceMarker == nil, !insideMathBlock {
+                if hasUncommittedContent, fenceMarker == nil, !insideMathBlock, !hasIsolatedGenUIFence {
                     let trailingSlice = text[lineStart..<lineContentEnd]
                     let trailingTrimmed = trimHorizontalWhitespace(trailingSlice)
                     let startsNewBlock = isListItemStart(trailingSlice)
                         || isATXHeading(trailingTrimmed)
-                        || openingCodeFence(trailingTrimmed) != nil
+                        || GenUISegmentedFenceFilter.parseOpeningFence(trailingSlice) != nil
                         || trailingTrimmed.hasPrefix("$$")
                         || isStandaloneBubbleSplitLine(trailingTrimmed)
                         || (insideTable && !trailingTrimmed.isEmpty && !looksLikeTableLine(trailingTrimmed))
@@ -120,15 +151,31 @@ enum DesktopSegmentedMarkdownCommitPolicy {
             let lineSlice = text[lineStart..<lineContentEnd]
             let trimmed = trimHorizontalWhitespace(lineSlice)
 
-            // 1. Inside an open fenced code block: never split until matching closing fence.
+            // 1. Inside an open fenced block.
             if let marker = fenceMarker {
                 lastNonBlankContentEnd = lineContentEnd
                 hasUncommittedContent = true
-                if isClosingCodeFence(trimmed, marker: marker, minLength: fenceLength) {
+                if GenUISegmentedFenceFilter.isClosingFence(lineSlice, marker: marker, minLength: fenceLength) {
+                    let closedGenUI = activeGenUIFence
                     fenceMarker = nil
                     fenceLength = 0
-                    if !insideMathBlock {
-                        committedIndex = lineContentEnd
+                    activeGenUIFence = nil
+                    if !insideMathBlock, !hasIsolatedGenUIFence {
+                        if let closedGenUI {
+                            if closedGenUI.streamsInlinePreview {
+                                committedIndex = lineContentEnd
+                                hasUncommittedContent = false
+                            }
+                        } else {
+                            committedIndex = lineContentEnd
+                            hasUncommittedContent = false
+                        }
+                    }
+                } else if var genUI = activeGenUIFence {
+                    genUI.lastCompleteLineEndUTF16 = lineContentEnd.utf16Offset(in: text)
+                    activeGenUIFence = genUI
+                    if genUI.streamsInlinePreview, !hasIsolatedGenUIFence {
+                        committedIndex = lineEnd
                         hasUncommittedContent = false
                     }
                 }
@@ -136,24 +183,45 @@ enum DesktopSegmentedMarkdownCommitPolicy {
                 continue
             }
 
-            // 2. Opening fenced code block (` ``` ` or `~~~`).
-            if !insideMathBlock, let opening = openingCodeFence(trimmed) {
-                if hasUncommittedContent {
+            // 2. Opening fenced block (` ``` ` or `~~~`, 0...3 leading ASCII spaces).
+            if !insideMathBlock, let opening = GenUISegmentedFenceFilter.parseOpeningFence(lineSlice) {
+                if hasUncommittedContent, !hasIsolatedGenUIFence {
                     committedIndex = lastNonBlankContentEnd
                     hasUncommittedContent = false
                 }
                 insideTable = false
                 fenceMarker = opening.marker
-                fenceLength = opening.length
+                fenceLength = opening.runLength
+                if let tag = opening.genUITag {
+                    let genUI = GenUISegmentedFenceFilter.ActiveGenUIFence(
+                        tag: tag,
+                        marker: opening.marker,
+                        runLength: opening.runLength,
+                        fenceStartUTF16: lineStart.utf16Offset(in: text),
+                        bodyStartUTF16: lineEnd.utf16Offset(in: text),
+                        lastCompleteLineEndUTF16: lineEnd.utf16Offset(in: text)
+                    )
+                    activeGenUIFence = genUI
+                    if !hasIsolatedGenUIFence {
+                        if genUI.streamsInlinePreview {
+                            committedIndex = lineEnd
+                            hasUncommittedContent = false
+                        } else {
+                            hasIsolatedGenUIFence = true
+                        }
+                    }
+                }
                 lastNonBlankContentEnd = lineContentEnd
-                hasUncommittedContent = true
+                if activeGenUIFence?.streamsInlinePreview != true {
+                    hasUncommittedContent = true
+                }
                 lineStart = lineEnd
                 continue
             }
 
             // 3. Display math block (`$$`).
             if trimmed.hasPrefix("$$") {
-                if !insideMathBlock, hasUncommittedContent {
+                if !insideMathBlock, hasUncommittedContent, !hasIsolatedGenUIFence {
                     committedIndex = lastNonBlankContentEnd
                     hasUncommittedContent = false
                 }
@@ -164,7 +232,7 @@ enum DesktopSegmentedMarkdownCommitPolicy {
                 }
                 lastNonBlankContentEnd = lineContentEnd
                 hasUncommittedContent = true
-                if !insideMathBlock {
+                if !insideMathBlock, !hasIsolatedGenUIFence {
                     committedIndex = lineContentEnd
                     hasUncommittedContent = false
                 }
@@ -182,7 +250,7 @@ enum DesktopSegmentedMarkdownCommitPolicy {
             // 4. Standalone explicit bubble split marker (`<amber-split/>` / `<amber-split>`).
             if isStandaloneBubbleSplitLine(trimmed) {
                 insideTable = false
-                if hasUncommittedContent {
+                if hasUncommittedContent, !hasIsolatedGenUIFence {
                     committedIndex = lastNonBlankContentEnd
                     hasUncommittedContent = false
                 }
@@ -193,7 +261,7 @@ enum DesktopSegmentedMarkdownCommitPolicy {
             // 5. Top-level blank line commits the preceding block.
             if trimmed.isEmpty {
                 insideTable = false
-                if hasUncommittedContent {
+                if hasUncommittedContent, !hasIsolatedGenUIFence {
                     committedIndex = lastNonBlankContentEnd
                     hasUncommittedContent = false
                 }
@@ -203,7 +271,7 @@ enum DesktopSegmentedMarkdownCommitPolicy {
 
             // 6. Table rows stay grouped until a blank or non-table line arrives.
             if looksLikeTableLine(trimmed) {
-                if !insideTable, hasUncommittedContent {
+                if !insideTable, hasUncommittedContent, !hasIsolatedGenUIFence {
                     committedIndex = lastNonBlankContentEnd
                     hasUncommittedContent = false
                 }
@@ -214,7 +282,7 @@ enum DesktopSegmentedMarkdownCommitPolicy {
                 continue
             } else if insideTable {
                 insideTable = false
-                if hasUncommittedContent {
+                if hasUncommittedContent, !hasIsolatedGenUIFence {
                     committedIndex = lastNonBlankContentEnd
                     hasUncommittedContent = false
                 }
@@ -222,19 +290,21 @@ enum DesktopSegmentedMarkdownCommitPolicy {
 
             // 7. Completed ATX heading line (`# Title`): standalone block, commits immediately.
             if isATXHeading(trimmed) {
-                if hasUncommittedContent {
+                if hasUncommittedContent, !hasIsolatedGenUIFence {
                     committedIndex = lastNonBlankContentEnd
                 }
                 lastNonBlankContentEnd = lineContentEnd
-                committedIndex = lineContentEnd
-                hasUncommittedContent = false
+                if !hasIsolatedGenUIFence {
+                    committedIndex = lineContentEnd
+                    hasUncommittedContent = false
+                }
                 lineStart = lineEnd
                 continue
             }
 
             // 8. Start of a list item commits the preceding paragraph or previous list item.
             if isListItemStart(lineSlice) {
-                if hasUncommittedContent {
+                if hasUncommittedContent, !hasIsolatedGenUIFence {
                     committedIndex = lastNonBlankContentEnd
                 }
                 lastNonBlankContentEnd = lineContentEnd
@@ -249,8 +319,32 @@ enum DesktopSegmentedMarkdownCommitPolicy {
             lineStart = lineEnd
         }
 
-        let computedUTF16 = committedIndex.utf16Offset(in: text)
-        return max(safePrevious, computedUTF16)
+        // Even when `flushTextImmediately` is true (e.g. tool call running alongside text),
+        // isolate open/non-inline GenUI fences first so raw fence syntax never leaks into prose.
+        let computedUTF16: Int
+        if flushTextImmediately && !hasIsolatedGenUIFence && activeGenUIFence == nil && fenceMarker == nil {
+            computedUTF16 = totalUTF16
+        } else {
+            computedUTF16 = committedIndex.utf16Offset(in: text)
+        }
+        return SegmentedCommitDecision(
+            committedUTF16Count: max(safePrevious, computedUTF16),
+            activeGenUIFence: activeGenUIFence,
+            hasIsolatedGenUIFence: hasIsolatedGenUIFence
+        )
+    }
+
+    static func committedUTF16Count(
+        in text: String,
+        isStreaming: Bool,
+        previouslyCommittedUTF16Count: Int = 0
+    ) -> Int {
+        evaluate(
+            in: text,
+            isStreaming: isStreaming,
+            flushTextImmediately: false,
+            previouslyCommittedUTF16Count: previouslyCommittedUTF16Count
+        ).committedUTF16Count
     }
 
     static func committedPrefix(
@@ -292,23 +386,6 @@ enum DesktopSegmentedMarkdownCommitPolicy {
             sliceEnd = prev
         }
         return slice[start..<sliceEnd]
-    }
-
-    private static func openingCodeFence(_ trimmed: Substring) -> (marker: Character, length: Int)? {
-        guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
-        let run = trimmed.prefix(while: { $0 == first }).count
-        guard run >= 3 else { return nil }
-        // Backtick info strings cannot contain backticks (CommonMark spec: prevents inline ```code``` from opening a fence).
-        if first == "`", trimmed.dropFirst(run).contains("`") {
-            return nil
-        }
-        return (first, run)
-    }
-
-    private static func isClosingCodeFence(_ trimmed: Substring, marker: Character, minLength: Int) -> Bool {
-        guard let first = trimmed.first, first == marker else { return false }
-        let run = trimmed.prefix(while: { $0 == marker }).count
-        return run >= minLength && run == trimmed.count
     }
 
     private static func isStandaloneBubbleSplitLine(_ trimmed: Substring) -> Bool {

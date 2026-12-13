@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(Shared)
 @preconcurrency import Shared
+#endif
 
 enum IOSGenerativeWidgetSanitizeStatus: Equatable {
     case ready
@@ -24,6 +26,7 @@ struct IOSGenerativeWidgetSettings: Equatable {
 
     init() {}
 
+    #if canImport(Shared)
     init(_ shared: GenerativeUiSetting?) {
         guard let shared else { return }
         enabled = shared.enabled
@@ -33,6 +36,7 @@ struct IOSGenerativeWidgetSettings: Equatable {
         enableStructuredRenderers = shared.enableStructuredRenderers
         enableInteractiveCharts = shared.enableInteractiveCharts
     }
+    #endif
 }
 
 enum IOSGenerativeWidgetSanitizer {

@@ -10,6 +10,9 @@ struct IOSIntelligentUIStudyView: View {
     @State private var sessionError: String?
     @State private var restoredDefinition: IOSIntelligentUIStudyDefinition?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    #if os(iOS)
+    @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
+    #endif
 
     private var quizCount: Int { definition.items.filter { !($0.options ?? []).isEmpty }.count }
     private var itemCount: Int { session.mode == .review ? definition.items.count : quizCount }
@@ -226,6 +229,9 @@ struct IOSIntelligentUIStudyView: View {
     }
 
     private func restore() {
+        #if os(iOS)
+        markIntelligentUIRowDirty(layoutInvalidationID)
+        #endif
         do {
             session = try IOSIntelligentUIStudySession.restore(values[IOSIntelligentUIStudySession.storageKey], definition: definition)
             sessionError = nil
@@ -237,6 +243,9 @@ struct IOSIntelligentUIStudyView: View {
     }
 
     private func change(_ action: (inout IOSIntelligentUIStudySession) throws -> Void) {
+        #if os(iOS)
+        markIntelligentUIRowDirty(layoutInvalidationID)
+        #endif
         do {
             var next = session
             try action(&next)
@@ -245,6 +254,9 @@ struct IOSIntelligentUIStudyView: View {
     }
 
     private func save(_ next: IOSIntelligentUIStudySession) {
+        #if os(iOS)
+        markIntelligentUIRowDirty(layoutInvalidationID)
+        #endif
         do {
             let raw = try next.encodedValue()
             var updated = values

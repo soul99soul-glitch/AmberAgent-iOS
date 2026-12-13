@@ -84,6 +84,15 @@ targets:
       - path: ../iosApp/iosApp/IOSIntelligentUIComponentView.swift
       - path: ../iosApp/iosApp/IOSIntelligentUIStudyView.swift
       - path: ../iosApp/iosApp/IOSIntelligentUIStreamingPreviewView.swift
+      - path: ../iosApp/iosApp/IOSGenerativeWidgetParser.swift
+      - path: ../iosApp/iosApp/IOSGenerativeWidgetSanitizer.swift
+      - path: ../iosApp/iosApp/IOSGenerativeWidgetRenderer.swift
+      - path: ../iosApp/iosApp/GenerativeUI/IOSVChartSpecValidator.swift
+      - path: ../iosApp/iosApp/GenerativeUI/IOSGuizangHtmlDeckValidator.swift
+      - path: ../iosApp/iosApp/GenerativeUI/GenUISegmentedFenceFilter.swift
+      - path: ../iosApp/iosApp/generative-libs
+        type: folder
+        buildPhase: resources
       - path: ../iosApp/iosApp/IOSCredentialRedactor.swift
       - path: ../iosApp/iosApp/IOSSecretArgumentRedaction.swift
       - path: ../iosApp/iosApp/Voice/SpeechTextNormalizer.swift
@@ -227,6 +236,15 @@ targets:
       - path: ../iosApp/iosApp/IOSIntelligentUIComponentView.swift
       - path: ../iosApp/iosApp/IOSIntelligentUIStudyView.swift
       - path: ../iosApp/iosApp/IOSIntelligentUIStreamingPreviewView.swift
+      - path: ../iosApp/iosApp/IOSGenerativeWidgetParser.swift
+      - path: ../iosApp/iosApp/IOSGenerativeWidgetSanitizer.swift
+      - path: ../iosApp/iosApp/IOSGenerativeWidgetRenderer.swift
+      - path: ../iosApp/iosApp/GenerativeUI/IOSVChartSpecValidator.swift
+      - path: ../iosApp/iosApp/GenerativeUI/IOSGuizangHtmlDeckValidator.swift
+      - path: ../iosApp/iosApp/GenerativeUI/GenUISegmentedFenceFilter.swift
+      - path: ../iosApp/iosApp/generative-libs
+        type: folder
+        buildPhase: resources
       - path: ../iosApp/iosApp/Voice/SpeechTextNormalizer.swift
       - path: ../iosApp/iosApp/Voice/CloudTTSProviders.swift
       - path: ../iosApp/iosApp/Voice/StreamingAudioPlayer.swift

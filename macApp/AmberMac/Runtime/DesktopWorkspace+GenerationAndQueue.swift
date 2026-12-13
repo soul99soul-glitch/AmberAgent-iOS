@@ -464,7 +464,11 @@ extension DesktopWorkspace {
         disableTools: Bool = false,
         autoGreetContinuityId: String? = nil,
         roundtripId: String? = nil,
-        roundtripSourceDeviceName: String? = nil
+        roundtripSourceDeviceName: String? = nil,
+        generativeUiRequirementOverride: DesktopGenerativeUiRequirement? = nil,
+        generativeUiRepairAttempted: Bool = false,
+        generativeUiRepairNoticeID: UUID? = nil,
+        generativeUiRetryPrompt: String = ""
     ) {
         guard !isStorageReadOnlyLegacyFallback && !isTerminating else { return }
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else {
@@ -526,6 +530,31 @@ extension DesktopWorkspace {
             : ""
         let effectiveToolsEnabled = !disableTools && agentTasks.toolsEnabled
         let effectiveSubagentsEnabled = !disableTools && agentTasks.subagentsEnabled
+        let isSpecialistBotForPlanning = specialistBots.find(conversationID: conversationID) != nil
+        let generativeUiRequirement: DesktopGenerativeUiRequirement = {
+            if let override = generativeUiRequirementOverride { return override }
+            guard settings.intelligentUIEnabled,
+                  !isSpecialistBotForPlanning,
+                  voiceCallID == nil,
+                  autoGreetContinuityId == nil else {
+                return .none
+            }
+            let prefersNativeUI: Bool = {
+                guard let latestUserIndex = providerHistory.lastIndex(where: { $0.role == .user }) else { return false }
+                let previousAssistant = providerHistory[..<latestUserIndex].last(where: { $0.role == .assistant })
+                return DesktopIntelligentUIRequestPolicy.needsCapabilityPrompt(
+                    user: providerHistory[latestUserIndex],
+                    previousAssistant: previousAssistant
+                )
+            }()
+            return DesktopGenerativeUiRequestPolicy.plan(
+                enabled: true,
+                messages: providerHistory,
+                model: configuration.selectedModel,
+                hasImageGenTool: effectiveToolsEnabled && plugins.isCoreEnabled(.imageGeneration),
+                prefersNativeUI: prefersNativeUI
+            ).requirement
+        }()
         do {
             providerHistory = try requestMessages(
                 providerHistory,
@@ -534,6 +563,7 @@ extension DesktopWorkspace {
                 continuityContext: continuityContext,
                 roundtripSystemPrompt: roundtripPrompt,
                 transientUserPrompt: transientUserPrompt ?? "",
+                generativeUiRetryPrompt: generativeUiRetryPrompt,
                 toolsEnabled: effectiveToolsEnabled,
                 subagentsEnabled: effectiveSubagentsEnabled,
                 interactiveToolsAllowed: !disableTools
@@ -707,7 +737,13 @@ extension DesktopWorkspace {
                 lastCheckpoint: Date(),
                 autoGreetContinuityId: autoGreetContinuityId,
                 roundtripId: roundtripId,
-                roundtripSourceDeviceName: roundtripSourceDeviceName
+                roundtripSourceDeviceName: roundtripSourceDeviceName,
+                generativeUiRequirement: generativeUiRequirement,
+                generativeUiRepairAttempted: generativeUiRepairAttempted,
+                generativeUiRepairNoticeID: generativeUiRepairNoticeID,
+                generativeUiConfiguration: configuration,
+                generativeUiApiKey: apiKey,
+                generativeUiDisableTools: disableTools
             )
             if !isSpecialistBotSession {
                 state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
@@ -812,10 +848,11 @@ extension DesktopWorkspace {
             }
         }
         activeTasks[resolvedToken] = active
-        if let terminal {
+        if let rawTerminal = terminal {
+            var resolvedTerminal = rawTerminal
             let ownedSet = Set(active.ownedMessageIDs)
-            if active.assistantID == nil, terminal != .complete {
-                let reply = DesktopMessage(role: .assistant, text: "", state: terminal)
+            if active.assistantID == nil, resolvedTerminal != .complete {
+                let reply = DesktopMessage(role: .assistant, text: "", state: resolvedTerminal)
                 if let lastOwnedIndex = conversations[index].messages.lastIndex(where: { ownedSet.contains($0.id) }) {
                     conversations[index].messages.insert(reply, at: lastOwnedIndex + 1)
                 } else if let userID = active.userMessageID,
@@ -829,22 +866,101 @@ extension DesktopWorkspace {
             }
             if let messageID = active.assistantID,
                let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }) {
-                conversations[index].messages[messageIndex].state = terminal
+                conversations[index].messages[messageIndex].state = resolvedTerminal
             }
             for ownedID in active.ownedMessageIDs where ownedID != active.assistantID {
                 if let msgIdx = conversations[index].messages.firstIndex(where: { $0.id == ownedID }),
                    conversations[index].messages[msgIdx].state == .streaming {
-                    conversations[index].messages[msgIdx].state = terminal == .complete ? .complete : terminal
+                    conversations[index].messages[msgIdx].state = resolvedTerminal == .complete ? .complete : resolvedTerminal
                 }
             }
+            let turnAssistants = conversations[index].messages.filter {
+                $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
+            }
+
+            // Terminal single-round Generative UI repair guard (mirrors iOS ChatKernelRunHost):
+            // - Never retries on user cancel or failure.
+            // - At most one repair round per user turn when required show-widget is missing or invalid.
+            // - Keeps the original draft verbatim, appends a transient repair notice, removes it on success,
+            //   or replaces it with a neutral failure note on second failure.
+            if active.generativeUiRepairAttempted {
+                let unresolvedTools = DesktopGenerativeUiRequestPolicy.hasUnresolvedToolCall(in: turnAssistants)
+                let repairIssue = (resolvedTerminal == .complete && !unresolvedTools)
+                    ? DesktopGenerativeUiRequestPolicy.widgetIssue(
+                        in: turnAssistants,
+                        requirement: active.generativeUiRequirement
+                    )
+                    : "repair-round-not-completed"
+                if repairIssue == nil {
+                    if let noticeID = active.generativeUiRepairNoticeID,
+                       let noticeIdx = conversations[index].messages.firstIndex(where: {
+                           DesktopGenerativeUiRequestPolicy.isGeneratedRepairNotice($0, expectedID: noticeID)
+                       }) {
+                        conversations[index].messages.remove(at: noticeIdx)
+                    }
+                } else {
+                    if let noticeID = active.generativeUiRepairNoticeID,
+                       let noticeIdx = conversations[index].messages.firstIndex(where: {
+                           DesktopGenerativeUiRequestPolicy.isGeneratedRepairNotice($0, expectedID: noticeID)
+                       }) {
+                        conversations[index].messages[noticeIdx].text = DesktopGenerativeUiRequestPolicy.repairFailedText
+                        conversations[index].messages[noticeIdx].parts = [.text(DesktopGenerativeUiRequestPolicy.repairFailedText)]
+                    }
+                    if resolvedTerminal == .complete {
+                        resolvedTerminal = .failed
+                        if let messageID = active.assistantID,
+                           let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }) {
+                            conversations[index].messages[messageIndex].state = .failed
+                        }
+                    }
+                }
+            } else if resolvedTerminal == .complete,
+                      !isTerminating,
+                      active.generativeUiRequirement.required,
+                      !DesktopGenerativeUiRequestPolicy.hasUnresolvedToolCall(in: turnAssistants),
+                      let issue = DesktopGenerativeUiRequestPolicy.widgetIssue(
+                          in: turnAssistants,
+                          requirement: active.generativeUiRequirement
+                      ),
+                      let repairConfig = active.generativeUiConfiguration,
+                      let repairApiKey = active.generativeUiApiKey {
+                let retryPrompt = DesktopGenerativeUiRequestPolicy.retryPrompt(
+                    requirement: active.generativeUiRequirement,
+                    previousIssue: issue
+                )
+                if !retryPrompt.isEmpty {
+                    let repairNotice = DesktopGenerativeUiRequestPolicy.makeRepairNoticeMessage()
+                    conversations[index].messages.append(repairNotice)
+                    conversations[index].updatedAt = Date()
+                    persist(conversations[index])
+                    clearTask(token: active.token, conversationID: conversationID)
+                    startGeneration(
+                        conversationID: conversationID,
+                        configuration: repairConfig,
+                        apiKey: repairApiKey,
+                        triggerUserMessageID: active.userMessageID,
+                        taskTitle: active.title,
+                        voiceCallID: active.voiceCallID,
+                        disableTools: active.generativeUiDisableTools,
+                        autoGreetContinuityId: active.autoGreetContinuityId,
+                        roundtripId: active.roundtripId,
+                        roundtripSourceDeviceName: active.roundtripSourceDeviceName,
+                        generativeUiRequirementOverride: active.generativeUiRequirement,
+                        generativeUiRepairAttempted: true,
+                        generativeUiRepairNoticeID: repairNotice.id,
+                        generativeUiRetryPrompt: retryPrompt
+                    )
+                    return
+                }
+            }
+
+            let terminal = resolvedTerminal
+
             conversations[index].updatedAt = Date()
             persist(conversations[index])
             let writer = persistence
             let completedToken = active.token
             let finalAssistant = conversations[index].messages.last {
-                $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
-            }
-            let turnAssistants = conversations[index].messages.filter {
                 $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
             }
             active.onVoiceReplyFinished?(finalAssistant)

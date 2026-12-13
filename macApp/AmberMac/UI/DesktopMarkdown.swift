@@ -50,12 +50,46 @@ struct DesktopMarkdown: View {
                 }
             }
         } else {
-            let blocks = cache.blocks(for: text, streaming: streaming)
+            visualContent(text, isTailStreaming: streaming)
+        }
+    }
+
+    @ViewBuilder
+    private func visualContent(_ source: String, isTailStreaming: Bool) -> some View {
+        let widgetSegments = cache.widgetSegments(for: source, streaming: isTailStreaming, enabled: intelligentUIEnabled)
+        if !widgetSegments.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(widgetSegments) { segment in
+                    switch segment {
+                    case .text(_, let content):
+                        DesktopMarkdownBlocks(
+                            blocks: DesktopMarkdownParser.parse(content, streaming: isTailStreaming),
+                            fontFamily: fontFamily,
+                            fontSize: fontSize,
+                            streaming: isTailStreaming && !segmentedEntrance,
+                            segmentedEntrance: segmentedEntrance,
+                            maxWidth: maxWidth
+                        )
+                        .font(fontFamily.swiftUIFont(size: fontSize))
+                    case .widget(let widget):
+                        DesktopGenerativeWidgetCard(
+                            widget: widget,
+                            isStreaming: isTailStreaming,
+                            enabled: intelligentUIEnabled
+                        )
+                    case .loading:
+                        DesktopGenerativeWidgetLoadingView()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            let blocks = cache.blocks(for: source, streaming: isTailStreaming)
             DesktopMarkdownBlocks(
                 blocks: blocks,
                 fontFamily: fontFamily,
                 fontSize: fontSize,
-                streaming: streaming && !segmentedEntrance,
+                streaming: isTailStreaming && !segmentedEntrance,
                 segmentedEntrance: segmentedEntrance,
                 maxWidth: maxWidth
             )
@@ -68,15 +102,7 @@ struct DesktopMarkdown: View {
         let isTail = streaming && index == totalCount - 1
         switch segment {
         case .text(let subtext):
-            DesktopMarkdownBlocks(
-                blocks: DesktopMarkdownParser.parse(subtext, streaming: isTail),
-                fontFamily: fontFamily,
-                fontSize: fontSize,
-                streaming: isTail && !segmentedEntrance,
-                segmentedEntrance: segmentedEntrance,
-                maxWidth: maxWidth
-            )
-            .font(fontFamily.swiftUIFont(size: fontSize))
+            visualContent(subtext, isTailStreaming: isTail)
         case .card(let definition):
             if streaming {
                 IOSIntelligentUIStreamingPreviewView(
@@ -162,6 +188,11 @@ private final class DesktopMarkdownCache {
     private var cachedTaskSegments: [IOSIntelligentUISegment] = []
     private var previewScanner = IOSIntelligentUIStreamingPreviewScanner()
     private var previewText: String?
+    private var widgetDetector = IOSGenerativeWidgetPayloadDetector()
+    private var widgetText: String?
+    private var widgetStreaming: Bool?
+    private var widgetEnabled: Bool?
+    private var cachedWidgetSegments: [IOSGenerativeWidgetSegment] = []
 
     func blocks(for text: String, streaming: Bool = false) -> [DesktopMarkdownBlock] {
         if text != self.text || streaming != self.streaming {
@@ -170,6 +201,39 @@ private final class DesktopMarkdownCache {
             self.streaming = streaming
         }
         return value
+    }
+
+    func widgetSegments(for text: String, streaming: Bool, enabled: Bool) -> [IOSGenerativeWidgetSegment] {
+        guard enabled else {
+            if !cachedWidgetSegments.isEmpty { cachedWidgetSegments = [] }
+            widgetText = nil
+            widgetStreaming = nil
+            widgetEnabled = false
+            return []
+        }
+        if text != widgetText || streaming != widgetStreaming || enabled != widgetEnabled {
+            if streaming {
+                widgetDetector.update(with: text)
+            } else {
+                widgetDetector.reconcileFinalText(text)
+            }
+            if widgetDetector.mayContainPayload {
+                let parsed = IOSGenerativeWidgetParser.parse(text, streaming: streaming)
+                let hasWidget = parsed.contains { segment in
+                    switch segment {
+                    case .widget, .loading: return true
+                    case .text: return false
+                    }
+                }
+                cachedWidgetSegments = hasWidget ? parsed : []
+            } else {
+                cachedWidgetSegments = []
+            }
+            widgetText = text
+            widgetStreaming = streaming
+            widgetEnabled = enabled
+        }
+        return cachedWidgetSegments
     }
 
     func taskSegments(for text: String, streaming: Bool, enabled: Bool) -> [IOSIntelligentUISegment] {

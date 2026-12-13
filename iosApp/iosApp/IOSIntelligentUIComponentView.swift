@@ -15,6 +15,9 @@ struct IOSIntelligentUIComponentView: View {
     var onReset: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    #if os(iOS)
+    @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
+    #endif
 
     private var title: String {
         let label = component.title ?? component.fieldID.flatMap { fieldLabels[$0] } ?? ""
@@ -646,7 +649,15 @@ struct IOSIntelligentUIComponentView: View {
             if dynamicTypeSize.isAccessibilitySize { childColumn }
             else { ViewThatFits(in: .horizontal) { HStack(spacing: spacing) { ForEach(children) { child($0).fixedSize(horizontal: true, vertical: false) } }; childColumn } }
         case .disclosure:
-            DisclosureGroup(isExpanded: boolBinding) { childColumn.padding(.top, 8) } label: {
+            DisclosureGroup(isExpanded: Binding(
+                get: { boolBinding.wrappedValue },
+                set: { next in
+                    #if os(iOS)
+                    markIntelligentUIRowDirty(layoutInvalidationID)
+                    #endif
+                    boolBinding.wrappedValue = next
+                }
+            )) { childColumn.padding(.top, 8) } label: {
                 Text(title).font(.subheadline.weight(.medium)).frame(minHeight: 44, alignment: .leading)
             }.disabled(!isEnabled)
         case .tabs:
@@ -655,7 +666,12 @@ struct IOSIntelligentUIComponentView: View {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(children) { node in
-                            Button { stringBinding.wrappedValue = node.id } label: {
+                            Button {
+                                #if os(iOS)
+                                markIntelligentUIRowDirty(layoutInvalidationID)
+                                #endif
+                                stringBinding.wrappedValue = node.id
+                            } label: {
                                 Text(node.title ?? "").font(.callout.weight(.medium)).padding(.horizontal, 12).frame(minHeight: 44)
                                     .background(activeTabID == node.id ? selectionBackground : componentSurface2, in: RoundedRectangle(cornerRadius: 8))
                             }.buttonStyle(.plain).accessibilityAddTraits(activeTabID == node.id ? .isSelected : []).disabled(!isEnabled)
@@ -746,12 +762,18 @@ private struct IOSIntelligentUIDateInput: View {
     let ink: Color
     @State private var date = Date()
     @State private var choosing = false
+    #if os(iOS)
+    @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
+    #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if !title.isEmpty { Text(title).font(.subheadline.weight(.semibold)) }
             if rawValue.isEmpty && !choosing {
                 Button {
+                    #if os(iOS)
+                    markIntelligentUIRowDirty(layoutInvalidationID)
+                    #endif
                     choosing = true
                     rawValue = IOSIntelligentUIComponentValues.dateString(date, timeOnly: timeOnly)
                 } label: {
@@ -788,6 +810,9 @@ private struct IOSIntelligentUIAccordion: View {
     let onSubmit: () -> Void
     let onReset: () -> Void
     @State private var expanded = Set<String>()
+    #if os(iOS)
+    @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
+    #endif
 
     private var rawValue: String { draftValues[component.fieldID ?? ""] ?? "" }
 
@@ -795,6 +820,9 @@ private struct IOSIntelligentUIAccordion: View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(component.children ?? []) { node in
                 DisclosureGroup(isExpanded: Binding(get: { expanded.contains(node.id) }, set: { open in
+                    #if os(iOS)
+                    markIntelligentUIRowDirty(layoutInvalidationID)
+                    #endif
                     if open { expanded.insert(node.id) } else { expanded.remove(node.id) }
                     if let fieldID = component.fieldID { draftValues[fieldID] = IOSIntelligentUIComponentValues.encodeSelection(expanded) }
                 })) {

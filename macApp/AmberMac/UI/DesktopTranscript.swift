@@ -16,7 +16,8 @@ private final class DesktopSegmentedCommitBox {
         for segment: String,
         messageID: UUID,
         partIndex: Int,
-        isStreaming: Bool
+        isStreaming: Bool,
+        flushTextImmediately: Bool = false
     ) -> String {
         if self.messageID != messageID {
             self.messageID = messageID
@@ -32,12 +33,13 @@ private final class DesktopSegmentedCommitBox {
            segment.hasPrefix(entry.prefix) {
             previousCount = entry.utf16Count
         }
-        let nextCount = DesktopSegmentedMarkdownCommitPolicy.committedUTF16Count(
+        let decision = DesktopSegmentedMarkdownCommitPolicy.evaluate(
             in: segment,
             isStreaming: true,
+            flushTextImmediately: flushTextImmediately,
             previouslyCommittedUTF16Count: previousCount
         )
-        let prefix = DesktopSegmentedMarkdownCommitPolicy.slicedPrefix(of: segment, utf16Count: nextCount)
+        let prefix = DesktopSegmentedMarkdownCommitPolicy.slicedPrefix(of: segment, utf16Count: decision.committedUTF16Count)
         committedByPart[partIndex] = (prefix.utf16.count, prefix)
         return prefix
     }
@@ -429,6 +431,7 @@ struct DesktopTranscript: View {
                 .environment(\.desktopIntelligentUIConversationID, conversation.id.uuidString)
                 .environment(\.desktopIntelligentUIBusy, isGeneratingOrMutating)
                 .environment(\.desktopIntelligentUIEnabled, workspace.settings.intelligentUIEnabled)
+                .environment(\.desktopGenerativeWidgetActionHandler, workspace.generativeWidgetActionHandler)
             }
             .modifier(DesktopTranscriptScrollPositionModifier(controller: scrollPositionController))
             .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -1013,7 +1016,8 @@ private struct DesktopMessageRow: View, Equatable {
             for: segment,
             messageID: message.id,
             partIndex: textPartIndex,
-            isStreaming: !flushImmediately
+            isStreaming: message.state == .streaming,
+            flushTextImmediately: flushImmediately
         )
     }
 

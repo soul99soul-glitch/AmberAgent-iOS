@@ -12,6 +12,7 @@ private let widgetStreamUpdateDelay: TimeInterval = 0.016
 struct IOSGenerativeWidgetCard: View {
     @Environment(\.chatMessageEditingAllowed) private var messageEditingAllowed
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
     let widget: IOSGenerativeWidget
     var isStreaming = false
     var generativeUiSetting: GenerativeUiSetting?
@@ -90,7 +91,10 @@ struct IOSGenerativeWidgetCard: View {
         }
         .onAppear { updateFullHTMLReveal() }
         .onChange(of: isStreaming) { _, _ in updateFullHTMLReveal() }
-        .onChange(of: widget.complete) { _, _ in updateFullHTMLReveal() }
+        .onChange(of: widget.complete) { _, _ in
+            Self.markRowDirtyIfScoped(layoutInvalidationID)
+            updateFullHTMLReveal()
+        }
         .fileExporter(
             isPresented: $isExportingSVG,
             document: svgDocument,
@@ -108,6 +112,23 @@ struct IOSGenerativeWidgetCard: View {
                 dismissButton: .default(Text("知道了"))
             )
         }
+    }
+
+    @discardableResult
+    static func applyMeasuredHeightChange(
+        current: inout CGFloat,
+        next: CGFloat,
+        layoutInvalidationID: String?
+    ) -> Bool {
+        guard abs(next - current) >= 0.5 else { return false }
+        markRowDirtyIfScoped(layoutInvalidationID)
+        current = next
+        return true
+    }
+
+    static func markRowDirtyIfScoped(_ layoutInvalidationID: String?) {
+        guard let layoutInvalidationID, !layoutInvalidationID.isEmpty else { return }
+        ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
     }
 
     private func updateFullHTMLReveal() {
@@ -169,7 +190,16 @@ struct IOSGenerativeWidgetCard: View {
                     maxHeight: CGFloat(settings.maxWidgetHeight),
                     interactive: false,
                     fillContainer: false,
-                    height: $measuredHeight,
+                    height: Binding(
+                        get: { measuredHeight },
+                        set: { nextHeight in
+                            Self.applyMeasuredHeightChange(
+                                current: &measuredHeight,
+                                next: nextHeight,
+                                layoutInvalidationID: layoutInvalidationID
+                            )
+                        }
+                    ),
                     isStreaming: isStreaming && widget.renderer != IOSGuizangHtmlDeckValidator.renderer,
                     complete: widget.complete,
                     reduceMotion: reduceMotion,

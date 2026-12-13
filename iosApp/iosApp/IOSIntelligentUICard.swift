@@ -1,7 +1,16 @@
 import SwiftUI
 
+/// Marks only the owning timeline row dirty before mutating state that can change card height.
+/// Never increments global `unscopedGeneration` when no row ID is injected; `graphHostContainedID`
+/// is ignored by `ChatTimelineRowLayoutInvalidation.markRowDirty`.
+func markIntelligentUIRowDirty(_ layoutInvalidationID: String?) {
+    guard let layoutInvalidationID, !layoutInvalidationID.isEmpty else { return }
+    ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+}
+
 /// Native interactions keep drafts local; only explicit continuation reaches the agent.
 struct IOSIntelligentUICard: View {
+    @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
     let definition: IOSIntelligentUICardDefinition
     @Binding var selectedOptionID: String?
     @Binding var values: [String: String]
@@ -45,7 +54,11 @@ struct IOSIntelligentUICard: View {
                                              }),
                                              requiredFieldIDs: Set(definition.fields.filter(\.required).map(\.id)),
                                              onSubmit: submitIfReady,
-                                             onReset: { selectedOptionID = nil; values = [:] })
+                                             onReset: {
+                                                 markIntelligentUIRowDirty(layoutInvalidationID)
+                                                 selectedOptionID = nil
+                                                 values = [:]
+                                             })
             }
             ForEach(definition.fields.filter { definition.boundComponent(for: $0.id) == nil }) { field in
                 VStack(alignment: .leading, spacing: 6) {
@@ -101,6 +114,15 @@ struct IOSIntelligentUICard: View {
         // A container keeps this diagnostic ID from replacing each native control's ID.
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("task-ui-card-\(definition.cardID)")
+        .onChange(of: selectedOptionID) { _, _ in
+            markIntelligentUIRowDirty(layoutInvalidationID)
+        }
+        .onChange(of: status) { _, _ in
+            markIntelligentUIRowDirty(layoutInvalidationID)
+        }
+        .onChange(of: error) { _, _ in
+            markIntelligentUIRowDirty(layoutInvalidationID)
+        }
     }
 
     private var hasValidNumericInput: Bool {
@@ -146,6 +168,7 @@ struct IOSIntelligentUICard: View {
     private func optionRow(_ option: IOSIntelligentUICardDefinition.Option) -> some View {
         let selected = selectedOptionID == option.id
         return Button {
+            markIntelligentUIRowDirty(layoutInvalidationID)
             selectedOptionID = option.id
         } label: {
             HStack(alignment: .top, spacing: 10) {
@@ -192,6 +215,7 @@ struct ChatIntelligentUIBlock: View {
     @Environment(\.intelligentUIHost) private var host
     @Environment(\.intelligentUIConversationID) private var conversationID
     @Environment(\.intelligentUIBusy) private var isBusy
+    @Environment(\.markdownLayoutInvalidationID) private var layoutInvalidationID
     @State private var error: String?
     @State private var lastResult: IOSIntelligentUISubmitResult?
 
@@ -218,8 +242,10 @@ struct ChatIntelligentUIBlock: View {
                 error: error ?? host.stateStore.storageError,
                 onSubmit: {
                     Task {
+                        markIntelligentUIRowDirty(layoutInvalidationID)
                         error = nil
                         let result = await host.submit(source: source, definition: definition)
+                        markIntelligentUIRowDirty(layoutInvalidationID)
                         lastResult = result
                         if case .failure(let reason) = result { error = reason }
                     }
@@ -227,6 +253,7 @@ struct ChatIntelligentUIBlock: View {
             )
             .onAppear { host.stateStore.register(source: source, definition: definition) }
             .onChange(of: definition) { _, _ in
+                markIntelligentUIRowDirty(layoutInvalidationID)
                 host.stateStore.register(source: source, definition: definition)
                 error = nil
                 lastResult = nil
@@ -239,6 +266,7 @@ struct ChatIntelligentUIBlock: View {
 
     private func update(_ host: IOSIntelligentUIHost, source: IOSIntelligentUISource,
                         selection: String?, values: [String: String]) {
+        markIntelligentUIRowDirty(layoutInvalidationID)
         do {
             try host.stateStore.update(source: source, definition: definition,
                                        selectedOptionID: selection, values: values)

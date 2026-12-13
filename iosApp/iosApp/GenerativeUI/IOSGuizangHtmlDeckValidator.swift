@@ -99,14 +99,16 @@ enum IOSGuizangHtmlDeckValidator {
         normalizeDeckStructure(rewriteRuntimeUrls(html))
     }
 
-    static func prepareRuntimeHtml(_ spec: DeckSpec) -> String {
+    static func prepareRuntimeHtml(_ spec: DeckSpec, allowRemoteProxy: Bool = true) -> String {
         let runtimeHtml = prepareRuntimeHtml(spec.html)
-        let resourceScopedHtml = rewriteRemoteResourceUrls(
-            runtimeHtml,
-            allowRemoteImages: spec.allowRemoteImages,
-            allowRemoteFonts: spec.allowRemoteFonts
-        )
-        return injectResourceContentSecurityPolicy(resourceScopedHtml)
+        let resourceScopedHtml = allowRemoteProxy
+            ? rewriteRemoteResourceUrls(
+                runtimeHtml,
+                allowRemoteImages: spec.allowRemoteImages,
+                allowRemoteFonts: spec.allowRemoteFonts
+            )
+            : runtimeHtml
+        return injectResourceContentSecurityPolicy(resourceScopedHtml, allowRemoteProxy: allowRemoteProxy)
     }
 
     static func rewriteRuntimeUrls(_ html: String) -> String {
@@ -338,10 +340,14 @@ enum IOSGuizangHtmlDeckValidator {
         return String(tag[range]).lowercased()
     }
 
-    private static func injectResourceContentSecurityPolicy(_ html: String) -> String {
-        let contentSecurityPolicy = """
-        default-src 'none'; script-src 'unsafe-inline' amber-full-html:; style-src 'unsafe-inline' \(remoteResourceScheme):; img-src data: blob: \(remoteResourceScheme):; font-src data: \(remoteResourceScheme):; connect-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'
-        """
+    private static func injectResourceContentSecurityPolicy(_ html: String, allowRemoteProxy: Bool = true) -> String {
+        let contentSecurityPolicy = allowRemoteProxy
+            ? """
+            default-src 'none'; script-src 'unsafe-inline' amber-full-html:; style-src 'unsafe-inline' \(remoteResourceScheme):; img-src data: blob: \(remoteResourceScheme):; font-src data: \(remoteResourceScheme):; connect-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'
+            """
+            : """
+            default-src 'none'; script-src 'unsafe-inline' amber-full-html:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'
+            """
         let meta = #"<meta http-equiv="Content-Security-Policy" content="\#(escapeXML(contentSecurityPolicy.compactSpaces()))">"#
         let stripped = html.replacing(
             pattern: #"<meta\b[^>]*http-equiv\s*=\s*(?:"Content-Security-Policy"|'Content-Security-Policy'|Content-Security-Policy)[^>]*>"#,

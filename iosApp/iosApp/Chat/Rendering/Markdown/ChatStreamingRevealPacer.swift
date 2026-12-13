@@ -1072,29 +1072,109 @@ enum ChatStreamingSourcePrefix {
     }
 }
 
-/// Both line walkers use the same rules. Only completed lines can advance a streaming prefix.
+/// Both line walkers use the same rules. Only completed lines can advance a streaming prefix,
+/// except inside an active whitelisted GenUI fence that supports live inline preview.
 private struct ChatSegmentedCommitState: Sendable {
+    private struct OpenFence: Sendable {
+        let marker: Character
+        let runLength: Int
+        let genUIFence: GenUISegmentedFenceFilter.ActiveGenUIFence?
+    }
+
     private(set) var committedUTF16Count = 0
     private var lastContentEndUTF16 = 0
-    private var fence = ChatStreamingMarkdownFenceState()
+    private var openFence: OpenFence?
     private var insideMath = false
+    private(set) var hasIsolatedGenUIFence = false
 
-    var isInsideCodeFence: Bool { fence.isInsideFence }
+    var isInsideCodeFence: Bool { openFence != nil }
+    var activeGenUIFence: GenUISegmentedFenceFilter.ActiveGenUIFence? { openFence?.genUIFence }
 
-    mutating func consume(_ line: Substring, endUTF16: Int) {
+    mutating func consume(_ line: Substring, startUTF16: Int, endUTF16: Int, nextLineStartUTF16: Int) {
+        if var current = openFence {
+            if GenUISegmentedFenceFilter.isClosingFence(line, marker: current.marker, minLength: current.runLength) {
+                openFence = nil
+                if let genUI = current.genUIFence, genUI.streamsInlinePreview, !hasIsolatedGenUIFence {
+                    committedUTF16Count = endUTF16
+                }
+                lastContentEndUTF16 = endUTF16
+                return
+            }
+            if var genUI = current.genUIFence {
+                genUI.lastCompleteLineEndUTF16 = endUTF16
+                current = OpenFence(marker: current.marker, runLength: current.runLength, genUIFence: genUI)
+                openFence = current
+                if genUI.streamsInlinePreview, !hasIsolatedGenUIFence {
+                    committedUTF16Count = nextLineStartUTF16
+                }
+            }
+            lastContentEndUTF16 = endUTF16
+            return
+        }
+
         var trimmed = line.drop(while: { $0.isWhitespace })
         while trimmed.last?.isWhitespace == true { trimmed.removeLast() }
         guard !trimmed.isEmpty else { return }
 
-        if insideMath || !fence.consumesCodeLine(trimmed) {
-            if trimmed.hasPrefix("$$") {
-                if trimmed.utf16.count < 4 || !trimmed.hasSuffix("$$") { insideMath.toggle() }
-            } else if !insideMath, trimmed.first == "<", isStandaloneAssistantBubbleSplitLine(String(trimmed)) {
-                committedUTF16Count = lastContentEndUTF16
-                return
+        if !insideMath, let opening = GenUISegmentedFenceFilter.parseOpeningFence(line) {
+            if let tag = opening.genUITag {
+                let active = GenUISegmentedFenceFilter.ActiveGenUIFence(
+                    tag: tag,
+                    marker: opening.marker,
+                    runLength: opening.runLength,
+                    fenceStartUTF16: startUTF16,
+                    bodyStartUTF16: nextLineStartUTF16,
+                    lastCompleteLineEndUTF16: nextLineStartUTF16
+                )
+                openFence = OpenFence(marker: opening.marker, runLength: opening.runLength, genUIFence: active)
+                if !hasIsolatedGenUIFence {
+                    if active.streamsInlinePreview {
+                        // Commit preceding prose plus completed opening fence so live UI preview renders immediately.
+                        committedUTF16Count = nextLineStartUTF16
+                    } else {
+                        // Commit preceding prose and isolate the non-inline fence so raw fence syntax is never flushed.
+                        committedUTF16Count = lastContentEndUTF16
+                        hasIsolatedGenUIFence = true
+                    }
+                }
+            } else {
+                openFence = OpenFence(marker: opening.marker, runLength: opening.runLength, genUIFence: nil)
             }
+            lastContentEndUTF16 = endUTF16
+            return
+        }
+
+        if trimmed.hasPrefix("$$") {
+            if trimmed.utf16.count < 4 || !trimmed.hasSuffix("$$") { insideMath.toggle() }
+        } else if !insideMath, trimmed.first == "<", isStandaloneAssistantBubbleSplitLine(String(trimmed)) {
+            if !hasIsolatedGenUIFence {
+                committedUTF16Count = lastContentEndUTF16
+            }
+            return
         }
         lastContentEndUTF16 = endUTF16
+    }
+
+    func effectiveCommittedUTF16Count(
+        in source: String,
+        processedUTF8Offset: Int,
+        processedUTF16Offset: Int,
+        effectiveScannedUTF8Offset: Int,
+        effectiveScannedUTF16Count: Int
+    ) -> Int {
+        guard !hasIsolatedGenUIFence,
+              let genUI = openFence?.genUIFence,
+              genUI.streamsInlinePreview,
+              effectiveScannedUTF8Offset > processedUTF8Offset else {
+            return committedUTF16Count
+        }
+        let lower = source.utf8.index(source.utf8.startIndex, offsetBy: processedUTF8Offset)
+        let upper = source.utf8.index(source.utf8.startIndex, offsetBy: effectiveScannedUTF8Offset)
+        let trailing = source[lower..<upper]
+        if GenUISegmentedFenceFilter.trailingLineMayBecomeClosingFence(trailing, marker: genUI.marker) {
+            return max(committedUTF16Count, processedUTF16Offset)
+        }
+        return max(committedUTF16Count, effectiveScannedUTF16Count)
     }
 }
 
@@ -1108,10 +1188,13 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
     private(set) var didReset: Bool = false
 
     private var state = ChatSegmentedCommitState()
-    var committedUTF16Count: Int { state.committedUTF16Count }
+    private var lastEffectiveCommittedUTF16Count: Int = 0
+    var committedUTF16Count: Int { lastEffectiveCommittedUTF16Count }
     private var lastSource: String?
 
     var isInsideCodeFence: Bool { state.isInsideCodeFence }
+    var activeGenUIFence: GenUISegmentedFenceFilter.ActiveGenUIFence? { state.activeGenUIFence }
+    var hasIsolatedGenUIFence: Bool { state.hasIsolatedGenUIFence }
 
     mutating func reset() {
         processedUTF8Offset = 0
@@ -1119,6 +1202,7 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
         scannedUTF8Offset = 0
         scannedUTF16Count = 0
         state = ChatSegmentedCommitState()
+        lastEffectiveCommittedUTF16Count = 0
         lastSource = nil
     }
 
@@ -1216,8 +1300,17 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
         }
         lastSource = source
 
+        let effectiveCommitted = state.effectiveCommittedUTF16Count(
+            in: source,
+            processedUTF8Offset: processedUTF8Offset,
+            processedUTF16Offset: processedUTF16Offset,
+            effectiveScannedUTF8Offset: scannedUTF8Offset,
+            effectiveScannedUTF16Count: scannedUTF16Count
+        )
+        lastEffectiveCommittedUTF16Count = effectiveCommitted
+
         let safePrevious = min(max(0, previouslyCommittedUTF16Count), scannedUTF16Count)
-        return max(safePrevious, committedUTF16Count)
+        return max(safePrevious, effectiveCommitted)
     }
 
     private mutating func processCompletedLines(
@@ -1275,7 +1368,12 @@ struct ChatSegmentedMarkdownCommitScanner: Sendable {
                 let nextLineStartUTF16 = runningUTF16 + newlineUTF16
                 let lower = source.utf8.index(source.utf8.startIndex, offsetBy: lineStart)
                 let upper = source.utf8.index(source.utf8.startIndex, offsetBy: lineContentEnd)
-                state.consume(source[lower..<upper], endUTF16: lineContentEndUTF16)
+                state.consume(
+                    source[lower..<upper],
+                    startUTF16: lineStartUTF16,
+                    endUTF16: lineContentEndUTF16,
+                    nextLineStartUTF16: nextLineStartUTF16
+                )
                 processedUTF8Offset = nextLineStart
                 processedUTF16Offset = nextLineStartUTF16
                 lineStart = nextLineStart
@@ -1399,15 +1497,31 @@ enum ChatSegmentedMarkdownCommitPolicy {
 
         var state = ChatSegmentedCommitState()
         var lineStart = text.startIndex
+        var processedUTF8 = 0
+        var processedUTF16 = 0
         for index in text.indices where text[index].isNewline {
             // Hold a trailing CR until we know whether LF follows in the next delta.
             let next = text.index(after: index)
             if next == text.endIndex && text[index] == "\r" { break }
-            state.consume(text[lineStart..<index], endUTF16: index.utf16Offset(in: text))
+            let startUTF16 = lineStart.utf16Offset(in: text)
+            let endUTF16 = index.utf16Offset(in: text)
+            let nextUTF16 = next.utf16Offset(in: text)
+            state.consume(text[lineStart..<index], startUTF16: startUTF16, endUTF16: endUTF16, nextLineStartUTF16: nextUTF16)
             lineStart = next
+            processedUTF8 = text.utf8.distance(from: text.utf8.startIndex, to: next.samePosition(in: text.utf8) ?? text.utf8.endIndex)
+            processedUTF16 = nextUTF16
         }
-        let scanned = totalUTF16 - (text.utf8.last == 0x0D ? 1 : 0)
-        return max(min(previouslyCommittedUTF16Count, scanned), state.committedUTF16Count)
+        let trailingCR = text.utf8.last == 0x0D
+        let effectiveScannedUTF8 = text.utf8.count - (trailingCR ? 1 : 0)
+        let scanned = totalUTF16 - (trailingCR ? 1 : 0)
+        let effectiveCommitted = state.effectiveCommittedUTF16Count(
+            in: text,
+            processedUTF8Offset: processedUTF8,
+            processedUTF16Offset: processedUTF16,
+            effectiveScannedUTF8Offset: effectiveScannedUTF8,
+            effectiveScannedUTF16Count: scanned
+        )
+        return max(min(previouslyCommittedUTF16Count, scanned), effectiveCommitted)
     }
 
     static func resetScannerPoolForTesting() {

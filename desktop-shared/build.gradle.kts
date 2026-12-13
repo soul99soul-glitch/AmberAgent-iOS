@@ -17,6 +17,7 @@ kotlin {
             export(project(":core:conversation-store-sqlite"))
             export(project(":core:agent-runtime"))
             export(project(":core:agent-utils"))
+            export(project(":core:ai:generation:api"))
             export(project(":feature:tools:api"))
         }
     }
@@ -40,6 +41,7 @@ kotlin {
             api(project(":core:conversation-store-sqlite"))
             api(project(":core:agent-runtime"))
             api(project(":core:agent-utils"))
+            api(project(":core:ai:generation:api"))
             api(project(":feature:tools:api"))
         }
         commonTest.dependencies {
