@@ -19,7 +19,7 @@ enum ChatEpisodeSealReason: String, Codable, Equatable, Sendable {
     case crossDay = "cross_day"
     /// Active Episode reached `>= 40` effective user-assistant turns.
     case turnThreshold = "turn_threshold"
-    /// Active Episode estimated tokens reached `>= min(24k, compactionTrigger * 0.6)`.
+    /// The active episode reached its token limit for the current conversation pace.
     case tokenThreshold = "token_threshold"
     /// One-shot silent backfill for legacy conversations whose active hot zone exceeded 400 nodes.
     case legacyBackfill = "legacy_backfill"
@@ -350,9 +350,11 @@ enum ChatEpisodeConstants {
     static let crossDayMinGapMillis: Int64 = Int64(crossDayMinGapSeconds * 1_000)
     /// Effective Q&A turn threshold triggering automatic sealing across all conversations (including dedicated & execution lines).
     static let turnThreshold: Int = 40
-    /// Hard token ceiling for automatic `tokenThreshold` sealing (`min(24k, compactionTrigger * 0.6)`).
-    static let maxTokenThreshold: Int = 24_000
-    static let tokenThresholdCompactionRatio: Double = 0.6
+    /// Continuous follow-ups only seal under pressure from the actual model window.
+    static let activeDiscussionGapMillis: Int64 = 30 * 60 * 1_000
+    static let maxTokenThreshold = 120_000
+    static let tokenThresholdCompactionRatio = 0.65
+    static let activeTokenCompactionRatio = 0.75
     /// Node count threshold on open that triggers one-shot silent `legacyBackfill` archival.
     static let legacyBackfillNodeThreshold: Int = 400
     /// Number of trailing effective turns retained in the active hot zone when running `legacyBackfill`.

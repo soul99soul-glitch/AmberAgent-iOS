@@ -316,6 +316,7 @@ final class ChatPerformanceWasteFixesTests: ChatNativeTimelineReplayTestCase {
         d + e = f
         $$
 
+        <amber-split/>
         未闭合尾段
         """
         let expected = """

@@ -693,8 +693,8 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
         )
 
         keepAlive.begin("run-1", title: "t", subtitle: "s", allowsAudioLeg: true)
-        XCTAssertFalse(spy.audio.isActive, "前台不应提前拉起静默音频引擎")
-        XCTAssertEqual(spy.audio.startCount, 0)
+        XCTAssertTrue(spy.audio.isActive, "前台生成时预热静默音频，避免后台冷启动")
+        XCTAssertEqual(spy.audio.startCount, 1)
         // 音频会被其他 App 打断，系统任务与它并存，不再让位。
         XCTAssertEqual(spy.submittedRequests.count, 1)
         XCTAssertEqual(keepAlive.executionAssertion(for: "run-1"), .submitted)
@@ -754,7 +754,7 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
         isForeground = false
         NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
 
-        XCTAssertEqual(spy.audio.startCount, 1)
+        XCTAssertEqual(spy.audio.startCount, 2, "前台预热未成功时，退后台仍有一次启动机会")
         XCTAssertFalse(spy.audio.isActive)
         XCTAssertEqual(spy.submittedRequests.count, 1)
         XCTAssertEqual(keepAlive.executionAssertion(for: "run-1"), .submitted)
@@ -1046,11 +1046,12 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
         XCTAssertFalse(invalidUISpy.activeLeaseIds.isEmpty)
         XCTAssertFalse(invalidUISpy.hasValidExecutionAssertion)
 
-        // 3. 正常无横幅聊天租约（submitSystemTask: false + allowsAudioLeg: true）：前台不启音频，退后台后 UIKit 短窗与音频腿均为有效断言
+        // 3. 正常无横幅聊天租约（submitSystemTask: false + allowsAudioLeg: true）：前台预热，退后台后 UIKit 短窗与音频腿均为有效断言
         let submittedBeforeSilentChat = spy.submittedRequests.count
         keepAlive.begin("silent-chat", title: "Amber", subtitle: "GPT", submitSystemTask: false, allowsAudioLeg: true)
         XCTAssertEqual(spy.submittedRequests.count, submittedBeforeSilentChat)
-        XCTAssertFalse(spy.audio.isActive)
+        XCTAssertTrue(spy.audio.isActive)
+        XCTAssertEqual(spy.audio.startCount, 1)
         isForeground = false
         NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
         XCTAssertTrue(spy.audio.isActive)

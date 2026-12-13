@@ -276,23 +276,25 @@ final class ChatEpisodeStore {
     /// Evaluates automatic seal conditions for an incoming turn in priority order:
     /// 1. `crossDay` (ordinary conversations only: local date changed AND elapsed gap >= 30m)
     /// 2. `idleTimeout` (ordinary conversations only: elapsed gap > 3h)
-    /// 3. `turnThreshold` (ALL conversations including dedicated & execution lines: effective turns >= 40)
-    /// 4. `tokenThreshold` (ALL conversations: estimated hot-zone tokens >= min(24k, compactionTrigger * 0.6))
+    /// 3. During active discussion, only seal near the compaction trigger.
+    /// 4. Otherwise check effective turns and the normal model-scaled token threshold.
     func evaluateAutoSealReason(
         conversationId: String?,
         existingMessages: [UIMessage],
         incomingMillis: Int64,
         exemptFromTimeSplits: Bool,
         tokenThreshold: Int?,
+        compactionTrigger: Int? = nil,
         calendar: Calendar = .current
     ) -> ChatEpisodeSealReason? {
         guard let key = normalizedKey(conversationId) else { return nil }
         let activeSlice = unsealedNonSystemMessages(for: key, in: existingMessages)
-        let visibleSlice = activeSlice.filter(ChatMessageProjector.isVisibleInTimeline)
-        guard let lastActiveMessage = visibleSlice.last else { return nil }
-
+        guard let last = activeSlice.last, let lastVisible = activeSlice.last(where: ChatMessageProjector.isVisibleInTimeline) else {
+            return nil
+        }
+        let lastTimestamp = resolvedTimestampMillis(for: last, conversationId: key)
         if !exemptFromTimeSplits,
-           let lastMillis = resolvedTimestampMillis(for: lastActiveMessage, conversationId: key) {
+           let lastMillis = last === lastVisible ? lastTimestamp : resolvedTimestampMillis(for: lastVisible, conversationId: key) {
             let elapsedMillis = incomingMillis - lastMillis
             if elapsedMillis >= ChatEpisodeConstants.crossDayMinGapMillis {
                 let lastDate = Date(timeIntervalSince1970: Double(lastMillis) / 1_000.0)
@@ -304,6 +306,16 @@ final class ChatEpisodeStore {
             if elapsedMillis > ChatEpisodeConstants.idleTimeoutMillis {
                 return .idleTimeout
             }
+        }
+
+        if let lastMillis = lastTimestamp,
+           (0..<ChatEpisodeConstants.activeDiscussionGapMillis).contains(incomingMillis - lastMillis) {
+            let pressureLimit = compactionTrigger.map {
+                max(1, Int(Double($0) * ChatEpisodeConstants.activeTokenCompactionRatio))
+            } ?? tokenThreshold
+            guard let pressureLimit, pressureLimit > 0,
+                  IOSContextCompactionCoordinator.estimatedTokensForRequest(activeSlice) >= pressureLimit else { return nil }
+            return .tokenThreshold
         }
 
         if cachedEffectiveTurns(for: key, in: activeSlice) >= ChatEpisodeConstants.turnThreshold {

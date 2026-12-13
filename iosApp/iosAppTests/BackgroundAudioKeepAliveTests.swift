@@ -35,6 +35,31 @@ final class BackgroundAudioKeepAliveTests: XCTestCase {
         MainActor.assumeIsolated { completion() }
     }
 
+    func testForegroundPrewarmMixesAndYieldsToMediaUntilStopped() {
+        let player = PlayerSpy()
+        var exclusive: [Bool] = []
+        var deactivations = 0
+        let keepAlive = BackgroundAudioKeepAlive(
+            playerFactory: { player },
+            activateSessionOverride: { exclusive.append($0) },
+            deactivateSessionOverride: { deactivations += 1 },
+            blockingAudioWorkRunner: Self.synchronousBlockingAudioWorkRunner
+        )
+        keepAlive.start()
+        keepAlive.start()
+        XCTAssertEqual(exclusive, [false])
+        XCTAssertEqual(player.playCount, 1)
+        keepAlive.suspend(for: "speech")
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertEqual(deactivations, 1)
+        keepAlive.start()
+        XCTAssertEqual(exclusive.count, 1)
+        keepAlive.stop()
+        keepAlive.resume(for: "speech")
+        XCTAssertFalse(keepAlive.hasPlaybackIntent)
+        XCTAssertEqual(deactivations, 1)
+    }
+
     func testInterruptionEndedReactivatesSessionBeforeResumingPlayer() async {
         let session = AVAudioSession.sharedInstance()
         let player = PlayerSpy()

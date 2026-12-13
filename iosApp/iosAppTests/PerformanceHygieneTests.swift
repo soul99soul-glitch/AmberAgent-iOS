@@ -233,9 +233,9 @@ final class PerformanceHygieneTests: XCTestCase {
         }
     }
 
-    /// 2. BackgroundGenerationKeepAlive 在前台活跃期间绝不启动静默音频保活。
+    /// 2. 普通前台生成只预热一次，结束时释放。
     @MainActor
-    func testBackgroundKeepAliveDoesNotStartAudioWhileForeground() {
+    func testBackgroundKeepAlivePrewarmsOnceWhileForeground() {
         final class ForegroundAudioSpy: BackgroundAudioKeepAliveControlling {
             var isActive = false
             var isStartingOrActive: Bool { isActive }
@@ -267,9 +267,12 @@ final class PerformanceHygieneTests: XCTestCase {
             isAudioKeepAliveEnabled: { true }
         )
         keepAlive.begin("fg-hygiene", title: "Amber", subtitle: "Running", submitSystemTask: false, allowsAudioLeg: true)
-        XCTAssertFalse(audio.isActive, "前台活跃期不得拉起 AVAudioEngine")
-        XCTAssertEqual(audio.startCount, 0)
+        keepAlive.refreshAudioKeepAlive()
+        XCTAssertTrue(audio.isActive)
+        XCTAssertEqual(audio.startCount, 1)
         keepAlive.end("fg-hygiene")
+        XCTAssertFalse(audio.isActive)
+        XCTAssertFalse(location.isActive)
     }
 
     /// 3. ChatViewModel.currentConversationId 与 conversationTitleForIsland 只读细粒度属性，不订阅整份会话或 revision。

@@ -41,7 +41,7 @@ final class IOSWave1PerformanceTests: XCTestCase {
         )
     }
 
-    // MARK: - 2. Audio Keep-Alive Foreground Suppression & Background Activation
+    // MARK: - 2. Audio Keep-Alive Handoff
 
     @MainActor
     private final class AudioSpy: BackgroundAudioKeepAliveControlling {
@@ -68,7 +68,7 @@ final class IOSWave1PerformanceTests: XCTestCase {
         func setNeeded(_ needed: Bool) { isActive = needed }
     }
 
-    func testForegroundKeepAliveSuppressesAudioUntilBackgroundAndStopsWhenReturningForeground() {
+    func testForegroundKeepAlivePrewarmsOnceAndReleasesAfterReturnAndEnd() {
         let audio = AudioSpy()
         let location = LocationSpy()
         var isForeground = true
@@ -86,8 +86,8 @@ final class IOSWave1PerformanceTests: XCTestCase {
         )
 
         keepAlive.begin("run-fg", title: "Amber", subtitle: "Running", submitSystemTask: false, allowsAudioLeg: true)
-        XCTAssertFalse(audio.isActive, "Foreground generation must not spin up AVAudioEngine")
-        XCTAssertEqual(audio.startCount, 0)
+        XCTAssertTrue(audio.isActive)
+        XCTAssertEqual(audio.startCount, 1)
         XCTAssertTrue(location.isActive, "The location session must be prepared while still in the foreground")
 
         isForeground = false
@@ -95,13 +95,14 @@ final class IOSWave1PerformanceTests: XCTestCase {
         XCTAssertTrue(audio.isActive, "Entering background with unadopted eligible lease must engage audio keep-alive")
         XCTAssertEqual(audio.startCount, 1)
 
-        audio.isActive = false // An interruption stopped playback, but it can still resume.
-        NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
-        XCTAssertFalse(audio.isActive, "Returning to foreground must stop silent audio keep-alive immediately")
-        XCTAssertFalse(audio.hasPlaybackIntent, "An interrupted player must also lose its restart intent")
-
         isForeground = true
+        NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        XCTAssertTrue(audio.isActive)
+        XCTAssertEqual(audio.startCount, 1)
+        XCTAssertEqual(audio.stopCount, 0)
         keepAlive.end("run-fg")
+        XCTAssertFalse(audio.hasPlaybackIntent)
+        XCTAssertEqual(audio.stopCount, 1)
     }
 
     // MARK: - 3. Zero-Alloc AssistantBubbleSplit Fast Path

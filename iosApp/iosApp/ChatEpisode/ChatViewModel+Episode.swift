@@ -82,8 +82,8 @@ extension ChatViewModel {
     /// - `conversationOpen`: one-shot `legacyBackfill` when active hot zone exceeds 400 nodes (no distillation, no proactive notification).
     /// - `crossDay`: ordinary conversations only (local date changed and elapsed gap `>= 30m`).
     /// - `idleTimeout`: ordinary conversations only (elapsed gap `> 3h`; dedicated automation lines & execution lines exempt).
-    /// - `turnThreshold`: ALL conversations (including dedicated & execution lines) at `>= 40` effective turns.
-    /// - `tokenThreshold`: ALL conversations at `>= min(24k, compactionTrigger * 0.6)` estimated hot-zone tokens.
+    /// - During continuous discussion only context pressure can seal the current episode.
+    /// - After a pause, normal turn and token thresholds apply to all lines.
     @discardableResult
     func sealActiveEpisodeIfNeeded(
         trigger: ChatEpisodeAutoSealTrigger = .userSend,
@@ -129,14 +129,16 @@ extension ChatViewModel {
         // but still enforce `turnThreshold` and `tokenThreshold` to prevent unbounded hot-zone growth (§3.2).
         let exemptFromTimeSplits = isExecutionLine
             || automationLines.keepsContextForNextRequest(conversationID: conversationKey)
-        let tokenThreshold = resolvedEpisodeTokenThreshold()
+        let compactionTrigger = resolvedEpisodeCompactionTrigger()
+        let scaled = max(1, Int(Double(compactionTrigger) * ChatEpisodeConstants.tokenThresholdCompactionRatio))
 
         guard let reason = episodeStore.evaluateAutoSealReason(
             conversationId: conversationKey,
             existingMessages: targetMessages,
             incomingMillis: incomingMillis,
             exemptFromTimeSplits: exemptFromTimeSplits,
-            tokenThreshold: tokenThreshold,
+            tokenThreshold: min(ChatEpisodeConstants.maxTokenThreshold, scaled),
+            compactionTrigger: compactionTrigger,
             calendar: calendar
         ) else {
             return nil
@@ -232,8 +234,7 @@ extension ChatViewModel {
         )
     }
 
-    /// Computes `min(24_000, compactionTriggerTokens * 0.6)` for the current model and compaction settings (§3.2).
-    func resolvedEpisodeTokenThreshold() -> Int {
+    private func resolvedEpisodeCompactionTrigger() -> Int {
         let model = sharedSettings.snapshot.getCurrentChatModel()
         let modelId = model?.modelId ?? ""
         let contextWindow = ChatContextSnapshot.resolvedContextWindowTokens(
@@ -242,9 +243,7 @@ extension ChatViewModel {
         ) ?? Int(ChatContextSnapshot.defaultContextWindowTokens)
         let rawForceRatio = Double(sharedSettings.snapshot.agentRuntime.contextCompaction.forceRatio)
         let effectiveRatio = rawForceRatio > 0 ? rawForceRatio : 0.85
-        let compactionTrigger = max(1, Int(Double(contextWindow) * effectiveRatio))
-        let scaled = max(1, Int(Double(compactionTrigger) * ChatEpisodeConstants.tokenThresholdCompactionRatio))
-        return min(ChatEpisodeConstants.maxTokenThreshold, scaled)
+        return max(1, Int(Double(contextWindow) * effectiveRatio))
     }
 
     /// Records the authoritative wall-clock timestamp for a newly appended message so gap & cross-day checks remain exact.

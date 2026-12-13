@@ -178,7 +178,7 @@ final class BackgroundGenerationKeepAlive {
         isAudioKeepAliveEnabled: @escaping () -> Bool = {
             BackgroundGenerationKeepAlive.isAudioKeepAlivePreferenceEnabled()
         },
-        idleReleaseGraceNanoseconds: UInt64 = 60_000_000_000,
+        idleReleaseGraceNanoseconds: UInt64 = 3_000_000_000,
         now: @escaping () -> Date = Date.init,
         livenessHeartbeatIntervalNanoseconds: UInt64 = 10_000_000_000,
         livenessHeartbeatMaxIdle: TimeInterval = 180
@@ -925,27 +925,22 @@ final class BackgroundGenerationKeepAlive {
     }
 
     private func syncAudioKeepAlive(enteringForeground: Bool = false) {
-        if enteringForeground || isApplicationForeground() {
-            idleReleaseTask?.cancel()
-            idleReleaseTask = nil
-            if audioKeepAlive.hasPlaybackIntent {
-                audioKeepAlive.stop()
-            }
-            // Core Location prepares its session in the foreground and starts updates only in background.
-            locationKeepAlive.setNeeded(hasUnadoptedEligibleAudioLease)
-            return
-        }
+        // Start while the app can activate a mixable session. The audio owner
+        // handles transitions and yields to foreground speech and media.
         if hasUnadoptedEligibleAudioLease {
             idleReleaseTask?.cancel()
             idleReleaseTask = nil
             locationKeepAlive.setNeeded(true)
-            if isAudioKeepAliveEnabled() { audioKeepAlive.start() }
-            else if audioKeepAlive.hasPlaybackIntent { audioKeepAlive.stop() }
+            if isAudioKeepAliveEnabled() {
+                if !audioKeepAlive.isStartingOrActive { audioKeepAlive.start() }
+            } else if audioKeepAlive.hasPlaybackIntent {
+                audioKeepAlive.stop()
+            }
             markAudioHeldLeases()
             return
         }
-        // 所有允许音频腿的租约均已被 BGContinuedProcessingTask 接管时，立刻释放音频与定位腿。
-        if hasEligibleAudioLease {
+        // No idle grace in the foreground or after system adoption.
+        if enteringForeground || isApplicationForeground() || hasEligibleAudioLease {
             idleReleaseTask?.cancel()
             idleReleaseTask = nil
             if audioKeepAlive.hasPlaybackIntent {

@@ -58,7 +58,8 @@ final class ChatNativeTimelineReplayCompletionTests: ChatNativeTimelineReplayTes
                 XCTAssertNil(ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: secondPrefix))
                 XCTAssertTrue(ScrollFrameProbe.streamingParagraph(in: fixture.host.view) === firstParagraph)
             }
-            deliver(first + separator + second + "\n\n")
+            let ending = mode == .segmentedBlocks ? separator : "\n\n"
+            deliver(first + separator + second + ending)
             XCTAssertTrue(pumpUntil(timeout: 2) {
                 ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: secondPrefix) != nil
             }, "The split bubble must also appear before completion")

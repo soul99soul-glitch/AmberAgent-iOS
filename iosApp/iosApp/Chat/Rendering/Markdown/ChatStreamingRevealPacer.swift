@@ -1074,98 +1074,27 @@ enum ChatStreamingSourcePrefix {
 
 /// Both line walkers use the same rules. Only completed lines can advance a streaming prefix.
 private struct ChatSegmentedCommitState: Sendable {
-    private static let thresholds = [160, 280, 450, 700]
-    private static let maxStreamingCommitsPerBubble = thresholds.count
-
     private(set) var committedUTF16Count = 0
-    private var commitsInCurrentBubble = 0
-    private var uncommittedVisibleLength = 0
     private var lastContentEndUTF16 = 0
-    private var pendingListCommitEndUTF16: Int?
-    private var inList = false
-    private var needsFollowingContent = false
     private var fence = ChatStreamingMarkdownFenceState()
     private var insideMath = false
 
     var isInsideCodeFence: Bool { fence.isInsideFence }
 
-    private mutating func commitIfReady(at end: Int) {
-        guard commitsInCurrentBubble < Self.maxStreamingCommitsPerBubble,
-              uncommittedVisibleLength >= Self.thresholds[commitsInCurrentBubble] else { return }
-        committedUTF16Count = end
-        commitsInCurrentBubble += 1
-        uncommittedVisibleLength = 0
-    }
-
     mutating func consume(_ line: Substring, endUTF16: Int) {
         var trimmed = line.drop(while: { $0.isWhitespace })
         while trimmed.last?.isWhitespace == true { trimmed.removeLast() }
-        guard !trimmed.isEmpty else {
-            guard !fence.isInsideFence, !insideMath, !needsFollowingContent else { return }
-            if inList {
-                // Blank lines add no length. Decide before counting the next nonblank line.
-                pendingListCommitEndUTF16 = lastContentEndUTF16
-            } else {
-                commitIfReady(at: lastContentEndUTF16)
-            }
-            return
-        }
+        guard !trimmed.isEmpty else { return }
 
-        if !fence.isInsideFence && !insideMath {
-            if trimmed.first == "<", isStandaloneAssistantBubbleSplitLine(String(trimmed)) {
-                let end = max(committedUTF16Count, lastContentEndUTF16)
-                self = Self()
-                committedUTF16Count = end
+        if insideMath || !fence.consumesCodeLine(trimmed) {
+            if trimmed.hasPrefix("$$") {
+                if trimmed.utf16.count < 4 || !trimmed.hasSuffix("$$") { insideMath.toggle() }
+            } else if !insideMath, trimmed.first == "<", isStandaloneAssistantBubbleSplitLine(String(trimmed)) {
+                committedUTF16Count = lastContentEndUTF16
                 return
             }
-            inList = (inList && trimmed.startIndex != line.startIndex) || Self.isListItem(trimmed)
-            if let end = pendingListCommitEndUTF16 {
-                if !inList { commitIfReady(at: end) }
-                pendingListCommitEndUTF16 = nil
-            }
         }
-
-        let length = trimmed.utf16.count
-        uncommittedVisibleLength += length
         lastContentEndUTF16 = endUTF16
-        needsFollowingContent = false
-        if !insideMath && fence.consumesCodeLine(trimmed) {
-            if !fence.isInsideFence && !inList { commitIfReady(at: endUTF16) }
-            return
-        }
-        if trimmed.hasPrefix("$$") {
-            if length < 4 || !trimmed.hasSuffix("$$") { insideMath.toggle() }
-            if !insideMath && !inList { commitIfReady(at: endUTF16) }
-            return
-        }
-        guard !insideMath else { return }
-        needsFollowingContent = Self.isLeadIn(trimmed, length: length)
-    }
-
-    private static func isListItem(_ text: Substring) -> Bool {
-        let afterMarker: Substring
-        if text.first == "-" || text.first == "*" || text.first == "+" {
-            afterMarker = text.dropFirst()
-        } else {
-            let digits = text.prefix { $0 >= "0" && $0 <= "9" }
-            guard !digits.isEmpty else { return false }
-            let suffix = text[digits.endIndex...]
-            guard suffix.first == "." || suffix.first == ")" else { return false }
-            afterMarker = suffix.dropFirst()
-        }
-        return afterMarker.first?.isWhitespace == true
-    }
-
-    private static func isLeadIn(_ text: Substring, length: Int) -> Bool {
-        if text.first == "#" {
-            let hashes = text.prefix { $0 == "#" }
-            return hashes.count <= 6 && text[hashes.endIndex...].first?.isWhitespace == true
-        }
-        if length >= 3, let first = text.first, first == "-" || first == "*" || first == "_",
-           text.allSatisfy({ $0 == first }) { return true }
-        guard length <= 60 else { return false }
-        let last = text.hasSuffix("**") ? text.dropLast(2).last : text.last
-        return last == ":" || last == "："
     }
 }
 
@@ -1430,7 +1359,7 @@ private final class ChatSegmentedCommitScannerPool: @unchecked Sendable {
 
 /// 分段呈现（`IOSChatReplyDeliveryMode.segmentedBlocks`）的自然结构边界提交策略。
 ///
-/// 每个气泡在自然边界最多提交四次。分气泡标记结束当前气泡，流式结束时立即显示全部余文。
+/// 仅在显式分气泡行出现时显示前一个完整气泡，流式结束时立即显示全部余文。
 enum ChatSegmentedMarkdownCommitPolicy {
     static func committedUTF16Count(
         in text: String,

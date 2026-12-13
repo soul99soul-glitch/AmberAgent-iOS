@@ -176,7 +176,6 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
     private var player: BackgroundAudioKeepAlivePlayer?
     private var observerTokens: [NSObjectProtocol] = []
     private var retryTask: Task<Void, Never>?
-    private var foregroundTask: Task<Void, Never>?
     private var healthTimer: DispatchSourceTimer?
     private var recoveryAttempts = 0
     private let maximumRecoveryAttempts = 3
@@ -232,8 +231,6 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
         invalidateInFlightAttempt()
         retryTask?.cancel()
         retryTask = nil
-        foregroundTask?.cancel()
-        foregroundTask = nil
         healthTimer?.cancel()
         healthTimer = nil
         recoveryAttempts = 0
@@ -418,20 +415,8 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
                 Task { @MainActor in action(value) }
             })
         }
-        observe(UIApplication.didEnterBackgroundNotification) { [weak self] _ in
-            guard let self else { return }
-            self.foregroundTask?.cancel()
-            self.foregroundTask = nil
-            self.applySessionForCurrentState()
-        }
-        observe(UIApplication.didBecomeActiveNotification) { [weak self] _ in
-            guard let self else { return }
-            self.foregroundTask?.cancel()
-            self.foregroundTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .milliseconds(1_500)) } catch { return }
-                guard let self, !self.shouldBeExclusive else { return }
-                self.applySessionForCurrentState()
-            }
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification] {
+            observe(name) { [weak self] _ in self?.applySessionForCurrentState() }
         }
         observe(AVAudioSession.interruptionNotification, valueKey: AVAudioSessionInterruptionTypeKey) { [weak self] value in
             guard let self, let value,
@@ -530,7 +515,8 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
         if let override {
             try override(exclusive)
         } else {
-            try session.setCategory(.playback, mode: .default, options: exclusive ? [] : [.mixWithOthers])
+            let mix = !exclusive || session.isOtherAudioPlaying
+            try session.setCategory(.playback, mode: .default, options: mix ? [.mixWithOthers] : [])
             try session.setActive(true)
         }
     }

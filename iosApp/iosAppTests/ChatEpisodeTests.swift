@@ -797,6 +797,42 @@ final class ChatEpisodeTests: XCTestCase {
         }
     }
 
+    func testActiveMillionTokenConversationSurvivesNormalLimitButPressureStillSeals() async throws {
+        try await withFixture(contextWindow: 1_000_000) { f in
+            let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: f.defaults),
+                                   sharedSettings: f.settings, autoGenerateResponses: false)
+            vm.conversationStore = f.conversationStore
+            vm.reloadFromStore()
+            let id = try XCTUnwrap(vm.currentConversationId)
+            let key = id.toHexDashString()
+            let store = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: f.root)
+            let now: Int64 = 1_733_560_000_000
+            let history = [UIMessage.companion.user(prompt: "继续分析"),
+                           UIMessage.companion.assistant(prompt: String(repeating: "a", count: 520_000))]
+            let estimate = IOSContextCompactionCoordinator.estimatedTokensForRequest(history)
+            XCTAssertGreaterThan(estimate, 120_000)
+            store.recordMessageTimestamp(conversationId: key, messageId: history[1].id.toHexDashString(), timestampMillis: now)
+            XCTAssertNil(vm.sealActiveEpisodeIfNeeded(incomingMillis: now + 1_799_999, messages: history, episodeStore: store))
+            XCTAssertTrue(store.episodes(for: key).isEmpty)
+
+            @MainActor func reason(gap: Int64, trigger: Int?) -> ChatEpisodeSealReason? {
+                store.evaluateAutoSealReason(conversationId: key, existingMessages: history,
+                                             incomingMillis: now + gap, exemptFromTimeSplits: false,
+                                             tokenThreshold: 120_000, compactionTrigger: trigger)
+            }
+            XCTAssertNil(reason(gap: 60_000, trigger: 200_000))
+            XCTAssertEqual(reason(gap: 60_000, trigger: 160_000), .tokenThreshold)
+            XCTAssertEqual(reason(gap: 60_000, trigger: nil), .tokenThreshold)
+            XCTAssertEqual(reason(gap: 1_800_000, trigger: 850_000), .tokenThreshold)
+
+            let medium = [UIMessage.companion.user(prompt: String(repeating: "a", count: 120_000))]
+            XCTAssertGreaterThan(IOSContextCompactionCoordinator.estimatedTokensForRequest(medium), 24_000)
+            store.recordMessageTimestamp(conversationId: key, messageId: medium[0].id.toHexDashString(), timestampMillis: now)
+            XCTAssertNil(vm.sealActiveEpisodeIfNeeded(incomingMillis: now + 60_000, messages: medium, episodeStore: store))
+            XCTAssertNil(vm.sealActiveEpisodeIfNeeded(incomingMillis: now + 1_800_000, messages: medium, episodeStore: store))
+        }
+    }
+
     func testFortyTurnThresholdAndTokenThresholdAndDedicatedExecutionLinePolicies() async throws {
         try await withFixture { f in
             let vm = ChatViewModel(
@@ -831,7 +867,7 @@ final class ChatEpisodeTests: XCTestCase {
                 )
             )
 
-            // 40th turn completes -> MUST trigger `.turnThreshold` with "前文已归档" divider.
+            // A 40th turn alone cannot interrupt active discussion. The normal limit applies after a pause.
             let u40 = UIMessage.companion.user(prompt: "第 40 轮提问")
             let a40 = UIMessage.companion.assistant(prompt: "第 40 轮回答")
             msgs.append(contentsOf: [u40, a40])
@@ -839,10 +875,11 @@ final class ChatEpisodeTests: XCTestCase {
             _ = await f.conversationStore.saveCurrent(messages: msgs)
             episodeStore.recordMessageTimestamp(conversationId: convKey, messageId: a40.id.toHexDashString(), timestampMillis: baseMillis + 120_000)
 
+            XCTAssertNil(vm.sealActiveEpisodeIfNeeded(incomingMillis: baseMillis + 180_000, episodeStore: episodeStore))
             let sealed40 = try XCTUnwrap(
                 vm.sealActiveEpisodeIfNeeded(
                     trigger: .userSend,
-                    incomingMillis: baseMillis + 180_000,
+                    incomingMillis: baseMillis + 120_000 + 1_800_000,
                     episodeStore: episodeStore
                 )
             )
@@ -887,7 +924,7 @@ final class ChatEpisodeTests: XCTestCase {
             let dedicatedSealed = try XCTUnwrap(
                 vm.sealActiveEpisodeIfNeeded(
                     trigger: .userSend,
-                    incomingMillis: baseMillis + 86_520_000,
+                    incomingMillis: baseMillis + 86_460_000 + 1_800_000,
                     automationLines: autoLines,
                     episodeStore: episodeStore
                 )
@@ -919,7 +956,7 @@ final class ChatEpisodeTests: XCTestCase {
             let execSealed = try XCTUnwrap(
                 vm.sealActiveEpisodeIfNeeded(
                     trigger: .scheduledWake,
-                    incomingMillis: baseMillis + 60_000,
+                    incomingMillis: baseMillis + 1_800_000,
                     conversationId: execId,
                     messages: execMsgs,
                     isExecutionLine: true,
@@ -931,8 +968,8 @@ final class ChatEpisodeTests: XCTestCase {
             XCTAssertEqual(execSealed.distillationStatus, .skippedShort, "Execution line seals must skip distillation")
             XCTAssertEqual(execNotifications, 0, "Execution line seals must not emit proactive notification")
 
-            // Token threshold check: with 32k context window (threshold <= 24k, ~16.3k at 0.85 * 0.6),
-            // a 2-turn conversation with bulky text triggers `.tokenThreshold`.
+            // With a 32k context window even an active discussion can be under pressure.
+            // Bulky text must still trigger tokenThreshold.
             _ = await f.conversationStore.newConversation()
             let tokenId = try XCTUnwrap(f.conversationStore.currentConversation?.id)
             let tokenKey = tokenId.toHexDashString()
@@ -1284,7 +1321,7 @@ final class ChatEpisodeTests: XCTestCase {
         }
     }
 
-    private func withFixture(_ body: @MainActor (Fixture) async throws -> Void) async throws {
+    private func withFixture(contextWindow: Int32 = 32_000, _ body: @MainActor (Fixture) async throws -> Void) async throws {
         let originalMemories = IosMemoryFactory.shared.snapshotRecords()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ChatEpisodeTests-\(UUID().uuidString)")
         let suiteName = "ChatEpisodeTests-\(UUID().uuidString)"
@@ -1323,7 +1360,7 @@ final class ChatEpisodeTests: XCTestCase {
             outputModalities: [],
             abilities: [],
             tools: Set<BuiltInTools>(),
-            contextWindowTokens: KotlinInt(value: 32_000),
+            contextWindowTokens: KotlinInt(value: contextWindow),
             providerOverwrite: nil
         )
         let providerSetting = ProviderSetting.OpenAI(
