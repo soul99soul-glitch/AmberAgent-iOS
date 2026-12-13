@@ -778,6 +778,31 @@ final class ChatMessageProjectionTests: ChatMessageProjectionTestCase {
         )
 
         XCTAssertEqual(remembered, Set([assistantID]))
+
+        // A failure after a new trailing user message must not retroactively tag an older
+        // historical assistant message as `hasEverStreamed`.
+        let nextUser = UIMessage.companion.user(prompt: "下一轮问题")
+        let afterFailedTurn = NativeStaticTimelineRendererMemory.nextStreamedMessageIDs(
+            previous: [],
+            event: .generationFailed,
+            messages: [user, assistant, nextUser]
+        )
+        XCTAssertTrue(afterFailedTurn.isEmpty)
+
+        // When an opening ack and a follow-up tool message arrive before the first streaming
+        // frame renders, both assistant messages in the current turn are remembered while older
+        // history before `nextUser` stays untouched.
+        let ack = UIMessage.companion.assistant(prompt: "我去看一下。")
+        let toolRound = UIMessage.companion.assistant(prompt: "工具结果")
+        let ackID = ChatMessageProjector.messageId(for: ack)
+        let toolRoundID = ChatMessageProjector.messageId(for: toolRound)
+        let currentTurn = NativeStaticTimelineRendererMemory.nextStreamedMessageIDs(
+            previous: [],
+            event: .toolResultAppended,
+            messages: [user, assistant, nextUser, ack, toolRound]
+        )
+        XCTAssertEqual(currentTurn, Set([ackID, toolRoundID]))
+        XCTAssertFalse(currentTurn.contains(assistantID))
     }
 
     func testNativeTimelineKeepsLiveTailModelAcrossGenerationCompletion() throws {

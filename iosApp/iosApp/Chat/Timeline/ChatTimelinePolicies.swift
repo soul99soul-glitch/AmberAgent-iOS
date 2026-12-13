@@ -205,9 +205,17 @@ enum NativeStaticTimelineRendererMemory {
                     }
                 }
             }
-            if event.remembersStreamingRenderer,
-               let lastAssistant = messages.last(where: { $0.role == MessageRole.assistant }) {
-                retained.insert(ChatMessageProjector.messageId(for: lastAssistant))
+            if event.remembersStreamingRenderer {
+                let lastUserIndex = messages.lastIndex(where: {
+                    $0.role == MessageRole.user && !ChatMessageProjector.isSubAgentResult($0)
+                })
+                let turnStart = lastUserIndex.map { $0 + 1 } ?? 0
+                for index in turnStart ..< messages.count {
+                    let message = messages[index]
+                    if message.role == MessageRole.assistant {
+                        retained.insert(ChatMessageProjector.messageId(for: message))
+                    }
+                }
             }
             return retained
         }

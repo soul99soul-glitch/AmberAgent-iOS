@@ -569,8 +569,84 @@ private struct MessageBubbleStatefulContent: View {
     @State private var taskStepCache = ChatTaskToolStepCache()
     @State private var outerLayoutTracker = MessageBubbleOuterLayoutTracker()
     @State private var resultCardLayoutRevision: UInt64 = 0
+    /// Latched at first mount so an already-rendered historical bubble (`hasEverStreamed == false`)
+    /// never plays a deferred fade-in if a later turn/persistence event adds it to `streamedMessageIDs`.
+    @State private var allowsDeferredStreamedEntrance: Bool
     @Environment(\.chatTimelineGrowth) private var timelineGrowth
     @AccessibilityFocusState private var focusedGeneratedImageToolCallID: String?
+
+    init(
+        message: UIMessage,
+        displayTexts: [Int: String],
+        mailboxSender: String?,
+        mailboxPixelNickname: String?,
+        voiceCallCard: VoiceCallSummaryCardModel?,
+        crossDeviceCard: CrossDeviceCard?,
+        contentIdentity: ChatMessageContentIdentity,
+        messageIndex: Int,
+        isAssistantContinuation: Bool,
+        variantInfo: IOSConversationStore.VariantInfo?,
+        displaySetting: DisplaySetting?,
+        generativeUiSetting: GenerativeUiSetting?,
+        displaySignature: Int,
+        generativeSignature: Int,
+        isGenerating: Bool,
+        isChatGenerationActive: Bool,
+        isLastMessage: Bool,
+        hasEverStreamed: Bool,
+        liveMarkdownRenderingEnabled: Bool,
+        frozenMarkdownSnapshot: String?,
+        reasoningLevelLabel: String?,
+        imageAccessibilityFocusToolCallID: String?,
+        phoneToolGroup: ChatPhoneToolGroupSummary?,
+        assistantTurn: ChatAssistantTurnRole?,
+        automationScreenshotGroup: ChatAutomationScreenshotBatchSummary?,
+        workspaceStore: IOSWorkspaceStore,
+        reduceMotion: Bool,
+        locale: Locale,
+        messageEditingAllowed: Bool,
+        completionFeedback: ChatCompletionFeedback?,
+        hasArtifactPinAction: Bool,
+        chatMessageAnchorHighlighted: Bool,
+        appLanguage: String,
+        actions: MessageBubbleActionBox
+    ) {
+        self.message = message
+        self.displayTexts = displayTexts
+        self.mailboxSender = mailboxSender
+        self.mailboxPixelNickname = mailboxPixelNickname
+        self.voiceCallCard = voiceCallCard
+        self.crossDeviceCard = crossDeviceCard
+        self.contentIdentity = contentIdentity
+        self.messageIndex = messageIndex
+        self.isAssistantContinuation = isAssistantContinuation
+        self.variantInfo = variantInfo
+        self.displaySetting = displaySetting
+        self.generativeUiSetting = generativeUiSetting
+        self.displaySignature = displaySignature
+        self.generativeSignature = generativeSignature
+        self.isGenerating = isGenerating
+        self.isChatGenerationActive = isChatGenerationActive
+        self.isLastMessage = isLastMessage
+        self.hasEverStreamed = hasEverStreamed
+        self.liveMarkdownRenderingEnabled = liveMarkdownRenderingEnabled
+        self.frozenMarkdownSnapshot = frozenMarkdownSnapshot
+        self.reasoningLevelLabel = reasoningLevelLabel
+        self.imageAccessibilityFocusToolCallID = imageAccessibilityFocusToolCallID
+        self.phoneToolGroup = phoneToolGroup
+        self.assistantTurn = assistantTurn
+        self.automationScreenshotGroup = automationScreenshotGroup
+        self.workspaceStore = workspaceStore
+        self.reduceMotion = reduceMotion
+        self.locale = locale
+        self.messageEditingAllowed = messageEditingAllowed
+        self.completionFeedback = completionFeedback
+        self.hasArtifactPinAction = hasArtifactPinAction
+        self.chatMessageAnchorHighlighted = chatMessageAnchorHighlighted
+        self.appLanguage = appLanguage
+        self.actions = actions
+        _allowsDeferredStreamedEntrance = State(initialValue: hasEverStreamed)
+    }
 
     private var cachedParts: [UIMessagePart] { contentIdentity.cachedParts }
 
@@ -602,10 +678,10 @@ private struct MessageBubbleStatefulContent: View {
     private func streamingBoundarySignature(
         text: String,
         partIndex: Int,
+        isLiveStreaming: Bool,
         nonEmptyTextPartCount: Int,
         isSourceMessageComplete: Bool
     ) -> ChatStreamingGraphContentSignature {
-        let isLiveStreaming = isGenerating && isLastMessage
         let isSegmented = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
         let textToken: ChatStreamingGraphContentSignature.TextToken = (isSegmented && isLiveStreaming && liveMarkdownRenderingEnabled)
             ? .segmentedCommittedUTF16(ChatSegmentedMarkdownCommitPolicy.committedUTF16Count(in: text, isStreaming: true))
@@ -623,6 +699,20 @@ private struct MessageBubbleStatefulContent: View {
             textToken: textToken,
             frozenMarkdownSnapshot: nonEmptyTextPartCount == 1 ? frozenMarkdownSnapshot : nil
         )
+    }
+
+    private func hasFollowingPart(after partIndex: Int) -> Bool {
+        let nextIndex = partIndex + 1
+        guard nextIndex < cachedParts.count else { return false }
+        return cachedParts[nextIndex...].contains { part in
+            if let text = part as? UIMessagePart.Text {
+                return !text.text.isEmpty
+            }
+            if let reasoning = part as? UIMessagePart.Reasoning {
+                return Self.shouldRenderReasoningCard(reasoning)
+            }
+            return true
+        }
     }
 
     private var hasNonTextVisibleAssistantParts: Bool {
@@ -791,8 +881,19 @@ private struct MessageBubbleStatefulContent: View {
                 .chatUserSendEntrance(key: (mailboxSender == nil && crossDeviceSource == nil) ? "local-user:\(messageHexID)" : nil)
             } else {
                 let isSegmented = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
+                let headerEntranceKey = "\(messageHexID):segmented-header"
+                let needsDeferredSegmentedHeaderEntrance = isSegmented
+                    && allowsDeferredStreamedEntrance
+                    && hasEverStreamed
+                    && frozenMarkdownSnapshot == nil
+                    && !ChatLiveEntranceRegistry.hasRevealed(headerEntranceKey)
                 let animateSegmentedHeader = isSegmented
-                    && (isLiveStream || (isLastMessage && ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageHexID)))
+                    && (isLiveStream
+                        || (isLastMessage && ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageHexID))
+                        || needsDeferredSegmentedHeaderEntrance)
+                let headerReady = !needsDeferredSegmentedHeaderEntrance
+                    || !hasVisibleAssistantText
+                    || ChatSegmentedBubbleReadiness.shared.isReady(messageID: messageHexID)
                 let headerPresentation = MessageBubbleView.assistantHeaderPresentation(
                     isAssistantContinuation: isAssistantContinuation,
                     hasMultipleVariants: variantInfo?.hasMultipleVariants == true,
@@ -809,8 +910,9 @@ private struct MessageBubbleStatefulContent: View {
                             }
                         }
                         .modifier(ChatSegmentedHeaderEntranceModifier(
-                            key: "\(messageHexID):segmented-header",
-                            enabled: animateSegmentedHeader
+                            key: headerEntranceKey,
+                            enabled: animateSegmentedHeader,
+                            ready: headerReady
                         ))
                     }
                     if !awaitingSegmentedFirstBlock, headerPresentation.showsVariantSwitcher {
@@ -1142,26 +1244,28 @@ private struct MessageBubbleStatefulContent: View {
         messageHexID: String,
         isSourceComplete: Bool
     ) -> some View {
+        let isTextPartStreaming = isGenerating && isLastMessage && !hasFollowingPart(after: partIndex)
         ChatStreamingGraphBoundary(
-            isStreaming: isGenerating && isLastMessage,
+            isStreaming: isTextPartStreaming,
             messageID: messageHexID,
             contentSignature: streamingBoundarySignature(
                 text: sanitizedText,
                 partIndex: partIndex,
+                isLiveStreaming: isTextPartStreaming,
                 nonEmptyTextPartCount: nonEmptyTextPartCount,
                 isSourceMessageComplete: isSourceComplete
             )
         ) {
             ChatStreamingRevealPacer(
                 text: sanitizedText,
-                isStreaming: isGenerating && isLastMessage,
+                isStreaming: isTextPartStreaming,
                 reduceMotion: reduceMotion,
                 liveRenderingEnabled: liveMarkdownRenderingEnabled,
                 completionFeedback: completionFeedback,
                 messageID: messageHexID,
                 textPartIndex: partIndex
             ) { revealedText, isPacingReveal in
-                let isActivelyStreaming = (isGenerating && isLastMessage) || isPacingReveal
+                let isActivelyStreaming = isTextPartStreaming || isPacingReveal
                 let isSegmented = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
                 let sourceIsStreaming = isGenerating && isLastMessage
                 let displayText = isSegmented
@@ -1188,7 +1292,18 @@ private struct MessageBubbleStatefulContent: View {
                         let entranceKey = isSegmented
                             ? "\(message.id):text:\(partIndex):segmented-card:\(bubbleIndex)"
                             : "\(message.id):text:\(partIndex):bubble:\(bubbleIndex)"
-                        let entranceLive = isSegmented ? animatesSegmentedCardEntrance : animatesLiveBubbleEntrance
+                        let alternateEntranceKey = isSegmented
+                            ? "\(message.id):text:\(partIndex):bubble:\(bubbleIndex)"
+                            : "\(message.id):text:\(partIndex):segmented-card:\(bubbleIndex)"
+                        let hasRevealedBubble = ChatLiveEntranceRegistry.hasRevealed(entranceKey)
+                            || ChatLiveEntranceRegistry.hasRevealed(alternateEntranceKey)
+                        let needsDeferredStreamedEntrance = allowsDeferredStreamedEntrance
+                            && hasEverStreamed
+                            && frozenMarkdownSnapshot == nil
+                            && !hasRevealedBubble
+                        let entranceLive = (isSegmented ? animatesSegmentedCardEntrance : animatesLiveBubbleEntrance)
+                            || needsDeferredStreamedEntrance
+                        let ownsInitialTextFade = !isSegmented && entranceLive
                         // The inner Markdown can still be empty after a preceding bubble is ready.
                         // Observe each card's content, before ChatAssistantText adds its padding.
                         let waitsForContent = entranceLive && !ChatLiveEntranceRegistry.hasRevealed(entranceKey)
@@ -1231,7 +1346,7 @@ private struct MessageBubbleStatefulContent: View {
                             isLive: entranceLive,
                             ready: !waitsForContent
                         )
-                        .environment(\.chatBubbleOwnsInitialTextFade, animatesLiveBubbleEntrance)
+                        .environment(\.chatBubbleOwnsInitialTextFade, ownsInitialTextFade)
                         .environment(\.chatSegmentedCardEntranceKey, entranceLive ? entranceKey : nil)
                         .transformEnvironment(\.chatStreamingTailCoordinator) { coordinator in
                             if usesMultiBubbleLayout {
@@ -1872,9 +1987,10 @@ private enum WorkspaceSaveAlert: Identifiable {
 private struct ChatSegmentedHeaderEntranceModifier: ViewModifier {
     let key: String
     let enabled: Bool
+    var ready: Bool = true
 
     func body(content: Content) -> some View {
-        content.chatLiveEntrance(key: key, isLive: enabled)
+        content.chatLiveEntrance(key: key, isLive: enabled, ready: ready)
     }
 }
 

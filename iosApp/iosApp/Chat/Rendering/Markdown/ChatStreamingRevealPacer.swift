@@ -592,7 +592,7 @@ struct ChatStreamingRevealPacer<Content: View>: View {
         let heightTransitionActive: Bool
         let localPendingReveal: Bool
         if activeSegmented {
-            let committedUTF16 = liveRenderingEnabled
+            let committedUTF16 = (!isStreaming || liveRenderingEnabled)
                 ? pacerBox.committedSegmentedUTF16Count(for: targetText, isStreaming: isStreaming)
                 : min(pacerBox.currentUTF16Count, targetText.utf16.count)
             displayedText = ChatStreamingRevealTiming.slicedPrefix(of: targetText, utf16Count: committedUTF16)
@@ -818,7 +818,7 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                 return
             }
             setSegmentedPacingActive(true)
-            let committed = liveRenderingEnabled
+            let committed = (!isStreaming || liveRenderingEnabled)
                 ? pacerBox.committedSegmentedUTF16Count(for: text, isStreaming: isStreaming)
                 : min(pacerBox.currentUTF16Count, text.utf16.count)
             if revealedUTF16Count != committed {

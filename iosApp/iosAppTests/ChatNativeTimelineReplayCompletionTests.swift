@@ -76,6 +76,117 @@ final class ChatNativeTimelineReplayCompletionTests: ChatNativeTimelineReplayTes
         }
     }
 
+    func testIntermediateOpeningAckBubbleClaimsOneShotEntranceAcrossToolHandoffAndHistoryDoesNot() {
+        let defaults = UserDefaults.standard
+        let preference = IOSDisplayPreferenceKeys.replyDeliveryMode
+        let previous = defaults.object(forKey: preference)
+        ChatLiveEntranceRegistry.resetForTesting()
+        ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+        defer {
+            ChatLiveEntranceRegistry.resetForTesting()
+            ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+            if let previous {
+                defaults.set(previous, forKey: preference)
+            } else {
+                defaults.removeObject(forKey: preference)
+            }
+            IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        }
+
+        for mode in IOSChatReplyDeliveryMode.allCases {
+            ChatLiveEntranceRegistry.resetForTesting()
+            ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+            defaults.set(mode.rawValue, forKey: preference)
+            IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+
+            let fixture = makeFixture(exclusiveWindow: true)
+            defer { fixture.tearDown() }
+
+            // 1. Load conversation with existing history: historical assistant must NOT claim entrance.
+            let historyUser = makeUserMessage("历史问题-\(mode.rawValue)")
+            let historyAssistant = makeAssistantMessage(text: "历史回答正文。", finished: true)
+            let historyKey = mode == .segmentedBlocks
+                ? "\(historyAssistant.id):text:0:segmented-card:0"
+                : "\(historyAssistant.id):text:0:bubble:0"
+            fixture.model.messages = [historyUser, historyAssistant]
+            fixture.model.isGenerationActive = false
+            fixture.model.send(.initialLoad)
+            XCTAssertTrue(pumpUntil(timeout: 3) { fixture.model.latestViewport.isAtBottom })
+            XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(historyKey), "\(mode.rawValue): 历史消息不得触发入场动效")
+
+            // 2. User sends command; Agent streams a short opening ack without split marker,
+            // then immediately moves to tool/next assistant message so the ack loses `isLastMessage`.
+            let commandUser = makeUserMessage("帮我查一下明天天气")
+            let ackID = KotlinUuid.companion.random()
+            let ackMessage = makeAssistantMessage(id: ackID, text: "我去看一下。", finished: false)
+            let ackKey = mode == .segmentedBlocks
+                ? "\(ackID):text:0:segmented-card:0"
+                : "\(ackID):text:0:bubble:0"
+            let ackHeaderKey = "\(ackID.toHexDashString()):segmented-header"
+
+            fixture.model.isGenerationActive = true
+            fixture.model.messages = [historyUser, historyAssistant, commandUser]
+            fixture.model.send(.userAppend)
+
+            fixture.model.messages = [historyUser, historyAssistant, commandUser, ackMessage]
+            fixture.model.send(.streamDelta)
+            if mode == .segmentedBlocks {
+                XCTAssertTrue(pumpUntil(timeout: 2) {
+                    ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: ackID.toHexDashString())
+                })
+                XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(ackKey))
+            }
+
+            let followUpID = KotlinUuid.companion.random()
+            let followUpToolMsg = UIMessage(
+                id: followUpID,
+                role: MessageRole.assistant,
+                parts: [UIMessagePart.Tool(
+                    toolCallId: "weather-\(mode.rawValue)",
+                    toolName: "search_web",
+                    input: "{}",
+                    output: [],
+                    approvalState: ToolApprovalState.Auto.shared,
+                    streamIndex: nil,
+                    metadata: nil
+                )],
+                annotations: [],
+                createdAt: chatNowLocalDateTime(),
+                finishedAt: nil,
+                modelId: nil,
+                usage: nil,
+                translation: nil
+            )
+            fixture.model.messages = [
+                historyUser,
+                historyAssistant,
+                commandUser,
+                makeAssistantMessage(id: ackID, text: "我去看一下。", finished: true),
+                followUpToolMsg
+            ]
+            fixture.model.send(.toolResultAppended)
+
+            XCTAssertTrue(pumpUntil(timeout: 3) {
+                ChatLiveEntranceRegistry.hasRevealed(ackKey)
+                    && (mode != .segmentedBlocks || ChatLiveEntranceRegistry.hasRevealed(ackHeaderKey))
+            }, "\(mode.rawValue): 开场白在调工具失去 isLastMessage 后首次呈现必须触发一次性淡入")
+            XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(historyKey), "\(mode.rawValue): 历史消息始终不得触发淡入")
+            XCTAssertFalse(ChatLiveEntranceRegistry.claim(ackKey), "\(mode.rawValue): 开场白不得重复认领淡入")
+
+            // 3. Switching to another conversation with loaded history must not trigger entrance either.
+            let switchedUser = makeUserMessage("切换会话问题")
+            let switchedAssistant = makeAssistantMessage(text: "切换会话里的历史回复。", finished: true)
+            let switchedKey = mode == .segmentedBlocks
+                ? "\(switchedAssistant.id):text:0:segmented-card:0"
+                : "\(switchedAssistant.id):text:0:bubble:0"
+            fixture.model.isGenerationActive = false
+            fixture.model.messages = [switchedUser, switchedAssistant]
+            fixture.model.send(.conversationSwitch)
+            XCTAssertTrue(pumpUntil(timeout: 3) { fixture.model.latestViewport.isAtBottom })
+            XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(switchedKey), "\(mode.rawValue): 切会话加载的历史消息不得触发淡入")
+        }
+    }
+
     func testNativeTimelineSuccessfulCompletionHonorsPreferenceAndDoesNotReplay() {
         let defaults = UserDefaults.standard
         let key = IOSDisplayPreferenceKeys.completionHaptic

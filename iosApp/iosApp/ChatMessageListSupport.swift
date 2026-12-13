@@ -321,7 +321,7 @@ private struct ChatActiveLiveEntranceModifier: ViewModifier {
                     armedLive = true
                 }
                 triggerIfReady()
-                if phase == .pending && armedLive && !isLive && !ready {
+                if phase == .pending && armedLive && !ready {
                     armPendingReadinessSafetyTimeoutIfNeeded()
                 }
             }
@@ -335,8 +335,10 @@ private struct ChatActiveLiveEntranceModifier: ViewModifier {
                 if live {
                     if phase == .pending {
                         armedLive = true
-                        cancelSafetyTimeout()
                         triggerIfReady()
+                        if phase == .pending && !ready {
+                            armPendingReadinessSafetyTimeoutIfNeeded()
+                        }
                     }
                 } else if phase == .pending {
                     if ready {

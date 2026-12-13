@@ -879,6 +879,311 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         XCTAssertTrue(self.paragraphText(in: host.view).contains("已完成"))
     }
 
+    func testSegmentedOpeningAckLosingIsLastMessageStillTriggersOneShotEntranceAndNeverReplays() async throws {
+        let defaults = UserDefaults.standard
+        let key = IOSDisplayPreferenceKeys.replyDeliveryMode
+        let previous = defaults.object(forKey: key)
+        defaults.set(IOSChatReplyDeliveryMode.segmentedBlocks.rawValue, forKey: key)
+        IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+        ChatSegmentedBubbleReadiness.prewarmGateForTesting = nil
+        ChatLiveEntranceRegistry.resetForTesting()
+        defer {
+            ChatSegmentedBubbleReadiness.prewarmGateForTesting = nil
+            ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+            ChatLiveEntranceRegistry.resetForTesting()
+            if let previous {
+                defaults.set(previous, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+            IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        }
+
+        final class AckBubbleState: ObservableObject {
+            @Published var message: UIMessage
+            @Published var isGenerating: Bool
+            @Published var isLastMessage: Bool
+            @Published var hasEverStreamed: Bool
+            @Published var liveMarkdownRenderingEnabled: Bool
+
+            init(
+                message: UIMessage,
+                isGenerating: Bool,
+                isLastMessage: Bool,
+                hasEverStreamed: Bool,
+                liveMarkdownRenderingEnabled: Bool
+            ) {
+                self.message = message
+                self.isGenerating = isGenerating
+                self.isLastMessage = isLastMessage
+                self.hasEverStreamed = hasEverStreamed
+                self.liveMarkdownRenderingEnabled = liveMarkdownRenderingEnabled
+            }
+        }
+
+        struct AckBubbleHarness: View {
+            @ObservedObject var state: AckBubbleState
+            let growth = ChatTimelineGrowth()
+            var body: some View {
+                MessageBubbleView(
+                    message: state.message,
+                    isGenerating: state.isGenerating,
+                    isChatGenerationActive: true,
+                    isLastMessage: state.isLastMessage,
+                    hasEverStreamed: state.hasEverStreamed,
+                    liveMarkdownRenderingEnabled: state.liveMarkdownRenderingEnabled
+                )
+                .frame(width: 345, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(\.chatTimelineGrowth, growth)
+                .environment(\.scenePhase, .active)
+                .id(state.message.id.toHexDashString())
+            }
+        }
+
+        let ackID = KotlinUuid.companion.random()
+        let ackHexID = ackID.toHexDashString()
+        let ackMessage = UIMessage(
+            id: ackID,
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: "我去看一下。", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let state = AckBubbleState(
+            message: ackMessage,
+            isGenerating: true,
+            isLastMessage: true,
+            hasEverStreamed: true,
+            liveMarkdownRenderingEnabled: true
+        )
+        let host = UIHostingController(rootView: AckBubbleHarness(state: state))
+        host.safeAreaRegions = []
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        // 1. Streaming single-sentence opening ack without split marker stays uncommitted.
+        try await waitUntil(host: host) {
+            ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: ackHexID)
+        }
+        let headerKey = "\(ackHexID):segmented-header"
+        let cardKey = "\(ackID):text:0:segmented-card:0"
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(cardKey))
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(headerKey))
+        XCTAssertEqual(host.sizeThatFits(in: CGSize(width: 345, height: 800)).height, 0, accuracy: 0.5)
+
+        // 2. Next tool/assistant message pushes this opening ack off the tail (`isLastMessage = false`,
+        // `isGenerating = false`, `liveMarkdownRenderingEnabled = false`). It must still play one-shot entrance.
+        state.isGenerating = false
+        state.isLastMessage = false
+        state.liveMarkdownRenderingEnabled = false
+        try await waitUntil(host: host) {
+            ChatLiveEntranceRegistry.hasRevealed(cardKey)
+                && ChatLiveEntranceRegistry.hasRevealed(headerKey)
+                && host.sizeThatFits(in: CGSize(width: 345, height: 800)).height > 24
+        }
+        XCTAssertFalse(ChatLiveEntranceRegistry.claim(cardKey), "开场白气泡已播过一次入场，不能再次被认领重播")
+        XCTAssertFalse(ChatLiveEntranceRegistry.claim(headerKey), "开场白标题已播过一次入场，不能再次被认领重播")
+
+        // 3. Same-message tool part appended after opening ack text also flushes and claims entrance immediately.
+        let sameMsgID = KotlinUuid.companion.random()
+        let sameMsgHexID = sameMsgID.toHexDashString()
+        let sameMsgCardKey = "\(sameMsgID):text:0:segmented-card:0"
+        state.message = UIMessage(
+            id: sameMsgID,
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: "我先帮你查一下。", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        state.isGenerating = true
+        state.isLastMessage = true
+        state.hasEverStreamed = true
+        state.liveMarkdownRenderingEnabled = true
+        try await waitUntil(host: host) {
+            ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: sameMsgHexID)
+        }
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(sameMsgCardKey))
+        state.message = UIMessage(
+            id: sameMsgID,
+            role: MessageRole.assistant,
+            parts: [
+                UIMessagePart.Text(text: "我先帮你查一下。", metadata: nil),
+                UIMessagePart.Tool(
+                    toolCallId: "tc-ack-1",
+                    toolName: "search_web",
+                    input: "{}",
+                    output: [],
+                    approvalState: ToolApprovalState.Auto.shared,
+                    streamIndex: nil,
+                    metadata: nil
+                )
+            ],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        try await waitUntil(host: host) {
+            ChatLiveEntranceRegistry.hasRevealed(sameMsgCardKey)
+                && ChatSegmentedBubbleReadiness.shared.isReady(messageID: sameMsgHexID)
+        }
+
+        // 4. Historical message (`hasEverStreamed = false`) must never trigger entrance.
+        let historyID = KotlinUuid.companion.random()
+        let historyHexID = historyID.toHexDashString()
+        let historyCardKey = "\(historyID):text:0:segmented-card:0"
+        let historyHeaderKey = "\(historyHexID):segmented-header"
+        state.message = UIMessage(
+            id: historyID,
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: "这是一条历史消息。", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        state.isGenerating = false
+        state.isLastMessage = false
+        state.hasEverStreamed = false
+        state.liveMarkdownRenderingEnabled = true
+        try await waitUntil(host: host) {
+            host.sizeThatFits(in: CGSize(width: 345, height: 800)).height > 24
+        }
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(historyCardKey), "历史消息绝不能触发淡入动画")
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(historyHeaderKey), "历史消息标题绝不能触发淡入动画")
+    }
+
+    func testLiveStreamingFastOpeningAckMountedAfterLosingIsLastMessageTriggersOneShotEntranceWithoutHistoryReplay() async throws {
+        let defaults = UserDefaults.standard
+        let key = IOSDisplayPreferenceKeys.replyDeliveryMode
+        let previous = defaults.object(forKey: key)
+        defaults.set(IOSChatReplyDeliveryMode.liveStreaming.rawValue, forKey: key)
+        IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+        ChatLiveEntranceRegistry.resetForTesting()
+        defer {
+            ChatSegmentedBubbleReadiness.shared.resetAllForTesting()
+            ChatLiveEntranceRegistry.resetForTesting()
+            if let previous {
+                defaults.set(previous, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+            IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        }
+
+        let ackID = KotlinUuid.companion.random()
+        let ackBubbleKey = "\(ackID):text:0:bubble:0"
+        let ackSegmentedKey = "\(ackID):text:0:segmented-card:0"
+        let ackMsg = UIMessage(
+            id: ackID,
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: "好的，我马上去看一下。", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+
+        let historyID = KotlinUuid.companion.random()
+        let historyBubbleKey = "\(historyID):text:0:bubble:0"
+        let historyMsg = UIMessage(
+            id: historyID,
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: "之前的历史回复。", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+
+        let host = UIHostingController(rootView: VStack(alignment: .leading, spacing: 12) {
+            MessageBubbleView(
+                message: historyMsg,
+                isGenerating: false,
+                isChatGenerationActive: true,
+                isLastMessage: false,
+                hasEverStreamed: false,
+                liveMarkdownRenderingEnabled: true
+            )
+            MessageBubbleView(
+                message: ackMsg,
+                isGenerating: false,
+                isChatGenerationActive: true,
+                isLastMessage: false,
+                hasEverStreamed: true,
+                liveMarkdownRenderingEnabled: false
+            )
+        }
+        .frame(width: 345, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .environment(\.scenePhase, .active))
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        try await waitUntil(host: host) {
+            ChatLiveEntranceRegistry.hasRevealed(ackBubbleKey)
+        }
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(historyBubbleKey), "非分段模式历史消息不得触发淡入")
+        XCTAssertFalse(ChatLiveEntranceRegistry.claim(ackBubbleKey), "非分段模式开场白气泡只应播一次淡入")
+
+        // Switching delivery mode mid-session and remounting must not replay an already-revealed bubble.
+        defaults.set(IOSChatReplyDeliveryMode.segmentedBlocks.rawValue, forKey: key)
+        IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+        let remountHost = UIHostingController(rootView: VStack(alignment: .leading, spacing: 12) {
+            MessageBubbleView(
+                message: ackMsg,
+                isGenerating: false,
+                isChatGenerationActive: false,
+                isLastMessage: false,
+                hasEverStreamed: true,
+                liveMarkdownRenderingEnabled: false
+            )
+            .id("remount-\(ackID.toHexDashString())")
+        }
+        .frame(width: 345, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .environment(\.scenePhase, .active))
+        window.rootViewController = remountHost
+        try await waitUntil(host: remountHost) {
+            remountHost.sizeThatFits(in: CGSize(width: 345, height: 800)).height > 24
+        }
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(ackSegmentedKey), "已展示过的气泡在切呈现模式重建时不得重播淡入")
+    }
+
     func testAmberMarkdownAstCacheSharesParseWithMediaParserAndSupportsBackgroundPrewarm() async {
         AmberMarkdownAstCache.shared.resetForTesting()
         defer { AmberMarkdownAstCache.shared.resetForTesting() }
