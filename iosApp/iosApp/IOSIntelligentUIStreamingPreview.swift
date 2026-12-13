@@ -54,7 +54,7 @@ struct IOSIntelligentUIStreamingPreviewScanner {
     private var checkpoint: [UInt16] = []
     private var fence = FenceLine()
     private var ordinaryFence: (character: UInt16, count: Int)?
-    private var taskFenceCount: Int?
+    private var taskFence: (character: UInt16, count: Int)?
     private var payloadStart: Int?
     private var frames: [Frame] = []
     private var stringStart: Int?
@@ -87,7 +87,7 @@ struct IOSIntelligentUIStreamingPreviewScanner {
         let units = Self.units(in: string, range: NSRange(location: processedCount, length: count - processedCount))
         for (index, unit) in units.enumerated() {
             let offset = processedCount + index
-            if taskFenceCount != nil { consumeJSON(unit, at: offset, in: string) }
+            if taskFence != nil { consumeJSON(unit, at: offset, in: string) }
             if unit == 10 {
                 finishLine(nextLine: offset + 1)
                 fence = FenceLine()
@@ -103,9 +103,9 @@ struct IOSIntelligentUIStreamingPreviewScanner {
 
     private mutating func finishLine(nextLine: Int) {
         guard let marker = fence.marker else { return }
-        if let taskFenceCount {
-            if marker.character == 96 && marker.count >= taskFenceCount && marker.info == .empty {
-                self.taskFenceCount = nil
+        if let taskFence {
+            if marker.character == taskFence.character && marker.count >= taskFence.count && marker.info == .empty {
+                self.taskFence = nil
                 payloadStart = nil
                 preview = nil
                 changed = false
@@ -116,8 +116,8 @@ struct IOSIntelligentUIStreamingPreviewScanner {
             if marker.character == ordinaryFence.character && marker.count >= ordinaryFence.count && marker.info == .empty {
                 self.ordinaryFence = nil
             }
-        } else if marker.character == 96 && marker.info == .taskUI {
-            taskFenceCount = marker.count
+        } else if marker.info == .taskUI {
+            taskFence = (marker.character, marker.count)
             payloadStart = nextLine
             frames = []
             stringStart = nil

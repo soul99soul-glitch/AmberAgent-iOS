@@ -18,14 +18,14 @@ private final class DesktopSegmentedCommitBox {
         partIndex: Int,
         isStreaming: Bool,
         flushTextImmediately: Bool = false
-    ) -> String {
+    ) -> (text: String, hasOpenLegacyWidget: Bool) {
         if self.messageID != messageID {
             self.messageID = messageID
             committedByPart.removeAll(keepingCapacity: true)
         }
         guard isStreaming else {
             committedByPart.removeValue(forKey: partIndex)
-            return segment
+            return (GenUISegmentedFenceFilter.displayText(segment, streaming: false), false)
         }
         var previousCount = 0
         if let entry = committedByPart[partIndex],
@@ -41,7 +41,10 @@ private final class DesktopSegmentedCommitBox {
         )
         let prefix = DesktopSegmentedMarkdownCommitPolicy.slicedPrefix(of: segment, utf16Count: decision.committedUTF16Count)
         committedByPart[partIndex] = (prefix.utf16.count, prefix)
-        return prefix
+        return (
+            GenUISegmentedFenceFilter.displayText(prefix, streaming: true),
+            decision.activeGenUIFence?.streamsInlinePreview == true
+        )
     }
 }
 
@@ -1004,8 +1007,8 @@ private struct DesktopMessageRow: View, Equatable {
         blockIndex: Int,
         totalBlockCount: Int,
         textPartIndex: Int
-    ) -> String {
-        guard isSegmentedMode else { return segment }
+    ) -> (text: String, hasOpenLegacyWidget: Bool) {
+        guard isSegmentedMode else { return (segment, false) }
         let flushImmediately = DesktopSegmentedMarkdownCommitPolicy.shouldFlushTextBlockImmediately(
             isMessageStreaming: message.state == .streaming,
             blockIndex: blockIndex,
@@ -1035,7 +1038,7 @@ private struct DesktopMessageRow: View, Equatable {
                     totalBlockCount: blocks.count,
                     textPartIndex: partIndex
                 )
-                if !committed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !committed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return true
                 }
                 partIndex += 1
@@ -1344,17 +1347,18 @@ private struct DesktopMessageRow: View, Equatable {
             let isTrailingBlock = blockIndex + 1 >= totalBlockCount && !hasActiveToolCall
             let bubbles = message.role == .assistant
                 ? splitExplicitAssistantBubbles(
-                    text: displayedSegment,
+                    text: displayedSegment.text,
                     stripIncompleteStreamingTail: message.state == .streaming && isTrailingBlock
                 )
-                : [displayedSegment]
+                : [displayedSegment.text]
             if !bubbles.isEmpty {
                 let verticalPadding: CGFloat = bubbles.count > 1 ? 12 : 13
                 VStack(alignment: .leading, spacing: 9) {
                     ForEach(Array(bubbles.enumerated()), id: \.offset) { bubbleIndex, bubbleText in
                         assistantTextBubble(
                             bubbleText,
-                            streaming: message.state == .streaming && isTrailingBlock && bubbleIndex == bubbles.count - 1,
+                            streaming: message.state == .streaming && (isTrailingBlock || displayedSegment.hasOpenLegacyWidget)
+                                && bubbleIndex == bubbles.count - 1,
                             segmentedEntrance: isSegmentedEntranceActive,
                             textPartIndex: textPartIndex,
                             verticalPadding: verticalPadding

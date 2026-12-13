@@ -181,7 +181,6 @@ struct IOSGenerativeWidgetPayloadDetector {
 }
 
 enum IOSGenerativeWidgetParser {
-    private static let markers: Set<String> = ["show-widget", "widget", "generative-ui"]
     private static let renderableTagPattern = #"<\s*(?:svg|div|section|article|table|ul|ol|p|figure|main|aside|header|footer)\b"#
     /// G6: 占位判定改为结构化——widget_code 去标签后可见文本不足阈值即视为占位，
     /// 不再做 "placeholder"/"replace me"/"todo" 子串匹配（那些词可能是真实内容）。
@@ -213,7 +212,9 @@ enum IOSGenerativeWidgetParser {
     private static let incompleteFullHTMLMessage = "可视化预览没有生成完整，已隐藏未完成的 HTML 内容。请重新生成或缩短内容。"
 
     /// mayContainWidgetPayload 与增量探测器共享的 needle 表(全 ASCII,大小写不敏感)。
-    static let payloadMarkerNeedles = ["```show-widget", "```widget", "```generative-ui"]
+    static let payloadMarkerNeedles = ["```", "~~~"].flatMap { fence in
+        ["show-widget", "widget", "generative-ui", " ", "\t"].map { fence + $0 }
+    }
     static let payloadHtmlNeedles = [
         "<!doctype html",
         "<html",
@@ -254,7 +255,7 @@ enum IOSGenerativeWidgetParser {
         var foundWidgetMarker = false
 
         while cursor < content.endIndex {
-            guard let marker = findMarker(in: content, from: cursor) else { break }
+            guard let marker = findMarker(in: content, from: cursor, streaming: streaming) else { break }
             foundWidgetMarker = true
             appendTextSegment(&segments, String(content[cursor..<marker.range.lowerBound]), idSeed: "text-\(content.distance(from: content.startIndex, to: cursor))")
 
@@ -276,9 +277,9 @@ enum IOSGenerativeWidgetParser {
                 let jsonText = String(content[jsonRange])
                 if let widget = parseWidgetJson(jsonText, idSeed: "widget-\(content.distance(from: content.startIndex, to: jsonStart))", renderer: renderer) {
                     segments.append(.widget(widget))
-                    cursor = skipTrailingFence(in: content, from: jsonRange.upperBound)
+                    cursor = skipTrailingFence(in: content, from: jsonRange.upperBound, opening: marker.opening)
                 } else {
-                    let fallbackEnd = skipTrailingFence(in: content, from: jsonRange.upperBound)
+                    let fallbackEnd = skipTrailingFence(in: content, from: jsonRange.upperBound, opening: marker.opening)
                     let fragment = String(content[marker.range.lowerBound..<fallbackEnd])
                     if streaming, looksLikeFullHtmlWidgetFragment(fragment) {
                         segments.append(.loading(id: "loading-\(content.distance(from: content.startIndex, to: marker.range.lowerBound))"))
@@ -310,12 +311,6 @@ enum IOSGenerativeWidgetParser {
         }
 
         let trailing = String(content[cursor...])
-        if streaming, !foundWidgetMarker, hasPartialWidgetFenceAtEnd(trailing),
-           let match = partialFenceMatch(in: trailing) {
-            appendTextSegment(&segments, String(trailing[..<match.lowerBound]), idSeed: "tail")
-            segments.append(.loading(id: "loading-tail"))
-            return segments
-        }
         appendTextSegment(&segments, trailing, idSeed: "tail-\(content.distance(from: content.startIndex, to: cursor))")
         if foundWidgetMarker { return segments }
         if let standalone = parseStandaloneFullHtmlWidget(content, idSeed: "standalone") {
@@ -776,70 +771,34 @@ enum IOSGenerativeWidgetParser {
 
     private struct MarkerMatch {
         let range: Range<String.Index>
+        let opening: GenUISegmentedFenceFilter.OpeningFence
     }
 
-    private static func findMarker(in text: String, from start: String.Index) -> MarkerMatch? {
+    private static func findMarker(in text: String, from start: String.Index, streaming: Bool) -> MarkerMatch? {
+        var context = GenUISegmentedFenceFilter.BlockContext()
+        var ordinaryFence: GenUISegmentedFenceFilter.OpeningFence?
         var lineStart = start
         while lineStart < text.endIndex {
-            let nextLineStart: String.Index
-            let lineEnd: String.Index
-            if let newline = text[lineStart...].firstIndex(where: \.isNewline) {
-                lineEnd = newline
-                nextLineStart = text.index(after: newline)
-            } else {
-                return nil
-            }
-            let line = text[lineStart..<lineEnd].trimmingCharacters(in: CharacterSet(charactersIn: " \t\r"))
-            if line.hasPrefix("```") {
-                let markerText = line.drop { $0 == "`" }
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .split(whereSeparator: { $0 == " " || $0 == "\t" })
-                    .first
-                    .map(String.init) ?? ""
-                if markers.contains(markerText) {
-                    return MarkerMatch(range: lineStart..<nextLineStart)
+            let lineEnd = text[lineStart...].firstIndex(where: \.isNewline) ?? text.endIndex
+            let nextLineStart = lineEnd == text.endIndex ? lineEnd : text.index(after: lineEnd)
+            let line = text[lineStart..<lineEnd]
+            if let fence = ordinaryFence {
+                if GenUISegmentedFenceFilter.isClosingFence(line, marker: fence.marker, minLength: fence.runLength) {
+                    ordinaryFence = nil
+                }
+            } else if context.isTopLevel(line), let opening = GenUISegmentedFenceFilter.parseOpeningFence(line) {
+                switch opening.genUITag {
+                case .showWidget, .widget, .generativeUI:
+                    if streaming || lineEnd != text.endIndex {
+                        return MarkerMatch(range: lineStart..<nextLineStart, opening: opening)
+                    }
+                default:
+                    ordinaryFence = opening
                 }
             }
             lineStart = nextLineStart
         }
         return nil
-    }
-
-    private static func hasPartialWidgetFenceAtEnd(_ text: String) -> Bool {
-        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let lastLine = normalized.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).last else {
-            return false
-        }
-        let trimmed = lastLine.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r"))
-        guard trimmed.hasPrefix("```") else { return false }
-        let marker = trimmed.drop { $0 == "`" }
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(whereSeparator: { $0 == " " || $0 == "\t" })
-            .first
-            .map(String.init) ?? ""
-        return markers.contains(marker)
-    }
-
-    private static func partialFenceMatch(in text: String) -> Range<String.Index>? {
-        var lineStart = text.startIndex
-        var last: Range<String.Index>?
-        while lineStart < text.endIndex {
-            let lineEnd = text[lineStart...].firstIndex(where: \.isNewline) ?? text.endIndex
-            let next = lineEnd < text.endIndex ? text.index(after: lineEnd) : text.endIndex
-            let line = text[lineStart..<lineEnd].trimmingCharacters(in: CharacterSet(charactersIn: " \t\r"))
-            if line.hasPrefix("```") {
-                let marker = line.drop { $0 == "`" }
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .split(whereSeparator: { $0 == " " || $0 == "\t" })
-                    .first
-                    .map(String.init) ?? ""
-                if markers.contains(marker) {
-                    last = lineStart..<lineEnd
-                }
-            }
-            lineStart = next
-        }
-        return last
     }
 
     private static func firstIndex(of needle: Character, in text: String, from start: String.Index) -> String.Index? {
@@ -888,13 +847,25 @@ enum IOSGenerativeWidgetParser {
         return nil
     }
 
-    private static func skipTrailingFence(in text: String, from start: String.Index) -> String.Index {
-        var cursor = start
-        while cursor < text.endIndex, text[cursor].isWhitespace {
-            cursor = text.index(after: cursor)
+    private static func skipTrailingFence(
+        in text: String,
+        from start: String.Index,
+        opening: GenUISegmentedFenceFilter.OpeningFence
+    ) -> String.Index {
+        let afterJSON = text[start...].drop(while: { $0 == " " || $0 == "\t" })
+        guard afterJSON.first?.isNewline == true else { return start }
+        var lineStart = afterJSON.index(after: afterJSON.startIndex)
+        while lineStart < text.endIndex {
+            let lineEnd = text[lineStart...].firstIndex(where: \.isNewline) ?? text.endIndex
+            let next = lineEnd < text.endIndex ? text.index(after: lineEnd) : lineEnd
+            let line = text[lineStart..<lineEnd]
+            if GenUISegmentedFenceFilter.isClosingFence(line, marker: opening.marker, minLength: opening.runLength) {
+                return next
+            }
+            guard GenUISegmentedFenceFilter.trimHorizontalWhitespace(line).isEmpty else { break }
+            lineStart = next
         }
-        guard text[cursor...].hasPrefix("```") else { return start }
-        return text[cursor...].firstIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.endIndex
+        return start
     }
 
     static func extractJsonStringValue(_ source: String, key: String, allowUnclosed: Bool) -> String? {

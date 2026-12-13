@@ -3,9 +3,9 @@ import SwiftUI
 /// Marks only the owning timeline row dirty before mutating state that can change card height.
 /// Never increments global `unscopedGeneration` when no row ID is injected; `graphHostContainedID`
 /// is ignored by `ChatTimelineRowLayoutInvalidation.markRowDirty`.
-func markIntelligentUIRowDirty(_ layoutInvalidationID: String?) {
+func markIntelligentUIRowDirty(_ layoutInvalidationID: String?, remeasureOnChildUpdate: Bool = false) {
     guard let layoutInvalidationID, !layoutInvalidationID.isEmpty else { return }
-    ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+    ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID, remeasureOnChildUpdate: remeasureOnChildUpdate)
 }
 
 /// Native interactions keep drafts local; only explicit continuation reaches the agent.

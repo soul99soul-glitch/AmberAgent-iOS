@@ -176,12 +176,8 @@ final class DesktopWorkspace {
     let boost: DesktopDeepSeekBoostStore
     let intelligentUIStateStore: IOSIntelligentUIStateStore
     private(set) var intelligentUIHost: DesktopIntelligentUIHost!
-    @ObservationIgnored lazy var generativeWidgetActionHandler: DesktopGenerativeWidgetActionHandler = DesktopGenerativeWidgetActionHandler { [weak self] prompt in
-        guard let self, self.allowConversationWrite(),
-              let owner = self.selectedID,
-              !self.generatingConversationIDs.contains(owner) else { return }
-        self.draft = prompt
-        self.send()
+    @ObservationIgnored lazy var generativeWidgetActionHandler: DesktopGenerativeWidgetActionHandler = DesktopGenerativeWidgetActionHandler { [weak self] prompt, owner in
+        self?.sendWidgetAction(prompt, owner: owner)
     }
     let titles = DesktopTitleGeneration()
     /// Set by the live app; previews and tests run without one.
@@ -464,7 +460,8 @@ final class DesktopWorkspace {
         var generativeUiRepairNoticeID: UUID? = nil
         var generativeUiConfiguration: DesktopProviderConfiguration? = nil
         var generativeUiApiKey: String? = nil
-        var generativeUiDisableTools: Bool = false
+        var generativeUiOriginalHistory: [DesktopMessage]? = nil
+        var roundtripRepairOriginalAssistantIDs: Set<UUID> = []
     }
 
     @ObservationIgnored let storage: any DesktopConversationStorage
@@ -1810,7 +1807,6 @@ final class DesktopWorkspace {
             voiceCallPart,
             roundtripPart,
             generativeRoutePart,
-            generativeRetryPart,
             continuityPart,
             recallPart,
             quotePart
@@ -1842,12 +1838,18 @@ final class DesktopWorkspace {
         if !stableSystem.isEmpty {
             messages.insert(DesktopMessage(role: .system, text: stableSystem), at: 0)
         }
-        let fit = DesktopContextBudget.fitting(messages, model: model, checkpointID: projection.checkpointID)
-        contextPrefixFingerprints[conversationID] = DesktopContextBudget.prefixFingerprint(fit.messages)
+        let fit = DesktopContextBudget.fitting(
+            messages, model: model, extraText: generativeRetryPart, checkpointID: projection.checkpointID
+        )
+        messages = fit.messages
+        if !generativeRetryPart.isEmpty {
+            messages.append(DesktopMessage(role: .user, text: generativeRetryPart))
+        }
+        contextPrefixFingerprints[conversationID] = DesktopContextBudget.prefixFingerprint(messages)
         contextNotices[conversationID] = fit.trimmed
             ? "本轮已省略最早的 \(fit.droppedCount) 条消息以满足模型窗口；原消息仍完整保留在会话中。"
             : nil
-        return fit.messages
+        return messages
     }
 
     private func requestMessagesV1(_ history: [DesktopMessage], conversationID: UUID,
@@ -1890,7 +1892,6 @@ final class DesktopWorkspace {
             mainSessionPrompts = [
                 DesktopIntelligentUIRequestPolicy.systemPrompt(enabled: settings.intelligentUIEnabled),
                 generativePlan.systemPrompt,
-                generativeUiRetryPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
                 DESKTOP_CONVERSATIONAL_PROGRESS_PROMPT,
                 ASSISTANT_BUBBLE_SPLIT_PROMPT
             ]
@@ -1909,7 +1910,9 @@ final class DesktopWorkspace {
         // The budget has to measure the whole request, but trimming may only touch turns: fit the history first
         // and pass the prefix and recall as overhead, so the system block can never be dropped.
         let timePrefix = settings.injectCurrentTimePerTurn ? DesktopCurrentTime.tag(now: now, timeZone: timeZone) + "\n\n" : ""
-        let overhead = [stableSystem, memoryContext, continuityContext, timePrefix].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let retryPrompt = generativeUiRetryPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let overhead = [stableSystem, memoryContext, continuityContext, timePrefix, retryPrompt]
+            .filter { !$0.isEmpty }.joined(separator: "\n\n")
         let projection = insights.projection(messages: history, conversationID: conversationID)
         let fit = DesktopContextBudget.fitting(projection.messages.filter { !$0.isVoiceCallSummary },
             model: model, extraText: overhead, checkpointID: projection.checkpointID)
@@ -1954,6 +1957,9 @@ final class DesktopWorkspace {
         // Transiently prepend `<current_time>...</current_time>` to the trailing user message when enabled.
         // Never mutates stored conversation messages or the turn-invariant system prefix.
         messages = DesktopCurrentTime.inject(prefix: timePrefix, into: messages)
+        if !retryPrompt.isEmpty {
+            messages.append(DesktopMessage(role: .user, text: retryPrompt))
+        }
         contextNotices[conversationID] = fit.trimmed
             ? "本轮已省略最早的 \(fit.droppedCount) 条消息以满足模型窗口；原消息仍完整保留在会话中。"
             : nil

@@ -136,7 +136,144 @@ final class GenUIWave1FoundationTests: XCTestCase {
         XCTAssertEqual(rewrittenCount, 0)
     }
 
+    func testClosedGenUIResumesSegmentedProseAndTerminalNeverProjectsJSONL() {
+        let opening = "先给结论 🎯\r\n~~~genui\r\n"
+        let json = #"{"v":2,"op":"open","fallback":"可读摘要"}"#
+        let closed = opening + json + "\r\n~~~\r\n"
+        let text = closed + "围栏后的结论\r\n<amber-split/>\r\n最后一段"
+        var scanner = ChatSegmentedMarkdownCommitScanner()
+        _ = scanner.committedUTF16Count(in: opening + json, isStreaming: true)
+        XCTAssertTrue(scanner.hasIsolatedGenUIFence)
+        let count = scanner.committedUTF16Count(in: text, isStreaming: true)
+        XCTAssertFalse(scanner.hasIsolatedGenUIFence)
+        let prefix = ChatStreamingRevealTiming.slicedPrefix(of: text, utf16Count: count)
+        let live = GenUISegmentedFenceFilter.displayText(prefix, streaming: true)
+        XCTAssertTrue(live.contains("围栏后的结论"))
+        XCTAssertFalse(live.contains(json))
+        XCTAssertFalse(live.contains("最后一段"))
+        for terminal in [text, opening + json, String(closed.dropLast())] {
+            let display = GenUISegmentedFenceFilter.displayText(terminal, streaming: false)
+            XCTAssertTrue(display.contains("界面暂不可用。"))
+            XCTAssertFalse(display.contains(json))
+        }
+        XCTAssertTrue(GenUISegmentedFenceFilter.displayText(text, streaming: false).hasSuffix("最后一段"))
+    }
+
+    func testNestedFencesStayExamplesAndLegacyTildesReachBothParsers() {
+        let svg = #"{"widget_code":"<svg viewBox=\"0 0 100 100\"><text>abcdefghijklmnopqrstuvwxyz</text></svg>"}"#
+        for example in [
+            "- 示例\n  ```show-widget\n  \(svg)\n  ```\n",
+            "<div>\n```show-widget\n\(svg)\n```\n</div>\n",
+            "````markdown\n```show-widget\n\(svg)\n```\n````"
+        ] {
+            let parsed = IOSGenerativeWidgetParser.parse(example, streaming: false)
+            XCTAssertEqual(parsed.count, 1)
+            guard case .text(_, let displayed) = parsed.first else {
+                return XCTFail("A nested code example became a widget")
+            }
+            XCTAssertEqual(displayed, example)
+        }
+        let svgFence = "~~~~show-widget\r\n\(svg)\r\n"
+        var scanner = ChatSegmentedMarkdownCommitScanner()
+        XCTAssertEqual(scanner.committedUTF16Count(in: svgFence + "~~~", isStreaming: true), svgFence.utf16.count)
+        XCTAssertEqual(scanner.activeGenUIFence?.runLength, 4)
+        XCTAssertTrue(IOSGenerativeWidgetParser.parse(svgFence, streaming: true).contains {
+            if case .widget = $0 { return true }
+            return false
+        })
+        let taskFence = "~~~~task-ui\r\n{\"version\":1"
+        XCTAssertTrue(IOSIntelligentUIProtocol.parse(taskFence, isStreaming: true).contains {
+            if case .loading = $0 { return true }
+            return false
+        })
+        var preview = IOSIntelligentUIStreamingPreviewScanner()
+        preview.update(with: taskFence + ",\"kind\":\"decision\",\"goal\":\"选择预算\"")
+        XCTAssertEqual(preview.preview?.goal, "选择预算")
+    }
+
     // MARK: - 2. Historical Stable Row Dirty Invalidation (Zero Neighbor / Global Fallout)
+
+    private final class AccordionDraft: ObservableObject {
+        @Published var values: [String: String] = [:]
+    }
+
+    private struct HistoricalAccordion: View {
+        let rowID: String
+        let component: IOSIntelligentUIComponent
+        let tracksInvalidation: Bool
+        @ObservedObject var draft: AccordionDraft
+
+        var body: some View {
+            ChatTimelineRowLayout(messageID: rowID, tracksRowInvalidation: tracksInvalidation) {
+                IOSIntelligentUIComponentView(
+                    component: component, draftValues: $draft.values, isEnabled: true,
+                    onSubmit: {}, onReset: {}
+                )
+                .environment(\.markdownLayoutInvalidationID, rowID)
+            }
+        }
+    }
+
+    func testRestoredAccordionGrowsItsHistoricalRowWithoutDirtyingItsNeighbor() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let rowID = UUID().uuidString
+        let neighborID = UUID().uuidString
+        let accordion = IOSIntelligentUIComponent(
+            id: "details",
+            kind: .accordion,
+            children: [.init(id: "panel", kind: .body, title: "详细内容", text: "保存的展开正文")],
+            fieldID: "expanded"
+        )
+        let draft = AccordionDraft()
+        let control = AccordionDraft()
+        let root = VStack(alignment: .leading, spacing: 0) {
+            ChatTimelineChunkLayout(chunkID: "accordion-history", orderedMessageIDs: [rowID]) {
+                HistoricalAccordion(rowID: rowID, component: accordion, tracksInvalidation: true, draft: draft)
+            }
+            HistoricalAccordion(rowID: neighborID, component: accordion, tracksInvalidation: false, draft: control)
+            Spacer(minLength: 0)
+        }
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 340, height: 600)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        window.rootViewController = UIHostingController(rootView: root)
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+            ChatTimelineRowLayoutInvalidation.placedRowBounds[rowID] = nil
+            ChatTimelineRowLayoutInvalidation.placedRowBounds[neighborID] = nil
+        }
+
+        func height(of id: String, greaterThan minimum: CGFloat = 0) async throws -> CGFloat {
+            let deadline = Date().addingTimeInterval(1)
+            repeat {
+                window.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+                if let height = ChatTimelineRowLayoutInvalidation.placedRowBounds[id]?.height,
+                   height > minimum { return height }
+            } while Date() < deadline
+            return try XCTUnwrap(ChatTimelineRowLayoutInvalidation.placedRowBounds[id]?.height)
+        }
+
+        let collapsed = try await height(of: rowID)
+        let collapsedControl = try await height(of: neighborID)
+        let initialRow = ChatTimelineRowLayoutInvalidation.rowGenerationForTesting(rowID)
+        let initialNeighbor = ChatTimelineRowLayoutInvalidation.rowGenerationForTesting(neighborID)
+        let initialGlobal = ChatTimelineRowLayoutInvalidation.unscopedGenerationForTesting()
+        let value = IOSIntelligentUIComponentValues.encodeSelection(["panel"])
+        draft.values["expanded"] = value
+        let restored = try await height(of: rowID, greaterThan: collapsed + 8)
+        XCTAssertGreaterThan(restored, collapsed + 8, "Cached row must measure the restored content")
+        XCTAssertGreaterThan(ChatTimelineRowLayoutInvalidation.rowGenerationForTesting(rowID), initialRow)
+        XCTAssertFalse(ChatTimelineRowLayoutInvalidation.remeasuresOnChildUpdate(neighborID))
+        XCTAssertEqual(ChatTimelineRowLayoutInvalidation.rowGenerationForTesting(neighborID), initialNeighbor)
+        XCTAssertEqual(ChatTimelineRowLayoutInvalidation.unscopedGenerationForTesting(), initialGlobal)
+        control.values["expanded"] = value
+        let restoredControl = try await height(of: neighborID, greaterThan: collapsedControl + 8)
+        XCTAssertGreaterThan(restoredControl, collapsedControl + 8, "Uncached control must measure the restored content")
+    }
 
     func testGenerativeWidgetAndIntelligentUIDirtyInvalidationOnlyTargetsOwningRow() {
         let targetRowID = "genui-wave1-target-\(UUID().uuidString)"

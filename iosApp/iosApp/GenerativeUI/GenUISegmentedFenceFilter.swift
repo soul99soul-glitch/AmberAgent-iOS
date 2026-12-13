@@ -9,21 +9,7 @@ enum GenUISegmentedFenceTag: String, Equatable, Sendable, CaseIterable {
     case widget = "widget"
     case generativeUI = "generative-ui"
 
-    /// Whether existing streaming inline preview renderers (`IOSGenerativeWidgetParser` /
-    /// `IOSIntelligentUIProtocol`) can directly consume unclosed fence payloads opened with `marker`.
-    /// When `false` (e.g. `genui` v2 JSONL before Wave 2 renderer lands, or tilde fences not parsed
-    /// by v1 parsers), the fence stays isolated from prose so raw fence syntax is never flushed as prose.
-    func supportsInlineStreamingPreview(marker: Character, runLength: Int) -> Bool {
-        guard marker == "`" else { return false }
-        switch self {
-        case .taskUI:
-            return runLength >= 3
-        case .showWidget, .widget, .generativeUI:
-            return runLength == 3
-        case .genui:
-            return false
-        }
-    }
+    var supportsInlineStreamingPreview: Bool { self != .genui }
 }
 
 /// Shared strict CommonMark fence classifier for segmented streaming passthrough.
@@ -50,8 +36,97 @@ enum GenUISegmentedFenceFilter {
         let bodyStartUTF16: Int
         var lastCompleteLineEndUTF16: Int
         var streamsInlinePreview: Bool {
-            tag.supportsInlineStreamingPreview(marker: marker, runLength: runLength)
+            tag.supportsInlineStreamingPreview
         }
+    }
+
+    /// Tracks Markdown containers whose contents must stay ordinary text. Call outside
+    /// fenced blocks so source lines inside a code example never change the context.
+    struct BlockContext: Sendable {
+        private var inMath = false
+        private var htmlEnd: String?
+        private var listIndent: Int?
+
+        mutating func isTopLevel(_ line: Substring) -> Bool {
+            let indent = line.prefix { $0 == " " }.count
+            let body = line.dropFirst(indent)
+            if let end = htmlEnd {
+                if body.lowercased().contains(end) { htmlEnd = nil }
+                return false
+            }
+            if inMath || body.hasPrefix("$$") {
+                if body.hasPrefix("$$"), body.count < 4 || !body.hasSuffix("$$") { inMath.toggle() }
+                return false
+            }
+            if let listIndent {
+                if body.isEmpty || indent >= listIndent { return false }
+                self.listIndent = nil
+            }
+            guard indent < 4, body.first != "\t", body.first != ">" else { return false }
+            if body.first == "<" {
+                let lower = body.lowercased()
+                for (start, end) in [("<!--", "-->"), ("<script", "</script>"), ("<pre", "</pre>"), ("<style", "</style>"), ("<textarea", "</textarea>")] where lower.hasPrefix(start) {
+                    if !lower.contains(end) { htmlEnd = end }
+                    return false
+                }
+                let name = lower.dropFirst().prefix { $0.isASCII && $0.isLetter }
+                if ["div", "table", "section", "article", "details", "figure", "ul", "ol", "li", "p", "html", "head", "body"].contains(String(name)),
+                   !lower.contains("</\(name)>") {
+                    htmlEnd = "</\(name)>"
+                    return false
+                }
+            }
+            let number = body.prefix { $0.isASCII && $0.isNumber }.count
+            let marker = body.dropFirst(number).first
+            let markerLength = number + 1
+            if (number == 0 && (marker == "-" || marker == "+" || marker == "*")
+                || (1...9).contains(number) && (marker == "." || marker == ")")),
+               body.dropFirst(markerLength).first == " " {
+                listIndent = indent + markerLength + 1
+            }
+            return true
+        }
+    }
+
+    /// Keeps source offsets and persisted Markdown intact. Wave 1 can present the
+    /// surrounding text and a readable fallback while the v2 renderer is unavailable.
+    static func displayText(_ text: String, streaming: Bool) -> String {
+        guard text.contains("genui") else { return text }
+        var output = ""
+        var copyFrom = text.startIndex
+        var start = text.startIndex
+        var open: OpeningFence?
+        var context = BlockContext()
+        while start < text.endIndex {
+            let end = text[start...].firstIndex(where: \.isNewline) ?? text.endIndex
+            let next = end < text.endIndex ? text.index(after: end) : end
+            let line = text[start..<end]
+            if let fence = open {
+                if isClosingFence(line, marker: fence.marker, minLength: fence.runLength),
+                   next != end || !streaming {
+                    open = nil
+                    if fence.genUITag == .genui {
+                        output += "界面暂不可用。\n\n"
+                        copyFrom = next
+                    }
+                }
+            } else if context.isTopLevel(line), let fence = parseOpeningFence(line), next != end {
+                open = fence
+                if fence.genUITag == .genui {
+                    output += text[copyFrom..<start]
+                    copyFrom = text.endIndex
+                }
+            }
+            start = next
+        }
+        if open?.genUITag == .genui, !streaming { output += "界面暂不可用。" }
+        return output + text[copyFrom...]
+    }
+
+    static func mayStartFence(_ line: Substring) -> Bool {
+        guard let body = dropUpToThreeLeadingSpaces(line),
+              let marker = body.first, marker == "`" || marker == "~" else { return false }
+        return body.allSatisfy { $0 == marker } || parseOpeningFence(line) != nil
     }
 
     static func parseOpeningFence<S: StringProtocol>(_ rawLine: S) -> OpeningFence? {
@@ -65,7 +140,7 @@ enum GenUISegmentedFenceFilter {
             return nil
         }
         let info = trimHorizontalWhitespace(infoSlice)
-        let tag = GenUISegmentedFenceTag(rawValue: info.lowercased())
+        let tag = GenUISegmentedFenceTag(rawValue: String(info))
         return OpeningFence(marker: marker, runLength: runLength, genUITag: tag)
     }
 

@@ -821,7 +821,7 @@ private struct IOSIntelligentUIAccordion: View {
             ForEach(component.children ?? []) { node in
                 DisclosureGroup(isExpanded: Binding(get: { expanded.contains(node.id) }, set: { open in
                     #if os(iOS)
-                    markIntelligentUIRowDirty(layoutInvalidationID)
+                    markIntelligentUIRowDirty(layoutInvalidationID, remeasureOnChildUpdate: true)
                     #endif
                     if open { expanded.insert(node.id) } else { expanded.remove(node.id) }
                     if let fieldID = component.fieldID { draftValues[fieldID] = IOSIntelligentUIComponentValues.encodeSelection(expanded) }
@@ -836,7 +836,11 @@ private struct IOSIntelligentUIAccordion: View {
 
     private func restore(_ value: String) {
         let next = IOSIntelligentUIComponentValues.decodeSelection(value)
-        if expanded != next { expanded = next }
+        guard expanded != next else { return }
+        #if os(iOS)
+        markIntelligentUIRowDirty(layoutInvalidationID, remeasureOnChildUpdate: true)
+        #endif
+        expanded = next
     }
 }
 

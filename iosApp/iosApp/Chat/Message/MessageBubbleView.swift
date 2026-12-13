@@ -1163,8 +1163,12 @@ private struct MessageBubbleStatefulContent: View {
             ) { revealedText, isPacingReveal in
                 let isActivelyStreaming = (isGenerating && isLastMessage) || isPacingReveal
                 let isSegmented = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
+                let sourceIsStreaming = isGenerating && isLastMessage
+                let displayText = isSegmented
+                    ? GenUISegmentedFenceFilter.displayText(revealedText, streaming: sourceIsStreaming)
+                    : revealedText
                 let bubbles = splitExplicitAssistantBubbles(
-                    text: revealedText,
+                    text: displayText,
                     stripIncompleteStreamingTail: isActivelyStreaming
                 )
                 let usesMultiBubbleLayout = bubbles.count > 1
@@ -1201,7 +1205,11 @@ private struct MessageBubbleStatefulContent: View {
                                 hasEverStreamed: hasEverStreamed,
                                 liveRenderingEnabled: liveMarkdownRenderingEnabled,
                                 frozenMarkdownSnapshot: (!usesMultiBubbleLayout && nonEmptyTextPartCount == 1)
-                                    ? frozenMarkdownSnapshot
+                                    ? frozenMarkdownSnapshot.map {
+                                        isSegmented
+                                            ? GenUISegmentedFenceFilter.displayText($0, streaming: sourceIsStreaming)
+                                            : $0
+                                    }
                                     : nil,
                                 onGenerativeWidgetAction: onGenerativeWidgetAction,
                                 isSourceMessageComplete: isSourceComplete || !isTailBubble,

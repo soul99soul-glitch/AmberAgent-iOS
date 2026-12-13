@@ -1085,17 +1085,18 @@ private struct ChatSegmentedCommitState: Sendable {
     private var lastContentEndUTF16 = 0
     private var openFence: OpenFence?
     private var insideMath = false
-    private(set) var hasIsolatedGenUIFence = false
+    private var blockContext = GenUISegmentedFenceFilter.BlockContext()
 
     var isInsideCodeFence: Bool { openFence != nil }
     var activeGenUIFence: GenUISegmentedFenceFilter.ActiveGenUIFence? { openFence?.genUIFence }
+    var hasIsolatedGenUIFence: Bool { activeGenUIFence?.tag == .genui }
 
     mutating func consume(_ line: Substring, startUTF16: Int, endUTF16: Int, nextLineStartUTF16: Int) {
         if var current = openFence {
             if GenUISegmentedFenceFilter.isClosingFence(line, marker: current.marker, minLength: current.runLength) {
                 openFence = nil
-                if let genUI = current.genUIFence, genUI.streamsInlinePreview, !hasIsolatedGenUIFence {
-                    committedUTF16Count = endUTF16
+                if let genUI = current.genUIFence {
+                    committedUTF16Count = genUI.streamsInlinePreview ? endUTF16 : nextLineStartUTF16
                 }
                 lastContentEndUTF16 = endUTF16
                 return
@@ -1104,7 +1105,7 @@ private struct ChatSegmentedCommitState: Sendable {
                 genUI.lastCompleteLineEndUTF16 = endUTF16
                 current = OpenFence(marker: current.marker, runLength: current.runLength, genUIFence: genUI)
                 openFence = current
-                if genUI.streamsInlinePreview, !hasIsolatedGenUIFence {
+                if genUI.streamsInlinePreview {
                     committedUTF16Count = nextLineStartUTF16
                 }
             }
@@ -1114,10 +1115,11 @@ private struct ChatSegmentedCommitState: Sendable {
 
         var trimmed = line.drop(while: { $0.isWhitespace })
         while trimmed.last?.isWhitespace == true { trimmed.removeLast() }
+        let isTopLevel = blockContext.isTopLevel(line)
         guard !trimmed.isEmpty else { return }
 
         if !insideMath, let opening = GenUISegmentedFenceFilter.parseOpeningFence(line) {
-            if let tag = opening.genUITag {
+            if isTopLevel, let tag = opening.genUITag {
                 let active = GenUISegmentedFenceFilter.ActiveGenUIFence(
                     tag: tag,
                     marker: opening.marker,
@@ -1127,16 +1129,7 @@ private struct ChatSegmentedCommitState: Sendable {
                     lastCompleteLineEndUTF16: nextLineStartUTF16
                 )
                 openFence = OpenFence(marker: opening.marker, runLength: opening.runLength, genUIFence: active)
-                if !hasIsolatedGenUIFence {
-                    if active.streamsInlinePreview {
-                        // Commit preceding prose plus completed opening fence so live UI preview renders immediately.
-                        committedUTF16Count = nextLineStartUTF16
-                    } else {
-                        // Commit preceding prose and isolate the non-inline fence so raw fence syntax is never flushed.
-                        committedUTF16Count = lastContentEndUTF16
-                        hasIsolatedGenUIFence = true
-                    }
-                }
+                committedUTF16Count = active.streamsInlinePreview ? nextLineStartUTF16 : lastContentEndUTF16
             } else {
                 openFence = OpenFence(marker: opening.marker, runLength: opening.runLength, genUIFence: nil)
             }
@@ -1147,9 +1140,7 @@ private struct ChatSegmentedCommitState: Sendable {
         if trimmed.hasPrefix("$$") {
             if trimmed.utf16.count < 4 || !trimmed.hasSuffix("$$") { insideMath.toggle() }
         } else if !insideMath, trimmed.first == "<", isStandaloneAssistantBubbleSplitLine(String(trimmed)) {
-            if !hasIsolatedGenUIFence {
-                committedUTF16Count = lastContentEndUTF16
-            }
+            committedUTF16Count = lastContentEndUTF16
             return
         }
         lastContentEndUTF16 = endUTF16
@@ -1162,8 +1153,7 @@ private struct ChatSegmentedCommitState: Sendable {
         effectiveScannedUTF8Offset: Int,
         effectiveScannedUTF16Count: Int
     ) -> Int {
-        guard !hasIsolatedGenUIFence,
-              let genUI = openFence?.genUIFence,
+        guard let genUI = openFence?.genUIFence,
               genUI.streamsInlinePreview,
               effectiveScannedUTF8Offset > processedUTF8Offset else {
             return committedUTF16Count

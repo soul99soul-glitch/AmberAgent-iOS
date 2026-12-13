@@ -210,8 +210,10 @@ enum DesktopGenerativeUiRequestPolicy {
             .reversed()
             .first(where: { $0.role == .assistant })?
             .plainDisplayText ?? ""
+        let settings = widgetSettings(enabled: true)
         let widgets = IOSGenerativeWidgetParser.parse(text, streaming: false).compactMap { segment -> IOSGenerativeWidget? in
-            guard case .widget(let widget) = segment, widget.complete else { return nil }
+            guard case .widget(let widget) = segment, widget.complete,
+                  IOSGenerativeWidgetSanitizer.sanitize(widget.widgetCode, setting: settings).status == .ready else { return nil }
             return widget
         }
         guard !widgets.isEmpty else {
@@ -222,16 +224,15 @@ enum DesktopGenerativeUiRequestPolicy {
             return "expected renderer \"\(IOSGuizangHtmlDeckValidator.renderer)\""
         }
         if requirement.expectSlides {
-            let hasDeckWidget = widgets.contains(where: {
-                $0.renderer == "slides" || $0.renderer == IOSGuizangHtmlDeckValidator.renderer
-            })
-            if !hasDeckWidget {
-                return "expected a slides or full_html deck widget"
+            let hasSlides = widgets.contains { widget in
+                if widget.renderer == IOSGuizangHtmlDeckValidator.renderer {
+                    guard let spec = widget.specJson.flatMap(IOSGuizangHtmlDeckValidator.normalizeSpecJson) else { return false }
+                    return IOSGuizangHtmlDeckValidator.hasSlideLikeContent(spec.html)
+                }
+                return !requirement.expectFullHtmlDeck && widget.renderer == "slides" && widget.specJson != nil
             }
-            if let deckWidget = widgets.first(where: { $0.renderer == IOSGuizangHtmlDeckValidator.renderer }),
-               let spec = deckWidget.specJson.flatMap(IOSGuizangHtmlDeckValidator.normalizeSpecJson),
-               !IOSGuizangHtmlDeckValidator.hasSlideLikeContent(spec.html) {
-                return "expected slide sections in full_html deck"
+            if !hasSlides {
+                return "expected a deck widget with slide sections"
             }
         }
         return nil
@@ -301,11 +302,11 @@ final class DesktopGenerativeSandboxHTMLCache: @unchecked Sendable {
         html = html
             .replacingOccurrences(
                 of: "https://amberagent.local/builtin-fonts/PlayfairDisplay-Regular.ttf",
-                with: "PlayfairDisplay-Regular.ttf"
+                with: "builtin-fonts/PlayfairDisplay-Regular.ttf"
             )
             .replacingOccurrences(
                 of: "https://amberagent.local/builtin-fonts/Inter-Regular.ttf",
-                with: "Inter-Regular.ttf"
+                with: "builtin-fonts/Inter-Regular.ttf"
             )
 
         if !inlinesVChartJS || didInlineVChartJS {

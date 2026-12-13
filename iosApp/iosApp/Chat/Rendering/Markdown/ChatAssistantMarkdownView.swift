@@ -148,12 +148,12 @@ struct ChatAssistantMarkdownView: View {
 
     /// Fast byte-level gate for historical `.stable` messages: all widget needles
     /// (`payloadMarkerNeedles`, `payloadHtmlNeedles`, `payloadJSONNeedles`) contain
-    /// at least one of `` ` `` (0x60), `<` (0x3C), `"` (0x22), or `'` (0x27).
+    /// a fence marker, HTML delimiter, or JSON quote.
     private static func mayContainWidgetTriggerByte(_ text: String) -> Bool {
         if let fast = text.utf8.withContiguousStorageIfAvailable({ buffer -> Bool in
             for i in 0..<buffer.count {
                 let b = buffer[i]
-                if b == 0x60 || b == 0x3C || b == 0x22 || b == 0x27 {
+                if b == 0x60 || b == 0x7E || b == 0x3C || b == 0x22 || b == 0x27 {
                     return true
                 }
             }
@@ -162,7 +162,7 @@ struct ChatAssistantMarkdownView: View {
             return fast
         }
         for b in text.utf8 {
-            if b == 0x60 || b == 0x3C || b == 0x22 || b == 0x27 {
+            if b == 0x60 || b == 0x7E || b == 0x3C || b == 0x22 || b == 0x27 {
                 return true
             }
         }

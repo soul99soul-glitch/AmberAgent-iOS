@@ -124,28 +124,44 @@ extension DesktopWorkspace {
     // MARK: - Send & Queue
 
     func send() {
+        send(widgetAction: nil)
+    }
+
+    func sendWidgetAction(_ prompt: String, owner: UUID) {
+        let widgetSettings = DesktopGenerativeUiRequestPolicy.widgetSettings(enabled: settings.intelligentUIEnabled)
+        guard widgetSettings.enabled, widgetSettings.enableActions,
+              selectedID == owner, !generatingConversationIDs.contains(owner) else { return }
+        send(widgetAction: prompt)
+    }
+
+    private func send(widgetAction: String?) {
         guard allowConversationWrite() else { return }
         if let selectedID, hasBackgroundWriter(selectedID) {
             errorMessage = "后台任务正在这条会话中运行，请等它结束后再发送。"; return
         }
         // Only when the user explicitly selects a running task does Send act as a supplement to that task.
-        if let supplementTask = selectedSupplementTask {
+        let composerSend = widgetAction == nil
+        if composerSend, let supplementTask = selectedSupplementTask {
             queueInstruction(for: supplementTask.token)
             return
         }
         guard !isLoading, !isSelectedConversationMutatingBranch,
               !isManagingBackup, !selectedConversationUnavailable else { return }
-        guard !isReadingAttachments else { errorMessage = "附件正在读取，请稍候再发送。"; return }
-        let rawDraft = draft
+        if composerSend, isReadingAttachments {
+            errorMessage = "附件正在读取，请稍候再发送。"
+            return
+        }
+        let rawDraft = widgetAction ?? draft
         let text = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let currentAttachments = pendingAttachments
-        let currentAnchors = selectedID.flatMap { attachmentDraftAnchors[$0] } ?? [:]
+        let currentAttachments = composerSend ? pendingAttachments : []
+        let currentAnchors = composerSend ? selectedID.flatMap { attachmentDraftAnchors[$0] } ?? [:] : [:]
         guard !text.isEmpty || !currentAttachments.isEmpty else { return }
         do {
-            let request = try requestConfiguration()
+            let request = try requestConfiguration(submission: composerSend ? nil : [])
             if selectedID == nil { createConversation() }
             guard let id = selectedID, let index = conversations.firstIndex(where: { $0.id == id }) else { return }
-            let continuation = (currentAttachments.isEmpty && !generatingConversationIDs.contains(id))
+            let pendingReply = composerSend ? pendingReplyDrafts[id] : nil
+            let continuation = (composerSend && currentAttachments.isEmpty && !generatingConversationIDs.contains(id))
                 ? try resolveIntelligentUIContinuation(for: text, conversationID: id)
                 : nil
             let effectiveDraft = continuation?.prompt(request: text) ?? rawDraft
@@ -169,20 +185,14 @@ extension DesktopWorkspace {
                         targetTitle: taskTitle,
                         text: submission.text,
                         attachments: submission.attachments,
-                        originalDraft: .init(text: rawDraft, documents: currentAttachments, anchors: currentAnchors),
-                        replyTo: pendingReplyDrafts[id],
+                        originalDraft: composerSend ? .init(text: rawDraft, documents: currentAttachments, anchors: currentAnchors) : nil,
+                        replyTo: pendingReply,
                         status: .pending
                     )
                 )
-                pendingReplyDrafts[id] = nil
-                draft = ""
-                pendingAttachments = []
-                drafts[id] = nil
-                attachments[id] = nil
-                attachmentDraftAnchors[id] = nil
+                if composerSend { clearComposerAfterSend(in: id) }
                 return
             }
-            let pendingReply = pendingReplyDrafts[id]
             var message = try provider.userMessage(id: UUID(), text: submission.text, attachments: submission.attachments)
             let convString = id.uuidString.lowercased()
             message.originRef = DesktopMessageOriginRef(
@@ -195,7 +205,6 @@ extension DesktopWorkspace {
                 message.createdAt = Date()
             }
             conversations[index].messages.append(message)
-            pendingReplyDrafts[id] = nil
             if let continuation {
                 intelligentUIHost.recordReceipt(continuation, userMessageID: message.id)
             }
@@ -203,11 +212,7 @@ extension DesktopWorkspace {
                 conversations[index].title = String((text.isEmpty ? currentAttachments.first?.name ?? "附件对话" : text).prefix(60))
                 persistMetadata(conversations[index])
             }
-            draft = ""
-            pendingAttachments = []
-            drafts[id] = nil
-            attachments[id] = nil
-            attachmentDraftAnchors[id] = nil
+            if composerSend { clearComposerAfterSend(in: id) }
             startGeneration(
                 conversationID: id,
                 configuration: request.0,
@@ -217,6 +222,15 @@ extension DesktopWorkspace {
                 statusInput: rawDraft
             )
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func clearComposerAfterSend(in owner: UUID) {
+        pendingReplyDrafts[owner] = nil
+        draft = ""
+        pendingAttachments = []
+        drafts[owner] = nil
+        attachments[owner] = nil
+        attachmentDraftAnchors[owner] = nil
     }
 
     @discardableResult
@@ -451,6 +465,7 @@ extension DesktopWorkspace {
 
     // MARK: - Task Lifecycle, Streaming Apply & In-Place Slot Replacement
 
+    @discardableResult
     func startGeneration(
         conversationID: UUID,
         configuration: DesktopProviderConfiguration,
@@ -468,18 +483,20 @@ extension DesktopWorkspace {
         generativeUiRequirementOverride: DesktopGenerativeUiRequirement? = nil,
         generativeUiRepairAttempted: Bool = false,
         generativeUiRepairNoticeID: UUID? = nil,
-        generativeUiRetryPrompt: String = ""
-    ) {
-        guard !isStorageReadOnlyLegacyFallback && !isTerminating else { return }
+        generativeUiRetryPrompt: String = "",
+        generativeUiRepairHistory: [DesktopMessage]? = nil,
+        roundtripRepairOriginalAssistantIDs: Set<UUID> = []
+    ) -> Bool {
+        guard !isStorageReadOnlyLegacyFallback && !isTerminating else { return false }
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else {
             if let greetId = autoGreetContinuityId {
                 inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
             }
-            if let roundtripId {
+            if let roundtripId, !generativeUiRepairAttempted {
                 inFlightRoundtripReplyIds.remove(roundtripId)
                 Task { await self.finalizeCrossDeviceRoundtrip(roundtripId: roundtripId, terminal: .failed, replyText: "", replyImages: [], failureReason: "原会话不可用") }
             }
-            return
+            return false
         }
         let otherOwnedIDs = Set(activeTasks(in: conversationID).flatMap(\.ownedMessageIDs))
         var messages = conversations[index].messages
@@ -492,7 +509,7 @@ extension DesktopWorkspace {
                 if let roundtripId {
                     inFlightRoundtripReplyIds.remove(roundtripId)
                 }
-                return
+                return false
             }
             replyID = preparedResponseID
             messages.removeLast()
@@ -500,7 +517,13 @@ extension DesktopWorkspace {
             var reply = DesktopMessage(role: .assistant, text: "", state: .streaming, createdAt: Date())
             if let voiceCallID { reply.markCascadedSpokenReply(callID: voiceCallID) }
             replyID = reply.id
-            conversations[index].messages.append(reply)
+            if let generativeUiRepairNoticeID,
+               let noticeIndex = messages.firstIndex(where: { $0.id == generativeUiRepairNoticeID }) {
+                conversations[index].messages.insert(reply, at: noticeIndex + 1)
+                messages = Array(messages[...noticeIndex])
+            } else {
+                conversations[index].messages.append(reply)
+            }
             conversations[index].updatedAt = Date()
             persist(conversations[index])
         }
@@ -512,7 +535,9 @@ extension DesktopWorkspace {
         // Exclude uncommitted in-flight assistant/tool messages owned by other concurrent tasks in this conversation
         // so this task's request history never contains an empty streaming assistant message or dangling tool call.
         var providerHistory = messages.filter { !otherOwnedIDs.contains($0.id) }
-        if roundtripId != nil, let anchor = triggerUserMessageID,
+        if let generativeUiRepairHistory {
+            providerHistory = generativeUiRepairHistory
+        } else if roundtripId != nil, let anchor = triggerUserMessageID,
            let anchorIndex = providerHistory.firstIndex(where: { $0.id == anchor }) {
             providerHistory = Array(providerHistory[...anchorIndex])
         }
@@ -555,6 +580,7 @@ extension DesktopWorkspace {
                 prefersNativeUI: prefersNativeUI
             ).requirement
         }()
+        let originalHistory = generativeUiRequirement.required && !generativeUiRepairAttempted ? providerHistory : nil
         do {
             providerHistory = try requestMessages(
                 providerHistory,
@@ -566,23 +592,22 @@ extension DesktopWorkspace {
                 generativeUiRetryPrompt: generativeUiRetryPrompt,
                 toolsEnabled: effectiveToolsEnabled,
                 subagentsEnabled: effectiveSubagentsEnabled,
+                schedulingAllowed: !generativeUiRepairAttempted,
                 interactiveToolsAllowed: !disableTools
             )
         } catch {
             if let greetId = autoGreetContinuityId {
                 inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
             }
-            if let replyIndex = conversations[index].messages.firstIndex(where: { $0.id == replyID }) {
-                conversations[index].messages[replyIndex].state = .failed
-            }
+            failGenerationSetup(replyID, in: index, discardReply: generativeUiRepairAttempted)
             persist(conversations[index])
             recordError("读取本地知识上下文失败。\(error.localizedDescription)", owner: conversationID)
-            if let roundtripId {
+            if let roundtripId, !generativeUiRepairAttempted {
                 inFlightRoundtripReplyIds.remove(roundtripId)
                 let reason = error.localizedDescription
                 Task { await self.finalizeCrossDeviceRoundtrip(roundtripId: roundtripId, terminal: .failed, replyText: "", replyImages: [], failureReason: reason) }
             }
-            return
+            return false
         }
         if !unsavedConversationIDs.contains(conversationID), !unsavedMetadataIDs.contains(conversationID) {
             if selectedID == conversationID { errorMessage = nil }
@@ -743,9 +768,10 @@ extension DesktopWorkspace {
                 generativeUiRepairNoticeID: generativeUiRepairNoticeID,
                 generativeUiConfiguration: configuration,
                 generativeUiApiKey: apiKey,
-                generativeUiDisableTools: disableTools
+                generativeUiOriginalHistory: originalHistory,
+                roundtripRepairOriginalAssistantIDs: roundtripRepairOriginalAssistantIDs
             )
-            if !isSpecialistBotSession {
+            if !isSpecialistBotSession && !generativeUiRepairAttempted {
                 state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
                 if let latest = resolvedUserMessage, autoGreetContinuityId == nil {
                     let history = messages.filter { $0.id != latest.id && !otherOwnedIDs.contains($0.id) }
@@ -769,16 +795,25 @@ extension DesktopWorkspace {
                 inFlightAutoGreetKeys.remove(Self.autoGreetLockKey(conversationID: conversationID, continuityId: greetId))
             }
             clearTask(token: token, conversationID: conversationID)
-            if let replyIndex = conversations[index].messages.firstIndex(where: { $0.id == replyID }) {
-                conversations[index].messages[replyIndex].state = .failed
-            }
+            failGenerationSetup(replyID, in: index, discardReply: generativeUiRepairAttempted)
             persist(conversations[index])
             recordError("无法开始生成，请检查服务商设置后重试。", owner: conversationID)
-            if let roundtripId {
+            if let roundtripId, !generativeUiRepairAttempted {
                 inFlightRoundtripReplyIds.remove(roundtripId)
                 let reason = error.localizedDescription
                 Task { await self.finalizeCrossDeviceRoundtrip(roundtripId: roundtripId, terminal: .failed, replyText: "", replyImages: [], failureReason: reason) }
             }
+            return false
+        }
+        return true
+    }
+
+    private func failGenerationSetup(_ replyID: UUID, in index: Int, discardReply: Bool) {
+        guard let replyIndex = conversations[index].messages.firstIndex(where: { $0.id == replyID }) else { return }
+        if discardReply {
+            conversations[index].messages.remove(at: replyIndex)
+        } else {
+            conversations[index].messages[replyIndex].state = .failed
         }
     }
 
@@ -874,15 +909,22 @@ extension DesktopWorkspace {
                     conversations[index].messages[msgIdx].state = resolvedTerminal == .complete ? .complete : resolvedTerminal
                 }
             }
-            let turnAssistants = conversations[index].messages.filter {
-                $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
+            let turnMessages = conversations[index].messages.filter {
+                $0.id == active.assistantID || ownedSet.contains($0.id)
+            }
+            let turnAssistants = turnMessages.filter { $0.role == .assistant }
+            let completedToken = active.token
+            let canonicalIDs = Set(conversations[index].messages.map(\.id))
+            for queueIndex in instructionQueue.indices where instructionQueue[queueIndex].conversationID == conversationID
+                && instructionQueue[queueIndex].runID == completedToken && !canonicalIDs.contains(instructionQueue[queueIndex].id) {
+                instructionQueue[queueIndex].status = .pending
+            }
+            let pendingSupplement = instructionQueue.contains {
+                $0.conversationID == conversationID && $0.kind == .supplement
+                    && $0.runID == completedToken && $0.status == .pending
             }
 
-            // Terminal single-round Generative UI repair guard (mirrors iOS ChatKernelRunHost):
-            // - Never retries on user cancel or failure.
-            // - At most one repair round per user turn when required show-widget is missing or invalid.
-            // - Keeps the original draft verbatim, appends a transient repair notice, removes it on success,
-            //   or replaces it with a neutral failure note on second failure.
+            var repairFailed = false
             if active.generativeUiRepairAttempted {
                 let unresolvedTools = DesktopGenerativeUiRequestPolicy.hasUnresolvedToolCall(in: turnAssistants)
                 let repairIssue = (resolvedTerminal == .complete && !unresolvedTools)
@@ -891,31 +933,19 @@ extension DesktopWorkspace {
                         requirement: active.generativeUiRequirement
                     )
                     : "repair-round-not-completed"
-                if repairIssue == nil {
-                    if let noticeID = active.generativeUiRepairNoticeID,
-                       let noticeIdx = conversations[index].messages.firstIndex(where: {
-                           DesktopGenerativeUiRequestPolicy.isGeneratedRepairNotice($0, expectedID: noticeID)
-                       }) {
-                        conversations[index].messages.remove(at: noticeIdx)
-                    }
-                } else {
-                    if let noticeID = active.generativeUiRepairNoticeID,
-                       let noticeIdx = conversations[index].messages.firstIndex(where: {
-                           DesktopGenerativeUiRequestPolicy.isGeneratedRepairNotice($0, expectedID: noticeID)
-                       }) {
-                        conversations[index].messages[noticeIdx].text = DesktopGenerativeUiRequestPolicy.repairFailedText
-                        conversations[index].messages[noticeIdx].parts = [.text(DesktopGenerativeUiRequestPolicy.repairFailedText)]
-                    }
-                    if resolvedTerminal == .complete {
-                        resolvedTerminal = .failed
-                        if let messageID = active.assistantID,
-                           let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }) {
-                            conversations[index].messages[messageIndex].state = .failed
-                        }
+                repairFailed = repairIssue != nil
+                resolveGenerativeUiRepairNotice(active.generativeUiRepairNoticeID, in: index, succeeded: !repairFailed)
+                if repairFailed, resolvedTerminal == .complete {
+                    resolvedTerminal = .failed
+                    if let messageID = active.assistantID,
+                       let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }) {
+                        conversations[index].messages[messageIndex].state = .failed
                     }
                 }
             } else if resolvedTerminal == .complete,
                       !isTerminating,
+                      !stoppingTaskIDs.contains(completedToken),
+                      !pendingSupplement,
                       active.generativeUiRequirement.required,
                       !DesktopGenerativeUiRequestPolicy.hasUnresolvedToolCall(in: turnAssistants),
                       let issue = DesktopGenerativeUiRequestPolicy.widgetIssue(
@@ -923,34 +953,42 @@ extension DesktopWorkspace {
                           requirement: active.generativeUiRequirement
                       ),
                       let repairConfig = active.generativeUiConfiguration,
-                      let repairApiKey = active.generativeUiApiKey {
+                      let repairApiKey = active.generativeUiApiKey,
+                      let originalHistory = active.generativeUiOriginalHistory {
                 let retryPrompt = DesktopGenerativeUiRequestPolicy.retryPrompt(
                     requirement: active.generativeUiRequirement,
                     previousIssue: issue
                 )
                 if !retryPrompt.isEmpty {
                     let repairNotice = DesktopGenerativeUiRequestPolicy.makeRepairNoticeMessage()
-                    conversations[index].messages.append(repairNotice)
-                    conversations[index].updatedAt = Date()
-                    persist(conversations[index])
-                    clearTask(token: active.token, conversationID: conversationID)
-                    startGeneration(
+                    let previousID = turnMessages.last?.id ?? active.userMessageID
+                    let noticeIndex = conversations[index].messages.firstIndex { $0.id == previousID }.map { $0 + 1 }
+                        ?? conversations[index].messages.endIndex
+                    conversations[index].messages.insert(repairNotice, at: noticeIndex)
+                    let started = startGeneration(
                         conversationID: conversationID,
                         configuration: repairConfig,
                         apiKey: repairApiKey,
                         triggerUserMessageID: active.userMessageID,
                         taskTitle: active.title,
-                        voiceCallID: active.voiceCallID,
-                        disableTools: active.generativeUiDisableTools,
-                        autoGreetContinuityId: active.autoGreetContinuityId,
+                        disableTools: true,
                         roundtripId: active.roundtripId,
                         roundtripSourceDeviceName: active.roundtripSourceDeviceName,
                         generativeUiRequirementOverride: active.generativeUiRequirement,
                         generativeUiRepairAttempted: true,
                         generativeUiRepairNoticeID: repairNotice.id,
-                        generativeUiRetryPrompt: retryPrompt
+                        generativeUiRetryPrompt: retryPrompt,
+                        generativeUiRepairHistory: originalHistory + turnMessages,
+                        roundtripRepairOriginalAssistantIDs: active.roundtripId == nil ? [] : Set(turnAssistants.map(\.id))
                     )
-                    return
+                    if started {
+                        clearTask(token: completedToken, conversationID: conversationID)
+                        return
+                    }
+                    resolveGenerativeUiRepairNotice(repairNotice.id, in: index, succeeded: false)
+                    repairFailed = true
+                    resolvedTerminal = .failed
+                    failureMessage = DesktopGenerativeUiRequestPolicy.repairFailedText
                 }
             }
 
@@ -959,33 +997,38 @@ extension DesktopWorkspace {
             conversations[index].updatedAt = Date()
             persist(conversations[index])
             let writer = persistence
-            let completedToken = active.token
             let finalAssistant = conversations[index].messages.last {
                 $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
             }
             active.onVoiceReplyFinished?(finalAssistant)
             let notify = !active.usesTools && (terminal == .complete || terminal == .failed)
-            let canonicalIDs = Set(conversations[index].messages.map(\.id))
-            for queueIndex in instructionQueue.indices where instructionQueue[queueIndex].conversationID == conversationID
-                && instructionQueue[queueIndex].runID == completedToken && !canonicalIDs.contains(instructionQueue[queueIndex].id) {
-                instructionQueue[queueIndex].status = .pending
-            }
             clearTask(token: completedToken, conversationID: conversationID)
             if let roundtripId = active.roundtripId {
-                let extractedText = turnAssistants
+                let original = active.generativeUiRepairAttempted
+                    ? conversations[index].messages.filter { active.roundtripRepairOriginalAssistantIDs.contains($0.id) }
+                    : turnAssistants
+                let returnedAssistants = if active.generativeUiRepairAttempted, !repairFailed {
+                    original + turnAssistants
+                } else {
+                    original
+                }
+                let replyTexts = returnedAssistants
                     .map { stripAssistantBubbleSplitMarkers(text: $0.text).trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
-                    .joined(separator: "\n\n")
-                let extractedImages = turnAssistants.flatMap(\.images).filter { image in
+                let extractedImages = returnedAssistants.flatMap(\.images).filter { image in
                     !CrossDeviceScreenRelay.isCapture(id: "", mimeType: "image/jpeg", filename: image.name ?? image.title, textPreview: nil)
                 }
+                let returnsOriginalAfterRepairFailure = repairFailed && terminal == .failed
+                    && (!replyTexts.isEmpty || !extractedImages.isEmpty)
+                let replyText = (replyTexts + (returnsOriginalAfterRepairFailure ? [DesktopGenerativeUiRequestPolicy.repairFailedText] : []))
+                    .joined(separator: "\n\n")
                 let reason = failureMessage
                 Task { @MainActor [weak self] in
                     await writer?.value
                     await self?.finalizeCrossDeviceRoundtrip(
                         roundtripId: roundtripId,
-                        terminal: terminal,
-                        replyText: extractedText,
+                        terminal: returnsOriginalAfterRepairFailure ? .complete : terminal,
+                        replyText: replyText,
                         replyImages: extractedImages,
                         failureReason: reason
                     )
@@ -1027,9 +1070,7 @@ extension DesktopWorkspace {
             }
             // stopAll can synchronously deliver the cancellation that frees a slot.
             guard !isTerminating else { return }
-            let hasPendingSupplement = terminal == .complete && instructionQueue.contains(where: {
-                $0.conversationID == conversationID && $0.kind == .supplement && $0.runID == completedToken && $0.status == .pending
-            })
+            let hasPendingSupplement = terminal == .complete && pendingSupplement
             let hasPendingNewTask = instructionQueue.contains(where: {
                 $0.kind == .newTask && $0.status == .pending
             })
@@ -1063,6 +1104,19 @@ extension DesktopWorkspace {
             active.lastCheckpoint = Date()
             activeTasks[resolvedToken] = active
             persist(conversations[index], streamingCheckpoint: true)
+        }
+    }
+
+    private func resolveGenerativeUiRepairNotice(_ noticeID: UUID?, in index: Int, succeeded: Bool) {
+        guard let noticeIndex = conversations[index].messages.firstIndex(where: {
+            DesktopGenerativeUiRequestPolicy.isGeneratedRepairNotice($0, expectedID: noticeID)
+        }) else { return }
+        if succeeded {
+            conversations[index].messages.remove(at: noticeIndex)
+        } else {
+            let text = DesktopGenerativeUiRequestPolicy.repairFailedText
+            conversations[index].messages[noticeIndex].text = text
+            conversations[index].messages[noticeIndex].parts = [.text(text)]
         }
     }
 

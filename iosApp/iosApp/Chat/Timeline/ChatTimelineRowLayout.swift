@@ -7,16 +7,20 @@ enum ChatTimelineRowLayoutInvalidation {
     /// 因此内部 `ParagraphUIView` / Markdown 子树透传该哨兵时必须直接忽略——绝不可传 `nil` 或 `""`，
     /// 否则会落入全局 `unscopedGeneration` 分支清空所有历史行布局缓存。
     static let graphHostContainedID = "__chat_streaming_graph_host__"
+    private struct RowGeneration {
+        var count: UInt64 = 0
+        var remeasureOnChildUpdate = false
+    }
     nonisolated(unsafe) private static var isHookInstalled = false
     nonisolated(unsafe) private static var unscopedGeneration: UInt64 = 0
-    nonisolated(unsafe) private static var rowGenerations: [String: UInt64] = [:]
+    nonisolated(unsafe) private static var rowGenerations: [String: RowGeneration] = [:]
     #if DEBUG
     nonisolated(unsafe) static var placedRowBounds: [String: CGRect] = [:]
     nonisolated(unsafe) static var placedSubAgentCardSizes: [String: CGSize] = [:]
     nonisolated(unsafe) private static var subAgentCardToggleHandlers: [String: () -> Void] = [:]
 
     static func rowGenerationForTesting(_ messageID: String) -> UInt64 {
-        rowGenerations[messageID, default: 0]
+        rowGenerations[messageID]?.count ?? 0
     }
 
     static func unscopedGenerationForTesting() -> UInt64 {
@@ -50,14 +54,14 @@ enum ChatTimelineRowLayoutInvalidation {
                 return
             }
             if let messageID, !messageID.isEmpty {
-                rowGenerations[messageID, default: 0] &+= 1
+                rowGenerations[messageID, default: RowGeneration()].count &+= 1
             } else {
                 unscopedGeneration &+= 1
             }
         }
     }
 
-    static func markRowDirty(_ messageID: String?) {
+    static func markRowDirty(_ messageID: String?, remeasureOnChildUpdate: Bool = false) {
         installHookIfNeeded()
         if messageID == graphHostContainedID {
             return
@@ -70,7 +74,16 @@ enum ChatTimelineRowLayoutInvalidation {
             rowGenerations.removeAll(keepingCapacity: true)
             unscopedGeneration &+= 1
         }
-        rowGenerations[messageID, default: 0] &+= 1
+        rowGenerations[messageID, default: RowGeneration()].count &+= 1
+        if remeasureOnChildUpdate {
+            rowGenerations[messageID, default: RowGeneration()].remeasureOnChildUpdate = true
+        }
+    }
+
+    static func remeasuresOnChildUpdate(_ messageID: String) -> Bool {
+        // A native disclosure can change its measured height after the first invalidated pass.
+        // Honor subsequent SwiftUI child updates for its row and containing history chunk.
+        rowGenerations[messageID]?.remeasureOnChildUpdate == true
     }
 
     static func currentToken(for messageID: String, layoutSignature: Int) -> Int {
@@ -78,7 +91,7 @@ enum ChatTimelineRowLayoutInvalidation {
         let prefs = IOSChatRenderPreferences.shared
         var hasher = Hasher()
         hasher.combine(unscopedGeneration)
-        hasher.combine(rowGenerations[messageID, default: 0])
+        hasher.combine(rowGenerations[messageID]?.count ?? 0)
         hasher.combine(layoutSignature)
         hasher.combine(prefs.fontScale)
         hasher.combine(prefs.chatFont)
@@ -95,7 +108,7 @@ enum ChatTimelineRowLayoutInvalidation {
         hasher.combine(unscopedGeneration)
         hasher.combine(orderedMessageIDs.count)
         for messageID in orderedMessageIDs {
-            hasher.combine(rowGenerations[messageID, default: 0])
+            hasher.combine(rowGenerations[messageID]?.count ?? 0)
         }
         hasher.combine(layoutSignature)
         hasher.combine(prefs.fontScale)
@@ -150,7 +163,8 @@ struct ChatTimelineChunkLayout: Layout {
                 orderedMessageIDs: orderedMessageIDs,
                 layoutSignature: layoutSignature
             )
-            if cache.invalidationToken == token, !cache.sizes.isEmpty {
+            if cache.invalidationToken == token, !cache.sizes.isEmpty,
+               !orderedMessageIDs.contains(where: ChatTimelineRowLayoutInvalidation.remeasuresOnChildUpdate) {
                 return
             }
             cache.invalidationToken = token
@@ -270,7 +284,8 @@ struct ChatTimelineRowLayout: Layout {
                 for: messageID,
                 layoutSignature: layoutSignature
             )
-            if cache.invalidationToken == token, !cache.sizes.isEmpty {
+            if cache.invalidationToken == token, !cache.sizes.isEmpty,
+               !ChatTimelineRowLayoutInvalidation.remeasuresOnChildUpdate(messageID) {
                 return
             }
             cache.invalidationToken = token

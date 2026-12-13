@@ -16,9 +16,9 @@ final class DesktopGenerativeWidgetActionHandler: Equatable {
         lhs === rhs
     }
 
-    let handle: @MainActor (String) -> Void
+    let handle: @MainActor (String, UUID) -> Void
 
-    init(handle: @escaping @MainActor (String) -> Void) {
+    init(handle: @escaping @MainActor (String, UUID) -> Void) {
         self.handle = handle
     }
 }
@@ -36,6 +36,7 @@ struct DesktopGenerativeWidgetCard: View {
     var enabled = true
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.desktopGenerativeWidgetActionHandler) private var actionHandler
+    @Environment(\.desktopIntelligentUIConversationID) private var conversationID
     @Environment(\.desktopIntelligentUIBusy) private var isBusy
 
     @State private var measuredHeight: CGFloat = desktopWidgetMinHeight
@@ -204,10 +205,12 @@ struct DesktopGenerativeWidgetCard: View {
     @ViewBuilder
     private var actionRow: some View {
         if settings.enableActions, widget.complete, !widget.actions.isEmpty {
+            let owner = conversationID.flatMap(UUID.init(uuidString:))
             HStack(spacing: 8) {
                 ForEach(widget.actions.prefix(3)) { action in
                     Button {
-                        actionHandler?.handle(action.toUserPrompt(widgetTitle: widget.title))
+                        guard let owner else { return }
+                        actionHandler?.handle(action.toUserPrompt(widgetTitle: widget.title), owner)
                     } label: {
                         Text(action.label)
                             .font(.system(size: 12, weight: .medium))
@@ -215,7 +218,7 @@ struct DesktopGenerativeWidgetCard: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(isBusy || actionHandler == nil)
+                    .disabled(isBusy || actionHandler == nil || owner == nil)
                 }
             }
         }
@@ -338,6 +341,129 @@ final class DesktopScrollForwardingWKWebView: WKWebView {
     }
 }
 
+// MARK: - Offline Widget Navigation
+
+@MainActor
+class DesktopWidgetDocumentHost: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private static let offlineRules = Task { @MainActor in
+        try? await WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "amber-widget-offline-v1",
+            encodedContentRuleList: """
+            [
+              {"trigger":{"url-filter":"^https?:"},"action":{"type":"block"}},
+              {"trigger":{"url-filter":"^wss?:"},"action":{"type":"block"}},
+              {"trigger":{"url-filter":"^ftp:"},"action":{"type":"block"}},
+              {"trigger":{"url-filter":"^amber-full-html-resource:"},"action":{"type":"block"}}
+            ]
+            """
+        )
+    }
+
+    private var loadTask: Task<Void, Never>?
+    private var pendingDocumentURL: URL?
+    private var documentNavigation: WKNavigation?
+
+    func loadDocument(
+        _ html: String,
+        in webView: WKWebView,
+        baseURL: URL? = nil,
+        contentSecurityPolicy: String? = nil
+    ) {
+        closeDocument()
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        loadTask = Task { [weak self, weak webView] in
+            let rules = await Self.offlineRules.value
+            guard !Task.isCancelled, let self, let webView else { return }
+            if let rules {
+                webView.configuration.userContentController.add(rules)
+                pendingDocumentURL = baseURL ?? URL(string: "about:blank")
+                if let contentSecurityPolicy {
+                    guard let baseURL,
+                          let response = HTTPURLResponse(url: baseURL, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
+                            "Content-Type": "text/html; charset=utf-8",
+                            "Content-Security-Policy": contentSecurityPolicy.compactSpaces()
+                          ]) else { return }
+                    // The response policy is active before WebKit parses any of the generated HTML.
+                    documentNavigation = webView.loadSimulatedRequest(
+                        URLRequest(url: baseURL), response: response, responseData: Data(html.utf8)
+                    )
+                } else {
+                    documentNavigation = webView.loadHTMLString(html, baseURL: baseURL)
+                }
+            } else {
+                pendingDocumentURL = URL(string: "about:blank")
+                documentNavigation = webView.loadHTMLString(
+                    DesktopWidgetWebHTMLBuilder.errorPage("无法启用离线可视化。"), baseURL: nil
+                )
+            }
+        }
+    }
+
+    func closeDocument() {
+        loadTask?.cancel()
+        loadTask = nil
+        pendingDocumentURL = nil
+        documentNavigation = nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let destination = navigationAction.request.url,
+              navigationAction.targetFrame?.isMainFrame == true,
+              !navigationAction.shouldPerformDownload else {
+            decisionHandler(.cancel)
+            return
+        }
+        if destination == pendingDocumentURL, navigationAction.navigationType == .other {
+            pendingDocumentURL = nil
+            decisionHandler(.allow)
+            return
+        }
+        // Preserve local fragment jumps used by the expanded decks.
+        if pendingDocumentURL == nil, let currentURL = webView.url,
+           var current = URLComponents(url: currentURL, resolvingAgainstBaseURL: false),
+           var target = URLComponents(url: destination, resolvingAgainstBaseURL: false),
+           target.fragment != nil {
+            current.fragment = nil
+            target.fragment = nil
+            if current == target {
+                decisionHandler(.allow)
+                return
+            }
+        }
+        decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let documentNavigation, navigation === documentNavigation else { return }
+        documentDidFinish(in: webView)
+    }
+
+    func documentDidFinish(in webView: WKWebView) {}
+
+    func webView(
+        _ webView: WKWebView,
+        decideMediaCapturePermissionsFor origin: WKSecurityOrigin,
+        initiatedBy frame: WKFrameInfo,
+        type: WKMediaCaptureType
+    ) async -> WKPermissionDecision {
+        .deny
+    }
+
+    @available(macOS 27.0, *)
+    func webView(
+        _ webView: WKWebView,
+        requestGeolocationPermissionFor origin: WKSecurityOrigin,
+        initiatedBy frame: WKFrameInfo
+    ) async -> WKPermissionDecision {
+        .deny
+    }
+}
+
 // MARK: - Inline / Interactive Safe HTML/SVG WebView
 
 private struct DesktopSafeGenerativeWidgetWebView: NSViewRepresentable {
@@ -373,12 +499,12 @@ private struct DesktopSafeGenerativeWidgetWebView: NSViewRepresentable {
 
         let webView = DesktopScrollForwardingWKWebView(frame: .zero, configuration: config)
         webView.forwardsVerticalScrollToParent = !interactive
-        webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
+        webView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         context.coordinator.attach(webView: webView, isDark: isDark)
-        webView.loadHTMLString(
+        context.coordinator.loadDocument(
             DesktopWidgetWebHTMLBuilder.receiverHTML(interactive: interactive, isDark: isDark),
-            baseURL: URL(string: "https://amberagent.widget.local/")
+            in: webView
         )
         context.coordinator.push(html: DesktopWidgetWebHTMLBuilder.stableStreamingHTML(html) ?? html)
         return webView
@@ -396,12 +522,13 @@ private struct DesktopSafeGenerativeWidgetWebView: NSViewRepresentable {
     static func dismantleNSView(_ webView: DesktopScrollForwardingWKWebView, coordinator: Coordinator) {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "amberWidget")
         webView.navigationDelegate = nil
+        webView.uiDelegate = nil
         webView.stopLoading()
         coordinator.close()
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    final class Coordinator: DesktopWidgetDocumentHost, WKScriptMessageHandler {
         var minHeight: CGFloat
         var maxHeight: CGFloat
         var onResize: (CGFloat) -> Void
@@ -426,6 +553,7 @@ private struct DesktopSafeGenerativeWidgetWebView: NSViewRepresentable {
         }
 
         func close() {
+            closeDocument()
             pendingPush?.cancel()
             pendingPush = nil
             webView = nil
@@ -434,7 +562,9 @@ private struct DesktopSafeGenerativeWidgetWebView: NSViewRepresentable {
         func updateThemeIfNeeded(isDark: Bool) {
             guard currentIsDark != isDark else { return }
             currentIsDark = isDark
-            guard documentReady, let webView else { return }
+            guard let webView else { return }
+            webView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+            guard documentReady else { return }
             let css = DesktopWidgetWebHTMLBuilder.themeStylesheet(isDark: isDark)
             let script = "window.__amberWidgetSetTheme && window.__amberWidgetSetTheme(\(DesktopWidgetWebHTMLBuilder.jsStringLiteral(css)), \(isDark ? "true" : "false"));"
             webView.evaluateJavaScript(script)
@@ -461,7 +591,7 @@ private struct DesktopSafeGenerativeWidgetWebView: NSViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard let webView, message.webView === webView,
+            guard let webView, message.webView === webView, message.frameInfo.isMainFrame,
                   let body = message.body as? [String: Any],
                   let type = body["type"] as? String else { return }
             switch type {
@@ -472,17 +602,12 @@ private struct DesktopSafeGenerativeWidgetWebView: NSViewRepresentable {
                 }
             case "tap":
                 onTap?()
-            case "openUrl":
-                if let raw = body["url"] as? String, let url = URL(string: raw),
-                   DesktopWidgetWebHTMLBuilder.isSafeExternalURL(url) {
-                    NSWorkspace.shared.open(url)
-                }
             default:
                 break
             }
         }
 
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        override func documentDidFinish(in webView: WKWebView) {
             documentReady = true
             pendingPush?.cancel()
             flushLatestHTML()
@@ -491,32 +616,12 @@ private struct DesktopSafeGenerativeWidgetWebView: NSViewRepresentable {
                 "window.__amberWidgetSetTheme && window.__amberWidgetSetTheme(\(DesktopWidgetWebHTMLBuilder.jsStringLiteral(css)), \(currentIsDark ? "true" : "false"));"
             )
         }
-
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
-        ) {
-            guard let url = navigationAction.request.url else {
-                decisionHandler(.allow)
-                return
-            }
-            let scheme = url.scheme?.lowercased() ?? ""
-            if scheme == "about" || scheme == "data" || scheme == "blob" || url.host == "amberagent.widget.local" {
-                decisionHandler(.allow)
-                return
-            }
-            if DesktopWidgetWebHTMLBuilder.isSafeExternalURL(url) {
-                NSWorkspace.shared.open(url)
-            }
-            decisionHandler(.cancel)
-        }
     }
 }
 
 // MARK: - Rich Sandbox WebView (vchart / slides)
 
-private struct DesktopRichSandboxWebView: NSViewRepresentable {
+struct DesktopRichSandboxWebView: NSViewRepresentable {
     let renderer: String
     let specJson: String
     let isDark: Bool
@@ -529,14 +634,16 @@ private struct DesktopRichSandboxWebView: NSViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.userContentController.addUserScript(DesktopWidgetWebHTMLBuilder.themeUserScript(slides: true))
         let webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
+        webView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         context.coordinator.load(in: webView)
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        webView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         if context.coordinator.renderer != renderer || context.coordinator.specJson != specJson {
             context.coordinator.renderer = renderer
             context.coordinator.specJson = specJson
@@ -545,12 +652,14 @@ private struct DesktopRichSandboxWebView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.closeDocument()
         webView.navigationDelegate = nil
+        webView.uiDelegate = nil
         webView.stopLoading()
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: DesktopWidgetDocumentHost {
         var renderer: String
         var specJson: String
         private var pendingSpec: String?
@@ -561,29 +670,30 @@ private struct DesktopRichSandboxWebView: NSViewRepresentable {
         }
 
         func load(in webView: WKWebView) {
+            pendingSpec = nil
             if renderer == "vchart" {
                 let validation = IOSVChartSpecValidator.validateChartSpec(specJson)
                 guard validation.valid else {
-                    webView.loadHTMLString(
+                    loadDocument(
                         DesktopWidgetWebHTMLBuilder.errorPage("图表配置校验失败：\(validation.reason ?? "")"),
-                        baseURL: nil
+                        in: webView
                     )
                     return
                 }
             } else if renderer == "slides" {
                 let validation = IOSVChartSpecValidator.validateSlidesSpec(specJson)
                 guard validation.valid else {
-                    webView.loadHTMLString(
+                    loadDocument(
                         DesktopWidgetWebHTMLBuilder.errorPage("幻灯片配置校验失败：\(validation.reason ?? "")"),
-                        baseURL: nil
+                        in: webView
                     )
                     return
                 }
             }
             guard let sandboxHTML = DesktopGenerativeSandboxHTMLCache.shared.sandboxHTML(for: renderer) else {
-                webView.loadHTMLString(
+                loadDocument(
                     DesktopWidgetWebHTMLBuilder.errorPage("缺少本地渲染模板（\(renderer)）。"),
-                    baseURL: nil
+                    in: webView
                 )
                 return
             }
@@ -593,32 +703,24 @@ private struct DesktopRichSandboxWebView: NSViewRepresentable {
                 extension: "html",
                 subdirectory: "generative-libs"
             )?.deletingLastPathComponent()
-            webView.loadHTMLString(sandboxHTML, baseURL: baseURL)
+            loadDocument(sandboxHTML, in: webView, baseURL: baseURL)
         }
 
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        override func documentDidFinish(in webView: WKWebView) {
             guard let spec = pendingSpec else { return }
             pendingSpec = nil
-            let safe = DesktopWidgetWebHTMLBuilder.toScriptSafeJSONString(spec)
-            let fn = renderer == "slides" ? "__renderSlides" : "__renderChart"
-            webView.evaluateJavaScript("window.\(fn) && window.\(fn)(\(DesktopWidgetWebHTMLBuilder.jsStringLiteral(safe)));")
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
-        ) {
-            guard let url = navigationAction.request.url else {
-                decisionHandler(.allow)
-                return
+            let script = if renderer == "slides" {
+                "window.__renderSlides?.(spec);"
+            } else {
+                """
+                const appearance = matchMedia('(prefers-color-scheme: dark)');
+                const applyTheme = () => window.VChart?.ThemeManager?.setCurrentTheme(appearance.matches ? 'dark' : 'light');
+                applyTheme();
+                appearance.addEventListener('change', applyTheme);
+                window.__renderChart?.(spec);
+                """
             }
-            let scheme = url.scheme?.lowercased() ?? ""
-            if scheme == "about" || scheme == "file" || scheme == "data" || scheme == "blob" {
-                decisionHandler(.allow)
-                return
-            }
-            decisionHandler(.cancel)
+            webView.callAsyncJavaScript(script, arguments: ["spec": spec], in: nil, in: .page, completionHandler: nil)
         }
     }
 }
@@ -660,7 +762,7 @@ final class DesktopFullHTMLRuntimeSchemeHandler: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
 }
 
-private struct DesktopFullHTMLDeckWebView: NSViewRepresentable {
+struct DesktopFullHTMLDeckWebView: NSViewRepresentable {
     let specJson: String
     let isDark: Bool
 
@@ -672,16 +774,18 @@ private struct DesktopFullHTMLDeckWebView: NSViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.userContentController.addUserScript(DesktopWidgetWebHTMLBuilder.themeUserScript())
         // Strictly offline: only register local runtime asset scheme; never register remote proxy fallback.
         config.setURLSchemeHandler(DesktopFullHTMLRuntimeSchemeHandler(), forURLScheme: "amber-full-html")
 
         let webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = context.coordinator
+        webView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         context.coordinator.load(in: webView)
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        webView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         if context.coordinator.specJson != specJson {
             context.coordinator.specJson = specJson
             context.coordinator.load(in: webView)
@@ -689,12 +793,14 @@ private struct DesktopFullHTMLDeckWebView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.closeDocument()
         webView.navigationDelegate = nil
+        webView.uiDelegate = nil
         webView.stopLoading()
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: DesktopWidgetDocumentHost {
         var specJson: String
 
         init(specJson: String) {
@@ -703,40 +809,31 @@ private struct DesktopFullHTMLDeckWebView: NSViewRepresentable {
 
         func load(in webView: WKWebView) {
             guard let deck = IOSGuizangHtmlDeckValidator.normalizeSpecJson(specJson) else {
-                webView.loadHTMLString(
+                loadDocument(
                     DesktopWidgetWebHTMLBuilder.errorPage("全功能 HTML 数据格式不正确。"),
-                    baseURL: nil
+                    in: webView
                 )
                 return
             }
             let validation = IOSGuizangHtmlDeckValidator.validateDeck(deck)
             guard validation.valid else {
-                webView.loadHTMLString(
+                loadDocument(
                     DesktopWidgetWebHTMLBuilder.errorPage("全功能 HTML 校验失败：\(validation.reason ?? "")"),
-                    baseURL: nil
+                    in: webView
                 )
                 return
             }
-            // Strictly offline: disable remote proxy rewriting and remote resource CSP allowance.
-            let html = IOSGuizangHtmlDeckValidator.prepareRuntimeHtml(deck, allowRemoteProxy: false)
-            webView.loadHTMLString(html, baseURL: URL(string: "amber-full-html://deck/"))
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
-        ) {
-            guard let url = navigationAction.request.url else {
-                decisionHandler(.allow)
-                return
-            }
-            let scheme = url.scheme?.lowercased() ?? ""
-            if ["about", "data", "blob", "amber-full-html"].contains(scheme) {
-                decisionHandler(.allow)
-                return
-            }
-            decisionHandler(.cancel)
+            let html = IOSGuizangHtmlDeckValidator.prepareRuntimeHtml(deck.html)
+            loadDocument(
+                html,
+                in: webView,
+                baseURL: URL(string: "amber-full-html://deck/")!,
+                contentSecurityPolicy: """
+                default-src 'none'; script-src 'unsafe-inline' amber-full-html:; style-src 'unsafe-inline';
+                img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; frame-src 'none';
+                worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'
+                """
+            )
         }
     }
 }
@@ -745,12 +842,15 @@ private struct DesktopFullHTMLDeckWebView: NSViewRepresentable {
 
 enum DesktopWidgetWebHTMLBuilder {
     static func themeStylesheet(isDark: Bool) -> String {
-        let base = DesktopPluginThemeCSS.stylesheet(isDark: isDark)
+        let tokens = DesktopPluginThemeCSS.tokenMap(isDark: isDark)
+            .sorted { $0.key < $1.key }
+            .map { "  \($0.key): \($0.value);" }
+            .joined(separator: "\n")
         let colorScheme = isDark ? "dark" : "light"
         return """
-        \(base)
         :root {
           color-scheme: \(colorScheme);
+        \(tokens)
           --bg: var(--amber-paper);
           --fg: var(--amber-ink);
           --surface: var(--amber-card);
@@ -842,18 +942,14 @@ enum DesktopWidgetWebHTMLBuilder {
           };
           new ResizeObserver(report).observe(root);
           document.addEventListener('click',function(event){
-            if(!event.isTrusted) return;
             var target=event.target;
             var anchor=target&&target.closest?target.closest('a[href]'):null;
             if(anchor){
               var href=anchor.getAttribute('href')||'';
-              if(href.indexOf('http://')===0||href.indexOf('https://')===0){
-                event.preventDefault();
-                post({type:'openUrl',url:href});
-              }
+              if(href.charAt(0)!=='#') event.preventDefault();
               return;
             }
-            if(event.defaultPrevented) return;
+            if(!event.isTrusted||event.defaultPrevented) return;
             \(interactive ? "" : "event.preventDefault(); post({type:'tap'});")
           });
           report();
@@ -897,17 +993,39 @@ enum DesktopWidgetWebHTMLBuilder {
         return "\"\""
     }
 
-    static func toScriptSafeJSONString(_ value: String) -> String {
-        value.replacingOccurrences(of: "<", with: "\\u003C")
-            .replacingOccurrences(of: ">", with: "\\u003E")
-            .replacingOccurrences(of: "&", with: "\\u0026")
-            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
-            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
-    }
-
-    static func isSafeExternalURL(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else { return false }
-        return scheme == "http" || scheme == "https"
+    @MainActor
+    static func themeUserScript(slides: Bool = false) -> WKUserScript {
+        let darkSlides = slides ? """
+        :root .slide {
+          --slide-bg: var(--bg);
+          --ink: var(--fg);
+          --muted: var(--sub);
+          --faint: var(--amber-ink-tertiary);
+          --hairline: var(--amber-hairline-strong);
+          --accent: var(--primary);
+          --accent-soft: var(--amber-accent-soft);
+        }
+        :root .slide .slide-inner { background: none; }
+        :root .slide .panel, :root .slide .metric, :root .slide .media {
+          background: var(--surface);
+          border-color: var(--hairline);
+        }
+        :root .slide .subtitle { color: var(--muted); }
+        """ : ""
+        let css = """
+        \(themeStylesheet(isDark: false))
+        @media (prefers-color-scheme: dark) {
+          \(themeStylesheet(isDark: true))
+          \(darkSlides)
+        }
+        """
+        return WKUserScript(source: """
+        (() => {
+          const style = document.createElement('style');
+          style.textContent = \(jsStringLiteral(css));
+          document.documentElement.append(style);
+        })();
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: true)
     }
 
     static func errorPage(_ message: String) -> String {

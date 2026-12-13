@@ -456,20 +456,24 @@ enum IOSIntelligentUIProtocol {
         var segments: [IOSIntelligentUISegment] = []
         var cursor = text.startIndex
         var plainStart = cursor
-        var ordinaryFence: (character: Character, count: Int)?
+        var ordinaryFence: GenUISegmentedFenceFilter.OpeningFence?
+        var blockContext = GenUISegmentedFenceFilter.BlockContext()
         var cardSeen = false
         while cursor < text.endIndex {
-            let lineEnd = text[cursor...].firstIndex(of: "\n") ?? text.endIndex
+            let lineEnd = text[cursor...].firstIndex(where: \.isNewline) ?? text.endIndex
             let nextLine = lineEnd < text.endIndex ? text.index(after: lineEnd) : text.endIndex
-            let line = String(text[cursor..<lineEnd]).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            let line = text[cursor..<lineEnd]
             if let fence = ordinaryFence {
-                if isClosing(line, character: fence.character, count: fence.count) { ordinaryFence = nil }
+                if GenUISegmentedFenceFilter.isClosingFence(line, marker: fence.marker, minLength: fence.runLength) {
+                    ordinaryFence = nil
+                }
                 cursor = nextLine
                 continue
             }
-            guard let opening = openingFence(line) else { cursor = nextLine; continue }
-            guard opening.info == "task-ui", opening.character == "`" else {
-                ordinaryFence = (opening.character, opening.count)
+            guard blockContext.isTopLevel(line),
+                  let opening = GenUISegmentedFenceFilter.parseOpeningFence(line) else { cursor = nextLine; continue }
+            guard opening.genUITag == .taskUI else {
+                ordinaryFence = opening
                 cursor = nextLine
                 continue
             }
@@ -479,9 +483,11 @@ enum IOSIntelligentUIProtocol {
             var closingStart: String.Index?
             cursor = nextLine
             while cursor < text.endIndex {
-                let end = text[cursor...].firstIndex(of: "\n") ?? text.endIndex
+                let end = text[cursor...].firstIndex(where: \.isNewline) ?? text.endIndex
                 let following = end < text.endIndex ? text.index(after: end) : text.endIndex
-                if isClosing(String(text[cursor..<end]), character: "`", count: opening.count) {
+                if GenUISegmentedFenceFilter.isClosingFence(
+                    text[cursor..<end], marker: opening.marker, minLength: opening.runLength
+                ) {
                     closingStart = cursor
                     cursor = following
                     break
@@ -510,22 +516,6 @@ enum IOSIntelligentUIProtocol {
         }
         if plainStart < text.endIndex { segments.append(.text(String(text[plainStart...]))) }
         return segments
-    }
-
-    private static func openingFence(_ line: String) -> (character: Character, count: Int, info: String)? {
-        let indentation = line.prefix(while: { $0 == " " }).count
-        guard indentation <= 3 else { return nil }
-        let body = line.dropFirst(indentation)
-        guard let character = body.first, character == "`" || character == "~" else { return nil }
-        let count = body.prefix(while: { $0 == character }).count
-        guard count >= 3 else { return nil }
-        let info = body.dropFirst(count).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (character, count, info)
-    }
-
-    private static func isClosing(_ line: String, character: Character, count: Int) -> Bool {
-        guard let fence = openingFence(line) else { return false }
-        return fence.character == character && fence.count >= count && fence.info.isEmpty
     }
 
     private static func checkComponentKeys(_ object: [String: Any], depth: Int, count: inout Int) throws {

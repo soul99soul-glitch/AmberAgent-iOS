@@ -1,4 +1,7 @@
+import AppKit
 import Foundation
+import SwiftUI
+@preconcurrency import WebKit
 import XCTest
 @testable import AmberMac
 
@@ -7,6 +10,8 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
     private final class ScriptedProvider: DesktopTextProvider {
         var runs: [DesktopGeneration] = []
         var requests: [[DesktopMessage]] = []
+        var runContexts: [DesktopRunContext] = []
+        var failOnAttempt: Int?
 
         func start(
             configuration: DesktopProviderConfiguration,
@@ -14,10 +19,22 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
             messages: [DesktopMessage],
             responseID: UUID
         ) throws -> DesktopGeneration {
+            requests.append(messages)
+            if failOnAttempt == requests.count { throw DesktopRuntimeError.message("Scripted startup failure") }
             let run = DesktopGeneration()
             runs.append(run)
-            requests.append(messages)
             return run
+        }
+
+        func start(
+            configuration: DesktopProviderConfiguration,
+            apiKey: String,
+            messages: [DesktopMessage],
+            responseID: UUID,
+            context: DesktopRunContext
+        ) throws -> DesktopGeneration {
+            runContexts.append(context)
+            return try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: responseID)
         }
     }
 
@@ -39,6 +56,70 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
             initialConversations: [conversation]
         )
         return (workspace, provider)
+    }
+
+    private struct TranscriptHost: View {
+        let workspace: DesktopWorkspace
+
+        var body: some View {
+            if let conversation = workspace.selectedConversation {
+                DesktopTranscript(conversation: conversation, workspace: workspace, focusRequest: nil)
+            }
+        }
+    }
+
+    func testTranscriptRendersTheSameWidgetFromHistoryAndBeforeTheLiveFenceCloses() async throws {
+        let (workspace, _) = try makeWorkspace()
+        let selected = try XCTUnwrap(workspace.selectedConversation)
+        let markdown = """
+        ```show-widget
+        {"title":"流程","widget_code":"<svg viewBox=\\"0 0 680 180\\"><text x=\\"40\\" y=\\"80\\">ABCDEFGHIJKLMNOPQRSTUVWXYZ</text></svg>"}
+        """
+        let restored = DesktopMessage(role: .assistant, text: markdown + "\n```", state: .complete)
+        let stored = try JSONDecoder().decode(DesktopMessage.self, from: JSONEncoder().encode(restored))
+        let index = try XCTUnwrap(workspace.conversations.firstIndex(where: { $0.id == selected.id }))
+        workspace.conversations[index].messages = [stored]
+        let host = NSHostingView(rootView: TranscriptHost(workspace: workspace))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 790),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.close() }
+        try await waitForTranscriptWidget(in: host, count: 1)
+
+        workspace.draft = "展示另一个流程"
+        workspace.send()
+        workspace.apply([
+            .snapshot(text: markdown + "\n", reasoning: "", canonicalJSON: nil, unsupportedPartCount: 0, tools: [])
+        ])
+        try await waitForTranscriptWidget(in: host, count: 2)
+        workspace.apply([.cancelled])
+    }
+
+    private func waitForTranscriptWidget(in host: NSView, count: Int) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while ContinuousClock.now < deadline {
+            host.layoutSubtreeIfNeeded()
+            var rendered = 0
+            for view in transcriptWebViews(in: host) {
+                if let visible = try? await view.evaluateJavaScript(
+                    "document.querySelector('#root svg text')?.textContent === 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'"
+                ) as? Bool, visible {
+                    rendered += 1
+                }
+            }
+            if rendered >= count { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail("Expected \(count) visible transcript widget(s)")
+    }
+
+    private func transcriptWebViews(in view: NSView) -> [WKWebView] {
+        if let webView = view as? WKWebView { return [webView] }
+        return view.subviews.flatMap(transcriptWebViews(in:))
     }
 
     // MARK: - 1. KMP Shared Planning & Protocol Linkage
@@ -219,6 +300,159 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
             .cancelled
         ])
         XCTAssertEqual(provider.runs.count, 1, "Cancelled turns must never trigger repair retry")
+    }
+
+    func testTerminalRepairUsesTheOriginalConcurrentTurnAndDisablesTools() throws {
+        let (workspace, provider) = try makeWorkspace()
+        let owner = try XCTUnwrap(workspace.selectedID)
+        workspace.agentTasks.toolsEnabled = true
+        workspace.agentTasks.subagentsEnabled = true
+        let originalUser = "画一个仓库分拣流程图"
+        let originalReply = "分拣环节包括入库、拣取和复核。"
+        let concurrentUser = "另一条并发请求，解释法定假日。"
+        workspace.draft = originalUser
+        workspace.send()
+        let first = try XCTUnwrap(workspace.activeTasks(in: owner).first)
+        workspace.draft = concurrentUser
+        workspace.send()
+        let second = try XCTUnwrap(workspace.activeTasks(in: owner).last)
+        XCTAssertNotEqual(first.token, second.token)
+
+        workspace.apply([
+            .snapshot(text: originalReply, reasoning: "", canonicalJSON: nil, unsupportedPartCount: 0, tools: []), .complete
+        ], for: owner, token: first.token)
+
+        XCTAssertEqual(provider.runs.count, 3)
+        let repairRequest = try XCTUnwrap(provider.requests.last)
+        XCTAssertTrue(repairRequest.contains { $0.role == .user && $0.text.contains(originalUser) })
+        XCTAssertTrue(repairRequest.contains { $0.role == .assistant && $0.text == originalReply })
+        XCTAssertFalse(repairRequest.contains { $0.text.contains(concurrentUser) })
+        XCTAssertFalse(repairRequest.contains { $0.text == DesktopGenerativeUiRequestPolicy.repairNoticeText })
+        XCTAssertEqual(repairRequest.last?.role, .user)
+        XCTAssertTrue(repairRequest.last?.text.contains("Visible Generative UI Retry") == true)
+        XCTAssertEqual(provider.runContexts.first?.engineEnabled, true)
+        XCTAssertEqual(provider.runContexts.last?.engineEnabled, false)
+        let transcript = try XCTUnwrap(workspace.selectedConversation?.messages)
+        XCTAssertEqual(transcript.map(\.text), [originalUser, originalReply, DesktopGenerativeUiRequestPolicy.repairNoticeText, "", concurrentUser, ""])
+        XCTAssertNotNil(workspace.activeTasks[second.token])
+    }
+
+    func testPendingSupplementStartsAfterTheOriginalTurnWithoutARepair() async throws {
+        let (workspace, provider) = try makeWorkspace()
+        let owner = try XCTUnwrap(workspace.selectedID)
+        workspace.agentTasks.toolsEnabled = true
+        workspace.draft = "画一个服务架构图"
+        workspace.send()
+        let first = try XCTUnwrap(workspace.activeTasks(in: owner).first)
+        workspace.selectSupplementTarget(first.token)
+        let supplement = "请补充接口超时处理细节。"
+        workspace.draft = supplement
+        workspace.send()
+        XCTAssertEqual(workspace.drainQueuedInstructions(owner: owner, token: first.token).count, 1)
+        XCTAssertEqual(workspace.instructionQueue.first?.status, .delivering)
+
+        workspace.apply([
+            .snapshot(text: "这是原始回答", reasoning: "", canonicalJSON: nil, unsupportedPartCount: 0, tools: []), .complete
+        ], for: owner, token: first.token)
+        let followup = try XCTUnwrap(workspace.queuedRequestTasks[owner]?.task)
+        await followup.value
+
+        XCTAssertEqual(provider.runs.count, 2)
+        XCTAssertTrue(provider.requests.last?.contains { $0.role == .user && $0.text.contains(supplement) } == true)
+        XCTAssertFalse(workspace.selectedConversation?.messages.contains { $0.text == DesktopGenerativeUiRequestPolicy.repairNoticeText } == true)
+    }
+
+    func testStopDoesNotStartRepairWhenCompletionWasAlreadyBuffered() throws {
+        let (workspace, provider) = try makeWorkspace()
+        let owner = try XCTUnwrap(workspace.selectedID)
+        workspace.draft = "画一个服务架构图"
+        workspace.send()
+        let task = try XCTUnwrap(workspace.activeTasks(in: owner).first)
+        let run = try XCTUnwrap(provider.runs.first)
+        run.yield(.snapshot(text: "这里是提供商已交付的文字。", reasoning: "", canonicalJSON: nil, unsupportedPartCount: 0, tools: []))
+        run.yield(.complete)
+
+        workspace.stopTask(task.token)
+
+        XCTAssertEqual(provider.runs.count, 1)
+        XCTAssertEqual(workspace.selectedConversation?.messages.last?.text, "这里是提供商已交付的文字。")
+        XCTAssertEqual(workspace.selectedConversation?.messages.last?.state, .complete)
+        XCTAssertFalse(workspace.isGenerating)
+    }
+
+    func testRepairStartupFailureClearsNoticeAndPreservesOriginalAnswer() throws {
+        let (workspace, provider) = try makeWorkspace()
+        provider.failOnAttempt = 2
+        workspace.draft = "画一个订单状态流程图"
+        workspace.send()
+        let original = "订单从待支付进入处理中，再进入完成。"
+        workspace.apply([
+            .snapshot(text: original, reasoning: "", canonicalJSON: nil, unsupportedPartCount: 0, tools: []), .complete
+        ])
+
+        XCTAssertEqual(provider.requests.count, 2)
+        XCTAssertFalse(workspace.isGenerating)
+        XCTAssertEqual(workspace.selectedConversation?.messages.dropFirst().map(\.text), [original, DesktopGenerativeUiRequestPolicy.repairFailedText])
+    }
+
+    func testWidgetActionSendsOnlyTheActionAndPreservesTheComposer() throws {
+        let (workspace, provider) = try makeWorkspace()
+        let owner = try XCTUnwrap(workspace.selectedID)
+        let draft = "我还在编辑的草稿"
+        let attachment = DesktopImportedDocument(
+            id: UUID(), name: "待发附件.txt", sourceURL: nil, kind: .text,
+            byteCount: 5, text: "draft", image: nil, pageCount: nil, note: nil
+        )
+        let anchor = [attachment.id: "attachment anchor"]
+        let reply = DesktopReplyTo(
+            conversationId: owner.uuidString, originLedgerId: "local:test", eventId: "source",
+            role: "assistant", preview: "草稿引用预览"
+        )
+        workspace.draft = draft
+        workspace.drafts[owner] = draft
+        workspace.pendingAttachments = [attachment]
+        workspace.attachments[owner] = [attachment]
+        workspace.attachmentDraftAnchors[owner] = anchor
+        workspace.pendingReplyDrafts[owner] = reply
+
+        let prompt = "根据可视化解释复核节点。"
+        workspace.generativeWidgetActionHandler.handle(prompt, UUID())
+        XCTAssertTrue(provider.runs.isEmpty)
+        workspace.generativeWidgetActionHandler.handle(prompt, owner)
+
+        let submitted = try XCTUnwrap(workspace.selectedConversation?.messages.first)
+        XCTAssertEqual(submitted.textForEditing, prompt)
+        XCTAssertNil(submitted.replyTo)
+        XCTAssertEqual(workspace.draft, draft)
+        XCTAssertEqual(workspace.drafts[owner], draft)
+        XCTAssertEqual(workspace.pendingAttachments, [attachment])
+        XCTAssertEqual(workspace.attachments[owner], [attachment])
+        XCTAssertEqual(workspace.attachmentDraftAnchors[owner], anchor)
+        XCTAssertEqual(workspace.pendingReplyTo, reply)
+        XCTAssertEqual(provider.runs.count, 1)
+        let userRequest = try XCTUnwrap(provider.requests.first?.last(where: { $0.role == .user }))
+        XCTAssertFalse(userRequest.text.contains(attachment.name))
+        XCTAssertFalse(userRequest.text.contains(reply.preview))
+        XCTAssertFalse(userRequest.text.contains(draft))
+    }
+
+    func testRequiredWidgetMustHaveRenderableContent() throws {
+        let (workspace, provider) = try makeWorkspace()
+        workspace.draft = "画一个订单状态流程图"
+        workspace.send()
+        let oversizedSVG = "<svg width=\"100%\"><rect x=\"10\" data-label=\"\(String(repeating: "x", count: 12_000))\"/></svg>"
+        let json = try DesktopJSON.encode(["title": "流程", "widget_code": oversizedSVG])
+        let fenced = "```show-widget\n\(json)\n```"
+        XCTAssertTrue(IOSGenerativeWidgetParser.parse(fenced, streaming: false).contains { segment in
+            if case .widget(let widget) = segment { return widget.complete }
+            return false
+        })
+
+        workspace.apply([
+            .snapshot(text: fenced, reasoning: "", canonicalJSON: nil, unsupportedPartCount: 0, tools: []), .complete
+        ])
+
+        XCTAssertEqual(provider.runs.count, 2)
     }
 
     // MARK: - 4. macOS Segmented Mode Whitelisted GenUI Fence Passthrough
