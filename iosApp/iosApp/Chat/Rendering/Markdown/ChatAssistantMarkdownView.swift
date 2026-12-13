@@ -178,7 +178,42 @@ struct ChatAssistantMarkdownView: View {
         let liveStreaming = activeStreaming && liveRenderingEnabled
         Group {
             if widgetSettings.enabled && (mayContainWidgetPayload || !taskSegments.isEmpty) {
-                if !taskSegments.isEmpty {
+                if mayContainWidgetPayload && GenUIFenceSegmentParser.mayContainGenUIFence(renderedMarkdown) {
+                    let genUiSegments = GenUIFenceSegmentParser.parse(
+                        renderedMarkdown,
+                        isStreaming: activeStreaming,
+                        surfaceIdPrefix: "stream_\(sourceMessageID ?? "msg")_\(sourceTextPartIndex)",
+                        sourceMessageId: sourceMessageID ?? ""
+                    )
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(Array(genUiSegments.enumerated()), id: \.offset) { idx, seg in
+                            switch seg {
+                            case .text(let subtext):
+                                visualContent(subtext, liveStreaming: liveStreaming, segmentIdentity: "genui:\(idx)")
+                            case .surface(let surface, let isPreview):
+                                GenUINativeSurfaceView(
+                                    surface: surface,
+                                    isPreview: isPreview || activeStreaming,
+                                    isSourceMessageComplete: isSourceMessageComplete && !activeStreaming,
+                                    sourceMessageID: sourceMessageID
+                                )
+                                .id("genui-fence:\(sourceMessageID ?? "msg"):\(surface.surfaceId):\(surface.revision)")
+                            case .loading(let fallback):
+                                HStack(spacing: 8) {
+                                    IOSGenerationActivityIndicator(isActive: liveStreaming)
+                                    Text(fallback ?? "正在构建交互卡片…")
+                                        .font(.footnote)
+                                        .foregroundStyle(AmberTheme.muted)
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            case .fallbackText(let fb):
+                                markdownText(fb, liveStreaming: liveStreaming, cacheIdentitySuffix: "genui-fb:\(idx)")
+                            }
+                        }
+                    }
+                } else if !taskSegments.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(Array(taskSegments.enumerated()), id: \.offset) { index, segment in
                             switch segment {

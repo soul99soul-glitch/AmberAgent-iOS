@@ -6,9 +6,13 @@ import Foundation
 struct IOSSearchToolOutput {
     let text: String
     let parts: [UIMessagePart]
+    let query: String?
+    let results: [IOSSearchResult]
 
-    init(text: String, results: [IOSSearchResult] = []) {
+    init(text: String, results: [IOSSearchResult] = [], query: String? = nil) {
         self.text = text
+        self.query = query
+        self.results = results
         var seen = Set<String>()
         let images: [[String: String]] = results.compactMap { result in
             guard let url = result.images.first(where: { raw in
@@ -108,7 +112,7 @@ enum IOSSearchToolDispatch {
                 query: execution.request.query,
                 results: execution.results,
                 selection: execution.selection
-            ), results: execution.results)
+            ), results: execution.results, query: execution.request.query)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -130,7 +134,7 @@ enum IOSSearchToolDispatch {
                 query: request.query,
                 results: results,
                 selection: fallbackSelection
-            ), results: results)
+            ), results: results, query: request.query)
         }
     }
 

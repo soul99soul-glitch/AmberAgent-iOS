@@ -994,6 +994,23 @@ extension DesktopWorkspace {
 
             let terminal = resolvedTerminal
 
+            // Blueprint §2.4: finalize top-level `genui` fences in completed/aborted assistant messages
+            // into `[beforeText, Text(fallback, metadata["amber.genui.surface"]), afterText]` and update `canonicalJSON`.
+            for msgIdx in conversations[index].messages.indices {
+                let msg = conversations[index].messages[msgIdx]
+                guard msg.role == .assistant,
+                      msg.id == active.assistantID || ownedSet.contains(msg.id),
+                      msg.text.contains("genui") else { continue }
+                let finalized = DesktopGenUIWave2Runtime.finalizeAssistantGenUIFences(
+                    in: msg,
+                    succeeded: terminal == .complete,
+                    enabled: settings.intelligentUIEnabled
+                )
+                if finalized != msg {
+                    conversations[index].messages[msgIdx] = finalized
+                }
+            }
+
             conversations[index].updatedAt = Date()
             persist(conversations[index])
             let writer = persistence

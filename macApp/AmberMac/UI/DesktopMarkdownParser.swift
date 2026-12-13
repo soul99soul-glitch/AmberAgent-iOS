@@ -610,11 +610,16 @@ extension DesktopMessage {
             }
         }
 
+        var seenSurfaceToolCallIDs = Set<String>()
         for part in orderedContentParts {
             switch part.kind {
             case .reasoning:
                 break
             case .text:
+                if role != .user, let surfaceJSON = part.genUiSurfaceJSON, !surfaceJSON.isEmpty {
+                    append(.genUiSurface(surfaceJSON: surfaceJSON, fallback: part.text ?? "", toolCallID: nil))
+                    continue
+                }
                 guard let text = part.text, !text.isEmpty else { continue }
                 if role == .user {
                     let parsed = DesktopMarkdownParser.splitParagraphMedia(text, streaming: streaming)
@@ -643,7 +648,24 @@ extension DesktopMessage {
             case .audio:
                 if let audio = part.audio { append(.audio(audio)) }
             case .tool:
-                if let tool = part.tool { append(.tool(tool)) }
+                if let tool = part.tool {
+                    let isRenderTool = tool.name == GenUINativeSurface.renderNativeToolName
+                        || tool.name == GenUINativeSurface.renderLiveToolName
+                    if !isRenderTool {
+                        append(.tool(tool))
+                    }
+                    if let surfaceJSON = tool.genUiSurfaceJSON, !surfaceJSON.isEmpty,
+                       seenSurfaceToolCallIDs.insert(tool.id).inserted {
+                        append(.genUiSurface(surfaceJSON: surfaceJSON, fallback: tool.output, toolCallID: tool.id))
+                    }
+                }
+            }
+        }
+        // When `hidesToolCalls` stripped `.tool` parts from `parts`, still surface any tool-bound GenUI card (§2.4).
+        for tool in tools {
+            if let surfaceJSON = tool.genUiSurfaceJSON, !surfaceJSON.isEmpty,
+               seenSurfaceToolCallIDs.insert(tool.id).inserted {
+                append(.genUiSurface(surfaceJSON: surfaceJSON, fallback: tool.output, toolCallID: tool.id))
             }
         }
         return blocks

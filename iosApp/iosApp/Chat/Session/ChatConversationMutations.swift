@@ -1783,6 +1783,156 @@ extension ChatViewModel {
     func refreshIntelligentUIReceipts(messages: [UIMessage], conversationID: String?) {
         guard let conversationID else { return }
         intelligentUIHost?.refreshReceipts(messages: messages, conversationID: conversationID)
+        let branchMessages = IOSGenUIWave2Runtime.branchReceiptMessages(
+            from: messages,
+            branchNodeID: "main"
+        )
+        genUINativeHost?.refreshReceipts(
+            conversationID: conversationID,
+            activeBranchMessages: branchMessages
+        )
+    }
+
+    /// Submits a GenUI v2 Native card event as a new user message carrying explicit natural-language
+    /// projection + `metadata["amber.genui.event"]` without overwriting composer draft (§2.4).
+    func submitGenUINativeEvent(
+        source: GenUINativeSource,
+        surface: GenUINativeSurface,
+        receipt: GenUINativeEventReceipt,
+        naturalText: String
+    ) async -> GenUINativeSubmitResult {
+        guard let store = conversationStore,
+              let conversationID = currentConversationId,
+              conversationID.toHexDashString().caseInsensitiveCompare(source.conversationID) == .orderedSame else {
+            return .failure("卡片不属于当前会话，请返回原会话后提交。")
+        }
+        guard !store.isMessageMutationInProgress(for: conversationID) else {
+            return .failure(IOSConversationStore.messageMutationPendingMessage)
+        }
+        guard sharedSettings.snapshot.agentRuntime.generativeUi.enabled,
+              sharedSettings.snapshot.agentRuntime.generativeUi.enableActions else {
+            return .failure("原生交互卡片操作已关闭，请在设置中启用后提交。")
+        }
+        guard !store.isImportingConversationDocuments else {
+            return .failure("正在恢复会话，请等待完成后再提交。")
+        }
+        guard !intelligentUISubmissionsInFlight.contains(source.conversationID) else {
+            return .failure("这张卡片正在提交，请稍候。")
+        }
+        guard !isGenerationActive, !isLoading, retryMutationRunId == nil else {
+            return .failure("当前回复结束后可提交（已保留你的草稿）。")
+        }
+        guard !currentConversationIsOrchestratedChild else {
+            return .failure("此会话由父线程编排，暂不支持直接输入。")
+        }
+        guard !hasPendingUserGate else {
+            return .failure("请先处理当前待确认的操作。")
+        }
+        if autoGenerateResponses, let issue = configurationIssue {
+            return .failure(issue.message)
+        }
+        guard let sourceMessage = messages.first(where: {
+            $0.id.toHexDashString().caseInsensitiveCompare(source.messageID) == .orderedSame
+        }), sourceMessage.role == .assistant else {
+            return .failure("卡片来源已不在当前分支，请基于最新回复操作。")
+        }
+        let hasMatchingSurface = sourceMessage.parts.contains { part in
+            if let text = part as? UIMessagePart.Text,
+               let raw = IOSGenUIWave2Runtime.textSurfaceJSON(in: text),
+               let parsed = GenUINativeSurface.decodeValidated(from: raw),
+               parsed.surfaceId == source.surfaceID && parsed.revision == source.revision {
+                return true
+            }
+            if let tool = part as? UIMessagePart.Tool,
+               let raw = IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool),
+               let parsed = GenUINativeSurface.decodeValidated(from: raw),
+               parsed.surfaceId == source.surfaceID && parsed.revision == source.revision {
+                return true
+            }
+            return false
+        }
+        guard hasMatchingSurface else {
+            return .failure("卡片版本已更新或不在当前分支，请重新确认。")
+        }
+        guard let eventJSON = receipt.toJSONString() else {
+            return .failure("无法编码交互回执。")
+        }
+
+        intelligentUISubmissionsInFlight.insert(source.conversationID)
+        defer { intelligentUISubmissionsInFlight.remove(source.conversationID) }
+
+        let run = currentRun
+        let userTextPart = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+            part: UIMessagePart.Text(text: naturalText, metadata: nil),
+            updates: [GenUINativeSurface.eventMetadataKey: eventJSON]
+        )
+        let newMessageID = KotlinUuid.companion.random()
+        let newMessageHexID = newMessageID.toHexDashString()
+        let now = chatNowLocalDateTime()
+        let userMessage = UIMessage(
+            id: newMessageID,
+            role: .user,
+            parts: [userTextPart],
+            annotations: [],
+            createdAt: now,
+            finishedAt: now,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        run.state.messages.append(userMessage)
+        if currentRun === run { bumpMessageRevision(reason: .userAppend) }
+        let inputDigest = chatInputDigest(for: naturalText)
+        let snapshot = run.state.messages
+        let baseline = store.writeBaseline(for: conversationID)
+        let saved = await persistMessagesSnapshot(
+            snapshot,
+            targetConversationId: conversationID,
+            pendingRegeneration: nil,
+            store: store,
+            writeBaseline: baseline,
+            state: run.state
+        )
+        guard saved else {
+            run.state.messages.removeAll { $0.id.toHexDashString() == newMessageHexID }
+            if currentRun === run { bumpMessageRevision(reason: .userAppend) }
+            return .failure("选择未能保存，草稿已保留，请重试。")
+        }
+        let durableMessages: [UIMessage]?
+        if store.currentConversation?.id == conversationID {
+            durableMessages = store.currentMessages
+        } else {
+            durableMessages = await store.messages(for: conversationID)
+        }
+        guard let durableMessages,
+              durableMessages.contains(where: { message in
+                  message.id.toHexDashString() == newMessageHexID &&
+                  IOSGenUIWave2Runtime.eventReceipts(in: message).contains(where: { $0.eventId == receipt.eventId })
+              }) else {
+            return .failure("提交未进入当前保存分支，草稿已保留，请重试。")
+        }
+        run.state.messages = durableMessages
+        refreshIntelligentUIReceipts(messages: durableMessages, conversationID: source.conversationID)
+        guard currentRun === run,
+              currentConversationId == conversationID,
+              autoGenerateResponses,
+              !store.isImportingConversationDocuments,
+              !isGenerationActive,
+              !isLoading,
+              !hasPendingUserGate,
+              retryMutationRunId == nil,
+              !currentConversationIsOrchestratedChild,
+              configurationIssue == nil,
+              sharedSettings.snapshot.agentRuntime.generativeUi.enabled,
+              sharedSettings.snapshot.agentRuntime.generativeUi.enableActions else {
+            return .saved
+        }
+        generateResponse(
+            inputDigest: inputDigest,
+            conversationId: conversationID,
+            phoneControlUserInitiated: true
+        )
+        return .started
     }
 
     /// Card input is independent of the composer and becomes runnable only after its user message is saved.

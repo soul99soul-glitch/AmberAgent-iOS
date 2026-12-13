@@ -19,6 +19,13 @@ extension IOSChatBackgroundGenerationCoordinator {
             stamped = miniAppApplication.messages
         }
         let miniAppFailed = miniAppApplication?.outcome == .failed
+        let genUiSetting = job.toolRuntime.sharedSettings.snapshot.agentRuntime.generativeUi
+        stamped = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+            stamped,
+            baseline: job.runDisplayBaseline,
+            succeeded: !miniAppFailed,
+            setting: genUiSetting
+        )
         if !miniAppFailed {
             stamped = IOSIntelligentUITerminal.markCompleted(
                 stamped, baseline: job.runDisplayBaseline, runID: job.runId

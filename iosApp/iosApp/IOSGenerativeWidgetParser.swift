@@ -213,7 +213,7 @@ enum IOSGenerativeWidgetParser {
 
     /// mayContainWidgetPayload 与增量探测器共享的 needle 表(全 ASCII,大小写不敏感)。
     static let payloadMarkerNeedles = ["```", "~~~"].flatMap { fence in
-        ["show-widget", "widget", "generative-ui", " ", "\t"].map { fence + $0 }
+        ["genui", "show-widget", "widget", "generative-ui", " ", "\t"].map { fence + $0 }
     }
     static let payloadHtmlNeedles = [
         "<!doctype html",

@@ -1272,6 +1272,16 @@ private struct MessageBubbleStatefulContent: View {
                         isGenerating: true
                     )
                     .transition(.opacity)
+                } else if (generativeUiSetting?.enabled ?? true),
+                          let rawSurface = IOSGenUIWave2Runtime.textSurfaceJSON(in: textPart),
+                          let surface = GenUINativeSurface.decodeValidated(from: rawSurface) {
+                    GenUINativeSurfaceView(
+                        surface: surface,
+                        isPreview: isLiveStream,
+                        isSourceMessageComplete: !isLiveStream,
+                        sourceMessageID: messageID
+                    )
+                    .id("genui-surface:\(messageID):\(surface.surfaceId):\(surface.revision)")
                 } else {
                     // 逐字平滑吐字：上游 delta 成块到达，直接整块上屏会一次撑高多行，
                     // 观感是「黑框先跳、文字后亮」。按帧小步推进让折行自然逐行上推。
@@ -1376,7 +1386,19 @@ private struct MessageBubbleStatefulContent: View {
 
     @ViewBuilder
     private func toolMediaView(for tool: UIMessagePart.Tool) -> some View {
+        let messageHexID = ChatMessageProjector.messageId(for: message)
         if tool.toolName != "generate_image" {
+            if (generativeUiSetting?.enabled ?? true),
+               let rawSurface = IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool),
+               let surface = GenUINativeSurface.decodeValidated(from: rawSurface) {
+                GenUINativeSurfaceView(
+                    surface: surface,
+                    isPreview: isGenerating && isLastMessage,
+                    isSourceMessageComplete: !(isGenerating && isLastMessage),
+                    sourceMessageID: messageHexID
+                )
+                .id("genui-tool-surface:\(messageHexID):\(tool.toolCallId):\(surface.surfaceId):\(surface.revision)")
+            }
             ChatToolMediaGallery(tool: tool).equatable()
             ForEach(Array(tool.output.enumerated()), id: \.offset) { index, output in
                 if let video = output as? UIMessagePart.Video {
@@ -1470,6 +1492,16 @@ private struct MessageBubbleStatefulContent: View {
                         isGenerating: true
                     )
                     .transition(.opacity)
+                } else if (generativeUiSetting?.enabled ?? true),
+                          let rawSurface = IOSGenUIWave2Runtime.textSurfaceJSON(in: textPart),
+                          let surface = GenUINativeSurface.decodeValidated(from: rawSurface) {
+                    GenUINativeSurfaceView(
+                        surface: surface,
+                        isPreview: isLiveStream,
+                        isSourceMessageComplete: !isLiveStream,
+                        sourceMessageID: messageHexID
+                    )
+                    .id("genui-surface:\(messageHexID):\(surface.surfaceId):\(surface.revision)")
                 } else {
                     // 逐字平滑吐字：上游 delta 成块到达，直接整块上屏会一次撑高多行，
                     // 观感是「黑框先跳、文字后亮」。按帧小步推进让折行自然逐行上推。
@@ -1511,15 +1543,28 @@ private struct MessageBubbleStatefulContent: View {
                     }
                 )
             } else if let tool = part as? UIMessagePart.Tool {
-                ChatToolPartRow(tool: tool, localeIdentifier: locale.identifier,
-                    onTap: { toolDetailTarget = ToolDetailTarget(tool: tool) })
-                    .equatable()
-                    .id(ChatToolCallAnchorTarget.id(
-                        messageID: ChatMessageProjector.messageId(for: message),
-                        toolCallID: tool.toolCallId
-                    ))
-                    .chatLiveEntrance(key: "tool:\(tool.toolCallId)", isLive: isLiveTail)
+                if !GenUiNativeContract.shared.isRenderToolName(name: tool.toolName) {
+                    ChatToolPartRow(tool: tool, localeIdentifier: locale.identifier,
+                        onTap: { toolDetailTarget = ToolDetailTarget(tool: tool) })
+                        .equatable()
+                        .id(ChatToolCallAnchorTarget.id(
+                            messageID: ChatMessageProjector.messageId(for: message),
+                            toolCallID: tool.toolCallId
+                        ))
+                        .chatLiveEntrance(key: "tool:\(tool.toolCallId)", isLive: isLiveTail)
+                }
                 if tool.toolName != "generate_image" {
+                    if (generativeUiSetting?.enabled ?? true),
+                       let rawSurface = IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool),
+                       let surface = GenUINativeSurface.decodeValidated(from: rawSurface) {
+                        GenUINativeSurfaceView(
+                            surface: surface,
+                            isPreview: isLiveStream,
+                            isSourceMessageComplete: !isLiveStream,
+                            sourceMessageID: messageHexID
+                        )
+                        .id("genui-tool-surface:\(messageHexID):\(tool.toolCallId):\(surface.surfaceId):\(surface.revision)")
+                    }
                     ChatToolMediaGallery(tool: tool).equatable()
                     ForEach(Array(tool.output.enumerated()), id: \.offset) { index, output in
                         if let video = output as? UIMessagePart.Video {

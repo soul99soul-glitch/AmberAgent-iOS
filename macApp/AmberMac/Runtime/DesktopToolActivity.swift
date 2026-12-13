@@ -758,7 +758,10 @@ enum DesktopTranscriptTurnGrouping {
         guard let first = messages.first, let last = messages.last else { return nil }
         if messages.count == 1 {
             guard hidesToolCalls else { return first }
+            let hasToolGenUISurface = first.tools.contains { $0.genUiSurfaceJSON != nil }
+                || first.parts.contains { $0.genUiSurfaceJSON != nil || $0.tool?.genUiSurfaceJSON != nil }
             if !first.tools.isEmpty
+                && !hasToolGenUISurface
                 && first.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && first.reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && first.images.isEmpty && first.videos.isEmpty && first.audios.isEmpty
@@ -767,8 +770,8 @@ enum DesktopTranscriptTurnGrouping {
                 return nil
             }
             var copy = first
-            copy.tools = []
-            copy.parts = first.parts.filter { $0.kind != .tool }
+            copy.tools = first.tools.filter { $0.genUiSurfaceJSON != nil }
+            copy.parts = first.parts.filter { $0.kind != .tool || $0.tool?.genUiSurfaceJSON != nil }
             return copy
         }
 
@@ -811,7 +814,7 @@ enum DesktopTranscriptTurnGrouping {
             let sourceParts = message.orderedContentParts
             for part in sourceParts {
                 if part.kind == .reasoning { continue }
-                if part.kind == .tool && hidesToolCalls { continue }
+                if part.kind == .tool && hidesToolCalls && part.tool?.genUiSurfaceJSON == nil { continue }
                 if part.kind == .text, suppressZeroInfoIntermediateText { continue }
                 mergedParts.append(part)
             }
@@ -820,7 +823,10 @@ enum DesktopTranscriptTurnGrouping {
         let combinedText = mergedTexts.joined(separator: "\n\n")
         let combinedReasoning = mergedReasonings.joined(separator: "\n\n")
         let isStreaming = messages.contains { $0.state == .streaming }
+        let hasMergedGenUISurface = mergedTools.contains { $0.genUiSurfaceJSON != nil }
+            || mergedParts.contains { $0.genUiSurfaceJSON != nil || $0.tool?.genUiSurfaceJSON != nil }
         if hidesToolCalls
+            && !hasMergedGenUISurface
             && combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && combinedReasoning.isEmpty
             && mergedImages.isEmpty && mergedVideos.isEmpty && mergedAudios.isEmpty
@@ -865,7 +871,7 @@ enum DesktopTranscriptTurnGrouping {
             images: mergedImages,
             videos: mergedVideos,
             audios: mergedAudios,
-            tools: hidesToolCalls ? [] : mergedTools,
+            tools: hidesToolCalls ? mergedTools.filter { $0.genUiSurfaceJSON != nil } : mergedTools,
             parts: mergedParts,
             originRef: first.originRef ?? last.originRef,
             replyTo: first.replyTo ?? last.replyTo,

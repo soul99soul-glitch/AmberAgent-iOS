@@ -176,6 +176,7 @@ final class DesktopWorkspace {
     let boost: DesktopDeepSeekBoostStore
     let intelligentUIStateStore: IOSIntelligentUIStateStore
     private(set) var intelligentUIHost: DesktopIntelligentUIHost!
+    private(set) var genUINativeHost: GenUINativeHost!
     @ObservationIgnored lazy var generativeWidgetActionHandler: DesktopGenerativeWidgetActionHandler = DesktopGenerativeWidgetActionHandler { [weak self] prompt, owner in
         self?.sendWidgetAction(prompt, owner: owner)
     }
@@ -631,6 +632,18 @@ final class DesktopWorkspace {
             insertDraftAction: { [weak self] submission in
                 guard let self else { return .failure("工作区已释放。") }
                 return self.insertIntelligentUIDraft(submission)
+            }
+        )
+        self.genUINativeHost = GenUINativeHost(
+            stateStore: self.intelligentUIStateStore,
+            submitHandler: { [weak self] source, surface, receipt, naturalText in
+                guard let self else { return .failure("工作区已释放。") }
+                return await self.submitGenUINativeEvent(
+                    source: source,
+                    surface: surface,
+                    receipt: receipt,
+                    naturalText: naturalText
+                )
             }
         )
         self.plugins.onStateChanged = { [weak self] in
@@ -1727,8 +1740,10 @@ final class DesktopWorkspace {
             if toolsEnabled && interactiveToolsAllowed && !specialistBots.bots.isEmpty {
                 layer4BModules.append(DesktopBotCollaborationCoordinator.mainSessionGuidance)
             }
+            let hasNativeUiTool = settings.intelligentUIEnabled && toolsEnabled && interactiveToolsAllowed
+            let allowGenUiFence = settings.intelligentUIEnabled && !toolsEnabled && !interactiveToolsAllowed && false
             var prefersNativeUI = false
-            if settings.intelligentUIEnabled, let triggeringIndex, let triggeringUser {
+            if settings.intelligentUIEnabled, !hasNativeUiTool, let triggeringIndex, let triggeringUser {
                 let previousAssistant = preparedHistory[..<triggeringIndex].last(where: { $0.role == .assistant })
                 if DesktopIntelligentUIRequestPolicy.needsCapabilityPrompt(user: triggeringUser, previousAssistant: previousAssistant) {
                     prefersNativeUI = true
@@ -1740,7 +1755,9 @@ final class DesktopWorkspace {
                 messages: preparedHistory,
                 model: model,
                 hasImageGenTool: toolsEnabled && plugins.isCoreEnabled(.imageGeneration),
-                prefersNativeUI: prefersNativeUI
+                prefersNativeUI: prefersNativeUI,
+                hasNativeUiTool: hasNativeUiTool,
+                allowGenUiFence: allowGenUiFence
             )
             if !generativePlan.basePrompt.isEmpty {
                 layer4BModules.append(generativePlan.basePrompt)
@@ -1768,8 +1785,9 @@ final class DesktopWorkspace {
         let roundtripPart = roundtripSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let generativeRoutePart: String
         if specialistBots.find(conversationID: conversationID) == nil, settings.intelligentUIEnabled {
+            let hasNativeUiTool = toolsEnabled && interactiveToolsAllowed
             let prefersNativeUI: Bool = {
-                guard let triggeringIndex, let triggeringUser else { return false }
+                guard !hasNativeUiTool, let triggeringIndex, let triggeringUser else { return false }
                 let previousAssistant = preparedHistory[..<triggeringIndex].last(where: { $0.role == .assistant })
                 return DesktopIntelligentUIRequestPolicy.needsCapabilityPrompt(user: triggeringUser, previousAssistant: previousAssistant)
             }()
@@ -1778,7 +1796,8 @@ final class DesktopWorkspace {
                 messages: preparedHistory,
                 model: model,
                 hasImageGenTool: toolsEnabled && plugins.isCoreEnabled(.imageGeneration),
-                prefersNativeUI: prefersNativeUI
+                prefersNativeUI: prefersNativeUI,
+                hasNativeUiTool: hasNativeUiTool
             ).routePrompt
         } else {
             generativeRoutePart = ""

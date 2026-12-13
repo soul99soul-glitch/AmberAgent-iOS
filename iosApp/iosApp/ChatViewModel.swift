@@ -348,6 +348,7 @@ final class ChatViewModel {
     weak var conversationStore: IOSConversationStore?
 
     @ObservationIgnored private var cachedIntelligentUIHost: IOSIntelligentUIHost?
+    @ObservationIgnored private var cachedGenUINativeHost: GenUINativeHost?
     var intelligentUISubmissionsInFlight: Set<String> = []
 
     var isIntelligentUISubmissionInFlight: Bool {
@@ -368,6 +369,22 @@ final class ChatViewModel {
             return await self.submitIntelligentUI(submission)
         }
         cachedIntelligentUIHost = host
+        return host
+    }
+
+    var genUINativeHost: GenUINativeHost? {
+        guard let store = conversationStore else { return nil }
+        if let host = cachedGenUINativeHost, host.stateStore === store.intelligentUIStateStore { return host }
+        let host = GenUINativeHost(stateStore: store.intelligentUIStateStore) { [weak self] source, surface, receipt, naturalText in
+            guard let self else { return .failure("聊天页面已关闭，请重新打开会话。") }
+            return await self.submitGenUINativeEvent(
+                source: source,
+                surface: surface,
+                receipt: receipt,
+                naturalText: naturalText
+            )
+        }
+        cachedGenUINativeHost = host
         return host
     }
 

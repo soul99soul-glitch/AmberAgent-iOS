@@ -350,6 +350,114 @@ extension DesktopWorkspace {
     func refreshIntelligentUIReceipts(for conversationID: UUID) {
         guard let conversation = conversations.first(where: { $0.id == conversationID }) else { return }
         intelligentUIHost.refreshReceipts(messages: conversation.messages, conversationID: conversationID)
+        let branchMessages = conversation.messages.map { msg in
+            GenUINativeHost.BranchReceiptMessage(
+                messageID: msg.id.uuidString,
+                roleIsUser: msg.role == .user,
+                branchNodeID: "main",
+                eventReceipts: DesktopGenUIWave2Runtime.extractEventReceipts(from: msg)
+            )
+        }
+        genUINativeHost.refreshReceipts(
+            conversationID: conversationID.uuidString,
+            activeBranchMessages: branchMessages
+        )
+    }
+
+    /// Submits a GenUI v2 Native surface confirmation as a new canonical user message
+    /// carrying `metadata["amber.genui.event"]` without overwriting composer draft (§2.4).
+    func submitGenUINativeEvent(
+        source: GenUINativeSource,
+        surface: GenUINativeSurface,
+        receipt: GenUINativeEventReceipt,
+        naturalText: String
+    ) async -> GenUINativeSubmitResult {
+        guard !isStorageReadOnlyLegacyFallback else { return .failure(Self.readOnlyMessage) }
+        guard settings.intelligentUIEnabled else {
+            return .failure("原生智能 UI 已在设置中关闭，请在设置中启用后提交。")
+        }
+        guard let conversationID = UUID(uuidString: source.conversationID),
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else {
+            return .failure("卡片不属于已加载的会话，请返回原会话后提交。")
+        }
+        guard !isLoading, !isManagingBackup else {
+            return .failure("正在加载或管理备份，请稍候再提交。")
+        }
+        guard !mutatingBranchConversationIDs.contains(conversationID) else {
+            return .failure("正在保存消息更改，请稍候再提交。")
+        }
+        guard !hasBackgroundWriter(conversationID) else {
+            return .failure("后台任务正在这条会话中运行，请等它结束后再提交。")
+        }
+        guard !generatingConversationIDs.contains(conversationID) else {
+            return .failure("当前回复结束后可提交（已保留你的草稿）。")
+        }
+        guard let sourceMessage = conversations[index].messages.first(where: {
+            $0.id.uuidString.caseInsensitiveCompare(source.messageID) == .orderedSame
+        }), sourceMessage.role == .assistant else {
+            return .failure("卡片来源已不在当前分支，请使用当前方案。")
+        }
+        guard sourceMessage.state == .complete else {
+            return .failure("卡片所在回复尚未成功完成，请重新生成后选择。")
+        }
+        let hasMatchingSurface = sourceMessage.parts.contains(where: { part in
+            if let raw = part.genUiSurfaceJSON,
+               let decoded = GenUINativeSurface.decodeValidated(from: raw),
+               decoded.surfaceId == source.surfaceID && decoded.revision == source.revision {
+                return true
+            }
+            if let raw = part.tool?.genUiSurfaceJSON,
+               let decoded = GenUINativeSurface.decodeValidated(from: raw),
+               decoded.surfaceId == source.surfaceID && decoded.revision == source.revision {
+                return true
+            }
+            return false
+        }) || sourceMessage.tools.contains(where: { tool in
+            guard let raw = tool.genUiSurfaceJSON,
+                  let decoded = GenUINativeSurface.decodeValidated(from: raw) else { return false }
+            return decoded.surfaceId == source.surfaceID && decoded.revision == source.revision
+        })
+        guard hasMatchingSurface else {
+            return .failure("卡片版本已更新或不在当前分支，请重新确认。")
+        }
+        guard let eventJSON = receipt.toJSONString() else {
+            return .failure("无法编码交互回执。")
+        }
+        let userMessage: DesktopMessage
+        do {
+            userMessage = try DesktopGenUIWave2Runtime.userMessageWithGenUiEvent(
+                id: UUID(),
+                text: naturalText,
+                eventJSON: eventJSON
+            )
+        } catch {
+            return .failure(error.localizedDescription)
+        }
+
+        conversations[index].messages.append(userMessage)
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+        let writer = persistence
+        await writer?.value
+        guard !unsavedConversationIDs.contains(conversationID),
+              let durableIndex = conversations.firstIndex(where: { $0.id == conversationID }),
+              conversations[durableIndex].messages.contains(where: { $0.id == userMessage.id }) else {
+            // Rollback unsaved transient message and preserve draft for retry (§2.4)
+            if let rollbackIdx = conversations.firstIndex(where: { $0.id == conversationID }) {
+                conversations[rollbackIdx].messages.removeAll { $0.id == userMessage.id }
+            }
+            return .failure("选择未能保存，草稿已保留，请重试。")
+        }
+        refreshIntelligentUIReceipts(for: conversationID)
+        guard let request = try? requestConfiguration(conversationID: conversationID),
+              !generatingConversationIDs.contains(conversationID),
+              !mutatingBranchConversationIDs.contains(conversationID),
+              !hasBackgroundWriter(conversationID),
+              settings.intelligentUIEnabled else {
+            return .saved
+        }
+        startGeneration(conversationID: conversationID, configuration: request.0, apiKey: request.1)
+        return .started
     }
 
     func resolveIntelligentUIContinuation(

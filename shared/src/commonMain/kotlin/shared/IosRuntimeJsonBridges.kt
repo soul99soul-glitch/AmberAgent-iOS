@@ -38,6 +38,19 @@ object IosToolOutputJsonBridge {
         return if (metadata == part.metadata) part else part.copy(metadata = metadata)
     }
 
+    /** Merge a structured JSON value (object/array/primitive) into a new Text part copy without in-place mutation. */
+    fun mergeTextMetadataJson(part: UIMessagePart.Text, key: String, rawJson: String): UIMessagePart.Text {
+        val parsed = runCatching { JsonInstant.parseToJsonElement(rawJson) }.getOrNull() ?: return part
+        val metadata = JsonObject(part.metadata.orEmpty() + (key to parsed))
+        return if (metadata == part.metadata) part else part.copy(metadata = metadata)
+    }
+
+    /** Extract a structured metadata entry as its raw JSON string (supports both JsonObject and legacy string values). */
+    fun metadataRawJson(part: UIMessagePart, key: String): String? {
+        val element = part.metadata?.get(key) ?: return null
+        return if (element is JsonPrimitive && element.isString) element.content else element.toString()
+    }
+
     // Keep JsonObject/JsonArray access in Kotlin; Foundation collection bridges
     // do not preserve their JSON-specific type when Swift reconstructs them.
     fun metadataJson(part: UIMessagePart): String? = part.metadata?.toString()

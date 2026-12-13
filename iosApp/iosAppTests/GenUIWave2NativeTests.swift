@@ -1,0 +1,268 @@
+import XCTest
+@preconcurrency import Shared
+@testable import iosApp
+
+@MainActor
+final class GenUIWave2NativeTests: XCTestCase {
+    private let blueprintFence = """
+    先给你两晚预算方案。
+
+    ```genui
+    {"v":2,"seq":0,"op":"open","mode":"native","fallback":"住两晚，每晚 420 元，另计交通餐饮 980 元。","initialHeight":260}
+    {"seq":1,"op":"patch","ops":[{"op":"add","path":"/nodes/root","value":{"type":"Card","children":["room","sum","send"]}},{"op":"add","path":"/data/room","value":420}]}
+    {"seq":2,"op":"patch","ops":[{"op":"add","path":"/nodes/room","value":{"type":"Slider","label":"每晚住宿","bind":"/data/room","min":240,"max":760,"step":20}},{"op":"add","path":"/computed/total","value":{"fn":"add","args":[980,{"fn":"mul","args":[2,{"ref":"/data/room"}]}]}}]}
+    {"seq":3,"op":"patch","ops":[{"op":"add","path":"/nodes/sum","value":{"type":"Metric","label":"合计","bind":"/computed/total","format":"CNY"}},{"op":"add","path":"/nodes/send","value":{"type":"ActionBar","label":"按这个预算安排","action":"submit","fields":["room"]}}]}
+    {"seq":4,"op":"seal"}
+    ```
+
+    调整滑块后确认即可。
+    """
+
+    private func makeSetting(enableToolDirectBinding: Bool = true) -> GenerativeUiSetting {
+        GenerativeUiSetting(
+            enabled: true,
+            maxWidgetCodeChars: 12_000,
+            maxWidgetHeightDp: 720,
+            enableActions: true,
+            enableStructuredRenderers: true,
+            enableInteractiveCharts: true,
+            slidesMagazineFontPack: "source-han-serif-sc-regular",
+            slidesSwissFontPack: "source-han-sans-sc-regular",
+            enableSemanticGeneration: true,
+            enableToolDirectBinding: enableToolDirectBinding
+        )
+    }
+
+    private func makeRow(_ message: UIMessage) -> ChatMessageRowModel {
+        let messageId = message.id.toHexDashString()
+        return ChatMessageRowModel(
+            rowId: messageId,
+            messageId: messageId,
+            message: message,
+            role: message.role,
+            parts: message.parts,
+            index: 0,
+            isLast: true,
+            isStreaming: false,
+            hasEverStreamed: false,
+            canAnimateInsertion: false
+        )
+    }
+
+    func testFinalizeAssistantFenceReplacesPartImmutablyAndInvalidatesRowHashCache() throws {
+        let now = chatNowLocalDateTime()
+        let assistantMsg = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: .assistant,
+            parts: [UIMessagePart.Text(text: blueprintFence, metadata: nil)],
+            annotations: [],
+            createdAt: now,
+            finishedAt: now,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let hashCache = ChatRowContentHashCache()
+        let beforeRow = makeRow(assistantMsg)
+        let hashBefore = hashCache.contentHash(for: beforeRow)
+
+        let finalized = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+            [assistantMsg],
+            baseline: [],
+            succeeded: true,
+            setting: makeSetting()
+        )
+        let updated = try XCTUnwrap(finalized.first)
+        XCTAssertEqual(updated.parts.count, 3)
+        let middle = try XCTUnwrap(updated.parts[1] as? UIMessagePart.Text)
+        XCTAssertEqual(middle.text, "住两晚，每晚 420 元，另计交通餐饮 980 元。")
+        let rawSurface = try XCTUnwrap(IOSGenUIWave2Runtime.textSurfaceJSON(in: middle))
+        let surface = try XCTUnwrap(GenUINativeSurface.decodeValidated(from: rawSurface))
+        XCTAssertEqual(surface.data["room"]?.intValue, 420)
+
+        let afterRow = makeRow(updated)
+        let hashAfter = hashCache.contentHash(for: afterRow)
+        XCTAssertNotEqual(hashBefore, hashAfter, "Row hash cache must invalidate after GenUI fence finalization")
+
+        // Cancelled / errored stream must withdraw interactive controls and degrade to fallback text
+        let cancelled = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+            [assistantMsg],
+            baseline: [],
+            succeeded: false,
+            setting: makeSetting()
+        )
+        let cancelledMsg = try XCTUnwrap(cancelled.first)
+        XCTAssertFalse(cancelledMsg.parts.contains(where: { part in
+            guard let t = part as? UIMessagePart.Text else { return false }
+            return IOSGenUIWave2Runtime.textSurfaceJSON(in: t) != nil
+        }))
+    }
+
+    func testIOSDirectBindingAllFourExecutorsAndSingleTurnLock() throws {
+        let setting = makeSetting()
+        let arbiter = GenUiTurnArbiter(
+            owner: GenUiTurnOwnerKey(conversationId: "c-ios", branchNodeId: "main", triggeringUserMessageId: "u-ios"),
+            initialCheckpoint: nil
+        )
+
+        // 1. Calendar wins the single-turn lock
+        let calJSON = #"{"ok":true,"events":[{"event_id":"e1","title":"架构评审","start_at":"2026-12-14T10:00:00+08:00","end_at":"2026-12-14T11:00:00+08:00","all_day":false}]}"#
+        let calParts = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+            toolName: "calendar_events_list",
+            rawStructuredJSON: calJSON,
+            userPrompt: "看我明天日程",
+            existingParts: [UIMessagePart.Text(text: calJSON, metadata: nil)],
+            toolCallID: "call-cal",
+            sourceMessageID: "m1",
+            setting: setting,
+            arbiter: arbiter
+        )
+        let calTool = UIMessagePart.Tool(
+            toolCallId: "call-cal",
+            toolName: "calendar_events_list",
+            input: "{}",
+            output: calParts,
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        XCTAssertNotNil(IOSGenUIWave2Runtime.toolSurfaceJSON(in: calTool))
+        XCTAssertTrue(ChatTaskStreamGrouping.isMediaBearing(calTool))
+
+        // 2. Concurrent render_native_ui in same turn is rejected with already_handled
+        let renderParts = IOSGenUIWave2Runtime.executeRenderNativeUITool(
+            arguments: #"{"fallback":"重复卡片","nodes":[{"id":"root","type":"Card","children":["t"]},{"id":"t","type":"Text","text":"hi"}],"data":{}}"#,
+            toolCallID: "call-render",
+            sourceMessageID: "m1",
+            setting: setting,
+            arbiter: arbiter
+        )
+        let renderText = try XCTUnwrap(renderParts.first as? UIMessagePart.Text)
+        XCTAssertTrue(renderText.text.contains("already_handled"))
+        XCTAssertNil(IOSGenUIWave2Runtime.textSurfaceJSON(in: renderText))
+
+        // 3. Weather binds on iOS and keeps attribution
+        let weatherJSON = #"{"ok":true,"location":"杭州","temperature_celsius":16,"condition":"小雨","observed_at":"2026-12-13T10:00:00+08:00","forecast":[{"date":"2026-12-13","condition":"小雨","high_celsius":17,"low_celsius":11,"precipitation_chance_percent":80},{"date":"2026-12-14","condition":"多云","high_celsius":18,"low_celsius":10,"precipitation_chance_percent":20}],"attribution":{"service":"Apple Weather","legal_text":"WeatherKit"}}"#
+        let weatherParts = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+            toolName: "weather_read",
+            rawStructuredJSON: weatherJSON,
+            userPrompt: "杭州未来天气",
+            existingParts: [UIMessagePart.Text(text: weatherJSON, metadata: nil)],
+            toolCallID: "call-weather",
+            sourceMessageID: "m2",
+            setting: setting,
+            arbiter: nil
+        )
+        let weatherText = try XCTUnwrap(weatherParts.first as? UIMessagePart.Text)
+        let weatherSurface = try XCTUnwrap(IOSGenUIWave2Runtime.textSurfaceJSON(in: weatherText).flatMap(GenUINativeSurface.decodeValidated(from:)))
+        XCTAssertTrue(weatherSurface.fallback.contains("Apple Weather"))
+
+        // 4. Search binds from structured IOSSearchResult WITHOUT touching app.amber.media.images
+        let searchOutput = IOSSearchToolOutput(
+            text: "格式化搜索文本",
+            results: [
+                IOSSearchResult(title: "方案 A", url: "https://example.com/a", snippet: "详情 A", images: ["https://img.example/a.jpg"]),
+                IOSSearchResult(title: "方案 B", url: "https://example.org/b", snippet: "详情 B", images: [])
+            ],
+            query: "方案对比"
+        )
+        let structuredSearch = try XCTUnwrap(IOSGenUIWave2Runtime.searchStructuredJSON(
+            query: searchOutput.query ?? "",
+            results: searchOutput.results
+        ))
+        let searchBound = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+            toolName: "search_web",
+            rawStructuredJSON: structuredSearch,
+            userPrompt: "帮我对比筛选两个方案来源",
+            existingParts: searchOutput.parts,
+            toolCallID: "call-search",
+            sourceMessageID: "m3",
+            setting: setting,
+            arbiter: nil
+        )
+        let boundSearchText = try XCTUnwrap(searchBound.first as? UIMessagePart.Text)
+        XCTAssertNotNil(IOSGenUIWave2Runtime.textSurfaceJSON(in: boundSearchText))
+        XCTAssertNotNil(IosToolOutputJsonBridge.shared.metadataString(part: boundSearchText, key: "app.amber.media.images"))
+
+        // 5. Disabling tool direct-binding switch falls back to plain tool output
+        let disabledSetting = GenerativeUiSetting(
+            enabled: true,
+            maxWidgetCodeChars: 12_000,
+            maxWidgetHeightDp: 720,
+            enableActions: true,
+            enableStructuredRenderers: true,
+            enableInteractiveCharts: true,
+            slidesMagazineFontPack: "source-han-serif-sc-regular",
+            slidesSwissFontPack: "source-han-sans-sc-regular",
+            enableSemanticGeneration: true,
+            enableToolDirectBinding: false
+        )
+        let skipped = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+            toolName: "calendar_events_list",
+            rawStructuredJSON: calJSON,
+            userPrompt: "看日程",
+            existingParts: [UIMessagePart.Text(text: calJSON, metadata: nil)],
+            toolCallID: "call-cal-off",
+            sourceMessageID: "m4",
+            setting: disabledSetting,
+            arbiter: nil
+        )
+        let skippedText = try XCTUnwrap(skipped.first as? UIMessagePart.Text)
+        XCTAssertNil(IOSGenUIWave2Runtime.textSurfaceJSON(in: skippedText))
+    }
+
+    func testBranchReceiptIsolationAndHistoricalRowInvalidationScopedToOwner() async throws {
+        let convID = UUID().uuidString.lowercased()
+        let msgA = UUID().uuidString.lowercased()
+        let msgB = UUID().uuidString.lowercased()
+        let store = IOSIntelligentUIStateStore(fileURL: nil)
+        let host = GenUINativeHost(stateStore: store) { _, _, _, _ in .saved }
+
+        let receiptA = GenUINativeEventReceipt(
+            eventId: "e-branch-a",
+            surfaceId: "s2",
+            revision: 1,
+            sourceMessageId: msgA,
+            action: "submit",
+            values: ["room": .int(500)],
+            derived: ["total": .int(1980)]
+        )
+        let sourceA = GenUINativeSource(conversationID: convID, branchNodeID: "main", messageID: msgA, surfaceID: "s2", revision: 1)
+        let sourceB = GenUINativeSource(conversationID: convID, branchNodeID: "main", messageID: msgB, surfaceID: "s2", revision: 1)
+
+        // Branch A contains assistant msgA followed by user receiptA -> locks sourceA
+        host.refreshReceipts(
+            conversationID: convID,
+            activeBranchMessages: [
+                .init(messageID: msgA, roleIsUser: false, branchNodeID: "main", eventReceipts: []),
+                .init(messageID: UUID().uuidString, roleIsUser: true, branchNodeID: "main", eventReceipts: [receiptA])
+            ]
+        )
+        XCTAssertTrue(host.isSubmitted(source: sourceA))
+        XCTAssertFalse(host.isSubmitted(source: sourceB))
+
+        // Switch to cloned branch B (contains msgB + stale receiptA referencing msgA) -> must NOT lock sourceB
+        host.refreshReceipts(
+            conversationID: convID,
+            activeBranchMessages: [
+                .init(messageID: msgB, roleIsUser: false, branchNodeID: "main", eventReceipts: []),
+                .init(messageID: UUID().uuidString, roleIsUser: true, branchNodeID: "main", eventReceipts: [receiptA])
+            ]
+        )
+        XCTAssertFalse(host.isSubmitted(source: sourceB))
+        XCTAssertFalse(host.isSubmitted(source: sourceA))
+
+        // Historical row height change invalidates ONLY target row, leaving neighbor & global counters intact
+        let targetRow = "genui-wave2-target-\(UUID().uuidString)"
+        let neighborRow = "genui-wave2-neighbor-\(UUID().uuidString)"
+        let targetBefore = ChatTimelineRowLayoutInvalidation.currentToken(for: targetRow, layoutSignature: 42)
+        let neighborBefore = ChatTimelineRowLayoutInvalidation.currentToken(for: neighborRow, layoutSignature: 99)
+
+        ChatTimelineRowLayoutInvalidation.markRowDirty(targetRow, remeasureOnChildUpdate: true)
+
+        XCTAssertNotEqual(ChatTimelineRowLayoutInvalidation.currentToken(for: targetRow, layoutSignature: 42), targetBefore)
+        XCTAssertEqual(ChatTimelineRowLayoutInvalidation.currentToken(for: neighborRow, layoutSignature: 99), neighborBefore)
+        XCTAssertTrue(ChatTimelineRowLayoutInvalidation.remeasuresOnChildUpdate(targetRow))
+        XCTAssertFalse(ChatTimelineRowLayoutInvalidation.remeasuresOnChildUpdate(neighborRow))
+    }
+}

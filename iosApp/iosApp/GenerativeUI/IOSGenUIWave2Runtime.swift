@@ -1,0 +1,273 @@
+import Foundation
+@preconcurrency import Shared
+
+/// iOS Wave 2 GenUI runtime coordinator:
+/// - Executes `render_native_ui` against KMP `GenUiNativeBridge` + `GenUiTurnArbiter`
+/// - Performs deterministic direct-binding (`calendar_events_list`, `todo_list`, `search_web`, `weather_read`)
+///   merging `metadata["amber.genui.surface"]` into `Tool.output` without losing text/thumbnails/images
+/// - Finalizes top-level `genui` fences into ordered `[beforeText, Text(fallback, surface), afterText]`
+///   using immutable copies (never mutating parts in place so `ChatRowContentHashCache` always invalidates)
+/// - Extracts per-branch `GenUINativeEventReceipt` projections for `GenUINativeHost`
+enum IOSGenUIWave2Runtime {
+    static let platformName = "ios"
+
+    static func toolSurfaceJSON(in tool: UIMessagePart.Tool) -> String? {
+        for output in tool.output {
+            guard let text = output as? UIMessagePart.Text,
+                  let raw = IosToolOutputJsonBridge.shared.metadataRawJson(
+                      part: text,
+                      key: GenUINativeSurface.metadataKey
+                  ),
+                  !raw.isEmpty else { continue }
+            return raw
+        }
+        return nil
+    }
+
+    static func textSurfaceJSON(in part: UIMessagePart.Text) -> String? {
+        guard let raw = IosToolOutputJsonBridge.shared.metadataRawJson(
+            part: part,
+            key: GenUINativeSurface.metadataKey
+        ), !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    static func eventReceipts(in message: UIMessage) -> [GenUINativeEventReceipt] {
+        guard message.role == .user else { return [] }
+        return message.parts.compactMap { part in
+            guard let text = part as? UIMessagePart.Text,
+                  let raw = IosToolOutputJsonBridge.shared.metadataRawJson(
+                      part: text,
+                      key: GenUINativeSurface.eventMetadataKey
+                  ),
+                  let receipt = GenUINativeEventReceipt.decode(from: raw) else {
+                return nil
+            }
+            return receipt
+        }
+    }
+
+    static func branchReceiptMessages(
+        from messages: [UIMessage],
+        branchNodeID: String
+    ) -> [GenUINativeHost.BranchReceiptMessage] {
+        messages.map { message in
+            GenUINativeHost.BranchReceiptMessage(
+                messageID: message.id.toHexDashString(),
+                roleIsUser: message.role == .user,
+                branchNodeID: branchNodeID,
+                eventReceipts: eventReceipts(in: message)
+            )
+        }
+    }
+
+    /// Serializes structured `IOSSearchResult` items BEFORE Markdown formatting so
+    /// `search_web` direct-binding never reverse-parses Markdown or touches image metadata (§4.2).
+    static func searchStructuredJSON(query: String, results: [IOSSearchResult]) -> String? {
+        let items: [[String: Any]] = results.map { item in
+            let host = URL(string: item.url)?.host ?? ""
+            return [
+                "title": item.title,
+                "url": item.url,
+                "source": host,
+                "snippet": item.snippet
+            ]
+        }
+        let payload: [String: Any] = [
+            "ok": true,
+            "query": query,
+            "results": items
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            return nil
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Executes `render_native_ui` tool call under single-turn lock discipline (§2.1, §2.4, §4.1).
+    static func executeRenderNativeUITool(
+        arguments: String,
+        toolCallID: String,
+        sourceMessageID: String,
+        setting: GenerativeUiSetting,
+        arbiter: GenUiTurnArbiter?
+    ) -> [UIMessagePart] {
+        guard setting.enabled, setting.enableSemanticGeneration else {
+            return [UIMessagePart.Text(
+                text: #"{"ok":false,"status":"disabled","note":"Native UI generation is disabled in settings."}"#,
+                metadata: nil
+            )]
+        }
+        let surfaceID = "native_\(toolCallID)"
+        if let arbiter {
+            let decision = arbiter.reserve(
+                kind: .nativeUi,
+                sourceId: toolCallID,
+                candidateSurfaceId: surfaceID
+            )
+            if decision.alreadyHandled {
+                return [UIMessagePart.Text(text: GenUiTurnArbiter.companion.ALREADY_HANDLED_TOOL_OUTPUT_JSON, metadata: nil)]
+            }
+            if !decision.granted {
+                return [UIMessagePart.Text(
+                    text: #"{"ok":false,"status":"deferred","note":"Another primary surface is being adjudicated for this turn."}"#,
+                    metadata: nil
+                )]
+            }
+        }
+        let normalized = GenUINativeBridgeClient.normalizeRenderNativeTool(
+            toolInputJson: arguments,
+            surfaceId: surfaceID,
+            sourceMessageId: sourceMessageID,
+            sourceToolCallId: toolCallID
+        )
+        guard let surface = normalized.surface, let surfaceJSON = surface.toJSONString() else {
+            arbiter?.releaseOrDegrade(sourceId: toolCallID)
+            return [UIMessagePart.Text(text: normalized.fallbackText, metadata: nil)]
+        }
+        arbiter?.markShown(
+            kind: .nativeUi,
+            sourceId: toolCallID,
+            shownSurfaceId: surface.surfaceId,
+            shownRevision: Int32(surface.revision)
+        )
+        let summaryPart = UIMessagePart.Text(text: surface.fallback, metadata: nil)
+        let merged = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+            part: summaryPart,
+            updates: [GenUINativeSurface.metadataKey: surfaceJSON]
+        )
+        return [merged]
+    }
+
+    /// Attempts deterministic direct-binding for a trusted local iOS business tool result (§4.2).
+    /// Merges `metadata["amber.genui.surface"]` into the existing `Text` part without clobbering
+    /// original output text, `app.amber.media.images`, thumbnails, or `toolCallId`.
+    static func attachDirectBoundSurfaceIfEligible(
+        toolName: String,
+        rawStructuredJSON: String,
+        userPrompt: String,
+        existingParts: [UIMessagePart],
+        toolCallID: String,
+        sourceMessageID: String,
+        setting: GenerativeUiSetting,
+        arbiter: GenUiTurnArbiter?
+    ) -> [UIMessagePart] {
+        guard setting.enabled, setting.enableToolDirectBinding else { return existingParts }
+        guard GenUiToolDirectBinder.shared.isDirectBindableTool(toolName: toolName, platform: platformName) else {
+            return existingParts
+        }
+        let surfaceID = "bind_\(toolCallID)"
+        guard let surface = GenUINativeBridgeClient.bindDirectToolResult(
+            toolName: toolName,
+            platform: platformName,
+            rawJsonOutput: rawStructuredJSON,
+            userPrompt: userPrompt,
+            surfaceId: surfaceID,
+            sourceMessageId: sourceMessageID,
+            sourceToolCallId: toolCallID,
+            enabled: true
+        ), let surfaceJSON = surface.toJSONString() else {
+            return existingParts
+        }
+        if let arbiter {
+            let decision = arbiter.markShown(
+                kind: .toolDirectBinding,
+                sourceId: toolCallID,
+                shownSurfaceId: surface.surfaceId,
+                shownRevision: Int32(surface.revision)
+            )
+            guard decision.granted else { return existingParts }
+        }
+        if let textIdx = existingParts.firstIndex(where: { $0 is UIMessagePart.Text }),
+           let textPart = existingParts[textIdx] as? UIMessagePart.Text {
+            var next = existingParts
+            next[textIdx] = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+                part: textPart,
+                updates: [GenUINativeSurface.metadataKey: surfaceJSON]
+            )
+            return next
+        }
+        let fallbackPart = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+            part: UIMessagePart.Text(text: surface.fallback, metadata: nil),
+            updates: [GenUINativeSurface.metadataKey: surfaceJSON]
+        )
+        return existingParts + [fallbackPart]
+    }
+
+    /// Finalizes top-level `genui` fences in new assistant messages into ordered
+    /// `[beforeText, Text(fallback, metadata["amber.genui.surface"]), afterText]` (§2.4).
+    /// Always creates new `UIMessagePart.Text` and `UIMessage` instances (never mutates in place)
+    /// so `ChatRowContentHashCache` detects the update cleanly.
+    static func finalizeAssistantGenUIFences(
+        _ messages: [UIMessage],
+        baseline: [UIMessage],
+        succeeded: Bool,
+        setting: GenerativeUiSetting
+    ) -> [UIMessage] {
+        let baselineIDs = Set(baseline.map { $0.id.toHexDashString() })
+        return messages.map { message in
+            guard message.role == .assistant else { return message }
+            let msgID = message.id.toHexDashString()
+            guard !baselineIDs.contains(msgID) else { return message }
+
+            var changed = false
+            var partCounter = 0
+            var nextParts: [UIMessagePart] = []
+            nextParts.reserveCapacity(message.parts.count)
+
+            for part in message.parts {
+                guard let textPart = part as? UIMessagePart.Text,
+                      textPart.text.contains("genui"),
+                      textSurfaceJSON(in: textPart) == nil else {
+                    nextParts.append(part)
+                    continue
+                }
+                let allowSurface = succeeded && setting.enabled && setting.enableSemanticGeneration
+                let segments = GenUiNativeBridge.shared.splitTopLevelGenUiFences(
+                    markdown: textPart.text,
+                    surfaceIdPrefix: "fence_\(msgID.prefix(8))_p\(partCounter)",
+                    sourceMessageId: msgID,
+                    succeeded: allowSurface
+                )
+                partCounter += 1
+                let didSplit = segments.count > 1
+                    || segments.contains(where: { $0.surfaceJson != nil })
+                    || (segments.count == 1 && segments[0].text != textPart.text)
+                guard didSplit else {
+                    nextParts.append(part)
+                    continue
+                }
+                changed = true
+                for (segIdx, seg) in segments.enumerated() {
+                    let basePart: UIMessagePart.Text
+                    if segIdx == 0 {
+                        basePart = UIMessagePart.Text(text: seg.text, metadata: textPart.metadata)
+                    } else {
+                        basePart = UIMessagePart.Text(text: seg.text, metadata: nil)
+                    }
+                    if let rawSurface = seg.surfaceJson {
+                        let merged = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+                            part: basePart,
+                            updates: [GenUINativeSurface.metadataKey: rawSurface]
+                        )
+                        nextParts.append(merged)
+                    } else {
+                        nextParts.append(basePart)
+                    }
+                }
+            }
+            guard changed else { return message }
+            return UIMessage(
+                id: message.id,
+                role: message.role,
+                parts: nextParts,
+                annotations: message.annotations,
+                createdAt: message.createdAt,
+                finishedAt: message.finishedAt,
+                modelId: message.modelId,
+                usage: message.usage,
+                translation: message.translation
+            )
+        }
+    }
+}

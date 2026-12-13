@@ -931,6 +931,7 @@ enum IOSToolEffectClassMapping {
             return .pure
         }
         if toolName == "theme_pack_status"
+            || toolName == GenUINativeSurface.renderNativeToolName
             || toolName == AgentSoulToolCatalog.getToolName
             || toolName == BotCollaborationToolCatalog.listToolName
             || IOSCurrentTimeToolCatalog.supportedToolNames.contains(toolName)

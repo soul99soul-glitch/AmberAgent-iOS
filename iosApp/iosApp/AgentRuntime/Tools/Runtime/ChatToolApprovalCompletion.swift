@@ -471,6 +471,35 @@ extension ChatToolRuntime {
         } else {
             resultText = "用户拒绝执行 \(pending.toolCall.toolName)。"
         }
+        if allow,
+           GenUiToolDirectBinder.shared.isDirectBindableTool(
+               toolName: pending.toolCall.toolName,
+               platform: IOSGenUIWave2Runtime.platformName
+           ) {
+            let userPrompt = pending.baseMessages.last(where: { $0.role == MessageRole.user })
+                .map(ChatRuntimeContextBuilder.realUserText) ?? ""
+            let sourceMsgID = pending.baseMessages.last(where: { $0.role == MessageRole.assistant })?.id.toHexDashString() ?? ""
+            let arbiter = genUiTurnArbiter(
+                for: pending.runId,
+                conversationId: pending.conversationId,
+                messages: pending.baseMessages
+            )
+            let parts = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+                toolName: pending.toolCall.toolName,
+                rawStructuredJSON: resultText,
+                userPrompt: userPrompt,
+                existingParts: [UIMessagePart.Text(text: resultText, metadata: nil)],
+                toolCallID: pending.toolCall.toolCallId,
+                sourceMessageID: sourceMsgID,
+                setting: sharedSettings.snapshot.agentRuntime.generativeUi,
+                arbiter: arbiter
+            )
+            return messagesByFinishingToolCall(
+                pending.toolCall,
+                outputParts: parts,
+                in: pending.baseMessages
+            )
+        }
         return messagesByFinishingToolCall(
             pending.toolCall,
             outputText: resultText,

@@ -219,7 +219,32 @@ extension ChatToolRuntime {
             outputText: output.text,
             conversationId: conversationId
         )
-        return messagesByFinishingToolCall(pending.toolCall, outputParts: output.parts, in: pending.baseMessages)
+        var finalParts = output.parts
+        if pending.toolCall.toolName == "search_web",
+           let structuredJSON = IOSGenUIWave2Runtime.searchStructuredJSON(
+               query: output.query ?? "",
+               results: output.results
+           ) {
+            let userPrompt = pending.baseMessages.last(where: { $0.role == MessageRole.user })
+                .map(ChatRuntimeContextBuilder.realUserText) ?? ""
+            let sourceMsgID = pending.baseMessages.last(where: { $0.role == MessageRole.assistant })?.id.toHexDashString() ?? ""
+            let arbiter = genUiTurnArbiter(
+                for: pending.runId,
+                conversationId: pending.conversationId,
+                messages: pending.baseMessages
+            )
+            finalParts = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+                toolName: pending.toolCall.toolName,
+                rawStructuredJSON: structuredJSON,
+                userPrompt: userPrompt,
+                existingParts: finalParts,
+                toolCallID: pending.toolCall.toolCallId,
+                sourceMessageID: sourceMsgID,
+                setting: sharedSettings.snapshot.agentRuntime.generativeUi,
+                arbiter: arbiter
+            )
+        }
+        return messagesByFinishingToolCall(pending.toolCall, outputParts: finalParts, in: pending.baseMessages)
     }
 
     func dispatchSearchToolOutput(

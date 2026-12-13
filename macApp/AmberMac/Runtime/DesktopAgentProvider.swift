@@ -178,6 +178,7 @@ import CryptoKit
                                  DesktopPersonalTodoTools.completeToolName,
                                  DesktopPersonalTodoTools.listToolName,
                                  DesktopLeaveNoteTool.toolName,
+                                 GenUINativeSurface.renderNativeToolName,
                                  DesktopBotCollaborationConstants.botListToolName,
                                  DesktopBotCollaborationConstants.botSendMessageToolName,
                                  CrossDeviceToolNames.deviceList,
@@ -228,9 +229,18 @@ import CryptoKit
                 let id = try await tasks.begin(conversationID: context.conversationID,
                     title: context.taskTitle ?? "工具任务", cancel: { generation.cancel() })
                 runID = id
+                let latestUserMessage = messages.last(where: { $0.role == .user })
+                let turnArbiter = GenUiTurnArbiter(
+                    owner: GenUiTurnOwnerKey(
+                        conversationId: context.conversationID.uuidString.lowercased(),
+                        branchNodeId: "main",
+                        triggeringUserMessageId: latestUserMessage?.id.uuidString.lowercased() ?? ""
+                    ),
+                    initialCheckpoint: nil
+                )
                 let executor = DesktopAgentExecutor(runID: id, owner: context.conversationID, tasks: tasks,
                     files: files, knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure,
-                    sourceMessageIDs: messages.last(where: { $0.role == .user }).map { [$0.id.uuidString.lowercased()] } ?? [],
+                    sourceMessageIDs: latestUserMessage.map { [$0.id.uuidString.lowercased()] } ?? [],
                     collaborations: collaborations, searchSettings: searchSettings, plugins: plugins,
                     approvalPolicy: context.approvalPolicy, historySnapshot: context.historySnapshot,
                     isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
@@ -239,7 +249,10 @@ import CryptoKit
                     executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
                     resolveEgressTarget: context.resolveEgressTarget,
                     currentPairedDeviceIDs: context.currentPairedDeviceIDs,
-                    roundtripId: context.roundtripId)
+                    roundtripId: context.roundtripId,
+                    turnUserPrompt: latestUserMessage?.plainDisplayText ?? "",
+                    assistantResponseID: responseID.uuidString.lowercased(),
+                    genUiTurnArbiter: turnArbiter)
                 if scheduling { executor.scheduler = scheduler }
                 let input = try await OutboundMedia.prepare(input, model: rawParams.model, provider: provider)
                 try Task.checkCancellation()
@@ -671,6 +684,10 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
     let currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)?
     let roundtripId: String?
+    let turnUserPrompt: String
+    let assistantResponseID: String
+    let genUiTurnArbiter: GenUiTurnArbiter?
+    let genUiLock = NSLock()
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
 
@@ -682,6 +699,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         DesktopPersonalTodoTools.completeToolName,
         DesktopPersonalTodoTools.listToolName,
         DesktopLeaveNoteTool.toolName,
+        GenUINativeSurface.renderNativeToolName,
         VoiceCallTool.name,
         CrossDeviceToolNames.deviceList,
         CrossDeviceToolNames.deviceCall,
@@ -704,7 +722,10 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
         resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
         currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil,
-        roundtripId: String? = nil) {
+        roundtripId: String? = nil,
+        turnUserPrompt: String = "",
+        assistantResponseID: String = "",
+        genUiTurnArbiter: GenUiTurnArbiter? = nil) {
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
@@ -717,6 +738,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.resolveEgressTarget = resolveEgressTarget
         self.currentPairedDeviceIDs = currentPairedDeviceIDs
         self.roundtripId = roundtripId
+        self.turnUserPrompt = turnUserPrompt
+        self.assistantResponseID = assistantResponseID
+        self.genUiTurnArbiter = genUiTurnArbiter
         self.runID = runID; self.owner = owner; self.tasks = tasks; self.files = files
         self.knowledge = knowledge; self.mcp = mcp; self.declarations = declarations
         self.exposure = exposure; self.sourceMessageIDs = sourceMessageIDs
@@ -914,11 +938,52 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     "output": result.output, "exit_code": result.exitCode, "truncated": result.truncated,
                     "timed_out": result.timedOut, "cancelled": result.cancelled])
             case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar":
-                return .filledParts(try await DesktopSearchRuntime.executeTool(
+                let searchOutput = try await DesktopSearchRuntime.executeOutput(
                     name: tool.toolName,
                     input: tool.input,
                     settings: searchSettings
-                ))
+                )
+                var parts: [UIMessagePart]
+                if let metadata = searchOutput.mediaMetadataEntries {
+                    parts = [
+                        IosToolOutputJsonBridge.shared.mergeTextMetadata(
+                            part: UIMessagePart.Text(text: searchOutput.text, metadata: nil),
+                            updates: metadata
+                        )
+                    ]
+                } else {
+                    parts = [UIMessagePart.Text(text: searchOutput.text, metadata: nil)]
+                }
+                if tool.toolName == "search_web",
+                   let structuredJSON = DesktopGenUIWave2Runtime.searchStructuredJSON(
+                       query: (args["query"] as? String) ?? "",
+                       hits: searchOutput.results
+                   ) {
+                    parts = genUiLock.withLock {
+                        DesktopGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+                            toolName: tool.toolName,
+                            rawStructuredJSON: structuredJSON,
+                            userPrompt: turnUserPrompt,
+                            existingParts: parts,
+                            toolCallID: tool.toolCallId,
+                            sourceMessageID: assistantResponseID,
+                            enabled: true,
+                            arbiter: genUiTurnArbiter
+                        )
+                    }
+                }
+                return .filledParts(parts)
+            case GenUINativeSurface.renderNativeToolName:
+                let parts = genUiLock.withLock {
+                    DesktopGenUIWave2Runtime.executeRenderNativeUITool(
+                        arguments: tool.input,
+                        toolCallID: tool.toolCallId,
+                        sourceMessageID: assistantResponseID,
+                        enabled: true,
+                        arbiter: genUiTurnArbiter
+                    )
+                }
+                return .filledParts(parts)
             case "history_search":
                 guard let snapshot = historySnapshot else { return .failed("当前会话没有可检索的历史记录。") }
                 let query = try Self.string("query", args)
@@ -1071,6 +1136,21 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 } else {
                     return .failed("当前桌面工具目录没有此执行器。")
                 }
+            }
+            if GenUiToolDirectBinder.shared.isDirectBindableTool(toolName: tool.toolName, platform: DesktopGenUIWave2Runtime.platformName) {
+                let boundParts = genUiLock.withLock {
+                    DesktopGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+                        toolName: tool.toolName,
+                        rawStructuredJSON: output,
+                        userPrompt: turnUserPrompt,
+                        existingParts: [UIMessagePart.Text(text: output, metadata: nil)],
+                        toolCallID: tool.toolCallId,
+                        sourceMessageID: assistantResponseID,
+                        enabled: true,
+                        arbiter: genUiTurnArbiter
+                    )
+                }
+                return .filledParts(boundParts)
             }
             return .filled(output)
         } catch let error as DesktopMCPOutcomeUnknown {

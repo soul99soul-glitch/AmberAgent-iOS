@@ -420,9 +420,10 @@ enum ChatTaskStreamGrouping {
         )
     }
 
-    /// Tools that draw images/video in the conversation besides their task row.
+    /// Tools that draw images/video/GenUI surfaces in the conversation besides their task row.
     static func isMediaBearing(_ tool: UIMessagePart.Tool) -> Bool {
         if tool.toolName == "generate_image" { return true }
+        if IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool) != nil { return true }
         if tool.output.contains(where: { $0 is UIMessagePart.Image || $0 is UIMessagePart.Video }) {
             return true
         }
@@ -435,7 +436,8 @@ enum ChatTaskStreamGrouping {
     static func turnSegment(for progress: ChatAssistantTurnProgress,
                             stepCache: ChatTaskToolStepCache? = nil,
                             deferToolDetails: Bool = false) -> ChatTaskRunSegment {
-        let tools = progress.tools
+        // Blueprint §2.4: skip ordinary tool detail rows for display render tools; business tools stay intact.
+        let tools = progress.tools.filter { !GenUiNativeContract.shared.isRenderToolName(name: $0.toolName) }
         let deferred = deferToolDetails && progress.isLive
         let steps = deferred ? [] : tools.map { stepCache?.step(for: $0) ?? ChatToolStepModel(tool: $0) }
         var reasonings: [ChatTaskReasoningEntry] = []

@@ -42,6 +42,33 @@ final class ChatToolRuntime {
     private var ishAutoApprovedConversationCapabilities: Set<String> = []
     private var ishAutoApprovedRunCapabilities: Set<String> = []
     private var ishAutoApprovedRunIds: Set<String> = []
+    private var genUiTurnArbiters: [String: GenUiTurnArbiter] = [:]
+    private var genUiTurnArbiterOrder: [String] = []
+
+    func genUiTurnArbiter(
+        for runId: String,
+        conversationId: KotlinUuid?,
+        messages: [UIMessage]
+    ) -> GenUiTurnArbiter {
+        let key = runId.isEmpty ? (conversationId?.toHexDashString() ?? "ephemeral") : runId
+        if let existing = genUiTurnArbiters[key] {
+            return existing
+        }
+        let triggeringUserID = messages.last(where: { $0.role == MessageRole.user })?.id.toHexDashString() ?? ""
+        let owner = GenUiTurnOwnerKey(
+            conversationId: conversationId?.toHexDashString() ?? "",
+            branchNodeId: "main",
+            triggeringUserMessageId: triggeringUserID
+        )
+        let arbiter = GenUiTurnArbiter(owner: owner, initialCheckpoint: nil)
+        genUiTurnArbiters[key] = arbiter
+        genUiTurnArbiterOrder.append(key)
+        if genUiTurnArbiterOrder.count > 16 {
+            let evicted = genUiTurnArbiterOrder.removeFirst()
+            genUiTurnArbiters.removeValue(forKey: evicted)
+        }
+        return arbiter
+    }
     lazy var subAgentRunner = SubAgentRunner()
     /// Legacy `subagent_dispatch` shares the same pool selection and
     /// reservation semantics as thread orchestration. Its provider/model count

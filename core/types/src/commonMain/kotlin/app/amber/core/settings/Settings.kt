@@ -196,6 +196,8 @@ data class GenerativeUiSetting(
     val enableInteractiveCharts: Boolean = true,
     val slidesMagazineFontPack: String = "source-han-serif-sc-regular",
     val slidesSwissFontPack: String = "source-han-sans-sc-regular",
+    val enableSemanticGeneration: Boolean = true,
+    val enableToolDirectBinding: Boolean = true,
 )
 
 @Serializable

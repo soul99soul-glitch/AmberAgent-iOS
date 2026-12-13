@@ -93,6 +93,7 @@ enum DesktopToolRegistry {
         DesktopPersonalTodoTools.completeDeclaration,
         DesktopPersonalTodoTools.listDeclaration,
         DesktopLeaveNoteTool.declaration,
+        DesktopGenUIWave2Runtime.renderNativeUiDeclaration,
         voiceCallDeclaration,
         deviceListDeclaration,
         sendToDeviceDeclaration,
@@ -493,7 +494,8 @@ enum DesktopToolRegistry {
         switch name {
         case "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
-             "plugin_list", "agent_soul_get", "bot_list", "get_time_info", "todo_list": return .pure
+             "plugin_list", "agent_soul_get", "bot_list", "get_time_info", "todo_list",
+             GenUINativeSurface.renderNativeToolName: return .pure
         case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message",
              "todo_add", "todo_complete", "leave_note": return .idempotent
         case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar", CrossDeviceToolNames.deviceList: return .networkRead

@@ -17,7 +17,8 @@ private final class DesktopSegmentedCommitBox {
         messageID: UUID,
         partIndex: Int,
         isStreaming: Bool,
-        flushTextImmediately: Bool = false
+        flushTextImmediately: Bool = false,
+        preservesGenUIFence: Bool = false
     ) -> (text: String, hasOpenLegacyWidget: Bool) {
         if self.messageID != messageID {
             self.messageID = messageID
@@ -25,7 +26,8 @@ private final class DesktopSegmentedCommitBox {
         }
         guard isStreaming else {
             committedByPart.removeValue(forKey: partIndex)
-            return (GenUISegmentedFenceFilter.displayText(segment, streaming: false), false)
+            let final = preservesGenUIFence ? segment : GenUISegmentedFenceFilter.displayText(segment, streaming: false)
+            return (final, false)
         }
         var previousCount = 0
         if let entry = committedByPart[partIndex],
@@ -41,10 +43,10 @@ private final class DesktopSegmentedCommitBox {
         )
         let prefix = DesktopSegmentedMarkdownCommitPolicy.slicedPrefix(of: segment, utf16Count: decision.committedUTF16Count)
         committedByPart[partIndex] = (prefix.utf16.count, prefix)
-        return (
-            GenUISegmentedFenceFilter.displayText(prefix, streaming: true),
-            decision.activeGenUIFence?.streamsInlinePreview == true
-        )
+        let display = preservesGenUIFence ? prefix : GenUISegmentedFenceFilter.displayText(prefix, streaming: true)
+        let hasActiveVisual = decision.activeGenUIFence?.streamsInlinePreview == true
+            || (preservesGenUIFence && decision.activeGenUIFence?.tag == .genui)
+        return (display, hasActiveVisual)
     }
 }
 
@@ -126,8 +128,8 @@ private final class DesktopVisibleRowsCache {
                tail.id == change.messageID, lastRow.element.id == tail.id, lastRow.offset == messages.count - 1 {
                 var row = tail
                 if hidesToolCalls {
-                    row.tools = []
-                    row.parts.removeAll { $0.kind == .tool }
+                    row.tools = row.tools.filter { $0.genUiSurfaceJSON != nil }
+                    row.parts.removeAll { $0.kind == .tool && $0.tool?.genUiSurfaceJSON == nil }
                 }
                 cached.tail = (lastRow.offset, row, lastRow.timestampLabel, lastRow.turnChanged)
                 self.revision = revision
@@ -434,6 +436,11 @@ struct DesktopTranscript: View {
                 .environment(\.desktopIntelligentUIConversationID, conversation.id.uuidString)
                 .environment(\.desktopIntelligentUIBusy, isGeneratingOrMutating)
                 .environment(\.desktopIntelligentUIEnabled, workspace.settings.intelligentUIEnabled)
+                .environment(\.genUINativeHost, workspace.genUINativeHost)
+                .environment(\.genUINativeConversationID, conversation.id.uuidString)
+                .environment(\.genUINativeBranchNodeID, "main")
+                .environment(\.genUINativeBusy, isGeneratingOrMutating)
+                .environment(\.genUINativeActionsEnabled, workspace.settings.intelligentUIEnabled)
                 .environment(\.desktopGenerativeWidgetActionHandler, workspace.generativeWidgetActionHandler)
             }
             .modifier(DesktopTranscriptScrollPositionModifier(controller: scrollPositionController))
@@ -1020,7 +1027,8 @@ private struct DesktopMessageRow: View, Equatable {
             messageID: message.id,
             partIndex: textPartIndex,
             isStreaming: message.state == .streaming,
-            flushTextImmediately: flushImmediately
+            flushTextImmediately: flushImmediately,
+            preservesGenUIFence: settings.intelligentUIEnabled
         )
     }
 
@@ -1326,7 +1334,7 @@ private struct DesktopMessageRow: View, Equatable {
             DesktopVideoCard(video: video, maxWidth: min(420, max(240, layoutWidth * 0.62)))
         case .audio(let audio):
             DesktopAudioCard(audio: audio, maxWidth: min(380, max(240, layoutWidth * 0.58)))
-        case .tool:
+        case .tool, .genUiSurface:
             EmptyView()
         }
     }
@@ -1385,6 +1393,25 @@ private struct DesktopMessageRow: View, Equatable {
             DesktopVideoCard(video: video, maxWidth: min(480, max(260, layoutWidth * 0.74)))
         case .audio(let audio): DesktopAudioCard(audio: audio, maxWidth: min(420, max(240, layoutWidth * 0.65)))
         case .tool: EmptyView()
+        case .genUiSurface(let surfaceJSON, let fallback, let toolCallID):
+            if settings.intelligentUIEnabled,
+               let surface = GenUINativeSurface.decodeValidated(from: surfaceJSON) {
+                GenUINativeSurfaceView(
+                    surface: surface,
+                    isPreview: message.state == .streaming,
+                    isSourceMessageComplete: message.state == .complete,
+                    sourceMessageID: message.id.uuidString
+                )
+                .id("mac-surface:\(message.id.uuidString):\(toolCallID ?? "text"):\(surface.surfaceId):\(surface.revision)")
+            } else if !fallback.isEmpty {
+                assistantTextBubble(
+                    fallback,
+                    streaming: false,
+                    segmentedEntrance: false,
+                    textPartIndex: 0,
+                    verticalPadding: 13
+                )
+            }
         }
     }
 

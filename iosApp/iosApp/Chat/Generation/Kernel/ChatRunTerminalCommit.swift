@@ -199,14 +199,21 @@ final class ChatRunTerminalCommit {
 
         let miniAppFailed = miniAppApplication?.outcome == .failed
         let unstampedFinalSnapshot = finalSnapshot
+        let genUiSetting = toolRuntime.sharedSettings.snapshot.agentRuntime.generativeUi
+        finalSnapshot = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+            finalSnapshot,
+            baseline: run.displayBaseline,
+            succeeded: !miniAppFailed,
+            setting: genUiSetting
+        )
         if !miniAppFailed {
             finalSnapshot = IOSIntelligentUITerminal.markCompleted(
                 finalSnapshot, baseline: run.displayBaseline, runID: runId
             )
-            if finalSnapshot != unstampedFinalSnapshot {
-                bindings.setMessages(finalSnapshot)
-                bindings.bumpMessageRevision(.toolResultAppended, 1)
-            }
+        }
+        if finalSnapshot != unstampedFinalSnapshot {
+            bindings.setMessages(finalSnapshot)
+            bindings.bumpMessageRevision(.toolResultAppended, 1)
         }
         let summary = ChatGenerationSupport.watchSummary(from: finalSnapshot)
         let didPersist = await bindings.persistMessages(conversationId)

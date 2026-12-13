@@ -9,7 +9,8 @@ final class NativeTimelineSettingsCacheTests: XCTestCase {
         func setting(actions: Bool) -> GenerativeUiSetting {
             GenerativeUiSetting(enabled: true, maxWidgetCodeChars: 12_000, maxWidgetHeightDp: 720,
                 enableActions: actions, enableStructuredRenderers: true, enableInteractiveCharts: true,
-                slidesMagazineFontPack: "source-han-serif-sc-regular", slidesSwissFontPack: "source-han-sans-sc-regular")
+                slidesMagazineFontPack: "source-han-serif-sc-regular", slidesSwissFontPack: "source-han-sans-sc-regular",
+                enableSemanticGeneration: true, enableToolDirectBinding: true)
         }
         let enabled = setting(actions: true)
         let first = cache.generative(enabled)

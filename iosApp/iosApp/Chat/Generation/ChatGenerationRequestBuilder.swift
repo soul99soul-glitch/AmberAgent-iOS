@@ -765,6 +765,10 @@ extension ChatViewModel {
                 toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
                 toolDeclarations.append(contentsOf: PersonalTodoToolCatalog.declarations)
                 toolDeclarations.append(LeaveNoteToolCatalog.declaration)
+                if sharedSettings.snapshot.agentRuntime.generativeUi.enabled
+                    && sharedSettings.snapshot.agentRuntime.generativeUi.enableSemanticGeneration {
+                    toolDeclarations.append(GenUiCatalog.shared.renderNativeUiToolDeclaration())
+                }
                 toolDeclarations.append(contentsOf: IOSRelayToolCatalog.declarations(onlineDevices: onlineDevices))
                 if !isSpecialistBot { toolDeclarations.append(VoiceCallSession.toolDeclaration) }
             }
@@ -832,6 +836,10 @@ extension ChatViewModel {
             }
             if !isSpecialistBot {
                 residentTools.append(VoiceCallTool.name)
+            }
+            if sharedSettings.snapshot.agentRuntime.generativeUi.enabled
+                && sharedSettings.snapshot.agentRuntime.generativeUi.enableSemanticGeneration {
+                residentTools.append(GenUiNativeContract.shared.RENDER_NATIVE_UI_TOOL_NAME)
             }
             if !excludedToolNames.isEmpty {
                 residentTools.removeAll { excludedToolNames.contains($0) }

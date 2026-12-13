@@ -238,9 +238,11 @@ struct DesktopToolCall: Codable, Equatable, Identifiable, Sendable {
     var images: [DesktopMessageImage] = []
     var videos: [DesktopVideoMedia] = []
     var audios: [DesktopAudioMedia] = []
+    var genUiSurfaceJSON: String? = nil
 
     init(id: String, name: String, input: String = "", output: String = "", status: Status = .complete,
-         images: [DesktopMessageImage] = [], videos: [DesktopVideoMedia] = [], audios: [DesktopAudioMedia] = []) {
+         images: [DesktopMessageImage] = [], videos: [DesktopVideoMedia] = [], audios: [DesktopAudioMedia] = [],
+         genUiSurfaceJSON: String? = nil) {
         self.id = id
         self.name = name
         self.input = input
@@ -249,10 +251,11 @@ struct DesktopToolCall: Codable, Equatable, Identifiable, Sendable {
         self.images = images
         self.videos = videos
         self.audios = audios
+        self.genUiSurfaceJSON = genUiSurfaceJSON
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, input, output, status, images, videos, audios
+        case id, name, input, output, status, images, videos, audios, genUiSurfaceJSON
     }
 
     init(from decoder: any Decoder) throws {
@@ -265,6 +268,7 @@ struct DesktopToolCall: Codable, Equatable, Identifiable, Sendable {
         images = try container.decodeIfPresent([DesktopMessageImage].self, forKey: .images) ?? []
         videos = try container.decodeIfPresent([DesktopVideoMedia].self, forKey: .videos) ?? []
         audios = try container.decodeIfPresent([DesktopAudioMedia].self, forKey: .audios) ?? []
+        genUiSurfaceJSON = try container.decodeIfPresent(String.self, forKey: .genUiSurfaceJSON)
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -277,6 +281,7 @@ struct DesktopToolCall: Codable, Equatable, Identifiable, Sendable {
         if !images.isEmpty { try container.encode(images, forKey: .images) }
         if !videos.isEmpty { try container.encode(videos, forKey: .videos) }
         if !audios.isEmpty { try container.encode(audios, forKey: .audios) }
+        if let genUiSurfaceJSON { try container.encode(genUiSurfaceJSON, forKey: .genUiSurfaceJSON) }
     }
 }
 
@@ -290,8 +295,12 @@ struct DesktopMessageContentPart: Codable, Equatable, Sendable {
     var video: DesktopVideoMedia? = nil
     var audio: DesktopAudioMedia? = nil
     var tool: DesktopToolCall? = nil
+    var genUiSurfaceJSON: String? = nil
+    var genUiEventJSON: String? = nil
 
-    static func text(_ value: String) -> Self { Self(kind: .text, text: value) }
+    static func text(_ value: String, genUiSurfaceJSON: String? = nil, genUiEventJSON: String? = nil) -> Self {
+        Self(kind: .text, text: value, genUiSurfaceJSON: genUiSurfaceJSON, genUiEventJSON: genUiEventJSON)
+    }
     static func reasoning(_ value: String) -> Self { Self(kind: .reasoning, text: value) }
     static func image(_ value: DesktopMessageImage) -> Self { Self(kind: .image, image: value) }
     static func video(_ value: DesktopVideoMedia) -> Self { Self(kind: .video, video: value) }
@@ -305,6 +314,7 @@ enum DesktopMessageDisplayBlock: Equatable, Sendable {
     case video(DesktopVideoMedia)
     case audio(DesktopAudioMedia)
     case tool(DesktopToolCall)
+    case genUiSurface(surfaceJSON: String, fallback: String, toolCallID: String?)
 }
 
 struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
@@ -1033,8 +1043,11 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
             let metadata = part["metadata"] as? [String: Any]
             switch type {
             case "text":
-                if let textValue = part["text"] as? String, !textValue.isEmpty {
-                    result.append(.text(textValue))
+                let surfaceJSON = metadataRawJSON(metadata, GenUINativeSurface.metadataKey)
+                let eventJSON = metadataRawJSON(metadata, GenUINativeSurface.eventMetadataKey)
+                let textValue = (part["text"] as? String) ?? ""
+                if !textValue.isEmpty || surfaceJSON != nil || eventJSON != nil {
+                    result.append(.text(textValue, genUiSurfaceJSON: surfaceJSON, genUiEventJSON: eventJSON))
                 }
                 for image in parseSearchMetadataImages(metadata) {
                     result.append(.image(image))
@@ -1082,6 +1095,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
                     var toolImages: [DesktopMessageImage] = []
                     var toolVideos: [DesktopVideoMedia] = []
                     var toolAudios: [DesktopAudioMedia] = []
+                    var toolGenUiSurfaceJSON: String? = nil
                     for out in rawOutputs {
                         let outType = (out["type"] as? String) ?? ""
                         let outMeta = out["metadata"] as? [String: Any]
@@ -1089,6 +1103,9 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
                         case "text":
                             if let t = out["text"] as? String { outputLines.append(t) }
                             toolImages.append(contentsOf: parseSearchMetadataImages(outMeta))
+                            if toolGenUiSurfaceJSON == nil {
+                                toolGenUiSurfaceJSON = metadataRawJSON(outMeta, GenUINativeSurface.metadataKey)
+                            }
                         case "image":
                             outputLines.append("[图片]")
                             if let url = out["url"] as? String, !url.isEmpty {
@@ -1131,7 +1148,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
                         status: rawOutputs.isEmpty ? .running : .complete,
                         images: toolImages,
                         videos: toolVideos,
-                        audios: toolAudios
+                        audios: toolAudios,
+                        genUiSurfaceJSON: toolGenUiSurfaceJSON
                     )))
                 }
             default:
@@ -1139,6 +1157,21 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
             }
         }
         return result
+    }
+
+    private static func metadataRawJSON(_ metadata: [String: Any]?, _ key: String) -> String? {
+        guard let value = metadata?[key] else { return nil }
+        if let str = value as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+              let encoded = String(data: data, encoding: .utf8),
+              !encoded.isEmpty else {
+            return nil
+        }
+        return encoded
     }
 
     private static func metadataString(_ metadata: [String: Any]?, _ key: String) -> String? {

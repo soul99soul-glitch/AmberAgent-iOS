@@ -20,6 +20,8 @@ import app.amber.ai.ui.mediaDurationSeconds
 import app.amber.ai.ui.mediaFileSizeBytes
 import app.amber.ai.ui.mediaThumbnailPath
 import app.amber.core.agent.utils.JsonInstant
+import app.amber.core.ai.generative.GenUiNativeBridge
+import app.amber.core.ai.generative.GenUiNativeContract
 import app.amber.core.model.Conversation
 import app.amber.core.model.DEFAULT_ASSISTANT_ID
 import app.amber.core.model.MessageNode
@@ -88,10 +90,21 @@ internal data class DesktopMessageContentPart(
     val video: DesktopVideoMedia? = null,
     val audio: DesktopAudioMedia? = null,
     val tool: DesktopToolCall? = null,
+    val genUiSurfaceJSON: String? = null,
+    val genUiEventJSON: String? = null,
 )
 
 private fun JsonObject?.metadataString(key: String): String? =
     this?.get(key)?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+
+private fun JsonObject?.metadataRawJson(key: String): String? {
+    val element = this?.get(key) ?: return null
+    return if (element is JsonPrimitive && element.isString) {
+        element.content.takeIf { it.isNotBlank() }
+    } else {
+        element.toString().takeIf { it.isNotBlank() }
+    }
+}
 
 private fun JsonObject?.searchMetadataImages(): List<DesktopMessageImage> {
     val raw = metadataString("app.amber.media.images") ?: return emptyList()
@@ -145,6 +158,7 @@ internal data class DesktopToolCall(
     val images: List<DesktopMessageImage> = emptyList(),
     val videos: List<DesktopVideoMedia> = emptyList(),
     val audios: List<DesktopAudioMedia> = emptyList(),
+    val genUiSurfaceJSON: String? = null,
 ) {
     companion object {
         private const val INPUT_LIMIT = 4_000
@@ -167,6 +181,8 @@ internal data class DesktopToolCall(
                     }
                 }
             }
+            val genUiSurfaceJSON = part.output.filterIsInstance<UIMessagePart.Text>()
+                .firstNotNullOfOrNull { it.metadata.metadataRawJson(GenUiNativeContract.SURFACE_METADATA_KEY) }
             val videos = part.output.filterIsInstance<UIMessagePart.Video>().map(UIMessagePart.Video::toDesktopVideo)
             val audios = part.output.filterIsInstance<UIMessagePart.Audio>().map(UIMessagePart.Audio::toDesktopAudio)
             val status = when {
@@ -184,6 +200,7 @@ internal data class DesktopToolCall(
                 images = images,
                 videos = videos,
                 audios = audios,
+                genUiSurfaceJSON = genUiSurfaceJSON,
             )
         }
 
@@ -228,7 +245,20 @@ internal data class DesktopMessage(
                     parts.mapNotNull { part ->
                         when (part.kind) {
                             "reasoning" -> part.text?.takeIf { it.isNotEmpty() }?.let { UIMessagePart.Reasoning(it) }
-                            "text" -> part.text?.let { UIMessagePart.Text(it) }
+                            "text" -> part.text?.let { content ->
+                                val metaEntries = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
+                                part.genUiSurfaceJSON?.let { raw ->
+                                    runCatching { JsonInstant.parseToJsonElement(raw) }.getOrNull()?.let {
+                                        metaEntries[GenUiNativeContract.SURFACE_METADATA_KEY] = it
+                                    }
+                                }
+                                part.genUiEventJSON?.let { raw ->
+                                    runCatching { JsonInstant.parseToJsonElement(raw) }.getOrNull()?.let {
+                                        metaEntries[GenUiNativeContract.EVENT_METADATA_KEY] = it
+                                    }
+                                }
+                                UIMessagePart.Text(content, metaEntries.takeIf { it.isNotEmpty() }?.let(::JsonObject))
+                            }
                             "image" -> part.image?.let { img ->
                                 UIMessagePart.Image(img.url, buildJsonObject {
                                     img.name?.let { put("fileName", it) }
@@ -335,7 +365,18 @@ internal data class DesktopMessage(
                 for (part in message.parts) {
                     when (part) {
                         is UIMessagePart.Text -> {
-                            if (part.text.isNotEmpty()) add(DesktopMessageContentPart(kind = "text", text = part.text))
+                            val surfaceJSON = part.metadata.metadataRawJson(GenUiNativeContract.SURFACE_METADATA_KEY)
+                            val eventJSON = part.metadata.metadataRawJson(GenUiNativeContract.EVENT_METADATA_KEY)
+                            if (part.text.isNotEmpty() || surfaceJSON != null || eventJSON != null) {
+                                add(
+                                    DesktopMessageContentPart(
+                                        kind = "text",
+                                        text = part.text,
+                                        genUiSurfaceJSON = surfaceJSON,
+                                        genUiEventJSON = eventJSON,
+                                    ),
+                                )
+                            }
                             for (img in part.metadata.searchMetadataImages()) {
                                 add(DesktopMessageContentPart(kind = "image", image = img))
                             }
@@ -627,6 +668,120 @@ object DesktopProviderBridge {
     @Throws(Throwable::class)
     fun userMessage(id: String, text: String, attachmentsJSON: String): String =
         desktopJson.encodeToString(desktopUserMessage(id, text, attachmentsJSON))
+
+    /** Build a canonical user message carrying `metadata["amber.genui.event"]` and updated `canonicalJSON` (§2.4). */
+    @Throws(Throwable::class)
+    fun userMessageWithGenUiEvent(id: String, text: String, eventJSON: String): String {
+        val parsedEvent = JsonInstant.parseToJsonElement(eventJSON)
+        require(parsedEvent is JsonObject) { "GenUI event metadata must be a JSON object" }
+        val message = UIMessage(
+            id = Uuid.parse(id),
+            role = MessageRole.USER,
+            parts = listOf(
+                UIMessagePart.Text(
+                    text = text,
+                    metadata = buildJsonObject {
+                        put(GenUiNativeContract.EVENT_METADATA_KEY, parsedEvent)
+                    },
+                ),
+            ),
+        )
+        return desktopJson.encodeToString(DesktopMessage.from(message))
+    }
+
+    /**
+     * Merge `metadata["amber.genui.surface"]` into the matching `Tool.output` Text part,
+     * preserving existing text, thumbnails, search images, and `toolCallId`, and updating `canonicalJSON`.
+     */
+    @Throws(Throwable::class)
+    fun attachGenUiSurfaceToToolOutput(messageJSON: String, toolCallId: String, surfaceJSON: String): String {
+        val dto = desktopJson.decodeFromString<DesktopMessage>(messageJSON)
+        val parsedSurface = JsonInstant.parseToJsonElement(surfaceJSON)
+        require(parsedSurface is JsonObject) { "GenUI surface metadata must be a JSON object" }
+        val canonical = dto.toMessage()
+        var updatedAny = false
+        val nextParts = canonical.parts.map { part ->
+            if (part is UIMessagePart.Tool && part.toolCallId == toolCallId) {
+                val existingOutputs = part.output
+                val firstTextIdx = existingOutputs.indexOfFirst { it is UIMessagePart.Text }
+                val nextOutputs = if (firstTextIdx >= 0) {
+                    existingOutputs.mapIndexed { idx, outPart ->
+                        if (idx == firstTextIdx && outPart is UIMessagePart.Text) {
+                            updatedAny = true
+                            val mergedMeta = JsonObject(
+                                outPart.metadata.orEmpty() + (GenUiNativeContract.SURFACE_METADATA_KEY to parsedSurface),
+                            )
+                            outPart.copy(metadata = mergedMeta)
+                        } else outPart
+                    }
+                } else {
+                    updatedAny = true
+                    val fallbackText = (parsedSurface["fallback"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                    existingOutputs + UIMessagePart.Text(
+                        text = fallbackText,
+                        metadata = buildJsonObject {
+                            put(GenUiNativeContract.SURFACE_METADATA_KEY, parsedSurface)
+                        },
+                    )
+                }
+                part.copy(output = nextOutputs)
+            } else part
+        }
+        val finalMessage = if (updatedAny) canonical.copy(parts = nextParts) else canonical
+        return desktopJson.encodeToString(DesktopMessage.from(finalMessage))
+    }
+
+    /**
+     * Finalize top-level `genui` fences in assistant `Text` parts into ordered
+     * `[beforeText, Text(fallback, metadata["amber.genui.surface"]), afterText]` and update `canonicalJSON` (§2.4).
+     */
+    @Throws(Throwable::class)
+    fun finalizeGenUiFenceInMessage(
+        messageJSON: String,
+        surfaceIdPrefix: String,
+        succeeded: Boolean = true,
+    ): String {
+        val dto = desktopJson.decodeFromString<DesktopMessage>(messageJSON)
+        val canonical = dto.toMessage()
+        var changed = false
+        var partCounter = 0
+        val nextParts = buildList {
+            for (part in canonical.parts) {
+                if (part is UIMessagePart.Text && part.text.contains("genui") &&
+                    part.metadata?.containsKey(GenUiNativeContract.SURFACE_METADATA_KEY) != true
+                ) {
+                    val segments = GenUiNativeBridge.splitTopLevelGenUiFences(
+                        markdown = part.text,
+                        surfaceIdPrefix = "${surfaceIdPrefix}_p${partCounter++}",
+                        sourceMessageId = canonical.id.toString(),
+                        succeeded = succeeded,
+                    )
+                    val replaced = segments.size > 1 || segments.any { it.surfaceJson != null } ||
+                        (segments.size == 1 && segments[0].text != part.text)
+                    if (replaced) {
+                        changed = true
+                        for ((idx, seg) in segments.withIndex()) {
+                            val baseMeta = if (idx == 0) part.metadata.orEmpty() else emptyMap()
+                            val rawSurface = seg.surfaceJson
+                            val meta = if (rawSurface != null) {
+                                val parsedSurface = JsonInstant.parseToJsonElement(rawSurface)
+                                JsonObject(baseMeta + (GenUiNativeContract.SURFACE_METADATA_KEY to parsedSurface))
+                            } else {
+                                baseMeta.takeIf { it.isNotEmpty() }?.let(::JsonObject)
+                            }
+                            add(UIMessagePart.Text(text = seg.text, metadata = meta))
+                        }
+                    } else {
+                        add(part)
+                    }
+                } else {
+                    add(part)
+                }
+            }
+        }
+        val finalMessage = if (changed) canonical.copy(parts = nextParts) else canonical
+        return desktopJson.encodeToString(DesktopMessage.from(finalMessage))
+    }
 
     @Throws(Throwable::class)
     fun snapshot(messages: List<UIMessage>, assistantId: String? = null): String {

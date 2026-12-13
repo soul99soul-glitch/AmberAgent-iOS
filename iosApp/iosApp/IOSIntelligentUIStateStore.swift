@@ -27,9 +27,21 @@ private struct IOSIntelligentUIStoredState: Codable, Sendable {
         let draft: IOSIntelligentUIDraft
     }
 
+    struct GenUIRecord: Codable, Sendable {
+        let source: GenUINativeSource
+        let draft: GenUINativeDraft
+    }
+
+    struct GenUIHeightRecord: Codable, Sendable {
+        let key: GenUINativeHeightKey
+        let height: Double
+    }
+
     var revision: Int = 0
     var records: [Record] = []
     var activeSources: [String: IOSIntelligentUISource] = [:]
+    var genUiRecords: [GenUIRecord]? = nil
+    var genUiHeights: [GenUIHeightRecord]? = nil
 }
 
 private struct IOSIntelligentUIStorageError: LocalizedError, Sendable {
@@ -79,6 +91,8 @@ final class IOSIntelligentUIStateStore {
 
     private var drafts: [IOSIntelligentUISource: IOSIntelligentUIDraft] = [:]
     private var activeSources: [String: IOSIntelligentUISource] = [:]
+    private var genUiDrafts: [GenUINativeSource: GenUINativeDraft] = [:]
+    private var genUiHeights: [GenUINativeHeightKey: Double] = [:]
     @ObservationIgnored private let writer: IOSIntelligentUIStateWriter?
     @ObservationIgnored private var hydrationTask: Task<Void, Never>?
     @ObservationIgnored private var pendingWriteTask: Task<Void, Never>?
@@ -142,6 +156,16 @@ final class IOSIntelligentUIStateStore {
                 activeSources = loaded.activeSources.filter { conversationID, source in
                     source.conversationID == conversationID && restored[source] != nil
                 }
+                if let storedGenUi = loaded.genUiRecords {
+                    var restoredGenUi: [GenUINativeSource: GenUINativeDraft] = [:]
+                    for rec in storedGenUi { restoredGenUi[rec.source] = rec.draft }
+                    genUiDrafts = restoredGenUi
+                }
+                if let storedHeights = loaded.genUiHeights {
+                    var restoredHeights: [GenUINativeHeightKey: Double] = [:]
+                    for rec in storedHeights { restoredHeights[rec.key] = rec.height }
+                    genUiHeights = restoredHeights
+                }
                 revision = loaded.revision
             } catch {
                 failure = "任务卡草稿无法读取：\(error.localizedDescription) 原文件已保留，当前修改尚未保存。"
@@ -166,6 +190,8 @@ final class IOSIntelligentUIStateStore {
                 case loaded(
                     drafts: [IOSIntelligentUISource: IOSIntelligentUIDraft],
                     activeSources: [String: IOSIntelligentUISource],
+                    genUiDrafts: [GenUINativeSource: GenUINativeDraft],
+                    genUiHeights: [GenUINativeHeightKey: Double],
                     revision: Int
                 )
                 case failed(String)
@@ -188,7 +214,17 @@ final class IOSIntelligentUIStateStore {
                     let validActive = loaded.activeSources.filter { conversationID, source in
                         source.conversationID == conversationID && restored[source] != nil
                     }
-                    return .loaded(drafts: restored, activeSources: validActive, revision: loaded.revision)
+                    var restoredGenUi: [GenUINativeSource: GenUINativeDraft] = [:]
+                    for rec in loaded.genUiRecords ?? [] { restoredGenUi[rec.source] = rec.draft }
+                    var restoredHeights: [GenUINativeHeightKey: Double] = [:]
+                    for rec in loaded.genUiHeights ?? [] { restoredHeights[rec.key] = rec.height }
+                    return .loaded(
+                        drafts: restored,
+                        activeSources: validActive,
+                        genUiDrafts: restoredGenUi,
+                        genUiHeights: restoredHeights,
+                        revision: loaded.revision
+                    )
                 } catch {
                     return .failed("任务卡草稿无法读取：\(error.localizedDescription) 原文件已保留，当前修改尚未保存。")
                 }
@@ -199,11 +235,13 @@ final class IOSIntelligentUIStateStore {
             switch result {
             case .missing:
                 break
-            case .loaded(let restored, let validActive, let loadedRevision):
+            case .loaded(let restored, let validActive, let restoredGenUi, let restoredHeights, let loadedRevision):
                 await writer.applyHydratedState(writtenRevision: loadedRevision, loadFailure: nil)
-                if self.revision == 0 && self.drafts.isEmpty && self.activeSources.isEmpty {
+                if self.revision == 0 && self.drafts.isEmpty && self.activeSources.isEmpty && self.genUiDrafts.isEmpty {
                     self.drafts = restored
                     self.activeSources = validActive
+                    self.genUiDrafts = restoredGenUi
+                    self.genUiHeights = restoredHeights
                     self.revision = loadedRevision
                 } else {
                     var mergedDrafts = restored
@@ -214,8 +252,18 @@ final class IOSIntelligentUIStateStore {
                     for (convId, source) in self.activeSources {
                         mergedActive[convId] = source
                     }
+                    var mergedGenUi = restoredGenUi
+                    for (source, draft) in self.genUiDrafts {
+                        mergedGenUi[source] = draft
+                    }
+                    var mergedHeights = restoredHeights
+                    for (key, h) in self.genUiHeights {
+                        mergedHeights[key] = h
+                    }
                     self.drafts = mergedDrafts
                     self.activeSources = mergedActive
+                    self.genUiDrafts = mergedGenUi
+                    self.genUiHeights = mergedHeights
                     self.revision = max(self.revision, loadedRevision) + 1
                     self.scheduleDebouncedCommit()
                 }
@@ -299,11 +347,60 @@ final class IOSIntelligentUIStateStore {
         }
         let nextDrafts = drafts.filter { !conversationIDs.contains($0.key.conversationID) }
         let nextActive = activeSources.filter { !conversationIDs.contains($0.key) }
-        guard nextDrafts != drafts || nextActive != activeSources else { return }
+        let nextGenUiDrafts = genUiDrafts.filter { !conversationIDs.contains($0.key.conversationID) }
+        guard nextDrafts != drafts || nextActive != activeSources || nextGenUiDrafts != genUiDrafts else { return }
         drafts = nextDrafts
         activeSources = nextActive
+        genUiDrafts = nextGenUiDrafts
         fingerprints = fingerprints.filter { !conversationIDs.contains($0.key.conversationID) }
         commit()
+    }
+
+    // MARK: - GenUI v2 Native Drafts & Pre-Sizing Height Hints
+
+    func genUiDraft(for source: GenUINativeSource) -> GenUINativeDraft {
+        genUiDrafts[source] ?? GenUINativeDraft()
+    }
+
+    func updateGenUiField(source: GenUINativeSource, key: String, value: GenUIJSONValue) {
+        var current = genUiDrafts[source] ?? GenUINativeDraft()
+        guard current.editedValues[key] != value else { return }
+        current.editedValues[key] = value
+        current.revision += 1
+        genUiDrafts[source] = current
+        commit()
+    }
+
+    func updateGenUiTab(source: GenUINativeSource, nodeID: String, tabID: String) {
+        var current = genUiDrafts[source] ?? GenUINativeDraft()
+        guard current.tabSelections[nodeID] != tabID else { return }
+        current.tabSelections[nodeID] = tabID
+        current.revision += 1
+        genUiDrafts[source] = current
+        commit()
+    }
+
+    func resetGenUiDraft(source: GenUINativeSource) {
+        guard genUiDrafts.removeValue(forKey: source) != nil else { return }
+        commit()
+    }
+
+    func genUiMeasuredHeight(surfaceID: String, revision: Int, widthBucket: Int) -> CGFloat? {
+        let key = GenUINativeHeightKey(surfaceID: surfaceID, revision: revision, widthBucket: widthBucket)
+        return genUiHeights[key].map { CGFloat($0) }
+    }
+
+    func recordGenUiMeasuredHeight(surfaceID: String, revision: Int, widthBucket: Int, height: CGFloat) {
+        let key = GenUINativeHeightKey(surfaceID: surfaceID, revision: revision, widthBucket: widthBucket)
+        let rounded = Double(height.rounded())
+        if let existing = genUiHeights[key], abs(existing - rounded) < 2.0 {
+            return
+        }
+        genUiHeights[key] = rounded
+        if genUiHeights.count > 128, let firstKey = genUiHeights.keys.first {
+            genUiHeights.removeValue(forKey: firstKey)
+        }
+        scheduleDebouncedCommit()
     }
 
     /// Explicit submission/tests can wait for the latest local snapshot without main-thread IO.
@@ -346,7 +443,9 @@ final class IOSIntelligentUIStateStore {
         IOSIntelligentUIStoredState(
             revision: revision,
             records: drafts.map { .init(source: $0.key, draft: $0.value) },
-            activeSources: activeSources
+            activeSources: activeSources,
+            genUiRecords: genUiDrafts.isEmpty ? nil : genUiDrafts.map { .init(source: $0.key, draft: $0.value) },
+            genUiHeights: genUiHeights.isEmpty ? nil : genUiHeights.map { .init(key: $0.key, height: $0.value) }
         )
     }
 

@@ -307,12 +307,41 @@ extension ChatToolRuntime {
                 .filled(IOSPhoneControlToolExecutor.preflightJSON(controller: .shared))
             }
         }
+        if availableToolNames.contains(GenUINativeSurface.renderNativeToolName) {
+            executors[GenUINativeSurface.renderNativeToolName] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] call in
+                guard let self else { return .failed("Chat runtime is unavailable.") }
+                let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
+                let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: [])
+                let parts = IOSGenUIWave2Runtime.executeRenderNativeUITool(
+                    arguments: call.input,
+                    toolCallID: call.toolCallId,
+                    sourceMessageID: "",
+                    setting: setting,
+                    arbiter: arbiter
+                )
+                return .filledParts(parts)
+            }
+        }
         if availableToolNames.contains(IOSWeatherToolCatalog.toolName) {
-            executors[IOSWeatherToolCatalog.toolName] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { _, arguments, _ in
-                guard !IOSWeatherToolExecutor.requestsCurrentLocation(input: arguments) else {
+            executors[IOSWeatherToolCatalog.toolName] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] call in
+                guard !IOSWeatherToolExecutor.requestsCurrentLocation(input: call.input) else {
                     return .denied("后台生成期间不能申请当前位置，请回到 App 内使用天气工具。")
                 }
-                return .filled(await IOSWeatherToolExecutor.execute(input: arguments))
+                let raw = await IOSWeatherToolExecutor.execute(input: call.input)
+                guard let self else { return .filled(raw) }
+                let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
+                let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: [])
+                let parts = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+                    toolName: call.toolName,
+                    rawStructuredJSON: raw,
+                    userPrompt: "",
+                    existingParts: [UIMessagePart.Text(text: raw, metadata: nil)],
+                    toolCallID: call.toolCallId,
+                    sourceMessageID: "",
+                    setting: setting,
+                    arbiter: arbiter
+                )
+                return .filledParts(parts)
             }
         }
         if availableToolNames.contains(IOSAppleAgentToolCatalog.workoutPlanPreview) {
@@ -797,6 +826,24 @@ extension ChatToolRuntime {
             let name = tool.name
             if name == VoiceCallTool.name {
                 executors[name] = voiceCallToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
+                continue
+            }
+            if name == GenUINativeSurface.renderNativeToolName {
+                executors[name] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] call in
+                    guard let self else { return .failed("Chat runtime is unavailable.") }
+                    let currentMessages = baseMessagesProvider()
+                    let sourceMsgID = currentMessages.last(where: { $0.role == MessageRole.assistant })?.id.toHexDashString() ?? ""
+                    let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
+                    let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: currentMessages)
+                    let parts = IOSGenUIWave2Runtime.executeRenderNativeUITool(
+                        arguments: call.input,
+                        toolCallID: call.toolCallId,
+                        sourceMessageID: sourceMsgID,
+                        setting: setting,
+                        arbiter: arbiter
+                    )
+                    return .filledParts(parts)
+                }
                 continue
             }
             if IOSPhoneControlToolCatalog.isPhoneTool(name: name) {

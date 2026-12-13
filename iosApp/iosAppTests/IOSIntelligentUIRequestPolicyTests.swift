@@ -51,7 +51,14 @@ final class IOSIntelligentUIRequestPolicyTests: XCTestCase {
             let plan = IOSGenerativeUiRequestPolicy.plan(setting: setting, messages: messages, params: params)
             let legacy = GenerativeUiPlanner.shared.widgetRequirement(setting: setting, messages: messages)
             XCTAssertEqual(plan.requirement, IOSGenerativeUiRequirement(legacy), text)
-            let route = GenerativeUiPlanner.shared.buildPrompt(setting: setting, messages: messages, hasImageGenTool: false)
+            let route = GenerativeUiPlanner.shared.buildPrompt(
+                setting: setting,
+                messages: messages,
+                hasImageGenTool: false,
+                hasNativeUiTool: false,
+                allowGenUiFence: false,
+                hasCompetingPrimarySurface: legacy.required
+            )
             XCTAssertTrue(try XCTUnwrap(plan.uploadMessages.first?.toText()).contains(route), text)
             XCTAssertEqual(plan.params.tools.map(\.name), params.tools.map(\.name))
         }
@@ -69,9 +76,16 @@ final class IOSIntelligentUIRequestPolicyTests: XCTestCase {
             let messages = [UIMessage.companion.user(prompt: text)]
             let setting = makeSetting()
             let plan = IOSGenerativeUiRequestPolicy.plan(setting: setting, messages: messages, params: makeParams())
-            XCTAssertEqual(plan.requirement, IOSGenerativeUiRequirement(
-                GenerativeUiPlanner.shared.widgetRequirement(setting: setting, messages: messages)), text)
-            let route = GenerativeUiPlanner.shared.buildPrompt(setting: setting, messages: messages, hasImageGenTool: false)
+            let legacy = GenerativeUiPlanner.shared.widgetRequirement(setting: setting, messages: messages)
+            XCTAssertEqual(plan.requirement, IOSGenerativeUiRequirement(legacy), text)
+            let route = GenerativeUiPlanner.shared.buildPrompt(
+                setting: setting,
+                messages: messages,
+                hasImageGenTool: false,
+                hasNativeUiTool: false,
+                allowGenUiFence: false,
+                hasCompetingPrimarySurface: legacy.required
+            )
             XCTAssertTrue(try XCTUnwrap(plan.uploadMessages.first?.toText()).contains(route), text)
         }
     }
@@ -207,7 +221,8 @@ final class IOSIntelligentUIRequestPolicyTests: XCTestCase {
             enabled: enabled, maxWidgetCodeChars: 12_000, maxWidgetHeightDp: 720,
             enableActions: enableActions, enableStructuredRenderers: true,
             enableInteractiveCharts: true, slidesMagazineFontPack: "source-han-serif-sc-regular",
-            slidesSwissFontPack: "source-han-sans-sc-regular"
+            slidesSwissFontPack: "source-han-sans-sc-regular",
+            enableSemanticGeneration: true, enableToolDirectBinding: true
         )
     }
 

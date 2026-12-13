@@ -39,7 +39,11 @@ internal object ConversationSearchText {
                 is UIMessagePart.Text -> appendChunk(part.text)
                 is UIMessagePart.Document -> appendChunk(part.fileName)
                 is UIMessagePart.Tool -> {
-                    appendChunk(part.input)
+                    // Blueprint §2.4: skip input indexing ONLY for render display tools
+                    // (`render_native_ui`, `render_live_widget`); keep business tool inputs and all outputs indexed.
+                    if (part.toolName != "render_native_ui" && part.toolName != "render_live_widget") {
+                        appendChunk(part.input)
+                    }
                     for (child in part.output) {
                         if (builder.length >= maxChars) break
                         collectPart(child)

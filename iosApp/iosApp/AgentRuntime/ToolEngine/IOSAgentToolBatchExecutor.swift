@@ -135,7 +135,19 @@ struct IOSAgentToolBatchExecutor {
         var requiresReplan = false
         var lastFlushedCount = 0
 
-        for tool in tools {
+        // Blueprint §4.1: when render tools (`render_native_ui` / `render_live_widget`) arrive
+        // in the same batch as business tools, hold render candidates until business tools settle
+        // so deterministic direct-binding can adjudicate the single-turn lock first.
+        let orderedTools: [UIMessagePart.Tool]
+        if tools.contains(where: { GenUiNativeContract.shared.isRenderToolName(name: $0.toolName) }) {
+            let businessTools = tools.filter { !GenUiNativeContract.shared.isRenderToolName(name: $0.toolName) }
+            let renderTools = tools.filter { GenUiNativeContract.shared.isRenderToolName(name: $0.toolName) }
+            orderedTools = businessTools + renderTools
+        } else {
+            orderedTools = tools
+        }
+
+        for tool in orderedTools {
             if let baseMessages, let onPartialMessagesUpdated, outputs.count > lastFlushedCount {
                 lastFlushedCount = outputs.count
                 await onPartialMessagesUpdated(applyToolOutputs(outputs, to: baseMessages))
