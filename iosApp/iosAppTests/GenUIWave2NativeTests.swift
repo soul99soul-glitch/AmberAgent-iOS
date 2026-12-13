@@ -18,7 +18,7 @@ final class GenUIWave2NativeTests: XCTestCase {
     调整滑块后确认即可。
     """
 
-    private func makeSetting(enableToolDirectBinding: Bool = true) -> GenerativeUiSetting {
+    private func makeSetting(enableToolDirectBinding: Bool = true, enableSemanticGeneration: Bool = true) -> GenerativeUiSetting {
         GenerativeUiSetting(
             enabled: true,
             maxWidgetCodeChars: 12_000,
@@ -28,7 +28,7 @@ final class GenUIWave2NativeTests: XCTestCase {
             enableInteractiveCharts: true,
             slidesMagazineFontPack: "source-han-serif-sc-regular",
             slidesSwissFontPack: "source-han-sans-sc-regular",
-            enableSemanticGeneration: true,
+            enableSemanticGeneration: enableSemanticGeneration,
             enableToolDirectBinding: enableToolDirectBinding
         )
     }
@@ -70,13 +70,16 @@ final class GenUIWave2NativeTests: XCTestCase {
             [assistantMsg],
             baseline: [],
             succeeded: true,
-            setting: makeSetting()
+            setting: makeSetting(), allowsNativeFence: true
         )
         let updated = try XCTUnwrap(finalized.first)
         XCTAssertEqual(updated.parts.count, 3)
         let middle = try XCTUnwrap(updated.parts[1] as? UIMessagePart.Text)
         XCTAssertEqual(middle.text, "住两晚，每晚 420 元，另计交通餐饮 980 元。")
         let rawSurface = try XCTUnwrap(IOSGenUIWave2Runtime.textSurfaceJSON(in: middle))
+        let metadataJSON = try XCTUnwrap(IosToolOutputJsonBridge.shared.metadataJson(part: middle))
+        let canonicalObject = try JSONSerialization.jsonObject(with: Data(metadataJSON.utf8)) as? [String: Any]
+        XCTAssertEqual(canonicalObject?[GenUINativeSurface.metadataKey] as? String, rawSurface)
         let surface = try XCTUnwrap(GenUINativeSurface.decodeValidated(from: rawSurface))
         XCTAssertEqual(surface.data["room"]?.intValue, 420)
 
@@ -89,13 +92,27 @@ final class GenUIWave2NativeTests: XCTestCase {
             [assistantMsg],
             baseline: [],
             succeeded: false,
-            setting: makeSetting()
+            setting: makeSetting(), allowsNativeFence: true
         )
         let cancelledMsg = try XCTUnwrap(cancelled.first)
         XCTAssertFalse(cancelledMsg.parts.contains(where: { part in
             guard let t = part as? UIMessagePart.Text else { return false }
             return IOSGenUIWave2Runtime.textSurfaceJSON(in: t) != nil
         }))
+    }
+
+    func testTerminalFenceRequiresRequestPermissionAndOnlyPublishesOneSurface() {
+        let message = IOSChatForegroundFixtures.makeMessage(role: .assistant, parts: [
+            UIMessagePart.Text(text: blueprintFence + "\n" + blueprintFence, metadata: nil)
+        ])
+        for allowsFence in [false, true] {
+            let finalized = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+                [message], baseline: [], succeeded: true, setting: makeSetting(), allowsNativeFence: allowsFence
+            )
+            let parts = finalized.flatMap(\.parts).compactMap { $0 as? UIMessagePart.Text }
+            XCTAssertEqual(parts.compactMap(IOSGenUIWave2Runtime.textSurfaceJSON).count, allowsFence ? 1 : 0)
+            XCTAssertFalse(parts.contains { $0.text.contains("```genui") })
+        }
     }
 
     func testIOSDirectBindingAllFourExecutorsAndSingleTurnLock() throws {
@@ -129,6 +146,21 @@ final class GenUIWave2NativeTests: XCTestCase {
         XCTAssertNotNil(IOSGenUIWave2Runtime.toolSurfaceJSON(in: calTool))
         XCTAssertTrue(ChatTaskStreamGrouping.isMediaBearing(calTool))
 
+        let message = IOSChatForegroundFixtures.makeMessage(role: .assistant, parts: [
+            calTool, UIMessagePart.Text(text: blueprintFence, metadata: nil)
+        ])
+        for succeeded in [false, true] {
+            let finalized = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+                [message], baseline: [], succeeded: succeeded, setting: setting, allowsNativeFence: true
+            )
+            let parts = try XCTUnwrap(finalized.first?.parts)
+            let tool = try XCTUnwrap(parts.first as? UIMessagePart.Tool)
+            XCTAssertEqual(IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool) != nil, succeeded)
+            XCTAssertEqual((tool.output.first as? UIMessagePart.Text)?.text, calJSON)
+            XCTAssertTrue(parts.compactMap { $0 as? UIMessagePart.Text }
+                .compactMap(IOSGenUIWave2Runtime.textSurfaceJSON).isEmpty)
+        }
+
         // 2. Concurrent render_native_ui in same turn is rejected with already_handled
         let renderParts = IOSGenUIWave2Runtime.executeRenderNativeUITool(
             arguments: #"{"fallback":"重复卡片","nodes":[{"id":"root","type":"Card","children":["t"]},{"id":"t","type":"Text","text":"hi"}],"data":{}}"#,
@@ -150,12 +182,19 @@ final class GenUIWave2NativeTests: XCTestCase {
             existingParts: [UIMessagePart.Text(text: weatherJSON, metadata: nil)],
             toolCallID: "call-weather",
             sourceMessageID: "m2",
-            setting: setting,
+            setting: makeSetting(enableSemanticGeneration: false),
             arbiter: nil
         )
         let weatherText = try XCTUnwrap(weatherParts.first as? UIMessagePart.Text)
         let weatherSurface = try XCTUnwrap(IOSGenUIWave2Runtime.textSurfaceJSON(in: weatherText).flatMap(GenUINativeSurface.decodeValidated(from:)))
         XCTAssertTrue(weatherSurface.fallback.contains("Apple Weather"))
+        let plainWeather = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+            toolName: "weather_read", rawStructuredJSON: weatherJSON, userPrompt: "杭州未来天气，只用文字",
+            existingParts: [UIMessagePart.Text(text: weatherJSON, metadata: nil)], toolCallID: "call-weather-plain",
+            sourceMessageID: "m2", setting: setting, arbiter: nil
+        )
+        XCTAssertNil(plainWeather.compactMap { $0 as? UIMessagePart.Text }
+            .compactMap(IOSGenUIWave2Runtime.textSurfaceJSON).first)
 
         // 4. Search binds from structured IOSSearchResult WITHOUT touching app.amber.media.images
         let searchOutput = IOSSearchToolOutput(

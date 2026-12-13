@@ -183,6 +183,12 @@ struct GenUINativeSurfaceView: View {
         .onChange(of: surface) { _, _ in
             reconcileWithUpdatedSurface()
         }
+        .onChange(of: source) { _, _ in
+            markGenUIRowDirty(layoutInvalidationID)
+            statusMessage = nil
+            errorMessage = nil
+            reconcileWithUpdatedSurface()
+        }
         .onChange(of: isSubmitted) { _, submitted in
             if submitted {
                 markGenUIRowDirty(layoutInvalidationID)
@@ -900,7 +906,8 @@ struct GenUINativeSurfaceView: View {
                     }
                     return newValue
                 }()
-                let jsonVal: GenUIJSONValue = snapped.rounded() == snapped ? .int(Int(snapped)) : .double(snapped)
+                guard snapped.isFinite else { return }
+                let jsonVal = Int(exactly: snapped).map(GenUIJSONValue.int) ?? .double(snapped)
                 mutateLocalField(key: bindKey, value: jsonVal)
             }
         )
@@ -912,7 +919,7 @@ struct GenUINativeSurfaceView: View {
                     .foregroundStyle(AmberTheme.foreground)
                 Spacer()
                 Text(GenUINativeSurface.formatMetric(
-                    value: current.rounded() == current ? .int(Int(current)) : .double(current),
+                    value: .double(current),
                     format: format,
                     unit: unit
                 ))
@@ -1139,6 +1146,9 @@ struct GenUINativeSurfaceView: View {
             case .started:
                 statusMessage = "已提交选择，正在继续处理…"
             case .saved:
+                if action == "reset" {
+                    reconcileWithUpdatedSurface()
+                }
                 statusMessage = action == "reset" ? nil : "选择已保存。"
             case .failure(let reason):
                 errorMessage = reason

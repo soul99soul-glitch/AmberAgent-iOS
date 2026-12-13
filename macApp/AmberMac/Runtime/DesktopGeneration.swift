@@ -179,6 +179,7 @@ final class DesktopGeneration: @unchecked Sendable {
 struct DesktopRunContext: Sendable {
     let conversationID: UUID
     let toolsEnabled: Bool
+    let genUIPolicy: DesktopGenUIRunPolicy
     let subagentsEnabled: Bool
     var engineEnabled: Bool { toolsEnabled || subagentsEnabled || executeVoiceCall != nil }
     /// nil = the global auto-approve switches; scheduled/unattended runs pass their own.
@@ -211,6 +212,7 @@ struct DesktopRunContext: Sendable {
 
     init(conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
         isDeviceToolTask: Bool = false,
+        genUIPolicy: DesktopGenUIRunPolicy = .disabled,
         toolRounds: Int? = nil, runMinutes: Int? = nil,
         isSpecialistBot: Bool = false, relayHop: Int = 0, taskTitle: String? = nil,
         persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
@@ -229,6 +231,7 @@ struct DesktopRunContext: Sendable {
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
         self.isDeviceToolTask = isDeviceToolTask
+        self.genUIPolicy = genUIPolicy
         self.toolRounds = toolRounds; self.runMinutes = runMinutes
         self.isSpecialistBot = isSpecialistBot; self.relayHop = relayHop
         self.taskTitle = taskTitle

@@ -49,11 +49,40 @@ struct DesktopGenerativeUiPlan: Equatable, Sendable {
     static let empty = DesktopGenerativeUiPlan(basePrompt: "", routePrompt: "", requirement: .none)
 }
 
+struct DesktopGenUIRunPolicy: Equatable, Sendable {
+    let semanticGeneration: Bool
+    let toolDirectBinding: Bool
+
+    static let disabled = Self(semanticGeneration: false, toolDirectBinding: false)
+}
+
 /// Bridges macOS `DesktopSettings.intelligentUIEnabled` and conversation turns to the shared KMP
 /// `GenerativeUiSetting`, `GenerativeUiPlanner`, `GenerativeUiPromptCatalog`, and `GenerativeUiProtocol`.
 enum DesktopGenerativeUiRequestPolicy {
     static let repairNoticeText = "可视化未生成完整，正在补绘，请稍候…"
     static let repairFailedText = "可视化未能生成，已保留原始回答"
+
+    static func nativeRunPolicy(
+        messages: [DesktopMessage],
+        enabled: Bool,
+        enableSemanticGeneration: Bool,
+        enableToolDirectBinding: Bool,
+        hasCompetingPrimarySurface: Bool
+    ) -> DesktopGenUIRunPolicy {
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        let eligible = GenerativeUiPlanner.shared.shouldOfferAutonomousNativeUi(
+            setting: sharedSetting(enabled: enabled),
+            messages: plannerInputMessages(from: messages),
+            hasCompetingPrimarySurface: hasCompetingPrimarySurface
+        )
+        return DesktopGenUIRunPolicy(
+            semanticGeneration: eligible && enableSemanticGeneration,
+            toolDirectBinding: eligible && enableToolDirectBinding
+        )
+        #else
+        return .disabled
+        #endif
+    }
 
     #if !AMBER_MAC_PREVIEW && canImport(Shared)
     static var fullHtmlRendererName: String {
@@ -481,27 +510,31 @@ enum DesktopGenUIWave2Runtime {
         succeeded: Bool,
         enabled: Bool
     ) -> DesktopMessage {
-        guard message.role == .assistant, message.text.contains("genui") else { return message }
+        guard message.role == .assistant else { return message }
+        let containsFence = message.text.contains("genui")
+            || message.parts.contains { $0.text?.contains("genui") == true }
+        let needsSurfaceRemoval = !succeeded
+            && message.canonicalJSON?.contains(GenUINativeSurface.metadataKey) == true
+        guard containsFence || needsSurfaceRemoval else { return message }
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
         guard let encoded = try? JSONEncoder().encode(message),
-              let raw = String(data: encoded, encoding: .utf8),
               let updatedJSON = try? DesktopProviderBridge.shared.finalizeGenUiFenceInMessage(
-                messageJSON: raw,
+                messageJSON: String(decoding: encoded, as: UTF8.self),
                 surfaceIdPrefix: "mac_fence_\(message.id.uuidString.prefix(8).lowercased())",
-                succeeded: succeeded && enabled
+                succeeded: succeeded,
+                allowFence: enabled
               ),
-              var decoded = try? JSONDecoder().decode(DesktopMessage.self, from: Data(updatedJSON.utf8)) else {
+              let decoded = try? JSONDecoder().decode(DesktopMessage.self, from: Data(updatedJSON.utf8)),
+              decoded.canonicalJSON != message.canonicalJSON else {
             return message
         }
-        decoded.createdAt = message.createdAt
-        decoded.state = message.state
-        decoded.nodeID = message.nodeID
-        decoded.variantIDs = message.variantIDs
-        decoded.reactions = message.reactions
-        decoded.replyTo = message.replyTo
-        decoded.originRef = message.originRef
-        decoded.botRelay = message.botRelay
-        return decoded
+        var updated = message
+        updated.text = decoded.text
+        updated.parts = decoded.parts
+        updated.tools = decoded.tools
+        updated.canonicalJSON = decoded.canonicalJSON
+        updated.estimatedTokens = nil
+        return updated
         #else
         return message
         #endif
@@ -554,10 +587,9 @@ enum DesktopGenUIWave2Runtime {
             shownSurfaceId: surface.surfaceId,
             shownRevision: Int32(surface.revision)
         )
-        let merged = IosToolOutputJsonBridge.shared.mergeTextMetadataJson(
+        let merged = IosToolOutputJsonBridge.shared.mergeTextMetadata(
             part: UIMessagePart.Text(text: surface.fallback, metadata: nil),
-            key: GenUINativeSurface.metadataKey,
-            rawJson: surfaceJSON
+            updates: [GenUINativeSurface.metadataKey: surfaceJSON]
         )
         return [merged]
     }
@@ -601,17 +633,15 @@ enum DesktopGenUIWave2Runtime {
         if let textIdx = existingParts.firstIndex(where: { $0 is UIMessagePart.Text }),
            let textPart = existingParts[textIdx] as? UIMessagePart.Text {
             var next = existingParts
-            next[textIdx] = IosToolOutputJsonBridge.shared.mergeTextMetadataJson(
+            next[textIdx] = IosToolOutputJsonBridge.shared.mergeTextMetadata(
                 part: textPart,
-                key: GenUINativeSurface.metadataKey,
-                rawJson: surfaceJSON
+                updates: [GenUINativeSurface.metadataKey: surfaceJSON]
             )
             return next
         }
-        let fallbackPart = IosToolOutputJsonBridge.shared.mergeTextMetadataJson(
+        let fallbackPart = IosToolOutputJsonBridge.shared.mergeTextMetadata(
             part: UIMessagePart.Text(text: surface.fallback, metadata: nil),
-            key: GenUINativeSurface.metadataKey,
-            rawJson: surfaceJSON
+            updates: [GenUINativeSurface.metadataKey: surfaceJSON]
         )
         return existingParts + [fallbackPart]
     }

@@ -140,6 +140,9 @@ import CryptoKit
             pluginDeclarations: plugins?.activeToolDeclarations ?? [],
             disabledCorePlugins: plugins?.disabledCorePlugins ?? []
         ).filter { declaration in
+            if declaration.name == GenUINativeSurface.renderNativeToolName {
+                return context.toolsEnabled && context.genUIPolicy.semanticGeneration
+            }
             if DesktopBotCollaborationConstants.allToolNames.contains(declaration.name) {
                 return context.executeBotTool != nil
                     && (!context.isSpecialistBot || declaration.name != DesktopBotCollaborationConstants.botCreateToolName)
@@ -252,6 +255,7 @@ import CryptoKit
                     roundtripId: context.roundtripId,
                     turnUserPrompt: latestUserMessage?.plainDisplayText ?? "",
                     assistantResponseID: responseID.uuidString.lowercased(),
+                    genUIPolicy: context.genUIPolicy,
                     genUiTurnArbiter: turnArbiter)
                 if scheduling { executor.scheduler = scheduler }
                 let input = try await OutboundMedia.prepare(input, model: rawParams.model, provider: provider)
@@ -686,6 +690,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let roundtripId: String?
     let turnUserPrompt: String
     let assistantResponseID: String
+    let genUIPolicy: DesktopGenUIRunPolicy
     let genUiTurnArbiter: GenUiTurnArbiter?
     let genUiLock = NSLock()
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
@@ -725,6 +730,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         roundtripId: String? = nil,
         turnUserPrompt: String = "",
         assistantResponseID: String = "",
+        genUIPolicy: DesktopGenUIRunPolicy = .disabled,
         genUiTurnArbiter: GenUiTurnArbiter? = nil) {
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
@@ -740,6 +746,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.roundtripId = roundtripId
         self.turnUserPrompt = turnUserPrompt
         self.assistantResponseID = assistantResponseID
+        self.genUIPolicy = genUIPolicy
         self.genUiTurnArbiter = genUiTurnArbiter
         self.runID = runID; self.owner = owner; self.tasks = tasks; self.files = files
         self.knowledge = knowledge; self.mcp = mcp; self.declarations = declarations
@@ -954,7 +961,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 } else {
                     parts = [UIMessagePart.Text(text: searchOutput.text, metadata: nil)]
                 }
-                if tool.toolName == "search_web",
+                if genUIPolicy.toolDirectBinding, tool.toolName == "search_web",
                    let structuredJSON = DesktopGenUIWave2Runtime.searchStructuredJSON(
                        query: (args["query"] as? String) ?? "",
                        hits: searchOutput.results
@@ -979,7 +986,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                         arguments: tool.input,
                         toolCallID: tool.toolCallId,
                         sourceMessageID: assistantResponseID,
-                        enabled: true,
+                        enabled: genUIPolicy.semanticGeneration,
                         arbiter: genUiTurnArbiter
                     )
                 }
@@ -1137,7 +1144,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     return .failed("当前桌面工具目录没有此执行器。")
                 }
             }
-            if GenUiToolDirectBinder.shared.isDirectBindableTool(toolName: tool.toolName, platform: DesktopGenUIWave2Runtime.platformName) {
+            if genUIPolicy.toolDirectBinding,
+               GenUiToolDirectBinder.shared.isDirectBindableTool(toolName: tool.toolName, platform: DesktopGenUIWave2Runtime.platformName) {
                 let boundParts = genUiLock.withLock {
                     DesktopGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
                         toolName: tool.toolName,

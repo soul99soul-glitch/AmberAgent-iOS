@@ -6,6 +6,14 @@ import UIKit
 
 @MainActor
 extension IOSChatBackgroundGenerationCoordinator {
+    func finalizeGenUI(_ messages: [UIMessage], job: IOSChatBackgroundRuntimeJob, succeeded: Bool) -> [UIMessage] {
+        IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+            messages, baseline: job.runDisplayBaseline, succeeded: succeeded,
+            setting: job.toolRuntime.sharedSettings.snapshot.agentRuntime.generativeUi,
+            allowsNativeFence: job.generativeUiRequirement.allowsNativeFence
+        )
+    }
+
     func completeDetachedResponse(
         job: IOSChatBackgroundRuntimeJob,
         requestId: String,
@@ -19,13 +27,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             stamped = miniAppApplication.messages
         }
         let miniAppFailed = miniAppApplication?.outcome == .failed
-        let genUiSetting = job.toolRuntime.sharedSettings.snapshot.agentRuntime.generativeUi
-        stamped = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
-            stamped,
-            baseline: job.runDisplayBaseline,
-            succeeded: !miniAppFailed,
-            setting: genUiSetting
-        )
+        stamped = finalizeGenUI(stamped, job: job, succeeded: !miniAppFailed)
         if !miniAppFailed {
             stamped = IOSIntelligentUITerminal.markCompleted(
                 stamped, baseline: job.runDisplayBaseline, runID: job.runId
@@ -134,6 +136,7 @@ extension IOSChatBackgroundGenerationCoordinator {
                 )
             )
         }
+        finalMessages = finalizeGenUI(finalMessages, job: job, succeeded: false)
         finalMessages.append(ChatGenerationSupport.outputLimitNotice())
         let didSave = await job.conversationStore.saveBackgroundCompletion(
             baseMessages: job.runDisplayBaseline,
@@ -296,6 +299,7 @@ extension IOSChatBackgroundGenerationCoordinator {
                 )
             )
         }
+        finalMessages = finalizeGenUI(finalMessages, job: job, succeeded: false)
         let didSave: Bool
         switch job.mode {
         case .continueModel, .resumeResponse:
@@ -438,6 +442,7 @@ extension IOSChatBackgroundGenerationCoordinator {
                 )
             )
         }
+        finalMessages = finalizeGenUI(finalMessages, job: job, succeeded: false)
         let didSave = await job.conversationStore.saveBackgroundCompletion(
             baseMessages: job.runDisplayBaseline,
             completedMessages: finalMessages,
@@ -622,7 +627,7 @@ extension IOSChatBackgroundGenerationCoordinator {
         signal: IOSToolOutcomeUnknownSignal
     ) async {
         IOSPhoneControlController.shared.revoke(runID: job.runId)
-        let finalMessages = messages.applyingLastAssistantGenerationDuration(
+        let finalMessages = finalizeGenUI(messages, job: job, succeeded: false).applyingLastAssistantGenerationDuration(
             runState.generationDuration()
         )
         let didSave = await job.conversationStore.saveBackgroundCompletion(

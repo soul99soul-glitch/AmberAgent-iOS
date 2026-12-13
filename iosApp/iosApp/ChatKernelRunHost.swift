@@ -1477,7 +1477,8 @@ final class ChatKernelRunHost {
             conversationId: currentConversationIdForRun, displayBaseline: displayBaseline,
             citationTracker: citationTracker, streamClock: streamClock, failureMessage: lastFailureMessage,
             modelId: currentParams?.model.modelId ?? "", cancelCause: cancelCause,
-            cancelBaseline: cancelBaseline, outcomeUnknownSignal: toolOutcomeUnknownSignal
+            cancelBaseline: cancelBaseline, outcomeUnknownSignal: toolOutcomeUnknownSignal,
+            allowsNativeFence: uploadPreparation?.requirement.allowsNativeFence == true
         )
         let committer = ChatRunTerminalCommit(
             bindings: bindings, dependencies: dependencies, phoneControl: phoneControl,

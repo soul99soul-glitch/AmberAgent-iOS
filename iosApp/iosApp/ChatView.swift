@@ -1512,7 +1512,7 @@ struct ChatView: View {
             .environment(\.intelligentUIBusy, viewModel.isGenerationActive || viewModel.isLoading || viewModel.isIntelligentUISubmissionInFlight)
             .environment(\.genUINativeHost, viewModel.genUINativeHost)
             .environment(\.genUINativeConversationID, currentConversationIdString)
-            .environment(\.genUINativeBranchNodeID, "main")
+            .environment(\.genUINativeBranchNodeID, conversationStore.currentRecapBranchID ?? "main")
             .environment(\.genUINativeBusy, viewModel.isGenerationActive || viewModel.isLoading || viewModel.isIntelligentUISubmissionInFlight)
             .environment(\.genUINativeActionsEnabled, viewModel.sharedSettings.snapshot.agentRuntime.generativeUi.enableActions)
             .environment(\.chatMessageEditingAllowed, !viewModel.isIntelligentUISubmissionInFlight)

@@ -190,14 +190,8 @@ struct ChatAssistantMarkdownView: View {
                             switch seg {
                             case .text(let subtext):
                                 visualContent(subtext, liveStreaming: liveStreaming, segmentIdentity: "genui:\(idx)")
-                            case .surface(let surface, let isPreview):
-                                GenUINativeSurfaceView(
-                                    surface: surface,
-                                    isPreview: isPreview || activeStreaming,
-                                    isSourceMessageComplete: isSourceMessageComplete && !activeStreaming,
-                                    sourceMessageID: sourceMessageID
-                                )
-                                .id("genui-fence:\(sourceMessageID ?? "msg"):\(surface.surfaceId):\(surface.revision)")
+                            case .surface(let surface, _):
+                                nativeFencePreview(surface, index: idx, streaming: activeStreaming)
                             case .loading(let fallback):
                                 HStack(spacing: 8) {
                                     IOSGenerationActivityIndicator(isActive: liveStreaming)
@@ -570,6 +564,19 @@ struct ChatAssistantMarkdownView: View {
             // ParagraphUIView 的 append 快路径(行距/段距烘进属性串,视图侧传 nil)。
             // 这里是三个界面(Chat/议会/小说)共用的唯一 config 构造点。
             .withCoalescesAdjacentTextBlocks(value: !segmented)
+    }
+
+    @ViewBuilder
+    private func nativeFencePreview(_ surface: GenUINativeSurface, index: Int, streaming: Bool) -> some View {
+        if streaming && generativeUiSetting?.enableSemanticGeneration == true {
+            GenUINativeSurfaceView(
+                surface: surface, isPreview: true,
+                isSourceMessageComplete: false, sourceMessageID: sourceMessageID
+            )
+            .id("genui-fence:\(sourceMessageID ?? "msg"):\(surface.surfaceId):\(surface.revision)")
+        } else {
+            markdownText(surface.fallback, liveStreaming: false, cacheIdentitySuffix: "genui-fb:\(index)")
+        }
     }
 
     @ViewBuilder

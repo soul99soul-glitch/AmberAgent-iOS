@@ -1785,7 +1785,8 @@ extension ChatViewModel {
         intelligentUIHost?.refreshReceipts(messages: messages, conversationID: conversationID)
         let branchMessages = IOSGenUIWave2Runtime.branchReceiptMessages(
             from: messages,
-            branchNodeID: "main"
+            branchNodeID: conversationID.caseInsensitiveCompare(currentConversationId?.toHexDashString() ?? "") == .orderedSame
+                ? (conversationStore?.currentRecapBranchID ?? "main") : "main"
         )
         genUINativeHost?.refreshReceipts(
             conversationID: conversationID,
@@ -1808,6 +1809,9 @@ extension ChatViewModel {
         }
         guard !store.isMessageMutationInProgress(for: conversationID) else {
             return .failure(IOSConversationStore.messageMutationPendingMessage)
+        }
+        guard source.branchNodeID == (store.currentRecapBranchID ?? "main") else {
+            return .failure("卡片已切换分支，请返回原分支后提交。")
         }
         guard sharedSettings.snapshot.agentRuntime.generativeUi.enabled,
               sharedSettings.snapshot.agentRuntime.generativeUi.enableActions else {

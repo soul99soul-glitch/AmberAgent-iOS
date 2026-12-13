@@ -772,6 +772,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             hitStepLimit: result.hitStepLimit,
             generativeUiRepairFailed: generativeUiRepairFailed
         ) == .completed
+        finalMessages = finalizeGenUI(finalMessages, job: job, succeeded: successfulGeneration)
         if successfulGeneration {
             finalMessages = IOSIntelligentUITerminal.markCompleted(
                 finalMessages, baseline: job.runDisplayBaseline, runID: job.runId

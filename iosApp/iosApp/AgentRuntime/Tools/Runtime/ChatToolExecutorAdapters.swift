@@ -311,7 +311,7 @@ extension ChatToolRuntime {
             executors[GenUINativeSurface.renderNativeToolName] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] call in
                 guard let self else { return .failed("Chat runtime is unavailable.") }
                 let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
-                let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: [])
+                let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: messages)
                 let parts = IOSGenUIWave2Runtime.executeRenderNativeUITool(
                     arguments: call.input,
                     toolCallID: call.toolCallId,
@@ -330,11 +330,11 @@ extension ChatToolRuntime {
                 let raw = await IOSWeatherToolExecutor.execute(input: call.input)
                 guard let self else { return .filled(raw) }
                 let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
-                let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: [])
+                let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: messages)
                 let parts = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
                     toolName: call.toolName,
                     rawStructuredJSON: raw,
-                    userPrompt: "",
+                    userPrompt: messages.last(where: { $0.role == .user }).map(ChatRuntimeContextBuilder.realUserText) ?? "",
                     existingParts: [UIMessagePart.Text(text: raw, metadata: nil)],
                     toolCallID: call.toolCallId,
                     sourceMessageID: "",

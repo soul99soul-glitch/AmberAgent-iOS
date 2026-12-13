@@ -18,6 +18,7 @@ final class ChatRunTerminalCommit {
         let cancelCause: ChatKernelRunHost.CancellationCause?
         let cancelBaseline: IOSConversationWriteBaseline?
         let outcomeUnknownSignal: IOSToolOutcomeUnknownSignal?
+        let allowsNativeFence: Bool
     }
 
     enum Result {
@@ -56,7 +57,9 @@ final class ChatRunTerminalCommit {
         let inputDigest = run.inputDigest
         let conversationId = run.conversationId
         let conversationHex = conversationId?.toHexDashString()
-        let finalMessages = bindings.getMessages()
+        let messages = bindings.getMessages()
+        let finalMessages = finalizeGenUI(messages, run: run, succeeded: false)
+        if finalMessages != messages { bindings.setMessages(finalMessages) }
         let didPersist = await bindings.persistMessages(conversationId)
         let terminalStatus: AgentRunStatus = didPersist ? .outcomeUnknown : .recoveryPending
         let didRecordRun = await bindings.recordRun(
@@ -199,13 +202,7 @@ final class ChatRunTerminalCommit {
 
         let miniAppFailed = miniAppApplication?.outcome == .failed
         let unstampedFinalSnapshot = finalSnapshot
-        let genUiSetting = toolRuntime.sharedSettings.snapshot.agentRuntime.generativeUi
-        finalSnapshot = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
-            finalSnapshot,
-            baseline: run.displayBaseline,
-            succeeded: !miniAppFailed,
-            setting: genUiSetting
-        )
+        finalSnapshot = finalizeGenUI(finalSnapshot, run: run, succeeded: !miniAppFailed)
         if !miniAppFailed {
             finalSnapshot = IOSIntelligentUITerminal.markCompleted(
                 finalSnapshot, baseline: run.displayBaseline, runID: runId
@@ -221,7 +218,7 @@ final class ChatRunTerminalCommit {
             await IOSRunRecovery.reconcilePersistedToolResults(runId: runId)
         }
         if !didPersist, finalSnapshot != unstampedFinalSnapshot {
-            finalSnapshot = unstampedFinalSnapshot
+            finalSnapshot = finalizeGenUI(unstampedFinalSnapshot, run: run, succeeded: false)
             bindings.setMessages(finalSnapshot)
             bindings.bumpMessageRevision(.toolResultAppended, 1)
         }
@@ -361,6 +358,11 @@ final class ChatRunTerminalCommit {
             watchSummary = WatchTaskText.clipped(userFacing, maxLength: 200)
         }
 
+        let degraded = finalizeGenUI(updated, run: run, succeeded: false)
+        if degraded != updated {
+            updated = degraded
+            bindings.setMessages(updated)
+        }
         let didPersist = await bindings.persistMessages(conversationId)
         if didPersist {
             await IOSRunRecovery.reconcilePersistedToolResults(runId: runId)
@@ -441,6 +443,7 @@ final class ChatRunTerminalCommit {
                 bindings.recordMemoryUsage(ids.sorted(), true)
             }
         }
+        messages = finalizeGenUI(messages, run: run, succeeded: false)
         messages = messages.applyingLastAssistantGenerationDuration(run.streamClock.duration())
         bindings.setMessages(messages)
         ChatStreamRecorder.shared.finish(runId: runId)
@@ -509,4 +512,11 @@ final class ChatRunTerminalCommit {
         return .recorded(event: .generationCancelled, status: terminalStatus, succeeded: false, cancelled: true)
     }
 
+    private func finalizeGenUI(_ messages: [UIMessage], run: Run, succeeded: Bool) -> [UIMessage] {
+        IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+            messages, baseline: run.displayBaseline, succeeded: succeeded,
+            setting: toolRuntime.sharedSettings.snapshot.agentRuntime.generativeUi,
+            allowsNativeFence: run.allowsNativeFence
+        )
+    }
 }

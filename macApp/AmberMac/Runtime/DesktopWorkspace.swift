@@ -1620,6 +1620,7 @@ final class DesktopWorkspace {
                                  subagentsEnabled: Bool? = nil,
                                  schedulingAllowed: Bool = true,
                                  interactiveToolsAllowed: Bool? = nil,
+                                 genUIPolicy: DesktopGenUIRunPolicy = .disabled,
                                  now: Date = Date(),
                                  timeZone: TimeZone = .current,
                                  rendererVersion: DesktopPromptRendererVersion? = nil,
@@ -1636,6 +1637,7 @@ final class DesktopWorkspace {
                 continuityContext: continuityContext,
                 roundtripSystemPrompt: roundtripSystemPrompt,
                 generativeUiRetryPrompt: generativeUiRetryPrompt,
+                genUIPolicy: genUIPolicy,
                 now: now,
                 timeZone: timeZone
             )
@@ -1652,6 +1654,7 @@ final class DesktopWorkspace {
                 subagentsEnabled: subagentsEnabled ?? agentTasks.subagentsEnabled,
                 schedulingAllowed: schedulingAllowed,
                 interactiveToolsAllowed: interactiveToolsAllowed ?? (toolsEnabled ?? agentTasks.toolsEnabled),
+                genUIPolicy: genUIPolicy,
                 now: now,
                 timeZone: timeZone,
                 activeProceduralRules: activeProceduralRules ?? cloudSelf?.rules ?? []
@@ -1669,6 +1672,7 @@ final class DesktopWorkspace {
                                    subagentsEnabled: Bool,
                                    schedulingAllowed: Bool,
                                    interactiveToolsAllowed: Bool,
+                                   genUIPolicy: DesktopGenUIRunPolicy,
                                    now: Date,
                                    timeZone: TimeZone,
                                    activeProceduralRules: [DesktopProceduralRule]) throws -> [DesktopMessage] {
@@ -1740,8 +1744,7 @@ final class DesktopWorkspace {
             if toolsEnabled && interactiveToolsAllowed && !specialistBots.bots.isEmpty {
                 layer4BModules.append(DesktopBotCollaborationCoordinator.mainSessionGuidance)
             }
-            let hasNativeUiTool = settings.intelligentUIEnabled && toolsEnabled && interactiveToolsAllowed
-            let allowGenUiFence = settings.intelligentUIEnabled && !toolsEnabled && !interactiveToolsAllowed && false
+            let hasNativeUiTool = genUIPolicy.semanticGeneration
             var prefersNativeUI = false
             if settings.intelligentUIEnabled, !hasNativeUiTool, let triggeringIndex, let triggeringUser {
                 let previousAssistant = preparedHistory[..<triggeringIndex].last(where: { $0.role == .assistant })
@@ -1756,8 +1759,7 @@ final class DesktopWorkspace {
                 model: model,
                 hasImageGenTool: toolsEnabled && plugins.isCoreEnabled(.imageGeneration),
                 prefersNativeUI: prefersNativeUI,
-                hasNativeUiTool: hasNativeUiTool,
-                allowGenUiFence: allowGenUiFence
+                hasNativeUiTool: hasNativeUiTool
             )
             if !generativePlan.basePrompt.isEmpty {
                 layer4BModules.append(generativePlan.basePrompt)
@@ -1785,7 +1787,7 @@ final class DesktopWorkspace {
         let roundtripPart = roundtripSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let generativeRoutePart: String
         if specialistBots.find(conversationID: conversationID) == nil, settings.intelligentUIEnabled {
-            let hasNativeUiTool = toolsEnabled && interactiveToolsAllowed
+            let hasNativeUiTool = genUIPolicy.semanticGeneration
             let prefersNativeUI: Bool = {
                 guard !hasNativeUiTool, let triggeringIndex, let triggeringUser else { return false }
                 let previousAssistant = preparedHistory[..<triggeringIndex].last(where: { $0.role == .assistant })
@@ -1876,6 +1878,7 @@ final class DesktopWorkspace {
                                    continuityContext: String,
                                    roundtripSystemPrompt: String,
                                    generativeUiRetryPrompt: String = "",
+                                   genUIPolicy: DesktopGenUIRunPolicy,
                                    now: Date,
                                    timeZone: TimeZone) throws -> [DesktopMessage] {
         let model = configuration.selectedModel
@@ -1906,10 +1909,13 @@ final class DesktopWorkspace {
                 enabled: settings.intelligentUIEnabled,
                 messages: history,
                 model: model,
-                hasImageGenTool: agentTasks.toolsEnabled && plugins.isCoreEnabled(.imageGeneration)
+                hasImageGenTool: agentTasks.toolsEnabled && plugins.isCoreEnabled(.imageGeneration),
+                hasNativeUiTool: genUIPolicy.semanticGeneration
             )
             mainSessionPrompts = [
-                DesktopIntelligentUIRequestPolicy.systemPrompt(enabled: settings.intelligentUIEnabled),
+                DesktopIntelligentUIRequestPolicy.systemPrompt(
+                    enabled: settings.intelligentUIEnabled && !genUIPolicy.semanticGeneration
+                ),
                 generativePlan.systemPrompt,
                 DESKTOP_CONVERSATIONAL_PROGRESS_PROMPT,
                 ASSISTANT_BUBBLE_SPLIT_PROMPT

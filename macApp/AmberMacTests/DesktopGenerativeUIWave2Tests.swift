@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 @preconcurrency import Shared
 @testable import AmberMac
@@ -149,6 +150,112 @@ final class DesktopGenerativeUIWave2Tests: XCTestCase {
         } else {
             XCTFail("Expected formula error to block submission")
         }
+    }
+
+    func testSubmissionClaimsSourceBeforeFlushingTheDraft() async {
+        let draftURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("genui-draft-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: draftURL) }
+        let store = IOSIntelligentUIStateStore(fileURL: draftURL, asyncInitialLoad: false)
+        let surface = GenUINativeSurface(
+            surfaceId: "race",
+            fallback: "滑动后确认。",
+            nodes: ["root": ["type": .string("Slider"), "bind": .string("/data/room")]],
+            data: ["room": .int(420)]
+        )
+        let source = GenUINativeSource(
+            conversationID: UUID().uuidString,
+            branchNodeID: "main",
+            messageID: "m8",
+            surfaceID: surface.surfaceId,
+            revision: surface.revision
+        )
+        let host = GenUINativeHost(stateStore: store) { _, _, receipt, _ in
+            XCTAssertTrue(FileManager.default.fileExists(atPath: draftURL.path))
+            XCTAssertEqual(receipt.values["room"], .int(500))
+            return .saved
+        }
+        host.updateField(source: source, key: "room", value: .int(500))
+        withObservationTracking { _ = host.isPending(source: source) } onChange: {
+            // Publish the claim before a second tap can enter during the draft flush.
+            XCTAssertFalse(FileManager.default.fileExists(atPath: draftURL.path))
+        }
+        let result = await host.submit(source: source, surface: surface, action: "submit", actionLabel: "确认", fields: ["room"])
+        XCTAssertEqual(result, .saved)
+        XCTAssertTrue(host.isSubmitted(source: source))
+    }
+
+    func testReceiptProjectsOnlyVisibleDeclaredValuesAndTheirVisibleDerivations() async {
+        let surface = GenUINativeSurface(
+            surfaceId: "receipt",
+            fallback: "滑动后确认。",
+            nodes: [
+                "root": ["type": .string("Card"), "children": .array([
+                    .string("room"), .string("visible"), .string("dependent"), .string("override"), .string("send")
+                ])],
+                "room": ["type": .string("Slider"), "bind": .string("/data/room")],
+                "visible": ["type": .string("Metric"), "bind": .string("/computed/total")],
+                "dependent": ["type": .string("Metric"), "bind": .string("/computed/viaHidden")],
+                "override": ["type": .string("Text"), "text": .string("仅展示此句"), "bind": .string("/data/hidden")],
+                "send": ["type": .string("ActionBar"), "action": .string("submit"), "fields": .array([.string("room"), .string("hidden")])]
+            ],
+            data: ["room": .int(420), "hidden": .int(90210)],
+            computed: [
+                "total": .object(["fn": .string("add"), "args": .array([.object(["ref": .string("/data/room")]), .int(980)])]),
+                "local": .object(["ref": .string("/data/room")]),
+                "hidden": .object(["ref": .string("/data/hidden")]),
+                "viaHidden": .object(["ref": .string("/computed/hidden")])
+            ]
+        )
+        let source = GenUINativeSource(
+            conversationID: UUID().uuidString,
+            branchNodeID: "main",
+            messageID: "m8",
+            surfaceID: surface.surfaceId,
+            revision: surface.revision
+        )
+        let host = GenUINativeHost(stateStore: IOSIntelligentUIStateStore()) { _, _, receipt, text in
+            XCTAssertEqual(receipt.values, ["room": .int(500)])
+            XCTAssertEqual(receipt.derived, ["total": .int(1480)])
+            XCTAssertFalse(text.contains("90210") || text.contains("90,210"))
+            return .saved
+        }
+        host.updateField(source: source, key: "room", value: .int(500))
+        let result = await host.submit(source: source, surface: surface, action: "submit", actionLabel: "确认", fields: ["room", "hidden"])
+        XCTAssertEqual(result, .saved)
+    }
+
+    func testLegacyTaskUIAndCodeExamplesDoNotEnterTheGenUIRenderer() {
+        let history = """
+        旧版卡片提到 genui。
+
+        ```task-ui
+        {"title":"genui","choices":[]}
+        ```
+
+        ````markdown
+        ```genui
+        example
+        ```
+        ````
+        """
+        XCTAssertFalse(GenUIFenceSegmentParser.mayContainGenUIFence(history))
+        XCTAssertEqual(
+            GenUIFenceSegmentParser.parse(history, isStreaming: false, surfaceIdPrefix: "test", sourceMessageId: "m8"),
+            [.text(history)]
+        )
+        XCTAssertTrue(GenUIFenceSegmentParser.mayContainGenUIFence("结论\r\n  ~~~~genui \t\r\n"))
+    }
+
+    func testFiniteNumberOutsideIntRangeStaysRepresentable() throws {
+        let input = #"{"fallback":"调整数量。","nodes":[{"id":"root","type":"Slider","label":"数量","bind":"/data/quantity","min":0,"max":1e20}],"data":{"quantity":1e20}}"#
+        let normalized = GenUINativeBridgeClient.normalizeRenderNativeTool(
+            toolInputJson: input, surfaceId: "large", sourceMessageId: "m8", sourceToolCallId: "tool8"
+        )
+        let value = try XCTUnwrap(normalized.surface?.data["quantity"])
+        XCTAssertEqual(value.doubleValue, 1e20)
+        XCTAssertNil(value.intValue)
+        XCTAssertEqual(GenUIJSONValue.double(2.8).intValue, 3)
     }
 
     func testTerminalFenceFinalizationDirectBindingAndHidesToolCallsProjection() throws {
@@ -314,5 +421,45 @@ final class DesktopGenerativeUIWave2Tests: XCTestCase {
         )
         XCTAssertFalse(host.isSubmitted(source: regeneratedSource))
         XCTAssertFalse(host.isSubmitted(source: source))
+    }
+}
+
+extension DesktopGenerativeUIWave2Tests {
+    func testNativeRunPolicyKeepsIndependentFlagsAndRespectsTurnOwner() {
+        let comparison = [DesktopMessage(role: .user, text: "请比较两个住宿方案并让我选择")]
+        func policy(
+            _ messages: [DesktopMessage] = comparison,
+            enabled: Bool = true,
+            semantic: Bool = true,
+            binding: Bool = true,
+            competing: Bool = false
+        ) -> DesktopGenUIRunPolicy {
+            DesktopGenerativeUiRequestPolicy.nativeRunPolicy(
+                messages: messages,
+                enabled: enabled,
+                enableSemanticGeneration: semantic,
+                enableToolDirectBinding: binding,
+                hasCompetingPrimarySurface: competing
+            )
+        }
+
+        XCTAssertEqual(policy(semantic: false), .init(semanticGeneration: false, toolDirectBinding: true))
+        XCTAssertEqual(policy(binding: false), .init(semanticGeneration: true, toolDirectBinding: false))
+        XCTAssertEqual(policy(enabled: false), .disabled)
+        XCTAssertEqual(policy(competing: true), .disabled)
+        XCTAssertEqual(policy([DesktopMessage(role: .user, text: "你好")]), .disabled)
+        XCTAssertEqual(policy([DesktopMessage(role: .user, text: "只用文字比较这两个住宿方案")]), .disabled)
+    }
+
+    func testUnsolicitedFenceKeepsReadableFallbackWithoutGeneratingSurface() {
+        let message = DesktopMessage(role: .assistant, text: blueprintFence)
+        let resolved = DesktopGenUIWave2Runtime.finalizeAssistantGenUIFences(
+            in: message,
+            succeeded: true,
+            enabled: false
+        )
+        XCTAssertFalse(resolved.text.contains("```genui"))
+        XCTAssertTrue(resolved.text.contains("住两晚，每晚 420 元"))
+        XCTAssertTrue(resolved.parts.allSatisfy { $0.genUiSurfaceJSON == nil })
     }
 }

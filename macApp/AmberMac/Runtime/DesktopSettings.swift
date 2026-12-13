@@ -172,6 +172,8 @@ final class DesktopSettings {
     var hidesToolCalls: Bool { didSet { persist() } }
     /// Enables native interactive `task-ui` cards in assistant replies and injects the protocol capability prompt.
     var intelligentUIEnabled: Bool { didSet { persist() } }
+    var genUISemanticGenerationEnabled: Bool { didSet { persist() } }
+    var genUIToolDirectBindingEnabled: Bool { didSet { persist() } }
     /// Transiently prepends `<current_time>...</current_time>` to the current turn's user message at request time (default on).
     var injectCurrentTimePerTurn: Bool { didSet { persist() } }
     var sendShortcut: DesktopSendShortcut { didSet { persist() } }
@@ -251,6 +253,8 @@ final class DesktopSettings {
         var automaticallyFollowGeneration: Bool?
         var hidesToolCalls: Bool?
         var intelligentUIEnabled: Bool?
+        var genUISemanticGenerationEnabled: Bool?
+        var genUIToolDirectBindingEnabled: Bool?
         var injectCurrentTimePerTurn: Bool?
         var sendShortcut: DesktopSendShortcut?
         var notificationsEnabled: Bool?
@@ -301,6 +305,8 @@ final class DesktopSettings {
         automaticallyFollowGeneration = record?.automaticallyFollowGeneration ?? true
         hidesToolCalls = record?.hidesToolCalls ?? false
         intelligentUIEnabled = record?.intelligentUIEnabled ?? true
+        genUISemanticGenerationEnabled = record?.genUISemanticGenerationEnabled ?? true
+        genUIToolDirectBindingEnabled = record?.genUIToolDirectBindingEnabled ?? true
         injectCurrentTimePerTurn = record?.injectCurrentTimePerTurn ?? true
         sendShortcut = record?.sendShortcut ?? .commandReturn
         storedAgentToolRoundLimit = DesktopAgentRunLimits.clampedRounds(record?.agentToolRoundLimit ?? DesktopAgentRunLimits.defaultRounds)
@@ -551,7 +557,10 @@ final class DesktopSettings {
             thinkingDisplayMode: storedThinkingDisplayMode,
             replyDeliveryMode: replyDeliveryMode,
             automaticallyFollowGeneration: automaticallyFollowGeneration, hidesToolCalls: hidesToolCalls,
-            intelligentUIEnabled: intelligentUIEnabled, injectCurrentTimePerTurn: injectCurrentTimePerTurn,
+            intelligentUIEnabled: intelligentUIEnabled,
+            genUISemanticGenerationEnabled: genUISemanticGenerationEnabled,
+            genUIToolDirectBindingEnabled: genUIToolDirectBindingEnabled,
+            injectCurrentTimePerTurn: injectCurrentTimePerTurn,
             sendShortcut: sendShortcut, notificationsEnabled: notificationsEnabled,
             speechVoiceIdentifier: speechVoiceIdentifier, speechRate: speechRate,
             agentToolRoundLimit: agentToolRoundLimit, agentRunMinutes: agentRunMinutes)

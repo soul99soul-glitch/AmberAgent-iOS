@@ -67,7 +67,7 @@ enum GenUIJSONValue: Codable, Hashable, Sendable {
     var intValue: Int? {
         switch self {
         case .int(let i): return i
-        case .double(let d): return d.isFinite ? Int(d.rounded()) : nil
+        case .double(let d): return Int(exactly: d.rounded())
         default: return nil
         }
     }
@@ -511,7 +511,20 @@ enum GenUIFenceSegment: Equatable, Sendable {
 
 enum GenUIFenceSegmentParser {
     static func mayContainGenUIFence(_ text: String) -> Bool {
-        text.contains("genui")
+        guard text.contains("genui") else { return false }
+        var openFence: GenUISegmentedFenceFilter.OpeningFence?
+        var context = GenUISegmentedFenceFilter.BlockContext()
+        for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            if let fence = openFence {
+                if GenUISegmentedFenceFilter.isClosingFence(line, marker: fence.marker, minLength: fence.runLength) {
+                    openFence = nil
+                }
+            } else if context.isTopLevel(line), let fence = GenUISegmentedFenceFilter.parseOpeningFence(line) {
+                if fence.genUITag == .genui { return true }
+                openFence = fence
+            }
+        }
+        return false
     }
 
     static func parse(
@@ -851,12 +864,27 @@ final class GenUINativeHost: Equatable {
             return .failure("部分数值暂无法计算，请调整后再提交。")
         }
 
-        // Project ONLY explicitly declared whitelist fields (§2.4)
-        var projectedValues: [String: GenUIJSONValue] = [:]
-        for field in fields {
-            if let val = currentData[field] {
-                projectedValues[field] = val
+        // Tabs keep display state. A Text with static content never reads its binding.
+        let visibleBindings = Set(surface.nodes.values.compactMap { node -> String? in
+            switch node["type"]?.stringValue {
+            case "Tabs": return nil
+            case "Text" where node["text"]?.stringValue?.isEmpty == false: return nil
+            default: return node["bind"]?.stringValue
             }
+        })
+        let projectedValues = currentData.filter { fields.contains($0.key) && visibleBindings.contains("/data/\($0.key)") }
+
+        // Reuse the formula graph to find values that depend on excluded fields, even through other formulas.
+        let excludedKeys = currentData.keys.filter { projectedValues[$0] == nil }
+        let receiptEvaluation = excludedKeys.isEmpty ? evaluation : GenUINativeBridgeClient.evaluateFormulas(
+            data: projectedValues,
+            computed: surface.computed,
+            previous: evaluation,
+            changedDataKeys: excludedKeys
+        )
+        let excludedComputedKeys = excludedKeys.isEmpty ? [] : Set(receiptEvaluation.affectedComputedKeys)
+        let projectedDerived = receiptEvaluation.values.filter {
+            visibleBindings.contains("/computed/\($0.key)") && !excludedComputedKeys.contains($0.key)
         }
 
         // Allocate stable eventId; retries reuse the same eventId until persisted (§2.4)
@@ -875,14 +903,14 @@ final class GenUINativeHost: Equatable {
             sourceMessageId: source.messageID,
             action: action,
             values: projectedValues,
-            derived: evaluation.values
+            derived: projectedDerived
         )
         let naturalText = receipt.projectedNaturalLanguageText(surface: surface, actionLabel: actionLabel)
 
-        try? await stateStore.flush()
-
         pendingSources.insert(key)
         defer { pendingSources.remove(key) }
+
+        try? await stateStore.flush()
 
         let result = await submitHandler(source, surface, receipt, naturalText)
         switch result {

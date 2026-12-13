@@ -156,6 +156,20 @@ enum IOSGenUIWave2Runtime {
         guard GenUiToolDirectBinder.shared.isDirectBindableTool(toolName: toolName, platform: platformName) else {
             return existingParts
         }
+        // Share the turn's intent rules while keeping direct binding independent of semantic generation.
+        let intentSetting = setting.enableSemanticGeneration ? setting : setting.doCopy(
+            enabled: setting.enabled, maxWidgetCodeChars: setting.maxWidgetCodeChars,
+            maxWidgetHeightDp: setting.maxWidgetHeightDp, enableActions: setting.enableActions,
+            enableStructuredRenderers: setting.enableStructuredRenderers,
+            enableInteractiveCharts: setting.enableInteractiveCharts,
+            slidesMagazineFontPack: setting.slidesMagazineFontPack, slidesSwissFontPack: setting.slidesSwissFontPack,
+            enableSemanticGeneration: true, enableToolDirectBinding: setting.enableToolDirectBinding
+        )
+        guard GenerativeUiPlanner.shared.shouldOfferAutonomousNativeUi(
+            setting: intentSetting,
+            messages: [UIMessage.companion.user(prompt: userPrompt)],
+            hasCompetingPrimarySurface: false
+        ) else { return existingParts }
         let surfaceID = "bind_\(toolCallID)"
         guard let surface = GenUINativeBridgeClient.bindDirectToolResult(
             toolName: toolName,
@@ -202,9 +216,21 @@ enum IOSGenUIWave2Runtime {
         _ messages: [UIMessage],
         baseline: [UIMessage],
         succeeded: Bool,
-        setting: GenerativeUiSetting
+        setting: GenerativeUiSetting,
+        allowsNativeFence: Bool
     ) -> [UIMessage] {
         let baselineIDs = Set(baseline.map { $0.id.toHexDashString() })
+        var allowSurface = succeeded && allowsNativeFence && setting.enabled && setting.enableSemanticGeneration
+        if allowSurface {
+            allowSurface = !messages.contains { message in
+                message.role == .assistant && !baselineIDs.contains(message.id.toHexDashString())
+                    && message.parts.contains { part in
+                        if let tool = part as? UIMessagePart.Tool { return toolSurfaceJSON(in: tool) != nil }
+                        if let text = part as? UIMessagePart.Text { return textSurfaceJSON(in: text) != nil }
+                        return false
+                    }
+            }
+        }
         return messages.map { message in
             guard message.role == .assistant else { return message }
             let msgID = message.id.toHexDashString()
@@ -216,13 +242,27 @@ enum IOSGenUIWave2Runtime {
             nextParts.reserveCapacity(message.parts.count)
 
             for part in message.parts {
+                if !succeeded, let tool = part as? UIMessagePart.Tool, toolSurfaceJSON(in: tool) != nil {
+                    nextParts.append(PromptTranscript.shared.doCopyTool(
+                        tool: tool, input: tool.input, output: tool.output.map { output in
+                            guard let text = output as? UIMessagePart.Text, textSurfaceJSON(in: text) != nil else { return output }
+                            return textWithoutSurface(text)
+                        }
+                    ))
+                    changed = true
+                    continue
+                }
+                if !succeeded, let text = part as? UIMessagePart.Text, textSurfaceJSON(in: text) != nil {
+                    nextParts.append(textWithoutSurface(text))
+                    changed = true
+                    continue
+                }
                 guard let textPart = part as? UIMessagePart.Text,
-                      textPart.text.contains("genui"),
+                      GenUIFenceSegmentParser.mayContainGenUIFence(textPart.text),
                       textSurfaceJSON(in: textPart) == nil else {
                     nextParts.append(part)
                     continue
                 }
-                let allowSurface = succeeded && setting.enabled && setting.enableSemanticGeneration
                 let segments = GenUiNativeBridge.shared.splitTopLevelGenUiFences(
                     markdown: textPart.text,
                     surfaceIdPrefix: "fence_\(msgID.prefix(8))_p\(partCounter)",
@@ -241,16 +281,17 @@ enum IOSGenUIWave2Runtime {
                 for (segIdx, seg) in segments.enumerated() {
                     let basePart: UIMessagePart.Text
                     if segIdx == 0 {
-                        basePart = UIMessagePart.Text(text: seg.text, metadata: textPart.metadata)
+                        basePart = IosToolOutputJsonBridge.shared.doCopyText(part: textPart, text: seg.text, removingMetadataKey: nil)
                     } else {
                         basePart = UIMessagePart.Text(text: seg.text, metadata: nil)
                     }
-                    if let rawSurface = seg.surfaceJson {
+                    if allowSurface, let rawSurface = seg.surfaceJson {
                         let merged = IosToolOutputJsonBridge.shared.mergeTextMetadata(
                             part: basePart,
                             updates: [GenUINativeSurface.metadataKey: rawSurface]
                         )
                         nextParts.append(merged)
+                        allowSurface = false
                     } else {
                         nextParts.append(basePart)
                     }
@@ -269,5 +310,11 @@ enum IOSGenUIWave2Runtime {
                 translation: message.translation
             )
         }
+    }
+
+    private static func textWithoutSurface(_ part: UIMessagePart.Text) -> UIMessagePart.Text {
+        IosToolOutputJsonBridge.shared.doCopyText(
+            part: part, text: part.text, removingMetadataKey: GenUINativeSurface.metadataKey
+        )
     }
 }

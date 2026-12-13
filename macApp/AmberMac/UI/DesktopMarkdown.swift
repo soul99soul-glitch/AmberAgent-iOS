@@ -42,52 +42,16 @@ struct DesktopMarkdown: View {
     }
 
     @ViewBuilder private var content: some View {
-        if intelligentUIEnabled && GenUIFenceSegmentParser.mayContainGenUIFence(text) {
-            let genUiSegments = GenUIFenceSegmentParser.parse(
-                text,
-                isStreaming: streaming,
-                surfaceIdPrefix: "mac_stream_\(messageID ?? "msg")_\(textPartIndex)",
-                sourceMessageId: messageID ?? ""
-            )
-            VStack(alignment: .leading, spacing: 14) {
-                ForEach(Array(genUiSegments.enumerated()), id: \.offset) { idx, seg in
-                    switch seg {
-                    case .text(let subtext):
-                        visualContent(subtext, isTailStreaming: streaming && idx == genUiSegments.count - 1)
-                    case .surface(let surface, let isPreview):
-                        GenUINativeSurfaceView(
-                            surface: surface,
-                            isPreview: isPreview || streaming,
-                            isSourceMessageComplete: isMessageComplete && !streaming,
-                            sourceMessageID: messageID
-                        )
-                        .id("mac-genui-fence:\(messageID ?? "msg"):\(surface.surfaceId):\(surface.revision)")
-                    case .loading(let fallback):
-                        HStack(spacing: 8) {
-                            IOSGenerationActivityIndicator(isActive: streaming)
-                            Text(fallback ?? "正在构建交互卡片…")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(DesktopTheme.inkSecondary)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(DesktopTheme.inset, in: RoundedRectangle(cornerRadius: DesktopTheme.radiusMedium))
-                    case .fallbackText(let fb):
-                        visualContent(fb, isTailStreaming: false)
-                    }
+        let source = messageID == nil ? text : GenUISegmentedFenceFilter.displayText(text, streaming: streaming)
+        let taskSegments = cache.taskSegments(for: source, streaming: streaming, enabled: intelligentUIEnabled)
+        if !taskSegments.isEmpty {
+            VStack(alignment: .leading, spacing: 18) {
+                ForEach(taskSegments.indices, id: \.self) { index in
+                    segmentView(index: index, segment: taskSegments[index], totalCount: taskSegments.count)
                 }
             }
         } else {
-            let taskSegments = cache.taskSegments(for: text, streaming: streaming, enabled: intelligentUIEnabled)
-            if !taskSegments.isEmpty {
-                VStack(alignment: .leading, spacing: 18) {
-                    ForEach(taskSegments.indices, id: \.self) { index in
-                        segmentView(index: index, segment: taskSegments[index], totalCount: taskSegments.count)
-                    }
-                }
-            } else {
-                visualContent(text, isTailStreaming: streaming)
-            }
+            visualContent(source, isTailStreaming: streaming)
         }
     }
 

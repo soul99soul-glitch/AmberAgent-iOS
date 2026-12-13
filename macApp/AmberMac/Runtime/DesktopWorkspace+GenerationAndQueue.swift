@@ -580,6 +580,15 @@ extension DesktopWorkspace {
                 prefersNativeUI: prefersNativeUI
             ).requirement
         }()
+        let genUIPolicy = DesktopGenerativeUiRequestPolicy.nativeRunPolicy(
+            messages: providerHistory,
+            enabled: settings.intelligentUIEnabled && effectiveToolsEnabled,
+            enableSemanticGeneration: settings.genUISemanticGenerationEnabled,
+            enableToolDirectBinding: settings.genUIToolDirectBindingEnabled,
+            hasCompetingPrimarySurface: generativeUiRequirement.required
+                || generativeUiRepairAttempted || isSpecialistBotForPlanning
+                || voiceCallID != nil || autoGreetContinuityId != nil
+        )
         let originalHistory = generativeUiRequirement.required && !generativeUiRepairAttempted ? providerHistory : nil
         do {
             providerHistory = try requestMessages(
@@ -593,7 +602,8 @@ extension DesktopWorkspace {
                 toolsEnabled: effectiveToolsEnabled,
                 subagentsEnabled: effectiveSubagentsEnabled,
                 schedulingAllowed: !generativeUiRepairAttempted,
-                interactiveToolsAllowed: !disableTools
+                interactiveToolsAllowed: !disableTools,
+                genUIPolicy: genUIPolicy
             )
         } catch {
             if let greetId = autoGreetContinuityId {
@@ -687,6 +697,7 @@ extension DesktopWorkspace {
                     conversationID: conversationID,
                     toolsEnabled: effectiveToolsEnabled,
                     subagentsEnabled: effectiveSubagentsEnabled,
+                    genUIPolicy: genUIPolicy,
                     toolRounds: settings.agentToolRoundLimit,
                     runMinutes: settings.agentRunMinutes,
                     isSpecialistBot: isSpecialistBotSession,
@@ -994,17 +1005,16 @@ extension DesktopWorkspace {
 
             let terminal = resolvedTerminal
 
-            // Blueprint §2.4: finalize top-level `genui` fences in completed/aborted assistant messages
-            // into `[beforeText, Text(fallback, metadata["amber.genui.surface"]), afterText]` and update `canonicalJSON`.
+            // Mac requests only advertise tool-native GenUI. Persist unsolicited fences as prose
+            // and discard tool surfaces from failed turns while keeping the underlying results.
             for msgIdx in conversations[index].messages.indices {
                 let msg = conversations[index].messages[msgIdx]
                 guard msg.role == .assistant,
-                      msg.id == active.assistantID || ownedSet.contains(msg.id),
-                      msg.text.contains("genui") else { continue }
+                      msg.id == active.assistantID || ownedSet.contains(msg.id) else { continue }
                 let finalized = DesktopGenUIWave2Runtime.finalizeAssistantGenUIFences(
                     in: msg,
                     succeeded: terminal == .complete,
-                    enabled: settings.intelligentUIEnabled
+                    enabled: false
                 )
                 if finalized != msg {
                     conversations[index].messages[msgIdx] = finalized

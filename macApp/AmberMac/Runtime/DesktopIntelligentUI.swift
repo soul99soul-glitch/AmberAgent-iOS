@@ -345,6 +345,15 @@ final class DesktopIntelligentUIHost {
     }
 }
 
+extension DesktopConversation {
+    var genUINativeBranchID: String {
+        let selectedVariants = messages.compactMap { message in
+            message.variantIDs.count > 1 ? message.id.uuidString.lowercased() : nil
+        }
+        return selectedVariants.isEmpty ? "main" : selectedVariants.joined(separator: "|")
+    }
+}
+
 @MainActor
 extension DesktopWorkspace {
     func refreshIntelligentUIReceipts(for conversationID: UUID) {
@@ -354,7 +363,7 @@ extension DesktopWorkspace {
             GenUINativeHost.BranchReceiptMessage(
                 messageID: msg.id.uuidString,
                 roleIsUser: msg.role == .user,
-                branchNodeID: "main",
+                branchNodeID: conversation.genUINativeBranchID,
                 eventReceipts: DesktopGenUIWave2Runtime.extractEventReceipts(from: msg)
             )
         }
@@ -377,6 +386,7 @@ extension DesktopWorkspace {
             return .failure("原生智能 UI 已在设置中关闭，请在设置中启用后提交。")
         }
         guard let conversationID = UUID(uuidString: source.conversationID),
+              selectedID == conversationID,
               let index = conversations.firstIndex(where: { $0.id == conversationID }) else {
             return .failure("卡片不属于已加载的会话，请返回原会话后提交。")
         }
@@ -385,6 +395,9 @@ extension DesktopWorkspace {
         }
         guard !mutatingBranchConversationIDs.contains(conversationID) else {
             return .failure("正在保存消息更改，请稍候再提交。")
+        }
+        guard source.branchNodeID == conversations[index].genUINativeBranchID else {
+            return .failure("卡片已切换分支，请返回原分支后提交。")
         }
         guard !hasBackgroundWriter(conversationID) else {
             return .failure("后台任务正在这条会话中运行，请等它结束后再提交。")
@@ -450,6 +463,7 @@ extension DesktopWorkspace {
         }
         refreshIntelligentUIReceipts(for: conversationID)
         guard let request = try? requestConfiguration(conversationID: conversationID),
+              selectedID == conversationID,
               !generatingConversationIDs.contains(conversationID),
               !mutatingBranchConversationIDs.contains(conversationID),
               !hasBackgroundWriter(conversationID),

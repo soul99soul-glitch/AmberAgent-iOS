@@ -23,6 +23,7 @@ actor IOSChatBackgroundPayloadWriter {
         let generativeUiRequired: Bool
         let generativeUiExpectSlides: Bool
         let generativeUiExpectFullHtmlDeck: Bool
+        let generativeUiAllowsNativeFence: Bool
         let generativeUiFallbackAttempted: Bool
         let fullToolNames: [String]
         let executionPolicyJson: String?
@@ -45,6 +46,7 @@ actor IOSChatBackgroundPayloadWriter {
             self.generativeUiRequired = handoff.generativeUiRequirement.required
             self.generativeUiExpectSlides = handoff.generativeUiRequirement.expectSlides
             self.generativeUiExpectFullHtmlDeck = handoff.generativeUiRequirement.expectFullHtmlDeck
+            self.generativeUiAllowsNativeFence = handoff.generativeUiRequirement.allowsNativeFence
             self.generativeUiFallbackAttempted = handoff.generativeUiFallbackAttempted
             self.fullToolNames = handoff.fullToolNames
             self.executionPolicyJson = handoff.executionPolicy?.encodedJSON
@@ -86,6 +88,7 @@ actor IOSChatBackgroundPayloadWriter {
                 generativeUiRequired: generativeUiRequired,
                 generativeUiExpectSlides: generativeUiExpectSlides,
                 generativeUiExpectFullHtmlDeck: generativeUiExpectFullHtmlDeck,
+                generativeUiAllowsNativeFence: generativeUiAllowsNativeFence,
                 generativeUiFallbackAttempted: generativeUiFallbackAttempted,
                 fullToolNames: fullToolNames,
                 executionPolicyJson: executionPolicyJson,
@@ -249,7 +252,8 @@ extension IOSChatBackgroundGenerationCoordinator {
                 generativeUiRequirement: IOSGenerativeUiRequirement(
                     required: payload.generativeUiRequired,
                     expectSlides: payload.generativeUiExpectSlides,
-                    expectFullHtmlDeck: payload.generativeUiExpectFullHtmlDeck
+                    expectFullHtmlDeck: payload.generativeUiExpectFullHtmlDeck,
+                    allowsNativeFence: payload.generativeUiAllowsNativeFence
                 ),
                 generativeUiFallbackAttempted: payload.generativeUiFallbackAttempted,
                 fullToolNames: payload.fullToolNames,

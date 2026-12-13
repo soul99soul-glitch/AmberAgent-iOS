@@ -438,7 +438,7 @@ struct DesktopTranscript: View {
                 .environment(\.desktopIntelligentUIEnabled, workspace.settings.intelligentUIEnabled)
                 .environment(\.genUINativeHost, workspace.genUINativeHost)
                 .environment(\.genUINativeConversationID, conversation.id.uuidString)
-                .environment(\.genUINativeBranchNodeID, "main")
+                .environment(\.genUINativeBranchNodeID, conversation.genUINativeBranchID)
                 .environment(\.genUINativeBusy, isGeneratingOrMutating)
                 .environment(\.genUINativeActionsEnabled, workspace.settings.intelligentUIEnabled)
                 .environment(\.desktopGenerativeWidgetActionHandler, workspace.generativeWidgetActionHandler)

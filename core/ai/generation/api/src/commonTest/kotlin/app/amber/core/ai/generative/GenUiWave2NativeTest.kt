@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -159,6 +160,88 @@ class GenUiWave2NativeTest {
         val finalState = rewriteReducer.finish(succeeded = true)
         assertTrue(finalState.isSealed)
         assertEquals(460, finalState.snapshot?.data?.get("room")?.jsonPrimitive?.intOrNull)
+    }
+
+    @Test
+    fun truncatedPhysicalLineWithdrawsTheCardEvenWhenASealIsPresent() {
+        val brokenLines = listOf("""{"op":"patch","ops":[""", """{"op":"patch","op":""")
+        for ((index, brokenLine) in brokenLines.withIndex()) {
+            val position = if (index == 0) 2 else blueprintVectorLines.size
+            val reducer = GenUiStreamReducer(surfaceId = "s_truncated")
+            val prefix = blueprintVectorLines.take(position).joinToString("\n") + "\n"
+            reducer.feedChunk(prefix)
+            val preview = assertNotNull(reducer.currentState().snapshot)
+            reducer.feedChunk(brokenLine + "\n")
+            assertEquals(preview, reducer.currentState().snapshot)
+            reducer.feedChunk(blueprintVectorLines.drop(position).joinToString("\n"))
+            val terminal = reducer.finish(succeeded = true)
+            assertEquals(GenUiSurfaceLifecycle.FALLBACK, terminal.lifecycle)
+            assertNull(terminal.snapshot)
+            assertTrue(terminal.fallbackText.contains("420"))
+        }
+    }
+
+    @Test
+    fun rejectedPatchLinesStillConsumeTheNativeByteBudget() {
+        val pad = "x".repeat(14 * 1024)
+        val rejectedPatch = """{"op":"patch","ops":[{"op":"add","path":"/data/deep/path","value":"$pad"}]}"""
+        val lines = blueprintVectorLines.take(2) + List(5) { rejectedPatch } + blueprintVectorLines.drop(2)
+        val terminal = GenUiStreamReducer(surfaceId = "s_budget").rebuildFromFullText(lines.joinToString("\n"))
+        assertNull(terminal.snapshot)
+        assertTrue("total_bytes_exceeded" in terminal.diagnostics.codes)
+    }
+
+    @Test
+    fun normalizedReplayRequiresASequenceForEveryEvent() {
+        val reducer = GenUiStreamReducer(surfaceId = "s_replay", honorIncomingSeq = true)
+        reducer.applyNormalizedLine(blueprintVectorLines[0])
+        val preview = reducer.currentState().snapshot
+        reducer.applyNormalizedLine(blueprintVectorLines[1].replace("\"seq\":1,", ""))
+        assertEquals(preview, reducer.currentState().snapshot)
+        assertTrue(reducer.currentState().needsFullRebuild)
+        blueprintVectorLines.drop(1).forEach(reducer::applyNormalizedLine)
+        assertNull(reducer.finish(succeeded = true).snapshot)
+    }
+
+    @Test
+    fun nativeToolRequiresTheDeclaredTopLevelFieldsAndTypes() {
+        val valid = """{"fallback":"摘要","nodes":[{"id":"root","type":"Text","text":"正文"}],"data":{}}"""
+        val invalid = mapOf(
+            "permission field" to valid.replace("\"data\":{}", "\"data\":{},\"bypassApproval\":true"),
+            "fallback type" to valid.replace("\"摘要\"", "false"),
+            "computed type" to valid.replace("\"data\":{}", "\"data\":{},\"computed\":[]"),
+            "height type" to valid.replace("\"data\":{}", "\"data\":{},\"initialHeight\":\"220\""),
+        )
+        assertTrue(GenUiStreamReducer.fromRenderNativeToolInput(valid, "s").valid)
+        val unexpectedlyValid = invalid.filterValues { GenUiStreamReducer.fromRenderNativeToolInput(it, "s").valid }
+        assertEquals(emptySet(), unexpectedlyValid.keys)
+    }
+
+    @Test
+    fun actionsRequireAnExplicitFieldListAndEmptyTabsFallBackOnFirstValidation() {
+        val action = """{"fallback":"摘要","nodes":[{"id":"root","type":"ActionBar","label":"发送","action":"ask"%s}],"data":{}}"""
+        val invalid = listOf(
+            action.replace("%s", ""),
+            action.replace("%s", """, "fields":{}"""),
+            action.replace("%s", """, "fields":["missing"]"""),
+            """{"fallback":"摘要","nodes":[{"id":"root","type":"Card","children":["tabs"]},{"id":"tabs","type":"Tabs","tabs":[{"id":"a","label":"A","child":"missing"}]}],"data":{}}""",
+        )
+        assertTrue(GenUiStreamReducer.fromRenderNativeToolInput(action.replace("%s", """, "fields":[]"""), "s").valid)
+        assertEquals(emptyList(), invalid.filter { GenUiStreamReducer.fromRenderNativeToolInput(it, "s").valid })
+    }
+
+    @Test
+    fun formulasRejectUnsafeWholeUnitValuesWithoutDisablingDecimalArithmetic() {
+        val computed = mapOf(
+            "unsafeLiteral" to GenUiNativeContract.json.parseToJsonElement("""{"fn":"add","args":[9007199254740992,1]}"""),
+            "unsafeResult" to GenUiNativeContract.json.parseToJsonElement("""{"fn":"add","args":[9007199254740991,1]}"""),
+            "overflow" to GenUiNativeContract.json.parseToJsonElement("""{"fn":"add","args":[9223372036854775807,1]}"""),
+            "unsafeReference" to GenUiNativeContract.json.parseToJsonElement("""{"ref":"/data/large"}"""),
+            "decimal" to GenUiNativeContract.json.parseToJsonElement("""{"fn":"div","args":[7,4]}"""),
+        )
+        val result = GenUiFormulaEngine.evaluate(mapOf("large" to JsonPrimitive(Long.MAX_VALUE)), computed)
+        assertEquals(setOf("unsafeLiteral", "unsafeResult", "overflow", "unsafeReference"), result.errors.keys)
+        assertEquals(1.75, result.values["decimal"]?.jsonPrimitive?.doubleOrNull)
     }
 
     @Test

@@ -23,7 +23,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlin.math.abs
-import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -136,7 +135,9 @@ enum class GenUiPrimitiveType(
 object GenUiCatalog {
     fun supportedRenderKeys(): List<String> = GenUiPrimitiveType.entries.map { it.wireName }
 
-    fun renderNativeUiInputSchema(): InputSchema.Obj {
+    fun renderNativeUiInputSchema(): InputSchema.Obj = nativeInputSchema
+
+    private val nativeInputSchema: InputSchema.Obj by lazy {
         val typeEnum = buildJsonArray {
             for (primitive in GenUiPrimitiveType.entries) {
                 add(JsonPrimitive(primitive.wireName))
@@ -285,7 +286,7 @@ object GenUiCatalog {
                 },
             )
         }
-        return InputSchema.Obj(
+        InputSchema.Obj(
             properties = properties,
             required = listOf("fallback", "nodes", "data"),
             description = "Render one native interactive decision/comparison/form card in the chat timeline.",
@@ -667,7 +668,6 @@ object GenUiFormulaEngine {
                 if (expr is JsonNull) return null
                 if (!expr.isString && expr.booleanOrNull == null) {
                     val d = expr.doubleOrNull ?: return null
-                    if (!d.isFinite()) return null
                     normalizeNumber(d)
                 } else {
                     expr
@@ -686,23 +686,21 @@ object GenUiFormulaEngine {
                         for (arg in args) {
                             val v = evalNumber(arg, data, computedValues, computedErrors) ?: return null
                             sum += v
-                            if (!sum.isFinite()) return null
+                            if (abs(sum) > MAX_SAFE_INTEGER) return null
                         }
                         normalizeNumber(sum)
                     }
                     "sub" -> {
                         val a = evalNumber(args[0], data, computedValues, computedErrors) ?: return null
                         val b = evalNumber(args[1], data, computedValues, computedErrors) ?: return null
-                        val r = a - b
-                        if (!r.isFinite()) return null
-                        normalizeNumber(r)
+                        normalizeNumber(a - b)
                     }
                     "mul" -> {
                         var prod = 1.0
                         for (arg in args) {
                             val v = evalNumber(arg, data, computedValues, computedErrors) ?: return null
                             prod *= v
-                            if (!prod.isFinite()) return null
+                            if (abs(prod) > MAX_SAFE_INTEGER) return null
                         }
                         normalizeNumber(prod)
                     }
@@ -710,9 +708,7 @@ object GenUiFormulaEngine {
                         val a = evalNumber(args[0], data, computedValues, computedErrors) ?: return null
                         val b = evalNumber(args[1], data, computedValues, computedErrors) ?: return null
                         if (b == 0.0) return null
-                        val r = a / b
-                        if (!r.isFinite()) return null
-                        normalizeNumber(r)
+                        normalizeNumber(a / b)
                     }
                     "min" -> {
                         var best: Double? = null
@@ -741,9 +737,7 @@ object GenUiFormulaEngine {
                         val factor = 10.0.pow(digits)
                         val scaled = v * factor
                         if (!scaled.isFinite()) return null
-                        val rounded = round(scaled) / factor
-                        if (!rounded.isFinite()) return null
-                        normalizeNumber(rounded)
+                        normalizeNumber(round(scaled) / factor)
                     }
                     "count" -> {
                         val target = evalNode(args[0], data, computedValues, computedErrors) ?: return null
@@ -780,7 +774,12 @@ object GenUiFormulaEngine {
             path.startsWith("/data/") -> {
                 val key = path.removePrefix("/data/")
                 val raw = data[key] ?: return null
-                if (raw is JsonNull) null else raw
+                when {
+                    raw is JsonNull -> null
+                    raw is JsonPrimitive && !raw.isString && raw.booleanOrNull == null ->
+                        raw.doubleOrNull?.let(::normalizeNumber)
+                    else -> raw
+                }
             }
             path.startsWith("/computed/") -> {
                 val key = path.removePrefix("/computed/")
@@ -799,8 +798,7 @@ object GenUiFormulaEngine {
     ): Double? {
         val value = evalNode(expr, data, computedValues, computedErrors) as? JsonPrimitive ?: return null
         if (value.isString || value.booleanOrNull != null) return null
-        val d = value.doubleOrNull ?: return null
-        return d.takeIf { it.isFinite() }
+        return value.doubleOrNull
     }
 
     private fun elementsEqual(a: JsonElement, b: JsonElement): Boolean {
@@ -814,13 +812,13 @@ object GenUiFormulaEngine {
         return a == b
     }
 
-    private fun normalizeNumber(value: Double): JsonPrimitive {
-        if (abs(value) < 1e-12) return JsonPrimitive(0)
-        val roundedLong = value.toLong()
-        return if (floor(value) == value && value >= Long.MIN_VALUE.toDouble() && value <= Long.MAX_VALUE.toDouble()) {
-            JsonPrimitive(roundedLong)
-        } else {
-            JsonPrimitive(value)
-        }
+    // Double can represent every whole unit only through 2^53 - 1. Never publish a
+    // rounded or saturated integer outside this range as a successful computation.
+    private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991.0
+
+    private fun normalizeNumber(value: Double): JsonPrimitive? {
+        if (!value.isFinite() || abs(value) > MAX_SAFE_INTEGER) return null
+        val integral = value.toLong()
+        return if (integral.toDouble() == value) JsonPrimitive(integral) else JsonPrimitive(value)
     }
 }

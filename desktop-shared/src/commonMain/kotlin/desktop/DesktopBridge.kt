@@ -249,12 +249,12 @@ internal data class DesktopMessage(
                                 val metaEntries = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
                                 part.genUiSurfaceJSON?.let { raw ->
                                     runCatching { JsonInstant.parseToJsonElement(raw) }.getOrNull()?.let {
-                                        metaEntries[GenUiNativeContract.SURFACE_METADATA_KEY] = it
+                                        metaEntries[GenUiNativeContract.SURFACE_METADATA_KEY] = JsonPrimitive(it.toString())
                                     }
                                 }
                                 part.genUiEventJSON?.let { raw ->
                                     runCatching { JsonInstant.parseToJsonElement(raw) }.getOrNull()?.let {
-                                        metaEntries[GenUiNativeContract.EVENT_METADATA_KEY] = it
+                                        metaEntries[GenUiNativeContract.EVENT_METADATA_KEY] = JsonPrimitive(it.toString())
                                     }
                                 }
                                 UIMessagePart.Text(content, metaEntries.takeIf { it.isNotEmpty() }?.let(::JsonObject))
@@ -681,7 +681,8 @@ object DesktopProviderBridge {
                 UIMessagePart.Text(
                     text = text,
                     metadata = buildJsonObject {
-                        put(GenUiNativeContract.EVENT_METADATA_KEY, parsedEvent)
+                        // Older Swift timelines bridge metadata as a dictionary of JsonElement values.
+                        put(GenUiNativeContract.EVENT_METADATA_KEY, parsedEvent.toString())
                     },
                 ),
             ),
@@ -698,6 +699,7 @@ object DesktopProviderBridge {
         val dto = desktopJson.decodeFromString<DesktopMessage>(messageJSON)
         val parsedSurface = JsonInstant.parseToJsonElement(surfaceJSON)
         require(parsedSurface is JsonObject) { "GenUI surface metadata must be a JSON object" }
+        val storedSurface = JsonPrimitive(parsedSurface.toString())
         val canonical = dto.toMessage()
         var updatedAny = false
         val nextParts = canonical.parts.map { part ->
@@ -709,7 +711,7 @@ object DesktopProviderBridge {
                         if (idx == firstTextIdx && outPart is UIMessagePart.Text) {
                             updatedAny = true
                             val mergedMeta = JsonObject(
-                                outPart.metadata.orEmpty() + (GenUiNativeContract.SURFACE_METADATA_KEY to parsedSurface),
+                                outPart.metadata.orEmpty() + (GenUiNativeContract.SURFACE_METADATA_KEY to storedSurface),
                             )
                             outPart.copy(metadata = mergedMeta)
                         } else outPart
@@ -720,7 +722,7 @@ object DesktopProviderBridge {
                     existingOutputs + UIMessagePart.Text(
                         text = fallbackText,
                         metadata = buildJsonObject {
-                            put(GenUiNativeContract.SURFACE_METADATA_KEY, parsedSurface)
+                            put(GenUiNativeContract.SURFACE_METADATA_KEY, storedSurface)
                         },
                     )
                 }
@@ -740,13 +742,31 @@ object DesktopProviderBridge {
         messageJSON: String,
         surfaceIdPrefix: String,
         succeeded: Boolean = true,
+        allowFence: Boolean = true,
     ): String {
         val dto = desktopJson.decodeFromString<DesktopMessage>(messageJSON)
         val canonical = dto.toMessage()
+        val surfaceKey = GenUiNativeContract.SURFACE_METADATA_KEY
         var changed = false
+        var canPublishFence = succeeded && allowFence && canonical.parts.none { part ->
+            part.metadata?.containsKey(surfaceKey) == true ||
+                (part is UIMessagePart.Tool && part.output.any { it.metadata?.containsKey(surfaceKey) == true })
+        }
+        fun removeSurface(part: UIMessagePart): UIMessagePart {
+            val metadata = part.metadata ?: return part
+            if (part !is UIMessagePart.Text || surfaceKey !in metadata) return part
+            changed = true
+            val remaining = metadata - surfaceKey
+            return part.copy(metadata = remaining.takeIf { it.isNotEmpty() }?.let(::JsonObject))
+        }
         var partCounter = 0
         val nextParts = buildList {
-            for (part in canonical.parts) {
+            for (original in canonical.parts) {
+                val part = if (succeeded) original else if (original is UIMessagePart.Tool) {
+                    original.copy(output = original.output.map(::removeSurface))
+                } else {
+                    removeSurface(original)
+                }
                 if (part is UIMessagePart.Text && part.text.contains("genui") &&
                     part.metadata?.containsKey(GenUiNativeContract.SURFACE_METADATA_KEY) != true
                 ) {
@@ -754,7 +774,7 @@ object DesktopProviderBridge {
                         markdown = part.text,
                         surfaceIdPrefix = "${surfaceIdPrefix}_p${partCounter++}",
                         sourceMessageId = canonical.id.toString(),
-                        succeeded = succeeded,
+                        succeeded = canPublishFence,
                     )
                     val replaced = segments.size > 1 || segments.any { it.surfaceJson != null } ||
                         (segments.size == 1 && segments[0].text != part.text)
@@ -762,10 +782,10 @@ object DesktopProviderBridge {
                         changed = true
                         for ((idx, seg) in segments.withIndex()) {
                             val baseMeta = if (idx == 0) part.metadata.orEmpty() else emptyMap()
-                            val rawSurface = seg.surfaceJson
+                            val rawSurface = seg.surfaceJson.takeIf { canPublishFence }
+                            if (rawSurface != null) canPublishFence = false
                             val meta = if (rawSurface != null) {
-                                val parsedSurface = JsonInstant.parseToJsonElement(rawSurface)
-                                JsonObject(baseMeta + (GenUiNativeContract.SURFACE_METADATA_KEY to parsedSurface))
+                                JsonObject(baseMeta + (GenUiNativeContract.SURFACE_METADATA_KEY to JsonPrimitive(rawSurface)))
                             } else {
                                 baseMeta.takeIf { it.isNotEmpty() }?.let(::JsonObject)
                             }

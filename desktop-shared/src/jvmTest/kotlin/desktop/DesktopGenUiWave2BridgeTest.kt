@@ -20,6 +20,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.uuid.Uuid
 
@@ -52,7 +53,7 @@ class DesktopGenUiWave2BridgeTest {
         assertNotNull(decodedUser.parts.firstOrNull()?.genUiEventJSON)
         val roundTrippedUser = decodedUser.toMessage()
         val textPart = roundTrippedUser.parts.single() as UIMessagePart.Text
-        assertNotNull(textPart.metadata?.get(GenUiNativeContract.EVENT_METADATA_KEY))
+        assertTrue((textPart.metadata?.get(GenUiNativeContract.EVENT_METADATA_KEY) as? JsonPrimitive)?.isString == true)
 
         // Attach surface to business tool output without clobbering existing search images metadata
         val searchTool = UIMessagePart.Tool(
@@ -85,7 +86,21 @@ class DesktopGenUiWave2BridgeTest {
         val restoredTool = canonicalRestored.parts.single() as UIMessagePart.Tool
         val restoredOut = restoredTool.output.single() as UIMessagePart.Text
         assertNotNull(restoredOut.metadata?.get("app.amber.media.images"))
-        assertNotNull(restoredOut.metadata?.get(GenUiNativeContract.SURFACE_METADATA_KEY))
+        assertTrue((restoredOut.metadata?.get(GenUiNativeContract.SURFACE_METADATA_KEY) as? JsonPrimitive)?.isString == true)
+
+        val abortedDTO = json.decodeFromString<DesktopMessage>(
+            DesktopProviderBridge.finalizeGenUiFenceInMessage(
+                messageJSON = attachedJson,
+                surfaceIdPrefix = "surf",
+                succeeded = false,
+                allowFence = false,
+            ),
+        )
+        val abortedTool = abortedDTO.tools.single()
+        assertNull(abortedTool.genUiSurfaceJSON)
+        assertEquals(toolDto.images, abortedTool.images)
+        val abortedCanonical = JsonInstant.decodeFromString<UIMessage>(abortedDTO.canonicalJSON!!)
+        assertEquals(searchTool, abortedCanonical.parts.single())
 
         // Finalize top-level genui fence splits into before / fallback+surface / after without raw fence
         val fencedText = """
@@ -112,5 +127,17 @@ class DesktopGenUiWave2BridgeTest {
         assertEquals("住两晚，每晚 420 元。", finalizedDto.parts[1].text)
         assertNotNull(finalizedDto.parts[1].genUiSurfaceJSON)
         assertEquals("后文补充。", finalizedDto.parts[2].text)
+
+        val unofferedFence = json.decodeFromString<DesktopMessage>(
+            DesktopProviderBridge.finalizeGenUiFenceInMessage(
+                messageJSON = json.encodeToString(DesktopMessage.from(fencedMsg)),
+                surfaceIdPrefix = "surf",
+                succeeded = true,
+                allowFence = false,
+            ),
+        )
+        assertEquals(finalizedDto.parts.map { it.text }, unofferedFence.parts.map { it.text })
+        assertTrue(unofferedFence.parts.none { it.genUiSurfaceJSON != null })
+        assertFalse(unofferedFence.canonicalJSON!!.contains(GenUiNativeContract.SURFACE_METADATA_KEY))
     }
 }

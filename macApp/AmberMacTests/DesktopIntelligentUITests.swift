@@ -221,14 +221,22 @@ struct DesktopIntelligentUITests {
         )
         workspace.select(conversationA.id)
 
-        // Verify capability prompt injection in requestMessages
+        // Existing v1 cards remain usable and new turns receive the v2 contract.
         let requestMsgs = try workspace.requestMessages(
             conversationA.messages,
             conversationID: conversationA.id,
-            configuration: try #require(settings.selectedProvider)
+            configuration: try #require(settings.selectedProvider),
+            genUIPolicy: DesktopGenerativeUiRequestPolicy.nativeRunPolicy(
+                messages: conversationA.messages, enabled: true,
+                enableSemanticGeneration: true, enableToolDirectBinding: true,
+                hasCompetingPrimarySurface: false
+            )
         )
         #expect(requestMsgs.first?.role == .system)
-        #expect(requestMsgs.first?.text.contains("task-ui") == true)
+        let promptMessages = requestMsgs.filter { $0.role == .system || $0.role == .user }
+        let prompt = promptMessages.map(\.text).joined(separator: "\n")
+        #expect(prompt.contains("render_native_ui"))
+        #expect(!prompt.contains("```task-ui"))
 
         let card = try IOSIntelligentUIProtocol.decode(Self.decisionFormCardJSON)
         let sourceA = IOSIntelligentUISource(

@@ -186,6 +186,7 @@ struct IOSGenerativeUiRequirement: Equatable {
     let required: Bool
     let expectSlides: Bool
     let expectFullHtmlDeck: Bool
+    let allowsNativeFence: Bool
 
     static let none = IOSGenerativeUiRequirement(
         required: false,
@@ -193,17 +194,19 @@ struct IOSGenerativeUiRequirement: Equatable {
         expectFullHtmlDeck: false
     )
 
-    init(required: Bool, expectSlides: Bool, expectFullHtmlDeck: Bool) {
+    init(required: Bool, expectSlides: Bool, expectFullHtmlDeck: Bool, allowsNativeFence: Bool = false) {
         self.required = required
         self.expectSlides = expectSlides
         self.expectFullHtmlDeck = expectFullHtmlDeck
+        self.allowsNativeFence = allowsNativeFence
     }
 
-    init(_ shared: GenerativeUiWidgetRequirement) {
+    init(_ shared: GenerativeUiWidgetRequirement, allowsNativeFence: Bool = false) {
         self.init(
             required: shared.required,
             expectSlides: shared.expectSlides,
-            expectFullHtmlDeck: shared.expectFullHtmlDeck
+            expectFullHtmlDeck: shared.expectFullHtmlDeck,
+            allowsNativeFence: allowsNativeFence
         )
     }
 
@@ -283,13 +286,14 @@ enum IOSGenerativeUiRequestPolicy {
         }
         let hasImageGenTool = params.tools.contains(where: { $0.name == "generate_image" })
         let hasNativeUiTool = params.tools.contains(where: { $0.name == GenUiNativeContract.shared.RENDER_NATIVE_UI_TOOL_NAME })
-        let modelSupportsTools = params.model.abilities.contains(.tool) || !params.tools.isEmpty
-        // Blueprint §2.1: fence fallback is ONLY for models without native tool capability when tools/UI aren't disabled.
-        let allowGenUiFence = !hasNativeUiTool && !modelSupportsTools && setting.enabled && setting.enableSemanticGeneration
         let sharedRequirement = GenerativeUiPlanner.shared.widgetRequirement(
             setting: setting,
             messages: messages
         )
+        let allowGenUiFence = params.tools.isEmpty && !params.model.abilities.contains(.tool)
+            && GenerativeUiPlanner.shared.shouldOfferAutonomousNativeUi(
+                setting: setting, messages: messages, hasCompetingPrimarySurface: sharedRequirement.required
+            )
         // G6: keyword routing only injects prompt guidance — it never clears
         // the tool catalog. Whether the model uses tools is its own choice.
         let basePrompt = GenerativeUiPromptCatalog.shared.build(setting: setting, model: params.model)
@@ -319,7 +323,7 @@ enum IOSGenerativeUiRequestPolicy {
         return IOSGenerativeUiRequestPlan(
             params: params,
             uploadMessages: parts.isEmpty ? messages : [systemMessage(parts: parts)] + messages,
-            requirement: prefersNativeUI ? .none : IOSGenerativeUiRequirement(sharedRequirement)
+            requirement: prefersNativeUI ? .none : IOSGenerativeUiRequirement(sharedRequirement, allowsNativeFence: allowGenUiFence)
         )
     }
 

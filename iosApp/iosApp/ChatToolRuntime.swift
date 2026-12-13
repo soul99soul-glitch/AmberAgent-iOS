@@ -61,6 +61,24 @@ final class ChatToolRuntime {
             triggeringUserMessageId: triggeringUserID
         )
         let arbiter = GenUiTurnArbiter(owner: owner, initialCheckpoint: nil)
+        let setting = sharedSettings.snapshot.agentRuntime.generativeUi
+        if GenerativeUiPlanner.shared.widgetRequirement(setting: setting, messages: messages).required {
+            _ = arbiter.reserve(kind: .requiredDelivery, sourceId: triggeringUserID, candidateSurfaceId: triggeringUserID)
+        } else if let userIndex = messages.lastIndex(where: { $0.role == .user }) {
+            for message in messages.dropFirst(userIndex + 1) where message.role == .assistant {
+                for part in message.parts {
+                    guard let tool = part as? UIMessagePart.Tool,
+                          let raw = IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool),
+                          let surface = GenUINativeSurface.decodeValidated(from: raw) else { continue }
+                    let kind: GenUiSurfaceSourceKind = GenUiNativeContract.shared.isRenderToolName(name: tool.toolName)
+                        ? .nativeUi : .toolDirectBinding
+                    _ = arbiter.markShown(
+                        kind: kind, sourceId: tool.toolCallId,
+                        shownSurfaceId: surface.surfaceId, shownRevision: Int32(surface.revision)
+                    )
+                }
+            }
+        }
         genUiTurnArbiters[key] = arbiter
         genUiTurnArbiterOrder.append(key)
         if genUiTurnArbiterOrder.count > 16 {

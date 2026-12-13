@@ -45,6 +45,15 @@ object IosToolOutputJsonBridge {
         return if (metadata == part.metadata) part else part.copy(metadata = metadata)
     }
 
+    fun copyText(part: UIMessagePart.Text, text: String, removingMetadataKey: String?): UIMessagePart.Text {
+        val metadata = if (removingMetadataKey == null) {
+            part.metadata
+        } else {
+            part.metadata?.minus(removingMetadataKey)?.takeIf { it.isNotEmpty() }?.let(::JsonObject)
+        }
+        return part.copy(text = text, metadata = metadata)
+    }
+
     /** Extract a structured metadata entry as its raw JSON string (supports both JsonObject and legacy string values). */
     fun metadataRawJson(part: UIMessagePart, key: String): String? {
         val element = part.metadata?.get(key) ?: return null

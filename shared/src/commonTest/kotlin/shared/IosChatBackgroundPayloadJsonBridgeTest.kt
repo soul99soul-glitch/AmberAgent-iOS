@@ -236,6 +236,7 @@ class IosChatBackgroundPayloadJsonBridgeTest {
             generativeUiRequired = true,
             generativeUiExpectSlides = true,
             generativeUiExpectFullHtmlDeck = true,
+            generativeUiAllowsNativeFence = true,
             generativeUiFallbackAttempted = true,
         )
 
@@ -243,6 +244,7 @@ class IosChatBackgroundPayloadJsonBridgeTest {
         assertTrue(decoded.generativeUiRequired)
         assertTrue(decoded.generativeUiExpectSlides)
         assertTrue(decoded.generativeUiExpectFullHtmlDeck)
+        assertTrue(decoded.generativeUiAllowsNativeFence)
         assertTrue(decoded.generativeUiFallbackAttempted)
     }
 

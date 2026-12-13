@@ -64,6 +64,7 @@ internal object GenUiJsonSafetyScanner {
     fun check(raw: String): String? {
         var i = 0
         val n = raw.length
+        var unsafeKeyError: String? = null
 
         fun skipWs() {
             while (i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r')) {
@@ -122,8 +123,12 @@ internal object GenUiJsonSafetyScanner {
                     while (true) {
                         skipWs()
                         val key = readString() ?: return "json_invalid_key"
-                        if (key in GenUiNativeContract.FORBIDDEN_KEYS) return "forbidden_prototype_key"
-                        if (!seenKeys.add(key)) return "duplicate_json_key"
+                        if (key in GenUiNativeContract.FORBIDDEN_KEYS) {
+                            unsafeKeyError = unsafeKeyError ?: "forbidden_prototype_key"
+                        }
+                        if (!seenKeys.add(key)) {
+                            unsafeKeyError = unsafeKeyError ?: "duplicate_json_key"
+                        }
                         skipWs()
                         if (i >= n || raw[i] != ':') return "json_expected_colon"
                         i++
@@ -202,7 +207,7 @@ internal object GenUiJsonSafetyScanner {
         val err = parseValue(0)
         if (err != null) return err
         skipWs()
-        return if (i == n) null else "json_trailing_content"
+        return if (i == n) unsafeKeyError else "json_trailing_content"
     }
 }
 
@@ -399,7 +404,13 @@ object GenUiValidator {
                     }
                 }
                 if (mutated) {
-                    cleanedNodes[nodeId] = replaceChildren(node, deduped, cleanedNodes.keys, isSealed)
+                    val repaired = replaceChildren(node, deduped, cleanedNodes.keys, isSealed)
+                    if ((repaired["type"] as? JsonPrimitive)?.contentOrNull == GenUiPrimitiveType.TABS.wireName &&
+                        (repaired["tabs"] as? JsonArray).isNullOrEmpty()
+                    ) {
+                        return "missing_tabs"
+                    }
+                    cleanedNodes[nodeId] = repaired
                 }
             }
             visiting.remove(nodeId)
@@ -433,18 +444,14 @@ object GenUiValidator {
                 val type = GenUiPrimitiveType.fromWireName((node["type"] as? JsonPrimitive)?.contentOrNull)
                 if (type == GenUiPrimitiveType.ACTION_BAR) {
                     val action = (node["action"] as? JsonPrimitive)?.contentOrNull
-                    if (action == null || action !in GenUiNativeContract.ALLOWED_ACTIONS) {
-                        return degrade(fallback, codes + "invalid_action_type", byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
-                    }
                     if (action == "submit" || action == "ask") {
                         val fields = node["fields"] as? JsonArray
-                        if (fields != null) {
-                            for (fieldEl in fields) {
-                                val fieldKey = (fieldEl as? JsonPrimitive)?.contentOrNull
-                                if (fieldKey == null || !GenUiNativeContract.isValidIdentifier(fieldKey)) {
-                                    return degrade(fallback, codes + "invalid_action_field", byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
-                                }
+                        if (fields == null || fields.any { field ->
+                                val key = (field as? JsonPrimitive)?.takeIf { it.isString }?.content
+                                key == null || key !in snapshot.data
                             }
+                        ) {
+                            return degrade(fallback, codes + "invalid_action_field", byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
                         }
                     }
                 }
@@ -875,9 +882,7 @@ class GenUiStreamReducer(
         if (processedOffset < rawAccumulatedText.length && lifecycle != GenUiSurfaceLifecycle.REBUILD_REQUIRED) {
             val remainder = rawAccumulatedText.substring(processedOffset)
             processedOffset = rawAccumulatedText.length
-            if (remainder.isNotBlank()) {
-                applyLine(remainder)
-            }
+            applyLine(remainder)
         }
         if (lifecycle != GenUiSurfaceLifecycle.SEALED || publishedSnapshot == null) {
             // Unsealed or truncated stream must withdraw interactive controls and degrade to fallback
@@ -939,42 +944,47 @@ class GenUiStreamReducer(
             if (newlineIdx < 0) break
             val line = rawAccumulatedText.substring(processedOffset, newlineIdx)
             processedOffset = newlineIdx + 1
-            if (line.isBlank()) continue
-            if (lifecycle == GenUiSurfaceLifecycle.REBUILD_REQUIRED) continue
-            applyLine(line)
+            applyLine(line, hasNewline = true)
         }
     }
 
-    private fun applyLine(rawLine: String) {
+    private fun applyLine(rawLine: String, hasNewline: Boolean = false) {
+        if (lifecycle == GenUiSurfaceLifecycle.REBUILD_REQUIRED) return
+        val lineBytes = rawLine.encodeToByteArray().size
+        if (lineBytes > GenUiNativeContract.MAX_LINE_BYTES) {
+            requireRebuild("line_bytes_exceeded")
+            return
+        }
+        totalBytes += lineBytes + if (hasNewline) 1 else 0
+        if (totalBytes > GenUiNativeContract.MAX_NATIVE_BYTES) {
+            requireRebuild("total_bytes_exceeded")
+            return
+        }
         val line = rawLine.trim()
         if (line.isEmpty()) return
-        val lineBytes = line.encodeToByteArray().size
-        if (lineBytes > GenUiNativeContract.MAX_LINE_BYTES) {
-            diagnosticCodes.add("line_bytes_exceeded")
-            return
-        }
-        if (totalBytes + lineBytes > GenUiNativeContract.MAX_NATIVE_BYTES) {
-            diagnosticCodes.add("total_bytes_exceeded")
-            return
-        }
         val scanErr = GenUiJsonSafetyScanner.check(line)
         if (scanErr != null) {
-            diagnosticCodes.add(scanErr)
+            // A well-formed but unsafe batch rolls back. A broken physical line cannot
+            // be skipped and followed by a seal, because its operation is unknown.
+            when (scanErr) {
+                "duplicate_json_key", "forbidden_prototype_key" -> diagnosticCodes.add(scanErr)
+                else -> requireRebuild(scanErr)
+            }
             return
         }
         val obj = runCatching { GenUiNativeContract.json.parseToJsonElement(line) as? JsonObject }.getOrNull()
             ?: run {
-                diagnosticCodes.add("invalid_json_object")
+                requireRebuild("invalid_json_object")
                 return
             }
 
         // Sequence discipline (§2.1)
         val effectiveSeq: Int
         val canonicalBody: String
-        if (honorIncomingSeq && obj.containsKey("seq")) {
-            val incomingSeq = (obj["seq"] as? JsonPrimitive)?.intOrNull
+        if (honorIncomingSeq) {
+            val incomingSeq = (obj["seq"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
                 ?: run {
-                    diagnosticCodes.add("invalid_seq")
+                    requireRebuild("invalid_seq")
                     return
                 }
             val withoutSeq = JsonObject(obj.filterKeys { it != "seq" })
@@ -987,15 +997,13 @@ class GenUiStreamReducer(
                     return
                 } else {
                     // Conflicting payload at same seq → stop incremental and require full rebuild
-                    lifecycle = GenUiSurfaceLifecycle.REBUILD_REQUIRED
-                    diagnosticCodes.add("seq_conflict_rebuild_required")
+                    requireRebuild("seq_conflict_rebuild_required")
                     return
                 }
             }
             if (incomingSeq != nextSeq) {
                 // Gap / out-of-order seq → stop incremental and require full rebuild
-                lifecycle = GenUiSurfaceLifecycle.REBUILD_REQUIRED
-                diagnosticCodes.add("seq_gap_rebuild_required")
+                requireRebuild("seq_gap_rebuild_required")
                 return
             }
             effectiveSeq = incomingSeq
@@ -1034,7 +1042,7 @@ class GenUiStreamReducer(
                     diagnosticCodes.add("unsupported_mode")
                     return
                 }
-                val openFallback = (obj["fallback"] as? JsonPrimitive)?.contentOrNull?.trim()
+                val openFallback = (obj["fallback"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
                 if (openFallback.isNullOrEmpty()) {
                     diagnosticCodes.add("missing_fallback")
                     return
@@ -1047,7 +1055,6 @@ class GenUiStreamReducer(
                 val h = (obj["initialHeight"] as? JsonPrimitive)?.intOrNull
                 val ar = (obj["aspectRatio"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() }
 
-                totalBytes += lineBytes
                 mode = openMode
                 fallback = openFallback
                 initialHeight = h
@@ -1096,14 +1103,13 @@ class GenUiStreamReducer(
                 val validation = GenUiValidator.validateAndAutoFix(
                     snapshot = candidate,
                     isSealed = false,
-                    byteCount = totalBytes + lineBytes,
+                    byteCount = totalBytes,
                 )
                 if (!validation.valid || validation.snapshot == null) {
                     diagnosticCodes.addAll(validation.diagnostics.codes)
                     return // Atomic rollback
                 }
 
-                totalBytes += lineBytes
                 nodes = LinkedHashMap(validation.snapshot.nodes)
                 data = LinkedHashMap(validation.snapshot.data)
                 computed = LinkedHashMap(validation.snapshot.computed)
@@ -1122,9 +1128,8 @@ class GenUiStreamReducer(
                 val validation = GenUiValidator.validateAndAutoFix(
                     snapshot = candidate,
                     isSealed = true,
-                    byteCount = totalBytes + lineBytes,
+                    byteCount = totalBytes,
                 )
-                totalBytes += lineBytes
                 acceptedBySeq[effectiveSeq] = canonicalBody
                 nextSeq = effectiveSeq + 1
                 fixCount += validation.diagnostics.fixCount
@@ -1145,6 +1150,11 @@ class GenUiStreamReducer(
                 diagnosticCodes.add("unknown_op")
             }
         }
+    }
+
+    private fun requireRebuild(code: String) {
+        lifecycle = GenUiSurfaceLifecycle.REBUILD_REQUIRED
+        diagnosticCodes.add(code)
     }
 
     private fun applySinglePatchOp(
@@ -1309,18 +1319,24 @@ class GenUiStreamReducer(
                     degradedToFallback = true,
                     diagnostics = GenUiValidationDiagnostics(listOf("invalid_tool_json"), byteCount, 0, 0),
                 )
-            val fallback = (obj["fallback"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val fallback = (obj["fallback"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
             val safeFallback = fallback.ifEmpty { "界面暂不可用。" }
             val nodesArray = obj["nodes"] as? JsonArray
             val dataObj = obj["data"] as? JsonObject
             val computedObj = obj["computed"] as? JsonObject
-            if (fallback.isEmpty() || nodesArray == null || dataObj == null) {
+            val initialHeight = (obj["initialHeight"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+            val aspectRatio = (obj["aspectRatio"] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull
+            if (fallback.isEmpty() || nodesArray == null || dataObj == null ||
+                obj.keys.any { it !in GenUiCatalog.renderNativeUiInputSchema().properties } ||
+                ("computed" in obj && computedObj == null) || ("initialHeight" in obj && initialHeight == null) ||
+                ("aspectRatio" in obj && aspectRatio == null)
+            ) {
                 return GenUiValidationOutcome(
                     snapshot = null,
                     fallbackText = safeFallback,
                     valid = false,
                     degradedToFallback = true,
-                    diagnostics = GenUiValidationDiagnostics(listOf("missing_required_tool_fields"), byteCount, 0, 0),
+                    diagnostics = GenUiValidationDiagnostics(listOf("invalid_tool_fields"), byteCount, 0, 0),
                 )
             }
             val nodesMap = LinkedHashMap<String, JsonObject>(nodesArray.size)
@@ -1332,7 +1348,7 @@ class GenUiStreamReducer(
                     degradedToFallback = true,
                     diagnostics = GenUiValidationDiagnostics(listOf("invalid_node_entry"), byteCount, 0, 0),
                 )
-                val nodeId = (nodeObj["id"] as? JsonPrimitive)?.contentOrNull
+                val nodeId = (nodeObj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                 if (nodeId == null || !GenUiNativeContract.isValidIdentifier(nodeId) || nodeId in nodesMap) {
                     return GenUiValidationOutcome(
                         snapshot = null,
@@ -1352,8 +1368,8 @@ class GenUiStreamReducer(
                 sourceMessageId = sourceMessageId,
                 sourceToolCallId = sourceToolCallId,
                 fallback = fallback,
-                initialHeight = (obj["initialHeight"] as? JsonPrimitive)?.intOrNull,
-                aspectRatio = (obj["aspectRatio"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() },
+                initialHeight = initialHeight,
+                aspectRatio = aspectRatio,
                 root = GenUiNativeContract.ROOT_NODE_ID,
                 nodes = nodesMap,
                 data = LinkedHashMap(dataObj),

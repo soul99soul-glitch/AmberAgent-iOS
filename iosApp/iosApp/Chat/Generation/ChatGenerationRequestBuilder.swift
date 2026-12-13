@@ -765,10 +765,6 @@ extension ChatViewModel {
                 toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
                 toolDeclarations.append(contentsOf: PersonalTodoToolCatalog.declarations)
                 toolDeclarations.append(LeaveNoteToolCatalog.declaration)
-                if sharedSettings.snapshot.agentRuntime.generativeUi.enabled
-                    && sharedSettings.snapshot.agentRuntime.generativeUi.enableSemanticGeneration {
-                    toolDeclarations.append(GenUiCatalog.shared.renderNativeUiToolDeclaration())
-                }
                 toolDeclarations.append(contentsOf: IOSRelayToolCatalog.declarations(onlineDevices: onlineDevices))
                 if !isSpecialistBot { toolDeclarations.append(VoiceCallSession.toolDeclaration) }
             }
@@ -804,8 +800,16 @@ extension ChatViewModel {
         // skill management, … — is exposed on demand via tool_search). The
         // bridge instance is handed to the run coordinator, which owns it for
         // the whole run so hits become callable on the NEXT round.
+        let offersNativeUI = modelAbilities.contains(.tool) && !state.isOrchestratedChild
+            && GenerativeUiPlanner.shared.shouldOfferAutonomousNativeUi(
+                setting: snapshot.agentRuntime.generativeUi, messages: messages,
+                hasCompetingPrimarySurface: snapshot.agentRuntime.miniApp.enabled
+                    && ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) != nil
+            )
+        let nativeTool = GenUiNativeContract.shared.RENDER_NATIVE_UI_TOOL_NAME
+        let declaresNativeUI = offersNativeUI && !excludedToolNames.contains(nativeTool)
         let exposureBridge = IosToolExposureBridge(
-            tools: cachedCatalog.toolDeclarations,
+            tools: cachedCatalog.toolDeclarations + (declaresNativeUI ? [GenUiCatalog.shared.renderNativeUiToolDeclaration()] : []),
             recipeSearchInfo: cachedCatalog.recipeSearchInfo
         )
         exposureBridge.exposeToolNames(names: IOSCurrentTimeToolCatalog.supportedToolNames.sorted())
@@ -837,9 +841,8 @@ extension ChatViewModel {
             if !isSpecialistBot {
                 residentTools.append(VoiceCallTool.name)
             }
-            if sharedSettings.snapshot.agentRuntime.generativeUi.enabled
-                && sharedSettings.snapshot.agentRuntime.generativeUi.enableSemanticGeneration {
-                residentTools.append(GenUiNativeContract.shared.RENDER_NATIVE_UI_TOOL_NAME)
+            if declaresNativeUI {
+                residentTools.append(nativeTool)
             }
             if !excludedToolNames.isEmpty {
                 residentTools.removeAll { excludedToolNames.contains($0) }

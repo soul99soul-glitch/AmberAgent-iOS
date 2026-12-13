@@ -190,6 +190,20 @@ final class IOSIntelligentUIRequestPolicyTests: XCTestCase {
         ), "")
     }
 
+    func testNativeFencePermissionFollowsTheAdvertisedRequest() {
+        let messages = [UIMessage.companion.user(prompt: "帮我比较这三个旅行预算方案，最后让我选")]
+        let noTools = IOSChatForegroundFixtures.makeParams(toolNames: [])
+        let permitted = IOSGenerativeUiRequestPolicy.plan(setting: makeSetting(), messages: messages, params: noTools)
+        XCTAssertTrue(permitted.requirement.allowsNativeFence)
+        XCTAssertTrue(permitted.uploadMessages.first?.toText().contains("`genui` JSONL") == true)
+        let suppressed = IOSGenerativeUiRequestPolicy.plan(
+            setting: makeSetting(), messages: messages, params: noTools, suppressForMiniApp: true
+        )
+        XCTAssertFalse(suppressed.requirement.allowsNativeFence)
+        let toolRequest = IOSGenerativeUiRequestPolicy.plan(setting: makeSetting(), messages: messages, params: makeParams())
+        XCTAssertFalse(toolRequest.requirement.allowsNativeFence)
+    }
+
     func testSubmissionSnapshotRemainsUserInputWithItsMetadata() throws {
         let original = UIMessage.companion.user(prompt: "按这个方案继续：采用原生组件，补充输入：预算 3000 元")
         let snapshot = #"{"source":{"cardID":"budget"}}"#

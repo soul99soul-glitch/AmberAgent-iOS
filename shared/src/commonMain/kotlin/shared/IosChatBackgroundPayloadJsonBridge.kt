@@ -27,6 +27,7 @@ data class IosChatBackgroundPayload(
     val generativeUiRequired: Boolean = false,
     val generativeUiExpectSlides: Boolean = false,
     val generativeUiExpectFullHtmlDeck: Boolean = false,
+    val generativeUiAllowsNativeFence: Boolean = false,
     val generativeUiFallbackAttempted: Boolean = false,
     // P0-a Fix C: full catalog tool names so the background job can rebuild a
     // lazy-mode exposure bridge (handoff.params.tools only carries the visible
@@ -61,6 +62,7 @@ object IosChatBackgroundPayloadJsonBridge {
         generativeUiRequired: Boolean = false,
         generativeUiExpectSlides: Boolean = false,
         generativeUiExpectFullHtmlDeck: Boolean = false,
+        generativeUiAllowsNativeFence: Boolean = false,
         generativeUiFallbackAttempted: Boolean = false,
         fullToolNames: List<String> = emptyList(),
         executionPolicyJson: String? = null,
@@ -82,6 +84,7 @@ object IosChatBackgroundPayloadJsonBridge {
             generativeUiRequired = generativeUiRequired,
             generativeUiExpectSlides = generativeUiExpectSlides,
             generativeUiExpectFullHtmlDeck = generativeUiExpectFullHtmlDeck,
+            generativeUiAllowsNativeFence = generativeUiAllowsNativeFence,
             generativeUiFallbackAttempted = generativeUiFallbackAttempted,
             fullToolNames = fullToolNames,
             visibleToolNames = params.tools.map { it.name },
