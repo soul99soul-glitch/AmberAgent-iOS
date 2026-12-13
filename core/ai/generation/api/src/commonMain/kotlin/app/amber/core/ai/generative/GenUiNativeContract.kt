@@ -199,7 +199,10 @@ object GenUiCatalog {
                                     put("subtitle", buildJsonObject { put("type", "string") })
                                     put("label", buildJsonObject { put("type", "string") })
                                     put("text", buildJsonObject { put("type", "string") })
-                                    put("bind", buildJsonObject { put("type", "string") })
+                                    put("bind", buildJsonObject {
+                                        put("type", "string")
+                                        put("description", "Editable controls bind to /data/<key>. Read-only displays can read /data/<key> or /computed/<key>. Example: Slider binds to /data/people; Metric displaying computed.total binds to /computed/total.")
+                                    })
                                     put(
                                         "children",
                                         buildJsonObject {
@@ -408,14 +411,18 @@ object GenUiCatalog {
                 appendLine("用户需要选择、比较、填参、多方案取舍时，可用独占行 `genui` JSONL 围栏（首行 `{\"v\":2,\"op\":\"open\",\"mode\":\"native\",\"fallback\":\"...\"}`，后续 `patch` 仅操作 `/nodes/{id}`、`/data/{key}`、`/computed/{key}`，末行 `{\"op\":\"seal\"}`）。")
             }
             if (hasLiveTool) {
-                appendLine("只有连续推演、自由拖动、物理模拟器或 3D 本身能帮助理解、且原生控件无法表达时，才用 `${GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME}`（纯离线 HTML，严禁外网/CDN/inline 事件属性，可选本地 runtime: [\"three\"]）。")
+                appendLine("表单、预算滑块和分栏选择，即使要求更精美，也优先用原生卡片。只有交互本身需要原生控件无法表达的连续推演、自由拖动、物理模拟器或 3D，才用 `${GenUiNativeContract.RENDER_LIVE_WIDGET_TOOL_NAME}`（纯离线 HTML，严禁外网/CDN/inline 事件属性，可选本地 runtime: [\"three\"]）。")
             } else if (allowLiveFence) {
                 appendLine("只有连续推演、自由拖动、模拟器或 3D 且原生控件无法表达时，可用 `genui` 围栏 `mode:\"live\"`（仅整项 `add /live/html` 与可选 `add /live/runtime`，末行 `seal`）。")
             }
             appendLine("每轮最多选一个主交互面，绝不把等待进度做成卡。")
             if (hasNativeTool || allowFenceFallback) {
                 appendLine("可用原语（共 16 个）：$primitiveList。根节点固定 id=\"root\"，提供非空 fallback，ActionBar 仅允许 submit/ask/reset 并显式声明 fields。")
+                appendLine("可编辑控件写入 /data/<key>，只读公式结果从 /computed/<key> 读取。例如 Slider 绑定 /data/people，显示 computed.total 的 Metric 绑定 /computed/total。")
                 appendLine("本地公式仅支持结构化树 {fn,args} / {ref:\"/data/...\"} / 常量，函数限 add/sub/mul/div/min/max/round/count/if/eq。")
+            }
+            if (hasNativeTool || hasLiveTool) {
+                appendLine("工具返回失败时，按错误提示修正参数再调用。只有本次调用生成卡片后，才告诉用户卡片已生成。若本轮已有卡片，不要再生成第二张。")
             }
         }.trim()
     }
@@ -476,6 +483,7 @@ data class GenUiValidationDiagnostics(
     val byteCount: Int = 0,
     val fixCount: Int = 0,
     val elapsedMs: Long = 0,
+    val detail: String? = null,
 )
 
 @Serializable

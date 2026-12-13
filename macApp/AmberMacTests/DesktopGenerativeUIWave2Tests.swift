@@ -258,6 +258,31 @@ final class DesktopGenerativeUIWave2Tests: XCTestCase {
         XCTAssertEqual(GenUIJSONValue.double(2.8).intValue, 3)
     }
 
+    func testNativeToolReturnsBindingErrorAndAllowsCorrectedCard() throws {
+        let arbiter = GenUiTurnArbiter(
+            owner: GenUiTurnOwnerKey(conversationId: "dinner", branchNodeId: "main", triggeringUserMessageId: "user"),
+            initialCheckpoint: nil
+        )
+        let input = #"{"fallback":"聚餐预算","nodes":[{"id":"root","type":"Metric","bind":"/data/total"}],"data":{"people":4,"price":80},"computed":{"total":{"fn":"mul","args":[{"ref":"/data/people"},{"ref":"/data/price"}]}}}"#
+        let invalid = DesktopGenUIWave2Runtime.executeRenderNativeUITool(
+            arguments: input.replacingOccurrences(of: "/data/total", with: "missing"),
+            toolCallID: "invalid", sourceMessageID: "assistant", enabled: true, arbiter: arbiter
+        )
+        guard case .failed(let reason) = invalid else { return XCTFail("Invalid binding must fail") }
+        XCTAssertTrue(reason.contains("invalid_bind_path"))
+        XCTAssertTrue(reason.contains("nodes.root.bind"))
+        XCTAssertTrue(reason.contains("/computed/<key>"))
+
+        let corrected = DesktopGenUIWave2Runtime.executeRenderNativeUITool(
+            arguments: input, toolCallID: "corrected", sourceMessageID: "assistant", enabled: true, arbiter: arbiter
+        )
+        guard case .filledParts(let output) = corrected else { return XCTFail("Corrected card must succeed in the same turn") }
+        let text = try XCTUnwrap(output.first as? UIMessagePart.Text)
+        let raw = try XCTUnwrap(IosToolOutputJsonBridge.shared.metadataRawJson(part: text, key: GenUINativeSurface.metadataKey))
+        let surface = try XCTUnwrap(GenUINativeSurface.decodeValidated(from: raw))
+        XCTAssertEqual(surface.nodes["root"]?["bind"]?.stringValue, "/computed/total")
+    }
+
     func testTerminalFenceFinalizationDirectBindingAndHidesToolCallsProjection() throws {
         let assistantID = UUID()
         let rawMsg = DesktopMessage(
@@ -301,16 +326,15 @@ final class DesktopGenerativeUIWave2Tests: XCTestCase {
         XCTAssertNotNil(GenUINativeSurface.decodeValidated(from: calSurfaceRaw))
 
         // Competing render_native_ui in same turn receives already_handled
-        let renderParts = DesktopGenUIWave2Runtime.executeRenderNativeUITool(
+        let renderResult = DesktopGenUIWave2Runtime.executeRenderNativeUITool(
             arguments: #"{"fallback":"重复卡","nodes":[{"id":"root","type":"Card","children":["t"]},{"id":"t","type":"Text","text":"hi"}],"data":{}}"#,
             toolCallID: "call-render-1",
             sourceMessageID: assistantID.uuidString,
             enabled: true,
             arbiter: arbiter
         )
-        let renderText = try XCTUnwrap(renderParts.first as? UIMessagePart.Text)
-        XCTAssertTrue(renderText.text.contains("already_handled"))
-        XCTAssertNil(IosToolOutputJsonBridge.shared.metadataRawJson(part: renderText, key: GenUINativeSurface.metadataKey))
+        guard case .failed(let reason) = renderResult else { return XCTFail("Duplicate card must not report success") }
+        XCTAssertTrue(reason.contains("already_handled"))
 
         // Search structured hits preserve existing image metadata
         let searchStructured = try XCTUnwrap(DesktopGenUIWave2Runtime.searchStructuredJSON(

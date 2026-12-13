@@ -411,10 +411,16 @@ struct GenUINativeEvaluation: Codable, Equatable, Sendable {
 }
 
 private struct GenUIValidationOutcomeDTO: Codable {
+    struct Diagnostics: Codable {
+        let codes: [String]
+        let detail: String?
+    }
+
     let snapshot: GenUINativeSurface?
     let fallbackText: String
     let valid: Bool
     let degradedToFallback: Bool
+    let diagnostics: Diagnostics?
 }
 
 struct GenUIReducerStateDTO: Codable, Equatable, Sendable {
@@ -429,6 +435,8 @@ struct GenUIReducerStateDTO: Codable, Equatable, Sendable {
 // MARK: - KMP Bridge Client
 
 enum GenUINativeBridgeClient {
+    static let alreadyHandledReason = "already_handled: This turn already has an interactive card. Keep it and do not render a second card."
+
     static func evaluateFormulas(
         data: [String: GenUIJSONValue],
         computed: [String: GenUIJSONValue],
@@ -493,7 +501,7 @@ enum GenUINativeBridgeClient {
         surfaceId: String,
         sourceMessageId: String,
         sourceToolCallId: String
-    ) -> (surface: GenUINativeSurface?, fallbackText: String) {
+    ) -> (surface: GenUINativeSurface?, failureReason: String?) {
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
         let raw = GenUiNativeBridge.shared.normalizeRenderNativeTool(
             toolInputJson: toolInputJson,
@@ -502,13 +510,9 @@ enum GenUINativeBridgeClient {
             sourceToolCallId: sourceToolCallId,
             revision: 1
         )
-        guard let data = raw.data(using: .utf8),
-              let outcome = try? JSONDecoder().decode(GenUIValidationOutcomeDTO.self, from: data) else {
-            return (nil, "界面数据格式无效。")
-        }
-        return (outcome.valid ? outcome.snapshot : nil, outcome.fallbackText)
+        return decodeToolOutcome(raw, hint: "Correct the native card arguments and try again.")
         #else
-        return (nil, "界面暂不可用。")
+        return (nil, "native_ui_unavailable: Native cards are unavailable.")
         #endif
     }
 
@@ -518,7 +522,7 @@ enum GenUINativeBridgeClient {
         sourceMessageId: String,
         sourceToolCallId: String,
         maxLiveChars: Int = 12_000
-    ) -> (surface: GenUINativeSurface?, fallbackText: String) {
+    ) -> (surface: GenUINativeSurface?, failureReason: String?) {
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
         let raw = GenUiNativeBridge.shared.normalizeRenderLiveTool(
             toolInputJson: toolInputJson,
@@ -528,14 +532,25 @@ enum GenUINativeBridgeClient {
             revision: 1,
             maxLiveChars: Int32(maxLiveChars)
         )
-        guard let data = raw.data(using: .utf8),
-              let outcome = try? JSONDecoder().decode(GenUIValidationOutcomeDTO.self, from: data) else {
-            return (nil, "实时交互页面格式无效。")
-        }
-        return (outcome.valid ? outcome.snapshot : nil, outcome.fallbackText)
+        return decodeToolOutcome(raw, hint: "Check html and runtime. Use self-contained offline HTML and supported bundled runtimes.")
         #else
-        return (nil, "实时交互页面暂不可用。")
+        return (nil, "live_widget_unavailable: Live widgets are unavailable.")
         #endif
+    }
+
+    private static func decodeToolOutcome(
+        _ raw: String,
+        hint: String
+    ) -> (surface: GenUINativeSurface?, failureReason: String?) {
+        guard let outcome = try? JSONDecoder().decode(GenUIValidationOutcomeDTO.self, from: Data(raw.utf8)) else {
+            return (nil, "invalid_validation_result: The card could not be created.")
+        }
+        if outcome.valid, let surface = outcome.snapshot {
+            return (surface, nil)
+        }
+        let codes = outcome.diagnostics?.codes.joined(separator: ", ") ?? ""
+        let code = codes.isEmpty ? "invalid_surface" : codes
+        return (nil, "\(code): \(outcome.diagnostics?.detail ?? hint)")
     }
 
     static func bindDirectToolResult(

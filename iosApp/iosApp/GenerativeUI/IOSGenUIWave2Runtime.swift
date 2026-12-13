@@ -91,12 +91,9 @@ enum IOSGenUIWave2Runtime {
         sourceMessageID: String,
         setting: GenerativeUiSetting,
         arbiter: GenUiTurnArbiter?
-    ) -> [UIMessagePart] {
+    ) -> IOSAgentToolOutcome {
         guard setting.enabled, setting.enableSemanticGeneration else {
-            return [UIMessagePart.Text(
-                text: #"{"ok":false,"status":"disabled","note":"Native UI generation is disabled in settings."}"#,
-                metadata: nil
-            )]
+            return .failed("disabled: Native UI generation is disabled in settings.")
         }
         let surfaceID = "native_\(toolCallID)"
         if let arbiter {
@@ -106,13 +103,10 @@ enum IOSGenUIWave2Runtime {
                 candidateSurfaceId: surfaceID
             )
             if decision.alreadyHandled {
-                return [UIMessagePart.Text(text: GenUiTurnArbiter.companion.ALREADY_HANDLED_TOOL_OUTPUT_JSON, metadata: nil)]
+                return .failed(GenUINativeBridgeClient.alreadyHandledReason)
             }
             if !decision.granted {
-                return [UIMessagePart.Text(
-                    text: #"{"ok":false,"status":"deferred","note":"Another primary surface is being adjudicated for this turn."}"#,
-                    metadata: nil
-                )]
+                return .failed("deferred: Another interactive card is being prepared for this turn.")
             }
         }
         let normalized = GenUINativeBridgeClient.normalizeRenderNativeTool(
@@ -123,7 +117,7 @@ enum IOSGenUIWave2Runtime {
         )
         guard let surface = normalized.surface, let surfaceJSON = surface.toJSONString() else {
             arbiter?.releaseOrDegrade(sourceId: toolCallID)
-            return [UIMessagePart.Text(text: normalized.fallbackText, metadata: nil)]
+            return .failed(normalized.failureReason ?? "surface_serialization_failed: The card could not be saved.")
         }
         arbiter?.markShown(
             kind: .nativeUi,
@@ -136,7 +130,7 @@ enum IOSGenUIWave2Runtime {
             part: summaryPart,
             updates: [GenUINativeSurface.metadataKey: surfaceJSON]
         )
-        return [merged]
+        return .filledParts([merged])
     }
 
     /// Executes `render_live_widget` tool call under single-turn lock & independent `enableLiveWidgets` gate (§2.1, §4.1).
@@ -146,12 +140,9 @@ enum IOSGenUIWave2Runtime {
         sourceMessageID: String,
         setting: GenerativeUiSetting,
         arbiter: GenUiTurnArbiter?
-    ) -> [UIMessagePart] {
+    ) -> IOSAgentToolOutcome {
         guard setting.enabled, setting.enableSemanticGeneration, setting.enableLiveWidgets else {
-            return [UIMessagePart.Text(
-                text: #"{"ok":false,"status":"disabled","note":"Inline live widgets are disabled in settings."}"#,
-                metadata: nil
-            )]
+            return .failed("disabled: Inline live widgets are disabled in settings.")
         }
         let surfaceID = "live_\(toolCallID)"
         if let arbiter {
@@ -161,13 +152,10 @@ enum IOSGenUIWave2Runtime {
                 candidateSurfaceId: surfaceID
             )
             if decision.alreadyHandled {
-                return [UIMessagePart.Text(text: GenUiTurnArbiter.companion.ALREADY_HANDLED_TOOL_OUTPUT_JSON, metadata: nil)]
+                return .failed(GenUINativeBridgeClient.alreadyHandledReason)
             }
             if !decision.granted {
-                return [UIMessagePart.Text(
-                    text: #"{"ok":false,"status":"deferred","note":"Another primary surface is being adjudicated for this turn."}"#,
-                    metadata: nil
-                )]
+                return .failed("deferred: Another interactive card is being prepared for this turn.")
             }
         }
         let normalized = GenUINativeBridgeClient.normalizeRenderLiveTool(
@@ -179,7 +167,7 @@ enum IOSGenUIWave2Runtime {
         )
         guard let surface = normalized.surface, let surfaceJSON = surface.toJSONString() else {
             arbiter?.releaseOrDegrade(sourceId: toolCallID)
-            return [UIMessagePart.Text(text: normalized.fallbackText, metadata: nil)]
+            return .failed(normalized.failureReason ?? "surface_serialization_failed: The card could not be saved.")
         }
         arbiter?.markShown(
             kind: .liveWidget,
@@ -192,7 +180,7 @@ enum IOSGenUIWave2Runtime {
             part: summaryPart,
             updates: [GenUINativeSurface.metadataKey: surfaceJSON]
         )
-        return [merged]
+        return .filledParts([merged])
     }
 
     /// Attempts deterministic direct-binding for a trusted local iOS business tool result (§4.2).

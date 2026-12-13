@@ -986,7 +986,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 }
                 return .filledParts(parts)
             case GenUINativeSurface.renderNativeToolName:
-                let parts = genUiLock.withLock {
+                return genUiLock.withLock {
                     DesktopGenUIWave2Runtime.executeRenderNativeUITool(
                         arguments: tool.input,
                         toolCallID: tool.toolCallId,
@@ -995,9 +995,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                         arbiter: genUiTurnArbiter
                     )
                 }
-                return .filledParts(parts)
             case GenUINativeSurface.renderLiveToolName:
-                let parts = genUiLock.withLock {
+                return genUiLock.withLock {
                     DesktopGenUIWave2Runtime.executeRenderLiveWidgetTool(
                         arguments: tool.input,
                         toolCallID: tool.toolCallId,
@@ -1006,7 +1005,6 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                         arbiter: genUiTurnArbiter
                     )
                 }
-                return .filledParts(parts)
             case "history_search":
                 guard let snapshot = historySnapshot else { return .failed("当前会话没有可检索的历史记录。") }
                 let query = try Self.string("query", args)

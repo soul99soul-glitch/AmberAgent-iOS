@@ -163,16 +163,15 @@ final class GenUIWave2NativeTests: XCTestCase {
         }
 
         // 2. Concurrent render_native_ui in same turn is rejected with already_handled
-        let renderParts = IOSGenUIWave2Runtime.executeRenderNativeUITool(
+        let renderResult = IOSGenUIWave2Runtime.executeRenderNativeUITool(
             arguments: #"{"fallback":"重复卡片","nodes":[{"id":"root","type":"Card","children":["t"]},{"id":"t","type":"Text","text":"hi"}],"data":{}}"#,
             toolCallID: "call-render",
             sourceMessageID: "m1",
             setting: setting,
             arbiter: arbiter
         )
-        let renderText = try XCTUnwrap(renderParts.first as? UIMessagePart.Text)
-        XCTAssertTrue(renderText.text.contains("already_handled"))
-        XCTAssertNil(IOSGenUIWave2Runtime.textSurfaceJSON(in: renderText))
+        guard case .failed(let reason) = renderResult else { return XCTFail("Duplicate card must not report success") }
+        XCTAssertTrue(reason.contains("already_handled"))
 
         // 3. Weather binds on iOS and keeps attribution
         let weatherJSON = #"{"ok":true,"location":"杭州","temperature_celsius":16,"condition":"小雨","observed_at":"2026-12-13T10:00:00+08:00","forecast":[{"date":"2026-12-13","condition":"小雨","high_celsius":17,"low_celsius":11,"precipitation_chance_percent":80},{"date":"2026-12-14","condition":"多云","high_celsius":18,"low_celsius":10,"precipitation_chance_percent":20}],"attribution":{"service":"Apple Weather","legal_text":"WeatherKit"}}"#
@@ -250,6 +249,47 @@ final class GenUIWave2NativeTests: XCTestCase {
         )
         let skippedText = try XCTUnwrap(skipped.first as? UIMessagePart.Text)
         XCTAssertNil(IOSGenUIWave2Runtime.textSurfaceJSON(in: skippedText))
+    }
+
+    func testRenderToolReportsInvalidBindingAndCarriesCorrectedCardThroughGroupedTimeline() throws {
+        let setting = makeSetting()
+        let arbiter = GenUiTurnArbiter(
+            owner: GenUiTurnOwnerKey(conversationId: "dinner", branchNodeId: "main", triggeringUserMessageId: "user"),
+            initialCheckpoint: nil
+        )
+        let input = #"{"fallback":"周末聚餐预算","nodes":[{"id":"root","type":"Card","children":["people","sum"]},{"id":"people","type":"Slider","bind":"people","min":1,"max":20},{"id":"sum","type":"Metric","bind":"/data/total"}],"data":{"people":4,"price":80},"computed":{"total":{"fn":"mul","args":[{"ref":"/data/people"},{"ref":"/data/price"}]}}}"#
+        let invalid = IOSGenUIWave2Runtime.executeRenderNativeUITool(
+            arguments: input.replacingOccurrences(of: "/data/total", with: "/data/missing"),
+            toolCallID: "invalid", sourceMessageID: "assistant", setting: setting, arbiter: arbiter
+        )
+        guard case .failed(let reason) = invalid else { return XCTFail("Missing key must fail") }
+        XCTAssertTrue(reason.contains("missing_bound_reference"))
+        XCTAssertTrue(reason.contains("/data/missing"))
+        XCTAssertTrue(reason.contains("/computed/<key>"))
+
+        let corrected = IOSGenUIWave2Runtime.executeRenderNativeUITool(
+            arguments: input, toolCallID: "corrected", sourceMessageID: "assistant", setting: setting, arbiter: arbiter
+        )
+        guard case .filledParts(let output) = corrected else { return XCTFail("Corrected card must render in the same turn") }
+        let tool = UIMessagePart.Tool(
+            toolCallId: "corrected", toolName: "render_native_ui", input: input, output: output,
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        let message = IOSChatForegroundFixtures.makeMessage(role: .assistant, parts: [
+            UIMessagePart.Text(text: "聚餐预算", metadata: nil), tool
+        ])
+        let rows = ChatTaskStreamGrouping.segments(
+            for: message, messageID: "assistant", isGeneratingTail: false, usesTurnProgress: true
+        )
+        let mediaTools = rows.flatMap { row -> [UIMessagePart.Tool] in
+            if case .groupedTools(_, let tools) = row { return tools }
+            return []
+        }
+        let displayedTool = try XCTUnwrap(mediaTools.first)
+        let surfaceJSON = try XCTUnwrap(IOSGenUIWave2Runtime.toolSurfaceJSON(in: displayedTool))
+        let surface = try XCTUnwrap(GenUINativeSurface.decodeValidated(from: surfaceJSON))
+        XCTAssertEqual(surface.nodes["people"]?["bind"]?.stringValue, "/data/people")
+        XCTAssertEqual(surface.nodes["sum"]?["bind"]?.stringValue, "/computed/total")
     }
 
     func testBranchReceiptIsolationAndHistoricalRowInvalidationScopedToOwner() async throws {

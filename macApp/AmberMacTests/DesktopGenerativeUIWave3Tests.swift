@@ -691,16 +691,26 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
             enabled: false,
             arbiter: arbiter
         )
-        XCTAssertTrue((disabledParts.first as? UIMessagePart.Text)?.text.contains("\"disabled\"") == true)
+        guard case .failed(let disabledReason) = disabledParts else { return XCTFail("Disabled live tool must fail") }
+        XCTAssertTrue(disabledReason.contains("disabled"))
+
+        let invalid = DesktopGenUIWave2Runtime.executeRenderLiveWidgetTool(
+            arguments: args.replacingOccurrences(of: #"["three"]"#, with: #"["unsupported"]"#),
+            toolCallID: "tc_invalid", sourceMessageID: "m1", enabled: true, arbiter: arbiter
+        )
+        guard case .failed(let invalidReason) = invalid else { return XCTFail("Unsupported runtime must fail") }
+        XCTAssertTrue(invalidReason.contains("unsupported_live_runtime"))
+        XCTAssertTrue(invalidReason.contains("runtime"))
 
         // When enabled, normalizes to zero-DDL JSON string metadata & locks turn arbiter
-        let parts = DesktopGenUIWave2Runtime.executeRenderLiveWidgetTool(
+        let outcome = DesktopGenUIWave2Runtime.executeRenderLiveWidgetTool(
             arguments: args,
             toolCallID: "tc_live",
             sourceMessageID: "m1",
             enabled: true,
             arbiter: arbiter
         )
+        guard case .filledParts(let parts) = outcome else { return XCTFail("Valid offline widget must produce a card") }
         let textPart = parts.first as? UIMessagePart.Text
         XCTAssertEqual(textPart?.text, "可拖动波形模拟器")
         let surfaceJSON = textPart.flatMap { IosToolOutputJsonBridge.shared.metadataRawJson(part: $0, key: GenUINativeSurface.metadataKey) }
@@ -717,7 +727,8 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
             enabled: true,
             arbiter: arbiter
         )
-        XCTAssertTrue((secondParts.first as? UIMessagePart.Text)?.text.contains("already_handled") == true)
+        guard case .failed(let duplicateReason) = secondParts else { return XCTFail("Duplicate live card must not report success") }
+        XCTAssertTrue(duplicateReason.contains("already_handled"))
     }
     #endif
 

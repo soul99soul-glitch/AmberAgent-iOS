@@ -312,14 +312,13 @@ extension ChatToolRuntime {
                 guard let self else { return .failed("Chat runtime is unavailable.") }
                 let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
                 let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: messages)
-                let parts = IOSGenUIWave2Runtime.executeRenderNativeUITool(
+                return IOSGenUIWave2Runtime.executeRenderNativeUITool(
                     arguments: call.input,
                     toolCallID: call.toolCallId,
                     sourceMessageID: "",
                     setting: setting,
                     arbiter: arbiter
                 )
-                return .filledParts(parts)
             }
         }
         if availableToolNames.contains(GenUINativeSurface.renderLiveToolName) {
@@ -327,14 +326,13 @@ extension ChatToolRuntime {
                 guard let self else { return .failed("Chat runtime is unavailable.") }
                 let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
                 let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: messages)
-                let parts = IOSGenUIWave2Runtime.executeRenderLiveWidgetTool(
+                return IOSGenUIWave2Runtime.executeRenderLiveWidgetTool(
                     arguments: call.input,
                     toolCallID: call.toolCallId,
                     sourceMessageID: "",
                     setting: setting,
                     arbiter: arbiter
                 )
-                return .filledParts(parts)
             }
         }
         if availableToolNames.contains(IOSWeatherToolCatalog.toolName) {
@@ -850,14 +848,13 @@ extension ChatToolRuntime {
                     let sourceMsgID = currentMessages.last(where: { $0.role == MessageRole.assistant })?.id.toHexDashString() ?? ""
                     let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
                     let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: currentMessages)
-                    let parts = IOSGenUIWave2Runtime.executeRenderNativeUITool(
+                    return IOSGenUIWave2Runtime.executeRenderNativeUITool(
                         arguments: call.input,
                         toolCallID: call.toolCallId,
                         sourceMessageID: sourceMsgID,
                         setting: setting,
                         arbiter: arbiter
                     )
-                    return .filledParts(parts)
                 }
                 continue
             }
@@ -868,14 +865,13 @@ extension ChatToolRuntime {
                     let sourceMsgID = currentMessages.last(where: { $0.role == MessageRole.assistant })?.id.toHexDashString() ?? ""
                     let setting = self.sharedSettings.snapshot.agentRuntime.generativeUi
                     let arbiter = self.genUiTurnArbiter(for: runId, conversationId: conversationId, messages: currentMessages)
-                    let parts = IOSGenUIWave2Runtime.executeRenderLiveWidgetTool(
+                    return IOSGenUIWave2Runtime.executeRenderLiveWidgetTool(
                         arguments: call.input,
                         toolCallID: call.toolCallId,
                         sourceMessageID: sourceMsgID,
                         setting: setting,
                         arbiter: arbiter
                     )
-                    return .filledParts(parts)
                 }
                 continue
             }

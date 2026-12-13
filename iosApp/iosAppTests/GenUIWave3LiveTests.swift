@@ -317,7 +317,8 @@ final class GenUIWave3LiveTests: XCTestCase {
             arguments: args, toolCallID: "tc_off", sourceMessageID: "m1",
             setting: disabledSetting, arbiter: arbiter
         )
-        XCTAssertTrue((disabledOut.first as? UIMessagePart.Text)?.text.contains("\"disabled\"") == true)
+        guard case .failed(let disabledReason) = disabledOut else { return XCTFail("Disabled live tool must fail") }
+        XCTAssertTrue(disabledReason.contains("disabled"))
 
         let enabledSetting = GenerativeUiSetting(
             enabled: true, maxWidgetCodeChars: 12_000, maxWidgetHeightDp: 720,
@@ -325,11 +326,20 @@ final class GenUIWave3LiveTests: XCTestCase {
             slidesMagazineFontPack: "source-han-serif-sc-regular", slidesSwissFontPack: "source-han-sans-sc-regular",
             enableSemanticGeneration: true, enableToolDirectBinding: true, enableLiveWidgets: true
         )
+        let invalidOut = IOSGenUIWave2Runtime.executeRenderLiveWidgetTool(
+            arguments: args.replacingOccurrences(of: "const x=1;", with: "fetch('https://example.com');"),
+            toolCallID: "tc_invalid", sourceMessageID: "m1", setting: enabledSetting, arbiter: arbiter
+        )
+        guard case .failed(let invalidReason) = invalidOut else { return XCTFail("Network access must fail validation") }
+        XCTAssertTrue(invalidReason.contains("live_forbidden_"))
+        XCTAssertTrue(invalidReason.contains("html"))
+
         let liveOut = IOSGenUIWave2Runtime.executeRenderLiveWidgetTool(
             arguments: args, toolCallID: "tc_live", sourceMessageID: "m1",
             setting: enabledSetting, arbiter: arbiter
         )
-        let textPart = liveOut.first as? UIMessagePart.Text
+        guard case .filledParts(let parts) = liveOut else { return XCTFail("Valid offline widget must produce a card") }
+        let textPart = parts.first as? UIMessagePart.Text
         XCTAssertEqual(textPart?.text, "三维旋转分子模型")
         let surfaceJSON = textPart.flatMap { IOSGenUIWave2Runtime.textSurfaceJSON(in: $0) }
         let decoded = surfaceJSON.flatMap { GenUINativeSurface.decodeValidated(from: $0) }

@@ -585,12 +585,9 @@ enum DesktopGenUIWave2Runtime {
         sourceMessageID: String,
         enabled: Bool,
         arbiter: GenUiTurnArbiter?
-    ) -> [UIMessagePart] {
+    ) -> IOSAgentToolOutcome {
         guard enabled else {
-            return [UIMessagePart.Text(
-                text: #"{"ok":false,"status":"disabled","note":"Native UI generation is disabled in settings."}"#,
-                metadata: nil
-            )]
+            return .failed("disabled: Native UI generation is disabled in settings.")
         }
         let surfaceID = "mac_native_\(toolCallID)"
         if let arbiter {
@@ -600,13 +597,10 @@ enum DesktopGenUIWave2Runtime {
                 candidateSurfaceId: surfaceID
             )
             if decision.alreadyHandled {
-                return [UIMessagePart.Text(text: GenUiTurnArbiter.companion.ALREADY_HANDLED_TOOL_OUTPUT_JSON, metadata: nil)]
+                return .failed(GenUINativeBridgeClient.alreadyHandledReason)
             }
             if !decision.granted {
-                return [UIMessagePart.Text(
-                    text: #"{"ok":false,"status":"deferred","note":"Another primary surface is being adjudicated for this turn."}"#,
-                    metadata: nil
-                )]
+                return .failed("deferred: Another interactive card is being prepared for this turn.")
             }
         }
         let normalized = GenUINativeBridgeClient.normalizeRenderNativeTool(
@@ -617,7 +611,7 @@ enum DesktopGenUIWave2Runtime {
         )
         guard let surface = normalized.surface, let surfaceJSON = surface.toJSONString() else {
             arbiter?.releaseOrDegrade(sourceId: toolCallID)
-            return [UIMessagePart.Text(text: normalized.fallbackText, metadata: nil)]
+            return .failed(normalized.failureReason ?? "surface_serialization_failed: The card could not be saved.")
         }
         arbiter?.markShown(
             kind: .nativeUi,
@@ -629,7 +623,7 @@ enum DesktopGenUIWave2Runtime {
             part: UIMessagePart.Text(text: surface.fallback, metadata: nil),
             updates: [GenUINativeSurface.metadataKey: surfaceJSON]
         )
-        return [merged]
+        return .filledParts([merged])
     }
 
     static func executeRenderLiveWidgetTool(
@@ -639,12 +633,9 @@ enum DesktopGenUIWave2Runtime {
         enabled: Bool,
         arbiter: GenUiTurnArbiter?,
         maxLiveChars: Int = 12_000
-    ) -> [UIMessagePart] {
+    ) -> IOSAgentToolOutcome {
         guard enabled else {
-            return [UIMessagePart.Text(
-                text: #"{"ok":false,"status":"disabled","note":"Inline live widgets are disabled in settings."}"#,
-                metadata: nil
-            )]
+            return .failed("disabled: Inline live widgets are disabled in settings.")
         }
         let surfaceID = "mac_live_\(toolCallID)"
         if let arbiter {
@@ -654,13 +645,10 @@ enum DesktopGenUIWave2Runtime {
                 candidateSurfaceId: surfaceID
             )
             if decision.alreadyHandled {
-                return [UIMessagePart.Text(text: GenUiTurnArbiter.companion.ALREADY_HANDLED_TOOL_OUTPUT_JSON, metadata: nil)]
+                return .failed(GenUINativeBridgeClient.alreadyHandledReason)
             }
             if !decision.granted {
-                return [UIMessagePart.Text(
-                    text: #"{"ok":false,"status":"deferred","note":"Another primary surface is being adjudicated for this turn."}"#,
-                    metadata: nil
-                )]
+                return .failed("deferred: Another interactive card is being prepared for this turn.")
             }
         }
         let normalized = GenUINativeBridgeClient.normalizeRenderLiveTool(
@@ -672,7 +660,7 @@ enum DesktopGenUIWave2Runtime {
         )
         guard let surface = normalized.surface, let surfaceJSON = surface.toJSONString() else {
             arbiter?.releaseOrDegrade(sourceId: toolCallID)
-            return [UIMessagePart.Text(text: normalized.fallbackText, metadata: nil)]
+            return .failed(normalized.failureReason ?? "surface_serialization_failed: The card could not be saved.")
         }
         arbiter?.markShown(
             kind: .liveWidget,
@@ -684,7 +672,7 @@ enum DesktopGenUIWave2Runtime {
             part: UIMessagePart.Text(text: surface.fallback, metadata: nil),
             updates: [GenUINativeSurface.metadataKey: surfaceJSON]
         )
-        return [merged]
+        return .filledParts([merged])
     }
 
     static func attachDirectBoundSurfaceIfEligible(

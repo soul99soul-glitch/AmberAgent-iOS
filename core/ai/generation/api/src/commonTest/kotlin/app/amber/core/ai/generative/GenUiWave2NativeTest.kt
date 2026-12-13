@@ -21,6 +21,53 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class GenUiWave2NativeTest {
+    private fun dinnerCard(sliderBind: String, metricBind: String, extraData: String = ""): GenUiValidationOutcome {
+        val input = """
+            {
+              "fallback": "周末聚餐预算",
+              "nodes": [
+                {"id":"root","type":"Card","children":["people","price","sum"]},
+                {"id":"people","type":"Slider","bind":"$sliderBind","min":1,"max":20},
+                {"id":"price","type":"Slider","bind":"${if (sliderBind == "people") "price" else "/data/price"}","min":20,"max":500},
+                {"id":"sum","type":"Metric","bind":"$metricBind"}
+              ],
+              "data": {"people":4,"price":80$extraData},
+              "computed": {"total":{"fn":"mul","args":[{"ref":"/data/people"},{"ref":"/data/price"}]}}
+            }
+        """.trimIndent()
+        return GenUiStreamReducer.fromRenderNativeToolInput(input, surfaceId = "dinner")
+    }
+
+    @Test
+    fun dinnerCardBindingsResolveToTheSameSurface() {
+        val expected = assertNotNull(dinnerCard("/data/people", "/computed/total").snapshot)
+        assertEquals(expected, dinnerCard("/data/people", "/data/total").snapshot)
+        assertEquals(expected, dinnerCard("people", "total").snapshot)
+        val formulas = GenUiFormulaEngine.evaluate(expected.data, expected.computed)
+        assertEquals(320, formulas.values["total"]?.jsonPrimitive?.intOrNull)
+    }
+
+    @Test
+    fun invalidDinnerCardBindingsPreserveTheReasonAndField() {
+        val missing = dinnerCard("/data/people", "/data/missing")
+        assertNull(missing.snapshot)
+        assertEquals(listOf("missing_bound_reference"), missing.diagnostics.codes)
+        assertTrue(missing.diagnostics.detail.orEmpty().contains("nodes.sum.bind (\"/data/missing\")"))
+
+        val ambiguous = dinnerCard("/data/people", "total", extraData = ",\"total\":1")
+        assertNull(ambiguous.snapshot)
+        assertEquals(listOf("ambiguous_bound_reference"), ambiguous.diagnostics.codes)
+
+        for (binding in listOf("total", "/computed/total", "/data/people/other")) {
+            val illegalWrite = dinnerCard(binding, "/computed/total")
+            assertNull(illegalWrite.snapshot)
+            assertEquals(listOf("invalid_bind_path"), illegalWrite.diagnostics.codes)
+            val detail = illegalWrite.diagnostics.detail.orEmpty()
+            assertTrue(detail.contains(binding))
+            assertTrue(detail.contains("/data/<key>"))
+        }
+    }
+
     private val blueprintVectorLines = listOf(
         """{"v":2,"seq":0,"op":"open","mode":"native","fallback":"住两晚，每晚 420 元，另计交通餐饮 980 元。","initialHeight":260}""",
         """{"seq":1,"op":"patch","ops":[{"op":"add","path":"/nodes/root","value":{"type":"Card","children":["room","sum","send"]}},{"op":"add","path":"/data/room","value":420}]}""",

@@ -375,7 +375,11 @@ object GenUiValidator {
                 isSealed = isSealed,
                 codes = codes,
                 onFix = { fixCount++ },
-            ) ?: return degrade(fallback, codes.ifEmpty { listOf("invalid_node") }, byteCount, fixCount, mark.elapsedNow().inWholeMilliseconds)
+            ) ?: return degrade(
+                fallback, codes.ifEmpty { listOf("invalid_node") }, byteCount, fixCount,
+                mark.elapsedNow().inWholeMilliseconds,
+                bindingErrorDetail(codes.lastOrNull(), nodeId, rawNode, primitive.bindDirection),
+            )
             cleanedNodes[nodeId] = normalized
         }
 
@@ -544,8 +548,32 @@ object GenUiValidator {
             onFix()
         }
 
+        // Resolve shorthand only when the final data model identifies one allowed target.
+        var bind = (entries["bind"] as? JsonPrimitive)?.contentOrNull
+        if (isSealed && bind != null && primitive.bindDirection != GenUiBindDirection.NONE) {
+            val key = bind.removePrefix("/data/")
+            if (GenUiNativeContract.isValidIdentifier(key)) {
+                val bare = bind == key
+                val inData = key in data
+                val inComputed = key in computed
+                if (bare && inData && inComputed) {
+                    codes.add("ambiguous_bound_reference")
+                    return null
+                }
+                val normalized = when {
+                    bare && inData -> "/data/$key"
+                    !inData && inComputed && primitive.bindDirection == GenUiBindDirection.READ_ONLY -> "/computed/$key"
+                    else -> bind
+                }
+                if (normalized != bind) {
+                    entries["bind"] = JsonPrimitive(normalized)
+                    bind = normalized
+                    onFix()
+                }
+            }
+        }
+
         // Validate bind path if present
-        val bind = (entries["bind"] as? JsonPrimitive)?.contentOrNull
         if (bind != null) {
             val validBind = when (primitive.bindDirection) {
                 GenUiBindDirection.NONE -> false
@@ -806,6 +834,29 @@ object GenUiValidator {
         return !rest.contains('/') && GenUiNativeContract.isValidIdentifier(rest)
     }
 
+    private fun bindingErrorDetail(
+        code: String?,
+        nodeId: String,
+        node: JsonObject,
+        direction: GenUiBindDirection,
+    ): String? {
+        val explanation = when (code) {
+            "ambiguous_bound_reference" -> "The key exists in both data and computed. Use an explicit binding."
+            "missing_bound_reference" -> "The binding does not resolve to a declared key."
+            "invalid_bind_path" -> "The binding path is invalid."
+            "missing_required_bind" -> "The node needs a binding."
+            else -> return null
+        }
+        val path = (node["bind"] as? JsonPrimitive)?.contentOrNull?.take(96)
+        val target = if (path == null) "nodes.$nodeId.bind" else "nodes.$nodeId.bind (\"$path\")"
+        val hint = when (direction) {
+            GenUiBindDirection.READ_WRITE -> "Use /data/<key> for an editable field."
+            GenUiBindDirection.READ_ONLY -> "Use /data/<key> for a value or /computed/<key> for a formula result."
+            GenUiBindDirection.NONE -> "Remove bind from this node."
+        }
+        return "$target: $explanation $hint"
+    }
+
     private fun validateLiveSnapshot(
         snapshot: GenUiSurfaceSnapshot,
         fallback: String,
@@ -926,6 +977,7 @@ object GenUiValidator {
         byteCount: Int,
         fixCount: Int,
         elapsedMs: Long,
+        detail: String? = null,
     ): GenUiValidationOutcome = GenUiValidationOutcome(
         snapshot = null,
         fallbackText = fallback,
@@ -936,6 +988,7 @@ object GenUiValidator {
             byteCount = byteCount,
             fixCount = fixCount,
             elapsedMs = elapsedMs,
+            detail = detail,
         ),
     )
 }
