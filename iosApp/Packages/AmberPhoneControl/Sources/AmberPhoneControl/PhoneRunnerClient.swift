@@ -82,6 +82,7 @@ public actor PhoneRunnerClient {
     private var snapshot: Snapshot?
     private var lastTreeDurationMsByBundle: [String: Double] = [:]
     private var justLaunchedBundleID: String?
+    private var shouldCollapseIsland: (@MainActor @Sendable (String) -> Bool)?
     private var lastSettledChangedObservation: (id: String, capturedAt: ContinuousClock.Instant)?
 
     /// The same observation whose references are currently valid. Reading it performs no I/O.
@@ -110,9 +111,26 @@ public actor PhoneRunnerClient {
     /// The run owner separately stops the on-device launcher to release its test session.
     public func stop() {
         stopped = true
+        shouldCollapseIsland = nil
         snapshot = nil
         justLaunchedBundleID = nil
         lastSettledChangedObservation = nil
+    }
+
+    /// The run owner opts in at startup. Check its live state after settling, before either
+    /// capture lane starts, so the screenshot and tree describe the same screen.
+    public func prepareIslandCollapse(when eligible: @escaping @MainActor @Sendable (String) -> Bool) {
+        shouldCollapseIsland = eligible
+    }
+
+    private func collapseIslandIfNeeded(over app: ActiveApp) async throws {
+        guard let shouldCollapseIsland, !outcomeUnknown, await shouldCollapseIsland(app.bundleID) else { return }
+        try checkCanContinue()
+        self.shouldCollapseIsland = nil
+        // A timeout or an older runner must never fail the observation or replay a gesture.
+        _ = try? await http.request(method: "POST", path: "/amber/collapse-island",
+                                    body: .object(["pid": .number(Double(app.pid))]), timeoutInterval: 2)
+        try checkCanContinue()
     }
 
     /// Revokes this client's work and asks its authenticated runner to end testServe.
@@ -245,6 +263,7 @@ public actor PhoneRunnerClient {
             stability = nil
         }
 
+        try await collapseIslandIfNeeded(over: before)
         let effectiveMaxNodes = PhoneControlPerformancePolicy.effectiveMaxNodes(
             requested: maxNodes,
             bundleID: before.bundleID,
@@ -318,6 +337,7 @@ public actor PhoneRunnerClient {
             stability = nil
         }
 
+        try await collapseIslandIfNeeded(over: before)
         let effectiveMaxNodes = PhoneControlPerformancePolicy.effectiveMaxNodes(
             requested: maxNodes,
             bundleID: before.bundleID,

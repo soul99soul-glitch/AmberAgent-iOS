@@ -1,9 +1,60 @@
 import XCTest
 import UIKit
+import SwiftUI
 @preconcurrency import Shared
 @testable import iosApp
 
 final class IOSChatBackgroundStaleSweepTests: XCTestCase {
+    private struct StartupProbe: View {
+        @Environment(\.scenePhase) private var scenePhase
+        @State private var didCompleteStartupRecovery = false
+        let start: () -> Void
+        let active: () -> Void
+        let recovery: AsyncStream<Void>
+        let sweep: () -> Void
+        let finished: () -> Void
+
+        var body: some View {
+            Color.clear
+                .modifier(StartupBackgroundJobSweep(recoveryComplete: didCompleteStartupRecovery, finalize: sweep))
+                .task {
+                    start()
+                    for await _ in recovery { break }
+                    didCompleteStartupRecovery = true
+                    finished()
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { active() }
+                }
+        }
+    }
+
+    @MainActor
+    func testStartupSweepWhenSceneActivatesBeforeRecoveryCompletes() async throws {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        defer { continuation.finish() }
+        var started = false, active = false, finished = false
+        var sweeps = 0
+        let probe = StartupProbe(start: { started = true }, active: { active = true },
+                                 recovery: stream, sweep: { sweeps += 1 }, finished: { finished = true })
+        let host = UIHostingController(rootView: probe.environment(\.scenePhase, .inactive))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        for _ in 0..<100 where !started { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(started)
+        host.rootView = probe.environment(\.scenePhase, .active)
+        for _ in 0..<100 where !active { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(active)
+        XCTAssertEqual(sweeps, 0)
+        continuation.yield()
+        for _ in 0..<100 where !finished || sweeps == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(sweeps, 1)
+    }
+
     private let taskMapKey = "\(Bundle.main.bundleIdentifier ?? "app.amber.ios").chat.backgroundTaskMap"
     private var originalTaskMap: Any?
 

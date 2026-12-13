@@ -50,17 +50,6 @@ extension RunnerTests {
       }
     }
 
-    // Collapse only before observations: actions must run against the screen they were planned
-    // from. An app switch is what expands the island, so it re-arms the throttle.
-    if method == "GET",
-       match(parts, "screenshot") != nil || match(parts, "source") != nil || match(parts, "wda/settle") != nil {
-      collapseExpandedIslandIfNeeded()
-    } else if method == "POST",
-              match(parts, "wda/apps/launch") != nil || match(parts, "wda/apps/activate") != nil
-                || match(parts, "wda/homescreen") != nil || match(parts, "url") != nil {
-      lastIslandCheck = .distantPast
-    }
-
     switch method {
     case "GET":
       if match(parts, "status") != nil { return .value(statusValue(), sessionId: Self.sessionID) }
@@ -205,50 +194,32 @@ extension RunnerTests {
     return UINode(raw: root, parent: nil, pid: target.pid)
   }
 
-  /// Collapses Amber's expanded Dynamic Island before a request that reads the screen.
-  /// One SpringBoard read per `islandCheckInterval`; a failed read or swipe never fails the request.
-  func collapseExpandedIslandIfNeeded(now: Date = Date()) {
-    guard now.timeIntervalSince(lastIslandCheck) >= Self.islandCheckInterval else { return }
-    lastIslandCheck = now
-    timed("Island") { collapseExpandedIsland() }
-  }
-
-  private func collapseExpandedIsland() {
-    guard let springBoard = IPURBridge.systemApplicationElement() else { return }
+  /// Explicit, authenticated request before the client's first scoped observation.
+  /// Never synthesize a touch as a side effect of GET or an unrelated action.
+  func collapseExpandedIsland(foregroundPID: Int32) -> Bool {
+    guard let springBoard = IPURBridge.systemApplicationElement() else { return false }
     let pid = IPURBridge.pid(forAXElement: springBoard)
-    guard pid > 0 else { return }
-    // One hit test under the expanded pill (y 12...103 on hardware) gates the SpringBoard tree
-    // read, which cost ~0.85 s per observation when it ran unconditionally.
     let screen = windowSizePoints()
-    guard screen.width > 0,
+    guard pid > 0, screen.width > 0, screen.height > screen.width,
           let probe = IPURBridge.accessibilityElement(at: CGPoint(x: screen.width / 2, y: 57)),
-          IPURBridge.pid(forAXElement: probe) == pid else { return }
+          IPURBridge.pid(forAXElement: probe) == pid else { return false }
     let tree = IPURBridge.wdaTree(
       forAXElement: springBoard, maxDepth: Self.defaultMaxDepth, maxNodes: Self.defaultMaxNodes,
       extensionCallLimit: 0, rememberKey: nil, includeElements: false)
-    guard let root = tree[IPURTreeRootKey] as? [String: Any] else { return }
-    let title = wdaSettings["amberIslandTitle"] as? String ?? ExpandedIsland.defaultTitle
-    guard let swipe = ExpandedIsland.collapseSwipe(
-      springBoard: UINode(raw: root, parent: nil, pid: pid), title: title, screen: windowSizePoints())
-    else { return }
-    if let error = IPURBridge.synthesizeDrag(from: swipe.from, to: swipe.to, duration: 0.15, pid: 0) {
-      NSLog("ipu-runner: island collapse swipe failed: %@", error)
-      return
-    }
-    NSLog("ipu-runner: collapsed expanded island")
-    Thread.sleep(forTimeInterval: 0.35)  // let the collapse animation clear the top of the screen
-  }
+    guard let root = tree[IPURTreeRootKey] as? [String: Any],
+          let swipe = ExpandedIsland.collapseSwipe(
+            springBoard: UINode(raw: root, parent: nil, pid: pid),
+            title: ExpandedIsland.defaultTitle, screen: screen) else { return false }
 
-  static let islandCheckInterval: TimeInterval = 2
-
-  /// Before a touch in the top band: an expanded island that re-expanded after the last
-  /// observation swallows it (hardware, 小米办公: the settings page's back button at y≈84 sat
-  /// under the pill, so every back tap and edge swipe there did nothing). One hit test decides.
-  func clearIsland(over point: CGPoint) {
-    guard point.y < 120, let springBoard = IPURBridge.systemApplicationElement(),
-          let hit = IPURBridge.accessibilityElement(at: point),
-          IPURBridge.pid(forAXElement: hit) == IPURBridge.pid(forAXElement: springBoard) else { return }
-    timed("Island") { collapseExpandedIsland() }
+    // The card can disappear while AX is building the tree. Recheck its actual drag origin.
+    IPURBridge.invalidateRequestCache()
+    guard foreground().pid == foregroundPID, windowSizePoints() == screen,
+          let hit = IPURBridge.accessibilityElement(at: swipe.from),
+          IPURBridge.pid(forAXElement: hit) == pid, claimIslandSwipe() else { return false }
+    guard IPURBridge.synthesizeDrag(from: swipe.from, to: swipe.to, duration: 0.15, pid: pid) == nil
+    else { return false }
+    Thread.sleep(forTimeInterval: 0.35)  // Let the island settle before the next screenshot.
+    return true
   }
 
   /// SpringBoard's tree when SpringBoard is active but not the chosen foreground app (a banner,
@@ -451,7 +422,6 @@ extension RunnerTests {
 
   /// Taps a point through synthesis, falling back to XCUICoordinate.
   func tapPoint(_ point: CGPoint) throws {
-    clearIsland(over: point)
     let screen = windowSizePoints()
     guard screen.width <= 0 || TapBounds.onScreen(point, screen) else {
       throw RunnerError.invalidArgument(
@@ -899,12 +869,6 @@ extension RunnerTests {
       switch source["type"] as? String {
       case "pointer":
         let sourcePaths = try W3CActions.pointerPaths(actions) { try self.freshNode($0).center }
-        for path in sourcePaths {
-          if let first = path.first, let x = first["x"] as? Double,
-             let y = first["y"] as? Double {
-            clearIsland(over: CGPoint(x: x, y: y))
-          }
-        }
         paths += sourcePaths
       case "key":
         for action in actions where action["type"] as? String == "keyDown" {
@@ -949,8 +913,10 @@ extension RunnerTests {
     let button: XCUIDevice.Button
     switch name {
     case "home": button = .home
+    #if !targetEnvironment(simulator)
     case "volumeup": button = .volumeUp
     case "volumedown": button = .volumeDown
+    #endif
     default: throw RunnerError.invalidArgument("unsupported button '\(name)'; use home, volumeUp or volumeDown")
     }
     defer { IPURBridge.invalidateRequestCache() }

@@ -8,6 +8,26 @@ import XCTest
 /// Phone reasoning and background progress ownership.
 @MainActor
 final class IOSChatKernelRunHostPhoneProgressTests: IOSChatKernelRunHostTestCase {
+    func testLeavingAmberWhilePhoneRequestIsQueuedKeepsOriginalRunAndRequest() async throws {
+        let (host, harness, provider, controller, defaults, suite) = try await startPhoneProgressRun()
+        defer { host.cancel(); defaults.removePersistentDomain(forName: suite) }
+        let started = await waitForCondition { provider.callCount == 1 }
+        XCTAssertTrue(started)
+        let runID = try XCTUnwrap(host.currentRunId)
+        XCTAssertEqual(harness.keepAlive.executionAssertion(for: runID), .submitted)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        host.backgroundStartOverrideForTesting = { _, _ in
+            XCTFail("A transfer would cancel the queued phone request before adoption")
+            return true
+        }
+        XCTAssertFalse(host.handoffCurrentGenerationToBackground(conversationStore: store, honorKeepAliveLease: true))
+        XCTAssertEqual(host.currentRunId, runID)
+        XCTAssertEqual(controller.ownerRunID, runID)
+        XCTAssertEqual(harness.keepAlive.executionAssertion(for: runID), .submitted)
+    }
+
     func testCompletedPhoneReadAndCollectionReturnToAmberAndRouteOriginalConversation() async throws {
         for toolName in ["phone_observe", "phone_collect_list"] {
             let fixture = try HostPhoneReturnFixture(testCase: self)
@@ -205,6 +225,7 @@ final class IOSChatKernelRunHostPhoneProgressTests: IOSChatKernelRunHostTestCase
         XCTAssertTrue(resumed)
         XCTAssertTrue(harness.log.snapshot().contains(.toolCallFinished(tool: "search_web", outcome: "completed")))
         let progress = try XCTUnwrap(iosChatBackgroundLeaseProgress(harness.keepAlive, runID: runID))
+        XCTAssertEqual(harness.keepAlive.executionAssertion(for: runID), .submitted)
         XCTAssertEqual(progress.total, -1)
         XCTAssertGreaterThan(progress.completed, 0,
                              "The approved tool completed real work even while the next model has emitted no chunk")

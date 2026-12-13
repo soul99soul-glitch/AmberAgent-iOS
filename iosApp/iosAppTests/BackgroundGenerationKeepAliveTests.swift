@@ -342,8 +342,9 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
         XCTAssertTrue(spy.submittedRequests.isEmpty)
         XCTAssertTrue(keepAlive.holdsLease("run-1"))
 
-        // Allow the deferred resubmit to run.
-        try? await Task.sleep(nanoseconds: 80_000_000)
+        let retryFinished = expectation(description: "The scheduled resubmission finishes")
+        spy.onSubmitAttemptFinished = { retryFinished.fulfill() }
+        await fulfillment(of: [retryFinished], timeout: 5)
 
         XCTAssertEqual(spy.events, ["begin", "submit-fail", "submit"])
         XCTAssertEqual(spy.submittedRequests.count, 1)
@@ -526,6 +527,21 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
 
         // 已提交但尚未接管的请求也要撤；否则系统可能在业务早已结束后才调度到。
         XCTAssertEqual(spy.cancelledIdentifiers, [keepAlive.identifier(for: "run-1")])
+    }
+
+    func testQueuedPhoneRequestRetainsOnlyItsLiveUIKitWindowUntilAdoption() {
+        let spy = SystemSpy()
+        let keepAlive = spy.makeKeepAlive()
+        keepAlive.begin("phone", title: "Amber", subtitle: "", submitSystemTask: false, allowsAudioLeg: true)
+        keepAlive.enableLivenessHeartbeat("phone")
+        keepAlive.promoteSystemTaskIfNeeded("phone")
+        XCTAssertEqual(keepAlive.executionAssertion(for: "phone"), .submitted)
+        XCTAssertTrue(keepAlive.hasValidExecutionAssertion, "Returning during launch must not interrupt phone control")
+
+        spy.expirationHandlers.first?()
+        XCTAssertFalse(keepAlive.hasValidExecutionAssertion, "A queued request alone cannot protect the run")
+        XCTAssertTrue(spy.cancelledIdentifiers.isEmpty)
+        keepAlive.end("phone")
     }
 
     func testUITaskExpirationKeepsQueuedRequestForSystemAdoption() {

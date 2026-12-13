@@ -43,8 +43,15 @@ final class RunnerTests: XCTestCase {
   /// Where a request's time went, by part (ms and call count), sent back as X-IPU-<Part>-Ms and
   /// X-IPU-<Part>-Calls. Reset per request.
   var requestTiming: [String: (ms: Double, calls: Int)] = [:]
-  /// Last SpringBoard read for an expanded Dynamic Island (see `collapseExpandedIslandIfNeeded`).
-  var lastIslandCheck = Date.distantPast
+  // One serving XCTest per authenticated phone session. Shutdown arrives on the transport queue.
+  private var islandSwipeAvailable = true
+
+  func claimIslandSwipe() -> Bool {
+    busyLock.withLock {
+      defer { islandSwipeAvailable = false }
+      return islandSwipeAvailable
+    }
+  }
 
   /// Times `body` as part `name` of the current request.
   func timed<T>(_ name: String, _ body: () throws -> T) rethrows -> T {
@@ -157,6 +164,10 @@ final class RunnerTests: XCTestCase {
 
   /// Answered on the transport queue: liveness must not wait behind a slow command on main.
   func inlineResponse(_ request: HTTPRequest) -> HTTPResponse? {
+    if request.method == "POST", request.path == "/shutdown" {
+      // Disarm even while the main queue is reading SpringBoard.
+      _ = claimIslandSwipe()
+    }
     // A keep-awake renewal only moves a deadline; it must not wait behind a slow tree read.
     if request.path == "/wda/keepawake"
       || (request.path.hasPrefix("/session/") && request.path.hasSuffix("/wda/keepawake")) {
@@ -311,6 +322,11 @@ final class RunnerTests: XCTestCase {
     case ("GET", "/alert"): return try alert()
     case ("POST", "/alert"): return try alertTap(request)
     case ("GET", "/window/size"): return windowSize()
+    case ("POST", "/amber/collapse-island"):
+      guard let pid = try request.jsonObject()["pid"] as? Int32, pid > 0 else {
+        throw RunnerError.invalidArgument("Expected the foreground process ID")
+      }
+      return .value(timed("Island") { collapseExpandedIsland(foregroundPID: pid) })
     case ("POST", "/shutdown"):
       DispatchQueue.main.async { [weak self] in self?.serveExpectation?.fulfill() }
       return .value(["shutdown": true])
@@ -614,7 +630,6 @@ final class RunnerTests: XCTestCase {
   func tap(_ request: HTTPRequest) throws -> HTTPResponse {
     let body = try request.jsonObject()
     let point = CGPoint(x: try requiredNumber(body, "x"), y: try requiredNumber(body, "y"))
-    clearIsland(over: point)
     return try gesture("tap", synthesized: { IPURBridge.synthesizeTap(at: point, pid: 0) }) { app in
       coordinate(app, point).tap()
     }
@@ -625,7 +640,6 @@ final class RunnerTests: XCTestCase {
     let start = CGPoint(x: try requiredNumber(body, "x1"), y: try requiredNumber(body, "y1"))
     let end = CGPoint(x: try requiredNumber(body, "x2"), y: try requiredNumber(body, "y2"))
     let duration = max(0.05, (number(body, "duration_ms") ?? 300) / 1000)
-    clearIsland(over: start)
     return try gesture("swipe", synthesized: {
       IPURBridge.synthesizeDrag(from: start, to: end, duration: duration, pid: 0)
     }) { app in
@@ -637,7 +651,6 @@ final class RunnerTests: XCTestCase {
     let body = try request.jsonObject()
     let point = CGPoint(x: try requiredNumber(body, "x"), y: try requiredNumber(body, "y"))
     let duration = max(0.05, (number(body, "duration_ms") ?? 1000) / 1000)
-    clearIsland(over: point)
     return try gesture("longpress", synthesized: {
       IPURBridge.synthesizeLongPress(at: point, duration: duration, pid: 0)
     }) { app in

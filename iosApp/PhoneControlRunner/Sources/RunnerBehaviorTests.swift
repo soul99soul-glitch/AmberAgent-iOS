@@ -41,6 +41,19 @@ final class RunnerBehaviorTests: XCTestCase {
     }
   }
 
+  func testIslandSwipeIsConsumedBeforeSynthesisAndDisarmedByShutdown() throws {
+    let runner = RunnerTests()
+    XCTAssertTrue(runner.claimIslandSwipe())
+    XCTAssertFalse(runner.claimIslandSwipe())
+
+    let stopping = RunnerTests()
+    let shutdown = HTTPRequest(method: "POST", path: "/shutdown", query: [:], headers: [:], body: Data())
+    XCTAssertNil(stopping.inlineResponse(shutdown))
+    XCTAssertFalse(stopping.claimIslandSwipe())
+    let missingTarget = HTTPRequest(method: "POST", path: "/amber/collapse-island", query: [:], headers: [:], body: Data())
+    XCTAssertThrowsError(try stopping.route(missingTarget))
+  }
+
   func testExpandedIslandCollapseMatchesOnlyTheFullWidthTopPill() throws {
     func node(_ type: String, _ label: String?, x: Int, y: Int, width: Int, height: Int,
               _ children: [[String: Any]] = []) -> [String: Any] {
@@ -72,6 +85,16 @@ final class RunnerBehaviorTests: XCTestCase {
     XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: iconLabel, title: "Amber", screen: screen))
     let otherApp = springBoard([node("XCUIElementTypeOther", "音乐", x: 12, y: 12, width: 378, height: 91)])
     XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: otherApp, title: "Amber", screen: screen))
+    for label in ["Amber Music", "Amberly"] {
+      let similar = springBoard([node("XCUIElementTypeOther", label, x: 12, y: 12, width: 378, height: 91)])
+      XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: similar, title: "Amber", screen: screen))
+    }
+    let coveredCenter = springBoard([node("XCUIElementTypeOther", "Amber", x: 12, y: 12, width: 378, height: 91, [
+      node("XCUIElementTypeButton", "取消", x: 178, y: 35, width: 46, height: 46),
+    ])])
+    XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: coveredCenter, title: "Amber", screen: screen))
+    let offscreen = springBoard([node("XCUIElementTypeOther", "Amber", x: 12, y: -45, width: 378, height: 91)])
+    XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: offscreen, title: "Amber", screen: screen))
   }
 
   private func axNode(_ type: String, _ label: String?, _ rect: [Int], _ children: [[String: Any]] = []) -> [String: Any] {

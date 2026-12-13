@@ -292,9 +292,10 @@ final class ChatKernelRunHost {
         let tracker = IOSMemoryCitationTracker(enforceCitationAllowlist: true)
         citationTracker = tracker
 
+        let phoneControlClaimed = phoneControl.ownerRunID == runId
         progressPresentation = ChatRunProgressPresentation(
             runId: runId, startedAt: startedAt, displayBaseline: displayBaseline,
-            reportsPhoneWorkProgress: false,
+            reportsPhoneWorkProgress: phoneControlClaimed,
             initialMessages: uploadMessages,
             backgroundExecution: backgroundExecution,
             liveActivityController: dependencies.liveActivityController,
@@ -314,16 +315,11 @@ final class ChatKernelRunHost {
             IOSPhoneControlToolCatalog.isPhoneTool(name: $0.name)
         }
         phoneControlClaimEligible = phoneControlUserInitiated && hasPhoneDeclarations
-        let phoneControlClaimed = phoneControl.ownerRunID == runId
         didAttemptPhoneControlClaim = phoneControlClaimed
-        if phoneControlClaimed {
-            backgroundExecution.enableLivenessHeartbeat(runId)
-        }
         // Preserve the user's raw choice before AUTO is resolved to a model default.
         // Actual phone activity is checked by the engine at each request boundary.
         phoneAutomaticReasoning = (phoneControlClaimEligible || phoneControlClaimed)
             && runSettings?.getCurrentAssistant().reasoningLevel == .auto_
-        progressPresentation?.activatePhoneProgress(phoneControlClaimed)
         // Phone loops switch to total=-1 upon lazy claim; ordinary turns keep the 4-stage bar.
         backgroundExecution.updateProgress(
             runId,
@@ -645,19 +641,7 @@ final class ChatKernelRunHost {
             detail: "run=\(runId.prefix(8)) claimed=\(claimed)"
         )
         guard claimed else { return false }
-        progressPresentation?.activatePhoneProgress(true)
-        if keepaliveHeld {
-            // Screenshots, actions and model thinking can each exceed the system's ~30s
-            // progress cadence; without a heartbeat the continued-processing task is
-            // marked stalled and reclaimed as soon as the app is backgrounded.
-            backgroundExecution.enableLivenessHeartbeat(runId)
-            backgroundExecution.updateProgress(
-                runId,
-                completed: 0,
-                total: -1,
-                subtitle: IOSAppLocalization.string("正在操作手机", defaultValue: "正在操作手机")
-            )
-        }
+        progressPresentation?.activatePhoneProgress()
         return true
     }
 
@@ -867,14 +851,9 @@ final class ChatKernelRunHost {
             return false
         }
         if detachDurableResponse(runId: runId) { return true }
-        if honorKeepAliveLease {
-            switch backgroundExecution.executionAssertion(for: runId) {
-            case .uiOnly, .adopted, .audio, .location:
-                pendingBackgroundConversationStore = conversationStore
-                return false
-            case .none, .submitted:
-                break
-            }
+        if honorKeepAliveLease && backgroundExecution.hasValidExecutionAssertion(for: runId) {
+            pendingBackgroundConversationStore = conversationStore
+            return false
         }
         guard canHandoffActiveTool,
               let handoff = ChatRunBackgroundHandoffBuilder.displaySnapshot(

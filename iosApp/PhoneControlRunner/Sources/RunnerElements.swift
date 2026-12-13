@@ -443,10 +443,11 @@ enum ExpandedIsland {
   /// The title node must sit inside a full-width pill hugging the top of the screen: the compact
   /// island, a notification banner and home-screen icons (or their labels) never qualify.
   static func collapseSwipe(springBoard: UINode, title: String, screen: CGSize) -> (from: CGPoint, to: CGPoint)? {
-    guard screen.width > 0, !title.isEmpty else { return nil }
+    guard screen.width > 0, screen.height > screen.width, !title.isEmpty else { return nil }
     let band = min(160, screen.height * 0.2)
-    for node in springBoard.descendants()
-    where (node.label?.hasPrefix(title) ?? false) || node.identifier == title {
+    for node in springBoard.descendants() {
+      let labelTitle = node.label.map { String($0.prefix { !",，\n".contains($0) }) }
+      guard labelTitle == title || node.identifier == title else { continue }
       var pill: UINode?
       var current: UINode? = node
       while let candidate = current, candidate.type != "XCUIElementTypeIcon" {
@@ -454,15 +455,19 @@ enum ExpandedIsland {
         current = candidate.parent
       }
       // Reached an icon (or its label inside one): not an island.
-      guard current == nil, let pill else { continue }
-      let x = screen.width / 2
-      return (CGPoint(x: x, y: max(pill.rect.midY, 30)), CGPoint(x: x, y: 4))
+      guard current == nil, let pill, pill.rect.contains(node.center) else { continue }
+      let start = CGPoint(x: screen.width / 2, y: pill.rect.midY)
+      guard !pill.descendants().contains(where: {
+        ($0.type == "XCUIElementTypeButton" || $0.type == "XCUIElementTypeIcon") && $0.rect.contains(start)
+      }) else { return nil }
+      return (start, CGPoint(x: start.x, y: 4))
     }
     return nil
   }
 
   private static func isExpandedPill(_ rect: CGRect, screen: CGSize, band: CGFloat) -> Bool {
-    rect.width >= screen.width * 0.8 && rect.width < screen.width && rect.minY < 30
+    rect.minX >= 0 && rect.maxX <= screen.width && rect.minY >= 0 && rect.minY < 30
+      && rect.width >= screen.width * 0.8 && rect.width < screen.width
       && rect.height >= 60 && rect.maxY <= band
   }
 }

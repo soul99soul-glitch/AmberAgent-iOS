@@ -3,6 +3,23 @@ import os
 import SwiftUI
 import UIKit
 
+/// A launch task can capture an inactive scene even when recovery finishes in the foreground.
+/// Observe both transitions and leave headless launches to the background handler.
+struct StartupBackgroundJobSweep: ViewModifier {
+    let recoveryComplete: Bool
+    let finalize: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var didFinalize = false
+
+    func body(content: Content) -> some View {
+        content.onChange(of: recoveryComplete && scenePhase == .active, initial: true) { _, ready in
+            guard ready, !didFinalize else { return }
+            didFinalize = true
+            finalize()
+        }
+    }
+}
+
 @MainActor
 struct AppShell: View {
     private static let coldStartSignposter = OSSignposter(
@@ -36,7 +53,6 @@ struct AppShell: View {
     @State private var didBootstrapConversations = false
     @State private var didRunStartupRecovery = false
     @State private var didCompleteStartupRecovery = false
-    @State private var didFinalizeStaleBackgroundJobs = false
     @State private var staleBackgroundOutcomeUnknownRunIds = Set<String>()
     @State private var inlineCrossDeviceApprovalRequestIDs: Set<String> = []
     @State private var lastMemoryMaintenanceResumeAt: Date?
@@ -810,6 +826,11 @@ struct AppShell: View {
                 inBackground: scenePhase == .background, isScheduledWake: event.isScheduledWake
             )
         }
+        .modifier(StartupBackgroundJobSweep(recoveryComplete: didCompleteStartupRecovery) {
+            IOSChatBackgroundGenerationCoordinator.shared.finalizeStalePersistedJobsIfNeeded(
+                preservingOutcomeUnknownRunIds: staleBackgroundOutcomeUnknownRunIds
+            )
+        })
         .task { await prepareRuntime() }
         .onOpenURL { url in
             enqueueAppURL(url)
@@ -918,7 +939,6 @@ struct AppShell: View {
             }
             await IOSMemoryPersistence.shared.awaitHydrationIfNeeded()
             didCompleteStartupRecovery = true
-            finalizeStaleBackgroundJobsIfNeeded()
         } else {
             await conversationStore.bootstrap()
             didBootstrapConversations = true
@@ -1155,7 +1175,6 @@ struct AppShell: View {
             )
             IOSChatBackgroundGenerationCoordinator.shared.resumeDetachedResponsesIfNeeded()
             IOSChatBackgroundGenerationCoordinator.shared.resumeRecoverableJobsIfNeeded()
-            finalizeStaleBackgroundJobsIfNeeded()
             Task {
                 await MacGatewayStore.shared.resumePendingRoundtripsIfNeeded()
                 await MacGatewayStore.shared.macSlot?.resumePendingRoundtripsIfNeeded()
@@ -1166,17 +1185,6 @@ struct AppShell: View {
         @unknown default:
             break
         }
-    }
-
-    /// App Switcher 强制关闭不会触发 continued-processing 的到期回调。
-    /// 只在本进程首次进入前台时扫一次；系统为真实后台任务唤起 App 时
-    /// scene 仍在 background，不会被这里误判成 stale。
-    private func finalizeStaleBackgroundJobsIfNeeded() {
-        guard scenePhase == .active, didCompleteStartupRecovery, !didFinalizeStaleBackgroundJobs else { return }
-        didFinalizeStaleBackgroundJobs = true
-        IOSChatBackgroundGenerationCoordinator.shared.finalizeStalePersistedJobsIfNeeded(
-            preservingOutcomeUnknownRunIds: staleBackgroundOutcomeUnknownRunIds
-        )
     }
 
     private func enqueueAppURL(_ url: URL) {

@@ -10,6 +10,57 @@ import XCTest
 
 @MainActor
 final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
+    private final class AdoptedTask: BackgroundContinuedProcessingTasking {
+        let progress = Progress(totalUnitCount: 100)
+        var expirationHandler: (() -> Void)?
+        func updateTitle(_ title: String, subtitle: String) {}
+        func setTaskCompleted(success: Bool) {}
+    }
+
+    func testIslandCollapseOnlyOnceAfterAdoptionBeforeObservationAndFailureIsNonfatal() async throws {
+        let harness = try await Harness()
+        defer { harness.dispose() }
+        let keepAlive = BackgroundGenerationKeepAlive.shared
+        keepAlive.begin(harness.runID, title: "Amber", subtitle: "", submitSystemTask: false)
+        defer { keepAlive.end(harness.runID) }
+        _ = await harness.executor.execute(name: "phone_observe", arguments: "{}", isUserInitiated: true)
+        XCTAssertTrue(harness.http.mutationPaths.isEmpty)
+
+        let adoption = Task { @MainActor in await keepAlive.adoptTask(AdoptedTask(), leaseId: harness.runID) }
+        for _ in 0..<100 where keepAlive.executionAssertion(for: harness.runID) != .adopted { await Task.yield() }
+        XCTAssertEqual(keepAlive.executionAssertion(for: harness.runID), .adopted)
+        let result = await harness.executor.execute(
+            name: "phone_act", arguments: launchArguments, isUserInitiated: true
+        )
+        guard case .filledParts = result else {
+            return XCTFail("The optional swipe must not fail the launch: \(harness.http.paths), \(result)")
+        }
+        _ = await harness.executor.execute(name: "phone_observe", arguments: "{}", isUserInitiated: true)
+        XCTAssertEqual(harness.http.mutationPaths, ["/wda/apps/activate", "/amber/collapse-island"])
+        let index = try XCTUnwrap(harness.http.paths.firstIndex(of: "/amber/collapse-island"))
+        XCTAssertEqual(harness.http.paths[index - 1], "/wda/settle")
+        XCTAssertEqual(harness.http.paths[index + 1], "/source")
+        await harness.controller.stop(runID: harness.runID)
+        keepAlive.end(harness.runID)
+        await adoption.value
+    }
+
+    func testIslandRequestPrecedesBothCaptureLanesAndCannotRunAfterStop() async throws {
+        let harness = try await Harness(screenshotPNG: makeTextScreenshot())
+        defer { harness.dispose() }
+        _ = try await harness.controller.start(runID: harness.runID)
+        let runner = try harness.controller.runner(runID: harness.runID)
+        await runner.prepareIslandCollapse { $0 == "app.test" }
+        _ = try await runner.observeWithScreenshot()
+        let paths = harness.http.paths
+        let request = try XCTUnwrap(paths.firstIndex(of: "/amber/collapse-island"))
+        XCTAssertLessThan(request, try XCTUnwrap(paths.firstIndex(of: "/source")))
+        XCTAssertLessThan(request, try XCTUnwrap(paths.firstIndex(of: "/screenshot")))
+        await harness.controller.stop(runID: harness.runID)
+        _ = try? await runner.observe()
+        XCTAssertEqual(harness.http.paths, paths)
+    }
+
     func testReturnToolUsesCurrentLeaseAndReportsUnknownWithoutRetry() async throws {
         for unknown in [false, true] {
             let harness = try await Harness(unknownMutation: unknown)
@@ -1013,8 +1064,17 @@ private final class HandoffHTTPFixture: @unchecked Sendable {
         case "/wda/activeAppInfo":
             let bundle = lock.withLock { activeBundleID }
             return (#"{"value":{"bundleId":"\#(bundle)","pid":42}}"#, nil)
+        case "/amber/collapse-island":
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(try requestObject(request)["pid"] as? Int, 42)
+            throw URLError(.timedOut)
         case "/window/size": return (#"{"value":{"width":402,"height":874}}"#, nil)
-        case "/wda/settle": return (#"{"value":{"stable":true,"blank":false,"waited_ms":160,"frames":4,"changed_px":0,"capture_ms":2,"budget_ms":700}}"#, nil)
+        case "/wda/settle":
+            let url = try XCTUnwrap(request.url)
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+            let budget = try XCTUnwrap(query?.first { $0.name == "budget_ms" }?.value.flatMap(Int.init))
+            XCTAssertTrue((50...15_000).contains(budget))
+            return (#"{"value":{"stable":true,"blank":false,"waited_ms":160,"frames":4,"changed_px":0,"capture_ms":2,"budget_ms":\#(budget)}}"#, nil)
         case "/source":
             if sourceIndex == 1, let firstSourceError { throw URLError(firstSourceError) }
             if listPages { return (try listSource(index: sourceIndex), nil) }

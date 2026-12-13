@@ -64,8 +64,15 @@ final class ChatRunProgressPresentation {
         })
     }
 
-    func activatePhoneProgress(_ enabled: Bool) {
-        reportsPhoneWorkProgress = enabled
+    /// Only an actual phone owner may promote a chat lease, before the runner switches apps.
+    func activatePhoneProgress() {
+        reportsPhoneWorkProgress = true
+        backgroundExecution.enableLivenessHeartbeat(runId)
+        backgroundExecution.updateProgress(
+            runId, completed: 0, total: -1,
+            subtitle: IOSAppLocalization.string("正在操作手机", defaultValue: "正在操作手机")
+        )
+        backgroundExecution.promoteSystemTaskIfNeeded(runId)
     }
 
     func recordModelStep() { jevModelStepCount += 1 }
@@ -90,10 +97,8 @@ final class ChatRunProgressPresentation {
             submitSystemTask: false,
             allowsAudioLeg: true
         )
-        if reportsPhoneWorkProgress {
-            backgroundExecution.updateProgress(runId, completed: 0, total: -1)
-            backgroundExecution.enableLivenessHeartbeat(runId)
-        }
+        // Approval pauses release the old lease. Restore the same phone run's execution request.
+        if reportsPhoneWorkProgress { activatePhoneProgress() }
     }
 
     func publishToolStarted(toolName: String, input: String) {

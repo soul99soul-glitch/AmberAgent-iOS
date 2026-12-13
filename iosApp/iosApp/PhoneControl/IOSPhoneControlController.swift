@@ -843,6 +843,13 @@ final class IOSPhoneControlController {
                 try Task.checkCancellation()
                 _ = try activeOwner(runID: runID, sessionID: context.sessionID)
                 let client = try await session.runner(runID: context.sessionID)
+                if readinessRunID != runID {
+                    await client.prepareIslandCollapse { [weak self, sessionID = context.sessionID] foregroundBundle in
+                        guard let self, self.owner?.sessionID == sessionID, foregroundBundle != self.hostBundleID,
+                              self.canDispatchAction(runID: runID) else { return false }
+                        return BackgroundGenerationKeepAlive.shared.executionAssertion(for: runID) == .adopted
+                    }
+                }
                 return StartedSession(status: status, client: client)
             }
             startTask = startup

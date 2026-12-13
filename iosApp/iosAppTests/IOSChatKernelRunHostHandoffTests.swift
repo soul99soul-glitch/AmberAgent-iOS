@@ -691,6 +691,7 @@ final class IOSChatKernelRunHostHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertTrue(IOSPhoneControlToolCatalog.toolNames.isSubset(of: firstRoundTools1))
         XCTAssertNil(phoneControl.ownerRunID, "Idle phoneControl must remain unclaimed before any phone_* tool runs")
         XCTAssertFalse(harness1.keepAlive.hasLivenessHeartbeat(runID1))
+        XCTAssertEqual(harness1.keepAlive.executionAssertion(for: runID1), .uiOnly)
 
         let phoneToolTurn = F.assistantMessage(parts: [
             UIMessagePart.Tool(
@@ -719,6 +720,7 @@ final class IOSChatKernelRunHostHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(phoneControl.ownerRunID, runID1)
         XCTAssertTrue(phoneControl.isOccupied)
         XCTAssertTrue(harness1.keepAlive.hasLivenessHeartbeat(runID1))
+        XCTAssertEqual(harness1.keepAlive.executionAssertion(for: runID1), .submitted)
         XCTAssertEqual(try iosChatBackgroundLeaseProgress(harness1.keepAlive, runID: runID1)?.total, -1)
         XCTAssertTrue(F.toolOutputText(toolCallId: "lazy-status", in: harness1.messages).contains("scope=app.example.target"))
         XCTAssertTrue(F.toolOutputText(toolCallId: "lazy-apps", in: harness1.messages).contains("app.example.target"))
@@ -748,6 +750,7 @@ final class IOSChatKernelRunHostHandoffTests: IOSChatKernelRunHostTestCase {
         let started2 = await waitForCondition { provider2.callCount == 1 }
         XCTAssertTrue(started2)
         XCTAssertEqual(phoneControl.ownerRunID, "other-active-run")
+        XCTAssertEqual(harness2.keepAlive.executionAssertion(for: try XCTUnwrap(host2.currentRunId)), .uiOnly)
         let firstRoundTools2 = Set(provider2.capturedParams.first?.tools.map(\.name) ?? [])
         XCTAssertTrue(IOSPhoneControlToolCatalog.toolNames.isDisjoint(with: firstRoundTools2),
                       "Occupied phoneControl must strip phone_* tools from a competing run")
