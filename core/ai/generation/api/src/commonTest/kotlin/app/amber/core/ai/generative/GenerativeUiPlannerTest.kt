@@ -157,6 +157,8 @@ class GenerativeUiPlannerTest {
         assertTrue(catalog.contains("animateTransform"))
         assertTrue(catalog.contains("@keyframes"))
         assertTrue(catalog.contains("full_html is not limited to decks"))
+        assertTrue(catalog.contains("single-page spec.html for fullscreen"))
+        assertTrue(catalog.contains("prefer render_live_widget for lightweight simulations, 3D"))
 
         val diagramPrompt = GenerativeUiPlanner.buildPrompt(
             setting = setting,

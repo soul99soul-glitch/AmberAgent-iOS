@@ -349,11 +349,79 @@ struct IOSMiniAppStreamingCodePreviewState {
     }
 }
 
-/// Streaming MiniApp payload card: image-gen-like surface by default, tap to
-/// watch frontend/code stream, tap again to collapse. Replaces flat markdown
-/// while the model is emitting MiniApp JSON/HTML.
+enum IOSStreamingFrontendArtifact: String, Hashable {
+    case presentation
+    case webpage
+    case miniApp
+
+    static func classify(_ text: String, hint: Self? = nil) -> Self? {
+        // Only scan the opening envelope and early HTML, even for very long decks.
+        let prefix = text.utf8.count <= 8_192 ? text : String(decoding: text.utf8.prefix(8_192), as: UTF8.self)
+        if let widgetBody = IOSGenerativeWidgetParser.streamingWidgetBody(in: prefix) {
+            let body = widgetBody.lowercased()
+            let renderer: Substring? = body.range(of: #""renderer""#).flatMap { key in
+                let value = body[key.upperBound...].drop(while: \.isWhitespace)
+                guard value.first == ":" else { return nil }
+                let quoted = value.dropFirst().drop(while: \.isWhitespace)
+                guard quoted.first == "\"" else { return nil }
+                let name = quoted.dropFirst()
+                return name.firstIndex(of: "\"").map { name[..<$0] }
+            }
+            if renderer == "slides" { return .presentation }
+            if let renderer, renderer != "full_html", renderer != "guizang_html" { return nil }
+
+            let html = body.replacingOccurrences(of: #"\""#, with: "\"")
+            let hasDeckMarker = html.contains(#"<div id="deck""#) ||
+                html.contains(#"<section class="slide"#) ||
+                html.contains(#"<div class="slides""#) ||
+                html.contains(#""ppt-skill""#)
+            if hasDeckMarker { return .presentation }
+            if renderer != nil || (body.contains(#""spec""#) && body.contains(#""html""#)) {
+                return hint == .presentation ? .presentation : .webpage
+            }
+            return nil
+        }
+
+        let opening = prefix.drop(while: \.isWhitespace)
+        let firstLine = opening.prefix(while: { !$0.isNewline }).lowercased()
+        let json = opening.hasPrefix("{") ||
+            ((firstLine == "```json" || firstLine == "~~~json") &&
+                opening.drop(while: { !$0.isNewline }).drop(while: \.isWhitespace).hasPrefix("{"))
+        if json, hint == .miniApp ||
+            (opening.contains(#""html""#) && opening.contains(#""title""#) && opening.contains(#""description""#)) {
+            return .miniApp
+        }
+        if hint == .miniApp {
+            if firstLine.hasPrefix("<!doctype html") || firstLine.hasPrefix("<html") ||
+                ((firstLine == "```html" || firstLine == "~~~html") &&
+                    IOSMiniAppChatMessageFactory.mightContainMiniApp(prefix)) {
+                return .miniApp
+            }
+        }
+        return nil
+    }
+
+    func title(generating: Bool, showingCode: Bool) -> String {
+        let key: String
+        switch self {
+        case .presentation:
+            key = showingCode ? (generating ? "正在生成 PPT 代码" : "PPT 代码")
+                : (generating ? "正在生成 PPT" : "PPT")
+        case .webpage:
+            key = showingCode ? (generating ? "正在生成网页代码" : "网页代码")
+                : (generating ? "正在生成交互网页" : "交互网页")
+        case .miniApp:
+            key = showingCode ? (generating ? "正在生成前端代码" : "小应用代码")
+                : (generating ? "正在生成小应用" : "小应用")
+        }
+        return IOSAppLocalization.string(key, defaultValue: key)
+    }
+}
+
+/// Dot-grid preview for a streaming frontend artifact. Tap to peek at its code.
 struct ChatMiniAppStreamingCard: View {
     let text: String
+    let artifact: IOSStreamingFrontendArtifact
     var isGenerating: Bool = true
 
     @State private var showCode = false
@@ -365,13 +433,7 @@ struct ChatMiniAppStreamingCard: View {
     }
 
     private var title: String {
-        let key: String
-        if isGenerating {
-            key = showCode ? "正在生成前端代码" : "正在生成小应用"
-        } else {
-            key = showCode ? "小应用代码" : "小应用"
-        }
-        return IOSAppLocalization.string(key, defaultValue: key)
+        artifact.title(generating: isGenerating, showingCode: showCode)
     }
 
     private var displayCode: String {

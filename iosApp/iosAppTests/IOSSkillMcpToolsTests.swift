@@ -41,6 +41,17 @@ final class IOSSkillMcpToolsTests: XCTestCase {
         let factory = try XCTUnwrap(IOSBuiltinSkills.markdown(for: "amber-ui-design"))
         XCTAssertTrue(IOSBuiltinSkills.isFactorySnapshot(factory))
         XCTAssertEqual(try store.readSkillMarkdown(dirName: "amber-ui-design"), factory)
+        for guidance in [
+            "render_native_ui", "/data/people", "/computed/total",
+            "render_live_widget", #"runtime: ["three"]"#,
+            "show-widget", #"renderer: "full_html""#, "spec.html", "MiniApp",
+            "https://amberagent.local/full-html/motion.min.js",
+            "https://amberagent.local/full-html/lucide.min.js",
+            "https://amberagent.local/full-html/three.min.js",
+        ] {
+            XCTAssertTrue(factory.contains(guidance), "Missing skill guidance: \(guidance)")
+        }
+        XCTAssertFalse(factory.contains("amber-full-html://runtime/"))
 
         let scanned = IosSkillFactory.shared.listSkills(documentsDir: root.path)
         XCTAssertEqual(scanned.count, IOSBuiltinSkills.factorySeedNames.count)

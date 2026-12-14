@@ -135,6 +135,8 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
         XCTAssertTrue(diagramPlan.requirement.required)
         XCTAssertFalse(diagramPlan.requirement.expectSlides)
         XCTAssertTrue(diagramPlan.basePrompt.contains("show-widget"))
+        XCTAssertTrue(diagramPlan.basePrompt.contains("single-page spec.html for fullscreen"))
+        XCTAssertTrue(diagramPlan.basePrompt.contains("prefer render_live_widget for lightweight simulations, 3D"))
         XCTAssertTrue(diagramPlan.routePrompt.contains("Generative UI Planner"))
 
         let slidesMessages = [DesktopMessage(role: .user, text: "帮我做一份 5 页产品发布 PPT 幻灯片")]

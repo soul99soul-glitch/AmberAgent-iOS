@@ -672,6 +672,14 @@ enum IOSGenerativeWidgetParser {
         return String(compact.prefix(120))
     }
 
+    static func streamingWidgetBody(in prefix: String) -> Substring? {
+        guard prefix.contains("widget") || prefix.contains("generative-ui"),
+              let marker = findMarker(in: prefix, from: prefix.startIndex, streaming: true) else {
+            return nil
+        }
+        return prefix[marker.range.upperBound...]
+    }
+
     private static func looksLikeFullHtmlWidgetFragment(_ widgetFragment: String) -> Bool {
         let lower = String(widgetFragment.prefix(4_096)).lowercased()
         let namesFullHtmlRenderer = lower.contains("\"renderer\"") &&

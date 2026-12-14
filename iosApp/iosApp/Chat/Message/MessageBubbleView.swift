@@ -11,6 +11,7 @@ extension EnvironmentValues {
     @Entry var chatLocalReplyNavigation: ChatTimelineChunkCallbacks? = nil
     @Entry var chatAgentDisplayNameOverride: String? = nil
     @Entry var chatAgentReactionBotEmoji: String? = nil
+    @Entry var chatStreamingFrontendHint: IOSStreamingFrontendArtifact? = nil
 
     @MainActor
     var workspaceStore: IOSWorkspaceStore {
@@ -448,7 +449,7 @@ private final class MessageBubbleOuterLayoutTracker {
         hasOuterMediaOrNonTextParts: Bool,
         parts: [UIMessagePart],
         isLiveStreaming: Bool,
-        miniAppStreamingTextPartIndices: Set<Int>,
+        streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact],
         displayTextProvider: (UIMessagePart.Text, Int) -> String,
         awaitingSegmentedFirstBlock: Bool,
         isAssistantContinuation: Bool,
@@ -481,7 +482,7 @@ private final class MessageBubbleOuterLayoutTracker {
             guard let textPart = part as? UIMessagePart.Text, !textPart.text.isEmpty else {
                 continue
             }
-            if partIndex >= 64 || miniAppStreamingTextPartIndices.contains(partIndex) {
+            if partIndex >= 64 || streamingFrontendArtifacts[partIndex] != nil {
                 lastSignature = nil
                 return true
             }
@@ -573,6 +574,7 @@ private struct MessageBubbleStatefulContent: View {
     /// never plays a deferred fade-in if a later turn/persistence event adds it to `streamedMessageIDs`.
     @State private var allowsDeferredStreamedEntrance: Bool
     @Environment(\.chatTimelineGrowth) private var timelineGrowth
+    @Environment(\.chatStreamingFrontendHint) private var streamingFrontendHint
     @AccessibilityFocusState private var focusedGeneratedImageToolCallID: String?
 
     init(
@@ -745,7 +747,7 @@ private struct MessageBubbleStatefulContent: View {
         messageHexID: String,
         isSubAgentResult: Bool,
         isLiveStream: Bool,
-        miniAppStreamingTextPartIndices: Set<Int>,
+        streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact],
         awaitingSegmentedFirstBlock: Bool
     ) {
         let hasMediaTurnTools = assistantTurn?.progress?.tools.contains(where: ChatTaskStreamGrouping.isMediaBearing) == true
@@ -756,7 +758,7 @@ private struct MessageBubbleStatefulContent: View {
             hasOuterMediaOrNonTextParts: hasOuterMediaOrNonTextParts,
             parts: cachedParts,
             isLiveStreaming: isLiveStream,
-            miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices,
+            streamingFrontendArtifacts: streamingFrontendArtifacts,
             displayTextProvider: { part, index in displayText(for: part, at: index) },
             awaitingSegmentedFirstBlock: awaitingSegmentedFirstBlock,
             isAssistantContinuation: isAssistantContinuation,
@@ -775,17 +777,17 @@ private struct MessageBubbleStatefulContent: View {
         }
     }
 
-    private func computeMiniAppStreamingTextPartIndices(
+    private func computeStreamingFrontendArtifacts(
         isLiveStream: Bool,
         isSubAgentResult: Bool
-    ) -> Set<Int> {
-        guard !isUser, !isSubAgentResult, isLiveStream else { return [] }
-        var matched: Set<Int> = []
+    ) -> [Int: IOSStreamingFrontendArtifact] {
+        guard !isUser, !isSubAgentResult, isLiveStream else { return [:] }
+        var matched: [Int: IOSStreamingFrontendArtifact] = [:]
         for (index, part) in cachedParts.enumerated() {
             if let textPart = part as? UIMessagePart.Text,
                !textPart.text.isEmpty,
-               IOSMiniAppChatMessageFactory.mightContainMiniApp(textPart.text) {
-                matched.insert(index)
+               let artifact = IOSStreamingFrontendArtifact.classify(textPart.text, hint: streamingFrontendHint) {
+                matched[index] = artifact
             }
         }
         return matched
@@ -795,7 +797,7 @@ private struct MessageBubbleStatefulContent: View {
         let messageHexID = ChatMessageProjector.messageId(for: message)
         let isSubAgentResult = ChatMessageProjector.isSubAgentResult(message)
         let isLiveStream = isGenerating && isLastMessage
-        let miniAppStreamingTextPartIndices = computeMiniAppStreamingTextPartIndices(
+        let streamingFrontendArtifacts = computeStreamingFrontendArtifacts(
             isLiveStream: isLiveStream,
             isSubAgentResult: isSubAgentResult
         )
@@ -806,7 +808,7 @@ private struct MessageBubbleStatefulContent: View {
             messageHexID: messageHexID,
             isSubAgentResult: isSubAgentResult,
             isLiveStream: isLiveStream,
-            miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices,
+            streamingFrontendArtifacts: streamingFrontendArtifacts,
             awaitingSegmentedFirstBlock: awaitingSegmentedFirstBlock
         )
         #if DEBUG
@@ -874,7 +876,7 @@ private struct MessageBubbleStatefulContent: View {
                     variantSwitcher
                     messagePartsWithAnchorHighlight(
                         isLiveStream: isLiveStream,
-                        miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
+                        streamingFrontendArtifacts: streamingFrontendArtifacts
                     )
                     LocalMessageInteractions(messageID: messageHexID, showsQuote: false, isUserBubble: true, onToggle: onToggleLocalReaction)
                 }
@@ -920,7 +922,7 @@ private struct MessageBubbleStatefulContent: View {
                     }
                     messagePartsWithAnchorHighlight(
                         isLiveStream: isLiveStream,
-                        miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
+                        streamingFrontendArtifacts: streamingFrontendArtifacts
                     )
                     if !awaitingSegmentedFirstBlock {
                         LocalMessageInteractions(messageID: messageHexID, showsQuote: false, isUserBubble: false, onToggle: onToggleLocalReaction)
@@ -1199,18 +1201,18 @@ private struct MessageBubbleStatefulContent: View {
     @ViewBuilder
     private func messageParts(
         isLiveStream: Bool,
-        miniAppStreamingTextPartIndices: Set<Int>
+        streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact]
     ) -> some View {
         Group {
             if !isUser {
                 assistantTaskGroupedRows(
                     isLiveStream: isLiveStream,
-                    miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
+                    streamingFrontendArtifacts: streamingFrontendArtifacts
                 )
             } else {
                 messagePartRows(
                     isLiveStream: isLiveStream,
-                    miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
+                    streamingFrontendArtifacts: streamingFrontendArtifacts
                 )
             }
         }
@@ -1362,7 +1364,7 @@ private struct MessageBubbleStatefulContent: View {
     @ViewBuilder
     private func assistantTaskGroupedRows(
         isLiveStream: Bool,
-        miniAppStreamingTextPartIndices: Set<Int>
+        streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact]
     ) -> some View {
         let messageID = ChatMessageProjector.messageId(for: message)
         let currentTools = cachedParts.compactMap { $0 as? UIMessagePart.Tool } +
@@ -1381,11 +1383,8 @@ private struct MessageBubbleStatefulContent: View {
         ForEach(segments) { segment in
             switch segment {
             case .text(_, let partIndex, let textPart):
-                if miniAppStreamingTextPartIndices.contains(partIndex) {
-                    ChatMiniAppStreamingCard(
-                        text: textPart.text,
-                        isGenerating: true
-                    )
+                if let artifact = streamingFrontendArtifacts[partIndex] {
+                    ChatMiniAppStreamingCard(text: textPart.text, artifact: artifact)
                     .transition(.opacity)
                 } else if (generativeUiSetting?.enabled ?? true),
                           let rawSurface = IOSGenUIWave2Runtime.textSurfaceJSON(in: textPart),
@@ -1463,7 +1462,7 @@ private struct MessageBubbleStatefulContent: View {
             value: Self.partsAnimationKey(
                 for: cachedParts,
                 isLiveStream: isLiveStream,
-                miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
+                streamingFrontendArtifacts: streamingFrontendArtifacts
             )
         )
     }
@@ -1586,7 +1585,7 @@ private struct MessageBubbleStatefulContent: View {
     @ViewBuilder
     private func messagePartRows(
         isLiveStream: Bool,
-        miniAppStreamingTextPartIndices: Set<Int>
+        streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact]
     ) -> some View {
         let parts = cachedParts
         let messageHexID = ChatMessageProjector.messageId(for: message)
@@ -1605,13 +1604,8 @@ private struct MessageBubbleStatefulContent: View {
                             ChatUserBubble.bubbleShape
                         )
                         .contextMenu { messageActions }
-                } else if miniAppStreamingTextPartIndices.contains(partIndex) {
-                    // Only hijack the live stream. Idle HTML/markdown stays readable text
-                    // unless apply already replaced it with UIMessagePart.MiniApp.
-                    ChatMiniAppStreamingCard(
-                        text: textPart.text,
-                        isGenerating: true
-                    )
+                } else if let artifact = streamingFrontendArtifacts[partIndex] {
+                    ChatMiniAppStreamingCard(text: textPart.text, artifact: artifact)
                     .transition(.opacity)
                 } else if (generativeUiSetting?.enabled ?? true),
                           let rawSurface = IOSGenUIWave2Runtime.textSurfaceJSON(in: textPart),
@@ -1769,18 +1763,18 @@ private struct MessageBubbleStatefulContent: View {
             value: Self.partsAnimationKey(
                 for: parts,
                 isLiveStream: isLiveStream,
-                miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
+                streamingFrontendArtifacts: streamingFrontendArtifacts
             )
         )
     }
 
     private func messagePartsWithAnchorHighlight(
         isLiveStream: Bool,
-        miniAppStreamingTextPartIndices: Set<Int>
+        streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact]
     ) -> some View {
         messageParts(
             isLiveStream: isLiveStream,
-            miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
+            streamingFrontendArtifacts: streamingFrontendArtifacts
         )
             .overlay {
                 if chatMessageAnchorHighlighted {
@@ -1870,14 +1864,14 @@ private struct MessageBubbleStatefulContent: View {
     private static func partsAnimationKey(
         for parts: [UIMessagePart],
         isLiveStream: Bool,
-        miniAppStreamingTextPartIndices: Set<Int>
+        streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact]
     ) -> String {
         parts.enumerated().map { index, part in
             partAnimationKey(
                 part,
                 partIndex: index,
                 isLiveStream: isLiveStream,
-                miniAppStreamingTextPartIndices: miniAppStreamingTextPartIndices
+                streamingFrontendArtifacts: streamingFrontendArtifacts
             )
         }.joined(separator: "|")
     }
@@ -1886,7 +1880,7 @@ private struct MessageBubbleStatefulContent: View {
         _ part: UIMessagePart,
         partIndex: Int,
         isLiveStream: Bool,
-        miniAppStreamingTextPartIndices: Set<Int>
+        streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact]
     ) -> String {
         if let tool = part as? UIMessagePart.Tool {
             let imageCount = tool.output.compactMap { $0 as? UIMessagePart.Image }.count
@@ -1897,9 +1891,9 @@ private struct MessageBubbleStatefulContent: View {
         }
         if isLiveStream,
            let text = part as? UIMessagePart.Text,
-           miniAppStreamingTextPartIndices.contains(partIndex) {
+           let artifact = streamingFrontendArtifacts[partIndex] {
             // Coarse key so streaming length growth does not thrash every token.
-            return "mini_app_stream:\(text.text.count / 64)"
+            return "frontend_stream:\(artifact.rawValue):\(text.text.count / 64)"
         }
         return String(describing: type(of: part))
     }

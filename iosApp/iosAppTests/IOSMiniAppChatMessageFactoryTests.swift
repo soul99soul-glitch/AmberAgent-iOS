@@ -390,6 +390,41 @@ final class IOSMiniAppChatMessageFactoryTests: XCTestCase {
         XCTAssertTrue(application.messages.last?.toText().contains("没有返回完整的 MiniApp JSON") == true)
     }
 
+    func testStreamingFrontendArtifactRecognizesDeckMarkersAndSlideIntent() {
+        let streamingDecks = [
+            #"{"title":"Launch","renderer":"full_html","spec":{"html":"<div id=\"deck\">"#,
+            #"{"renderer":"full_html","spec":{"html":"<section class=\"slide intro\">"#,
+            #"{"renderer":"full_html","spec":{"html":"<div class=\"slides\">"#,
+            #"{"renderer":"full_html","spec":{"source":"ppt-skill","html":"<!DOCTYPE html>"#,
+            #"{"renderer":"slides","spec":{"slides":["#,
+        ]
+        for deck in streamingDecks {
+            XCTAssertEqual(IOSStreamingFrontendArtifact.classify("```show-widget\n" + deck), .presentation)
+        }
+        let opening = "下面开始做。\n\n```show-widget\n" + #"{"renderer": "full_html","spec":{"html":"<html>"#
+        XCTAssertEqual(IOSStreamingFrontendArtifact.classify(opening, hint: .presentation), .presentation)
+        XCTAssertNil(IOSStreamingFrontendArtifact.classify("```show-widget\n", hint: .presentation))
+        XCTAssertNil(IOSStreamingFrontendArtifact.classify("```show-widget\n{\"renderer\":\"chart\"", hint: .presentation))
+    }
+
+    func testStreamingFrontendArtifactRecognizesWebpageAndMiniApp() {
+        let webpage = "```show-widget\n" + #"{"title":"Preview","renderer":"full_html","spec":{"html":"<main>"#
+        XCTAssertEqual(IOSStreamingFrontendArtifact.classify(webpage), .webpage)
+        XCTAssertEqual(IOSStreamingFrontendArtifact.classify(webpage, hint: .miniApp), .webpage)
+        let app = "```json\n" + #"{"title":"Budget","description":"Calculate total","html":"<main>"#
+        XCTAssertEqual(IOSStreamingFrontendArtifact.classify(app), .miniApp)
+        XCTAssertEqual(IOSStreamingFrontendArtifact.classify(#"{"title":"Budget""#, hint: .miniApp), .miniApp)
+        XCTAssertEqual(IOSStreamingFrontendArtifact.classify("```html\n<!DOCTYPE html>", hint: .miniApp), .miniApp)
+        XCTAssertNil(IOSStreamingFrontendArtifact.classify("我来写一个小应用。", hint: .miniApp))
+    }
+
+    func testStreamingFrontendArtifactLeavesOrdinaryHTMLInMarkdown() {
+        XCTAssertNil(IOSStreamingFrontendArtifact.classify("这样书写：\n\n```html\n<!DOCTYPE html>\n<html>\n```"))
+        XCTAssertNil(IOSStreamingFrontendArtifact.classify("每个文档都从 <html> 开始。"))
+        let nestedWidgetExample = "````markdown\n```show-widget\n{\"renderer\":\"full_html\"}\n```\n````"
+        XCTAssertNil(IOSStreamingFrontendArtifact.classify(nestedWidgetExample, hint: .presentation))
+    }
+
     func testMiniAppStreamingCodePreviewPrefersHTMLAndUnescapesJSONField() {
         let rawHTML = ChatMiniAppStreamingCard.codePreview(
             from: "preamble\n<!DOCTYPE html><html><body>ok</body></html>"

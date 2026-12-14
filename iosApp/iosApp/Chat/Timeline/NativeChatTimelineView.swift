@@ -207,6 +207,7 @@ struct NativeChatTimelineView: View {
             turnStageAnchorID: effectiveStage?.anchorMessageID,
             displaySettingSignature: displaySettingSignature,
             generativeUiSettingSignature: generativeUiSettingSignature,
+            streamingFrontendHint: streamingFrontendHint(in: messages),
             liveRenderingFarFromBottom: false,
             consumedMessageAnchor: consumedMessageAnchor,
             imageAccessibilityFocusToolCallID: imageAccessibilityFocusToolCallID,
@@ -332,6 +333,7 @@ struct NativeChatTimelineView: View {
                                 display: displaySettingSignature,
                                 generative: generativeUiSettingSignature,
                                 turnStageAnchorID: entryContext.turnStageAnchorID,
+                                streamingFrontendHint: entryContext.streamingFrontendHint,
                                 activity: nil
                             )
                             ChatTimelineActiveChunkHost(
@@ -1418,9 +1420,19 @@ struct NativeChatTimelineView: View {
         }
     }
 
+    private func streamingFrontendHint(in messages: [UIMessage]) -> IOSStreamingFrontendArtifact? {
+        guard isGenerationActive, let lastUser = messages.last(where: { $0.role == MessageRole.user }) else {
+            return nil
+        }
+        if ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) != nil { return .miniApp }
+        let requirement = GenerativeUiPlanner.shared.widgetRequirement(setting: generativeUiSetting, messages: [lastUser])
+        return requirement.expectSlides ? .presentation : nil
+    }
+
     private func chunkPresentationSignature(_ chunk: NativeTimelineChunk, firstEntryID: String?,
                                             historyLoadTriggerID: String?, display: Int, generative: Int,
                                             turnStageAnchorID: String?,
+                                            streamingFrontendHint: IOSStreamingFrontendArtifact? = nil,
                                             activity: ChatTimelineActivity? = nil) -> Int {
         var hash = Hasher()
         hash.combine(display); hash.combine(generative)
@@ -1434,6 +1446,7 @@ struct NativeChatTimelineView: View {
             hash.combine(activity.taskSlot?.currentRoundAssistantMessageId)
         }
         for entry in chunk.entries {
+            if entry.isLastMessage { hash.combine(streamingFrontendHint) }
             hash.combine(entry.id == firstEntryID)
             hash.combine(entry.id == historyLoadTriggerID)
             hash.combine(historyBoundaryIDs.contains(entry.id))
@@ -1468,6 +1481,7 @@ struct NativeChatTimelineView: View {
         let turnStageAnchorID: String?
         let displaySettingSignature: Int
         let generativeUiSettingSignature: Int
+        let streamingFrontendHint: IOSStreamingFrontendArtifact?
         let liveRenderingFarFromBottom: Bool
         let consumedMessageAnchor: ChatMessageAnchor?
         let imageAccessibilityFocusToolCallID: String?
@@ -1541,6 +1555,7 @@ struct NativeChatTimelineView: View {
                     onAction: { context.chunkCallbacks.action($0) }
                 )
                 .equatable()
+                .environment(\.chatStreamingFrontendHint, entry.isLastMessage ? context.streamingFrontendHint : nil)
                 .environment(
                     \.chatIslandToolHighlight,
                     context.islandToolHighlight?.messageID == messageId ? context.islandToolHighlight : nil
