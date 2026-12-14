@@ -1,4 +1,5 @@
 import CryptoKit
+import Network
 import XCTest
 @testable import iosApp
 
@@ -103,7 +104,7 @@ private final class LoopbackTransport: PeerDirectWireTransport, @unchecked Senda
 
 final class PeerDirectRoutingTests: XCTestCase {
 
-    private func makeIdentitiesAndTrust() throws -> (
+    private func makeIdentitiesAndTrust(now: Date = Date(timeIntervalSince1970: 1_800_000_000)) throws -> (
         domainA: PeerDirectTrustDomain,
         domainB: PeerDirectTrustDomain,
         idA: PeerDirectLocalIdentity,
@@ -111,7 +112,7 @@ final class PeerDirectRoutingTests: XCTestCase {
         trustA: PeerDirectTrustStore,
         trustB: PeerDirectTrustStore
     ) {
-        let fixedDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let fixedDate = now
         let domainA = PeerDirectTrustDomain(cloudInstanceId: "cloud-1", selfDeviceId: "phone-a")
         let domainB = PeerDirectTrustDomain(cloudInstanceId: "cloud-1", selfDeviceId: "phone-b")
         let idA = try PeerDirectLocalIdentity.ephemeralForTesting(domain: domainA, now: fixedDate)
@@ -217,6 +218,21 @@ final class PeerDirectRoutingTests: XCTestCase {
         XCTAssertEqual(routed.response.status, "completed")
         XCTAssertEqual(routed.response.result?.objectValue?["runId"]?.stringValue, "remote-vd-1")
 
+        let deferred = expectation(description: "late direct response delivered")
+        let id = UUID().uuidString.lowercased()
+        let early = await routerA.invokeDeviceCall(
+            targetDeviceId: "phone-b", request: .init(tool: "device_status", waitSeconds: 0), invocationId: id,
+            onDeferredResult: { result in
+                XCTAssertEqual(result.response.callId, id)
+                XCTAssertEqual(result.response.status, "completed")
+                deferred.fulfill()
+            },
+            legacyCloudInvoke: { _ in XCTFail("Unexpected cloud request"); throw MacGatewayError.unreachable },
+            cloudRedeliveryInvoke: { _, _, _ in XCTFail("Unexpected redelivery"); throw MacGatewayError.unreachable }
+        )
+        XCTAssertEqual(early.response.status, "pending")
+        await fulfillment(of: [deferred], timeout: 2)
+
         await sessionA.close()
         await sessionB.close()
     }
@@ -306,6 +322,176 @@ final class PeerDirectRoutingTests: XCTestCase {
     }
 
     // MARK: - §5.2 Executor Single-Dedup Arbiter (Exactly-Once Side Effects, Conflict & Restart UNKNOWN)
+
+    func testSimultaneousDirectAndCloudConsentChecksClaimOnce() async {
+        actor Gate {
+            var first: CheckedContinuation<Void, Never>?
+            var count = 0
+            func check() async -> Bool {
+                if let first {
+                    self.first = nil
+                    first.resume()
+                } else {
+                    await withCheckedContinuation { first = $0 }
+                }
+                return true
+            }
+            func execute() -> IOSDeviceCallResultPayload {
+                count += 1
+                return IOSDeviceCallResultPayload(status: "ok", result: .object([:]), durationMs: 0)
+            }
+        }
+        let gate = Gate()
+        let arbiter = PeerDirectExecutionArbiter(persistenceURL: nil, clockMs: { 1000 })
+        let id = UUID().uuidString.lowercased()
+        @Sendable func invoke(_ callId: String) async -> IOSDeviceCallResultPayload {
+            await arbiter.executeDeduplicated(
+                domainKey: "cloud", requesterDeviceId: "requester", executorDeviceId: "target",
+                call: IOSDeviceCallItem(callId: callId, tool: "device_clipboard_write",
+                    args: ["text": .string("one")], deadlineAt: 31000, invocationId: id, requesterDeviceId: "requester"),
+                isConsentAllowed: { _ in await gate.check() },
+                runExecutor: { _ in await gate.execute() }
+            )
+        }
+        async let direct = invoke(id)
+        async let cloud = invoke("cloud-call")
+        let results = await [direct, cloud]
+        XCTAssertEqual(results.map(\.status), ["ok", "ok"])
+        let runs = await gate.count
+        XCTAssertEqual(runs, 1)
+    }
+
+    func testTLS13WebSocketListenerReceivesAuthenticatedMessage() async throws {
+        let env = try makeIdentitiesAndTrust(now: Date())
+        let queue = DispatchQueue(label: "test.peer.wss")
+        let serverPin = expectation(description: "client verifies server pin")
+        let clientPin = expectation(description: "server verifies client pin")
+        let serverParameters = try XCTUnwrap(PeerDirectNWWebSocketTransport.makeTLSWebSocketParameters(
+            localIdentity: env.idA, trustStore: env.trustA, verifyQueue: queue, isListener: true,
+            onVerifiedPeer: { peer in
+                XCTAssertEqual(peer.spkiSha256, env.idB.spkiSha256)
+                clientPin.fulfill()
+            }
+        ))
+        serverParameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: serverParameters)
+        defer { listener.cancel() }
+        let listening = expectation(description: "listening on loopback")
+        let received = expectation(description: "RFC 6455 text message received")
+        let message = try PeerDirectWireCodec.encodeTextFrame(.ping(seq: 1))
+        listener.stateUpdateHandler = { if case .ready = $0 { listening.fulfill() } }
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            connection.receiveMessage { data, context, complete, error in
+                defer { connection.cancel() }
+                XCTAssertNil(error)
+                XCTAssertTrue(complete)
+                XCTAssertEqual(data, message)
+                let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+                XCTAssertEqual(metadata?.opcode, .text)
+                received.fulfill()
+            }
+        }
+        listener.start(queue: queue)
+        await fulfillment(of: [listening], timeout: 3)
+        let clientParameters = try XCTUnwrap(PeerDirectNWWebSocketTransport.makeTLSWebSocketParameters(
+            localIdentity: env.idB, trustStore: env.trustB, verifyQueue: queue,
+            onVerifiedPeer: { peer in
+                XCTAssertEqual(peer.spkiSha256, env.idA.spkiSha256)
+                serverPin.fulfill()
+            }
+        ))
+        let endpoint = try XCTUnwrap(PeerDirectNWWebSocketTransport.webSocketEndpoint(host: "127.0.0.1", port: try XCTUnwrap(listener.port)))
+        let client = NWConnection(to: endpoint, using: clientParameters)
+        defer { client.cancel() }
+        client.start(queue: queue)
+        let context = NWConnection.ContentContext(identifier: "test", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+        client.send(content: message, contentContext: context, isComplete: true, completion: .contentProcessed { XCTAssertNil($0) })
+        await fulfillment(of: [serverPin, clientPin, received], timeout: 5)
+    }
+
+    func testOldReadyTimerCannotCancelNextChunkOrAnotherPeer() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = PeerDirectTransferManager(baseDirectory: directory)
+        let id = UUID().uuidString.lowercased()
+        let sent = try await manager.sendTransfer(
+            peerDeviceId: "B", transferId: id, kind: .file, filename: "test.txt", mimeType: "text/plain",
+            source: try PeerDirectDataByteSource(data: Data([1])), initReadyBudgetMs: 150,
+            sendText: { frame in
+                switch frame {
+                case .transferInit:
+                    Task {
+                        try await Task.sleep(for: .milliseconds(10))
+                        await manager.handleInboundAck(.init(transferId: id, state: .ready, nextOffset: 0), fromPeer: "B")
+                    }
+                case .transferCommit:
+                    await manager.handleInboundAck(.init(transferId: id, state: .committed, nextOffset: 1), fromPeer: "B")
+                default: XCTFail("Unexpected control frame")
+                }
+            },
+            sendBinary: { _ in
+                Task {
+                    try await Task.sleep(for: .milliseconds(20))
+                    await manager.handlePeerDisconnected(peerDeviceId: "C")
+                    try await Task.sleep(for: .milliseconds(200))
+                    await manager.handleInboundAck(.init(transferId: id, state: .received, nextOffset: 1), fromPeer: "B")
+                }
+            }
+        )
+        XCTAssertEqual(sent, id)
+    }
+
+    func testRemoteResponseCannotSupplyLocalScreenshotPath() throws {
+        let id = UUID().uuidString.lowercased()
+        let remote = CrossDeviceCallResponse(callId: id, status: "completed", result: .object([
+            "screenshot": .object(["imageRef": .string("/remote"), "directTransferId": .string(id)])
+        ]))
+        let delivered = PeerDirectRouter.attachDirectScreenshotIfPresent(remote, transferId: id, screenshotPath: "/local")
+        XCTAssertEqual(delivered.localScreenshotPath, "/local")
+        let decoded = try JSONDecoder().decode(CrossDeviceCallResponse.self, from: JSONEncoder().encode(delivered))
+        XCTAssertNil(decoded.localScreenshotPath)
+        XCTAssertNil(remote.localScreenshotPath)
+    }
+
+    func testLostCommitAckPreservesOriginalTransferId() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sender = PeerDirectTransferManager(baseDirectory: directory)
+        let id = UUID().uuidString.lowercased()
+        do {
+            _ = try await sender.sendTransfer(
+                peerDeviceId: "B", transferId: id, kind: .file, filename: "test.txt", mimeType: "text/plain",
+                source: try PeerDirectDataByteSource(data: Data([1])),
+                sendText: { frame in
+                    switch frame {
+                    case .transferInit:
+                        await sender.handleInboundAck(.init(transferId: id, state: .ready, nextOffset: 0), fromPeer: "B")
+                    case .transferCommit:
+                        await sender.handlePeerDisconnected(peerDeviceId: "B")
+                    default: XCTFail("Unexpected control frame")
+                    }
+                },
+                sendBinary: { _ in
+                    await sender.handleInboundAck(.init(transferId: id, state: .received, nextOffset: 1), fromPeer: "B")
+                }
+            )
+            XCTFail("Missing receipt must not be reported as success")
+        } catch let error as PeerDirectTransferError {
+            XCTAssertEqual(error, .commitReceiptLost(transferId: id))
+        }
+    }
+
+    func testKeychainIdentityUsableForTLS() throws {
+        let domain = PeerDirectTrustDomain(cloudInstanceId: UUID().uuidString, selfDeviceId: "simulator")
+        let store = PeerDirectIdentityStore()
+        defer { store.deleteIdentity(for: domain) }
+        let identity = try store.loadOrCreateIdentity(for: domain)
+        let tls = try XCTUnwrap(identity.makeSecIdentity())
+        var certificate: SecCertificate?
+        XCTAssertEqual(SecIdentityCopyCertificate(tls, &certificate), errSecSuccess)
+        XCTAssertEqual(PeerDirectCrypto.spkiFingerprint(certificate: try XCTUnwrap(certificate)), identity.spkiSha256)
+    }
 
     func testExecutionArbiterDeduplicatesAcrossChannelsDetectsConflictAndMarksRestartUnknown() async throws {
         let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("arbiter-\(UUID().uuidString).json")
@@ -431,17 +617,17 @@ final class PeerDirectRoutingTests: XCTestCase {
                 switch frame {
                 case .transferInit(let initF):
                     let reply = await receiver.handleInboundInit(initF, senderDeviceId: "phone-a", domainKey: "dom1")
-                    if case .transferAck(let ack) = reply { await sender.handleInboundAck(ack) }
+                    if case .transferAck(let ack) = reply { await sender.handleInboundAck(ack, fromPeer: "phone-b") }
                     if case .transferCancel(let c) = reply { await sender.handleInboundCancel(c, fromPeer: "phone-b") }
                 case .transferCommit(let commitF):
                     let reply = await receiver.handleInboundCommit(commitF, senderDeviceId: "phone-a", domainKey: "dom1")
-                    if case .transferAck(let ack) = reply { await sender.handleInboundAck(ack) }
+                    if case .transferAck(let ack) = reply { await sender.handleInboundAck(ack, fromPeer: "phone-b") }
                 default: break
                 }
             },
             sendBinary: { bin in
                 let reply = await receiver.handleInboundChunk(bin, senderDeviceId: "phone-a")
-                if case .transferAck(let ack) = reply { await sender.handleInboundAck(ack) }
+                if case .transferAck(let ack) = reply { await sender.handleInboundAck(ack, fromPeer: "phone-b") }
                 if case .transferCancel(let c) = reply { await sender.handleInboundCancel(c, fromPeer: "phone-b") }
             }
         )
@@ -484,5 +670,217 @@ final class PeerDirectRoutingTests: XCTestCase {
             senderDeviceId: "phone-a", domainKey: "dom1"
         )
         XCTAssertEqual(overInit, .transferCancel(PeerDirectTransferCancelFrame(transferId: overTid, code: .invalid)))
+    }
+
+    // MARK: - Stage 4 Regression Tests (Race, Clock Skew, Keepalive, Tie-Break)
+
+    func testSlowDirectSurvivesOfflineCloudRedeliveryAndWinsOverSlowCloud() async throws {
+        let env = try makeIdentitiesAndTrust()
+        let clockMs: @Sendable () -> Int64 = { 1_800_000_000_000 }
+        let pair = LoopbackTransport.makePair(aIdentity: env.idA, bIdentity: env.idB)
+        let sA = PeerDirectSession(transport: pair.a, localIdentity: env.idA, trustStore: env.trustA, nonceCache: PeerDirectNonceReplayCache(), clockMs: clockMs)
+        let sB = PeerDirectSession(transport: pair.b, localIdentity: env.idB, trustStore: env.trustB, nonceCache: PeerDirectNonceReplayCache(), clockMs: clockMs)
+        let capsA = PeerDirectLocalCapabilities(name: "iPhone", platform: .ios, features: [.rpc, .transfer], tools: [], consent: [:])
+        let capsB = PeerDirectLocalCapabilities(name: "Xiaomi", platform: .android, features: [.rpc, .transfer], tools: ["device_status"], consent: ["deviceStatus": true])
+        async let h1 = sA.performHandshake(localCapabilities: capsA)
+        async let h2 = sB.performHandshake(localCapabilities: capsB)
+        let (infoA, _) = try await (h1, h2)
+
+        let mgr = PeerDirectSessionManager(trustStore: env.trustA, clockMs: clockMs)
+        let transferMgr = PeerDirectTransferManager(baseDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let router = PeerDirectRouter(sessionManager: mgr, transferManager: transferMgr, clockMs: clockMs)
+        await mgr.setCallbacks(
+            localCapabilitiesProvider: { capsA },
+            onInboundTextFrame: { frame, peerInfo, _ in
+                switch frame {
+                case .rpcProgress(let prog): await router.handleInboundProgress(prog, fromPeer: peerInfo.deviceId)
+                case .rpcResponse(let resp): await router.handleInboundResponse(resp, fromPeer: peerInfo.deviceId)
+                default: break
+                }
+            },
+            onPeerDisconnected: { peerId in await router.handlePeerDisconnected(peerId) }
+        )
+        await mgr.adoptAuthenticatedSession(sA, info: infoA)
+
+        // Peer B replies after 1,350 ms (slightly past the 1,200 ms accept budget) while staying connected
+        await sB.setHandlers(
+            onTextFrame: { frame, _ in
+                if case .rpcRequest(let req) = frame {
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(1_350))
+                        try? await sB.sendText(.rpcResponse(PeerDirectRPCResponseFrame(
+                            invocationId: req.invocationId,
+                            response: CrossDeviceCallResponse(callId: req.invocationId, status: "completed", result: .object(["via": .string("direct-late")]), error: nil),
+                            transferId: nil
+                        )))
+                    }
+                }
+            },
+            onBinaryFrame: nil,
+            onClosed: nil
+        )
+
+        // Subcase 1: Offline Cloud fails immediately -> direct still completes instead of aborting with result_unconfirmed
+        let offlineRes = await router.invokeDeviceCall(
+            targetDeviceId: "phone-b",
+            request: CrossDeviceCallRequest(tool: "device_status", arguments: [:], waitSeconds: 5),
+            legacyCloudInvoke: { _ in XCTFail("Must not use legacy fallback after socket write"); throw MacGatewayError.unreachable },
+            cloudRedeliveryInvoke: { _, _, _ in throw MacGatewayError.unreachable }
+        )
+        XCTAssertTrue(offlineRes.usedDirect)
+        XCTAssertEqual(offlineRes.response.status, "completed")
+        XCTAssertEqual(offlineRes.response.result?.objectValue?["via"]?.stringValue, "direct-late")
+
+        // Subcase 2: Slow Cloud (10s) -> direct terminal wins promptly (~1.35s) without waiting 10s
+        let started = Date()
+        let slowCloudRes = await router.invokeDeviceCall(
+            targetDeviceId: "phone-b",
+            request: CrossDeviceCallRequest(tool: "device_status", arguments: [:], waitSeconds: 5),
+            legacyCloudInvoke: { _ in XCTFail("Must not use legacy fallback"); throw MacGatewayError.unreachable },
+            cloudRedeliveryInvoke: { _, _, _ in
+                try await Task.sleep(for: .seconds(10))
+                return CrossDeviceCallResponse(callId: "cloud-slow", status: "completed", result: .object(["via": .string("cloud")]), error: nil)
+            }
+        )
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertTrue(slowCloudRes.usedDirect)
+        XCTAssertEqual(slowCloudRes.response.status, "completed")
+        XCTAssertLessThan(elapsed, 4.0)
+
+        await sA.close()
+        await sB.close()
+    }
+
+    func testArbiterAcceptsCrossDeviceClockSkewAndCapsErrorLength() async {
+        let nowMs: @Sendable () -> Int64 = { 1_800_000_000_000 }
+        let arbiter = PeerDirectExecutionArbiter(persistenceURL: nil, clockMs: nowMs)
+
+        // Peer clock 5s ahead (within 15s skew tolerance) -> accepted
+        let invSkew = UUID().uuidString.lowercased()
+        let skewRes = await arbiter.executeDeduplicated(
+            domainKey: "dom1", requesterDeviceId: "phone-b", executorDeviceId: "phone-a",
+            call: IOSDeviceCallItem(
+                callId: invSkew, tool: "device_status", args: [:],
+                deadlineAt: nowMs() + 30_000 + 5_000, invocationId: invSkew, requesterDeviceId: "phone-b"
+            ),
+            isConsentAllowed: { _ in true },
+            runExecutor: { _ in IOSDeviceCallResultPayload(status: "ok", result: .object([:]), durationMs: 1) }
+        )
+        XCTAssertEqual(skewRes.status, "ok")
+
+        // Peer clock 20s ahead (beyond 15s skew tolerance) -> rejected
+        let invOver = UUID().uuidString.lowercased()
+        let overRes = await arbiter.executeDeduplicated(
+            domainKey: "dom1", requesterDeviceId: "phone-b", executorDeviceId: "phone-a",
+            call: IOSDeviceCallItem(
+                callId: invOver, tool: "device_status", args: [:],
+                deadlineAt: nowMs() + 30_000 + 20_000, invocationId: invOver, requesterDeviceId: "phone-b"
+            ),
+            isConsentAllowed: { _ in true },
+            runExecutor: { _ in XCTFail("Must reject excessive deadline"); return IOSDeviceCallResultPayload(status: "ok", result: .null, durationMs: 0) }
+        )
+        XCTAssertEqual(PeerDirectExecutionArbiter.mapToClientResponse(invocationId: invOver, payload: overRes).error?.code, "invalid_deadline_at")
+
+        // Mapped error message stays <= 240 chars even if input is long
+        let mapped = PeerDirectExecutionArbiter.mapToClientResponse(
+            invocationId: invOver,
+            payload: IOSDeviceCallResultPayload(status: "error", result: .object(["message": .string(String(repeating: "x", count: 500))]), durationMs: 0)
+        )
+        XCTAssertLessThanOrEqual(mapped.error?.message.count ?? 999, 240)
+    }
+
+    func testIdleToActiveKeepaliveDoesNotCloseHealthySessionBeforeProbeTimeout() async throws {
+        final class MonoBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var v: Int64 = 1_000
+            func get() -> Int64 { lock.lock(); defer { lock.unlock() }; return v }
+            func advance(_ delta: Int64) { lock.lock(); v += delta; lock.unlock() }
+        }
+        let mono = MonoBox()
+        let env = try makeIdentitiesAndTrust()
+        let clockMs: @Sendable () -> Int64 = { 1_800_000_000_000 }
+        let pair = LoopbackTransport.makePair(aIdentity: env.idA, bIdentity: env.idB)
+        let sA = PeerDirectSession(transport: pair.a, localIdentity: env.idA, trustStore: env.trustA, nonceCache: PeerDirectNonceReplayCache(), clockMs: clockMs, monotonicMs: { mono.get() })
+        let sB = PeerDirectSession(transport: pair.b, localIdentity: env.idB, trustStore: env.trustB, nonceCache: PeerDirectNonceReplayCache(), clockMs: clockMs, monotonicMs: { mono.get() })
+        let capsA = PeerDirectLocalCapabilities(name: "iPhone", platform: .ios, features: [.rpc, .transfer], tools: [], consent: [:])
+        let capsB = PeerDirectLocalCapabilities(name: "Xiaomi", platform: .android, features: [.rpc, .transfer], tools: [], consent: [:])
+        async let h1 = sA.performHandshake(localCapabilities: capsA)
+        async let h2 = sB.performHandshake(localCapabilities: capsB)
+        _ = try await (h1, h2)
+        // Simulate 4s of idle silence before an RPC starts; ping goes out, then 300 ms passes with no pong yet.
+        // Previously this falsely killed the session because silentMs (4,300) >= 1,200 even though ping was just sent!
+        mono.advance(4_000)
+        await sA.setActiveRPCCount(1)
+        await sA.setHandlers(onTextFrame: { _, _ in }, onBinaryFrame: nil, onClosed: nil)
+        try await Task.sleep(for: .milliseconds(350)) // first active keepalive tick sends ping
+        mono.advance(300)
+        try await Task.sleep(for: .milliseconds(350)) // second active keepalive tick: only 300 ms since ping sent!
+        let stateAfter300 = await sA.state
+        XCTAssertEqual(stateAfter300, .ready)
+
+        // Once 1,200 ms elapses since ping was sent with still no inbound, keepalive closes the session
+        mono.advance(1_000)
+        try await Task.sleep(for: .milliseconds(400))
+        let stateAfterTimeout = await sA.state
+        XCTAssertEqual(stateAfterTimeout, .closed)
+        await sB.close()
+    }
+
+    func testTieBreakReplacementNotifiesOldDisconnectBeforePublishingWinner() async throws {
+        let env = try makeIdentitiesAndTrust()
+        let clockMs: @Sendable () -> Int64 = { 1_800_000_000_000 }
+        let capsA = PeerDirectLocalCapabilities(name: "iPhone", platform: .ios, features: [.rpc, .transfer], tools: [], consent: [:])
+        let capsB = PeerDirectLocalCapabilities(name: "Xiaomi", platform: .android, features: [.rpc, .transfer], tools: [], consent: [:])
+
+        // Session 1: inbound (initiated by phone-b, lexicographically larger -> loses tie-break)
+        let pair1 = LoopbackTransport.makePair(aIdentity: env.idA, bIdentity: env.idB, aDirection: .inbound, bDirection: .outbound)
+        let s1A = PeerDirectSession(transport: pair1.a, localIdentity: env.idA, trustStore: env.trustA, nonceCache: PeerDirectNonceReplayCache(), clockMs: clockMs)
+        let s1B = PeerDirectSession(transport: pair1.b, localIdentity: env.idB, trustStore: env.trustB, nonceCache: PeerDirectNonceReplayCache(), clockMs: clockMs)
+        async let hs1A = s1A.performHandshake(localCapabilities: capsA)
+        async let hs1B = s1B.performHandshake(localCapabilities: capsB)
+        let (info1, _) = try await (hs1A, hs1B)
+
+        // Session 2: outbound (initiated by phone-a, lexicographically smaller -> wins tie-break)
+        let pair2 = LoopbackTransport.makePair(aIdentity: env.idA, bIdentity: env.idB, aDirection: .outbound, bDirection: .inbound)
+        let s2A = PeerDirectSession(transport: pair2.a, localIdentity: env.idA, trustStore: env.trustA, nonceCache: PeerDirectNonceReplayCache(), clockMs: clockMs)
+        let s2B = PeerDirectSession(transport: pair2.b, localIdentity: env.idB, trustStore: env.trustB, nonceCache: PeerDirectNonceReplayCache(), clockMs: clockMs)
+        async let hs2A = s2A.performHandshake(localCapabilities: capsA)
+        async let hs2B = s2B.performHandshake(localCapabilities: capsB)
+        let (info2, _) = try await (hs2A, hs2B)
+
+        let idStore = PeerDirectIdentityStore(inMemoryOnly: true)
+        let mgr = PeerDirectSessionManager(identityStore: idStore, trustStore: env.trustA, clockMs: clockMs)
+        _ = await mgr.configure(domain: env.domainA)
+
+        actor EventLog {
+            var sessionVisibleDuringDisconnect: String? = "unset"
+            func record(_ id: String?) { sessionVisibleDuringDisconnect = id }
+        }
+        let log = EventLog()
+        await mgr.setCallbacks(
+            localCapabilitiesProvider: { capsA },
+            onPeerDisconnected: { peerId in
+                let active = await mgr.readySession(for: peerId)
+                await log.record(active?.id)
+            }
+        )
+
+        let adopted1 = await mgr.adoptAuthenticatedSession(s1A, info: info1)
+        XCTAssertTrue(adopted1)
+        let adopted2 = await mgr.adoptAuthenticatedSession(s2A, info: info2)
+        XCTAssertTrue(adopted2)
+
+        // During disconnect notification of replaced session 1, winner session 2 must NOT yet be published!
+        let visibleDuringDisconnect = await log.sessionVisibleDuringDisconnect
+        XCTAssertNil(visibleDuringDisconnect)
+        let finalActive = await mgr.readySession(for: "phone-b")
+        let finalActiveId = await finalActive?.id
+        let expectedWinnerId = await s2A.id
+        XCTAssertEqual(finalActiveId, expectedWinnerId)
+
+        await s1A.close()
+        await s1B.close()
+        await s2A.close()
+        await s2B.close()
     }
 }

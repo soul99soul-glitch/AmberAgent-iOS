@@ -245,7 +245,7 @@ class DeviceToolMailbox(
             args = args,
             deadlineAt = deadlineAtMs,
             invocationId = invocationId,
-            requesterDeviceId = requester?.id,
+            requesterDeviceId = if (invocationId != null) requester?.id else null,
         )
     }
 
@@ -1408,7 +1408,7 @@ class DeviceToolMailbox(
             publishNewCall(targetRecord)
         }
 
-        if (clientWaitDeadlineAtMs != null && !targetRecord.state.isTerminal) {
+        if (clientWaitDeadlineAtMs != null && !targetRecord.completion.isCompleted) {
             val remainingWaitMs = minOf(clientWaitDeadlineAtMs, targetRecord.deadlineAtMs) - clockMs()
             if (remainingWaitMs > 0L) {
                 withTimeoutOrNull(remainingWaitMs) {

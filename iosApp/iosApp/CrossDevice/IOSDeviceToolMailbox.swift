@@ -102,6 +102,7 @@ struct IOSDeviceCallResultPayload: Equatable, Sendable {
     let status: String
     let result: IOSDeviceToolJSONValue
     let durationMs: Int64
+    var screenshotJPEG: Data? = nil // Local only. Never serialize image bytes into a tool result.
 
     func encodeJSONData() throws -> Data {
         let obj: [String: Any] = [
@@ -433,6 +434,11 @@ final class IOSDeviceToolExecutor {
             }
             guard let data = image.jpegData(compressionQuality: 0.72) else {
                 return finish("error", ["message": "暂时无法获取 Amber 画面"])
+            }
+            if call.invocationId != nil {
+                var payload = finish("ok", ["mimeType": "image/jpeg"])
+                payload.screenshotJPEG = data
+                return payload
             }
             if let target = call.args["targetDeviceId"]?.stringValue, !target.isEmpty, let relayTransport {
                 guard canContinue(), consentStore.screenSnapshot,
@@ -846,7 +852,7 @@ final class IOSDeviceToolLoop {
         let domainKey = context?.domainKey ?? "default"
         let selfId = context?.selfDeviceId ?? "self"
         let executorRef = executor
-        return await executionArbiter.executeDeduplicated(
+        let payload = await executionArbiter.executeDeduplicated(
             domainKey: domainKey,
             requesterDeviceId: item.requesterDeviceId,
             executorDeviceId: selfId,
@@ -864,6 +870,25 @@ final class IOSDeviceToolLoop {
                 }.execute(normalizedItem, relayTransport: relayTransport)
             }
         )
+        guard item.invocationId != nil, payload.status == "ok" else { return payload }
+        guard let key = IOSDeviceToolExecutor.consentKey(for: item.tool),
+              executorRef.consentStore.consentMap[key] == true,
+              context?.domainKey == peerDirectDomainContextProvider?()?.domainKey else {
+            return IOSDeviceCallResultPayload(status: "denied", result: .object([:]), durationMs: payload.durationMs)
+        }
+        guard item.tool == "screen.snapshot", let relayTransport else { return payload }
+        guard let data = payload.screenshotJPEG, let requester = item.requesterDeviceId,
+              let relay = try? await relayTransport.createRelayItem(.init(
+                kind: "image", targetDeviceId: requester, targetPlatform: nil, mimeType: "image/jpeg",
+                filename: "amber-screen.jpg", text: nil, dataBase64: data.base64EncodedString(), ttlSeconds: 900
+              )) else {
+            return IOSDeviceCallResultPayload(status: "error", result: .object([
+                "message": .string("暂时无法返回 Amber 画面")
+            ]), durationMs: payload.durationMs)
+        }
+        return IOSDeviceCallResultPayload(status: "ok", result: .object([
+            "relayId": .string(relay.id), "mimeType": .string(relay.mimeType)
+        ]), durationMs: payload.durationMs)
     }
 
     var isRunning: Bool { loopTask?.isCancelled == false }
@@ -941,12 +966,15 @@ final class IOSDeviceToolLoop {
     /// so paired peers can fetch our SPKI pin during authoritative `?peerDirect=1` sync (§2).
     func announcePeerDirectIdentityIfNeeded() async {
         guard let transport, isAppActive, let peerDirect = peerDirectIdentityProvider?() else { return }
+        let activeGeneration = generation
         let payload = executor.buildCapabilitiesPayload(appVersion: appVersion, peerDirect: peerDirect)
         do {
             try await transport.putDeviceCapabilities(payload)
+            guard generation == activeGeneration else { return }
             needsAnnouncement = false
             needsConsentAnnouncement = false
         } catch MacGatewayError.unauthorized {
+            guard generation == activeGeneration else { return }
             detach()
             onRevoked?(transport)
             state = .revoked

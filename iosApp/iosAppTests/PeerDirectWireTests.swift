@@ -1,4 +1,5 @@
 import CryptoKit
+import Network
 import XCTest
 @testable import iosApp
 
@@ -125,6 +126,32 @@ final class PeerDirectWireTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
+
+        // Int64.min in JSON arguments must NOT crash StrictJSONParser (overflow trap)
+        let minIntReq = #"{"type":"rpc.request","invocationId":"\#(uuid1)","deadlineAt":1800000060000,"request":{"tool":"device_status","arguments":{"minInt":-9223372036854775808},"waitSeconds":5}}"#
+        XCTAssertNoThrow(try PeerDirectWireCodec.decodeTextFrame(Data(minIntReq.utf8)))
+
+        // Oversized transfer.chunk (> 65,536 bytes) -> 1009 messageTooLarge
+        var oversizeChunk = Data([0x41, 0x50, 0x44, 0x31, 0x02, 0x00, 0x00, 0x30])
+        oversizeChunk.append(PeerDirectWireCodec.uuidDisplayHexBytes(uuid1)!)
+        var seqBE = UInt32(1).bigEndian
+        withUnsafeBytes(of: &seqBE) { oversizeChunk.append(contentsOf: $0) }
+        var offBE = UInt64(0).bigEndian
+        withUnsafeBytes(of: &offBE) { oversizeChunk.append(contentsOf: $0) }
+        let overLen = UInt32(PeerDirectWireLimits.maxTransferChunkBytes + 1)
+        var lenBE = overLen.bigEndian
+        withUnsafeBytes(of: &lenBE) { oversizeChunk.append(contentsOf: $0) }
+        oversizeChunk.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 0]) // width, height, reserved
+        oversizeChunk.append(Data(repeating: 0x41, count: Int(overLen)))
+        do {
+            _ = try PeerDirectWireCodec.decodeBinaryFrame(oversizeChunk)
+            XCTFail("Expected messageTooLarge for oversized transfer chunk")
+        } catch let err as PeerDirectWireError {
+            XCTAssertEqual(err, .messageTooLarge)
+            XCTAssertEqual(err.webSocketCloseCode, 1009)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
     }
 
     // MARK: - §2 X.509 Certificate, SPKI Pinning & Trust Store
@@ -216,12 +243,23 @@ final class PeerDirectWireTests: XCTestCase {
     func testAddressFilterAndTieBreakingRules() {
         XCTAssertTrue(PeerDirectAddressFilter.isEligibleLocalUnicastHost("172.20.10.1"))
         XCTAssertTrue(PeerDirectAddressFilter.isEligibleLocalUnicastHost("192.168.43.1"))
+        XCTAssertTrue(PeerDirectAddressFilter.isEligibleLocalUnicastHost("192.168.43.1%en0"))
         XCTAssertTrue(PeerDirectAddressFilter.isEligibleLocalUnicastHost("10.0.0.2"))
         XCTAssertTrue(PeerDirectAddressFilter.isEligibleLocalUnicastHost("fe80::1%en0"))
+        XCTAssertTrue(PeerDirectAddressFilter.isEligibleLocalUnicastHost("::ffff:172.20.10.2"))
+        XCTAssertTrue(PeerDirectAddressFilter.isEligibleLocalUnicastHost("::ffff:192.168.43.1%en0"))
+        XCTAssertFalse(PeerDirectAddressFilter.isEligibleLocalUnicastHost("::ffff:127.0.0.1"))
+        XCTAssertFalse(PeerDirectAddressFilter.isEligibleLocalUnicastHost("::ffff:8.8.8.8"))
         XCTAssertFalse(PeerDirectAddressFilter.isEligibleLocalUnicastHost("127.0.0.1"))
         XCTAssertFalse(PeerDirectAddressFilter.isEligibleLocalUnicastHost("8.8.8.8"))
         XCTAssertFalse(PeerDirectAddressFilter.isEligibleLocalUnicastHost("192.168.1.255"))
         XCTAssertFalse(PeerDirectAddressFilter.isEligibleLocalUnicastHost("224.0.0.251"))
+
+        // NWWebSocket endpoint construction handles IPv4 zone suffixes (e.g. NWPath.gateways "192.168.43.1%en0") and IPv6 zones
+        let port = NWEndpoint.Port(rawValue: PeerDirectNetworkConstants.port)!
+        XCTAssertNotNil(PeerDirectNWWebSocketTransport.webSocketEndpoint(host: "192.168.43.1%en0", port: port))
+        XCTAssertNotNil(PeerDirectNWWebSocketTransport.webSocketEndpoint(host: "172.20.10.1", port: port))
+        XCTAssertNotNil(PeerDirectNWWebSocketTransport.webSocketEndpoint(host: "fe80::1%en0", port: port))
 
         // Tie-breaking: lexicographically smaller initiator deviceId wins
         XCTAssertTrue(PeerDirectAddressFilter.shouldKeepFirstConnection(

@@ -1853,12 +1853,22 @@ final class MacGatewayStore {
             byId[snap.deviceId] = snap
         }
         // Merge trusted peers cached from authoritative Cloud sync when offline / before Cloud responds
+        let directToolsUnion = PeerDirectExecutionArbiter.iosCallableTools.union([
+            "device_wake", "android_virtual_screen_run", "android_virtual_screen_screenshot",
+        ])
         for trusted in peerDirectTrustedPeers {
             let readyInfo = peerDirectReadyPeersById[trusted.deviceId]
             if var existing = byId[trusted.deviceId] {
                 if let readyInfo {
-                    if !readyInfo.tools.isEmpty { existing.tools = readyInfo.tools }
-                    if !readyInfo.consent.isEmpty { existing.consent = readyInfo.consent }
+                    // Preserve Cloud-only tools (e.g. screen.record) when Cloud is live and peer hasn't disabled all consents.
+                    if existing.live && (!readyInfo.tools.isEmpty || !readyInfo.consent.isEmpty) {
+                        let cloudOnlyTools = existing.tools.filter { !directToolsUnion.contains($0) && !readyInfo.tools.contains($0) }
+                        existing.tools = readyInfo.tools + cloudOnlyTools
+                        existing.consent.merge(readyInfo.consent) { _, new in new }
+                    } else {
+                        existing.tools = readyInfo.tools
+                        existing.consent = readyInfo.consent
+                    }
                 }
                 if existing.peerDirect == nil {
                     existing.peerDirect = PeerDirectIdentityInfo(v: 1, spkiSha256: trusted.spkiSha256)
@@ -1950,11 +1960,17 @@ final class MacGatewayStore {
                             appVersion: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0"
                         )
                         let hasAnyConsent = self.deviceToolConsent.anyEnabled
+                        let enabledTools: [String] = hasAnyConsent
+                            ? payload.tools.filter { tool in
+                                guard let key = IOSDeviceToolExecutor.consentKey(for: tool) else { return false }
+                                return payload.consent[key] == true
+                            }
+                            : []
                         return PeerDirectLocalCapabilities(
                             name: UIDevice.current.name,
                             platform: .ios,
                             features: [.rpc, .transfer],
-                            tools: hasAnyConsent ? payload.tools : [],
+                            tools: enabledTools,
                             consent: hasAnyConsent ? payload.consent : [:]
                         )
                     }
@@ -1962,13 +1978,14 @@ final class MacGatewayStore {
                 onReadyPeersChanged: { [weak self] readyIds, readyInfos in
                     await MainActor.run { [weak self] in
                         guard let self else { return }
+                        let previous = self.peerDirectReadyPeersById
                         if self.peerDirectReadyDeviceIds != readyIds {
                             self.peerDirectReadyDeviceIds = readyIds
                         }
                         if self.peerDirectReadyPeersById != readyInfos {
                             self.peerDirectReadyPeersById = readyInfos
                         }
-                        for (peerId, info) in readyInfos {
+                        for (peerId, info) in readyInfos where previous[peerId] != info {
                             Task {
                                 await self.peerScreenPreviewController.handlePeerReconnected(
                                     peerId,
@@ -2027,7 +2044,12 @@ final class MacGatewayStore {
         initFrame: PeerDirectTransferInitFrame
     ) async -> Bool {
         guard let domain = currentPeerDirectTrustDomain else { return false }
-        return peerDirectTrustStore.peer(forDeviceId: senderDeviceId, in: domain) != nil
+        guard peerDirectTrustStore.peer(forDeviceId: senderDeviceId, in: domain) != nil else { return false }
+        if initFrame.kind == .screenshot {
+            guard let id = initFrame.invocationId else { return false }
+            return await peerDirectRouter.acceptsScreenshot(invocationId: id, fromPeer: senderDeviceId)
+        }
+        return true
     }
 
     private func handlePeerDirectFileCommitted(_ receipt: PeerDirectTransferReceipt) async {
@@ -2059,10 +2081,16 @@ final class MacGatewayStore {
         from peerInfo: PeerDirectAuthenticatedPeerInfo,
         session: PeerDirectSession
     ) async {
-        let domainKey = currentPeerDirectTrustDomain?.storageKeySuffix ?? ""
+        guard let domain = currentPeerDirectTrustDomain, domain == session.localIdentity.domain,
+              peerDirectTrustStore.peer(forDeviceId: peerInfo.deviceId, in: domain)?.spkiSha256 == peerInfo.spkiSha256 else { return }
+        let domainKey = domain.storageKeySuffix
         switch frame {
         case .rpcRequest(let req):
-            await handleInboundDirectRPCRequest(req, from: peerInfo, session: session)
+            // Keep the read loop available for transfer ACKs and heartbeats during execution.
+            Task { [weak self] in
+                guard let self, self.currentPeerDirectTrustDomain == domain else { return }
+                await self.handleInboundDirectRPCRequest(req, from: peerInfo, session: session)
+            }
         case .rpcProgress(let prog):
             await peerDirectRouter.handleInboundProgress(prog, fromPeer: peerInfo.deviceId)
         case .rpcResponse(let resp):
@@ -2077,7 +2105,7 @@ final class MacGatewayStore {
             )
             try? await session.sendText(reply)
         case .transferAck(let ack):
-            await peerDirectTransferManager.handleInboundAck(ack)
+            await peerDirectTransferManager.handleInboundAck(ack, fromPeer: peerInfo.deviceId)
         case .transferCommit(let commit):
             let reply = await peerDirectTransferManager.handleInboundCommit(
                 commit,
@@ -2100,6 +2128,8 @@ final class MacGatewayStore {
         from peerInfo: PeerDirectAuthenticatedPeerInfo,
         session: PeerDirectSession
     ) async {
+        guard let domain = currentPeerDirectTrustDomain, domain == session.localIdentity.domain,
+              peerDirectTrustStore.peer(forDeviceId: peerInfo.deviceId, in: domain)?.spkiSha256 == peerInfo.spkiSha256 else { return }
         switch frame.kind {
         case .screenFrame:
             peerScreenPreviewController.handleInboundBinaryFrame(frame, fromPeer: peerInfo.deviceId)
@@ -2143,23 +2173,18 @@ final class MacGatewayStore {
         // §4.2 & §4.4: For direct `screen.snapshot`, deliver JPEG bytes over binary transfer instead of inline Base64.
         if req.request.tool == "screen.snapshot",
            clientResponse.status == "completed",
-           var resultObj = clientResponse.result?.objectValue,
-           let base64 = resultObj["dataBase64"]?.stringValue,
-           let jpegData = Data(base64Encoded: base64),
-           let source = try? PeerDirectDataByteSource(data: jpegData) {
-            if let tid = try? await peerDirectTransferManager.sendTransfer(
-                peerDeviceId: peerInfo.deviceId,
-                kind: .screenshot,
-                filename: "amber-screen.jpg",
-                mimeType: "image/jpeg",
-                source: source,
-                invocationId: req.invocationId,
-                sendText: { f in try await session.sendText(f) },
-                sendBinary: { b in try await session.sendBinary(b) }
-            ) {
-                screenshotTransferId = tid
-                resultObj.removeValue(forKey: "dataBase64")
-                resultObj["mimeType"] = .string("image/jpeg")
+           var resultObj = clientResponse.result?.objectValue {
+            if let jpegData = payload.screenshotJPEG, let source = try? PeerDirectDataByteSource(data: jpegData) {
+                screenshotTransferId = try? await peerDirectTransferManager.sendTransfer(
+                    peerDeviceId: peerInfo.deviceId, kind: .screenshot, filename: "amber-screen.jpg",
+                    mimeType: "image/jpeg", source: source, invocationId: req.invocationId,
+                    sendText: { f in try await session.sendText(f) },
+                    sendBinary: { b in try await session.sendBinary(b) }
+                )
+            }
+            if screenshotTransferId == nil {
+                resultObj["imageUnavailable"] = .bool(true)
+                resultObj["message"] = .string("画面未送达")
                 clientResponse.result = .object(resultObj)
             }
         }

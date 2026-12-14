@@ -144,10 +144,16 @@ final class PeerScreenPreviewTests: XCTestCase {
         let sentAfterCollapse = await recorder.sentFrames
         XCTAssertTrue(sentAfterCollapse.contains(.screenUnsubscribe(PeerDirectScreenUnsubscribeFrame(streamId: activeStreamId, reason: .hidden))))
 
+        controller.updateVisibility(conversationId: "conv-2", isChatTabVisible: true, isAppForeground: true)
+        XCTAssertFalse(controller.isVisible)
+        controller.updateVisibility(conversationId: "conv-1", isChatTabVisible: true, isAppForeground: true)
+        XCTAssertTrue(controller.isVisible)
+
         // Restore from capsule -> issues fresh streamId
         controller.restoreFromCapsule()
         let restoredStreamId = try XCTUnwrap(controller.binding?.streamId)
         XCTAssertNotEqual(restoredStreamId, activeStreamId)
+        XCTAssertFalse(controller.isVisible)
         XCTAssertEqual(controller.displayMode, .floating)
 
         // Switching to another conversation clears image and sends hidden WITHOUT stopping remote run

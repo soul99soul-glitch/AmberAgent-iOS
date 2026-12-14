@@ -34,6 +34,16 @@ private data class DeviceRenameRequest(
 private val UUID_V4_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 private val SAFE_INT_REGEX = Regex("^[1-9][0-9]{0,15}$")
 private const val MAX_JSON_SAFE_INT = 9_007_199_254_740_991L
+// Allow the three-key redelivery envelope around a full 64 KiB request. Legacy bodies keep their original limit.
+private const val MAX_REDELIVERY_ENVELOPE_BYTES = 256
+private val SHARED_PEER_TOOLS = setOf(
+    "device_status", "device_clipboard_read", "device_clipboard_write", "device_media_search",
+    "device_media_latest", "device_media_read", DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL,
+)
+private val PEER_TOOLS_BY_PLATFORM = mapOf(
+    "android" to SHARED_PEER_TOOLS + setOf("device_wake", "android_virtual_screen_run", DeviceToolMailbox.LEGACY_SCREEN_SNAPSHOT_TOOL),
+    "ios" to SHARED_PEER_TOOLS + setOf("local_calendar_list", "local_reminders_list"),
+)
 private val ALLOWED_PEER_REQUEST_KEYS = setOf("tool", "arguments", "waitSeconds", "conversationId")
 
 /**
@@ -325,7 +335,7 @@ internal fun Application.configureDeviceToolRoutes(
                 return@post call.respondError(400, "invalid_device_id")
             }
             val raw = try {
-                call.receiveChannel().readBoundedBody(DeviceToolMailbox.MAX_CLIENT_CALL_BODY_BYTES)
+                call.receiveChannel().readBoundedBody(DeviceToolMailbox.MAX_CLIENT_CALL_BODY_BYTES + MAX_REDELIVERY_ENVELOPE_BYTES)
                     ?.decodeToString(throwOnInvalidSequence = true)
             } catch (e: CancellationException) {
                 throw e
@@ -364,13 +374,22 @@ internal fun Application.configureDeviceToolRoutes(
                     ?: return@post call.respondError(400, "invalid_deadline_at")
                 val peerReqObj = body["peerRequest"] as? JsonObject
                     ?: return@post call.respondError(400, "invalid_call_request")
-                if (peerReqObj.keys.any { it !in ALLOWED_PEER_REQUEST_KEYS }) {
+                if (peerReqObj.toString().toByteArray(Charsets.UTF_8).size > DeviceToolMailbox.MAX_CLIENT_CALL_BODY_BYTES) {
+                    return@post call.respondError(413, "call_payload_too_large")
+                }
+                if (peerReqObj.keys.any { it !in ALLOWED_PEER_REQUEST_KEYS } ||
+                    peerReqObj["arguments"] !is JsonObject || (peerReqObj["waitSeconds"] ?: JsonNull) == JsonNull ||
+                    peerReqObj["conversationId"] == JsonPrimitive("")
+                ) {
                     return@post call.respondError(400, "invalid_call_request")
                 }
                 invocationId = parsedInvId
                 deadlineAtMs = parsedDeadline
                 requestObject = peerReqObj
             } else {
+                if (raw.toByteArray(Charsets.UTF_8).size > DeviceToolMailbox.MAX_CLIENT_CALL_BODY_BYTES) {
+                    return@post call.respondError(413, "call_payload_too_large")
+                }
                 invocationId = null
                 deadlineAtMs = null
                 requestObject = body
@@ -413,6 +432,12 @@ internal fun Application.configureDeviceToolRoutes(
             val pairedDevices = runCatching { state.loadDevicesStrict() }
                 .getOrElse { return@post call.respondError(500, "device_store_unavailable") }
 
+            if (hasRedeliveryKeys) {
+                val target = pairedDevices.firstOrNull { it.id == targetDeviceId }
+                if (target != null && tool !in PEER_TOOLS_BY_PLATFORM[target.platform.lowercase()].orEmpty()) {
+                    return@post call.respondError(400, "invalid_tool")
+                }
+            }
             val response = mailbox.invokeFromClient(
                 requester = requester,
                 targetDeviceId = targetDeviceId,

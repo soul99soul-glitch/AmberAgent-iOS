@@ -53,23 +53,19 @@ enum PeerDirectAddressFilter {
 
         var ipv4 = in_addr()
         if inet_pton(AF_INET, hostWithoutZone, &ipv4) == 1 {
-            let addr = UInt32(bigEndian: ipv4.s_addr)
-            let a = (addr >> 24) & 0xFF
-            let b = (addr >> 16) & 0xFF
-            let d = addr & 0xFF
-            if a == 0 || a == 127 || a >= 224 { return false } // unspecified, loopback, multicast, broadcast
-            if d == 0 || d == 255 { return false } // network/broadcast host
-            let is10 = (a == 10)
-            let is172 = (a == 172 && (16...31).contains(b))
-            let is192 = (a == 192 && b == 168)
-            let isLinkLocal = (a == 169 && b == 254)
-            return is10 || is172 || is192 || isLinkLocal
+            return isEligibleLocalUnicastIPv4(UInt32(bigEndian: ipv4.s_addr))
         }
 
         var ipv6 = in6_addr()
         if inet_pton(AF_INET6, hostWithoutZone, &ipv6) == 1 {
             let bytes = withUnsafeBytes(of: ipv6) { Array($0) }
             guard bytes.count == 16 else { return false }
+            // Unwrap IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) delivered by dual-stack sockets.
+            if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+                let mapped = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16)
+                    | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+                return isEligibleLocalUnicastIPv4(mapped)
+            }
             let isAllZero = bytes.allSatisfy { $0 == 0 }
             let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
             let isMulticast = bytes[0] == 0xFF
@@ -79,6 +75,19 @@ enum PeerDirectAddressFilter {
             return isLinkLocal || isULA
         }
         return false
+    }
+
+    private static func isEligibleLocalUnicastIPv4(_ addr: UInt32) -> Bool {
+        let a = (addr >> 24) & 0xFF
+        let b = (addr >> 16) & 0xFF
+        let d = addr & 0xFF
+        if a == 0 || a == 127 || a >= 224 { return false } // unspecified, loopback, multicast, broadcast
+        if d == 0 || d == 255 { return false } // network/broadcast host
+        let is10 = (a == 10)
+        let is172 = (a == 172 && (16...31).contains(b))
+        let is192 = (a == 192 && b == 168)
+        let isLinkLocal = (a == 169 && b == 254)
+        return is10 || is172 || is192 || isLinkLocal
     }
 
     static func isDisallowedInterfaceName(_ name: String) -> Bool {
@@ -178,7 +187,8 @@ actor PeerDirectSession {
     private var lastValidInboundMonoMs: Int64 = 0
     private var activeRPCCount: Int = 0
     private var sendQueueInFlight = false
-    private var sendWaiters: [CheckedContinuation<Void, Never>] = []
+    private var controlSendWaiters: [CheckedContinuation<Void, Never>] = []
+    private var dataSendWaiters: [CheckedContinuation<Void, Never>] = []
 
     var onTextFrame: (@Sendable (PeerDirectTextFrame, PeerDirectAuthenticatedPeerInfo) async -> Void)?
     var onBinaryFrame: (@Sendable (PeerDirectBinaryFrame, PeerDirectAuthenticatedPeerInfo) async -> Void)?
@@ -208,6 +218,7 @@ actor PeerDirectSession {
         self.onTextFrame = onTextFrame
         self.onBinaryFrame = onBinaryFrame
         self.onClosed = onClosed
+        if state == .ready, readLoopTask == nil, let peerInfo { startLoops(peerInfo: peerInfo) }
     }
 
     func setActiveRPCCount(_ count: Int) {
@@ -222,7 +233,8 @@ actor PeerDirectSession {
         budgetMs: Int64 = PeerDirectNetworkConstants.handshakeTimeoutMs
     ) async throws -> PeerDirectAuthenticatedPeerInfo {
         guard state == .handshaking else { throw PeerDirectSessionError.disconnected }
-        let effectiveBudgetMs = min(PeerDirectNetworkConstants.handshakeTimeoutMs, max(50, budgetMs))
+        guard budgetMs > 0 else { await close(); throw PeerDirectSessionError.handshakeTimeout }
+        let effectiveBudgetMs = min(PeerDirectNetworkConstants.handshakeTimeoutMs, budgetMs)
         let domain = localIdentity.domain
 
         // Reverse-lookup peer deviceId strictly from verified TLS certificate SPKI pin (§2)
@@ -283,6 +295,7 @@ actor PeerDirectSession {
                   peerHello.platform.rawValue == trustedPeer.platform.lowercased(),
                   peerHello.features.contains(.rpc),
                   peerHello.features.contains(.transfer),
+                  (peerHello.platform == .android || !peerHello.features.contains(.screen)),
                   let peerNonceRaw = Data(base64Encoded: peerHello.nonce), peerNonceRaw.count == 32 else {
                 await close(code: 1008)
                 throw PeerDirectSessionError.handshakeMismatch("hello_identity_mismatch")
@@ -346,10 +359,11 @@ actor PeerDirectSession {
                 direction: transport.direction,
                 initiatorNonceRaw: initiatorNonceRaw
             )
+            guard state == .handshaking else { throw PeerDirectSessionError.handshakeTimeout }
             self.peerInfo = info
             self.state = .ready
             self.lastValidInboundMonoMs = monotonicMs()
-            startLoops(peerInfo: info)
+            if onTextFrame != nil { startLoops(peerInfo: info) }
             return info
         } catch {
             if state == .closed {
@@ -367,13 +381,13 @@ actor PeerDirectSession {
     func sendText(_ frame: PeerDirectTextFrame) async throws {
         guard state == .ready else { throw PeerDirectSessionError.notReady }
         let data = try PeerDirectWireCodec.encodeTextFrame(frame)
-        try await sendRaw(.text(data))
+        try await sendRaw(.text(data), priorityControl: true)
     }
 
     func sendBinary(_ frame: PeerDirectBinaryFrame) async throws {
         guard state == .ready else { throw PeerDirectSessionError.notReady }
         let data = try PeerDirectWireCodec.encodeBinaryFrame(frame)
-        try await sendRaw(.binary(data))
+        try await sendRaw(.binary(data), priorityControl: false)
     }
 
     func close(code: UInt16 = 1000) async {
@@ -387,26 +401,35 @@ actor PeerDirectSession {
         await transport.close(code: code)
         let closedHandler = onClosed
         onClosed = nil
+        onTextFrame = nil
+        onBinaryFrame = nil
         if let closedHandler {
             await closedHandler(id, info)
         }
     }
 
-    // Serialized single-frame WS writer (§4.4 #2)
-    private func sendRaw(_ message: PeerDirectTransportMessage) async throws {
+    // Serialized single-frame WS writer prioritizing control frames over binary data chunks (§4.4 #2)
+    private func sendRaw(_ message: PeerDirectTransportMessage, priorityControl: Bool = true) async throws {
         while sendQueueInFlight {
             await withCheckedContinuation { cont in
-                sendWaiters.append(cont)
+                if priorityControl {
+                    controlSendWaiters.append(cont)
+                } else {
+                    dataSendWaiters.append(cont)
+                }
             }
         }
         sendQueueInFlight = true
         defer {
             sendQueueInFlight = false
-            if !sendWaiters.isEmpty {
-                let next = sendWaiters.removeFirst()
-                next.resume()
+            if !controlSendWaiters.isEmpty {
+                controlSendWaiters.removeFirst().resume()
+            } else if !dataSendWaiters.isEmpty {
+                dataSendWaiters.removeFirst().resume()
             }
         }
+        try Task.checkCancellation()
+        guard state != .closed else { throw PeerDirectSessionError.disconnected }
         try await transport.send(message)
     }
 
@@ -471,9 +494,14 @@ actor PeerDirectSession {
                 ? PeerDirectNetworkConstants.activeNoInboundTimeoutMs
                 : PeerDirectNetworkConstants.idleNoInboundTimeoutMs
 
-            if outstandingPing != nil && silentMs >= disconnectThreshold {
-                await close(code: 1001)
-                return
+            if let ping = outstandingPing {
+                if lastValidInboundMonoMs >= ping.sentMonoMs {
+                    // Valid inbound arrived after probe was sent; link is healthy (§4.2).
+                    outstandingPing = nil
+                } else if silentMs >= disconnectThreshold && now - ping.sentMonoMs >= disconnectThreshold {
+                    await close(code: 1001)
+                    return
+                }
             }
 
             let pingInterval = isActive
@@ -520,6 +548,19 @@ final class PeerDirectNWWebSocketTransport: PeerDirectWireTransport, @unchecked 
         self.direction = direction
         self.verifiedPeerSpkiSha256 = verifiedPeerSpkiSha256
         self.verifiedPeerPublicKey = verifiedPeerPublicKey
+    }
+
+    // Network.framework needs a URL endpoint to construct the RFC 6455 GET / upgrade.
+    static func webSocketEndpoint(host: String, port: NWEndpoint.Port) -> NWEndpoint? {
+        let authority: String
+        if host.contains(":") {
+            authority = "[\(host.replacingOccurrences(of: "%", with: "%25"))]"
+        } else {
+            // NWPath.gateways may include an interface zone suffix on IPv4 (e.g. "192.168.43.1%en0").
+            authority = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        }
+        guard let url = URL(string: "wss://\(authority):\(port.rawValue)/") else { return nil }
+        return .url(url)
     }
 
     func send(_ message: PeerDirectTransportMessage) async throws {
@@ -581,7 +622,8 @@ final class PeerDirectNWWebSocketTransport: PeerDirectWireTransport, @unchecked 
         localIdentity: PeerDirectLocalIdentity,
         trustStore: PeerDirectTrustStore,
         verifyQueue: DispatchQueue,
-        onVerifiedPeer: @escaping @Sendable (PeerDirectCrypto.VerifiedPeerCertificate) -> Void
+        isListener: Bool = false,
+        onVerifiedPeer: @escaping @Sendable (PeerDirectCrypto.VerifiedPeerCertificate) -> Void = { _ in }
     ) -> NWParameters? {
         guard let secIdentity = localIdentity.makeSecIdentity(),
               let secRef = sec_identity_create(secIdentity) else {
@@ -616,12 +658,18 @@ final class PeerDirectNWWebSocketTransport: PeerDirectWireTransport, @unchecked 
         tcpOptions.connectionTimeout = 2
 
         let wsOptions = NWProtocolWebSocket.Options()
-        wsOptions.autoReplyPing = false
+        if isListener {
+            wsOptions.setClientRequestHandler(verifyQueue) { _, _ in
+                NWProtocolWebSocket.Response(status: .accept, subprotocol: nil)
+            }
+        }
+        wsOptions.autoReplyPing = true
         wsOptions.maximumMessageSize = PeerDirectWireLimits.binaryHeaderBytes + PeerDirectWireLimits.maxScreenFramePayloadBytes
 
         let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
         params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
         params.allowLocalEndpointReuse = true
+        params.preferNoProxies = true
         // Allow hotspot downstream interfaces (e.g. bridge100) as well as Wi-Fi; prohibit cellular uplink & VPN.
         params.prohibitedInterfaceTypes = [.cellular]
         return params
@@ -661,9 +709,14 @@ actor PeerDirectSessionManager {
     private var gatewayHosts: [String] = []
     private var dialState = DialState()
 
+    private struct ReadyWaiter {
+        let continuation: CheckedContinuation<PeerDirectSession?, Never>
+        let timeout: Task<Void, Never>
+    }
+
     private var sessionsByPeerId: [String: PeerDirectSession] = [:]
     private var peerInfoByPeerId: [String: PeerDirectAuthenticatedPeerInfo] = [:]
-    private var readyWaitersByPeerId: [String: [CheckedContinuation<PeerDirectSession?, Never>]] = [:]
+    private var readyWaitersByPeerId: [String: [UUID: ReadyWaiter]] = [:]
 
     var onReadyPeersChanged: (@Sendable (Set<String>, [String: PeerDirectAuthenticatedPeerInfo]) async -> Void)?
     var onInboundTextFrame: (@Sendable (PeerDirectTextFrame, PeerDirectAuthenticatedPeerInfo, PeerDirectSession) async -> Void)?
@@ -715,7 +768,7 @@ actor PeerDirectSessionManager {
     }
 
     func setForegroundActive(_ active: Bool) async {
-        guard isForegroundActive != active else { return }
+        guard active || isForegroundActive else { return }
         isForegroundActive = active
         if active {
             await startNetworkingIfEligible()
@@ -769,8 +822,8 @@ actor PeerDirectSessionManager {
     @discardableResult
     func adoptAuthenticatedSession(_ session: PeerDirectSession, info: PeerDirectAuthenticatedPeerInfo) async -> Bool {
         let peerId = info.deviceId
-        if let existing = sessionsByPeerId[peerId], let existingInfo = peerInfoByPeerId[peerId],
-           let selfId = activeDomain?.selfDeviceId {
+        while let existing = sessionsByPeerId[peerId], let existingInfo = peerInfoByPeerId[peerId],
+              let selfId = activeDomain?.selfDeviceId {
             let keepExisting = PeerDirectAddressFilter.shouldKeepFirstConnection(
                 selfDeviceId: selfId,
                 peerDeviceId: peerId,
@@ -782,17 +835,16 @@ actor PeerDirectSessionManager {
             if keepExisting {
                 await session.close(code: 1000)
                 return false
-            } else {
-                sessionsByPeerId[peerId] = session
-                peerInfoByPeerId[peerId] = info
-                await wireSessionHandlers(session)
-                await existing.close(code: 1000)
-                resumeReadyWaiters(for: peerId, with: session)
-                await notifyReadyPeersChanged()
-                return true
             }
+            // Close replaced session and notify disconnected BEFORE publishing the winning session so
+            // in-flight operations on the new session cannot be torn down by the replaced session's cleanup.
+            sessionsByPeerId.removeValue(forKey: peerId)
+            peerInfoByPeerId.removeValue(forKey: peerId)
+            await existing.close(code: 1000)
+            await onPeerDisconnected?(peerId)
         }
 
+        guard await session.state == .ready else { return false }
         sessionsByPeerId[peerId] = session
         peerInfoByPeerId[peerId] = info
         dialState.consecutiveFailures = 0
@@ -807,17 +859,19 @@ actor PeerDirectSessionManager {
         if let existing = sessionsByPeerId[peerDeviceId] {
             return existing
         }
-        guard activeDomain != nil, localIdentity != nil, hasTrustedPeer(peerDeviceId), budgetMs > 0 else {
+        guard isForegroundActive, activeDomain != nil, localIdentity != nil, hasTrustedPeer(peerDeviceId), budgetMs > 0 else {
             return nil
         }
         triggerImmediateDialIfNeeded()
 
         return await withCheckedContinuation { cont in
-            readyWaitersByPeerId[peerDeviceId, default: []].append(cont)
-            Task { [weak self] in
+            let id = UUID()
+            let timeout = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(Int(max(10, budgetMs))))
-                await self?.expireReadyWaiters(for: peerDeviceId)
+                guard !Task.isCancelled else { return }
+                await self?.expireReadyWaiter(for: peerDeviceId, id: id)
             }
+            readyWaitersByPeerId[peerDeviceId, default: [:]][id] = ReadyWaiter(continuation: cont, timeout: timeout)
         }
     }
 
@@ -835,13 +889,9 @@ actor PeerDirectSessionManager {
     /// Refreshes local capabilities on consent change: drops existing sessions so peers re-handshake with updated consent/tools.
     func refreshAfterConsentChange() async {
         guard isForegroundActive, activeDomain != nil else { return }
-        for (peerId, session) in sessionsByPeerId {
+        for session in sessionsByPeerId.values {
             await session.close(code: 1000)
-            await onPeerDisconnected?(peerId)
         }
-        sessionsByPeerId.removeAll()
-        peerInfoByPeerId.removeAll()
-        await notifyReadyPeersChanged()
         triggerImmediateDialIfNeeded()
     }
 
@@ -874,6 +924,8 @@ actor PeerDirectSessionManager {
         pathMonitor = nil
         discoveredEndpoints.removeAll()
         gatewayHosts.removeAll()
+        dialState.lastSuccessfulHost = nil
+        dialState.consecutiveFailures = 0
 
         let existing = sessionsByPeerId
         sessionsByPeerId.removeAll()
@@ -892,18 +944,11 @@ actor PeerDirectSessionManager {
         guard listener == nil else { return }
         guard let port = NWEndpoint.Port(rawValue: PeerDirectNetworkConstants.port) else { return }
 
-        final class CertBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var value: PeerDirectCrypto.VerifiedPeerCertificate?
-            func set(_ v: PeerDirectCrypto.VerifiedPeerCertificate) { lock.lock(); value = v; lock.unlock() }
-            func get() -> PeerDirectCrypto.VerifiedPeerCertificate? { lock.lock(); defer { lock.unlock() }; return value }
-        }
-        let certBox = CertBox()
         guard let params = PeerDirectNWWebSocketTransport.makeTLSWebSocketParameters(
             localIdentity: identity,
             trustStore: trustStore,
             verifyQueue: networkQueue,
-            onVerifiedPeer: { certBox.set($0) }
+            isListener: true
         ) else { return }
 
         do {
@@ -913,15 +958,15 @@ actor PeerDirectSessionManager {
             txt["v"] = "1"
             let randomName = "ap-\(UUID().uuidString.prefix(8).lowercased())"
             newListener.service = NWListener.Service(name: randomName, type: PeerDirectNetworkConstants.bonjourType, txtRecord: txt)
-            newListener.newConnectionHandler = { [weak self] connection in
-                guard let self else { connection.cancel(); return }
+            newListener.newConnectionHandler = { [weak self, weak newListener] connection in
+                guard let self, let newListener else { connection.cancel(); return }
                 Task {
-                    await self.handleInboundNWConnection(connection, verifiedPeerBox: certBox)
+                    await self.handleInboundNWConnection(connection, listener: newListener)
                 }
             }
-            newListener.stateUpdateHandler = { [weak self] state in
-                if case .failed = state {
-                    Task { await self?.handleListenerFailed() }
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                if case .failed = state, let newListener {
+                    Task { await self?.handleListenerFailed(newListener) }
                 }
             }
             newListener.start(queue: networkQueue)
@@ -931,7 +976,8 @@ actor PeerDirectSessionManager {
         }
     }
 
-    private func handleListenerFailed() {
+    private func handleListenerFailed(_ failed: NWListener) {
+        guard listener === failed else { return }
         listener?.cancel()
         listener = nil
     }
@@ -941,9 +987,15 @@ actor PeerDirectSessionManager {
         let descriptor = NWBrowser.Descriptor.bonjour(type: PeerDirectNetworkConstants.bonjourType, domain: nil)
         let params = NWParameters()
         params.includePeerToPeer = false
+        let randomName = listener?.service?.name
         let newBrowser = NWBrowser(for: descriptor, using: params)
         newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            let endpoints = results.map(\.endpoint)
+            let endpoints = results.compactMap { result -> NWEndpoint? in
+                guard case .service(let name, _, _, let interface) = result.endpoint,
+                      name != randomName,
+                      interface.map({ !PeerDirectAddressFilter.isDisallowedInterfaceName($0.name) }) ?? true else { return nil }
+                return result.endpoint
+            }
             Task { [weak self] in
                 await self?.handleDiscoveredEndpoints(endpoints)
             }
@@ -954,7 +1006,7 @@ actor PeerDirectSessionManager {
 
     private func startPathMonitorIfNeeded() {
         guard pathMonitor == nil else { return }
-        let monitor = NWPathMonitor()
+        let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
         monitor.pathUpdateHandler = { [weak self] path in
             let gateways: [String] = path.gateways.compactMap { endpoint in
                 guard case .hostPort(let host, _) = endpoint else { return nil }
@@ -987,9 +1039,9 @@ actor PeerDirectSessionManager {
             dialState.generation &+= 1
             dialState.consecutiveFailures = 0
             dialState.lastSuccessfulHost = nil
-            // Network generation changed: invalidate stale connections cleanly (§3)
-            let gen = dialState.generation
-            await dialCandidatesIfNeeded(generation: gen)
+            await disconnectPeers(Set(sessionsByPeerId.keys))
+            await startNetworkingIfEligible()
+            await dialCandidatesIfNeeded(generation: dialState.generation)
         }
     }
 
@@ -1026,6 +1078,11 @@ actor PeerDirectSessionManager {
             targets.append(ep)
         }
 
+        // Reserve one slot for Bonjour even when the router advertises IPv4 and IPv6 gateways.
+        if let service = discoveredEndpoints.first, targets.count > 1 {
+            targets.removeAll { $0 == service }
+            targets.insert(service, at: min(1, targets.count))
+        }
         let slots = PeerDirectNetworkConstants.maxConcurrentDialsPerGeneration - dialState.activeDials
         for endpoint in targets.prefix(slots) {
             dialState.activeDials += 1
@@ -1041,6 +1098,24 @@ actor PeerDirectSessionManager {
         }
         guard generation == dialState.generation, isForegroundActive else { return }
 
+        let started = monotonicMs()
+        let host: String
+        switch endpoint {
+        case .hostPort(let address, _):
+            host = "\(address)"
+        case .service(let name, let type, let domain, _):
+            guard let address = await PeerBonjourAddress.resolve(name: name, type: type, domain: domain) else {
+                recordDialFailure(generation: generation)
+                return
+            }
+            host = address
+        default: return
+        }
+        guard generation == dialState.generation, isForegroundActive,
+              PeerDirectAddressFilter.isEligibleLocalUnicastHost(host),
+              let port = NWEndpoint.Port(rawValue: PeerDirectNetworkConstants.port),
+              let urlEndpoint = PeerDirectNWWebSocketTransport.webSocketEndpoint(host: host, port: port) else { return }
+
         final class CertBox: @unchecked Sendable {
             private let lock = NSLock()
             private var value: PeerDirectCrypto.VerifiedPeerCertificate?
@@ -1055,8 +1130,10 @@ actor PeerDirectSessionManager {
             onVerifiedPeer: { certBox.set($0) }
         ) else { return }
 
-        let connection = NWConnection(to: endpoint, using: params)
-        let ready = await startAndWaitForNWReady(connection: connection, timeoutMs: PeerDirectNetworkConstants.handshakeTimeoutMs)
+        if case .service(_, _, _, let interface) = endpoint { params.requiredInterface = interface }
+        let connection = NWConnection(to: urlEndpoint, using: params)
+        let remaining = PeerDirectNetworkConstants.handshakeTimeoutMs - (monotonicMs() - started)
+        let ready = await startAndWaitForNWReady(connection: connection, timeoutMs: max(1, remaining))
         guard ready, generation == dialState.generation, isForegroundActive,
               let verified = certBox.get() else {
             connection.cancel()
@@ -1071,27 +1148,27 @@ actor PeerDirectSessionManager {
             verifiedPeerSpkiSha256: verified.spkiSha256,
             verifiedPeerPublicKey: verified.publicKey
         )
-        await completeHandshakeAndAdopt(transport: transport, identity: identity, endpoint: endpoint, generation: generation)
+        await completeHandshakeAndAdopt(transport: transport, identity: identity, endpoint: endpoint, generation: generation, started: started)
     }
 
     private func handleInboundNWConnection(
         _ connection: NWConnection,
-        verifiedPeerBox: AnyObject
+        listener: NWListener
     ) async {
-        guard isForegroundActive, let identity = localIdentity else {
+        guard self.listener === listener, isForegroundActive, let identity = localIdentity,
+              case .hostPort(let host, _) = connection.endpoint,
+              PeerDirectAddressFilter.isEligibleLocalUnicastHost("\(host)") else {
             connection.cancel()
             return
         }
-        // Extract verified peer certificate from connection's TLS metadata once ready
+        let generation = dialState.generation
+        let started = monotonicMs()
         let ready = await startAndWaitForNWReady(connection: connection, timeoutMs: PeerDirectNetworkConstants.handshakeTimeoutMs)
-        guard ready, isForegroundActive,
-              let tlsMeta = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
-              let secTrustRef = sec_protocol_metadata_copy_peer_public_key(tlsMeta.securityProtocolMetadata) as AnyObject? else {
-            // Re-verify leaf cert directly from TLS metadata
+        guard ready, isForegroundActive, self.listener === listener, generation == dialState.generation,
+              let tlsMeta = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else {
             connection.cancel()
             return
         }
-        _ = secTrustRef
         var verifiedLeaf: PeerDirectCrypto.VerifiedPeerCertificate?
         sec_protocol_metadata_access_peer_certificate_chain(tlsMeta.securityProtocolMetadata) { secCert in
             guard verifiedLeaf == nil else { return }
@@ -1111,14 +1188,15 @@ actor PeerDirectSessionManager {
             verifiedPeerSpkiSha256: verified.spkiSha256,
             verifiedPeerPublicKey: verified.publicKey
         )
-        await completeHandshakeAndAdopt(transport: transport, identity: identity, endpoint: nil, generation: dialState.generation)
+        await completeHandshakeAndAdopt(transport: transport, identity: identity, endpoint: nil, generation: generation, started: started)
     }
 
     private func completeHandshakeAndAdopt(
         transport: any PeerDirectWireTransport,
         identity: PeerDirectLocalIdentity,
         endpoint: NWEndpoint?,
-        generation: UInt64
+        generation: UInt64,
+        started: Int64
     ) async {
         let caps = await localCapabilitiesProvider?() ?? PeerDirectLocalCapabilities(name: "iPhone", tools: [], consent: [:])
         let session = PeerDirectSession(
@@ -1130,8 +1208,10 @@ actor PeerDirectSessionManager {
             monotonicMs: monotonicMs
         )
         do {
-            let info = try await session.performHandshake(localCapabilities: caps)
-            guard generation == dialState.generation, isForegroundActive else {
+            let remaining = PeerDirectNetworkConstants.handshakeTimeoutMs - (monotonicMs() - started)
+            let info = try await session.performHandshake(localCapabilities: caps, budgetMs: remaining)
+            guard generation == dialState.generation, isForegroundActive, activeDomain == identity.domain,
+                  trustStore.peer(forDeviceId: info.deviceId, in: identity.domain)?.spkiSha256 == info.spkiSha256 else {
                 await session.close(code: 1000)
                 return
             }
@@ -1140,7 +1220,10 @@ actor PeerDirectSessionManager {
             }
             await adoptAuthenticatedSession(session, info: info)
         } catch {
-            recordDialFailure(generation: generation)
+            await session.close()
+            if endpoint != nil {
+                recordDialFailure(generation: generation)
+            }
         }
     }
 
@@ -1213,16 +1296,24 @@ actor PeerDirectSessionManager {
             peerInfoByPeerId.removeValue(forKey: peerId)
             await onPeerDisconnected?(peerId)
             await notifyReadyPeersChanged()
+            recordDialFailure(generation: dialState.generation)
         }
     }
 
     private func resumeReadyWaiters(for peerId: String, with session: PeerDirectSession?) {
         guard let waiters = readyWaitersByPeerId.removeValue(forKey: peerId) else { return }
-        for w in waiters { w.resume(returning: session) }
+        for w in waiters.values {
+            w.timeout.cancel()
+            w.continuation.resume(returning: session)
+        }
     }
 
-    private func expireReadyWaiters(for peerId: String) {
-        resumeReadyWaiters(for: peerId, with: sessionsByPeerId[peerId])
+    private func expireReadyWaiter(for peerId: String, id: UUID) {
+        if let waiter = readyWaitersByPeerId[peerId]?.removeValue(forKey: id) {
+            waiter.timeout.cancel()
+            waiter.continuation.resume(returning: sessionsByPeerId[peerId])
+        }
+        if readyWaitersByPeerId[peerId]?.isEmpty == true { readyWaitersByPeerId[peerId] = nil }
     }
 
     private func notifyReadyPeersChanged() async {
@@ -1233,5 +1324,46 @@ actor PeerDirectSessionManager {
 private extension NWEndpoint {
     static func endpointForHost(_ host: String, port: NWEndpoint.Port) -> NWEndpoint {
         .hostPort(host: NWEndpoint.Host(host), port: port)
+    }
+}
+
+// Resolve the service on the run loop, then dial only a numeric LAN address at the fixed port.
+@MainActor
+private final class PeerBonjourAddress: NSObject, @preconcurrency NetServiceDelegate {
+    private var reply: CheckedContinuation<String?, Never>?
+
+    static func resolve(name: String, type: String, domain: String) async -> String? {
+        let delegate = PeerBonjourAddress()
+        let service = NetService(domain: domain, type: type, name: name)
+        service.delegate = delegate
+        defer {
+            service.stop()
+            service.delegate = nil
+            withExtendedLifetime(delegate) {}
+        }
+        return await withCheckedContinuation { continuation in
+            delegate.reply = continuation
+            service.resolve(withTimeout: 1)
+        }
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        let address = sender.addresses?.lazy.compactMap { data -> String? in
+            data.withUnsafeBytes { buffer in
+                guard let base = buffer.baseAddress, buffer.count >= MemoryLayout<sockaddr>.size else { return nil }
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                guard getnameinfo(base.assumingMemoryBound(to: sockaddr.self), socklen_t(buffer.count),
+                                  &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
+                let value = String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                return PeerDirectAddressFilter.isEligibleLocalUnicastHost(value) ? value : nil
+            }
+        }.first
+        reply?.resume(returning: address)
+        reply = nil
+    }
+
+    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        reply?.resume(returning: nil)
+        reply = nil
     }
 }

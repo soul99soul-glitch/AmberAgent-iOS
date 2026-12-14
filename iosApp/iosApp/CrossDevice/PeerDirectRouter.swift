@@ -22,17 +22,18 @@ struct PeerDirectInvocationRecord: Codable, Equatable, Sendable {
     var resultJSON: Data?
     var durationMs: Int64?
     var updatedAtMs: Int64
+    var screenshotFile: String? = nil
 }
 
 /// Executor-side single deduplication arbiter (§5.2).
 /// Shared across Direct WSS `rpc.request`, Cloud SSE `device_call.queued`, Cloud long-poll, and APNs wakeup poll.
 actor PeerDirectExecutionArbiter {
     static let retentionAfterDeadlineMs: Int64 = 600_000 // D + 10 min
+    static let deadlineSkewToleranceMs: Int64 = 15_000 // Matches Android PeerDirectInvocationArbiter clock skew tolerance
     static let maxConcurrentPerDevice = 2
     static let defaultRateLimitPerMinute = 6
     static let interactiveRateLimitPerMinute = 30
     static let rateLimitWindowMs: Int64 = 60_000
-    static let maxRetainedTerminalRecords = 512
 
     static let iosCallableTools: Set<String> = [
         "device_status",
@@ -136,8 +137,7 @@ actor PeerDirectExecutionArbiter {
         onAccepted: (@Sendable () async -> Void)? = nil,
         runExecutor: @Sendable (IOSDeviceCallItem) async -> IOSDeviceCallResultPayload
     ) async -> IOSDeviceCallResultPayload {
-        let now = clockMs()
-        pruneExpired(now: now)
+        pruneExpired(now: clockMs())
 
         // Legacy call without invocationId runs directly through existing executor semantics (§5.2)
         guard let invocationId = call.invocationId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -175,6 +175,9 @@ actor PeerDirectExecutionArbiter {
         let canonicalArgs = Self.canonicalJSON(normalizedArgs)
         let dedupKey = "\(domainKey)|\(requester)|\(executorDeviceId)|\(invocationId)"
 
+        // The consent lookup can suspend. Keep lookup of K through durable claim in one actor turn.
+        let allowed = await isConsentAllowed(call.tool)
+        let now = clockMs()
         // Check existing record for K first (before rate limit & concurrency)
         if var existing = records[dedupKey] {
             guard existing.tool == call.tool,
@@ -200,12 +203,25 @@ actor PeerDirectExecutionArbiter {
                         durationMs: 0
                     )
                 }
+                guard allowed else {
+                    return IOSDeviceCallResultPayload(status: "denied", result: .object([:]), durationMs: 0)
+                }
                 await onAccepted?()
+                // The winner may have finished (or been pruned) while we were sending accepted.
+                guard let current = records[dedupKey] else {
+                    return IOSDeviceCallResultPayload(
+                        status: "error",
+                        result: .object(["code": .string("invocation_unknown"), "message": .string("暂时无法确认执行结果")]),
+                        durationMs: 0
+                    )
+                }
+                if current.state != .running {
+                    return decodeStoredPayload(current)
+                }
                 return await waitForRunningCompletion(key: dedupKey)
 
             case .terminal:
                 // §5.2: Re-verify current consent before replaying cached result
-                let allowed = await isConsentAllowed(existing.tool)
                 guard allowed else {
                     return IOSDeviceCallResultPayload(
                         status: "denied",
@@ -233,7 +249,7 @@ actor PeerDirectExecutionArbiter {
             )
         }
         let maxWindow = Self.maxTimeoutMs(for: call.tool)
-        guard call.deadlineAt <= now + maxWindow else {
+        guard call.deadlineAt <= now + maxWindow + Self.deadlineSkewToleranceMs else {
             return IOSDeviceCallResultPayload(
                 status: "error",
                 result: .object(["code": .string("invalid_deadline_at"), "message": .string("调用截止时间超出上限")]),
@@ -247,7 +263,7 @@ actor PeerDirectExecutionArbiter {
                 durationMs: 0
             )
         }
-        guard await isConsentAllowed(call.tool) else {
+        guard allowed else {
             return IOSDeviceCallResultPayload(
                 status: "denied",
                 result: .object(["code": .string("device_denied"), "message": .string("目标设备未开启对应授权开关")]),
@@ -325,11 +341,28 @@ actor PeerDirectExecutionArbiter {
         if var completed = records[dedupKey] {
             completed.state = .terminal
             completed.status = payload.status
-            completed.resultJSON = try? JSONSerialization.data(withJSONObject: payload.result.jsonAny, options: [.sortedKeys])
+            completed.resultJSON = try? JSONSerialization.data(withJSONObject: payload.result.jsonAny, options: [.sortedKeys, .fragmentsAllowed])
+            if let data = payload.screenshotJPEG, let persistenceURL {
+                let file = persistenceURL.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".jpg")
+                do {
+                    try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    completed.screenshotFile = file.lastPathComponent
+                } catch {
+                    // Replay without the unavailable media, never repeat the operation.
+                    completed.screenshotFile = nil
+                }
+            }
             completed.durationMs = payload.durationMs
             completed.updatedAtMs = finishNow
             records[dedupKey] = completed
-            _ = persist()
+            if !persist() {
+                var uncertain = record
+                uncertain.state = .unknown
+                records[dedupKey] = uncertain
+                let unknown = decodeStoredPayload(uncertain)
+                notifyWaiters(key: dedupKey, payload: unknown)
+                return unknown
+            }
         }
         notifyWaiters(key: dedupKey, payload: payload)
         return payload
@@ -357,7 +390,7 @@ actor PeerDirectExecutionArbiter {
                 callId: invocationId,
                 status: "failed",
                 result: nil,
-                error: CrossDeviceCallError(code: "device_denied", message: IOSCredentialRedactor.redactCredentials(msg))
+                error: CrossDeviceCallError(code: "device_denied", message: redactErrorMessage(msg))
             )
         case "unsupported":
             let msg = extractString(obj, key: "message", maxLen: 240) ?? "目标设备不支持该工具"
@@ -365,7 +398,7 @@ actor PeerDirectExecutionArbiter {
                 callId: invocationId,
                 status: "failed",
                 result: nil,
-                error: CrossDeviceCallError(code: "device_unsupported", message: IOSCredentialRedactor.redactCredentials(msg))
+                error: CrossDeviceCallError(code: "device_unsupported", message: redactErrorMessage(msg))
             )
         case "device_locked":
             let msg = extractString(obj, key: "message", maxLen: 240) ?? "目标设备已锁屏，暂时无法执行"
@@ -373,7 +406,7 @@ actor PeerDirectExecutionArbiter {
                 callId: invocationId,
                 status: "failed",
                 result: nil,
-                error: CrossDeviceCallError(code: "device_locked", message: IOSCredentialRedactor.redactCredentials(msg))
+                error: CrossDeviceCallError(code: "device_locked", message: redactErrorMessage(msg))
             )
         default:
             let code = extractString(obj, key: "code", maxLen: 64)
@@ -385,9 +418,14 @@ actor PeerDirectExecutionArbiter {
                 callId: invocationId,
                 status: "failed",
                 result: nil,
-                error: CrossDeviceCallError(code: code, message: IOSCredentialRedactor.redactCredentials(msg))
+                error: CrossDeviceCallError(code: code, message: redactErrorMessage(msg))
             )
         }
+    }
+
+    private static func redactErrorMessage(_ message: String) -> String {
+        let redacted = IOSCredentialRedactor.redactCredentials(message).trimmingCharacters(in: .whitespacesAndNewlines)
+        return redacted.isEmpty ? "目标设备执行失败" : String(redacted.prefix(240))
     }
 
     private static func convertResultValue(_ value: IOSDeviceToolJSONValue) -> CrossDeviceJSONValue {
@@ -421,8 +459,13 @@ actor PeerDirectExecutionArbiter {
     }
 
     private func decodeStoredPayload(_ rec: PeerDirectInvocationRecord) -> IOSDeviceCallResultPayload {
+        if rec.state == .unknown {
+            return IOSDeviceCallResultPayload(status: "error", result: .object([
+                "code": .string("invocation_unknown"), "message": .string("暂时无法确认执行结果")
+            ]), durationMs: 0)
+        }
         let jsonVal: IOSDeviceToolJSONValue
-        if let data = rec.resultJSON, let obj = try? JSONSerialization.jsonObject(with: data) {
+        if let data = rec.resultJSON, let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
             jsonVal = .from(jsonObject: obj)
         } else {
             jsonVal = .object([:])
@@ -430,7 +473,11 @@ actor PeerDirectExecutionArbiter {
         return IOSDeviceCallResultPayload(
             status: rec.status ?? "error",
             result: jsonVal,
-            durationMs: rec.durationMs ?? 0
+            durationMs: rec.durationMs ?? 0,
+            screenshotJPEG: rec.screenshotFile.flatMap { name in
+                guard let persistenceURL else { return nil }
+                return try? Data(contentsOf: persistenceURL.deletingLastPathComponent().appendingPathComponent(name))
+            }
         )
     }
 
@@ -438,16 +485,10 @@ actor PeerDirectExecutionArbiter {
         var mutated = false
         for (k, rec) in records where rec.state != .running {
             if now >= rec.deadlineAt + Self.retentionAfterDeadlineMs {
+                if let name = rec.screenshotFile, let persistenceURL {
+                    try? FileManager.default.removeItem(at: persistenceURL.deletingLastPathComponent().appendingPathComponent(name))
+                }
                 records.removeValue(forKey: k)
-                mutated = true
-            }
-        }
-        // Capacity cap ONLY evicts terminal/unknown, NEVER RUNNING (§5.2)
-        let nonRunning = records.values.filter { $0.state != .running }
-        if nonRunning.count > Self.maxRetainedTerminalRecords {
-            let overflow = nonRunning.count - Self.maxRetainedTerminalRecords
-            for old in nonRunning.sorted(by: { $0.updatedAtMs < $1.updatedAtMs }).prefix(overflow) {
-                records.removeValue(forKey: old.key)
                 mutated = true
             }
         }
@@ -491,10 +532,14 @@ actor PeerDirectRouter {
         let invocationId: String
         let peerDeviceId: String
         let deadlineAt: Int64
+        let tool: String
+        var disconnected = false
         var accepted: Bool = false
         var terminalResponse: (CrossDeviceCallResponse, String?)?
         var acceptContinuation: CheckedContinuation<Bool, Never>?
+        var acceptTimeoutTask: Task<Void, Never>?
         var terminalContinuation: CheckedContinuation<(CrossDeviceCallResponse, String?)?, Never>?
+        var terminalTimeoutTask: Task<Void, Never>?
         var onProgress: (@Sendable (PeerDirectRPCProgressFrame) async -> Void)?
     }
 
@@ -530,35 +575,50 @@ actor PeerDirectRouter {
         pending.accepted = true
         let acceptCont = pending.acceptContinuation
         pending.acceptContinuation = nil
+        pending.acceptTimeoutTask?.cancel()
+        pending.acceptTimeoutTask = nil
         let progressCb = pending.onProgress
         pendingByInvocationId[frame.invocationId] = pending
         acceptCont?.resume(returning: true)
         await progressCb?(frame)
     }
 
+    private static let screenshotCapableTools: Set<String> = [
+        "screen.snapshot", "android_virtual_screen_screenshot", "android_virtual_screen_run",
+    ]
+
+    func acceptsScreenshot(invocationId: String, fromPeer peerId: String) -> Bool {
+        guard let pending = pendingByInvocationId[invocationId] else { return false }
+        return pending.peerDeviceId == peerId && pending.terminalResponse == nil && !pending.disconnected
+            && pending.deadlineAt > clockMs()
+            && Self.screenshotCapableTools.contains(pending.tool)
+    }
+
     func handleInboundResponse(_ frame: PeerDirectRPCResponseFrame, fromPeer peerId: String) async {
-        guard var pending = pendingByInvocationId[frame.invocationId],
+        var screenshotPath: String?
+        if let transferId = frame.transferId,
+           let pending = pendingByInvocationId[frame.invocationId],
+           pending.peerDeviceId == peerId, pending.terminalResponse == nil,
+           Self.screenshotCapableTools.contains(pending.tool),
+           let receipt = await transferManager.committedScreenshotReceipt(
+               domainKey: activeDomainKey, senderDeviceId: peerId, transferId: transferId
+           ), receipt.invocationId == frame.invocationId {
+            screenshotPath = receipt.localPath
+        }
+        // Re-read after the actor hop so a timeout cannot leave a stale continuation.
+        guard var pending = pendingByInvocationId[frame.invocationId], pending.terminalResponse == nil,
               pending.peerDeviceId == peerId else { return }
         pending.accepted = true
         let acceptCont = pending.acceptContinuation
         pending.acceptContinuation = nil
-
+        pending.acceptTimeoutTask?.cancel()
+        pending.acceptTimeoutTask = nil
         if frame.response.status == "pending" {
             pendingByInvocationId[frame.invocationId] = pending
             acceptCont?.resume(returning: true)
             return
         }
 
-        // Terminal response (completed / failed)
-        var screenshotPath: String? = nil
-        if let transferId = frame.transferId {
-            let receipt = await transferManager.committedScreenshotReceipt(
-                domainKey: activeDomainKey,
-                senderDeviceId: peerId,
-                transferId: transferId
-            )
-            screenshotPath = receipt?.localPath
-        }
         let resolvedResponse = Self.attachDirectScreenshotIfPresent(
             frame.response,
             transferId: frame.transferId,
@@ -567,6 +627,8 @@ actor PeerDirectRouter {
         pending.terminalResponse = (resolvedResponse, screenshotPath)
         let termCont = pending.terminalContinuation
         pending.terminalContinuation = nil
+        pending.terminalTimeoutTask?.cancel()
+        pending.terminalTimeoutTask = nil
         pendingByInvocationId[frame.invocationId] = pending
         acceptCont?.resume(returning: true)
         termCont?.resume(returning: (resolvedResponse, screenshotPath))
@@ -574,10 +636,15 @@ actor PeerDirectRouter {
 
     func handlePeerDisconnected(_ peerId: String) {
         for (invId, var pending) in pendingByInvocationId where pending.peerDeviceId == peerId {
+            pending.disconnected = true
             let aCont = pending.acceptContinuation
             let tCont = pending.terminalContinuation
             pending.acceptContinuation = nil
             pending.terminalContinuation = nil
+            pending.acceptTimeoutTask?.cancel()
+            pending.acceptTimeoutTask = nil
+            pending.terminalTimeoutTask?.cancel()
+            pending.terminalTimeoutTask = nil
             pendingByInvocationId[invId] = pending
             aCont?.resume(returning: false)
             tCont?.resume(returning: nil)
@@ -592,14 +659,54 @@ actor PeerDirectRouter {
         invocationId: String = UUID().uuidString.lowercased(),
         upstreamDeadlineAtMs: Int64? = nil,
         onProgress: (@Sendable (PeerDirectRPCProgressFrame) async -> Void)? = nil,
+        onDeferredResult: (@Sendable (PeerDirectRoutedCallResult) async -> Void)? = nil,
+        legacyCloudInvoke: @escaping @Sendable (CrossDeviceCallRequest) async throws -> CrossDeviceCallResponse,
+        cloudRedeliveryInvoke: @escaping @Sendable (_ invocationId: String, _ deadlineAt: Int64, _ peerRequest: CrossDeviceCallRequest) async throws -> CrossDeviceCallResponse
+    ) async -> PeerDirectRoutedCallResult {
+        // The caller's synchronous wait and the operation lifetime are independent.
+        let deadline = min(upstreamDeadlineAtMs ?? Int64.max, clockMs() + PeerDirectExecutionArbiter.maxTimeoutMs(for: request.tool))
+        let operation = Task {
+            await routeDeviceCall(targetDeviceId: targetDeviceId, request: request, invocationId: invocationId,
+                                  upstreamDeadlineAtMs: deadline, onProgress: onProgress,
+                                  legacyCloudInvoke: legacyCloudInvoke, cloudRedeliveryInvoke: cloudRedeliveryInvoke)
+        }
+        let pending = PeerDirectRoutedCallResult(
+            invocationId: invocationId, usedDirect: true, usedRedelivery: false,
+            response: CrossDeviceCallResponse(callId: invocationId, status: "pending"), directScreenshotPath: nil
+        )
+        if request.waitSeconds > 0 {
+            let (results, signal) = AsyncStream<PeerDirectRoutedCallResult>.makeStream()
+            let timeout = Task {
+                try await Task.sleep(for: .seconds(request.waitSeconds))
+                signal.finish()
+            }
+            Task {
+                signal.yield(await operation.value)
+                signal.finish()
+            }
+            defer { timeout.cancel() }
+            for await result in results { return result }
+        }
+        Task {
+            let result = await operation.value
+            await onDeferredResult?(result)
+        }
+        return pending
+    }
+
+    private func routeDeviceCall(
+        targetDeviceId: String,
+        request: CrossDeviceCallRequest,
+        invocationId: String = UUID().uuidString.lowercased(),
+        upstreamDeadlineAtMs: Int64? = nil,
+        onProgress: (@Sendable (PeerDirectRPCProgressFrame) async -> Void)? = nil,
         legacyCloudInvoke: @escaping @Sendable (CrossDeviceCallRequest) async throws -> CrossDeviceCallResponse,
         cloudRedeliveryInvoke: @escaping @Sendable (_ invocationId: String, _ deadlineAt: Int64, _ peerRequest: CrossDeviceCallRequest) async throws -> CrossDeviceCallResponse
     ) async -> PeerDirectRoutedCallResult {
         let routeStartMono = monotonicMs()
         let nowWall = clockMs()
-        let toolCap = PeerDirectExecutionArbiter.maxTimeoutMs(for: request.tool)
-        let computedDeadline = nowWall + toolCap
-        let deadlineAt = upstreamDeadlineAtMs.map { min($0, computedDeadline) } ?? computedDeadline
+        let deadlineAt = upstreamDeadlineAtMs ?? nowWall + PeerDirectExecutionArbiter.maxTimeoutMs(for: request.tool)
+        guard deadlineAt > nowWall else { return Self.unconfirmedResult(invocationId: invocationId) }
 
         // 1. Check direct eligibility BEFORE requiring cloud client (§1 & §5.1)
         let readyOrConnecting: PeerDirectSession?
@@ -627,11 +734,15 @@ actor PeerDirectRouter {
             invocationId: invocationId,
             peerDeviceId: targetDeviceId,
             deadlineAt: deadlineAt,
+            tool: request.tool,
             onProgress: onProgress
         )
         await updateActiveRPCCount(for: session, peerId: targetDeviceId)
         defer {
-            pendingByInvocationId.removeValue(forKey: invocationId)
+            if let removed = pendingByInvocationId.removeValue(forKey: invocationId) {
+                removed.acceptTimeoutTask?.cancel()
+                removed.terminalTimeoutTask?.cancel()
+            }
             Task { [weak self] in
                 await self?.updateActiveRPCCount(for: session, peerId: targetDeviceId)
             }
@@ -648,17 +759,12 @@ actor PeerDirectRouter {
             deadlineAt: deadlineAt,
             request: request
         )
-        do {
-            try await session.sendText(.rpcRequest(wireReq))
-        } catch {
-            // Handed to socket write attempt -> treat as possibly delivered (§5.1) and redeliver with SAME I & D!
-            return await runCloudRedelivery(
-                invocationId: invocationId,
-                deadlineAt: deadlineAt,
-                request: request,
-                cloudRedeliveryInvoke: cloudRedeliveryInvoke
-            )
+        // A stalled socket write also consumes the 1.2 s budget.
+        let write = Task {
+            do { try await session.sendText(.rpcRequest(wireReq)) }
+            catch { timeoutAcceptWaiter(invocationId: invocationId) }
         }
+        defer { write.cancel() }
 
         // Once handed to socket write: wait for first accepted/progress/response within remaining 1,200 ms budget
         let remainingAcceptBudget = max(10, Self.connectAndAcceptBudgetMs - (monotonicMs() - routeStartMono))
@@ -683,18 +789,7 @@ actor PeerDirectRouter {
             )
         }
 
-        // Accepted and link healthy: wait up to tool deadline D (or waitSeconds if > 0; waitSeconds == 0 returns pending immediately)
-        if request.waitSeconds == 0 {
-            return PeerDirectRoutedCallResult(
-                invocationId: invocationId,
-                usedDirect: true,
-                usedRedelivery: false,
-                response: CrossDeviceCallResponse(callId: invocationId, status: "pending", result: nil, error: nil),
-                directScreenshotPath: nil
-            )
-        }
-
-        let waitBudgetMs = max(50, min(Int64(request.waitSeconds) * 1_000, deadlineAt - clockMs()))
+        let waitBudgetMs = max(1, deadlineAt - clockMs())
         if let terminal = await waitForTerminal(invocationId: invocationId, timeoutMs: waitBudgetMs) {
             return PeerDirectRoutedCallResult(
                 invocationId: invocationId,
@@ -705,27 +800,11 @@ actor PeerDirectRouter {
             )
         }
 
-        // Disconnected mid-execution or wait elapsed while still within D -> redeliver ONCE via Cloud with SAME I & D
-        let sessionStillReady = await sessionManager.readySession(for: targetDeviceId) != nil
-        if !sessionStillReady && clockMs() < deadlineAt {
-            return await runCloudRedelivery(
-                invocationId: invocationId,
-                deadlineAt: deadlineAt,
-                request: request,
-                cloudRedeliveryInvoke: cloudRedeliveryInvoke
-            )
+        guard pendingByInvocationId[invocationId]?.disconnected == true else {
+            return Self.unconfirmedResult(invocationId: invocationId)
         }
-        if sessionStillReady && clockMs() < deadlineAt {
-            // Link is still healthy and tool is still running past waitSeconds -> return pending (do NOT treat 1.2s/waitSeconds as failure)
-            return PeerDirectRoutedCallResult(
-                invocationId: invocationId,
-                usedDirect: true,
-                usedRedelivery: false,
-                response: CrossDeviceCallResponse(callId: invocationId, status: "pending", result: nil, error: nil),
-                directScreenshotPath: nil
-            )
-        }
-        return Self.unconfirmedResult(invocationId: invocationId)
+        return await runCloudRedelivery(invocationId: invocationId, deadlineAt: deadlineAt,
+                                        request: request, cloudRedeliveryInvoke: cloudRedeliveryInvoke)
     }
 
     // MARK: - §5.1 File Transfer Routing
@@ -802,27 +881,94 @@ actor PeerDirectRouter {
         request: CrossDeviceCallRequest,
         cloudRedeliveryInvoke: @escaping @Sendable (_ invocationId: String, _ deadlineAt: Int64, _ peerRequest: CrossDeviceCallRequest) async throws -> CrossDeviceCallResponse
     ) async -> PeerDirectRoutedCallResult {
-        guard clockMs() < deadlineAt else {
-            return Self.unconfirmedResult(invocationId: invocationId)
-        }
-        let cloudResult = await runCloudRedelivery(
-            invocationId: invocationId,
-            deadlineAt: deadlineAt,
-            request: request,
-            cloudRedeliveryInvoke: cloudRedeliveryInvoke
-        )
-        // If direct terminal arrived while cloud redelivery was in flight and cloud failed/unconfirmed, prefer real direct terminal (§5.2)
-        if let directSettled = pendingByInvocationId[invocationId]?.terminalResponse,
-           cloudResult.response.status != "completed" {
+        if let directSettled = pendingByInvocationId[invocationId]?.terminalResponse {
             return PeerDirectRoutedCallResult(
                 invocationId: invocationId,
                 usedDirect: true,
-                usedRedelivery: true,
+                usedRedelivery: false,
                 response: directSettled.0,
                 directScreenshotPath: directSettled.1
             )
         }
-        return cloudResult
+        guard clockMs() < deadlineAt else {
+            return Self.unconfirmedResult(invocationId: invocationId)
+        }
+        if pendingByInvocationId[invocationId]?.disconnected == true {
+            return await runCloudRedelivery(
+                invocationId: invocationId,
+                deadlineAt: deadlineAt,
+                request: request,
+                cloudRedeliveryInvoke: cloudRedeliveryInvoke
+            )
+        }
+
+        // Direct link is still alive past the 1.2 s accept budget: race direct completion vs single Cloud redelivery (§5.1).
+        let (stream, continuation) = AsyncStream<PeerDirectRoutedCallResult>.makeStream()
+        let remainingMs = max(1, deadlineAt - clockMs())
+
+        let directTask = Task { [weak self] in
+            guard let self else {
+                continuation.finish()
+                return
+            }
+            if let terminal = await self.waitForTerminal(invocationId: invocationId, timeoutMs: remainingMs) {
+                continuation.yield(
+                    PeerDirectRoutedCallResult(
+                        invocationId: invocationId,
+                        usedDirect: true,
+                        usedRedelivery: true,
+                        response: terminal.0,
+                        directScreenshotPath: terminal.1
+                    )
+                )
+            } else {
+                continuation.yield(Self.unconfirmedResult(invocationId: invocationId))
+            }
+        }
+
+        let cloudTask = Task { [weak self] in
+            guard let self else {
+                continuation.finish()
+                return
+            }
+            let cloudResult = await self.runCloudRedelivery(
+                invocationId: invocationId,
+                deadlineAt: deadlineAt,
+                request: request,
+                cloudRedeliveryInvoke: cloudRedeliveryInvoke
+            )
+            continuation.yield(cloudResult)
+        }
+
+        defer {
+            directTask.cancel()
+            cloudTask.cancel()
+            timeoutTerminalWaiter(invocationId: invocationId)
+            continuation.finish()
+        }
+
+        var firstUnconfirmed: PeerDirectRoutedCallResult?
+        var receivedCount = 0
+        for await candidate in stream {
+            receivedCount += 1
+            if let directSettled = pendingByInvocationId[invocationId]?.terminalResponse {
+                return PeerDirectRoutedCallResult(
+                    invocationId: invocationId,
+                    usedDirect: true,
+                    usedRedelivery: true,
+                    response: directSettled.0,
+                    directScreenshotPath: directSettled.1
+                )
+            }
+            if candidate.response.error?.code != "result_unconfirmed" {
+                return candidate
+            }
+            firstUnconfirmed = candidate
+            if receivedCount >= 2 {
+                break
+            }
+        }
+        return firstUnconfirmed ?? Self.unconfirmedResult(invocationId: invocationId)
     }
 
     private func runCloudRedelivery(
@@ -885,6 +1031,7 @@ actor PeerDirectRouter {
         var obj = response.result?.objectValue ?? [:]
         var screenshotObj = obj["screenshot"]?.objectValue ?? [:]
         if let screenshotPath, !screenshotPath.isEmpty {
+            updated.localScreenshotPath = screenshotPath
             screenshotObj["imageRef"] = .string(screenshotPath)
             screenshotObj["mimeType"] = .string("image/jpeg")
             screenshotObj["directTransferId"] = .string(transferId)
@@ -901,6 +1048,7 @@ actor PeerDirectRouter {
     }
 
     private func waitForAcceptOrTerminal(invocationId: String, timeoutMs: Int64) async -> Bool {
+        if pendingByInvocationId[invocationId]?.disconnected == true { return false }
         if let pending = pendingByInvocationId[invocationId], pending.accepted || pending.terminalResponse != nil {
             return true
         }
@@ -910,17 +1058,21 @@ actor PeerDirectRouter {
                 return
             }
             pending.acceptContinuation = cont
-            pendingByInvocationId[invocationId] = pending
-            Task { [weak self] in
+            pending.acceptTimeoutTask?.cancel()
+            pending.acceptTimeoutTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(Int(max(10, timeoutMs))))
+                guard !Task.isCancelled else { return }
                 await self?.timeoutAcceptWaiter(invocationId: invocationId)
             }
+            pendingByInvocationId[invocationId] = pending
         }
     }
 
     private func timeoutAcceptWaiter(invocationId: String) {
         guard var pending = pendingByInvocationId[invocationId], let cont = pending.acceptContinuation else { return }
         pending.acceptContinuation = nil
+        pending.acceptTimeoutTask?.cancel()
+        pending.acceptTimeoutTask = nil
         pendingByInvocationId[invocationId] = pending
         cont.resume(returning: pending.accepted || pending.terminalResponse != nil)
     }
@@ -929,23 +1081,28 @@ actor PeerDirectRouter {
         if let settled = pendingByInvocationId[invocationId]?.terminalResponse {
             return settled
         }
+        if pendingByInvocationId[invocationId]?.disconnected == true { return nil }
         return await withCheckedContinuation { cont in
             guard var pending = pendingByInvocationId[invocationId] else {
                 cont.resume(returning: nil)
                 return
             }
             pending.terminalContinuation = cont
-            pendingByInvocationId[invocationId] = pending
-            Task { [weak self] in
+            pending.terminalTimeoutTask?.cancel()
+            pending.terminalTimeoutTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(Int(max(10, timeoutMs))))
+                guard !Task.isCancelled else { return }
                 await self?.timeoutTerminalWaiter(invocationId: invocationId)
             }
+            pendingByInvocationId[invocationId] = pending
         }
     }
 
     private func timeoutTerminalWaiter(invocationId: String) {
         guard var pending = pendingByInvocationId[invocationId], let cont = pending.terminalContinuation else { return }
         pending.terminalContinuation = nil
+        pending.terminalTimeoutTask?.cancel()
+        pending.terminalTimeoutTask = nil
         pendingByInvocationId[invocationId] = pending
         cont.resume(returning: pending.terminalResponse)
     }

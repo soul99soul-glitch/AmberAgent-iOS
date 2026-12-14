@@ -804,8 +804,10 @@ enum PeerDirectWireCodec {
                 throw PeerDirectWireError.protocolError("invalid_screen_frame_bounds")
             }
         case .transferChunk:
-            guard payloadBytes >= 1, Int(payloadBytes) <= PeerDirectWireLimits.maxTransferChunkBytes,
-                  width == 0, height == 0 else {
+            if Int(payloadBytes) > PeerDirectWireLimits.maxTransferChunkBytes {
+                throw PeerDirectWireError.messageTooLarge
+            }
+            guard payloadBytes >= 1, width == 0, height == 0 else {
                 throw PeerDirectWireError.protocolError("invalid_transfer_chunk_bounds")
             }
         }
@@ -1089,7 +1091,8 @@ private struct StrictJSONParser {
         guard let str = String(bytes: bytes[start..<idx], encoding: .ascii) else {
             throw PeerDirectWireError.protocolError("invalid_number")
         }
-        if !isFloat, let intVal = Int64(str), abs(intVal) <= PeerDirectWireLimits.maxSafeJSONInt {
+        if !isFloat, let intVal = Int64(str),
+           (-PeerDirectWireLimits.maxSafeJSONInt...PeerDirectWireLimits.maxSafeJSONInt).contains(intVal) {
             return .int(intVal)
         }
         guard let dbl = Double(str), dbl.isFinite else {

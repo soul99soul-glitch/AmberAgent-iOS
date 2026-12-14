@@ -140,10 +140,13 @@ actor PeerDirectTransferManager {
         var writtenBytes: Int64
         var lastProgressMs: Int64
         var verifiedReadyToCommit: Bool
+        var timeout: Task<Void, Never>?
     }
 
     private struct OutboundWaiter {
-        let transferId: String
+        let peerDeviceId: String
+        var timeout: Task<Void, Never>?
+        var disconnected = false
         var ackContinuation: CheckedContinuation<Result<PeerDirectTransferAckFrame, PeerDirectTransferError>, Never>?
         var latestAck: PeerDirectTransferAckFrame?
         var cancelledCode: PeerDirectTransferCancelCode?
@@ -225,7 +228,8 @@ actor PeerDirectTransferManager {
 
     func committedScreenshotReceipt(domainKey: String, senderDeviceId: String, transferId: String) -> PeerDirectTransferReceipt? {
         pruneReceipts()
-        return committedReceipts[receiptKey(domainKey: domainKey, senderDeviceId: senderDeviceId, transferId: transferId)]
+        let receipt = committedReceipts[receiptKey(domainKey: domainKey, senderDeviceId: senderDeviceId, transferId: transferId)]
+        return receipt?.kind == .screenshot ? receipt : nil
     }
 
     // MARK: - Outbound Transfer (§4.4)
@@ -264,10 +268,10 @@ actor PeerDirectTransferManager {
         guard activeOutboundPeerIds.insert(peerDeviceId).inserted else {
             throw PeerDirectTransferError.busy
         }
-        outboundByTransferId[transferId] = OutboundWaiter(transferId: transferId)
+        outboundByTransferId[transferId] = OutboundWaiter(peerDeviceId: peerDeviceId)
         defer {
             activeOutboundPeerIds.remove(peerDeviceId)
-            outboundByTransferId.removeValue(forKey: transferId)
+            outboundByTransferId.removeValue(forKey: transferId)?.timeout?.cancel()
         }
 
         let initFrame = PeerDirectTransferInitFrame(
@@ -333,6 +337,7 @@ actor PeerDirectTransferManager {
             inFlightOffsets.removeAll { $0 <= ackedOffset }
         }
 
+        try Task.checkCancellation()
         // All chunks received & SHA verified by receiver -> send transfer.commit
         do {
             try await sendText(.transferCommit(PeerDirectTransferCommitFrame(transferId: transferId)))
@@ -352,8 +357,9 @@ actor PeerDirectTransferManager {
         }
     }
 
-    func handleInboundAck(_ ack: PeerDirectTransferAckFrame) {
-        guard var waiter = outboundByTransferId[ack.transferId] else { return }
+    func handleInboundAck(_ ack: PeerDirectTransferAckFrame, fromPeer peerDeviceId: String) {
+        guard var waiter = outboundByTransferId[ack.transferId], waiter.peerDeviceId == peerDeviceId else { return }
+        waiter.timeout?.cancel()
         if let cont = waiter.ackContinuation {
             waiter.ackContinuation = nil
             outboundByTransferId[ack.transferId] = waiter
@@ -365,7 +371,8 @@ actor PeerDirectTransferManager {
     }
 
     func handleInboundCancel(_ cancel: PeerDirectTransferCancelFrame, fromPeer peerDeviceId: String) {
-        if var waiter = outboundByTransferId[cancel.transferId] {
+        if var waiter = outboundByTransferId[cancel.transferId], waiter.peerDeviceId == peerDeviceId {
+            waiter.timeout?.cancel()
             if let cont = waiter.ackContinuation {
                 waiter.ackContinuation = nil
                 outboundByTransferId[cancel.transferId] = waiter
@@ -383,12 +390,13 @@ actor PeerDirectTransferManager {
     /// Cleans up incomplete inbound temp files and fails pending outbound waiters when a peer disconnects.
     func handlePeerDisconnected(peerDeviceId: String) {
         cleanupInbound(peerDeviceId: peerDeviceId)
-        for (tid, var waiter) in outboundByTransferId {
-            if let cont = waiter.ackContinuation {
-                waiter.ackContinuation = nil
-                outboundByTransferId[tid] = waiter
-                cont.resume(returning: .failure(.disconnectedBeforeCommit))
-            }
+        for (tid, var waiter) in outboundByTransferId where waiter.peerDeviceId == peerDeviceId {
+            waiter.timeout?.cancel()
+            waiter.disconnected = true
+            let cont = waiter.ackContinuation
+            waiter.ackContinuation = nil
+            outboundByTransferId[tid] = waiter
+            cont?.resume(returning: .failure(.disconnectedBeforeCommit))
         }
     }
 
@@ -401,6 +409,7 @@ actor PeerDirectTransferManager {
     ) async -> PeerDirectTextFrame {
         pruneReceipts()
         guard let safeName = Self.sanitizeBasename(frame.filename),
+              frame.mimeType.wholeMatch(of: /[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+/) != nil,
               frame.sizeBytes >= 1, frame.sizeBytes <= PeerDirectWireLimits.maxTransferSizeBytes,
               PeerDirectWireCodec.isValidSha256Hex(frame.sha256) else {
             return .transferCancel(PeerDirectTransferCancelFrame(transferId: frame.transferId, code: .invalid))
@@ -426,6 +435,15 @@ actor PeerDirectTransferManager {
             guard allowed else {
                 return .transferCancel(PeerDirectTransferCancelFrame(transferId: frame.transferId, code: .denied))
             }
+            // Re-check committed ledger after actor suspension in case an identical transfer committed concurrently.
+            if let existing = committedReceipts[rKey] {
+                if existing.kind == frame.kind && existing.filename == safeName &&
+                    existing.mimeType == frame.mimeType && existing.sizeBytes == frame.sizeBytes &&
+                    existing.sha256 == frame.sha256 && existing.invocationId == frame.invocationId {
+                    return .transferAck(PeerDirectTransferAckFrame(transferId: frame.transferId, state: .committed, nextOffset: frame.sizeBytes))
+                }
+                return .transferCancel(PeerDirectTransferCancelFrame(transferId: frame.transferId, code: .conflict))
+            }
         }
 
         // If an unfinished inbound transfer exists for the same transferId, clean it and restart from 0;
@@ -444,8 +462,7 @@ actor PeerDirectTransferManager {
         }
 
         // Create private temporary file
-        let tempURL = tempDirectory.appendingPathComponent("\(frame.transferId).part")
-        try? FileManager.default.removeItem(at: tempURL)
+        let tempURL = tempDirectory.appendingPathComponent("\(UUID().uuidString).part")
         guard FileManager.default.createFile(atPath: tempURL.path, contents: nil, attributes: [
             .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication
         ]), let handle = try? FileHandle(forWritingTo: tempURL) else {
@@ -470,6 +487,13 @@ actor PeerDirectTransferManager {
             lastProgressMs: nowMs(),
             verifiedReadyToCommit: false
         )
+        inboundByPeer[senderDeviceId]?.timeout = Task { [weak self] in
+            var remaining = Self.stallTimeoutMs
+            while remaining > 0 {
+                do { try await Task.sleep(for: .milliseconds(remaining)) } catch { return }
+                remaining = await self?.expireStalledInbound(peerId: senderDeviceId, tempURL: tempURL) ?? 0
+            }
+        }
         return .transferAck(PeerDirectTransferAckFrame(transferId: frame.transferId, state: .ready, nextOffset: 0))
     }
 
@@ -488,10 +512,9 @@ actor PeerDirectTransferManager {
             return .transferCancel(PeerDirectTransferCancelFrame(transferId: frame.id, code: .timeout))
         }
         guard frame.seq == state.expectedSeq,
-              Int64(frame.value) == state.writtenBytes,
-              !frame.payload.isEmpty,
-              frame.payload.count <= Self.chunkSize,
-              state.writtenBytes + Int64(frame.payload.count) <= state.sizeBytes else {
+              frame.value == UInt64(state.writtenBytes),
+              !state.verifiedReadyToCommit,
+              frame.payload.count == min(Int64(Self.chunkSize), state.sizeBytes - state.writtenBytes) else {
             cleanupInbound(peerDeviceId: senderDeviceId)
             return .transferCancel(PeerDirectTransferCancelFrame(transferId: frame.id, code: .invalid))
         }
@@ -533,9 +556,14 @@ actor PeerDirectTransferManager {
             return .transferAck(PeerDirectTransferAckFrame(transferId: frame.transferId, state: .committed, nextOffset: existing.sizeBytes))
         }
         guard let state = inboundByPeer[senderDeviceId],
-              state.transferId == frame.transferId,
+              state.transferId == frame.transferId, state.domainKey == domainKey,
               state.verifiedReadyToCommit else {
             return .transferCancel(PeerDirectTransferCancelFrame(transferId: frame.transferId, code: .invalid))
+        }
+
+        guard nowMs() - state.lastProgressMs <= Self.stallTimeoutMs else {
+            cleanupInbound(peerDeviceId: senderDeviceId)
+            return .transferCancel(PeerDirectTransferCancelFrame(transferId: frame.transferId, code: .timeout))
         }
 
         // Re-verify authorization right before committing (§4.4 #3)
@@ -550,6 +578,9 @@ actor PeerDirectTransferManager {
                 invocationId: state.invocationId
             )
             let allowed = await check(senderDeviceId, initProbe)
+            guard inboundByPeer[senderDeviceId]?.tempURL == state.tempURL else {
+                return .transferCancel(.init(transferId: state.transferId, code: .cancelled))
+            }
             guard allowed else {
                 cleanupInbound(peerDeviceId: senderDeviceId)
                 return .transferCancel(PeerDirectTransferCancelFrame(transferId: frame.transferId, code: .denied))
@@ -568,7 +599,7 @@ actor PeerDirectTransferManager {
             return .transferCancel(PeerDirectTransferCancelFrame(transferId: frame.transferId, code: .noSpace))
         }
 
-        inboundByPeer.removeValue(forKey: senderDeviceId)
+        inboundByPeer.removeValue(forKey: senderDeviceId)?.timeout?.cancel()
         let receipt = PeerDirectTransferReceipt(
             transferId: state.transferId,
             senderDeviceId: senderDeviceId,
@@ -582,7 +613,11 @@ actor PeerDirectTransferManager {
             committedAtMs: nowMs()
         )
         committedReceipts[rKey] = receipt
-        persistReceipts()
+        guard persistReceipts() else {
+            committedReceipts.removeValue(forKey: rKey)
+            try? FileManager.default.removeItem(at: finalURL)
+            return .transferCancel(PeerDirectTransferCancelFrame(transferId: frame.transferId, code: .noSpace))
+        }
 
         switch state.kind {
         case .file:
@@ -593,8 +628,16 @@ actor PeerDirectTransferManager {
         return .transferAck(PeerDirectTransferAckFrame(transferId: state.transferId, state: .committed, nextOffset: state.sizeBytes))
     }
 
+    private func expireStalledInbound(peerId: String, tempURL: URL) -> Int64 {
+        guard let state = inboundByPeer[peerId], state.tempURL == tempURL else { return 0 }
+        let remaining = Self.stallTimeoutMs - (nowMs() - state.lastProgressMs)
+        if remaining <= 0 { cleanupInbound(peerDeviceId: peerId) }
+        return remaining
+    }
+
     private func cleanupInbound(peerDeviceId: String) {
         guard let state = inboundByPeer.removeValue(forKey: peerDeviceId) else { return }
+        state.timeout?.cancel()
         if !state.verifiedReadyToCommit {
             try? state.fileHandle.close()
         }
@@ -626,24 +669,25 @@ actor PeerDirectTransferManager {
             return already
         }
 
-        let effectiveTimeoutMs = max(50, timeoutMs)
+        if waiter.disconnected { throw PeerDirectTransferError.disconnectedBeforeCommit }
+        let effectiveTimeoutMs = max(1, timeoutMs)
         let result: Result<PeerDirectTransferAckFrame, PeerDirectTransferError> = await withCheckedContinuation { cont in
             guard var w = outboundByTransferId[transferId] else {
                 cont.resume(returning: .failure(.disconnectedBeforeCommit))
                 return
             }
             w.ackContinuation = cont
-            outboundByTransferId[transferId] = w
-            Task { [weak self] in
+            w.timeout = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(Int(effectiveTimeoutMs)))
                 await self?.timeoutOutboundWaiter(transferId: transferId)
             }
+            outboundByTransferId[transferId] = w
         }
         return try result.get()
     }
 
     private func timeoutOutboundWaiter(transferId: String) {
-        guard var waiter = outboundByTransferId[transferId], let cont = waiter.ackContinuation else { return }
+        guard !Task.isCancelled, var waiter = outboundByTransferId[transferId], let cont = waiter.ackContinuation else { return }
         waiter.ackContinuation = nil
         outboundByTransferId[transferId] = waiter
         cont.resume(returning: .failure(.timeout))
@@ -658,9 +702,11 @@ actor PeerDirectTransferManager {
         }
     }
 
-    private func persistReceipts() {
-        if let data = try? JSONEncoder().encode(committedReceipts) {
-            try? data.write(to: receiptsURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        }
+    @discardableResult
+    private func persistReceipts() -> Bool {
+        do {
+            try JSONEncoder().encode(committedReceipts).write(to: receiptsURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch { return false }
     }
 }

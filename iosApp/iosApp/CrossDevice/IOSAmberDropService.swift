@@ -1288,12 +1288,9 @@ enum IOSRelayToolService {
                    ) {
                     _ = await resolvedInserter(updatedCard, conversationId)
                 }
-                let directScreenshotPath = response.result?.objectValue?["screenshot"]?.objectValue?["directTransferId"] != nil
-                    ? response.result?.objectValue?["screenshot"]?.objectValue?["imageRef"]?.stringValue
-                    : nil
                 let output = await CrossDeviceScreenRelay.materializeToolScreenshot(
                     response, tool: tool, defaults: store.defaults, deviceId: receiver,
-                    trustedDirectScreenshotPath: directScreenshotPath,
+                    trustedDirectScreenshotPath: response.localScreenshotPath,
                     fetch: { id in
                         guard let full = try? await screenshotClient?.getRelayItem(id: id),
                               full.id == id, full.sourceDeviceId == deviceId,

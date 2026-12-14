@@ -373,7 +373,7 @@ extension MacGatewayStore {
                     )
                 } catch let transferErr as PeerDirectTransferError {
                     switch transferErr {
-                    case .commitReceiptLost, .cancelled(.denied), .cancelled(.noSpace), .cancelled(.checksum), .cancelled(.conflict), .fileTooLarge:
+                    case .commitReceiptLost, .cancelled, .fileTooLarge, .invalidFile:
                         // §4.4 #4: After commit sent or explicit rejection, NEVER fall back to Cloud relay.
                         throw transferErr
                     default:

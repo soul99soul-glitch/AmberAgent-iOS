@@ -231,11 +231,14 @@ enum PeerDirectCrypto {
         }
         guard fields.readTLV(expectedTag: 0x02) != nil, // serial
               fields.readTLV(expectedTag: 0x30) != nil, // signature alg
-              fields.readTLV(expectedTag: 0x30) != nil, // issuer
+              let issuer = fields.readTLV(expectedTag: 0x30),
               let validity = fields.readTLV(expectedTag: 0x30),
-              fields.readTLV(expectedTag: 0x30) != nil, // subject
+              let subject = fields.readTLV(expectedTag: 0x30),
               let spki = fields.readTLV(expectedTag: 0x30) else {
             throw PeerDirectX509Error.invalidDER
+        }
+        guard issuer.raw == subject.raw else {
+            throw PeerDirectX509Error.selfSignatureInvalid
         }
 
         // Parse validity dates
@@ -464,9 +467,8 @@ struct PeerDirectLocalIdentity: Sendable {
 
     /// Exports a `SecIdentity` suitable for `NWProtocolTLS.Options` (`sec_protocol_options_set_local_identity`).
     /// Uses Keychain ThisDeviceOnly scoped by domain so the private key never leaves the device.
-    func makeSecIdentity(keychainService: String = "app.amber.ios.peerDirect.tls") -> SecIdentity? {
+    func makeSecIdentity() -> SecIdentity? {
         guard let cert = secCertificate else { return nil }
-        let label = "\(keychainService).\(domain.storageKeySuffix)"
         let rawKeyData = privateKey.x963Representation // 0x04 || X || Y || K
         let keyAttrs: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
@@ -477,47 +479,8 @@ struct PeerDirectLocalIdentity: Sendable {
             return nil
         }
 
-        // Remove any prior temporary TLS entries for this domain label before storing matching key+cert pair.
-        let deleteKeyQuery: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecAttrApplicationLabel as String: Data(label.utf8),
-        ]
-        SecItemDelete(deleteKeyQuery as CFDictionary)
-        let deleteCertQuery: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: label,
-        ]
-        SecItemDelete(deleteCertQuery as CFDictionary)
-
-        let addKeyQuery: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecValueRef as String: secKey,
-            kSecAttrApplicationLabel as String: Data(label.utf8),
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let keyStatus = SecItemAdd(addKeyQuery as CFDictionary, nil)
-        guard keyStatus == errSecSuccess || keyStatus == errSecDuplicateItem else { return nil }
-
-        let addCertQuery: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecValueRef as String: cert,
-            kSecAttrLabel as String: label,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let certStatus = SecItemAdd(addCertQuery as CFDictionary, nil)
-        guard certStatus == errSecSuccess || certStatus == errSecDuplicateItem else { return nil }
-
-        let identityQuery: [String: Any] = [
-            kSecClass as String: kSecClassIdentity,
-            kSecAttrLabel as String: label,
-            kSecReturnRef as String: true,
-        ]
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(identityQuery as CFDictionary, &result) == errSecSuccess,
-              let item = result else {
-            return nil
-        }
-        return (item as! SecIdentity)
+        // The signing key already lives in ThisDeviceOnly storage. Pair it directly with its leaf.
+        return SecIdentityCreate(nil, cert, secKey)
     }
 
     static func ephemeralForTesting(
@@ -546,7 +509,6 @@ struct PeerDirectLocalIdentity: Sendable {
 final class PeerDirectIdentityStore: @unchecked Sendable {
     private static let keyService = "app.amber.ios.peerDirect.identityKey"
     private static let certService = "app.amber.ios.peerDirect.identityCert"
-    private static let tlsService = "app.amber.ios.peerDirect.tls"
     private static let renewalLeadSeconds: TimeInterval = 30 * 86_400
     private static let certLifetimeSeconds: TimeInterval = 365 * 86_400
 
@@ -574,7 +536,9 @@ final class PeerDirectIdentityStore: @unchecked Sendable {
             privateKey = loaded
         } else {
             let created = P256.Signing.PrivateKey()
-            writeSecret(created.rawRepresentation, service: Self.keyService, account: account)
+            guard writeSecret(created.rawRepresentation, service: Self.keyService, account: account) else {
+                throw PeerDirectX509Error.keyGenerationFailed
+            }
             privateKey = created
         }
 
@@ -601,7 +565,9 @@ final class PeerDirectIdentityStore: @unchecked Sendable {
             notBefore: notBefore,
             notAfter: notAfter
         )
-        writeSecret(renewedDER, service: Self.certService, account: account)
+        guard writeSecret(renewedDER, service: Self.certService, account: account) else {
+            throw PeerDirectX509Error.certificateCreationFailed
+        }
         return PeerDirectLocalIdentity(
             domain: domain,
             privateKey: privateKey,
@@ -617,11 +583,6 @@ final class PeerDirectIdentityStore: @unchecked Sendable {
         let account = domain.storageKeySuffix
         deleteSecret(service: Self.keyService, account: account)
         deleteSecret(service: Self.certService, account: account)
-        if !inMemoryOnly {
-            let label = "\(Self.tlsService).\(account)"
-            SecItemDelete([kSecClass as String: kSecClassKey, kSecAttrApplicationLabel as String: Data(label.utf8)] as CFDictionary)
-            SecItemDelete([kSecClass as String: kSecClassCertificate, kSecAttrLabel as String: label] as CFDictionary)
-        }
     }
 
     private func readSecret(service: String, account: String) -> Data? {
@@ -640,22 +601,25 @@ final class PeerDirectIdentityStore: @unchecked Sendable {
         return result as? Data
     }
 
-    private func writeSecret(_ data: Data, service: String, account: String) {
+    private func writeSecret(_ data: Data, service: String, account: String) -> Bool {
         if inMemoryOnly {
             if service == Self.keyService { memoryKeys[account] = data }
             else { memoryCerts[account] = data }
-            return
+            return true
         }
         let base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(base as CFDictionary)
+        if service == Self.certService {
+            let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            if status != errSecItemNotFound { return status == errSecSuccess }
+        }
         var add = base
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(add as CFDictionary, nil)
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 
     private func deleteSecret(service: String, account: String) {

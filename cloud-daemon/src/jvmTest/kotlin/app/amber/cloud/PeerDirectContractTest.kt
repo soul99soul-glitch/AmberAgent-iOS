@@ -317,6 +317,20 @@ class PeerDirectContractTest {
             }
             assertEquals(HttpStatusCode.BadRequest, forgedInnerResp.status)
 
+            for (invalid in listOf(
+                """{"tool":"device_status","arguments":{}}""",
+                """{"tool":"device_status","arguments":null,"waitSeconds":0}""",
+                """{"tool":"screen.record","arguments":{},"waitSeconds":0}""",
+                """{"tool":"local_calendar_list","arguments":{},"waitSeconds":0}""",
+            )) {
+                val invalidResponse = client.post("/v2/devices/${android.deviceId}/calls") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"invocationId":"$inv1","deadlineAt":${nowMs + 20_000},"peerRequest":$invalid}""")
+                }
+                assertEquals(HttpStatusCode.BadRequest, invalidResponse.status)
+            }
+
             // 3. Target without v1 rejects redelivery
             val noV1Resp = client.post("/v2/devices/${android.deviceId}/calls") {
                 bearerAuth(ios.token)

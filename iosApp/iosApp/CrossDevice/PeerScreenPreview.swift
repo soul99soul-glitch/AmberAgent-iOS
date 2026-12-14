@@ -33,7 +33,7 @@ enum PeerScreenPreviewLayout {
     static let defaultMiniWidth: CGFloat = 144
     static let cornerRadius: CGFloat = 14
     static let safeEdgeMargin: CGFloat = 12
-    static let topBarHeight: CGFloat = 34
+    static let topBarHeight: CGFloat = 44
     static let minTouchTarget: CGFloat = 44
     static let maxAvailableHeightFraction: CGFloat = 0.45
     static let defaultAspectRatio: CGFloat = 9.0 / 16.0 // portrait 9:16 preferred
@@ -161,10 +161,11 @@ final class PeerScreenPreviewController {
     private(set) var userCollapsed = false
 
     @ObservationIgnored let frameBuffer = PeerScreenPreviewFrameBuffer()
-    @ObservationIgnored private var currentConversationId: String?
-    @ObservationIgnored private var isChatTabVisible: Bool = true
-    @ObservationIgnored private var isAppForeground: Bool = true
-    @ObservationIgnored private var isOccluded: Bool = false
+    private var currentConversationId: String?
+    private var isChatTabVisible: Bool = true
+    private var isAppForeground: Bool = true
+    private var isOccluded: Bool = false
+    @ObservationIgnored private var subscribedStreamId: String?
     @ObservationIgnored private var decodeInFlight = false
     @ObservationIgnored private var pendingFrame: (streamId: String, seq: UInt32, width: UInt16, height: UInt16, data: Data)?
     @ObservationIgnored private var sendControlFrame: SendControlFrame?
@@ -172,7 +173,8 @@ final class PeerScreenPreviewController {
     @ObservationIgnored private var isPeerReadyWithScreen: (@Sendable (String) async -> Bool)?
 
     var isVisible: Bool {
-        binding != nil && displayMode != .hidden && (hasReceivedFirstFrame || displayMode == .collapsedCapsule || stopFailureMessage != nil)
+        guard let binding, canObserveNow(for: binding) else { return false }
+        return displayMode != .hidden && (hasReceivedFirstFrame || displayMode == .collapsedCapsule || stopFailureMessage != nil)
     }
 
     func configureHandlers(
@@ -216,9 +218,10 @@ final class PeerScreenPreviewController {
         }
 
         // Unsubscribe any prior run cleanly
-        if let old = binding {
-            await sendUnsubscribe(binding: old, reason: .hidden)
+        if let old = binding, subscribedStreamId == old.streamId {
+            Task { await sendUnsubscribe(binding: old, reason: .hidden) }
         }
+        displayMode = .hidden
         frameBuffer.clear()
         pendingFrame = nil
         hasReceivedFirstFrame = false
@@ -247,7 +250,7 @@ final class PeerScreenPreviewController {
         guard frame.kind == .screenFrame,
               let active = binding,
               active.targetDeviceId == peerDeviceId,
-              active.streamId == frame.id,
+              active.streamId == frame.id, subscribedStreamId == frame.id, !isStopping,
               canObserveNow(for: active),
               !userCollapsed else {
             return // Ignore stale frames from old stream/run (§4.3 & §6)
@@ -286,6 +289,7 @@ final class PeerScreenPreviewController {
               active.streamId == frame.streamId else {
             return // Ignore stale unsubscribe from old stream (§6)
         }
+        subscribedStreamId = nil
         switch frame.reason {
         case .ended, .denied, .unavailable:
             clearAndRemoveBinding()
@@ -301,6 +305,7 @@ final class PeerScreenPreviewController {
         guard let active = binding, active.targetDeviceId == peerDeviceId else { return }
         frameBuffer.clear()
         pendingFrame = nil
+        subscribedStreamId = nil
         // Hide live preview on disconnect (no cloud video fallback, §5.1); allow restore on reconnect if run still alive
         if displayMode == .floating || displayMode == .expanded {
             displayMode = .hidden
@@ -309,7 +314,7 @@ final class PeerScreenPreviewController {
 
     func handlePeerReconnected(_ peerDeviceId: String, supportsScreen: Bool) async {
         guard supportsScreen, var active = binding, active.targetDeviceId == peerDeviceId else { return }
-        guard canObserveNow(for: active), !userCollapsed else { return }
+        guard canObserveNow(for: active), !userCollapsed, !isStopping, stopFailureMessage == nil else { return }
         // Re-subscribe with a fresh streamId (§4.3)
         active.streamId = UUID().uuidString.lowercased()
         binding = active
@@ -332,7 +337,8 @@ final class PeerScreenPreviewController {
     }
 
     func restoreFromCapsule() {
-        guard var active = binding else { return }
+        guard var active = binding, !isStopping, canObserveNow(for: active) else { return }
+        hasReceivedFirstFrame = false
         userCollapsed = false
         stopFailureMessage = nil
         active.streamId = UUID().uuidString.lowercased()
@@ -370,7 +376,7 @@ final class PeerScreenPreviewController {
             guard let self else { return }
             await self.sendUnsubscribe(binding: active, reason: .stop)
             let stopped = await self.sendStopRunCommand?(active.targetDeviceId, active.runId, active.conversationId) ?? false
-            guard self.binding?.runId == active.runId else { return }
+            guard self.binding?.streamId == active.streamId else { return }
             self.isStopping = false
             if stopped {
                 self.clearAndRemoveBinding()
@@ -401,17 +407,16 @@ final class PeerScreenPreviewController {
 
         guard var active = binding else { return }
         if !canObserveNow(for: active) {
-            if frameBuffer.latestImage != nil || displayMode == .floating || displayMode == .expanded {
-                frameBuffer.clear()
-                pendingFrame = nil
-                if displayMode == .floating || displayMode == .expanded {
-                    displayMode = .hidden
-                }
-                Task { [weak self] in
+            frameBuffer.clear()
+            pendingFrame = nil
+            if displayMode != .collapsedCapsule { displayMode = .hidden }
+            if subscribedStreamId == active.streamId {
+                subscribedStreamId = nil
+                Task { [weak self, active] in
                     await self?.sendUnsubscribe(binding: active, reason: .hidden)
                 }
             }
-        } else if !userCollapsed && displayMode == .hidden {
+        } else if !userCollapsed && displayMode == .hidden && subscribedStreamId == nil {
             // Returning to original conversation while run is still alive & not collapsed: re-subscribe with new streamId (§6)
             active.streamId = UUID().uuidString.lowercased()
             binding = active
@@ -428,6 +433,7 @@ final class PeerScreenPreviewController {
 
     func clearAndRemoveBinding() {
         binding = nil
+        subscribedStreamId = nil
         displayMode = .hidden
         hasReceivedFirstFrame = false
         isStopping = false
@@ -444,6 +450,9 @@ final class PeerScreenPreviewController {
     }
 
     private func sendSubscribe(binding: PeerScreenPreviewBinding) async {
+        guard self.binding?.streamId == binding.streamId, canObserveNow(for: binding),
+              !isStopping, !userCollapsed, subscribedStreamId != binding.streamId else { return }
+        subscribedStreamId = binding.streamId
         let frame = PeerDirectScreenSubscribeFrame(
             streamId: binding.streamId,
             runId: binding.runId,
@@ -455,6 +464,7 @@ final class PeerScreenPreviewController {
     }
 
     private func sendUnsubscribe(binding: PeerScreenPreviewBinding, reason: PeerDirectScreenUnsubscribeReason) async {
+        if subscribedStreamId == binding.streamId { subscribedStreamId = nil }
         let frame = PeerDirectScreenUnsubscribeFrame(streamId: binding.streamId, reason: reason)
         await sendControlFrame?(binding.targetDeviceId, .screenUnsubscribe(frame))
     }
@@ -490,7 +500,7 @@ final class PeerScreenPreviewController {
 
                 if let (image, w, h) = decoded,
                    let active = self.binding,
-                   active.streamId == streamId,
+                   active.streamId == streamId, self.subscribedStreamId == streamId, !self.isStopping,
                    self.canObserveNow(for: active),
                    !self.userCollapsed {
                     self.frameBuffer.applyDecodedFrame(image: image, seq: seq, width: w, height: h)
@@ -506,7 +516,7 @@ final class PeerScreenPreviewController {
                     self.pendingFrame = nil
                     if let active = self.binding, active.streamId == next.streamId {
                         self.startBackgroundDecode(
-                            peerDeviceId: peerDeviceId,
+                            peerDeviceId: active.targetDeviceId,
                             streamId: next.streamId,
                             seq: next.seq,
                             declaredWidth: Int(next.width),
@@ -530,6 +540,7 @@ final class PeerScreenPreviewController {
     ) -> (UIImage, Int, Int)? {
         guard !data.isEmpty, data.count <= PeerDirectWireLimits.maxScreenFramePayloadBytes,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) as String? == "public.jpeg",
               CGImageSourceGetCount(source) >= 1,
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int,
@@ -585,11 +596,13 @@ struct PeerScreenPreviewOverlay: View {
     var body: some View {
         if controller.isVisible, let binding = controller.binding {
             GeometryReader { proxy in
+                // GeometryReader inside ChatView's overlay is already inset by system safe areas,
+                // keyboard, and the bottom safeAreaInset composer/activity bar (§6: never double-subtract).
                 let availableRect = CGRect(
                     x: 0,
-                    y: max(0, topExclusionHeight),
+                    y: topExclusionHeight,
                     width: max(0, proxy.size.width),
-                    height: max(0, proxy.size.height - max(0, topExclusionHeight) - max(0, bottomExclusionHeight))
+                    height: max(0, proxy.size.height - topExclusionHeight - bottomExclusionHeight)
                 )
                 overlayContent(binding: binding, availableRect: availableRect)
             }
@@ -614,20 +627,21 @@ struct PeerScreenPreviewOverlay: View {
             EmptyView()
 
         case .collapsedCapsule:
-            let capsuleSize = CGSize(width: controller.stopFailureMessage != nil ? 236 : 112, height: 38)
+            let capsuleSize = CGSize(width: controller.stopFailureMessage != nil ? min(320, max(0, availableRect.width - 24)) : 112, height: 44)
             let baseOrigin = anchoredOrigin(for: capsuleSize, in: availableRect)
             collapsedCapsuleView(binding: binding)
+                .frame(width: capsuleSize.width)
+                .gesture(dragGesture(windowSize: capsuleSize, availableRect: availableRect))
                 .position(
                     x: baseOrigin.x + capsuleSize.width / 2 + dragTranslation.width,
                     y: baseOrigin.y + capsuleSize.height / 2 + dragTranslation.height
                 )
-                .gesture(dragGesture(windowSize: capsuleSize, availableRect: availableRect))
                 .transition(.opacity)
 
         case .floating:
             let size = miniComputed.size
             let baseOrigin = anchoredOrigin(for: size, in: availableRect)
-            floatingWindowView(size: size, isExpanded: false)
+            floatingWindowView(size: size, isExpanded: false, availableRect: availableRect)
                 .position(
                     x: baseOrigin.x + size.width / 2 + dragTranslation.width,
                     y: baseOrigin.y + size.height / 2 + dragTranslation.height
@@ -639,14 +653,14 @@ struct PeerScreenPreviewOverlay: View {
                 availableRect: availableRect,
                 frameAspectRatio: controller.frameBuffer.aspectRatio
             )
-            floatingWindowView(size: size, isExpanded: true)
+            floatingWindowView(size: size, isExpanded: true, availableRect: availableRect)
                 .position(x: availableRect.midX, y: availableRect.midY)
                 .transition(.opacity)
         }
     }
 
     @ViewBuilder
-    private func floatingWindowView(size: CGSize, isExpanded: Bool) -> some View {
+    private func floatingWindowView(size: CGSize, isExpanded: Bool, availableRect: CGRect) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Button {
@@ -681,7 +695,7 @@ struct PeerScreenPreviewOverlay: View {
             .gesture(
                 isExpanded
                     ? nil
-                    : dragGesture(windowSize: size, availableRect: CGRect(x: 0, y: 0, width: 1_000, height: 1_000), useScreenFallback: true)
+                    : dragGesture(windowSize: size, availableRect: availableRect)
             )
 
             Button {
@@ -716,6 +730,7 @@ struct PeerScreenPreviewOverlay: View {
                     Text(verbatim: "重试")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(AmberTheme.accent)
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("停止控制")
@@ -725,6 +740,7 @@ struct PeerScreenPreviewOverlay: View {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(AmberTheme.muted)
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("收起画面")
@@ -776,15 +792,13 @@ struct PeerScreenPreviewOverlay: View {
 
     private func dragGesture(
         windowSize: CGSize,
-        availableRect: CGRect,
-        useScreenFallback: Bool = false
+        availableRect rect: CGRect
     ) -> some Gesture {
         DragGesture(minimumDistance: 6)
             .onChanged { value in
                 dragTranslation = value.translation
             }
             .onEnded { value in
-                let rect = useScreenFallback ? CGRect(x: 0, y: topExclusionHeight, width: UIScreen.main.bounds.width, height: max(200, UIScreen.main.bounds.height - topExclusionHeight - bottomExclusionHeight)) : availableRect
                 let currentOrigin = anchoredOrigin(for: windowSize, in: rect)
                 let proposedCenter = CGPoint(
                     x: currentOrigin.x + windowSize.width / 2 + value.translation.width,

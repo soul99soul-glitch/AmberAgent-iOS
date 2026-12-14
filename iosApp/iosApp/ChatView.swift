@@ -273,6 +273,8 @@ struct ChatView: View {
             ChatPanelSwitchPerfProbe.didSwitch(from: oldTab.rawValue, to: newTab.rawValue)
             updateSpecialistBotReadState()
         }
+        .onChange(of: peerPreviewOccluded) { _, _ in updatePeerPreviewVisibility() }
+        .onChange(of: currentConversationIdString) { _, _ in updatePeerPreviewVisibility() }
         .onChange(of: displayedWebMountSession?.ownerRunId) { _, _ in
             browserState.expandedWebMountSessionId = nil
         }
@@ -687,6 +689,9 @@ struct ChatView: View {
             artifactIndexController.cancel()
             personalContextPicker.cancelActiveRequest()
             SpecialistBotStore.shared.clearActiveViewedConversation(currentConversationIdString)
+            MacGatewayStore.shared.peerScreenPreviewController.updateVisibility(
+                conversationId: nil, isChatTabVisible: false, isAppForeground: scenePhase == .active
+            )
         }
         .alert(item: userVisibleErrorBinding(editingMessage: false), content: userVisibleAlert)
         .confirmationDialog(
@@ -949,11 +954,19 @@ struct ChatView: View {
         store.rememberMainConversationIfApplicable(currentConversationIdString)
         let isViewingChat = scenePhase == .active && composerState.activeDuetTab == .chat
         store.setActiveViewedConversation(isViewingChat ? currentConversationIdString : nil)
+        updatePeerPreviewVisibility()
+    }
+
+    private var peerPreviewOccluded: Bool {
+        isAnyModalSheetPresented || browserState.expandedWebMountSessionId != nil || isCloudHostActive || composerState.isAttachExpanded
+    }
+
+    private func updatePeerPreviewVisibility() {
         MacGatewayStore.shared.peerScreenPreviewController.updateVisibility(
             conversationId: currentConversationIdString,
             isChatTabVisible: composerState.activeDuetTab == .chat && !isCloudHostActive,
             isAppForeground: scenePhase == .active,
-            isOccluded: isAnyModalSheetPresented || browserState.expandedWebMountSessionId != nil
+            isOccluded: peerPreviewOccluded
         )
     }
 

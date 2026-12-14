@@ -145,6 +145,8 @@ struct CrossDeviceCallResponse: Codable, Equatable, Sendable {
     var result: CrossDeviceJSONValue? = nil
     var error: CrossDeviceCallError? = nil
 
+    // Set only from a committed receipt. Neither HTTP nor wire decoding can supply a local path.
+    var localScreenshotPath: String? = nil
     private enum CodingKeys: String, CodingKey { case callId, status, result, error }
 
     func encode(to encoder: Encoder) throws {
