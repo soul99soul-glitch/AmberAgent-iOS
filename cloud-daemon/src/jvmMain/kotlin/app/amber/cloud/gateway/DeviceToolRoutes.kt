@@ -31,6 +31,11 @@ private data class DeviceRenameRequest(
     val name: String? = null,
 )
 
+private val UUID_V4_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+private val SAFE_INT_REGEX = Regex("^[1-9][0-9]{0,15}$")
+private const val MAX_JSON_SAFE_INT = 9_007_199_254_740_991L
+private val ALLOWED_PEER_REQUEST_KEYS = setOf("tool", "arguments", "waitSeconds", "conversationId")
+
 /**
  * P3 device self-service & cross-device call endpoints:
  * - `GET /v2/devices/capabilities`
@@ -89,17 +94,53 @@ internal fun Application.configureDeviceToolRoutes(
     routing {
         get("/v2/devices/capabilities") {
             call.authenticateDevice() ?: return@get
-            val pairedById = runCatching { state.loadDevicesStrict().associateBy { it.id } }
+            val includeAllPeerDirect = call.request.queryParameters["peerDirect"] == "1"
+            val pairedList = runCatching { state.loadDevicesStrict() }
                 .getOrElse { return@get call.respondError(500, "device_store_unavailable") }
-            val snapshots = mailbox.listCapabilities().mapNotNull { snap ->
-                val paired = pairedById[snap.deviceId] ?: return@mapNotNull null
-                snap.copy(
-                    accountBinding = null,
-                    mailModelDestination = null,
-                    lastReadAtMs = null,
-                    lastErrorCategory = null,
-                    pushReachable = state.isDevicePushReachable(paired),
-                )
+            val pairedById = pairedList.associateBy { it.id }
+            val snapshots = if (includeAllPeerDirect) {
+                call.response.headers.append("X-Amber-Peer-Direct", "1")
+                val byDeviceId = mailbox.listCapabilities().associateBy { it.deviceId }
+                pairedList.map { paired ->
+                    val snap = byDeviceId[paired.id]
+                    if (snap != null) {
+                        snap.copy(
+                            deviceName = paired.name,
+                            platform = paired.platform,
+                            accountBinding = null,
+                            mailModelDestination = null,
+                            lastReadAtMs = null,
+                            lastErrorCategory = null,
+                            peerDirect = paired.peerDirect,
+                            pushReachable = state.isDevicePushReachable(paired),
+                        )
+                    } else {
+                        DeviceCapabilitiesSnapshot(
+                            deviceId = paired.id,
+                            deviceName = paired.name,
+                            platform = paired.platform,
+                            protocol = DeviceToolMailbox.PROTOCOL_VERSION,
+                            appVersion = "",
+                            tools = emptyList(),
+                            consent = emptyMap(),
+                            peerDirect = paired.peerDirect,
+                            live = false,
+                            pushReachable = state.isDevicePushReachable(paired),
+                            updatedAtMs = 0L,
+                        )
+                    }
+                }
+            } else {
+                mailbox.listCapabilities().mapNotNull { snap ->
+                    val paired = pairedById[snap.deviceId] ?: return@mapNotNull null
+                    snap.copy(
+                        accountBinding = null,
+                        mailModelDestination = null,
+                        lastReadAtMs = null,
+                        lastErrorCategory = null,
+                        pushReachable = state.isDevicePushReachable(paired),
+                    )
+                }
             }
             call.respondText(
                 json.encodeToString(snapshots),
@@ -117,6 +158,23 @@ internal fun Application.configureDeviceToolRoutes(
             } catch (_: Exception) {
                 return@put call.respondError(400, "invalid_capabilities_payload")
             } ?: return@put call.respondError(400, "capabilities_payload_too_large")
+            val rawObject = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                ?: return@put call.respondError(400, "invalid_capabilities_payload")
+            val rawPeerDirect = rawObject["peerDirect"]
+            if (rawPeerDirect != null && rawPeerDirect != JsonNull) {
+                val pdObj = rawPeerDirect as? JsonObject
+                    ?: return@put call.respondError(400, "invalid_peer_direct")
+                if (pdObj.keys != setOf("v", "spkiSha256")) {
+                    return@put call.respondError(400, "invalid_peer_direct")
+                }
+                val versionEl = pdObj["v"] as? JsonPrimitive
+                val spkiEl = pdObj["spkiSha256"] as? JsonPrimitive
+                if (versionEl == null || versionEl.isString || versionEl.content != "1" ||
+                    spkiEl == null || !spkiEl.isString || !PeerDirectIdentityInfo.isValidSpkiSha256(spkiEl.content)
+                ) {
+                    return@put call.respondError(400, "invalid_peer_direct")
+                }
+            }
             val request = runCatching { json.decodeFromString<DeviceCapabilitiesRequest>(raw) }.getOrElse {
                 return@put call.respondError(400, "invalid_capabilities_payload")
             }
@@ -141,6 +199,9 @@ internal fun Application.configureDeviceToolRoutes(
                 }
                 is CloudGatewayState.CapabilitiesApplyOutcome.Invalid -> {
                     call.respondError(400, outcome.error)
+                }
+                is CloudGatewayState.CapabilitiesApplyOutcome.Conflict -> {
+                    call.respondError(409, outcome.error)
                 }
                 CloudGatewayState.CapabilitiesApplyOutcome.Unauthorized -> {
                     call.respondError(401, "unauthorized")
@@ -275,20 +336,60 @@ internal fun Application.configureDeviceToolRoutes(
             val body = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
                 ?: return@post call.respondError(400, "invalid_call_request")
 
-            val tool = (body["tool"] as? JsonPrimitive)
+            val hasRedeliveryKeys = "invocationId" in body || "deadlineAt" in body || "peerRequest" in body
+            val hasTopLevelTool = "tool" in body
+            if (hasRedeliveryKeys && hasTopLevelTool) {
+                return@post call.respondError(400, "invalid_call_request")
+            }
+
+            val invocationId: String?
+            val deadlineAtMs: Long?
+            val requestObject: JsonObject
+            if (hasRedeliveryKeys) {
+                if (body.keys != setOf("invocationId", "deadlineAt", "peerRequest")) {
+                    return@post call.respondError(400, "invalid_call_request")
+                }
+                val invEl = body["invocationId"] as? JsonPrimitive
+                val parsedInvId = invEl?.takeIf { it.isString }?.content
+                if (parsedInvId == null || !UUID_V4_REGEX.matches(parsedInvId)) {
+                    return@post call.respondError(400, "invalid_invocation_id")
+                }
+                val deadlineEl = body["deadlineAt"] as? JsonPrimitive
+                val parsedDeadline = deadlineEl
+                    ?.takeUnless { it.isString }
+                    ?.content
+                    ?.takeIf { SAFE_INT_REGEX.matches(it) }
+                    ?.toLongOrNull()
+                    ?.takeIf { it in 1L..MAX_JSON_SAFE_INT }
+                    ?: return@post call.respondError(400, "invalid_deadline_at")
+                val peerReqObj = body["peerRequest"] as? JsonObject
+                    ?: return@post call.respondError(400, "invalid_call_request")
+                if (peerReqObj.keys.any { it !in ALLOWED_PEER_REQUEST_KEYS }) {
+                    return@post call.respondError(400, "invalid_call_request")
+                }
+                invocationId = parsedInvId
+                deadlineAtMs = parsedDeadline
+                requestObject = peerReqObj
+            } else {
+                invocationId = null
+                deadlineAtMs = null
+                requestObject = body
+            }
+
+            val tool = (requestObject["tool"] as? JsonPrimitive)
                 ?.takeIf { it.isString }
                 ?.content
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() && it.length <= 128 && it.none(Char::isISOControl) }
                 ?: return@post call.respondError(400, "invalid_tool")
 
-            val arguments = when (val argEl = body["arguments"]) {
+            val arguments = when (val argEl = requestObject["arguments"]) {
                 null, JsonNull -> JsonObject(emptyMap())
                 is JsonObject -> argEl
                 else -> return@post call.respondError(400, "invalid_arguments")
             }
 
-            val waitSeconds = when (val waitEl = body["waitSeconds"]) {
+            val waitSeconds = when (val waitEl = requestObject["waitSeconds"]) {
                 null, JsonNull -> 0
                 is JsonPrimitive -> waitEl.takeUnless { it.isString }?.intOrNull
                     ?.takeIf { it in 0..DeviceToolMailbox.MAX_LONG_POLL_SECONDS }
@@ -296,7 +397,7 @@ internal fun Application.configureDeviceToolRoutes(
                 else -> return@post call.respondError(400, "invalid_wait_seconds")
             }
 
-            val conversationId = when (val convEl = body["conversationId"]) {
+            val conversationId = when (val convEl = requestObject["conversationId"]) {
                 null, JsonNull -> null
                 is JsonPrimitive -> {
                     val id = convEl.takeIf { it.isString }?.content?.trim()
@@ -320,6 +421,8 @@ internal fun Application.configureDeviceToolRoutes(
                 waitSeconds = waitSeconds,
                 conversationId = conversationId,
                 pairedDevices = pairedDevices,
+                invocationId = invocationId,
+                deadlineAtMs = deadlineAtMs,
             )
             if (response.callId.isNotEmpty()) {
                 state.recordAudit(

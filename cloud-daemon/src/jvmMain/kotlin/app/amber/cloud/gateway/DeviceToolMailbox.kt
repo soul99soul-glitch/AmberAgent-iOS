@@ -28,6 +28,25 @@ data class LanAccelConfig(
 )
 
 @Serializable
+data class PeerDirectIdentityInfo(
+    val v: Int,
+    val spkiSha256: String,
+) {
+    fun isValid(): Boolean = v == SUPPORTED_VERSION && isValidSpkiSha256(spkiSha256)
+
+    companion object {
+        const val SUPPORTED_VERSION = 1
+        private val SPKI_SHA256_REGEX = Regex("^[A-Za-z0-9+/]{43}=$")
+
+        fun isValidSpkiSha256(value: String): Boolean {
+            if (!SPKI_SHA256_REGEX.matches(value)) return false
+            val decoded = runCatching { java.util.Base64.getDecoder().decode(value) }.getOrNull() ?: return false
+            return decoded.size == 32 && java.util.Base64.getEncoder().encodeToString(decoded) == value
+        }
+    }
+}
+
+@Serializable
 data class DeviceCapabilitiesRequest(
     val protocol: String = "",
     val appVersion: String = "",
@@ -41,6 +60,7 @@ data class DeviceCapabilitiesRequest(
     val mailModelDestination: String? = null,
     val lanAccel: LanAccelConfig? = null,
     val toolSpecs: JsonArray? = null,
+    val peerDirect: PeerDirectIdentityInfo? = null,
 )
 
 @Serializable
@@ -58,6 +78,7 @@ data class DeviceCapabilitiesSnapshot(
     val mailModelDestination: String? = null,
     val lanAccel: LanAccelConfig? = null,
     val toolSpecs: JsonArray? = null,
+    val peerDirect: PeerDirectIdentityInfo? = null,
     val live: Boolean,
     val pushReachable: Boolean = false,
     val updatedAtMs: Long,
@@ -69,6 +90,8 @@ data class DeviceCallPollItem(
     val tool: String,
     val args: JsonObject,
     val deadlineAt: Long,
+    val invocationId: String? = null,
+    val requesterDeviceId: String? = null,
 )
 
 @Serializable
@@ -165,6 +188,7 @@ class DeviceToolMailbox(
         val lastErrorCategory: String?,
         val lanAccel: LanAccelConfig?,
         val toolSpecs: JsonArray?,
+        val peerDirect: PeerDirectIdentityInfo? = null,
         val updatedAtMs: Long,
     )
 
@@ -202,6 +226,7 @@ class DeviceToolMailbox(
         var deadlineAtMs: Long,
         val requester: PairedDevice? = null,
         val conversationId: String? = null,
+        val invocationId: String? = null,
         val macTaskWorkerId: String? = null,
         var state: DeviceCallState = if (tool == SCREEN_RECORD_TOOL) DeviceCallState.AWAITING_APPROVAL else DeviceCallState.QUEUED,
         var deliveredViaSse: Boolean = false,
@@ -213,7 +238,16 @@ class DeviceToolMailbox(
         val macAcceptance: CompletableDeferred<Unit>? =
             if (tool == MAC_RUN_TASK) CompletableDeferred() else null,
         val completion: CompletableDeferred<DeviceInvokeOutcome> = CompletableDeferred(),
-    )
+    ) {
+        fun toPollItem(): DeviceCallPollItem = DeviceCallPollItem(
+            callId = callId,
+            tool = tool,
+            args = args,
+            deadlineAt = deadlineAtMs,
+            invocationId = invocationId,
+            requesterDeviceId = requester?.id,
+        )
+    }
 
     private enum class RateLimitBucket(val maxCallsPerMinute: Int) {
         DEFAULT(MAX_CALLS_PER_MINUTE),
@@ -300,6 +334,11 @@ class DeviceToolMailbox(
         if (rawToolSpecs != null && rawToolSpecs.toString().toByteArray(Charsets.UTF_8).size > MAX_TOOL_SPECS_BYTES) {
             return Result.failure(IllegalArgumentException("tool_specs_too_large"))
         }
+        val normalizedPeerDirect = request.peerDirect?.also { pd ->
+            if (!pd.isValid()) {
+                return Result.failure(IllegalArgumentException("invalid_peer_direct"))
+            }
+        }
 
         val resolvedName = if (device.nameCustomized) {
             device.name
@@ -322,6 +361,7 @@ class DeviceToolMailbox(
                 lastErrorCategory = safeErrorCategory,
                 lanAccel = normalizedLanAccel,
                 toolSpecs = rawToolSpecs,
+                peerDirect = normalizedPeerDirect,
                 updatedAtMs = now,
             ),
         )
@@ -511,12 +551,7 @@ class DeviceToolMailbox(
         if (pending.isEmpty()) return emptyList()
         return pending.map { rec ->
             rec.state = DeviceCallState.DELIVERED
-            DeviceCallPollItem(
-                callId = rec.callId,
-                tool = rec.tool,
-                args = rec.args,
-                deadlineAt = rec.deadlineAtMs,
-            )
+            rec.toPollItem()
         }
     }
 
@@ -530,7 +565,7 @@ class DeviceToolMailbox(
         ) return@synchronized null
         record.state = DeviceCallState.DELIVERED
         record.deliveredViaSse = true
-        DeviceCallPollItem(record.callId, record.tool, record.args, record.deadlineAtMs)
+        record.toPollItem()
     }
 
     internal fun pendingScreenRecordingApprovals(): List<PendingApprovalItem> = synchronized(lock) {
@@ -578,7 +613,7 @@ class DeviceToolMailbox(
         runCatching {
             onCallQueued?.invoke(
                 record.deviceId,
-                DeviceCallPollItem(record.callId, record.tool, record.args, record.deadlineAtMs),
+                record.toPollItem(),
                 record.conversationId,
             )
         }
@@ -1154,6 +1189,13 @@ class DeviceToolMailbox(
         return record.completion.await()
     }
 
+    private sealed interface ClientCallAttempt {
+        data class Created(val record: CallRecord) : ClientCallAttempt
+        data class Reused(val record: CallRecord) : ClientCallAttempt
+        data class ImmediateResponse(val response: ClientDeviceCallResponse) : ClientCallAttempt
+        data object NeedsWakeup : ClientCallAttempt
+    }
+
     /**
      * Client-initiated cross-device tool call (`POST /v2/devices/{targetDeviceId}/calls`).
      *
@@ -1169,6 +1211,8 @@ class DeviceToolMailbox(
         waitSeconds: Int,
         conversationId: String? = null,
         pairedDevices: List<PairedDevice>,
+        invocationId: String? = null,
+        deadlineAtMs: Long? = null,
     ): ClientDeviceCallResponse {
         require(waitSeconds in 0..MAX_LONG_POLL_SECONDS) { "invalid_wait_seconds" }
         val normalizedTool = tool.trim()
@@ -1187,45 +1231,111 @@ class DeviceToolMailbox(
         } else {
             CLIENT_CALL_EXECUTION_TIMEOUT_MS
         }
+        val effectiveArgs = recordingArgs ?: when (normalizedTool) {
+            SCREEN_SNAPSHOT_TOOL, "mac_run_task" -> JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(requester.id)))
+            LEGACY_SCREEN_SNAPSHOT_TOOL -> JsonObject(arguments + ("uploadToRelay" to JsonPrimitive(false)))
+            else -> arguments
+        }
 
         val startedAtMs = clockMs()
         val clientWaitDeadlineAtMs = if (waitSeconds > 0) startedAtMs + waitSeconds * 1_000L else null
-        val wakeupDeadlineAtMs = clientWaitDeadlineAtMs ?: (startedAtMs + executionTimeoutMs)
+        val wakeupDeadlineAtMs = if (deadlineAtMs != null) {
+            minOf(clientWaitDeadlineAtMs ?: deadlineAtMs, deadlineAtMs)
+        } else {
+            clientWaitDeadlineAtMs ?: (startedAtMs + executionTimeoutMs)
+        }
 
-        fun tryCreateClientCall(allowWakeup: Boolean, offlineMessage: String): Any = synchronized(lock) {
+        fun tryCreateClientCall(allowWakeup: Boolean, offlineMessage: String): ClientCallAttempt = synchronized(lock) {
             val now = clockMs()
             expireStaleCallsLocked(now)
             pruneOldTerminalCallsLocked(now)
 
             if (pairedDevices.none { it.id == requester.id } || pairedDevices.none { it.id == targetDeviceId }) {
-                return@synchronized clientCallFailed("", "device_not_found", "目标设备未配对或不存在")
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "device_not_found", "目标设备未配对或不存在")
+                )
             }
+
+            if (invocationId != null) {
+                val existing = callsById.values.firstOrNull {
+                    it.invocationId == invocationId &&
+                        it.requester?.id == requester.id &&
+                        it.deviceId == targetDeviceId
+                }
+                if (existing != null) {
+                    val requestedDeadline = deadlineAtMs
+                    if (existing.tool != normalizedTool || existing.args != effectiveArgs ||
+                        (requestedDeadline != null && existing.deadlineAtMs != requestedDeadline)
+                    ) {
+                        return@synchronized ClientCallAttempt.ImmediateResponse(
+                            clientCallFailed("", "invocation_conflict", "同一调用标识对应的请求参数或截止时间不一致")
+                        )
+                    }
+                    return@synchronized ClientCallAttempt.Reused(existing)
+                }
+                val requestedDeadline = deadlineAtMs
+                    ?: return@synchronized ClientCallAttempt.ImmediateResponse(
+                        clientCallFailed("", "invalid_deadline_at", "缺少有效的调用截止时间")
+                    )
+                if (requestedDeadline <= now) {
+                    return@synchronized ClientCallAttempt.ImmediateResponse(
+                        clientCallFailed("", "device_timeout", "调用已超过截止时间")
+                    )
+                }
+                if (requestedDeadline > now + executionTimeoutMs) {
+                    return@synchronized ClientCallAttempt.ImmediateResponse(
+                        clientCallFailed("", "invalid_deadline_at", "调用截止时间超出该工具允许上限")
+                    )
+                }
+            }
+
             val caps = capabilitiesByDevice[targetDeviceId]
+            if (invocationId != null && caps != null && caps.peerDirect?.v != PeerDirectIdentityInfo.SUPPORTED_VERSION) {
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "peer_direct_unsupported", "目标设备当前版本不支持去重重投")
+                )
+            }
             if (!isLiveLocked(targetDeviceId, now)) {
                 if (allowWakeup &&
                     caps != null &&
+                    (invocationId == null || caps.peerDirect?.v == PeerDirectIdentityInfo.SUPPORTED_VERSION) &&
                     normalizedTool in caps.tools &&
                     isToolConsentSatisfied(normalizedTool, caps.consent) &&
                     !isMailTool &&
                     !isWakeupForbiddenTool(normalizedTool) &&
                     onWakeStandbyDevice != null
                 ) {
-                    return@synchronized WakeAttemptResult.NOT_ATTEMPTED
+                    return@synchronized ClientCallAttempt.NeedsWakeup
                 }
-                return@synchronized clientCallFailed("", "device_offline", offlineMessage)
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "device_offline", offlineMessage)
+                )
+            }
+            if (invocationId != null && (caps == null || caps.peerDirect?.v != PeerDirectIdentityInfo.SUPPORTED_VERSION)) {
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "peer_direct_unsupported", "目标设备当前版本不支持去重重投")
+                )
             }
             if (caps == null || normalizedTool !in caps.tools) {
-                return@synchronized clientCallFailed("", "device_unsupported", "目标设备未开放该能力：$normalizedTool")
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "device_unsupported", "目标设备未开放该能力：$normalizedTool")
+                )
             }
             if (!isToolConsentSatisfied(normalizedTool, caps.consent)) {
-                return@synchronized clientCallFailed("", "device_denied", "目标设备未开启 ${consentKey ?: normalizedTool} 授权开关")
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "device_denied", "目标设备未开启 ${consentKey ?: normalizedTool} 授权开关")
+                )
             }
             if (isMailTool) {
-                return@synchronized clientCallFailed("", "device_denied", "私人邮件能力暂不支持从其他设备直接调用")
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "device_denied", "私人邮件能力暂不支持从其他设备直接调用")
+                )
             }
             val inflight = callsById.values.filter { it.deviceId == targetDeviceId && !it.state.isTerminal }
             if (inflight.size >= MAX_CONCURRENT_PER_DEVICE) {
-                return@synchronized clientCallFailed("", "rate_limited", "目标设备当前并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）")
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "rate_limited", "目标设备当前并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）")
+                )
             }
 
             val rateBucket = rateLimitBucketForTool(normalizedTool)
@@ -1235,17 +1345,23 @@ class DeviceToolMailbox(
                 window.removeFirst()
             }
             if (window.size >= maxCallsPerMinute) {
-                return@synchronized clientCallFailed("", "rate_limited", "目标设备调用频率超限（每分钟最多 $maxCallsPerMinute 次）")
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "rate_limited", "目标设备调用频率超限（每分钟最多 $maxCallsPerMinute 次）")
+                )
             }
             val requesterWindow = clientRateWindowByRequester.getOrPut(requester.id to rateBucket) { ArrayDeque() }
             while (requesterWindow.isNotEmpty() && now - requesterWindow.first() >= RATE_LIMIT_WINDOW_MS) {
                 requesterWindow.removeFirst()
             }
             if (requesterWindow.size >= maxCallsPerMinute) {
-                return@synchronized clientCallFailed("", "rate_limited", "跨设备调用过于频繁（每分钟最多 $maxCallsPerMinute 次），请稍后再试")
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "rate_limited", "跨设备调用过于频繁（每分钟最多 $maxCallsPerMinute 次），请稍后再试")
+                )
             }
             if (!makeRoomForCallLocked()) {
-                return@synchronized clientCallFailed("", "rate_limited", "设备调用队列已满")
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    clientCallFailed("", "rate_limited", "设备调用队列已满")
+                )
             }
             window.addLast(now)
             requesterWindow.addLast(now)
@@ -1255,47 +1371,48 @@ class DeviceToolMailbox(
                 callId = callId,
                 deviceId = targetDeviceId,
                 tool = normalizedTool,
-                args = recordingArgs ?: when (normalizedTool) {
-                    SCREEN_SNAPSHOT_TOOL, "mac_run_task" -> JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(requester.id)))
-                    LEGACY_SCREEN_SNAPSHOT_TOOL -> JsonObject(arguments + ("uploadToRelay" to JsonPrimitive(false)))
-                    else -> arguments
-                },
+                args = effectiveArgs,
                 background = false,
                 accountBinding = null,
                 mailModelDestination = null,
                 createdAtMs = now,
-                deadlineAtMs = now + executionTimeoutMs,
+                deadlineAtMs = deadlineAtMs ?: (now + executionTimeoutMs),
                 requester = requester,
                 conversationId = conversationId,
+                invocationId = invocationId,
             )
             callsById[callId] = record
             livenessByDevice[targetDeviceId]?.waiter?.complete(Unit)
-            record
+            ClientCallAttempt.Created(record)
         }
 
-        val created: CallRecord = when (val first = tryCreateClientCall(allowWakeup = true, offlineMessage = "目标设备当前不在线")) {
-            is CallRecord -> first
-            is ClientDeviceCallResponse -> return first
-            else -> when (attemptWakeStandbyDevice(targetDeviceId, normalizedTool, wakeupDeadlineAtMs)) {
+        val (targetRecord, isNewRecord) = when (val first = tryCreateClientCall(allowWakeup = true, offlineMessage = "目标设备当前不在线")) {
+            is ClientCallAttempt.Created -> first.record to true
+            is ClientCallAttempt.Reused -> first.record to false
+            is ClientCallAttempt.ImmediateResponse -> return first.response
+            ClientCallAttempt.NeedsWakeup -> when (attemptWakeStandbyDevice(targetDeviceId, normalizedTool, wakeupDeadlineAtMs)) {
                 WakeAttemptResult.NOT_ATTEMPTED ->
                     return clientCallFailed("", "device_offline", "目标设备当前不在线")
                 WakeAttemptResult.TIMED_OUT ->
                     return clientCallFailed("", "device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE)
                 WakeAttemptResult.WOKE_UP -> when (val retry = tryCreateClientCall(allowWakeup = false, offlineMessage = STANDBY_WAKEUP_TIMEOUT_MESSAGE)) {
-                    is CallRecord -> retry
-                    is ClientDeviceCallResponse -> return retry
-                    else -> return clientCallFailed("", "device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE)
+                    is ClientCallAttempt.Created -> retry.record to true
+                    is ClientCallAttempt.Reused -> retry.record to false
+                    is ClientCallAttempt.ImmediateResponse -> return retry.response
+                    ClientCallAttempt.NeedsWakeup -> return clientCallFailed("", "device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE)
                 }
             }
         }
 
-        publishNewCall(created)
+        if (isNewRecord) {
+            publishNewCall(targetRecord)
+        }
 
-        if (clientWaitDeadlineAtMs != null) {
-            val remainingWaitMs = clientWaitDeadlineAtMs - clockMs()
+        if (clientWaitDeadlineAtMs != null && !targetRecord.state.isTerminal) {
+            val remainingWaitMs = minOf(clientWaitDeadlineAtMs, targetRecord.deadlineAtMs) - clockMs()
             if (remainingWaitMs > 0L) {
                 withTimeoutOrNull(remainingWaitMs) {
-                    created.completion.await()
+                    targetRecord.completion.await()
                 }
             }
         }
@@ -1303,7 +1420,7 @@ class DeviceToolMailbox(
         return synchronized(lock) {
             val now = clockMs()
             expireStaleCallsLocked(now)
-            toClientCallResponseLocked(created)
+            toClientCallResponseLocked(targetRecord)
         }
     }
 
@@ -1473,6 +1590,7 @@ class DeviceToolMailbox(
             lastErrorCategory = stored.lastErrorCategory,
             lanAccel = stored.lanAccel,
             toolSpecs = stored.toolSpecs,
+            peerDirect = stored.peerDirect,
             live = isLiveLocked(stored.deviceId, now),
             updatedAtMs = stored.updatedAtMs,
         )

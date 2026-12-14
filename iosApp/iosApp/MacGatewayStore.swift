@@ -363,6 +363,27 @@ final class MacGatewayStore {
     var isRefreshingRelay: Bool = false
     var relayError: String? = nil
     var pairedDevicesCapabilities: [IOSPairedDeviceCapabilitiesSnapshot] = []
+    /// Peer Direct v1 local-link & hotspot direct session state (Cloud slot).
+    var peerDirectReadyDeviceIds: Set<String> = []
+    var peerDirectReadyPeersById: [String: PeerDirectAuthenticatedPeerInfo] = [:]
+    var peerDirectTrustedPeers: [PeerDirectTrustedPeer] = []
+    var peerDirectLocalIdentity: PeerDirectLocalIdentity? = nil
+    @ObservationIgnored var peerDirectConnectionGeneration: UInt64 = 0
+    @ObservationIgnored lazy var peerDirectIdentityStore = PeerDirectIdentityStore()
+    @ObservationIgnored lazy var peerDirectTrustStore = PeerDirectTrustStore(defaults: defaults)
+    @ObservationIgnored lazy var peerDirectNonceCache = PeerDirectNonceReplayCache()
+    @ObservationIgnored lazy var peerDirectSessionManager = PeerDirectSessionManager(
+        identityStore: peerDirectIdentityStore,
+        trustStore: peerDirectTrustStore,
+        nonceCache: peerDirectNonceCache
+    )
+    @ObservationIgnored lazy var peerDirectTransferManager = PeerDirectTransferManager()
+    @ObservationIgnored lazy var peerDirectRouter = PeerDirectRouter(
+        sessionManager: peerDirectSessionManager,
+        transferManager: peerDirectTransferManager
+    )
+    @ObservationIgnored lazy var peerScreenPreviewController = PeerScreenPreviewController()
+    @ObservationIgnored private var peerDirectWired = false
     /// Wave 2 Approve Anywhere, Live Presence, Unified Sync, Remote Screen Peek & Handoff state.
     var pendingCrossDeviceApprovals: [IOSPendingApprovalItem] = []
     var busyCrossDeviceApprovalIds: Set<String> = []
@@ -612,6 +633,8 @@ final class MacGatewayStore {
 
         loadPersistedConnection()
         if endpointRole == .cloud {
+            wirePeerDirectRuntimeIfNeeded()
+            syncPeerDirectDomainFromCurrentConnection()
             bindCloudSoulStoreIfNeeded()
             startInitialCloudSoulSync()
         }
@@ -881,6 +904,16 @@ final class MacGatewayStore {
         macSlot?.setAppInBackground(inBackground)
 
         if inBackground {
+            if endpointRole == .cloud {
+                peerScreenPreviewController.updateVisibility(
+                    conversationId: nil,
+                    isChatTabVisible: false,
+                    isAppForeground: false
+                )
+                Task { [weak self] in
+                    await self?.peerDirectSessionManager.setForegroundActive(false)
+                }
+            }
             if shouldSuspendCloudDialoguePollingInBackground {
                 stopCloudDialoguePolling()
             }
@@ -888,6 +921,14 @@ final class MacGatewayStore {
                 stopCloudTaskPolling()
             }
         } else {
+            if endpointRole == .cloud {
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.peerDirectSessionManager.setForegroundActive(true)
+                    await self.deviceToolLoop.announcePeerDirectIdentityIfNeeded()
+                    await self.refreshPairedDevicesCapabilities()
+                }
+            }
             cloudDialogueIdlePollStreak = 0
             if changed {
                 if cloudDialoguePollTask != nil {
@@ -1027,6 +1068,8 @@ final class MacGatewayStore {
             client = pairedClient
             if endpointRole == .cloud {
                 deviceToolLoop.attach(transport: pairedClient)
+                wirePeerDirectRuntimeIfNeeded()
+                syncPeerDirectDomainFromCurrentConnection()
                 initialCloudSoulSync?.cancel()
                 initialCloudSoulSync = nil
                 hasCheckedCloudSoulOnConnect = false
@@ -1651,9 +1694,23 @@ final class MacGatewayStore {
             sendableDefaults.removeObject(forKey: targetTasksKey)
             sendableDefaults.removeObject(forKey: targetDialogueKey)
         }
+        let previousDomain = currentPeerDirectTrustDomain
         connection = nil
         client = nil
-        if endpointRole == .cloud { deviceToolLoop.detach() }
+        if endpointRole == .cloud {
+            peerDirectConnectionGeneration &+= 1
+            peerDirectReadyDeviceIds = []
+            peerDirectReadyPeersById = [:]
+            peerDirectTrustedPeers = []
+            peerDirectLocalIdentity = nil
+            peerScreenPreviewController.clearAndRemoveBinding()
+            deviceToolLoop.detach()
+            if let previousDomain {
+                Task { [weak self] in
+                    await self?.peerDirectSessionManager.handleUnpairOrRevocation(domain: previousDomain)
+                }
+            }
+        }
         relayInboxItems = []
         isRefreshingRelay = false
         relayError = nil
@@ -1706,6 +1763,14 @@ final class MacGatewayStore {
     func setDeviceToolAppActive(_ active: Bool) {
         guard endpointRole == .cloud else { return }
         deviceToolLoop.setAppActive(active)
+        Task { [weak self] in
+            guard let self else { return }
+            await self.peerDirectSessionManager.setForegroundActive(active)
+            if active {
+                await self.deviceToolLoop.announcePeerDirectIdentityIfNeeded()
+                await self.refreshPairedDevicesCapabilities()
+            }
+        }
     }
 
     func refreshRelayInbox(targetSelf: Bool = true) async {
@@ -1732,15 +1797,378 @@ final class MacGatewayStore {
 
     func refreshPairedDevicesCapabilities() async {
         guard let client else { return }
+        let syncGeneration = peerDirectConnectionGeneration
+        let domain = currentPeerDirectTrustDomain
         do {
-            let list = try await client.fetchDeviceCapabilities()
-            guard self.client === client else { return }
+            let (list, peerDirectHeaderPresent) = try await client.fetchDeviceCapabilitiesWithPeerDirect()
+            guard self.client === client, syncGeneration == peerDirectConnectionGeneration else { return }
             if pairedDevicesCapabilities != list {
                 pairedDevicesCapabilities = list
+            }
+            if endpointRole == .cloud,
+               let domain,
+               let localId = peerDirectLocalIdentity {
+                let outcome = peerDirectTrustStore.replaceFromAuthoritativeCloudSync(
+                    domain: domain,
+                    selfSpkiSha256: localId.spkiSha256,
+                    snapshots: list,
+                    peerDirectHeaderPresent: peerDirectHeaderPresent
+                )
+                if outcome.accepted {
+                    if peerDirectTrustedPeers != outcome.trustedPeers {
+                        peerDirectTrustedPeers = outcome.trustedPeers
+                    }
+                    if !outcome.removedPeerIds.isEmpty {
+                        await peerDirectSessionManager.disconnectPeers(outcome.removedPeerIds)
+                    }
+                    if isApplicationForeground() {
+                        await peerDirectSessionManager.setForegroundActive(true)
+                        await peerDirectSessionManager.triggerImmediateDialIfNeeded()
+                    }
+                }
             }
         } catch {
             _ = forgetIfRevoked(error, for: client)
         }
+    }
+
+    // MARK: - Peer Direct v1 Unified Projection & Coordinator Wiring
+
+    var currentPeerDirectTrustDomain: PeerDirectTrustDomain? {
+        guard endpointRole == .cloud,
+              let conn = connection,
+              !conn.gatewayId.isEmpty,
+              !conn.deviceId.isEmpty else { return nil }
+        return PeerDirectTrustDomain(cloudInstanceId: conn.gatewayId, selfDeviceId: conn.deviceId)
+    }
+
+    /// Unified paired projection (§1 & §7): combines Cloud capability snapshots with trusted/directly-authenticated
+    /// Peer Direct peers WITHOUT forging Cloud `live = true`.
+    var effectivePairedDevicesCapabilities: [IOSPairedDeviceCapabilitiesSnapshot] {
+        guard endpointRole == .cloud else { return pairedDevicesCapabilities }
+        var byId: [String: IOSPairedDeviceCapabilitiesSnapshot] = [:]
+        var orderedIds: [String] = []
+        for snap in pairedDevicesCapabilities {
+            if byId[snap.deviceId] == nil { orderedIds.append(snap.deviceId) }
+            byId[snap.deviceId] = snap
+        }
+        // Merge trusted peers cached from authoritative Cloud sync when offline / before Cloud responds
+        for trusted in peerDirectTrustedPeers {
+            let readyInfo = peerDirectReadyPeersById[trusted.deviceId]
+            if var existing = byId[trusted.deviceId] {
+                if let readyInfo {
+                    if !readyInfo.tools.isEmpty { existing.tools = readyInfo.tools }
+                    if !readyInfo.consent.isEmpty { existing.consent = readyInfo.consent }
+                }
+                if existing.peerDirect == nil {
+                    existing.peerDirect = PeerDirectIdentityInfo(v: 1, spkiSha256: trusted.spkiSha256)
+                }
+                byId[trusted.deviceId] = existing
+            } else {
+                orderedIds.append(trusted.deviceId)
+                byId[trusted.deviceId] = IOSPairedDeviceCapabilitiesSnapshot(
+                    deviceId: trusted.deviceId,
+                    deviceName: readyInfo?.name ?? trusted.name,
+                    platform: readyInfo?.platform.rawValue ?? trusted.platform,
+                    protocol: "device-tool/1",
+                    appVersion: "",
+                    tools: readyInfo?.tools ?? trusted.tools,
+                    consent: readyInfo?.consent ?? trusted.consent,
+                    live: false, // §1: NEVER forge Cloud live
+                    pushReachable: false,
+                    updatedAtMs: trusted.updatedAtMs,
+                    toolSpecs: trusted.toolSpecs,
+                    lanAccel: nil,
+                    peerDirect: PeerDirectIdentityInfo(v: 1, spkiSha256: trusted.spkiSha256)
+                )
+            }
+        }
+        return orderedIds.compactMap { byId[$0] }
+    }
+
+    func wirePeerDirectRuntimeIfNeeded() {
+        guard endpointRole == .cloud, !peerDirectWired else { return }
+        peerDirectWired = true
+
+        deviceToolLoop.peerDirectIdentityProvider = { [weak self] in
+            self?.peerDirectLocalIdentity?.identityInfo
+        }
+        deviceToolLoop.peerDirectDomainContextProvider = { [weak self] in
+            guard let domain = self?.currentPeerDirectTrustDomain else { return nil }
+            return (domain.storageKeySuffix, domain.selfDeviceId)
+        }
+        deviceToolLoop.onConsentChanged = { [weak self] in
+            guard let self else { return }
+            Task {
+                await self.peerDirectSessionManager.refreshAfterConsentChange()
+            }
+        }
+
+        peerScreenPreviewController.configureHandlers(
+            sendControlFrame: { [weak self] peerId, frame in
+                guard let self, let session = await self.peerDirectSessionManager.readySession(for: peerId) else { return }
+                try? await session.sendText(frame)
+            },
+            sendStopRunCommand: { [weak self] targetDeviceId, runId, conversationId in
+                guard let self, !runId.isEmpty else { return false }
+                let result = await self.invokeRemoteDeviceCall(
+                    deviceId: targetDeviceId,
+                    tool: "android_virtual_screen_run",
+                    arguments: ["action": .string("stop"), "runId": .string(runId)],
+                    waitSeconds: 15,
+                    conversationId: conversationId
+                )
+                if case .success(let resp) = result {
+                    return resp.status == "completed"
+                }
+                return false
+            },
+            isPeerReadyWithScreen: { [weak self] peerId in
+                guard let self, let info = await self.peerDirectSessionManager.readyPeerInfo(for: peerId) else { return false }
+                return info.features.contains(.screen)
+            }
+        )
+
+        Task { [weak self] in
+            guard let self else { return }
+            await self.peerDirectTransferManager.setCallbacks(
+                onFileCommitted: { [weak self] receipt in
+                    await self?.handlePeerDirectFileCommitted(receipt)
+                },
+                onScreenshotCommitted: { _ in },
+                inboundAuthorizationCheck: { [weak self] senderDeviceId, initFrame in
+                    await self?.isPeerDirectInboundTransferAuthorized(senderDeviceId: senderDeviceId, initFrame: initFrame) ?? false
+                }
+            )
+            await self.peerDirectSessionManager.setCallbacks(
+                localCapabilitiesProvider: { [weak self] in
+                    await MainActor.run { [weak self] in
+                        guard let self else {
+                            return PeerDirectLocalCapabilities(name: "iPhone", tools: [], consent: [:])
+                        }
+                        let payload = self.deviceToolLoop.executor.buildCapabilitiesPayload(
+                            appVersion: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0"
+                        )
+                        let hasAnyConsent = self.deviceToolConsent.anyEnabled
+                        return PeerDirectLocalCapabilities(
+                            name: UIDevice.current.name,
+                            platform: .ios,
+                            features: [.rpc, .transfer],
+                            tools: hasAnyConsent ? payload.tools : [],
+                            consent: hasAnyConsent ? payload.consent : [:]
+                        )
+                    }
+                },
+                onReadyPeersChanged: { [weak self] readyIds, readyInfos in
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        if self.peerDirectReadyDeviceIds != readyIds {
+                            self.peerDirectReadyDeviceIds = readyIds
+                        }
+                        if self.peerDirectReadyPeersById != readyInfos {
+                            self.peerDirectReadyPeersById = readyInfos
+                        }
+                        for (peerId, info) in readyInfos {
+                            Task {
+                                await self.peerScreenPreviewController.handlePeerReconnected(
+                                    peerId,
+                                    supportsScreen: info.features.contains(.screen)
+                                )
+                            }
+                        }
+                    }
+                },
+                onInboundTextFrame: { [weak self] frame, peerInfo, session in
+                    await self?.handlePeerDirectInboundTextFrame(frame, from: peerInfo, session: session)
+                },
+                onInboundBinaryFrame: { [weak self] frame, peerInfo, session in
+                    await self?.handlePeerDirectInboundBinaryFrame(frame, from: peerInfo, session: session)
+                },
+                onPeerDisconnected: { [weak self] peerId in
+                    guard let self else { return }
+                    await self.peerDirectRouter.handlePeerDisconnected(peerId)
+                    await self.peerDirectTransferManager.handlePeerDisconnected(peerDeviceId: peerId)
+                    await MainActor.run {
+                        self.peerScreenPreviewController.handlePeerDisconnected(peerId)
+                    }
+                }
+            )
+        }
+    }
+
+    func syncPeerDirectDomainFromCurrentConnection() {
+        guard endpointRole == .cloud else { return }
+        peerDirectConnectionGeneration &+= 1
+        let gen = peerDirectConnectionGeneration
+        let domain = currentPeerDirectTrustDomain
+        if let domain {
+            peerDirectTrustedPeers = peerDirectTrustStore.trustedPeers(for: domain)
+            peerDirectLocalIdentity = try? peerDirectIdentityStore.loadOrCreateIdentity(for: domain)
+        } else {
+            peerDirectTrustedPeers = []
+            peerDirectLocalIdentity = nil
+        }
+        let isActive = isApplicationForeground()
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.peerDirectSessionManager.configure(domain: domain)
+            await self.peerDirectRouter.setActiveDomainKey(domain?.storageKeySuffix ?? "")
+            await self.peerDirectSessionManager.setForegroundActive(isActive && domain != nil)
+            guard self.peerDirectConnectionGeneration == gen else { return }
+            if isActive && domain != nil {
+                await self.deviceToolLoop.announcePeerDirectIdentityIfNeeded()
+                await self.refreshPairedDevicesCapabilities()
+            }
+        }
+    }
+
+    private func isPeerDirectInboundTransferAuthorized(
+        senderDeviceId: String,
+        initFrame: PeerDirectTransferInitFrame
+    ) async -> Bool {
+        guard let domain = currentPeerDirectTrustDomain else { return false }
+        return peerDirectTrustStore.peer(forDeviceId: senderDeviceId, in: domain) != nil
+    }
+
+    private func handlePeerDirectFileCommitted(_ receipt: PeerDirectTransferReceipt) async {
+        let senderName = effectivePairedDevicesCapabilities
+            .first(where: { $0.deviceId == receipt.senderDeviceId })?.deviceName ?? "其他设备"
+        let card = CrossDeviceCard(
+            kind: .file,
+            cardId: "file:in:peer:\(receipt.transferId)",
+            sourceDeviceId: receipt.senderDeviceId,
+            sourceDeviceName: senderName,
+            title: receipt.filename,
+            status: .done,
+            createdAt: receipt.committedAtMs,
+            payload: CrossDeviceCardPayload(
+                name: receipt.filename,
+                mimeType: receipt.mimeType,
+                sizeBytes: receipt.sizeBytes,
+                relayId: nil,
+                localPath: receipt.localPath
+            )
+        )
+        if let inserter = activeCrossDeviceCardInserter {
+            _ = await inserter(card, nil)
+        }
+    }
+
+    private func handlePeerDirectInboundTextFrame(
+        _ frame: PeerDirectTextFrame,
+        from peerInfo: PeerDirectAuthenticatedPeerInfo,
+        session: PeerDirectSession
+    ) async {
+        let domainKey = currentPeerDirectTrustDomain?.storageKeySuffix ?? ""
+        switch frame {
+        case .rpcRequest(let req):
+            await handleInboundDirectRPCRequest(req, from: peerInfo, session: session)
+        case .rpcProgress(let prog):
+            await peerDirectRouter.handleInboundProgress(prog, fromPeer: peerInfo.deviceId)
+        case .rpcResponse(let resp):
+            await peerDirectRouter.handleInboundResponse(resp, fromPeer: peerInfo.deviceId)
+        case .screenUnsubscribe(let unsub):
+            peerScreenPreviewController.handleInboundUnsubscribe(unsub, fromPeer: peerInfo.deviceId)
+        case .transferInit(let initFrame):
+            let reply = await peerDirectTransferManager.handleInboundInit(
+                initFrame,
+                senderDeviceId: peerInfo.deviceId,
+                domainKey: domainKey
+            )
+            try? await session.sendText(reply)
+        case .transferAck(let ack):
+            await peerDirectTransferManager.handleInboundAck(ack)
+        case .transferCommit(let commit):
+            let reply = await peerDirectTransferManager.handleInboundCommit(
+                commit,
+                senderDeviceId: peerInfo.deviceId,
+                domainKey: domainKey
+            )
+            try? await session.sendText(reply)
+        case .transferCancel(let cancel):
+            await peerDirectTransferManager.handleInboundCancel(cancel, fromPeer: peerInfo.deviceId)
+        case .screenSubscribe(let sub):
+            // iOS does not publish Android virtual screen streams (§6)
+            try? await session.sendText(.screenUnsubscribe(PeerDirectScreenUnsubscribeFrame(streamId: sub.streamId, reason: .unavailable)))
+        default:
+            break
+        }
+    }
+
+    private func handlePeerDirectInboundBinaryFrame(
+        _ frame: PeerDirectBinaryFrame,
+        from peerInfo: PeerDirectAuthenticatedPeerInfo,
+        session: PeerDirectSession
+    ) async {
+        switch frame.kind {
+        case .screenFrame:
+            peerScreenPreviewController.handleInboundBinaryFrame(frame, fromPeer: peerInfo.deviceId)
+        case .transferChunk:
+            let reply = await peerDirectTransferManager.handleInboundChunk(frame, senderDeviceId: peerInfo.deviceId)
+            try? await session.sendText(reply)
+        }
+    }
+
+    private func handleInboundDirectRPCRequest(
+        _ req: PeerDirectRPCRequestFrame,
+        from peerInfo: PeerDirectAuthenticatedPeerInfo,
+        session: PeerDirectSession
+    ) async {
+        let convertedArgs = req.request.arguments.mapValues { IOSDeviceToolJSONValue.from(jsonObject: $0.foundationObject) }
+        let callItem = IOSDeviceCallItem(
+            callId: req.invocationId,
+            tool: req.request.tool,
+            args: convertedArgs,
+            deadlineAt: req.deadlineAt,
+            invocationId: req.invocationId,
+            requesterDeviceId: peerInfo.deviceId
+        )
+        let payload = await deviceToolLoop.executeUnified(
+            callItem,
+            relayTransport: nil,
+            onAccepted: {
+                try? await session.sendText(.rpcProgress(PeerDirectRPCProgressFrame(
+                    invocationId: req.invocationId,
+                    stage: .accepted,
+                    runId: nil
+                )))
+            }
+        )
+        var clientResponse = PeerDirectExecutionArbiter.mapToClientResponse(
+            invocationId: req.invocationId,
+            payload: payload
+        )
+        var screenshotTransferId: String? = nil
+
+        // §4.2 & §4.4: For direct `screen.snapshot`, deliver JPEG bytes over binary transfer instead of inline Base64.
+        if req.request.tool == "screen.snapshot",
+           clientResponse.status == "completed",
+           var resultObj = clientResponse.result?.objectValue,
+           let base64 = resultObj["dataBase64"]?.stringValue,
+           let jpegData = Data(base64Encoded: base64),
+           let source = try? PeerDirectDataByteSource(data: jpegData) {
+            if let tid = try? await peerDirectTransferManager.sendTransfer(
+                peerDeviceId: peerInfo.deviceId,
+                kind: .screenshot,
+                filename: "amber-screen.jpg",
+                mimeType: "image/jpeg",
+                source: source,
+                invocationId: req.invocationId,
+                sendText: { f in try await session.sendText(f) },
+                sendBinary: { b in try await session.sendBinary(b) }
+            ) {
+                screenshotTransferId = tid
+                resultObj.removeValue(forKey: "dataBase64")
+                resultObj["mimeType"] = .string("image/jpeg")
+                clientResponse.result = .object(resultObj)
+            }
+        }
+
+        try? await session.sendText(.rpcResponse(PeerDirectRPCResponseFrame(
+            invocationId: req.invocationId,
+            response: clientResponse,
+            transferId: screenshotTransferId
+        )))
     }
 
     @discardableResult

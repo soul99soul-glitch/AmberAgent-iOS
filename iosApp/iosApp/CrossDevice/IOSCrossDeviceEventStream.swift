@@ -574,11 +574,15 @@ extension MacGatewayStore {
                   let tool = obj["tool"] as? String else { return }
             let rawArgs = (obj["args"] as? [String: Any]) ?? (obj["arguments"] as? [String: Any]) ?? [:]
             let deadlineAt = (obj["deadlineAt"] as? NSNumber)?.int64Value ?? 0
+            let invocationId = (obj["invocationId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let requesterDeviceId = (obj["requesterDeviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let callItem = IOSDeviceCallItem(
                 callId: callId,
                 tool: tool,
                 args: rawArgs.mapValues(IOSDeviceToolJSONValue.from(jsonObject:)),
-                deadlineAt: deadlineAt
+                deadlineAt: deadlineAt,
+                invocationId: invocationId?.isEmpty == false ? invocationId : nil,
+                requesterDeviceId: requesterDeviceId?.isEmpty == false ? requesterDeviceId : nil
             )
             Task { @MainActor [weak self] in
                 await self?.deviceToolLoop.handleStreamedCall(callItem)
@@ -659,6 +663,10 @@ extension MacGatewayStore {
                 pairedDevicesCapabilities[idx] = snapshot
             } else {
                 pairedDevicesCapabilities.append(snapshot)
+            }
+            // §1.2 & §2: SSE presence ONLY triggers an authoritative `?peerDirect=1` trust refresh; never mutates pins directly.
+            Task { @MainActor [weak self] in
+                await self?.refreshPairedDevicesCapabilities()
             }
 
         case "sync.hint":

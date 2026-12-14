@@ -1102,6 +1102,72 @@ actor MacGatewayClient {
         throw sawPinMismatch ? MacGatewayError.certificateMismatch : MacGatewayError.unreachable
     }
 
+    func fetchDeviceCapabilitiesWithPeerDirect() async throws -> (
+        snapshots: [IOSPairedDeviceCapabilitiesSnapshot],
+        peerDirectHeaderPresent: Bool
+    ) {
+        let response = try await requestData("GET", "/v2/devices/capabilities?peerDirect=1")
+        switch response.status {
+        case 200..<300:
+            let decoded: [IOSPairedDeviceCapabilitiesSnapshot]
+            do {
+                decoded = try JSONDecoder().decode([IOSPairedDeviceCapabilitiesSnapshot].self, from: response.data)
+            } catch {
+                throw MacGatewayError.invalidResponse
+            }
+            let headerPresent = response.headers.first {
+                $0.key.caseInsensitiveCompare("X-Amber-Peer-Direct") == .orderedSame
+            }?.value.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+            return (decoded, headerPresent)
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 404:
+            throw MacGatewayError.notFound
+        default:
+            throw Self.mappedHTTPError(from: response)
+        }
+    }
+
+    /// §1.3 & §5.1 Same-invocation redelivery POST shape: `{"invocationId":I,"deadlineAt":D,"peerRequest":R}` (no top-level `tool`).
+    func invokeDeviceCallRedelivery(
+        targetDeviceId: String,
+        invocationId: String,
+        deadlineAt: Int64,
+        peerRequest: CrossDeviceCallRequest
+    ) async throws -> CrossDeviceCallResponse {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedDeviceId = targetDeviceId.addingPercentEncoding(withAllowedCharacters: allowed) ?? targetDeviceId
+        var inner: [String: Any] = [
+            "tool": peerRequest.tool,
+            "arguments": peerRequest.arguments.mapValues(\.foundationObject),
+            "waitSeconds": peerRequest.waitSeconds,
+        ]
+        if let convId = peerRequest.conversationId {
+            inner["conversationId"] = convId
+        }
+        let bodyObj: [String: Any] = [
+            "invocationId": invocationId,
+            "deadlineAt": deadlineAt,
+            "peerRequest": inner,
+        ]
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj, options: [.withoutEscapingSlashes])
+        let response = try await requestData("POST", "/v2/devices/\(encodedDeviceId)/calls", bodyData: bodyData, slow: true)
+        switch response.status {
+        case 200..<300:
+            do {
+                return try JSONDecoder().decode(CrossDeviceCallResponse.self, from: response.data)
+            } catch {
+                throw MacGatewayError.invalidResponse
+            }
+        case 401:
+            throw MacGatewayError.unauthorized
+        case 404:
+            throw MacGatewayError.notFound
+        default:
+            throw Self.mappedHTTPError(from: response)
+        }
+    }
+
     static func extractErrorMessage(from data: Data) -> String? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil

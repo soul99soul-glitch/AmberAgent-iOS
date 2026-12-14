@@ -1204,22 +1204,24 @@ extension MacGatewayStore {
     }
 
     var solePairedPeerName: String? {
-        let peers = pairedDevicesCapabilities.filter { $0.deviceId != connection?.deviceId }
+        let peers = effectivePairedDevicesCapabilities.filter { $0.deviceId != connection?.deviceId }
         guard peers.count == 1 else { return nil }
         return peers.first?.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
     }
 
-    /// Frozen §3 `device_list` projection of paired devices.
+    /// Frozen §3 `device_list` projection of paired devices (unified Cloud + Peer Direct, never forging Cloud live).
     var pairedDeviceListEntries: [CrossDeviceListEntry] {
-        pairedDevicesCapabilities.map { item in
+        effectivePairedDevicesCapabilities.map { item in
             CrossDeviceListEntry(
                 deviceId: item.deviceId,
                 name: item.deviceName,
                 platform: item.platform,
                 online: item.live,
                 pushReachable: item.pushReachable,
+                isDirectConnected: peerDirectReadyDeviceIds.contains(item.deviceId),
                 lastActiveAt: item.updatedAtMs,
-                capabilities: item.tools
+                capabilities: item.tools,
+                toolSpecs: (item.toolSpecs?.isEmpty == false) ? item.toolSpecs : nil
             )
         }
         .sorted(by: CrossDeviceListEntry.sortByPresenceAndActivity)
@@ -1295,7 +1297,7 @@ extension MacGatewayStore {
         orchestration != nil || tool == "mac_run_task" || tool == "screen.record"
     }
 
-    /// §2.1 Invoke a tool on another online paired device via Cloud. Handles HTTP 404 gracefully.
+    /// §2.1 & Peer Direct §5.1 Invoke a tool on another paired device (Peer Direct first, transparent Cloud fallback/redelivery).
     func invokeRemoteDeviceCall(
         deviceId: String,
         tool: String,
@@ -1304,23 +1306,138 @@ extension MacGatewayStore {
         conversationId: String? = nil,
         orchestration: CrossDevicePendingCall.Orchestration? = nil
     ) async -> Result<CrossDeviceCallResponse, Error> {
-        guard endpointRole == .cloud, let client else {
+        guard endpointRole == .cloud else {
+            return .failure(MacGatewayError.server(localized("请先连接 Amber 云端后再调用其他设备")))
+        }
+        let activeClient = self.client
+        let hasDirectCandidate = peerDirectReadyDeviceIds.contains(deviceId)
+            || peerDirectTrustedPeers.contains(where: { $0.deviceId == deviceId })
+        guard activeClient != nil || hasDirectCandidate else {
+            return .failure(MacGatewayError.server(localized("请先连接 Amber 云端后再调用其他设备")))
+        }
+
+        let callRequest = CrossDeviceCallRequest(
+            tool: tool,
+            arguments: arguments,
+            waitSeconds: waitSeconds,
+            conversationId: conversationId
+        )
+        let deviceName = effectivePairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName
+
+        // Tools with cloud-only semantics (`mac_run_task`, `screen.record`) go straight to Cloud (§1 & §5).
+        let directEligible = hasDirectCandidate && tool != "mac_run_task" && tool != "screen.record"
+        if directEligible {
+            let routed = await peerDirectRouter.invokeDeviceCall(
+                targetDeviceId: deviceId,
+                request: callRequest,
+                onProgress: { [weak self] progress in
+                    guard let self,
+                          tool == "android_virtual_screen_run",
+                          let runId = progress.runId, !runId.isEmpty,
+                          let convId = conversationId, !convId.isEmpty else { return }
+                    await MainActor.run {
+                        let supportsScreen = self.peerDirectReadyPeersById[deviceId]?.features.contains(.screen) == true
+                        Task {
+                            await self.peerScreenPreviewController.attachRemoteRun(
+                                conversationId: convId,
+                                targetDeviceId: deviceId,
+                                targetDeviceName: deviceName ?? "远程设备",
+                                runId: runId,
+                                invocationId: progress.invocationId,
+                                peerSupportsScreen: supportsScreen
+                            )
+                        }
+                    }
+                },
+                legacyCloudInvoke: { req in
+                    guard let activeClient else {
+                        throw MacGatewayError.server("当前离线且无法建立设备直连")
+                    }
+                    return try await activeClient.invokeDeviceCall(targetDeviceId: deviceId, request: req)
+                },
+                cloudRedeliveryInvoke: { invId, deadlineAt, peerReq in
+                    guard let activeClient else {
+                        throw MacGatewayError.unreachable
+                    }
+                    return try await activeClient.invokeDeviceCallRedelivery(
+                        targetDeviceId: deviceId,
+                        invocationId: invId,
+                        deadlineAt: deadlineAt,
+                        peerRequest: peerReq
+                    )
+                }
+            )
+            let response = routed.response
+            if tool == "android_virtual_screen_run",
+               response.status == "completed",
+               let convId = conversationId, !convId.isEmpty,
+               let runId = response.result?.objectValue?["runId"]?.stringValue, !runId.isEmpty {
+                let action = arguments["action"]?.stringValue?.lowercased()
+                if action == "stop" {
+                    if peerScreenPreviewController.binding?.runId == runId {
+                        peerScreenPreviewController.clearAndRemoveBinding()
+                    }
+                } else if peerDirectReadyPeersById[deviceId]?.features.contains(.screen) == true {
+                    await peerScreenPreviewController.attachRemoteRun(
+                        conversationId: convId,
+                        targetDeviceId: deviceId,
+                        targetDeviceName: deviceName ?? "远程设备",
+                        runId: runId,
+                        invocationId: routed.invocationId,
+                        peerSupportsScreen: true
+                    )
+                }
+            }
+            if !routed.usedDirect {
+                CrossDeviceScreenRelay.recordCallResult(response.result, tool: tool, defaults: defaults, deviceId: connection?.deviceId)
+            }
+            if let conversationId,
+               !response.callId.isEmpty,
+               response.status == "pending",
+               let connection,
+               Self.shouldRegisterPendingCallWriteback(tool: tool, orchestration: orchestration) {
+                var calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
+                calls[response.callId] = CrossDevicePendingCall(
+                    conversationId: conversationId,
+                    deviceId: deviceId,
+                    deviceName: deviceName ?? "其他设备",
+                    tool: tool,
+                    orchestration: orchestration,
+                    invocationId: routed.invocationId
+                )
+                CrossDevicePendingCall.save(calls, to: defaults, deviceId: connection.deviceId)
+                if let settled = recentCallReceipts.first(where: { $0.callId == response.callId && $0.status != "pending" }) {
+                    _ = await writeBackCrossDeviceCall(settled, now: settled.createdAtMs ?? Int64(Date().timeIntervalSince1970 * 1_000))
+                    return .success(response)
+                }
+            }
+            recentCallReceipts.insert(
+                CrossDeviceInboxCallReceipt(
+                    callId: response.callId,
+                    targetDeviceId: deviceId,
+                    targetDeviceName: deviceName,
+                    tool: tool,
+                    status: response.status,
+                    summary: response.error?.message,
+                    createdAtMs: Int64(Date().timeIntervalSince1970 * 1_000)
+                ),
+                at: 0
+            )
+            if recentCallReceipts.count > 20 { recentCallReceipts = Array(recentCallReceipts.prefix(20)) }
+            return .success(response)
+        }
+
+        guard let client = activeClient else {
             return .failure(MacGatewayError.server(localized("请先连接 Amber 云端后再调用其他设备")))
         }
         do {
             let response = try await client.invokeDeviceCall(
                 targetDeviceId: deviceId,
-                request: CrossDeviceCallRequest(
-                    tool: tool,
-                    arguments: arguments,
-                    waitSeconds: waitSeconds,
-                    conversationId: conversationId
-                )
+                request: callRequest
             )
             guard self.client === client else { return .failure(MacGatewayError.unauthorized) }
             cloudFeatureAvailability.deviceCallsSupported = true
             CrossDeviceScreenRelay.recordCallResult(response.result, tool: tool, defaults: defaults, deviceId: connection?.deviceId)
-            let deviceName = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName
             if let conversationId,
                !response.callId.isEmpty,
                response.status == "pending",
@@ -1521,7 +1638,7 @@ extension MacGatewayStore {
     }
 
     func requestRemoteScreenSnapshot(deviceId: String? = nil) async -> Result<RemoteScreenSnapshotResult, Error> {
-        guard endpointRole == .cloud, let client, let connection else {
+        guard endpointRole == .cloud else {
             let message = localized("请先连接 Amber 云端后再查看其他设备的屏幕")
             remoteScreenPeekStatus = message
             return .failure(MacGatewayError.server(message))
@@ -1531,10 +1648,66 @@ extension MacGatewayStore {
         }
         isPeekingRemoteScreen = true
         remoteScreenPeekStatus = localized("正在获取屏幕画面…")
-        defer { if self.client === client { isPeekingRemoteScreen = false } }
+        defer { isPeekingRemoteScreen = false }
 
-        // Phase 2 §3.3: Try fast LAN data-plane screen peek first (1.5s cap), silently fall back to Cloud.
-        if let lanFrame = await tryLanAcceleratedScreenPeek(deviceId: deviceId, maxEdgePx: 1280),
+        // Peer Direct §5.1: Try Peer Direct binary screenshot BEFORE requiring Cloud client or legacy 1.5s LAN ticket probe.
+        let resolvedDirectTargetId: String? = {
+            if let deviceId, !deviceId.isEmpty {
+                let isDirectPeer = peerDirectReadyDeviceIds.contains(deviceId)
+                    || peerDirectTrustedPeers.contains(where: { $0.deviceId == deviceId })
+                return isDirectPeer ? deviceId : nil
+            }
+            return peerDirectReadyDeviceIds.first { id in
+                let tools = peerDirectReadyPeersById[id]?.tools ?? []
+                return CrossDeviceCapabilityDisplay.supportsScreenSnapshot(tools)
+            }
+        }()
+
+        var triedPeerDirect = false
+        if let directTargetId = resolvedDirectTargetId {
+            triedPeerDirect = true
+            let directTools = peerDirectReadyPeersById[directTargetId]?.tools
+                ?? effectivePairedDevicesCapabilities.first(where: { $0.deviceId == directTargetId })?.tools
+                ?? []
+            let snapshotTool = directTools.contains("screen.snapshot") ? "screen.snapshot" : "android_virtual_screen_screenshot"
+            let callRes = await invokeRemoteDeviceCall(
+                deviceId: directTargetId,
+                tool: snapshotTool,
+                arguments: ["maxEdgePx": .int(1280), "uploadToRelay": .bool(false)],
+                waitSeconds: 20
+            )
+            if case .success(let resp) = callRes, resp.status == "completed" {
+                let resultObj = resp.result?.objectValue
+                let shotObj = resultObj?["screenshot"]?.objectValue ?? resultObj
+                if let localPath = shotObj?["imageRef"]?.stringValue, !localPath.isEmpty,
+                   let data = try? Data(contentsOf: URL(fileURLWithPath: localPath)), !data.isEmpty {
+                    let name = effectivePairedDevicesCapabilities.first(where: { $0.deviceId == directTargetId })?.deviceName ?? "远程设备"
+                    remoteScreenPeekDeviceID = directTargetId
+                    remoteScreenPeekDeviceName = name
+                    remoteScreenPeekImageData = data
+                    remoteScreenPeekStatus = localized("已更新 \(name) 画面")
+                    return .success(
+                        RemoteScreenSnapshotResult(
+                            imageData: data,
+                            mimeType: "image/jpeg",
+                            deviceId: directTargetId,
+                            deviceName: name,
+                            savedPath: localPath
+                        )
+                    )
+                }
+            }
+        }
+
+        guard let client, let connection else {
+            let message = localized("请先连接 Amber 云端后再查看其他设备的屏幕")
+            remoteScreenPeekStatus = message
+            return .failure(MacGatewayError.server(message))
+        }
+
+        // Phase 2 §3.3: Only try legacy 1.5s LAN ticket probe for non-Peer-Direct devices (§5.1: never chain 1.5s probe after Peer Direct).
+        if !triedPeerDirect,
+           let lanFrame = await tryLanAcceleratedScreenPeek(deviceId: deviceId, maxEdgePx: 1280),
            let source = CGImageSourceCreateWithData(lanFrame.data as CFData, nil),
            CGImageSourceGetCount(source) >= 1 {
             let savedPath = Self.persistCrossDeviceMedia(

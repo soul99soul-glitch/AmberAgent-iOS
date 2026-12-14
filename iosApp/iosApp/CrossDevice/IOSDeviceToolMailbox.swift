@@ -14,10 +14,11 @@ struct IOSDeviceCapabilitiesPayload: Codable, Equatable, Sendable {
     var tools: [String]
     var consent: [String: Bool]
     var toolSpecs: [CrossDeviceToolSpec]? = nil
+    var peerDirect: PeerDirectIdentityInfo? = nil
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case appVersion, platform, tools, consent, toolSpecs
+        case appVersion, platform, tools, consent, toolSpecs, peerDirect
     }
 }
 
@@ -77,6 +78,24 @@ struct IOSDeviceCallItem: Equatable, Sendable {
     let tool: String
     let args: [String: IOSDeviceToolJSONValue]
     let deadlineAt: Int64
+    let invocationId: String?
+    let requesterDeviceId: String?
+
+    init(
+        callId: String,
+        tool: String,
+        args: [String: IOSDeviceToolJSONValue],
+        deadlineAt: Int64,
+        invocationId: String? = nil,
+        requesterDeviceId: String? = nil
+    ) {
+        self.callId = callId
+        self.tool = tool
+        self.args = args
+        self.deadlineAt = deadlineAt
+        self.invocationId = invocationId
+        self.requesterDeviceId = requesterDeviceId
+    }
 }
 
 struct IOSDeviceCallResultPayload: Equatable, Sendable {
@@ -118,11 +137,15 @@ extension MacGatewayClient: IOSDeviceToolTransport {
                   let tool = entry["tool"] as? String else { return nil }
             let rawArgs = (entry["args"] as? [String: Any]) ?? [:]
             let deadlineAt = (entry["deadlineAt"] as? NSNumber)?.int64Value ?? 0
+            let invocationId = (entry["invocationId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let requesterDeviceId = (entry["requesterDeviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return IOSDeviceCallItem(
                 callId: callId,
                 tool: tool,
                 args: rawArgs.mapValues(IOSDeviceToolJSONValue.from(jsonObject:)),
-                deadlineAt: deadlineAt
+                deadlineAt: deadlineAt,
+                invocationId: invocationId?.isEmpty == false ? invocationId : nil,
+                requesterDeviceId: requesterDeviceId?.isEmpty == false ? requesterDeviceId : nil
             )
         }
     }
@@ -304,7 +327,10 @@ final class IOSDeviceToolExecutor {
         }
     }
 
-    func buildCapabilitiesPayload(appVersion: String) -> IOSDeviceCapabilitiesPayload {
+    func buildCapabilitiesPayload(
+        appVersion: String,
+        peerDirect: PeerDirectIdentityInfo? = nil
+    ) -> IOSDeviceCapabilitiesPayload {
         var tools = Self.supportedTools
         if consentStore.screenSnapshot {
             tools.insert("screen.snapshot")
@@ -316,7 +342,8 @@ final class IOSDeviceToolExecutor {
             platform: "ios",
             tools: sortedTools,
             consent: consentStore.consentMap,
-            toolSpecs: Self.toolSpecs(for: sortedTools)
+            toolSpecs: Self.toolSpecs(for: sortedTools),
+            peerDirect: peerDirect
         )
     }
 
@@ -772,6 +799,10 @@ final class IOSDeviceToolLoop {
     private(set) var isLongPollPaused: Bool = false
 
     let executor: IOSDeviceToolExecutor
+    let executionArbiter: PeerDirectExecutionArbiter
+    @ObservationIgnored var peerDirectIdentityProvider: (@MainActor () -> PeerDirectIdentityInfo?)?
+    @ObservationIgnored var peerDirectDomainContextProvider: (@MainActor () -> (domainKey: String, selfDeviceId: String)?)?
+    @ObservationIgnored var onConsentChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var transport: (any IOSDeviceToolTransport)?
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<[IOSDeviceCallItem], Error>?
@@ -787,6 +818,7 @@ final class IOSDeviceToolLoop {
 
     init(
         executor: IOSDeviceToolExecutor,
+        executionArbiter: PeerDirectExecutionArbiter = PeerDirectExecutionArbiter(),
         appVersion: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0",
         pollWaitSeconds: Int = 20,
         backoffSeconds: TimeInterval = 3.0,
@@ -794,6 +826,7 @@ final class IOSDeviceToolLoop {
         onRevoked: (@MainActor (any IOSDeviceToolTransport) -> Void)? = nil
     ) {
         self.executor = executor
+        self.executionArbiter = executionArbiter
         self.appVersion = appVersion
         self.pollWaitSeconds = min(max(0, pollWaitSeconds), 25)
         self.backoffSeconds = max(0.05, backoffSeconds)
@@ -802,6 +835,35 @@ final class IOSDeviceToolLoop {
         executor.consentStore.onChanged = { [weak self] in
             self?.handleConsentChange()
         }
+    }
+
+    func executeUnified(
+        _ item: IOSDeviceCallItem,
+        relayTransport: (any IOSDeviceToolTransport)?,
+        onAccepted: (@Sendable () async -> Void)? = nil
+    ) async -> IOSDeviceCallResultPayload {
+        let context = peerDirectDomainContextProvider?()
+        let domainKey = context?.domainKey ?? "default"
+        let selfId = context?.selfDeviceId ?? "self"
+        let executorRef = executor
+        return await executionArbiter.executeDeduplicated(
+            domainKey: domainKey,
+            requesterDeviceId: item.requesterDeviceId,
+            executorDeviceId: selfId,
+            call: item,
+            isConsentAllowed: { tool in
+                await MainActor.run {
+                    guard let key = IOSDeviceToolExecutor.consentKey(for: tool) else { return false }
+                    return executorRef.consentStore.consentMap[key] == true
+                }
+            },
+            onAccepted: onAccepted,
+            runExecutor: { normalizedItem in
+                await MainActor.run {
+                    executorRef
+                }.execute(normalizedItem, relayTransport: relayTransport)
+            }
+        )
     }
 
     var isRunning: Bool { loopTask?.isCancelled == false }
@@ -851,10 +913,13 @@ final class IOSDeviceToolLoop {
         guard let transport, isAppActive, needsAnnouncement || needsConsentAnnouncement else { return }
         announcementTask?.cancel()
         let generation = self.generation
+        let peerDirect = peerDirectIdentityProvider?()
         announcementTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await transport.putDeviceCapabilities(executor.buildCapabilitiesPayload(appVersion: appVersion))
+                try await transport.putDeviceCapabilities(
+                    executor.buildCapabilitiesPayload(appVersion: appVersion, peerDirect: peerDirect)
+                )
                 guard generation == self.generation, !Task.isCancelled else { return }
                 needsAnnouncement = false
                 needsConsentAnnouncement = false
@@ -872,6 +937,24 @@ final class IOSDeviceToolLoop {
         }
     }
 
+    /// Announces self capabilities (including `peerDirect` identity) once even when all inbound tool consents are off,
+    /// so paired peers can fetch our SPKI pin during authoritative `?peerDirect=1` sync (§2).
+    func announcePeerDirectIdentityIfNeeded() async {
+        guard let transport, isAppActive, let peerDirect = peerDirectIdentityProvider?() else { return }
+        let payload = executor.buildCapabilitiesPayload(appVersion: appVersion, peerDirect: peerDirect)
+        do {
+            try await transport.putDeviceCapabilities(payload)
+            needsAnnouncement = false
+            needsConsentAnnouncement = false
+        } catch MacGatewayError.unauthorized {
+            detach()
+            onRevoked?(transport)
+            state = .revoked
+        } catch {
+            // Keep needsAnnouncement true for retry
+        }
+    }
+
     /// Phase 2 §2.2: Executes a `device_call.queued` item delivered over SSE and posts the result back.
     func handleStreamedCall(_ item: IOSDeviceCallItem) async {
         guard let transport, isAppActive else { return }
@@ -879,7 +962,7 @@ final class IOSDeviceToolLoop {
         guard !seenCallIds.contains(item.callId) else { return }
         seenCallIds.append(item.callId)
         if seenCallIds.count > 256 { seenCallIds.removeFirst() }
-        let result = await executor.execute(item, relayTransport: transport)
+        let result = await executeUnified(item, relayTransport: transport)
         guard !Task.isCancelled, activeGeneration == generation else { return }
         handledCallsCount += 1
         do {
@@ -950,7 +1033,7 @@ final class IOSDeviceToolLoop {
                 guard !seenCallIds.contains(item.callId) else { continue }
                 seenCallIds.append(item.callId)
                 if seenCallIds.count > 256 { seenCallIds.removeFirst() }
-                let result = await executor.execute(item, relayTransport: activeTransport)
+                let result = await executeUnified(item, relayTransport: activeTransport)
                 guard !Task.isCancelled else { return handledAny }
                 handledCallsCount += 1
                 do {
@@ -996,6 +1079,7 @@ final class IOSDeviceToolLoop {
 
     private func handleConsentChange() {
         needsConsentAnnouncement = true
+        onConsentChanged?()
         stop()
         reconcileLifecycle()
     }
@@ -1028,7 +1112,10 @@ final class IOSDeviceToolLoop {
             guard let transport, isAppActive else { return }
             do {
                 if needsAnnouncement || needsConsentAnnouncement {
-                    try await transport.putDeviceCapabilities(executor.buildCapabilitiesPayload(appVersion: appVersion))
+                    let peerDirect = peerDirectIdentityProvider?()
+                    try await transport.putDeviceCapabilities(
+                        executor.buildCapabilitiesPayload(appVersion: appVersion, peerDirect: peerDirect)
+                    )
                     guard generation == self.generation, !Task.isCancelled else { return }
                     needsAnnouncement = false
                     needsConsentAnnouncement = false
@@ -1050,7 +1137,7 @@ final class IOSDeviceToolLoop {
                     guard !seenCallIds.contains(item.callId) else { continue }
                     seenCallIds.append(item.callId)
                     if seenCallIds.count > 256 { seenCallIds.removeFirst() }
-                    let result = await executor.execute(item, relayTransport: transport)
+                    let result = await executeUnified(item, relayTransport: transport)
                     guard generation == self.generation, !Task.isCancelled else { return }
                     handledCallsCount += 1
                     do {

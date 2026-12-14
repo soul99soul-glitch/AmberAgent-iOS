@@ -73,6 +73,7 @@ struct IOSPairedDeviceCapabilitiesSnapshot: Codable, Equatable, Sendable, Identi
     var updatedAtMs: Int64
     var toolSpecs: [CrossDeviceToolSpec]? = nil
     var lanAccel: CrossDeviceLanAccelInfo? = nil
+    var peerDirect: PeerDirectIdentityInfo? = nil
 
     init(
         deviceId: String,
@@ -86,7 +87,8 @@ struct IOSPairedDeviceCapabilitiesSnapshot: Codable, Equatable, Sendable, Identi
         pushReachable: Bool = false,
         updatedAtMs: Int64,
         toolSpecs: [CrossDeviceToolSpec]? = nil,
-        lanAccel: CrossDeviceLanAccelInfo? = nil
+        lanAccel: CrossDeviceLanAccelInfo? = nil,
+        peerDirect: PeerDirectIdentityInfo? = nil
     ) {
         self.deviceId = deviceId
         self.deviceName = deviceName
@@ -100,10 +102,11 @@ struct IOSPairedDeviceCapabilitiesSnapshot: Codable, Equatable, Sendable, Identi
         self.updatedAtMs = updatedAtMs
         self.toolSpecs = toolSpecs
         self.lanAccel = lanAccel
+        self.peerDirect = peerDirect
     }
 
     private enum CodingKeys: String, CodingKey {
-        case deviceId, deviceName, platform, `protocol`, appVersion, tools, consent, live, pushReachable, updatedAtMs, toolSpecs, lanAccel
+        case deviceId, deviceName, platform, `protocol`, appVersion, tools, consent, live, pushReachable, updatedAtMs, toolSpecs, lanAccel, peerDirect
     }
 
     init(from decoder: Decoder) throws {
@@ -120,6 +123,7 @@ struct IOSPairedDeviceCapabilitiesSnapshot: Codable, Equatable, Sendable, Identi
         updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
         toolSpecs = try c.decodeIfPresent([CrossDeviceToolSpec].self, forKey: .toolSpecs)
         lanAccel = try c.decodeIfPresent(CrossDeviceLanAccelInfo.self, forKey: .lanAccel)
+        peerDirect = try c.decodeIfPresent(PeerDirectIdentityInfo.self, forKey: .peerDirect)
     }
 
     var id: String { deviceId }
@@ -1137,20 +1141,40 @@ enum IOSRelayToolService {
 
             case IOSRelayToolCatalog.deviceListToolName:
                 let client = clientProvider?() ?? store.client
-                guard let client else {
+                if let customClient = clientProvider?() {
+                    let snapshots = try await customClient.fetchDeviceCapabilities()
+                    let entries = snapshots.map { item in
+                        CrossDeviceListEntry(
+                            deviceId: item.deviceId,
+                            name: item.deviceName,
+                            platform: item.platform,
+                            online: item.live,
+                            pushReachable: item.pushReachable,
+                            lastActiveAt: item.updatedAtMs,
+                            capabilities: item.tools,
+                            toolSpecs: (item.toolSpecs?.isEmpty == false) ? item.toolSpecs : nil
+                        )
+                    }.sorted(by: CrossDeviceListEntry.sortByPresenceAndActivity)
+                    guard let data = try? encoder.encode(entries), let text = String(data: data, encoding: .utf8) else {
+                        return "[]"
+                    }
+                    return text
+                }
+                if client != nil {
+                    await store.refreshPairedDevicesCapabilities()
+                }
+                let unified = store.effectivePairedDevicesCapabilities
+                if unified.isEmpty && client == nil {
                     return encodeJSON(["ok": false, "error": "not_paired", "message": "当前尚未连接 Amber 云端，无法获取设备列表。"])
                 }
-                let snapshots = try await client.fetchDeviceCapabilities()
-                if clientProvider == nil {
-                    store.pairedDevicesCapabilities = snapshots
-                }
-                let entries = snapshots.map { item in
+                let entries = unified.map { item in
                     CrossDeviceListEntry(
                         deviceId: item.deviceId,
                         name: item.deviceName,
                         platform: item.platform,
                         online: item.live,
                         pushReachable: item.pushReachable,
+                        isDirectConnected: store.peerDirectReadyDeviceIds.contains(item.deviceId),
                         lastActiveAt: item.updatedAtMs,
                         capabilities: item.tools,
                         toolSpecs: (item.toolSpecs?.isEmpty == false) ? item.toolSpecs : nil
@@ -1186,7 +1210,7 @@ enum IOSRelayToolService {
                 let orchTitle = args["orchestrationTitle"] as? String
                 let isFinalStep = (args["isFinalStep"] as? Bool) ?? false
                 let finalSummary = args["finalSummary"] as? String
-                let targetName = store.pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
+                let targetName = store.effectivePairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
 
                 var orchestration: CrossDevicePendingCall.Orchestration?
                 if let orchTaskId, let resolvedInserter {
@@ -1264,8 +1288,12 @@ enum IOSRelayToolService {
                    ) {
                     _ = await resolvedInserter(updatedCard, conversationId)
                 }
+                let directScreenshotPath = response.result?.objectValue?["screenshot"]?.objectValue?["directTransferId"] != nil
+                    ? response.result?.objectValue?["screenshot"]?.objectValue?["imageRef"]?.stringValue
+                    : nil
                 let output = await CrossDeviceScreenRelay.materializeToolScreenshot(
                     response, tool: tool, defaults: store.defaults, deviceId: receiver,
+                    trustedDirectScreenshotPath: directScreenshotPath,
                     fetch: { id in
                         guard let full = try? await screenshotClient?.getRelayItem(id: id),
                               full.id == id, full.sourceDeviceId == deviceId,
@@ -1391,29 +1419,24 @@ enum IOSRelayToolService {
                 }
 
             case IOSRelayToolCatalog.deviceSendFileToolName:
-                let client = clientProvider?() ?? store.client ?? store.mac.client
-                guard let client else {
-                    return encodeJSON(["ok": false, "error": "not_paired", "message": "请先连接 Amber 云端后再发送文件。"])
-                }
                 guard let deviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty else {
                     return encodeJSON(["ok": false, "error": "invalid_args", "message": "缺少目标设备 deviceId"])
                 }
                 let path = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let attachmentId = (args["attachmentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-                let fileData: Data
-                let fileName: String
-                let mimeType: String
-                let localPath: String?
-                if let path, !path.isEmpty {
+                // §1 & §5.1: Try Peer Direct streaming file transfer BEFORE requiring Cloud client, reading full file, or 8 MiB limit.
+                if clientProvider == nil, let path, !path.isEmpty {
                     let url = URL(fileURLWithPath: path)
                     let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
                     guard fileSize > 0 else {
                         return encodeJSON(["ok": false, "error": "file_not_found", "message": "找不到要发送的文件：\(url.lastPathComponent)"])
                     }
-                    fileName = url.lastPathComponent
-                    mimeType = Self.mimeTypeForFilename(fileName)
-                    if clientProvider == nil, fileSize > Int64(MacGatewayClient.relayMaxDecodedBytes) {
+                    let fileName = url.lastPathComponent
+                    let mimeType = Self.mimeTypeForFilename(fileName)
+                    let hasDirectPath = store.peerDirectReadyDeviceIds.contains(deviceId)
+                        || store.peerDirectTrustedPeers.contains(where: { $0.deviceId == deviceId })
+                    if hasDirectPath || fileSize > Int64(MacGatewayClient.relayMaxDecodedBytes) {
                         do {
                             let outcome = try await store.sendFileWithLanFallback(
                                 deviceId: deviceId,
@@ -1421,10 +1444,10 @@ enum IOSRelayToolService {
                                 filename: fileName,
                                 mimeType: mimeType
                             )
-                            let targetName = store.pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
+                            let targetName = store.effectivePairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
                             let card = CrossDeviceCard(
                                 kind: .file,
-                                cardId: "file:out:\(outcome.ticketId ?? UUID().uuidString.lowercased())",
+                                cardId: "file:out:\(outcome.relayId ?? outcome.ticketId ?? UUID().uuidString.lowercased())",
                                 sourceDeviceId: deviceId,
                                 sourceDeviceName: targetName,
                                 title: fileName,
@@ -1441,11 +1464,33 @@ enum IOSRelayToolService {
                             if let resolvedInserter {
                                 _ = await resolvedInserter(card, conversationId)
                             }
+                            if let relayId = outcome.relayId {
+                                return encodeJSON(["relayId": relayId, "sizeBytes": outcome.byteSize])
+                            }
                             return encodeJSON(["lanTransfer": true, "ticketId": outcome.ticketId ?? "", "sizeBytes": outcome.byteSize])
                         } catch {
-                            return encodeJSON(["ok": false, "error": "file_too_large", "message": error.localizedDescription])
+                            return encodeJSON(["ok": false, "error": "file_transfer_failed", "message": error.localizedDescription])
                         }
                     }
+                }
+
+                let client = clientProvider?() ?? store.client ?? store.mac.client
+                guard let client else {
+                    return encodeJSON(["ok": false, "error": "not_paired", "message": "请先连接 Amber 云端后再发送文件。"])
+                }
+
+                let fileData: Data
+                let fileName: String
+                let mimeType: String
+                let localPath: String?
+                if let path, !path.isEmpty {
+                    let url = URL(fileURLWithPath: path)
+                    let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+                    guard fileSize > 0 else {
+                        return encodeJSON(["ok": false, "error": "file_not_found", "message": "找不到要发送的文件：\(url.lastPathComponent)"])
+                    }
+                    fileName = url.lastPathComponent
+                    mimeType = Self.mimeTypeForFilename(fileName)
                     guard let loaded = try? Data(contentsOf: url), !loaded.isEmpty else {
                         return encodeJSON(["ok": false, "error": "file_not_found", "message": "找不到要发送的文件：\(url.lastPathComponent)"])
                     }
@@ -1479,7 +1524,7 @@ enum IOSRelayToolService {
                         ttlSeconds: 900
                     )
                 )
-                let targetName = store.pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
+                let targetName = store.effectivePairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName ?? "目标设备"
                 let card = CrossDeviceCard(
                     kind: .file,
                     cardId: "file:out:\(meta.id)",

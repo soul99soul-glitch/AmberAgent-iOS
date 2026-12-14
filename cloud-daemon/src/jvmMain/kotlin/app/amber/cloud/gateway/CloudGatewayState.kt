@@ -74,6 +74,7 @@ data class PairedDevice(
     val nodeRole: String = "hybrid",
     val trustedApprovalSurface: Boolean = true,
     val nameCustomized: Boolean = false,
+    val peerDirect: PeerDirectIdentityInfo? = null,
 ) {
     fun resolvedPushProvider(): String? {
         val explicit = pushProvider?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
@@ -419,7 +420,7 @@ class CloudGatewayState(
             }
             CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED -> {
                 val item = deviceToolMailbox.deliverSseCall(device.id, text("callId") ?: return null) ?: return null
-                compactJson.encodeToJsonElement(DeviceCallPollItem.serializer(), item)
+                eventJson.encodeToJsonElement(DeviceCallPollItem.serializer(), item)
             }
             CrossDeviceEventBus.EVENT_DEVICE_CALL_COMPLETED -> {
                 val item = deviceToolMailbox.getClientCall(device, text("callId") ?: return null) ?: return null
@@ -734,14 +735,15 @@ class CloudGatewayState(
     sealed interface CapabilitiesApplyOutcome {
         data class Accepted(val device: PairedDevice, val snapshot: DeviceCapabilitiesSnapshot) : CapabilitiesApplyOutcome
         data class Invalid(val error: String) : CapabilitiesApplyOutcome
+        data class Conflict(val error: String) : CapabilitiesApplyOutcome
         data object Unauthorized : CapabilitiesApplyOutcome
         data object StoreUnavailable : CapabilitiesApplyOutcome
     }
 
     /**
      * Validates a device capabilities payload, atomically persists an updated display name
-     * into `devices.json` when a non-blank sanitized `deviceName` differs from the stored
-     * name, and commits the capabilities snapshot to [mailbox].
+     * and/or peerDirect SPKI identity into `devices.json` in a single write, and commits
+     * the capabilities snapshot to [mailbox] only after persistence succeeds.
      */
     @Synchronized
     internal fun applyDeviceCapabilities(
@@ -758,25 +760,52 @@ class CloudGatewayState(
             ?: return CapabilitiesApplyOutcome.Unauthorized
         val sanitizedName = sanitizeDeviceName(request.deviceName)
         val nameChanged = !existing.nameCustomized && sanitizedName != null && sanitizedName != existing.name
-        val effectiveDevice = if (nameChanged) existing.copy(name = sanitizedName) else existing
-        val prepared = mailbox.prepareCapabilities(effectiveDevice, request).getOrElse { err ->
+        val candidateDevice = if (nameChanged) existing.copy(name = sanitizedName) else existing
+        val prepared = mailbox.prepareCapabilities(candidateDevice, request).getOrElse { err ->
             return CapabilitiesApplyOutcome.Invalid(err.message ?: "invalid_capabilities_payload")
         }
-        if (nameChanged) {
+        val incomingPeerDirect = prepared.peerDirect
+        if (incomingPeerDirect != null) {
+            if (existing.peerDirect != null && existing.peerDirect != incomingPeerDirect) {
+                return CapabilitiesApplyOutcome.Conflict("peer_direct_identity_conflict")
+            }
+            if (devices.any { it.id != existing.id && it.peerDirect?.spkiSha256 == incomingPeerDirect.spkiSha256 }) {
+                return CapabilitiesApplyOutcome.Conflict("peer_direct_identity_conflict")
+            }
+        }
+        val peerDirectChanged = incomingPeerDirect != null && existing.peerDirect == null
+        val effectiveDevice = if (peerDirectChanged) {
+            candidateDevice.copy(peerDirect = incomingPeerDirect)
+        } else {
+            candidateDevice
+        }
+        if (nameChanged || peerDirectChanged) {
             try {
                 saveDevicesStrict(devices.map { if (it.id == existing.id) effectiveDevice else it })
             } catch (_: Exception) {
                 return CapabilitiesApplyOutcome.StoreUnavailable
             }
-            recordAudit(
-                "device-name-updated",
-                mapOf(
-                    "device" to existing.id,
-                    "platform" to existing.platform,
-                    "previousName" to existing.name,
-                    "name" to effectiveDevice.name,
-                ),
-            )
+            if (nameChanged) {
+                recordAudit(
+                    "device-name-updated",
+                    mapOf(
+                        "device" to existing.id,
+                        "platform" to existing.platform,
+                        "previousName" to existing.name,
+                        "name" to effectiveDevice.name,
+                    ),
+                )
+            }
+            if (peerDirectChanged) {
+                recordAudit(
+                    "device-peer-direct-registered",
+                    mapOf(
+                        "device" to existing.id,
+                        "platform" to existing.platform,
+                        "v" to incomingPeerDirect.v.toString(),
+                    ),
+                )
+            }
         }
         val snapshot = mailbox.commitCapabilities(prepared).copy(
             pushReachable = isDevicePushReachable(effectiveDevice),

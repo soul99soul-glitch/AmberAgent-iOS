@@ -251,7 +251,7 @@ extension ChatViewModel {
                 capabilityDomains.append("媒体")
             }
             if fullBridgeNames.contains(IOSRelayToolCatalog.deviceListToolName)
-                && (MacGatewayStore.shared.connection != nil || !MacGatewayStore.shared.pairedDevicesCapabilities.isEmpty) {
+                && (MacGatewayStore.shared.connection != nil || !MacGatewayStore.shared.effectivePairedDevicesCapabilities.isEmpty) {
                 capabilityDomains.append("跨端")
             }
             if sharedSettings.isCapabilityGateEnabled(.workspace)
@@ -682,7 +682,7 @@ extension ChatViewModel {
         }()
         let onlineDevices: [IOSPairedDeviceCapabilitiesSnapshot] = state.isOrchestratedChild
             ? []
-            : MacGatewayStore.shared.pairedDevicesCapabilities
+            : MacGatewayStore.shared.effectivePairedDevicesCapabilities
         let execJavaScriptEnabled = settingsStore.execJavaScriptEnabled
         let modelCouncilEnabled = isSlice3ToolEnabled("model_council_run")
         let dynamicCatalog = IOSDynamicToolRegistry.shared.currentSnapshot

@@ -322,8 +322,8 @@ extension MacGatewayStore {
         var byteSize: Int64
     }
 
-    /// Phase 2 §3.3: Sends a file to `deviceId` using LAN accel when eligible (required for > 8 MiB,
-    /// fast-path with automatic 1.5s fallback to Cloud `/v2/relay/items` for ≤ 8 MiB).
+    /// Phase 2 §3.3 & Peer Direct §4.4/§5.1: Sends a file to `deviceId`.
+    /// Tries Peer Direct streaming (up to 512 MiB, works offline!) BEFORE requiring Cloud client or legacy 47823 LAN ticket.
     func sendFileWithLanFallback(
         deviceId: String,
         fileURL: URL? = nil,
@@ -332,13 +332,10 @@ extension MacGatewayStore {
         mimeType: String,
         accelerator: IOSCrossDeviceLanAccelerator = IOSCrossDeviceLanAccelerator()
     ) async throws -> CrossDeviceFileTransferOutcome {
-        guard endpointRole == .cloud, let client else {
-            throw MacGatewayError.server(localized("请先连接 Amber 云端后再发送文件"))
-        }
         let byteSize: Int64
         if let fileURL, let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
             byteSize = Int64(size)
-        } else if let data {
+        } else if let data, !data.isEmpty {
             byteSize = Int64(data.count)
         } else {
             throw MacGatewayError.server(localized("无法读取所选文件，请重试"))
@@ -348,8 +345,61 @@ extension MacGatewayStore {
         }
 
         let requiresLan = byteSize > Int64(MacGatewayClient.relayMaxDecodedBytes)
+        let isPeerDirectTarget = endpointRole == .cloud && (
+            peerDirectReadyDeviceIds.contains(deviceId)
+                || peerDirectTrustedPeers.contains(where: { $0.deviceId == deviceId })
+        )
+        if isPeerDirectTarget {
+            let source: (any PeerDirectByteSource)? = if let fileURL {
+                try? PeerDirectFileByteSource(url: fileURL)
+            } else if let data {
+                try? PeerDirectDataByteSource(data: data)
+            } else {
+                nil
+            }
+            if let source {
+                do {
+                    let directOutcome = try await peerDirectRouter.sendFileDirect(
+                        targetDeviceId: deviceId,
+                        source: source,
+                        filename: filename,
+                        mimeType: mimeType
+                    )
+                    return CrossDeviceFileTransferOutcome(
+                        usedLanAccel: true,
+                        relayId: nil,
+                        ticketId: directOutcome.transferId,
+                        byteSize: directOutcome.byteSize
+                    )
+                } catch let transferErr as PeerDirectTransferError {
+                    switch transferErr {
+                    case .commitReceiptLost, .cancelled(.denied), .cancelled(.noSpace), .cancelled(.checksum), .cancelled(.conflict), .fileTooLarge:
+                        // §4.4 #4: After commit sent or explicit rejection, NEVER fall back to Cloud relay.
+                        throw transferErr
+                    default:
+                        if requiresLan {
+                            throw MacGatewayError.server(localized("请连接同一网络后重试"))
+                        }
+                        // ≤ 8 MiB disconnected before commit: fall through to Cloud relay below (never chain old 1.5s LAN ticket).
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if requiresLan {
+                        throw MacGatewayError.server(localized("请连接同一网络后重试"))
+                    }
+                }
+            }
+        }
+
+        guard endpointRole == .cloud, let client else {
+            throw MacGatewayError.server(localized(requiresLan ? "请连接同一网络后重试" : "请先连接 Amber 云端后再发送文件"))
+        }
+
         let targetDevice = pairedDevicesCapabilities.first { $0.deviceId == deviceId }
-        let canAttemptLan = cloudFeatureAvailability.lanTicketSupported
+        // §5.1: Do not chain legacy 1.5s LAN ticket probe after Peer Direct timeout.
+        let canAttemptLan = !isPeerDirectTarget
+            && cloudFeatureAvailability.lanTicketSupported
             && (requiresLan || targetDevice?.lanAccel?.enabled == true)
 
         if canAttemptLan {

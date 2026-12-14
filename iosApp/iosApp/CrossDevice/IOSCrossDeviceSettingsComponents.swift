@@ -314,10 +314,11 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    let showScreen = device.online
+                    let showScreen = (device.online || device.isDirectConnected)
                         && device.supportsScreenSnapshot
-                        && store.cloudFeatureAvailability.screenPeekSupported
-                    let showFile = device.online && store.cloudFeatureAvailability.relaySupported
+                        && (device.isDirectConnected || store.cloudFeatureAvailability.screenPeekSupported)
+                    let showFile = device.isDirectConnected
+                        || (device.online && store.cloudFeatureAvailability.relaySupported)
                     let showRename = store.hasCloudConnection
                     let showHandoff = store.cloudFeatureAvailability.handoffSupported
 
@@ -435,7 +436,7 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
                 store.notice = MacGatewayStore.Notice(text: "无法读取所选文件，请重试", isError: true)
                 return
             }
-            guard store.client != nil else {
+            guard store.client != nil || device.isDirectConnected else {
                 store.notice = MacGatewayStore.Notice(text: "请先连接 Amber 云端后再发送文件", isError: true)
                 return
             }

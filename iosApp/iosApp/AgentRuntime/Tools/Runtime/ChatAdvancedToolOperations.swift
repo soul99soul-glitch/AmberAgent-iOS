@@ -90,7 +90,7 @@ extension ChatToolRuntime {
         store: MacGatewayStore = .shared
     ) -> Bool {
         guard effectiveHighRiskAutoApproveEnabled, !isOrchestratedChild else { return false }
-        var pairedIds = Set(store.pairedDevicesCapabilities.map(\.deviceId))
+        var pairedIds = Set(store.effectivePairedDevicesCapabilities.map(\.deviceId))
         if let selfId = store.connection?.deviceId {
             pairedIds.remove(selfId)
         }
@@ -102,7 +102,7 @@ extension ChatToolRuntime {
             toolName: toolName,
             arguments: arguments,
             pairedDeviceIds: pairedIds,
-            hasMacConnection: store.hasMacConnection || store.pairedDevicesCapabilities.contains(where: { $0.platform.lowercased().contains("mac") }),
+            hasMacConnection: store.hasMacConnection || store.effectivePairedDevicesCapabilities.contains(where: { $0.platform.lowercased().contains("mac") }),
             hasCloudConnection: store.hasCloudConnection,
             originDeviceId: origin?.sourceDeviceId,
             originConversationId: origin?.sourceConversationId
@@ -220,7 +220,7 @@ extension ChatToolRuntime {
         let args = (try? JSONSerialization.jsonObject(with: Data(tool.input.utf8))) as? [String: Any] ?? [:]
         let rawDeviceId = ((args["deviceId"] as? String) ?? (args["targetDeviceId"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
         let deviceName = rawDeviceId.flatMap { id in
-            MacGatewayStore.shared.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
+            MacGatewayStore.shared.effectivePairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
         } ?? "已配对设备"
         let reason: String = switch tool.toolName {
         case CrossDeviceToolNames.deviceScreenSnapshot:
@@ -256,7 +256,7 @@ extension ChatToolRuntime {
             let message = (args["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !message.isEmpty else { return (nil, nil, nil) }
             let selfId = store.connection?.deviceId
-            let peers = store.pairedDevicesCapabilities.filter { $0.deviceId != selfId }
+            let peers = store.effectivePairedDevicesCapabilities.filter { $0.deviceId != selfId }
             let explicit = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let explicit, !explicit.isEmpty {
                 guard let matched = peers.first(where: { $0.deviceId == explicit }) else {
@@ -277,7 +277,7 @@ extension ChatToolRuntime {
         }
         if toolName == CrossDeviceToolNames.deviceCall {
             let id = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (id, store.pairedDevicesCapabilities.first { $0.deviceId == id }?.deviceName ?? id, nil)
+            return (id, store.effectivePairedDevicesCapabilities.first { $0.deviceId == id }?.deviceName ?? id, nil)
         }
         if toolName == IOSRelayToolCatalog.handoffToDeviceToolName {
             let kind = (args["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

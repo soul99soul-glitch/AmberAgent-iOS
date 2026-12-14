@@ -525,6 +525,7 @@ struct CrossDevicePendingCall: Codable {
     let deviceName: String
     let tool: String
     var orchestration: Orchestration? = nil
+    var invocationId: String? = nil
 
     private static func storageKey(deviceId: String) -> String {
         "crossDevice.pendingCalls.\(deviceId)"
@@ -658,15 +659,37 @@ enum CrossDeviceScreenRelay {
     @MainActor
     static func materializeToolScreenshot(
         _ response: CrossDeviceCallResponse, tool: String, defaults: UserDefaults, deviceId: String?,
+        trustedDirectScreenshotPath: String? = nil,
         fetch: (String) async -> (base64: String, mimeType: String, filename: String?)?,
         persist: (Data, String, String) -> String
     ) async -> CrossDeviceCallResponse {
         guard var result = response.result?.objectValue else { return response }
         var sanitized = response
-        // A remote result never supplies an image path on this device.
-        if var nested = result["screenshot"]?.objectValue, nested.removeValue(forKey: "imageRef") != nil {
-            result["screenshot"] = .object(nested)
-            sanitized.result = .object(result)
+        // A remote result never supplies an image path on this device unless explicitly trusted from local direct transfer.
+        if var nested = result["screenshot"]?.objectValue {
+            let existingRef = nested["imageRef"]?.stringValue
+            if let trustedPath = trustedDirectScreenshotPath, !trustedPath.isEmpty, existingRef == trustedPath {
+                return sanitized
+            }
+            if nested.removeValue(forKey: "imageRef") != nil {
+                result["screenshot"] = .object(nested)
+                sanitized.result = .object(result)
+            }
+        }
+        if let trustedPath = trustedDirectScreenshotPath, !trustedPath.isEmpty,
+           response.status == "completed" || response.status == "ok" {
+            var fields = captureFields(in: result, remoteTool: tool) ?? [:]
+            fields["dataBase64"] = nil
+            fields["thumbnailBase64"] = nil
+            fields["relayId"] = nil
+            fields["imageRef"] = .string(trustedPath)
+            fields["mimeType"] = .string("image/jpeg")
+            result["dataBase64"] = nil
+            result["thumbnailBase64"] = nil
+            result["screenshot"] = .object(fields)
+            var updated = sanitized
+            updated.result = .object(result)
+            return updated
         }
         guard response.status == "completed" || response.status == "ok",
               var fields = captureFields(in: result, remoteTool: tool) else { return sanitized }
@@ -1036,6 +1059,7 @@ struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendabl
     var platform: String
     var online: Bool
     var pushReachable: Bool = false
+    var isDirectConnected: Bool = false
     var lastActiveAt: Int64
     var capabilities: [String]
     var toolSpecs: [CrossDeviceToolSpec]? = nil
@@ -1046,6 +1070,7 @@ struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendabl
         platform: String,
         online: Bool,
         pushReachable: Bool = false,
+        isDirectConnected: Bool = false,
         lastActiveAt: Int64,
         capabilities: [String],
         toolSpecs: [CrossDeviceToolSpec]? = nil
@@ -1055,6 +1080,7 @@ struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendabl
         self.platform = platform
         self.online = online
         self.pushReachable = pushReachable
+        self.isDirectConnected = isDirectConnected
         self.lastActiveAt = lastActiveAt
         self.capabilities = capabilities
         self.toolSpecs = toolSpecs
@@ -1071,6 +1097,7 @@ struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendabl
         platform = try c.decode(String.self, forKey: .platform)
         online = try c.decode(Bool.self, forKey: .online)
         pushReachable = try c.decodeIfPresent(Bool.self, forKey: .pushReachable) ?? false
+        isDirectConnected = false
         lastActiveAt = try c.decode(Int64.self, forKey: .lastActiveAt)
         capabilities = try c.decode([String].self, forKey: .capabilities)
         toolSpecs = try c.decodeIfPresent([CrossDeviceToolSpec].self, forKey: .toolSpecs)
@@ -1079,13 +1106,14 @@ struct CrossDeviceListEntry: Codable, Equatable, Hashable, Identifiable, Sendabl
     var id: String { deviceId }
 
     var presenceState: PresenceState {
-        if online { return .online }
+        if online || isDirectConnected { return .online }
         if pushReachable { return .standby }
         return .offline
     }
 
     var statusDisplayText: String {
-        presenceState.statusText
+        if isDirectConnected { return "直连" }
+        return presenceState.statusText
     }
 
     static func sortByPresenceAndActivity(_ lhs: CrossDeviceListEntry, _ rhs: CrossDeviceListEntry) -> Bool {

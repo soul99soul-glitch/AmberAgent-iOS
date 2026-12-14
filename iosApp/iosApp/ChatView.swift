@@ -244,6 +244,11 @@ struct ChatView: View {
                 scrollToBottomSource = .button
                 scrollToBottomTrigger &+= 1
             }
+            PeerScreenPreviewOverlay(
+                controller: MacGatewayStore.shared.peerScreenPreviewController,
+                topExclusionHeight: 56,
+                bottomExclusionHeight: scrollToBottomBottomPadding + 48
+            )
         })
         .onGeometryChange(for: ChatGeometrySample.self) { proxy in
             ChatGeometrySample(
@@ -944,6 +949,12 @@ struct ChatView: View {
         store.rememberMainConversationIfApplicable(currentConversationIdString)
         let isViewingChat = scenePhase == .active && composerState.activeDuetTab == .chat
         store.setActiveViewedConversation(isViewingChat ? currentConversationIdString : nil)
+        MacGatewayStore.shared.peerScreenPreviewController.updateVisibility(
+            conversationId: currentConversationIdString,
+            isChatTabVisible: composerState.activeDuetTab == .chat && !isCloudHostActive,
+            isAppForeground: scenePhase == .active,
+            isOccluded: isAnyModalSheetPresented || browserState.expandedWebMountSessionId != nil
+        )
     }
 
     @MainActor
