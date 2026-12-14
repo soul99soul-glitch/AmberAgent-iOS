@@ -5,13 +5,14 @@ import Foundation
 /// Adds no canonical system message and preserves the user's saved reasoning choice.
 enum IOSPhoneAutomationRequestPolicy {
     static let sectionName = "phone_execution"
+    private static let launchPrompt = "Open apps with phone_launch_app using only bundle_id from phone_apps. Check the fresh screen before searching, typing or swiping."
     static let planningPrompt = """
     For phone tasks, understand the current screen once, then execute the known work:
     - For multi-step taps within the same page (such as selecting one or more options/word chips/particles and tapping Check on the current question, toggling filters, or choosing among dynamic/same-name candidates), prefer one phone_run_goal call (goal, bundle_id, completion, and page_anchor for the current prompt/header) over separate phone_act calls, even if an older note/skill suggests step-by-step phone_act taps.
     - When a short sequence has unique, unambiguous targets and each step has an independent observable postcondition (including text typing), use phone_run_flow instead of separate phone_act calls.
     - For an exercise, decide only the displayed question's target subgoal. A visible Check button alone does not prove an answer was selected; use enabled or a changed value/feedback control where appropriate. Continue only after known expected feedback is verified.
     - Hand back at a new question, page semantic change, unexpected/wrong feedback, an unknown page, final commit, or a new visual decision. Do not invent future answers, targets or feedback labels.
-    - Use phone_act only for isolated single actions (such as app launch or a single Continue tap), visual coordinate taps, or withheld final commits requiring explicit confirmation.
+    - Use phone_act only for isolated gestures or text input, visual coordinate taps, or withheld final commits requiring explicit confirmation. Omit fields unrelated to the action.
     - Reuse the fresh tree returned by an action; when truncated=false, omitted counts only unlabeled empty layout containers, so do not repeat phone_observe (max_nodes, include_screenshot, or include_screen_text) when the prompt and options are already displayed. Do not repeat task planning or waiting filler between routine steps. Preserve authorization, unknown-result stops and completed-step receipts.
     """
 
@@ -21,7 +22,7 @@ enum IOSPhoneAutomationRequestPolicy {
     - For dynamic or ambiguous multi-step pages where targets depend on intermediate screen changes, observe the current state and use phone_run_flow for deterministic sub-sequences or phone_act for single actions.
     - For an exercise, decide only the displayed question's target subgoal. A visible Check button alone does not prove an answer was selected; use enabled or a changed value/feedback control where appropriate. Continue only after known expected feedback is verified.
     - Hand back at a new question, page semantic change, unexpected/wrong feedback, an unknown page, final commit, or a new visual decision. Do not invent future answers, targets or feedback labels.
-    - Use phone_act only for isolated single actions (such as app launch or a single Continue tap), visual coordinate taps, or withheld final commits requiring explicit confirmation.
+    - Use phone_act only for isolated gestures or text input, visual coordinate taps, or withheld final commits requiring explicit confirmation. Omit fields unrelated to the action.
     - Reuse the fresh tree returned by an action; when truncated=false, omitted counts only unlabeled empty layout containers, so do not repeat phone_observe (max_nodes, include_screenshot, or include_screen_text) when the prompt and options are already displayed. Do not repeat task planning or waiting filler between routine steps. Preserve authorization, unknown-result stops and completed-step receipts.
     """
 
@@ -52,7 +53,9 @@ enum IOSPhoneAutomationRequestPolicy {
         let selectedPlanningPrompt = (goalPlanningActive && names.contains("phone_run_goal"))
             ? planningPrompt
             : flowPlanningPrompt
-        let text = selectedPlanningPrompt + (hasPresentationTools ? "\n" + presentationPrompt : "")
+        var text = selectedPlanningPrompt
+        if names.contains("phone_launch_app") { text += "\n" + launchPrompt }
+        if hasPresentationTools { text += "\n" + presentationPrompt }
         return [PromptTranscript.shared.sectionMessage(name: sectionName, text: text)] + retained
     }
 
@@ -67,7 +70,7 @@ enum IOSPhoneAutomationRequestPolicy {
             // Legacy endpoints coalesce system sections before handoff and lose
             // section metadata. Remove only our exact text from that merged part.
             guard let text = part as? UIMessagePart.Text else { return part }
-            let retained = [planningPrompt, flowPlanningPrompt, presentationPrompt].reduce(text.text) {
+            let retained = [planningPrompt, flowPlanningPrompt, launchPrompt, presentationPrompt].reduce(text.text) {
                 $0.replacingOccurrences(of: $1, with: "")
             }
             guard retained != text.text else { return part }

@@ -1024,15 +1024,14 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                 throw InvalidArguments("offset 必须大于等于 0；limit 必须是 1 到 100 的整数。")
             }
             return .apps(query: (input.query ?? "").trimmingCharacters(in: .whitespacesAndNewlines), offset: offset, limit: limit)
-        case "phone_add_app":
+        case "phone_add_app", "phone_launch_app":
             guard Set(object.keys) == ["bundle_id"] else {
-                throw InvalidArguments("phone_add_app 需要且只接受 bundle_id。")
+                throw InvalidArguments("\(name) 需要且只接受 bundle_id。")
             }
-            let input = try JSONDecoder().decode(AddApplicationArguments.self, from: data)
-            guard IOSPhoneControlController.validBundleID(input.bundleID) else {
+            guard let bundleID = object["bundle_id"] as? String, IOSPhoneControlController.validBundleID(bundleID) else {
                 throw InvalidArguments("bundle_id 必须使用 phone_apps 返回的准确 ID。")
             }
-            return .addApp(bundleID: input.bundleID)
+            return name == "phone_launch_app" ? .act(.launch(bundleID: bundleID)) : .addApp(bundleID: bundleID)
         case "phone_observe":
             guard Set(object.keys).isSubset(of: ["max_nodes", "include_screenshot", "include_screen_text"]) else {
                 throw InvalidArguments("phone_observe 只接受 max_nodes、include_screenshot 和 include_screen_text。")
@@ -1109,6 +1108,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             let action: PhoneAction
             switch input.action {
             case "launch":
+                // Keep already-issued phone_act calls valid for older turns.
                 keys = ["action", "bundle_id"]
                 action = .launch(bundleID: try required(input.bundleID, "bundle_id"))
             case "tap":
@@ -1163,9 +1163,12 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                 }
                 action = .swipe(ref: try required(input.ref, "ref"), direction: direction)
             default:
-                throw InvalidArguments("action 必须是 launch、tap、tap_point、tap_alert、long_press、long_press_point、type、clear、swipe 或 swipe_point。")
+                throw InvalidArguments("action 必须是 tap、tap_point、tap_alert、long_press、long_press_point、type、clear、swipe 或 swipe_point。打开应用请用 phone_launch_app。")
             }
             guard Set(object.keys).isSubset(of: keys.union(["expectation"])) else {
+                if input.action == "launch" {
+                    throw InvalidArguments("打开应用请用 phone_launch_app，只传 bundle_id。等返回新界面后再操作。")
+                }
                 throw InvalidArguments("\(input.action) 包含不适用的参数。")
             }
             if let expectation = input.expectation {
@@ -1360,11 +1363,6 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         let limit: Int?
     }
 
-    private struct AddApplicationArguments: Decodable {
-        let bundleID: String
-        enum CodingKeys: String, CodingKey { case bundleID = "bundle_id" }
-    }
-
     private struct ObserveArguments: Decodable {
         let maxNodes: Int?
         let includeScreenshot: Bool?
@@ -1508,7 +1506,7 @@ enum IOSPhoneControlShortCircuitPolicy {
     ) -> String? {
         guard batchOutputs.count == 1, let single = batchOutputs.first else { return nil }
         let toolName = single.tool.toolName
-        guard toolName == "phone_act" || toolName == "phone_system" else { return nil }
+        guard toolName == "phone_act" || toolName == "phone_system" || toolName == "phone_launch_app" else { return nil }
 
         guard let latestUserText = messages.last(where: { $0.role == MessageRole.user })?
             .parts
@@ -1521,10 +1519,10 @@ enum IOSPhoneControlShortCircuitPolicy {
 
         // Parse tool input JSON
         guard let inputData = single.tool.input.data(using: .utf8),
-              let inputObj = (try? JSONSerialization.jsonObject(with: inputData)) as? [String: Any],
-              let action = (inputObj["action"] as? String)?.lowercased() else {
+              let inputObj = (try? JSONSerialization.jsonObject(with: inputData)) as? [String: Any] else {
             return nil
         }
+        let action = (inputObj["action"] as? String)?.lowercased()
 
         guard let output = firstJSONObject(in: single.parts),
               output["outcome"] as? String == "completed",
@@ -1537,12 +1535,12 @@ enum IOSPhoneControlShortCircuitPolicy {
         switch intent {
         case .openApp(let targetName):
             let target = targetName.lowercased()
-            guard toolName == "phone_act", action == "launch",
+            guard toolName == "phone_launch_app" || (toolName == "phone_act" && action == "launch"),
                   (inputObj["bundle_id"] as? String)?.lowercased() == foreground,
                   target == foreground || appNamesByBundle[foreground]?.contains(target) == true else { return nil }
             return "已打开\(targetName)。"
         case .home:
-            guard action == "home", foreground == "com.apple.springboard" else { return nil }
+            guard toolName == "phone_system", action == "home", foreground == "com.apple.springboard" else { return nil }
             return "已回到桌面。"
         case .back:
             return nil

@@ -622,6 +622,11 @@ class OpenAIKmpProvider internal constructor(
         put("type", "function")
         put("name", name)
         put("description", description)
+        // Responses can make every property required when strict is omitted.
+        // Phone actions and their postconditions have mutually exclusive fields.
+        if (name == "phone_act" || name == "phone_run_goal" || name == "phone_run_flow") {
+            put("strict", false)
+        }
         parameters?.let { schema ->
             put("parameters", json.encodeToJsonElement(InputSchema.serializer(), schema))
         }

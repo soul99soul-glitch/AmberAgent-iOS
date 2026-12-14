@@ -15,18 +15,20 @@ enum IOSPhoneControlToolCatalog {
     }
 
     static let toolNames: Set<String> = [
-        "phone_status", "phone_apps", "phone_add_app", "phone_observe", "phone_act", "phone_run_goal", "phone_run_flow", "phone_scroll_until", "phone_collect_list", "phone_return_to_amber", "phone_clipboard", "phone_system", "phone_stop",
+        "phone_status", "phone_apps", "phone_add_app", "phone_launch_app", "phone_observe", "phone_act", "phone_run_goal", "phone_run_flow", "phone_scroll_until", "phone_collect_list", "phone_return_to_amber", "phone_clipboard", "phone_system", "phone_stop",
     ]
 
     static func isPhoneTool(name: String) -> Bool {
         toolNames.contains(name)
     }
 
+    private static let applicationIDSchema = #"{"type":"object","properties":{"bundle_id":{"type":"string","minLength":1,"description":"phone_apps 返回的准确 Bundle ID。"}},"required":["bundle_id"],"additionalProperties":false}"#
+
     static var declarations: [Tool] {
         [
             declaration(
                 name: "phone_return_to_amber",
-                description: "主动切回 Amber 并打开本轮任务的对话，以便向用户展示抓取内容、分析结果、重要进展或需要接手的问题。抓取阶段结束、准备进行较长分析或产出时调用；无需等整轮任务结束，也不要在每个按钮之间来回切换。复用本轮已启动的手机连接，不启动新连接。返回 verified=true 才证明 Amber 已在前台；completed 只表示切换动作回执，unknown 必须停止并核对。切换后原 App 的 ref/截图失效；再次查看目标 App 时用 phone_act launch，再使用新观察。此工具只切换与定位会话，你仍须在对话中写出有用的阶段摘要和后续结果。人工接管、结果未知时不抢前台。",
+                description: "主动切回 Amber 并打开本轮任务的对话，以便向用户展示抓取内容、分析结果、重要进展或需要接手的问题。抓取阶段结束、准备进行较长分析或产出时调用；无需等整轮任务结束，也不要在每个按钮之间来回切换。复用本轮已启动的手机连接，不启动新连接。返回 verified=true 才证明 Amber 已在前台；completed 只表示切换动作回执，unknown 必须停止并核对。切换后原 App 的 ref/截图失效；再次查看目标 App 时用 phone_launch_app，再使用新观察。此工具只切换与定位会话，你仍须在对话中写出有用的阶段摘要和后续结果。人工接管、结果未知时不抢前台。",
                 schema: #"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#,
                 effect: "sideEffect"
             ),
@@ -38,7 +40,7 @@ enum IOSPhoneControlToolCatalog {
             ),
             declaration(
                 name: "phone_system",
-                description: "观察或导航手机系统界面。action=observe 只读取当前界面；action=home 先返回主屏幕再读取新界面。volume_up/volume_down 按音量键；dismiss_keyboard 收起键盘；lock 锁屏、unlock 尝试解锁（有密码时明确拒绝，不输入或绕过密码），lock_state 只查询 locked 状态；锁屏和解锁后返回真实锁状态核验；显式锁屏后不会自动返回 Amber，以免唤醒已锁屏幕，成功解锁后恢复结束返回策略。按需开放本轮 SpringBoard 系统桌面范围，不改变保存的 App 列表。可设置 include_screenshot=true 查看图标和系统覆盖层；之后 phone_act 可用最新 ref 或截图比例位置操作，不能沿用之前 App 的 ref。通知中心、控制中心等只在新观察能识别实际前台时尝试导航，不保证所有系统界面可访问。系统权限、登录、支付等仍按用户授权处理，不自动批准权限，不绕过有密码的锁屏。需要打开普通 App 仍使用 phone_apps/phone_add_app/phone_act launch。",
+                description: "观察或导航手机系统界面。action=observe 只读取当前界面；action=home 先返回主屏幕再读取新界面。volume_up/volume_down 按音量键；dismiss_keyboard 收起键盘；lock 锁屏、unlock 尝试解锁（有密码时明确拒绝，不输入或绕过密码），lock_state 只查询 locked 状态；锁屏和解锁后返回真实锁状态核验；显式锁屏后不会自动返回 Amber，以免唤醒已锁屏幕，成功解锁后恢复结束返回策略。按需开放本轮 SpringBoard 系统桌面范围，不改变保存的 App 列表。可设置 include_screenshot=true 查看图标和系统覆盖层；之后 phone_act 可用最新 ref 或截图比例位置操作，不能沿用之前 App 的 ref。通知中心、控制中心等只在新观察能识别实际前台时尝试导航，不保证所有系统界面可访问。系统权限、登录、支付等仍按用户授权处理，不自动批准权限，不绕过有密码的锁屏。需要打开普通 App 仍使用 phone_apps/phone_add_app/phone_launch_app。",
                 schema: #"{"type":"object","properties":{"action":{"type":"string","enum":["observe","home","volume_up","volume_down","dismiss_keyboard","lock","unlock","lock_state"]},"include_screenshot":{"type":"boolean","default":false}},"required":["action"],"additionalProperties":false}"#,
                 effect: "sideEffect"
             ),
@@ -50,14 +52,20 @@ enum IOSPhoneControlToolCatalog {
             ),
             declaration(
                 name: "phone_apps",
-                description: "从同一部 iPhone 的开发服务查询已安装应用的名称和准确 Bundle ID，不依赖电脑，不启动目标 App 或控制 runner。query 可按名称或 ID 搜索，名称可能是英文；查不到中文名时尝试英文或留空分页浏览，不要猜 ID。结果含 selected、total 和 has_more；需要控制未选应用时，使用返回的准确 ID 调用 phone_add_app。查询失败会明确报错，不表示手机没有应用。",
+                description: "从同一部 iPhone 的开发服务查询已安装应用的名称和准确 Bundle ID，不依赖电脑，不启动目标 App 或控制 runner。query 可按名称或 ID 搜索，名称可能是英文；查不到中文名时尝试英文或留空分页浏览，不要猜 ID。结果含 selected、total 和 has_more；需要控制未选应用时，使用返回的准确 ID 调用 phone_add_app。打开已选应用用 phone_launch_app，只传 bundle_id。查询失败会明确报错，不表示手机没有应用。",
                 schema: #"{"type":"object","properties":{"query":{"type":"string","description":"可选的名称或 Bundle ID 关键词；留空列出应用。"},"offset":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":1,"maximum":100,"default":50}},"required":[],"additionalProperties":false}"#,
                 effect: "pure"
             ),
             declaration(
                 name: "phone_add_app",
-                description: "把 phone_apps 查到的准确 Bundle ID 加入允许控制列表，并在当前任务立即生效，后续任务也保留。仅为当前用户任务需要的应用添加；重名时先结合 ID 确认目标，不猜测。此工具不打开应用、不执行点击或输入；添加后再用 phone_act launch。",
-                schema: #"{"type":"object","properties":{"bundle_id":{"type":"string","minLength":1,"description":"phone_apps 返回的准确 Bundle ID。"}},"required":["bundle_id"],"additionalProperties":false}"#,
+                description: "把 phone_apps 查到的准确 Bundle ID 加入允许控制列表，并在当前任务立即生效，后续任务也保留。仅为当前用户任务需要的应用添加；重名时先结合 ID 确认目标，不猜测。此工具不打开应用、不执行点击或输入；添加后再用 phone_launch_app。",
+                schema: applicationIDSchema,
+                effect: "sideEffect"
+            ),
+            declaration(
+                name: "phone_launch_app",
+                description: "在这部 iPhone 上打开或切换到已授权的应用。只传 phone_apps 返回的 bundle_id，selected=false 时先用 phone_add_app 授权。启动后先核对返回的新界面，再单独执行搜索、输入或滑动。若没有新界面，先用 phone_observe 核对。连接启动失败或结果未知时停止，禁止重放。",
+                schema: applicationIDSchema,
                 effect: "sideEffect"
             ),
             declaration(
@@ -68,8 +76,8 @@ enum IOSPhoneControlToolCatalog {
             ),
             declaration(
                 name: "phone_act",
-                description: "用于单个动作和最终提交（发送、发布、支付、删除、登录、授权）。多步导航、浏览、需要读到下一屏才能决定的作答，优先用 phone_run_goal 只给 goal、bundle_id、completion，一次调用内连续完成，不要逐步调用本工具。操作同一部 iPhone 的授权 App。目标尚未加入允许列表时，先 phone_apps 查询准确 ID，再 phone_add_app 添加。首次使用会按本任务授权启动控制连接，启动失败必须停止本次手机操作，不重试或换用其他控制途径。launch 需要 bundle_id；优先用 tap/type/swipe 操作最近一次工具返回的新界面 ref；若目标在截图中可见却没有可用 ref，使用 tap_point：observation_id 必须来自最近一次截图或 include_screen_text 结果的 screenshot_observation_id，x/y 是整张截图上的位置比例（左上角 0,0，中心 0.5,0.5，均须小于 1），不能传图片像素。以整张截图为坐标系，先确认目标可点击区域的边界，再取中心。不要用 tap 点击空容器代替具体目标。type 还需 text，向输入框追加文字；聊天发送键在键盘上、界面树里没有发送按钮时，用 type 加 submit=true 输入并按键盘发送键，不要去点树里找不到或被遮挡的「发送」；需要替换原内容时，先用 clear 清空最近观察中明确选定的非密码输入框，并附 value_equals 空字符串验收；只有新观察确认空值后才能用新 ref 输入，不要覆盖用户未要求改写的内容。clear 不接受 text；swipe 还需 direction，表示手指移动方向。swipe_point 使用截图上的起点 x/y 和终点 end_x/end_y，均为 0 到 1 之间的位置比例，滑动持续 300ms。long_press 使用最新 ref，long_press_point 使用最新截图比例位置；duration_ms 默认750、范围300到3000。tap_alert 使用本次 alerts 中的按钮 ref，绑定当时的弹窗身份；只支持当前授权 App 树内的弹窗，缺 runner 能力时不操作，不自动同意权限。仅对截图中明确可见的区域使用；手机控制会自动尝试收起顶部的 Amber 进度卡。不要自行滑动或点击进度卡，仍受遮挡的控件不要点击。ref 动作会重新定位唯一元素；tap_point/swipe_point 只接受本次截图和匹配的前台 App、屏幕尺寸，不自动重试。completed 只表示执行回执；工具默认附动作后的新界面和耗时，可直接用其中的新 ref 继续定位，无需重复 phone_observe；业务效果仍须按新界面核验。fresh_observation_available=false 时先重新观察，不能重放已有回执的动作。界面未变化时，对照新截图检查点击位置是否落在目标内，不据此认定控制连接失效；如需修正点击，必须使用新截图重新定位，遵守本任务的动作限制，不重放旧 observation_id。可附 expectation 指定 visible、enabled、absent 或 value_equals 验收条件：动作后自动读取新界面，条件尚未满足时短暂等待并重读（最多 4 次观察，继续观察的时间预算 2 秒，不中断在途请求），分别返回执行回执与 verification；等待不会再次执行动作；enabled 要求新界面中唯一可见目标已启用，visible 只证明可见；absent 必须指定仍可见的 anchor，且之前观察确实出现过目标。验证不足时可能附截图交回主模型，不能把 completed 当作验收成功。unknown 表示可能已执行，必须停止任务并由用户核对，禁止重放。仅适用于用户已授权的手机自控任务。",
-                schema: addingExpectation(to: #"{"type":"object","properties":{"action":{"type":"string","enum":["launch","tap","tap_point","type","clear","swipe","swipe_point","long_press","long_press_point","tap_alert"]},"bundle_id":{"type":"string","minLength":1,"description":"launch 的授权 App bundle ID。"},"ref":{"type":"string","minLength":1,"description":"tap/type/clear/swipe/long_press/tap_alert 的最新 UI tree 元素引用。"},"observation_id":{"type":"string","minLength":1,"description":"tap_point/swipe_point/long_press_point 必需：最新截图或 OCR 结果返回的 screenshot_observation_id。"},"x":{"type":"number","minimum":0,"exclusiveMaximum":1,"description":"点击位置或滑动起点占整张截图宽度的比例。"},"y":{"type":"number","minimum":0,"exclusiveMaximum":1,"description":"点击位置或滑动起点占整张截图高度的比例。"},"text":{"type":"string","minLength":1,"description":"type 追加输入的文字，不自动清空现有内容。"},"submit":{"type":"boolean","description":"type 输入后按键盘回车（聊天类 App 的键盘「发送」键）。发送按钮不在界面树中时用它发送；这是最终提交，只在用户要求发送时使用，不要同时附 value_equals 验收。"},"direction":{"type":"string","enum":["up","down","left","right"],"description":"swipe 的手指移动方向。"},"end_x":{"type":"number","minimum":0,"exclusiveMaximum":1,"description":"swipe_point 终点占整张截图宽度的比例。"},"end_y":{"type":"number","minimum":0,"exclusiveMaximum":1,"description":"swipe_point 终点占整张截图高度的比例。"},"duration_ms":{"type":"integer","minimum":300,"maximum":3000,"default":750,"description":"long_press/long_press_point的按住时长。"}},"required":["action"],"additionalProperties":false}"#),
+                description: "用于单个动作和最终提交（发送、发布、支付、删除、登录、授权）。多步导航、浏览、需要读到下一屏才能决定的作答，优先用 phone_run_goal 只给 goal、bundle_id、completion，一次调用内连续完成，不要逐步调用本工具。操作同一部 iPhone 的授权 App。目标尚未加入允许列表时，先 phone_apps 查询准确 ID，再 phone_add_app 添加。首次使用会按本任务授权启动控制连接，启动失败必须停止本次手机操作，不重试或换用其他控制途径。打开应用用 phone_launch_app。每次只传当前动作需要的字段。优先用 tap/type/swipe 操作最近一次工具返回的新界面 ref；若目标在截图中可见却没有可用 ref，使用 tap_point：observation_id 必须来自最近一次截图或 include_screen_text 结果的 screenshot_observation_id，x/y 是整张截图上的位置比例（左上角 0,0，中心 0.5,0.5，均须小于 1），不能传图片像素。以整张截图为坐标系，先确认目标可点击区域的边界，再取中心。不要用 tap 点击空容器代替具体目标。type 还需 text，向输入框追加文字；聊天发送键在键盘上、界面树里没有发送按钮时，用 type 加 submit=true 输入并按键盘发送键，不要去点树里找不到或被遮挡的「发送」；需要替换原内容时，先用 clear 清空最近观察中明确选定的非密码输入框，并附 value_equals 空字符串验收；只有新观察确认空值后才能用新 ref 输入，不要覆盖用户未要求改写的内容。clear 不接受 text；swipe 还需 direction，表示手指移动方向。swipe_point 使用截图上的起点 x/y 和终点 end_x/end_y，均为 0 到 1 之间的位置比例，滑动持续 300ms。long_press 使用最新 ref，long_press_point 使用最新截图比例位置；duration_ms 默认750、范围300到3000。tap_alert 使用本次 alerts 中的按钮 ref，绑定当时的弹窗身份；只支持当前授权 App 树内的弹窗，缺 runner 能力时不操作，不自动同意权限。仅对截图中明确可见的区域使用；手机控制会自动尝试收起顶部的 Amber 进度卡。不要自行滑动或点击进度卡，仍受遮挡的控件不要点击。ref 动作会重新定位唯一元素；tap_point/swipe_point 只接受本次截图和匹配的前台 App、屏幕尺寸，不自动重试。completed 只表示执行回执；工具默认附动作后的新界面和耗时，可直接用其中的新 ref 继续定位，无需重复 phone_observe；业务效果仍须按新界面核验。fresh_observation_available=false 时先重新观察，不能重放已有回执的动作。界面未变化时，对照新截图检查点击位置是否落在目标内，不据此认定控制连接失效；如需修正点击，必须使用新截图重新定位，遵守本任务的动作限制，不重放旧 observation_id。可附 expectation 指定 visible、enabled、absent 或 value_equals 验收条件：动作后自动读取新界面，条件尚未满足时短暂等待并重读（最多 4 次观察，继续观察的时间预算 2 秒，不中断在途请求），分别返回执行回执与 verification；等待不会再次执行动作；enabled 要求新界面中唯一可见目标已启用，visible 只证明可见；absent 必须指定仍可见的 anchor，且之前观察确实出现过目标。验证不足时可能附截图交回主模型，不能把 completed 当作验收成功。unknown 表示可能已执行，必须停止任务并由用户核对，禁止重放。仅适用于用户已授权的手机自控任务。",
+                schema: addingExpectation(to: #"{"type":"object","properties":{"action":{"type":"string","enum":["tap","tap_point","type","clear","swipe","swipe_point","long_press","long_press_point","tap_alert"]},"ref":{"type":"string","minLength":1,"description":"tap/type/clear/swipe/long_press/tap_alert 的最新 UI tree 元素引用。"},"observation_id":{"type":"string","minLength":1,"description":"tap_point/swipe_point/long_press_point 必需：最新截图或 OCR 结果返回的 screenshot_observation_id。"},"x":{"type":"number","minimum":0,"exclusiveMaximum":1,"description":"点击位置或滑动起点占整张截图宽度的比例。"},"y":{"type":"number","minimum":0,"exclusiveMaximum":1,"description":"点击位置或滑动起点占整张截图高度的比例。"},"text":{"type":"string","minLength":1,"description":"type 追加输入的文字，不自动清空现有内容。"},"submit":{"type":"boolean","description":"type 输入后按键盘回车（聊天类 App 的键盘「发送」键）。发送按钮不在界面树中时用它发送；这是最终提交，只在用户要求发送时使用，不要同时附 value_equals 验收。"},"direction":{"type":"string","enum":["up","down","left","right"],"description":"swipe 的手指移动方向。"},"end_x":{"type":"number","minimum":0,"exclusiveMaximum":1,"description":"swipe_point 终点占整张截图宽度的比例。"},"end_y":{"type":"number","minimum":0,"exclusiveMaximum":1,"description":"swipe_point 终点占整张截图高度的比例。"},"duration_ms":{"type":"integer","minimum":300,"maximum":3000,"default":750,"description":"long_press/long_press_point的按住时长。"}},"required":["action"],"additionalProperties":false}"#),
                 effect: "sideEffect"
             ),
             declaration(
@@ -136,7 +144,7 @@ enum IOSPhoneControlToolCatalog {
             "value": ["type": "string", "maxLength": 4000, "description": "value_equals 必需：输入框期望的完整文字。"],
             "anchor": targetSchema,
         ], "required": ["kind", "target"], "additionalProperties": false,
-         "description": "visible=目标在最新界面可见，不要求 enabled，也不要求先执行动作；enabled=新界面中唯一可见目标 enabled 为 true，不接受 value/anchor；absent=原目标消失且指定 anchor 仍可见；value_equals=唯一非敏感输入框值精确一致。"]
+         "description": "visible=目标在最新界面可见，只传 kind 和 target；enabled=新界面中唯一可见目标 enabled 为 true，不接受 value/anchor；absent=原目标消失且指定 anchor 仍可见；value_equals=唯一非敏感输入框值精确一致。"]
     }
 
     private static var goalSchema: String {

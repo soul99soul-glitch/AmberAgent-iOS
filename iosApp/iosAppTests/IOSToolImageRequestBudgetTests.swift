@@ -278,6 +278,17 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
             "已打开微信。"
         )
 
+        let openTool = UIMessagePart.Tool(
+            toolCallId: "app", toolName: "phone_launch_app", input: #"{"bundle_id":"com.tencent.xin"}"#,
+            output: launchReceipt, approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        XCTAssertEqual(IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+            messages: [userMsg("打开微信")], batchOutputs: [(openTool, launchReceipt)]
+        ), "已打开微信。")
+        XCTAssertNil(IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+            messages: [userMsg("打开微信看看未读消息")], batchOutputs: [(openTool, launchReceipt)]
+        ))
+
         // 2. Home -> short-circuits cleanly
         let homeTool = UIMessagePart.Tool(
             toolCallId: "t2", toolName: "phone_system",

@@ -37,11 +37,12 @@ struct ChatPhoneToolPresentation {
         let isUnknown = status == "unknown" || outcome == "unknown" || prior?["kind"] as? String == "unknown"
         isOutcomeUnknown = isUnknown
         let isHandback = status == "handback"
+        let isAction = toolName == "phone_act" || toolName == "phone_launch_app"
         let returnReceipt = result["return_to_amber"] as? [String: Any]
         let needsVerification = (toolName == "phone_stop" && returnReceipt != nil && returnReceipt?["verified"] as? Bool != true)
             || (toolName == "phone_return_to_amber" && outcome == "completed" && result["verified"] as? Bool != true)
             || verificationStatus == "unmet" || verificationStatus == "insufficient"
-            || (["phone_act", "phone_system"].contains(toolName) && outcome == "completed" && result["fresh_observation_available"] as? Bool == false)
+            || ((isAction || toolName == "phone_system") && outcome == "completed" && result["fresh_observation_available"] as? Bool == false)
 
         if isUnknown {
             state = .failed
@@ -66,7 +67,7 @@ struct ChatPhoneToolPresentation {
             notice = nil
         } else {
             state = .done
-            statusTitle = Self.localized(toolName == "phone_act" && verificationStatus != "satisfied" ? "已执行" : "已完成")
+            statusTitle = Self.localized(isAction && verificationStatus != "satisfied" ? "已执行" : "已完成")
             titleSuffix = nil
             notice = nil
         }
@@ -85,7 +86,7 @@ struct ChatPhoneToolPresentation {
                 return ((object?["outcome"] ?? object?["status"]) as? String) == "completed"
             }.count
             facts.append(Self.formatted("已确认执行 %ld 步", count))
-        } else if toolName == "phone_act", receipt["outcome"] as? String == "completed" {
+        } else if isAction, receipt["outcome"] as? String == "completed" {
             facts.append(Self.localized("已有动作执行回执"))
         } else if outcome == "not_sent" {
             facts.append(Self.localized("本次未发送手机动作"))
@@ -110,7 +111,7 @@ struct ChatPhoneToolPresentation {
                 facts.append(Self.formatted("OCR 识别 %ld 项文字", items.count))
             }
         }
-        if toolName == "phone_act", outcome == "completed", verification == nil {
+        if isAction, outcome == "completed", verification == nil {
             facts.append(Self.localized("业务结果尚未验收"))
         } else if verificationStatus == "satisfied" {
             facts.append(Self.localized("验收条件已满足"))

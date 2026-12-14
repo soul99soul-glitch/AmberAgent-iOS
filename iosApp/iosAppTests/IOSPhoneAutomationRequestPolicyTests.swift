@@ -24,11 +24,13 @@ final class IOSPhoneAutomationRequestPolicyTests: XCTestCase {
         let tools = IOSPhoneControlToolCatalog.declarations
         let message = F.userMessage("盯着内容变化，抓到后分析")
         let newRequest = IOSPhoneAutomationRequestPolicy.requestMessages([message], tools: tools)
+        XCTAssertTrue(newRequest.first?.toText().contains("phone_launch_app using only bundle_id") == true)
         XCTAssertTrue(newRequest.first?.toText().contains(IOSPhoneAutomationRequestPolicy.presentationPrompt) == true)
         let merged = ChatRuntimeContextBuilder.coalescingSystemMessages(newRequest)
         let frozen = IOSPhoneAutomationRequestPolicy.requestMessages(merged,
-            tools: tools.filter { !["phone_return_to_amber", "phone_clipboard", "phone_system"].contains($0.name) })
+            tools: tools.filter { !["phone_return_to_amber", "phone_clipboard", "phone_system", "phone_launch_app"].contains($0.name) })
         XCTAssertFalse(frozen.contains { $0.toText().contains("phone_return_to_amber") })
+        XCTAssertFalse(frozen.contains { $0.toText().contains("phone_launch_app") })
         XCTAssertTrue(frozen.first?.toText().contains(IOSPhoneAutomationRequestPolicy.planningPrompt) == true)
         let final = IOSPhoneAutomationRequestPolicy.requestMessages(merged, tools: [])
         XCTAssertEqual(final.map(\.id), [message.id])

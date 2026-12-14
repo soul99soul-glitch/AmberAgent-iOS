@@ -437,6 +437,7 @@ struct ChatToolStepModel: Identifiable {
         "phone_control_preflight": "检查手机控制就绪度",
         "phone_apps": "查看手机应用",
         "phone_add_app": "添加控制应用",
+        "phone_launch_app": "打开应用",
         "phone_observe": "观察手机界面",
         "phone_act": "操作手机",
         "phone_run_goal": "执行手机目标",

@@ -98,6 +98,11 @@ final class IOSPhoneToolPresentationTests: XCTestCase {
             #"{"outcome":"completed","fresh_observation_available":false,"observation_error":"read failed"}"#))
         XCTAssertEqual(model.state, .cancelled)
         XCTAssertEqual(model.detail, "已有动作执行回执；尚无新界面；业务结果尚未验收")
+        let launch = ChatToolStepModel(tool: tool("phone_launch_app", result:
+            #"{"outcome":"completed","retry_safe":false,"fresh_observation_available":false}"#))
+        XCTAssertEqual(launch.title, "打开应用 · 待核验")
+        XCTAssertEqual(launch.state, .cancelled)
+        XCTAssertEqual(launch.detail, model.detail)
     }
 
     func testSatisfiedVerificationCanShowSuccess() {

@@ -405,6 +405,7 @@ final class IOSPhoneControlToolExecutorTests: XCTestCase {
         }
         for arguments in ["{}", #"{"bundle_id":""}"#, #"{"bundle_id":"Office App"}"#, #"{"bundle_id":"app.valid","launch":true}"#] {
             XCTAssertThrowsError(try IOSPhoneControlToolExecutor.request(name: "phone_add_app", arguments: arguments))
+            XCTAssertThrowsError(try IOSPhoneControlToolExecutor.request(name: "phone_launch_app", arguments: arguments))
         }
     }
 

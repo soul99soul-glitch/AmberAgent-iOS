@@ -17,6 +17,51 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
         func setTaskCompleted(success: Bool) {}
     }
 
+    func testLaunchRejectsMixedActionsThenOpensOnlyTheSelectedAppWithFreshObservation() async throws {
+        let harness = try await Harness(selectedBundleIDs: ["com.meituan.itakeaway"])
+        defer { harness.dispose() }
+        // Captured launch contained the other actions' fields and an invented search target.
+        let mixed = #"""
+        {"action":"launch","bundle_id":"com.meituan.itakeaway","direction":"up","duration_ms":750,
+         "end_x":0.5,"end_y":0.3,"expectation":{"kind":"visible","value":"",
+         "target":{"identifier":"search","label":"搜索","region":{"height":1,"width":1,"x":0,"y":0},"type":"XCUIElementTypeButton"},
+         "anchor":{"identifier":"search","label":"搜索","region":{"height":1,"width":1,"x":0,"y":0},"type":"XCUIElementTypeButton"}},
+         "observation_id":"launch","ref":"launch","submit":false,"text":"海南鸡饭","x":0.5,"y":0.5}
+        """#
+        for tool in ["phone_act", "phone_launch_app"] {
+            let outcome = await harness.executor.execute(name: tool, arguments: mixed, isUserInitiated: true)
+            guard case .failed(let reason) = outcome else { return XCTFail("Mixed actions must be rejected") }
+            let error = try object(reason)
+            XCTAssertEqual(error["code"] as? String, "invalid_arguments")
+            XCTAssertEqual(error["outcome"] as? String, "not_sent")
+            XCTAssertTrue((error["message"] as? String)?.contains("bundle_id") == true)
+        }
+        XCTAssertTrue(harness.http.paths.isEmpty)
+        let outcome = await harness.executor.execute(
+            name: "phone_launch_app", arguments: #"{"bundle_id":"com.meituan.itakeaway"}"#, isUserInitiated: true
+        )
+        guard case .filledParts(let parts) = outcome, let text = parts.first as? UIMessagePart.Text else {
+            return XCTFail("Expected the launch receipt and fresh observation")
+        }
+        let receipt = try object(text.text)
+        XCTAssertEqual(receipt["bundle_id"] as? String, "com.meituan.itakeaway")
+        XCTAssertEqual(receipt["fresh_observation_available"] as? Bool, true)
+        XCTAssertEqual(harness.http.mutationPaths, ["/wda/apps/activate"])
+        await harness.controller.stop(runID: harness.runID)
+    }
+
+    func testLaunchCannotAddAnAppToTheAllowedScope() async throws {
+        let harness = try await Harness()
+        defer { harness.dispose() }
+        let result = await harness.executor.execute(
+            name: "phone_launch_app", arguments: #"{"bundle_id":"outside.scope"}"#, isUserInitiated: true
+        )
+        guard case .denied = result else { return XCTFail("Only the selected app may launch") }
+        XCTAssertEqual(harness.controller.selectedBundleIDs, ["app.test"])
+        XCTAssertTrue(harness.http.mutationPaths.isEmpty)
+        await harness.controller.stop(runID: harness.runID)
+    }
+
     func testIslandCollapseOnlyOnceAfterAdoptionBeforeObservationAndFailureIsNonfatal() async throws {
         let harness = try await Harness()
         defer { harness.dispose() }
@@ -30,7 +75,7 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
         for _ in 0..<100 where keepAlive.executionAssertion(for: harness.runID) != .adopted { await Task.yield() }
         XCTAssertEqual(keepAlive.executionAssertion(for: harness.runID), .adopted)
         let result = await harness.executor.execute(
-            name: "phone_act", arguments: launchArguments, isUserInitiated: true
+            name: "phone_launch_app", arguments: #"{"bundle_id":"app.test"}"#, isUserInitiated: true
         )
         guard case .filledParts = result else {
             return XCTFail("The optional swipe must not fail the launch: \(harness.http.paths), \(result)")

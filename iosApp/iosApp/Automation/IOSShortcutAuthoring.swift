@@ -262,7 +262,7 @@ enum IOSShortcutAuthoringToolExecutor {
         var steps = [
             ["tool": "phone_apps", "instruction": "查询 Shortcuts／快捷指令，取得这部 iPhone 上的准确 Bundle ID；不猜 ID。"],
             ["tool": "phone_add_app", "instruction": "若目标尚未在允许控制列表，使用实际查询到的 Bundle ID 添加当前任务需要的应用范围。"],
-            ["tool": "phone_act", "instruction": "以查到的 Bundle ID launch 系统快捷指令 App，再读取新观察；若已有同名快捷指令，核对其身份和用户授权后编辑，不能覆盖无关内容。"],
+            ["tool": "phone_launch_app", "instruction": "只传查到的 bundle_id 打开系统快捷指令 App，再读取新观察；若已有同名快捷指令，核对其身份和用户授权后编辑，不能覆盖无关内容。"],
             ["tool": "phone_observe", "instruction": "从当前界面取得新 ref；树缺少控件时读取截图或屏幕文字。所有后续导航、输入和参数选择都以实际观察为准，不复用切 App 前的 ref，不预编节点或坐标。"],
             ["tool": "phone_run_goal", "instruction": "按 workflow 在实际编辑器逐项添加准确中文名称的 Amber 动作，填写参数并绑定系统变量。动作搜索不到时确认已安装的 Amber 版本及可用动作，不能用相近名称冒充。保存前核对标题、顺序和实体身份。"],
             ["tool": "phone_observe", "instruction": "保存后返回列表并重新打开目标，取得能证明实际保存及参数正确的界面证据。create URL 只能辅助打开空编辑器，不会创建此工作流。"],

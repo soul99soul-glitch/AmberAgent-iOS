@@ -1,5 +1,6 @@
 package app.amber.ai.provider.openai
 
+import app.amber.ai.core.InputSchema
 import app.amber.ai.core.MessageRole
 import app.amber.ai.core.PromptTranscript
 import app.amber.ai.core.PromptTranscriptEvent
@@ -510,6 +511,40 @@ class OpenAIKmpProviderRequestTest {
             stream = false,
         ).getValue("input").jsonArray
         assertTrue(responsesInput.last().toString().contains(imageUrl))
+    }
+
+    @Test
+    fun responsesKeepsActionSpecificPhoneArgumentsOptional() {
+        val action = testTool().copy(name = "phone_act", parameters = {
+            InputSchema.Obj(
+                properties = buildJsonObject {
+                    put("action", buildJsonObject { put("type", "string") })
+                    put("ref", buildJsonObject { put("type", "string") })
+                    put("text", buildJsonObject { put("type", "string") })
+                },
+                required = listOf("action"),
+                additionalProperties = false,
+            )
+        })
+        val params = TextGenerationParams(model = toolModel(), tools = listOf(action, testTool()))
+        for (mode in listOf(OpenAIAuthMode.API_KEY, OpenAIAuthMode.CODEX_OAUTH, OpenAIAuthMode.CHATGPT_SIWC)) {
+            val body = provider.buildResponsesRequestBody(
+                providerSetting = setting.copy(authMode = mode, useResponseApi = true),
+                messages = listOf(UIMessage.user("操作手机")),
+                params = params,
+                stream = true,
+            )
+            val declarations = if (mode == OpenAIAuthMode.CHATGPT_SIWC) {
+                body.getValue("input").jsonArray.first().jsonObject.getValue("tools")
+            } else {
+                body.getValue("tools")
+            }
+            val tools = declarations.jsonArray.associate { it.jsonObject.getValue("name").jsonPrimitive.content to it.jsonObject }
+            val phone = tools.getValue("phone_act")
+            assertEquals(JsonPrimitive(false), phone["strict"], mode.name)
+            assertEquals(listOf(JsonPrimitive("action")), phone.getValue("parameters").jsonObject.getValue("required").jsonArray.toList())
+            assertFalse("strict" in tools.getValue("get_weather"))
+        }
     }
 
     @Test
