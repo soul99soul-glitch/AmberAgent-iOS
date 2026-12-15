@@ -1,5 +1,13 @@
-"询问 ${applicationName}" = "${applicationName}에게 질문";
+"用 ${applicationName} 语音对话" = "${applicationName}와 음성 통화";
+"和 ${applicationName} 打电话" = "${applicationName}에게 전화하기";
+"启动 ${applicationName} 语音" = "${applicationName} 음성 시작";
+"问 ${applicationName}" = "${applicationName}에게 질문";
 "让 ${applicationName} 帮我" = "${applicationName}에게 도움 요청";
-"用 ${applicationName} 生成每日简报" = "${applicationName}로 일일 브리핑 생성";
+"发图片给 ${applicationName}" = "${applicationName}에게 이미지 보내기";
+"让 ${applicationName} 看这张图" = "${applicationName}에게 이 이미지 보여주기";
+"用 ${applicationName} 记待办" = "${applicationName}에 할 일 추가";
+"让 ${applicationName} 记一条待办" = "${applicationName}에 작업 기록";
+"查看 ${applicationName} ${page}" = "${applicationName} ${page} 보기";
+"打开 ${applicationName} ${page}" = "${applicationName} ${page} 열기";
+"用 ${applicationName} 生成今日简报" = "${applicationName}로 오늘의 브리핑 생성";
 "让 ${applicationName} 总结今天" = "${applicationName}에게 오늘 요약 요청";
-"运行 ${applicationName} 快捷消息" = "${applicationName}에서 저장 메시지 실행";

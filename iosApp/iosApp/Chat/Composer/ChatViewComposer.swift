@@ -941,7 +941,7 @@ extension ChatView {
             : composerState.localPendingReplyTo
     }
 
-    private func sendComposerMessage() {
+    func sendComposerMessage() {
         let committedText = composerInputController.committedText() ?? viewModel.inputText
         if committedText != viewModel.inputText {
             viewModel.inputText = committedText

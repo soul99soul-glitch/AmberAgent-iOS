@@ -518,26 +518,49 @@ enum IOSNotificationAgentToolExecutor {
     }
 }
 
+enum IOSAmberShortcutTarget: String, Codable, Equatable, Sendable {
+    case current
+    case local
+    case cloud
+}
+
+struct IOSShortcutPromptHandoff: Codable, Equatable, Sendable {
+    let prompt: String
+    let target: IOSAmberShortcutTarget
+    let imageFilePath: String?
+    let phoneAutomationID: String?
+
+    var imageFileURL: URL? {
+        guard let imageFilePath, !imageFilePath.isEmpty else { return nil }
+        return URL(fileURLWithPath: imageFilePath)
+    }
+}
+
 @MainActor
 final class IOSDeepLinkInbox {
     static let shared = IOSDeepLinkInbox(defaults: .standard)
+
+    nonisolated static let maximumShortcutImageBytes = 25 * 1024 * 1024
+    nonisolated private static let shortcutHandoffRetentionSeconds: TimeInterval = 3_600
 
     private var pending: [URL] = []
     private var durablePendingURLs: Set<String> = []
     private var handler: ((URL) -> Void)?
     private var voiceCallHandler: ((String) -> Void)?
     private var pendingVoiceCallID: String?
-    private var promptHandoffs: [String: String] = [:]
-    private var phoneAutomationHandoffs: [String: String] = [:]
+    private var promptHandoffs: [String: IOSShortcutPromptHandoff] = [:]
     private let defaults: UserDefaults
     private let persistenceEnabled: Bool
+    private let handoffDirectoryURL: URL
     private let pendingURLsKey = "app.amber.ios.deepLinkInbox.pendingURLs.v1"
 
     /// The no-argument initializer is intentionally isolated for tests and
     /// transient callers. Production uses `shared`; tests may inject a suite.
-    init(defaults: UserDefaults? = nil) {
+    init(defaults: UserDefaults? = nil, handoffDirectoryURL: URL? = nil) {
         self.defaults = defaults ?? UserDefaults()
         persistenceEnabled = defaults != nil
+        self.handoffDirectoryURL = handoffDirectoryURL
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("AmberShortcutHandoffs", isDirectory: true)
         let stored = persistenceEnabled ? (self.defaults.stringArray(forKey: pendingURLsKey) ?? []) : []
         let storedURLs = stored.compactMap { value -> URL? in
             guard let url = URL(string: value),
@@ -553,21 +576,98 @@ final class IOSDeepLinkInbox {
         durablePendingURLs = Set(pending.map(\.absoluteString))
     }
 
-    func preparePromptHandoff(_ prompt: String, phoneAutomationID: String? = nil) -> IOSAppDeepLink.Destination? {
+    func stageShortcutImageData(_ data: Data, fileExtension: String = "jpg") throws -> URL {
+        guard !data.isEmpty, data.count <= Self.maximumShortcutImageBytes else {
+            throw IOSAppIntentError.invalidImage
+        }
+        let cleanExtension = Self.sanitizedImageExtension(fileExtension)
+        let directory = handoffDirectoryURL
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        Self.pruneStaleHandoffFiles(in: directory)
+        let url = directory.appendingPathComponent("img-\(UUID().uuidString.lowercased()).\(cleanExtension)")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    func preparePromptHandoff(
+        _ prompt: String,
+        target: IOSAmberShortcutTarget = .current,
+        imageFileURL: URL? = nil,
+        phoneAutomationID: String? = nil
+    ) -> IOSAppDeepLink.Destination? {
         guard let prompt = IOSAppDeepLink.normalizedPrompt(prompt) else { return nil }
         let id = UUID().uuidString.lowercased()
-        promptHandoffs[id] = prompt
-        phoneAutomationHandoffs[id] = phoneAutomationID
+        let payload = IOSShortcutPromptHandoff(
+            prompt: prompt,
+            target: target,
+            imageFilePath: imageFileURL?.path,
+            phoneAutomationID: phoneAutomationID
+        )
+        promptHandoffs[id] = payload
+        persistHandoffPayload(payload, id: id)
         return .agentPrompt(handoffID: id)
     }
 
     func phoneAutomationID(forPromptHandoff id: String) -> String? {
-        phoneAutomationHandoffs[id.lowercased()]
+        let key = id.lowercased()
+        if let existing = promptHandoffs[key] {
+            return existing.phoneAutomationID
+        }
+        return loadPersistedHandoffPayload(id: key)?.phoneAutomationID
+    }
+
+    func consumePromptHandoffPayload(id: String) -> IOSShortcutPromptHandoff? {
+        let key = id.lowercased()
+        let memoryPayload = promptHandoffs.removeValue(forKey: key)
+        let diskPayload = loadPersistedHandoffPayload(id: key)
+        removePersistedHandoffPayload(id: key)
+        return memoryPayload ?? diskPayload
     }
 
     func consumePromptHandoff(id: String) -> String? {
-        phoneAutomationHandoffs.removeValue(forKey: id.lowercased())
-        return promptHandoffs.removeValue(forKey: id.lowercased())
+        consumePromptHandoffPayload(id: id)?.prompt
+    }
+
+    private func handoffPayloadURL(for id: String) -> URL {
+        handoffDirectoryURL.appendingPathComponent("handoff-\(id).json")
+    }
+
+    private func persistHandoffPayload(_ payload: IOSShortcutPromptHandoff, id: String) {
+        let directory = handoffDirectoryURL
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        Self.pruneStaleHandoffFiles(in: directory)
+        guard let data = try? JSONEncoder().encode(payload) else { return }
+        try? data.write(to: handoffPayloadURL(for: id), options: .atomic)
+    }
+
+    private func loadPersistedHandoffPayload(id: String) -> IOSShortcutPromptHandoff? {
+        let url = handoffPayloadURL(for: id)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(IOSShortcutPromptHandoff.self, from: data)
+    }
+
+    private func removePersistedHandoffPayload(id: String) {
+        try? FileManager.default.removeItem(at: handoffPayloadURL(for: id))
+    }
+
+    private static func sanitizedImageExtension(_ raw: String) -> String {
+        let filtered = raw.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        guard !filtered.isEmpty, filtered.count <= 8 else { return "jpg" }
+        return filtered
+    }
+
+    private static func pruneStaleHandoffFiles(in directory: URL, now: Date = Date()) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for file in files {
+            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if now.timeIntervalSince(modified) > shortcutHandoffRetentionSeconds {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
     }
 
     func submit(_ url: URL, persistUntilHandled: Bool = false) {

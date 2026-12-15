@@ -49,6 +49,8 @@ struct AppShell: View {
     @State private var pendingAppDeepLinkDestination: IOSAppDeepLink.Destination?
     @State private var pendingAppDeepLinkURL: URL?
     @State private var pendingVoiceCallInvitation: String?
+    @State private var pendingVoiceCallLaunch = false
+    @State private var pendingVoiceCallLaunchURL: URL?
     @State private var isOpeningPendingAppDeepLink = false
     @State private var didBootstrapConversations = false
     @State private var didRunStartupRecovery = false
@@ -743,6 +745,15 @@ struct AppShell: View {
                 }
             }
         }
+        .onChange(of: isReadyForPendingVoiceCallLaunch, initial: true) { _, ready in
+            guard ready else { return }
+            let sourceURL = pendingVoiceCallLaunchURL
+            pendingVoiceCallLaunch = false
+            pendingVoiceCallLaunchURL = nil
+            Task {
+                await launchShortcutVoiceCall(sourceURL: sourceURL)
+            }
+        }
         .onChange(of: conversationStore.conversationSwitchedRevision) { _, _ in
             VoiceCallSession.appSession.endIfConversationChanged(to: chatViewModel.currentConversationId?.toHexDashString())
         }
@@ -944,6 +955,7 @@ struct AppShell: View {
             didBootstrapConversations = true
         }
         sharedSettings.repairCurrentChatModelIfNeeded(settingsStore)
+        IOSAmberAppShortcuts.updateAppShortcutParameters()
         Task { @MainActor in
             await MacGatewayStore.shared.processAutoAcceptIncomingHandoffsIfNeeded()
             await MacGatewayStore.shared.macSlot?.processAutoAcceptIncomingHandoffsIfNeeded()
@@ -1194,6 +1206,9 @@ struct AppShell: View {
             pendingAgentActivityTarget = target
             pendingAgentActivityURL = url
             Task { await openPendingAgentActivityIfReady() }
+        case .voiceCall:
+            pendingVoiceCallLaunch = true
+            pendingVoiceCallLaunchURL = url
         default:
             pendingAppDeepLinkDestination = destination
             pendingAppDeepLinkURL = url
@@ -1205,8 +1220,149 @@ struct AppShell: View {
         didBootstrapConversations && scenePhase == .active ? pendingVoiceCallInvitation : nil
     }
 
+    private var isReadyForPendingVoiceCallLaunch: Bool {
+        Self.shouldStartShortcutVoiceCall(
+            pendingLaunch: pendingVoiceCallLaunch,
+            didBootstrapConversations: didBootstrapConversations,
+            isSceneActive: scenePhase == .active
+        )
+    }
+
+    enum ShortcutVoiceCallOutcome: Equatable {
+        case focusedExistingCall
+        case started
+        case unavailable
+    }
+
+    static func shouldStartShortcutVoiceCall(
+        pendingLaunch: Bool,
+        didBootstrapConversations: Bool,
+        isSceneActive: Bool
+    ) -> Bool {
+        pendingLaunch && didBootstrapConversations && isSceneActive
+    }
+
+    static func openAmberTab(_ tab: IOSAmberTabDestination, router: RouterPath) {
+        router.reset()
+        router.requestDuetTab(tab.duetTab)
+    }
+
+    /// Configures the composer target requested by a Shortcut.
+    /// Returns a user-facing error message when Cloud was explicitly requested without pairing.
+    static func applyShortcutTarget(
+        _ target: IOSAmberShortcutTarget,
+        gatewayStore: MacGatewayStore
+    ) -> String? {
+        switch target {
+        case .current:
+            return nil
+        case .local:
+            gatewayStore.setCloudMainDialogueSelected(false)
+            gatewayStore.composerExecutionTarget = .local
+            return nil
+        case .cloud:
+            gatewayStore.restorePairingIfNeeded()
+            guard gatewayStore.hasCloudConnection else {
+                return "尚未配对云端终端，请先在「设置 → 多终端」完成配对，或切回本机发送。"
+            }
+            gatewayStore.setCloudMainDialogueSelected(false)
+            gatewayStore.composerExecutionTarget = .cloud
+            return nil
+        }
+    }
+
+    @discardableResult
+    static func resolveShortcutVoiceCall(
+        router: RouterPath,
+        session: VoiceCallSession,
+        ensureMainConversation: @MainActor () async -> Bool,
+        startCall: @MainActor () async -> Void
+    ) async -> ShortcutVoiceCallOutcome {
+        openAmberTab(.chat, router: router)
+        if session.isActive {
+            session.presentationMode = .immersiveOrb
+            return .focusedExistingCall
+        }
+        guard await ensureMainConversation() else {
+            return .unavailable
+        }
+        if session.isActive {
+            session.presentationMode = .immersiveOrb
+            return .focusedExistingCall
+        }
+        await startCall()
+        return .started
+    }
+
     private func showVoiceCallInvitationError(_ message: String) {
         conversationStore.publishUserVisibleError(.init(title: "暂时无法接通语音", message: message, severity: .warning))
+    }
+
+    private func ensureMainPersonaConversationSelected(
+        commitIf: @escaping @MainActor () -> Bool = { true }
+    ) async -> Bool {
+        let botStore = SpecialistBotStore.shared
+        if let current = conversationStore.currentConversation,
+           !botStore.isSpecialistBotConversation(current.id.toHexDashString()) {
+            await chatViewModel.refreshCurrentConversationOrchestratedStatus()
+            if !chatViewModel.currentConversationIsOrchestratedChild {
+                return true
+            }
+        }
+        if let remembered = botStore.mainConversationId,
+           !botStore.isSpecialistBotConversation(remembered),
+           let uuid = IOSOrchestrationLaunchPolicy.parseKotlinUuid(remembered) {
+            if conversationStore.currentConversation?.id == uuid {
+                chatViewModel.reloadFromStore(reason: .conversationSwitch)
+                return true
+            }
+            if chatViewModel.prepareForConversationChange(to: uuid),
+               await conversationStore.selectConversationIfAvailable(id: uuid, commitIf: commitIf) {
+                chatViewModel.reloadFromStore(reason: .conversationSwitch)
+                return true
+            }
+        }
+        if let fallback = conversationStore.summaries.first(where: {
+            !botStore.isSpecialistBotConversation($0.id.toHexDashString())
+        }) {
+            if conversationStore.currentConversation?.id == fallback.id {
+                chatViewModel.reloadFromStore(reason: .conversationSwitch)
+                return true
+            }
+            if chatViewModel.prepareForConversationChange(to: fallback.id),
+               await conversationStore.selectConversationIfAvailable(id: fallback.id, commitIf: commitIf) {
+                chatViewModel.reloadFromStore(reason: .conversationSwitch)
+                return true
+            }
+        }
+        guard chatViewModel.prepareForConversationChange(to: nil) else { return false }
+        let created = await conversationStore.newConversation(commitIf: commitIf)
+        if created {
+            chatViewModel.reloadFromStore(reason: .conversationSwitch)
+        }
+        return created
+    }
+
+    private func launchShortcutVoiceCall(sourceURL: URL?) async {
+        let outcome = await Self.resolveShortcutVoiceCall(
+            router: rootRouter,
+            session: .appSession,
+            ensureMainConversation: { [self] in
+                await ensureMainPersonaConversationSelected()
+            },
+            startCall: { [self] in
+                await VoiceCallSession.appSession.startInChat(
+                    viewModel: chatViewModel,
+                    sharedSettings: sharedSettings
+                )
+            }
+        )
+        if outcome == .unavailable {
+            showVoiceCallInvitationError("当前主对话暂时无法打开，请稍后重试。")
+        }
+        if let sourceURL {
+            IOSDeepLinkInbox.shared.acknowledge(sourceURL)
+        }
     }
 
     private func startAgentVoiceCall(conversationID: String, acceptedInvitation: Bool = false) async -> String {
@@ -1338,6 +1494,13 @@ struct AppShell: View {
                   conversationStore.currentConversation?.id == summary.id else { return }
             Self.presentLocalTask(router: rootRouter, gatewayStore: .shared)
 
+        case .voiceCall:
+            pendingVoiceCallLaunch = true
+            pendingVoiceCallLaunchURL = sourceURL
+
+        case .tab(let tab):
+            Self.openAmberTab(tab, router: rootRouter)
+
         case .agentPrompt(let handoffID):
             if let actionID = IOSDeepLinkInbox.shared.phoneAutomationID(forPromptHandoff: handoffID) {
                 let title = sharedSettings.savedQuickActions().first { $0.id == actionID }?.title ?? "手机自动化"
@@ -1347,41 +1510,90 @@ struct AppShell: View {
                 ) else { return }
                 MacGatewayStore.shared.setCloudMainDialogueSelected(false)
                 rootRouter.phoneAutomationChatPresentationRevision &+= 1
+                guard pendingAppDeepLinkDestination == destination else { return }
+                guard let prompt = IOSDeepLinkInbox.shared.consumePromptHandoff(id: handoffID) else {
+                    conversationStore.publishUserVisibleError(IOSUserVisibleError(
+                        title: "无法运行快捷指令",
+                        message: "这次请求已失效，请从 Siri 或“快捷指令”重新运行。",
+                        severity: .warning
+                    ))
+                    pendingAppDeepLinkDestination = nil
+                    return
+                }
+                chatViewModel.reloadFromStore(reason: .conversationSwitch)
+                await chatViewModel.refreshCurrentConversationOrchestratedStatus()
+                guard pendingAppDeepLinkDestination == destination else { return }
+                if chatViewModel.currentConversationIsOrchestratedChild {
+                    guard await conversationStore.newConversation(
+                        commitIf: { pendingAppDeepLinkDestination == destination }
+                    ) else { return }
+                    guard pendingAppDeepLinkDestination == destination else { return }
+                    chatViewModel.reloadFromStore(reason: .conversationSwitch)
+                    await chatViewModel.refreshCurrentConversationOrchestratedStatus()
+                }
+                guard pendingAppDeepLinkDestination == destination else { return }
+                rootRouter.path = [.chat]
+                chatViewModel.inputText = prompt
+                if !chatViewModel.sendMessage() {
+                    let message = chatViewModel.composerSendBlockReason(for: prompt)?.userVisibleMessage
+                        ?? "请求已放入输入框，请检查当前状态后重试。"
+                    // An alert here races the root navigation transition. Keep the goal
+                    // and its error together in the chat composer's existing status area.
+                    chatViewModel.configurationError = message
+                }
             } else {
-                guard await chatViewModel.startNewConversation(
-                    commitIf: { pendingAppDeepLinkDestination == destination }
-                ) else { return }
-            }
-            guard pendingAppDeepLinkDestination == destination else { return }
-            guard let prompt = IOSDeepLinkInbox.shared.consumePromptHandoff(id: handoffID) else {
-                conversationStore.publishUserVisibleError(IOSUserVisibleError(
-                    title: "无法运行快捷指令",
-                    message: "这次请求已失效，请从 Siri 或“快捷指令”重新运行。",
-                    severity: .warning
-                ))
-                pendingAppDeepLinkDestination = nil
-                return
-            }
-            chatViewModel.reloadFromStore(reason: .conversationSwitch)
-            await chatViewModel.refreshCurrentConversationOrchestratedStatus()
-            guard pendingAppDeepLinkDestination == destination else { return }
-            if chatViewModel.currentConversationIsOrchestratedChild {
-                guard await conversationStore.newConversation(
+                guard let handoff = IOSDeepLinkInbox.shared.consumePromptHandoffPayload(id: handoffID) else {
+                    conversationStore.publishUserVisibleError(IOSUserVisibleError(
+                        title: "无法运行快捷指令",
+                        message: "这次请求已失效，请从 Siri 或“快捷指令”重新运行。",
+                        severity: .warning
+                    ))
+                    pendingAppDeepLinkDestination = nil
+                    return
+                }
+                defer {
+                    if let imageURL = handoff.imageFileURL {
+                        try? FileManager.default.removeItem(at: imageURL)
+                    }
+                }
+                guard await ensureMainPersonaConversationSelected(
                     commitIf: { pendingAppDeepLinkDestination == destination }
                 ) else { return }
                 guard pendingAppDeepLinkDestination == destination else { return }
-                chatViewModel.reloadFromStore(reason: .conversationSwitch)
-                await chatViewModel.refreshCurrentConversationOrchestratedStatus()
-            }
-            guard pendingAppDeepLinkDestination == destination else { return }
-            rootRouter.path = [.chat]
-            chatViewModel.inputText = prompt
-            if !chatViewModel.sendMessage() {
-                let message = chatViewModel.composerSendBlockReason(for: prompt)?.userVisibleMessage
-                    ?? "请求已放入输入框，请检查当前状态后重试。"
-                // An alert here races the root navigation transition. Keep the goal
-                // and its error together in the chat composer's existing status area.
-                chatViewModel.configurationError = message
+                Self.openAmberTab(.chat, router: rootRouter)
+
+                let gateway = MacGatewayStore.shared
+                let targetError = Self.applyShortcutTarget(handoff.target, gatewayStore: gateway)
+
+                var imageAttachmentError: String?
+                if let imageURL = handoff.imageFileURL {
+                    if let rawData = try? Data(contentsOf: imageURL),
+                       let encoded = await ChatImageEncoder.decodeAndEncodeOffMain(rawData) {
+                        guard pendingAppDeepLinkDestination == destination else { return }
+                        chatViewModel.addPendingImage(dataUrl: encoded.dataUrl, previewData: encoded.previewData)
+                    } else {
+                        imageAttachmentError = "图片读取失败，请重新选择后再发送。"
+                    }
+                }
+
+                chatViewModel.inputText = handoff.prompt
+                if let imageAttachmentError {
+                    chatViewModel.selectedFileContextError = imageAttachmentError
+                    break
+                }
+                if let targetError {
+                    chatViewModel.configurationError = targetError
+                    break
+                }
+
+                let isRemoteTarget = gateway.isCloudMainDialogueSelected
+                    || gateway.effectiveComposerTarget.endpointRole != nil
+                if !isRemoteTarget,
+                   let blockReason = chatViewModel.composerSendBlockReason(for: handoff.prompt) {
+                    chatViewModel.configurationError = blockReason.userVisibleMessage
+                    break
+                }
+                rootRouter.requestShortcutSubmission()
             }
 
         case .activeTask:

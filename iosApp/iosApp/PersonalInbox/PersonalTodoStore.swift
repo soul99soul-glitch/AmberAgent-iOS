@@ -156,7 +156,7 @@ final class PersonalTodoStore {
 
     static let directoryName = "personal_todos"
     static let fileName = "personal_todos.json"
-    static let maxTitleLength = 140
+    nonisolated static let maxTitleLength = 140
     static let maxNoteLength = 600
     static let maxSummaryLength = 240
     static let maxSourceLabelLength = 48

@@ -1,5 +1,20 @@
 import Foundation
 
+/// Top-level bottom bar destinations exposed to deep links and Shortcuts.
+enum IOSAmberTabDestination: String, CaseIterable, Equatable, Sendable {
+    case chat
+    case tasks
+    case notes
+
+    var duetTab: AmberDuetModeTab {
+        switch self {
+        case .chat: .chat
+        case .tasks: .tasks
+        case .notes: .hubs
+        }
+    }
+}
+
 /// Single parsing boundary for every app-owned URL. System surfaces may only
 /// hand the shell a typed destination produced here; no view parses URL text.
 enum IOSAppDeepLink {
@@ -8,6 +23,10 @@ enum IOSAppDeepLink {
         case latestConversation
         case conversation(id: String)
         case agentPrompt(handoffID: String)
+        /// One-tap voice call in the active main persona conversation (`amber://voice-call`).
+        case voiceCall
+        /// Switch directly to a top-level Duet tab (`amber://tab/<chat|tasks|notes>`).
+        case tab(IOSAmberTabDestination)
         case activeTask
         case healthSummary
         case weather
@@ -67,6 +86,11 @@ enum IOSAppDeepLink {
             guard queryItems.isEmpty,
                   isSafeIdentifier(parts[1], maxLength: 64) else { return nil }
             return .agentPrompt(handoffID: parts[1])
+        case ("voice-call", []) where queryItems.isEmpty:
+            return .voiceCall
+        case ("tab", let parts) where parts.count == 1 && queryItems.isEmpty:
+            guard let tab = IOSAmberTabDestination(rawValue: parts[0].lowercased()) else { return nil }
+            return .tab(tab)
         case ("task", ["active"]) where queryItems.isEmpty:
             return .activeTask
         case ("wake", []) where queryItems.isEmpty:
@@ -144,6 +168,11 @@ enum IOSAppDeepLink {
             guard isSafeIdentifier(handoffID, maxLength: 64) else { return nil }
             components.host = "agent"
             components.path = "/ask/\(handoffID)"
+        case .voiceCall:
+            components.host = "voice-call"
+        case .tab(let tab):
+            components.host = "tab"
+            components.path = "/\(tab.rawValue)"
         case .activeTask:
             components.host = "task"
             components.path = "/active"

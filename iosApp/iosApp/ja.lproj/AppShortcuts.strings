@@ -1,5 +1,13 @@
-"询问 ${applicationName}" = "${applicationName} に質問";
+"用 ${applicationName} 语音对话" = "${applicationName} と音声通話";
+"和 ${applicationName} 打电话" = "${applicationName} に電話する";
+"启动 ${applicationName} 语音" = "${applicationName} の音声を開始";
+"问 ${applicationName}" = "${applicationName} に質問";
 "让 ${applicationName} 帮我" = "${applicationName} に手伝ってもらう";
-"用 ${applicationName} 生成每日简报" = "${applicationName} でデイリーブリーフを作成";
+"发图片给 ${applicationName}" = "${applicationName} に画像を送る";
+"让 ${applicationName} 看这张图" = "${applicationName} にこの画像を見せる";
+"用 ${applicationName} 记待办" = "${applicationName} に ToDo を追加";
+"让 ${applicationName} 记一条待办" = "${applicationName} でタスクを記録";
+"查看 ${applicationName} ${page}" = "${applicationName} の ${page} を表示";
+"打开 ${applicationName} ${page}" = "${applicationName} の ${page} を開く";
+"用 ${applicationName} 生成今日简报" = "${applicationName} で今日のブリーフを作成";
 "让 ${applicationName} 总结今天" = "${applicationName} に今日をまとめてもらう";
-"运行 ${applicationName} 快捷消息" = "${applicationName} の保存メッセージを実行";

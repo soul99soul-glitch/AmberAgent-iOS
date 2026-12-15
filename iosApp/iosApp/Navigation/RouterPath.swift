@@ -10,6 +10,13 @@ final class RouterPath {
     var localTaskPresentationRevision = 0
     /// Bumped whenever the iOS Share Extension prefills the unified chat composer.
     var sharePrefillRevision = 0
+    /// Target Duet tab requested by a Shortcut or deep link, consumed once by `ChatView`.
+    private(set) var pendingDuetTab: AmberDuetModeTab?
+    var duetTabSelectionRevision = 0
+    /// Armed when a Shortcut prepares a message/image in the main timeline and expects `ChatView`
+    /// to submit it through the unified composer pipeline (local, vision fallback, or cloud).
+    private(set) var hasPendingShortcutSubmission = false
+    var shortcutSubmissionRevision = 0
     /// 宽屏（iPhone Duo 展开 / iPad）双栏时，会话侧栏是否显示。
     var showsSidebar = true
 
@@ -81,6 +88,27 @@ final class RouterPath {
 
     func reset() {
         path = []
+    }
+
+    func requestDuetTab(_ tab: AmberDuetModeTab) {
+        pendingDuetTab = tab
+        duetTabSelectionRevision &+= 1
+    }
+
+    func consumePendingDuetTab() -> AmberDuetModeTab? {
+        defer { pendingDuetTab = nil }
+        return pendingDuetTab
+    }
+
+    func requestShortcutSubmission() {
+        hasPendingShortcutSubmission = true
+        shortcutSubmissionRevision &+= 1
+    }
+
+    func consumePendingShortcutSubmission() -> Bool {
+        guard hasPendingShortcutSubmission else { return false }
+        hasPendingShortcutSubmission = false
+        return true
     }
 }
 

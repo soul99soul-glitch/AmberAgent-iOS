@@ -1,174 +1,258 @@
+import AppIntents
+import UniformTypeIdentifiers
 import XCTest
-@preconcurrency import Shared
 @testable import iosApp
 
 @MainActor
-final class IOSAutomationIntentTests: IOSConversationStoreTestCase {
-    func testReadingOtherConversationAnswerDoesNotChangeSelectedConversation() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = IOSConversationStore(baseDirectory: directory)
-        await store.bootstrap()
-        let firstID = try XCTUnwrap(store.currentConversation?.id)
-        await store.saveCurrent(messages: [
-            UIMessage.companion.user(prompt: "第一项工作"),
-            UIMessage.companion.assistant(prompt: "第一项结果"),
-        ])
-        _ = await store.newConversation()
-        let selectedID = try XCTUnwrap(store.currentConversation?.id)
-        await store.saveCurrent(messages: [
-            UIMessage.companion.user(prompt: "当前工作"),
-            UIMessage.companion.assistant(prompt: "当前结果"),
-        ])
-
-        let answer = try await IOSConversationAutomationResolver.latestAnswer(
-            conversationID: firstID.toHexDashString().uppercased(), store: store
-        )
-
-        XCTAssertEqual(answer, "第一项结果")
-        XCTAssertEqual(store.currentConversation?.id, selectedID)
-        XCTAssertEqual(store.currentMessages.last?.toText(), "当前结果")
+final class IOSAutomationIntentTests: XCTestCase {
+    func testAppShortcutsRegisterSixHighFrequencyShortcutsLedByVoiceCall() {
+        let shortcuts = IOSAmberAppShortcuts.appShortcuts
+        XCTAssertEqual(shortcuts.count, 6)
+        XCTAssertEqual(IOSStartVoiceCallIntent.supportedModes, [.foreground(.immediate)])
+        XCTAssertEqual(IOSAskAmberIntent.supportedModes, [.foreground(.immediate)])
+        XCTAssertEqual(IOSSendImageToAmberIntent.supportedModes, [.foreground(.immediate)])
+        XCTAssertEqual(IOSAddAmberTodoIntent.supportedModes, .background)
+        XCTAssertEqual(IOSOpenAmberTabIntent.supportedModes, [.foreground(.immediate)])
+        XCTAssertEqual(IOSDailyBriefIntent.supportedModes, [.foreground(.immediate)])
+        XCTAssertFalse(IOSDailyBriefIntent.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertLessThanOrEqual(IOSDailyBriefIntent.prompt.count, IOSAppDeepLink.maximumPromptLength)
     }
 
-    func testMissingExplicitConversationDoesNotFallBackToAnotherConversation() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = IOSConversationStore(baseDirectory: directory)
-        await store.bootstrap()
-        let selectedID = store.currentConversation?.id
-        await store.saveCurrent(messages: [UIMessage.companion.assistant(prompt: "不能串到这个结果")])
-
-        do {
-            _ = try await IOSConversationAutomationResolver.latestAnswer(conversationID: UUID().uuidString, store: store)
-            XCTFail("Missing conversation should fail")
-        } catch IOSAppIntentError.missingConversation {
-            XCTAssertEqual(store.currentConversation?.id, selectedID)
-        }
+    func testVoiceCallColdStartGateRequiresBootstrapAndActiveScene() {
+        XCTAssertFalse(AppShell.shouldStartShortcutVoiceCall(
+            pendingLaunch: false, didBootstrapConversations: true, isSceneActive: true
+        ))
+        XCTAssertFalse(AppShell.shouldStartShortcutVoiceCall(
+            pendingLaunch: true, didBootstrapConversations: false, isSceneActive: true
+        ))
+        XCTAssertFalse(AppShell.shouldStartShortcutVoiceCall(
+            pendingLaunch: true, didBootstrapConversations: true, isSceneActive: false
+        ))
+        XCTAssertTrue(AppShell.shouldStartShortcutVoiceCall(
+            pendingLaunch: true, didBootstrapConversations: true, isSceneActive: true
+        ))
     }
 
-    func testQueryingAnEmptyStoreDoesNotCreateAConversation() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = IOSConversationStore(baseDirectory: directory)
+    func testVoiceCallShortcutStartsCallWhenIdleAndFocusesExistingCallWithoutError() async {
+        let router = RouterPath()
+        router.path = [.settings]
+        let session = VoiceCallSession(postCallDigestEnabled: false)
+        var ensuredCount = 0
+        var startedCount = 0
 
-        do {
-            _ = try await IOSConversationAutomationResolver.conversation(id: nil, store: store)
-            XCTFail("No conversation should be created by a query")
-        } catch IOSAppIntentError.missingConversation {
-            XCTAssertNil(store.currentConversation)
-            XCTAssertTrue(store.summaries.isEmpty)
-        }
-    }
-
-    func testLatestAnswerSkipsUserMessagesAndAssistantToolOnlyMessages() {
-        let messages = [
-            UIMessage.companion.assistant(prompt: "可供下游使用的回答"),
-            UIMessage.companion.user(prompt: "之后的新问题"),
-            assistantToolMessage(),
-        ]
-        XCTAssertEqual(IOSConversationAutomationResolver.latestAnswer(in: messages), "可供下游使用的回答")
-        XCTAssertNil(IOSConversationAutomationResolver.latestAnswer(in: [
-            UIMessage.companion.user(prompt: "用户文字"), assistantToolMessage(),
-        ]))
-    }
-
-    func testEventPayloadValidationRejectsOversizeInputWithoutTruncatingIt() throws {
-        XCTAssertEqual(try IOSWakeIntentResolver.validatedEvent("  grok.completed\n"), "grok.completed")
-        XCTAssertThrowsError(try IOSWakeIntentResolver.validatedEvent(" \n"))
-        XCTAssertThrowsError(try IOSWakeIntentResolver.validatedEvent(String(repeating: "a", count: 201)))
-        XCTAssertNil(try IOSWakeIntentResolver.validatedEventContent(" \n"))
-        XCTAssertEqual(try IOSWakeIntentResolver.validatedEventContent(" result "), "result")
-        XCTAssertThrowsError(try IOSWakeIntentResolver.validatedEventContent(String(repeating: "a", count: 8_001)))
-        XCTAssertEqual(try IOSWakeIntentResolver.validatedTaskPrompt(String(repeating: "a", count: 3_000)).count, 3_000)
-        XCTAssertThrowsError(try IOSWakeIntentResolver.validatedTaskPrompt(String(repeating: "a", count: 8_001)))
-    }
-
-    func testTaskResultReadsOnlyTheSelectedCompletedExecution() throws {
-        let first = wakeTask(status: .completed, result: "第一项任务结果")
-        let selected = wakeTask(status: .completed, result: "  第二项任务结果\n")
-        XCTAssertNotEqual(first.id, selected.id)
-        XCTAssertEqual(try IOSWakeTaskResultResolver.result(task: selected), "  第二项任务结果\n")
-        XCTAssertThrowsError(try IOSWakeTaskResultResolver.result(task: nil))
-        XCTAssertThrowsError(try IOSWakeTaskResultResolver.result(task: wakeTask(status: .completed, result: nil)))
-        XCTAssertThrowsError(try IOSWakeTaskResultResolver.result(task: wakeTask(status: .completed, result: " \n")))
-    }
-
-    func testUnfinishedAndFailedTasksNeverReturnOldOrPartialResults() {
-        for status in [IOSWakeTask.Status.scheduled, .running, .failed, .cancelled, .interrupted] {
-            var task = wakeTask(status: status, result: "不能当作本次完成结果返回的旧文字")
-            task.lastMessage = "保留的真实状态说明"
-            XCTAssertThrowsError(try IOSWakeTaskResultResolver.result(task: task)) { error in
-                XCTAssertTrue(error.localizedDescription.contains("保留的真实状态说明"))
-                XCTAssertFalse(error.localizedDescription.contains("不能当作本次完成结果返回的旧文字"))
+        let idleOutcome = await AppShell.resolveShortcutVoiceCall(
+            router: router,
+            session: session,
+            ensureMainConversation: {
+                ensuredCount += 1
+                return true
+            },
+            startCall: {
+                startedCount += 1
             }
-        }
-    }
-
-    func testWaitingReturnsEveryTerminalStateWithoutPollingAgain() async throws {
-        for status in [IOSWakeTask.Status.completed, .failed, .cancelled, .interrupted] {
-            let expected = wakeTask(status: status, result: nil)
-            var reads = 0
-            let task = try await IOSWakeTaskResultResolver.wait(timeoutSeconds: 20) {
-                reads += 1
-                return expected
-            }
-            XCTAssertEqual(task, expected)
-            XCTAssertEqual(reads, 1)
-        }
-    }
-
-    func testWaitingReturnsTheNewStateForTheSameTask() async throws {
-        let running = wakeTask(status: .running, result: nil)
-        var completed = running
-        completed.status = .completed
-        completed.resultText = "本次任务结果"
-        var reads = 0
-        let task = try await IOSWakeTaskResultResolver.wait(timeoutSeconds: 2) {
-            reads += 1
-            return reads == 1 ? running : completed
-        }
-        XCTAssertEqual(task.id, running.id)
-        XCTAssertEqual(task.status, .completed)
-        XCTAssertEqual(try IOSWakeTaskResultResolver.result(task: task), "本次任务结果")
-    }
-
-    func testWaitingTimeoutReturnsPendingStateAndCancellationStopsWaiting() async throws {
-        let pending = wakeTask(status: .scheduled, result: nil)
-        let timedOut = try await IOSWakeTaskResultResolver.wait(timeoutSeconds: 1) { pending }
-        XCTAssertEqual(timedOut, pending)
-        let wait = Task {
-            try await IOSWakeTaskResultResolver.wait(timeoutSeconds: 25) { pending }
-        }
-        wait.cancel()
-        do {
-            _ = try await wait.value
-            XCTFail("Cancelled shortcut must stop waiting")
-        } catch is CancellationError {}
-    }
-
-    func testWaitingRejectsInvalidBoundsAndMissingTask() async {
-        for seconds in [0, 26] {
-            do {
-                _ = try await IOSWakeTaskResultResolver.wait(timeoutSeconds: seconds) { nil }
-                XCTFail("Out-of-range wait should fail")
-            } catch IOSWakeTaskResultError.invalidTimeout {} catch { XCTFail("Unexpected error: \(error)") }
-        }
-        do {
-            _ = try await IOSWakeTaskResultResolver.wait(timeoutSeconds: 1) { nil }
-            XCTFail("Missing task should fail")
-        } catch IOSWakeTaskResultError.missingTask {} catch { XCTFail("Unexpected error: \(error)") }
-    }
-
-    private func wakeTask(status: IOSWakeTask.Status, result: String?) -> IOSWakeTask {
-        var task = IOSWakeTask(
-            id: UUID().uuidString, requestID: UUID().uuidString,
-            conversationID: UUID().uuidString, sourceRunID: "shortcut-test",
-            origin: IOSWakeOrigin(userMessageID: "user-test", userText: "整理本次资料"),
-            title: "本次任务", prompt: "整理已授权的资料并交付结果。", createdAt: Date(),
-            fireAt: nil, event: nil, requiresForeground: false
         )
-        task.status = status
-        task.resultText = result
-        return task
+        XCTAssertEqual(idleOutcome, .started)
+        XCTAssertEqual(ensuredCount, 1)
+        XCTAssertEqual(startedCount, 1)
+        XCTAssertTrue(router.isShowingChat)
+        XCTAssertEqual(router.consumePendingDuetTab(), .chat)
+
+        // When a call is already active, pressing the shortcut focuses the immersive surface
+        // without restarting or throwing an error.
+        router.path = [.settings]
+        session.phase = .listening
+        session.presentationMode = .inlineTalkBar
+        let activeOutcome = await AppShell.resolveShortcutVoiceCall(
+            router: router,
+            session: session,
+            ensureMainConversation: {
+                XCTFail("Must not switch conversation when already in an active voice call")
+                return false
+            },
+            startCall: {
+                XCTFail("Must not restart an active voice call")
+            }
+        )
+        XCTAssertEqual(activeOutcome, .focusedExistingCall)
+        XCTAssertEqual(session.presentationMode, .immersiveOrb)
+        XCTAssertTrue(router.isShowingChat)
+        XCTAssertEqual(router.consumePendingDuetTab(), .chat)
+    }
+
+    func testVoiceCallShortcutReportsUnavailableWhenMainConversationCannotBePrepared() async {
+        let router = RouterPath()
+        let session = VoiceCallSession(postCallDigestEnabled: false)
+        var started = false
+
+        let outcome = await AppShell.resolveShortcutVoiceCall(
+            router: router,
+            session: session,
+            ensureMainConversation: { false },
+            startCall: { started = true }
+        )
+        XCTAssertEqual(outcome, .unavailable)
+        XCTAssertFalse(started)
+    }
+
+    func testAskTargetAppliesLocalCloudAndUnpairedCloudErrorWithoutSilentFallback() {
+        let suite = "shortcut-target-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let gateway = MacGatewayStore(defaults: defaults)
+        gateway.composerExecutionTarget = .local
+
+        // Unpaired cloud returns a clear error instead of silently falling back.
+        let unpairedError = AppShell.applyShortcutTarget(.cloud, gatewayStore: gateway)
+        XCTAssertNotNil(unpairedError)
+        XCTAssertEqual(gateway.composerExecutionTarget, .local)
+
+        // Paired cloud switches the unified composer target to cloud.
+        let connection = MacGatewayConnection(
+            gatewayId: "cloud-shortcut-gw",
+            name: "Amber Cloud",
+            addrs: ["127.0.0.1"],
+            port: 8443,
+            fingerprint: "fp-shortcut",
+            deviceId: "ios-shortcut-test",
+            role: .cloud
+        )
+        let client = MacGatewayClient(
+            addrs: connection.addrs,
+            port: connection.port,
+            fingerprint: connection.fingerprint,
+            token: "tok"
+        )
+        gateway.configureForTesting(role: .cloud, connection: connection, client: client)
+        defer { gateway.stopCloudDialoguePolling() }
+        gateway.setCloudMainDialogueSelected(true)
+
+        XCTAssertNil(AppShell.applyShortcutTarget(.cloud, gatewayStore: gateway))
+        XCTAssertFalse(gateway.isCloudMainDialogueSelected)
+        XCTAssertEqual(gateway.composerExecutionTarget, .cloud)
+
+        // .current preserves the existing selection.
+        XCTAssertNil(AppShell.applyShortcutTarget(.current, gatewayStore: gateway))
+        XCTAssertEqual(gateway.composerExecutionTarget, .cloud)
+
+        // .local switches cleanly back to local.
+        XCTAssertNil(AppShell.applyShortcutTarget(.local, gatewayStore: gateway))
+        XCTAssertFalse(gateway.isCloudMainDialogueSelected)
+        XCTAssertEqual(gateway.composerExecutionTarget, .local)
+    }
+
+    func testSendImageShortcutStagesImageAndUsesDefaultPromptWhenBlank() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("shortcut-img-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let inbox = IOSDeepLinkInbox(handoffDirectoryURL: dir)
+        var submittedURLs: [URL] = []
+        inbox.installHandler { submittedURLs.append($0) }
+
+        let sampleData = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        let file = IntentFile(data: sampleData, filename: "screenshot.png", type: .png)
+        try IOSSendImageToAmberIntent.enqueue(image: file, prompt: "  \n ", inbox: inbox)
+
+        let url = try XCTUnwrap(submittedURLs.first)
+        guard case .agentPrompt(let handoffID) = IOSAppDeepLink.parse(url) else {
+            return XCTFail("Expected agentPrompt destination")
+        }
+
+        // Verify disk-backed handoff survives a fresh inbox instance (cold-start handoff).
+        let freshInbox = IOSDeepLinkInbox(handoffDirectoryURL: dir)
+        let payload = try XCTUnwrap(freshInbox.consumePromptHandoffPayload(id: handoffID))
+        XCTAssertEqual(payload.prompt, IOSSendImageToAmberIntent.defaultPrompt)
+        XCTAssertEqual(payload.target, .current)
+        let stagedURL = try XCTUnwrap(payload.imageFileURL)
+        XCTAssertEqual(stagedURL.pathExtension, "png")
+        XCTAssertEqual(try Data(contentsOf: stagedURL), sampleData)
+        // Single-use: consuming a second time returns nil.
+        XCTAssertNil(freshInbox.consumePromptHandoffPayload(id: handoffID))
+    }
+
+    func testSendImageShortcutRejectsEmptyImageAndOversizePrompt() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("shortcut-img-bad-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let inbox = IOSDeepLinkInbox(handoffDirectoryURL: dir)
+
+        let emptyFile = IntentFile(data: Data(), filename: "empty.jpg", type: .jpeg)
+        XCTAssertThrowsError(try IOSSendImageToAmberIntent.enqueue(image: emptyFile, prompt: "看看这个", inbox: inbox)) { error in
+            XCTAssertEqual(error as? IOSAppIntentError, .invalidImage)
+        }
+
+        let validFile = IntentFile(data: Data([0x01, 0x02]), filename: "ok.jpg", type: .jpeg)
+        let longPrompt = String(repeating: "a", count: IOSAppDeepLink.maximumPromptLength + 1)
+        XCTAssertThrowsError(try IOSSendImageToAmberIntent.enqueue(image: validFile, prompt: longPrompt, inbox: inbox)) { error in
+            XCTAssertEqual(error as? IOSAppIntentError, .promptTooLong)
+        }
+    }
+
+    func testAddTodoShortcutPersistsToPersonalTodoStoreWithOptionalDueDate() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("shortcut-todo-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("personal_todos.json")
+        let store = PersonalTodoStore(storageFileURL: fileURL)
+
+        let due = Date(timeIntervalSince1970: 1_800_000_000)
+        let confirmationWithDue = try IOSAmberTodoIntentService.addTodo(
+            title: "  给产品文档\n补截图  ",
+            dueDate: due,
+            store: store
+        )
+        XCTAssertTrue(confirmationWithDue.contains("给产品文档 补截图"))
+
+        let confirmationNoDue = try IOSAmberTodoIntentService.addTodo(
+            title: "买咖啡豆",
+            dueDate: nil,
+            store: store
+        )
+        XCTAssertTrue(confirmationNoDue.contains("买咖啡豆"))
+
+        // Reload from disk to confirm atomic persistence for background intent execution.
+        let reloaded = PersonalTodoStore(storageFileURL: fileURL)
+        XCTAssertEqual(reloaded.list().count, 2)
+        let timed = try XCTUnwrap(reloaded.list().first { $0.title == "给产品文档 补截图" })
+        XCTAssertEqual(timed.kind, .todo)
+        XCTAssertFalse(timed.completed)
+        XCTAssertEqual(timed.dueAtMs, 1_800_000_000_000)
+        XCTAssertEqual(timed.sourceLabel, String(localized: "快捷指令", table: "AppIntents"))
+
+        let untimed = try XCTUnwrap(reloaded.list().first { $0.title == "买咖啡豆" })
+        XCTAssertNil(untimed.dueAtMs)
+
+        XCTAssertThrowsError(try IOSAmberTodoIntentService.addTodo(title: " \n ", dueDate: nil, store: store)) { error in
+            XCTAssertEqual(error as? IOSAppIntentError, .emptyTodoTitle)
+        }
+        let tooLong = String(repeating: "待", count: PersonalTodoStore.maxTitleLength + 1)
+        XCTAssertThrowsError(try IOSAmberTodoIntentService.addTodo(title: tooLong, dueDate: nil, store: store)) { error in
+            XCTAssertEqual(error as? IOSAppIntentError, .todoTitleTooLong)
+        }
+    }
+
+    func testOpenAmberTabResetsNavigationAndSelectsTargetDuetTab() {
+        let router = RouterPath()
+        router.path = [.settings, .appleIntegrations]
+
+        AppShell.openAmberTab(.tasks, router: router)
+        XCTAssertTrue(router.path.isEmpty)
+        XCTAssertEqual(router.consumePendingDuetTab(), .tasks)
+        XCTAssertNil(router.consumePendingDuetTab())
+
+        AppShell.openAmberTab(.notes, router: router)
+        XCTAssertEqual(router.consumePendingDuetTab(), .hubs)
+
+        AppShell.openAmberTab(.chat, router: router)
+        XCTAssertEqual(router.consumePendingDuetTab(), .chat)
+    }
+
+    func testPromptValidationTrimsAndEnforcesLengthLimit() throws {
+        XCTAssertEqual(try IOSAppIntentError.validatedPrompt("  帮我总结一下  "), "帮我总结一下")
+        XCTAssertThrowsError(try IOSAppIntentError.validatedPrompt(" \n ")) { error in
+            XCTAssertEqual(error as? IOSAppIntentError, .emptyPrompt)
+        }
+        let tooLong = String(repeating: "x", count: IOSAppDeepLink.maximumPromptLength + 1)
+        XCTAssertThrowsError(try IOSAppIntentError.validatedPrompt(tooLong)) { error in
+            XCTAssertEqual(error as? IOSAppIntentError, .promptTooLong)
+        }
     }
 }

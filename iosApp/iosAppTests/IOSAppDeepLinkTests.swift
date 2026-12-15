@@ -13,6 +13,10 @@ struct IOSAppDeepLinkTests {
         #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://task/active")), expectedScheme: scheme) == .activeTask)
         #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://settings/weather")), expectedScheme: scheme) == .weather)
         #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://agent/ask/handoff-123")), expectedScheme: scheme) == .agentPrompt(handoffID: "handoff-123"))
+        #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://voice-call")), expectedScheme: scheme) == .voiceCall)
+        #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://tab/chat")), expectedScheme: scheme) == .tab(.chat))
+        #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://tab/tasks")), expectedScheme: scheme) == .tab(.tasks))
+        #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://tab/notes")), expectedScheme: scheme) == .tab(.notes))
         #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://proactive/wt_signal-01")), expectedScheme: scheme) == .proactiveSignal(id: "wt_signal-01"))
     }
 
@@ -23,6 +27,10 @@ struct IOSAppDeepLinkTests {
         #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://unknown/path")), expectedScheme: scheme) == nil)
         #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://agent/ask?prompt=hello")), expectedScheme: scheme) == nil)
         #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://agent/ask/handoff-123?extra=1")), expectedScheme: scheme) == nil)
+        #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://voice-call?auto=1")), expectedScheme: scheme) == nil)
+        #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://voice-call/extra")), expectedScheme: scheme) == nil)
+        #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://tab/unknown")), expectedScheme: scheme) == nil)
+        #expect(IOSAppDeepLink.parse(try #require(URL(string: "amber-test://tab/tasks?from=evil")), expectedScheme: scheme) == nil)
         #expect(IOSAppDeepLink.url(for: .agentPrompt(handoffID: "unsafe/id"), scheme: scheme) == nil)
     }
 
@@ -59,8 +67,9 @@ struct IOSAppDeepLinkTests {
     @Test func generatedURLsRoundTrip() throws {
         let destinations: [IOSAppDeepLink.Destination] = [
             .newConversation, .latestConversation, .conversation(id: "ABC_123"),
-            .agentPrompt(handoffID: "handoff-123"), .activeTask,
-            .healthSummary, .weather, .appleIntegrations,
+            .agentPrompt(handoffID: "handoff-123"), .voiceCall,
+            .tab(.chat), .tab(.tasks), .tab(.notes),
+            .activeTask, .healthSummary, .weather, .appleIntegrations,
             .proactiveSignal(id: "wt_demo-01")
         ]
         for destination in destinations {

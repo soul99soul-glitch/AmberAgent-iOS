@@ -1,5 +1,13 @@
-"询问 ${applicationName}" = "Ask ${applicationName}";
+"用 ${applicationName} 语音对话" = "Start voice call with ${applicationName}";
+"和 ${applicationName} 打电话" = "Call ${applicationName}";
+"启动 ${applicationName} 语音" = "Talk to ${applicationName}";
+"问 ${applicationName}" = "Ask ${applicationName}";
 "让 ${applicationName} 帮我" = "Get help from ${applicationName}";
-"用 ${applicationName} 生成每日简报" = "Create a daily brief with ${applicationName}";
+"发图片给 ${applicationName}" = "Send image to ${applicationName}";
+"让 ${applicationName} 看这张图" = "Ask ${applicationName} about this image";
+"用 ${applicationName} 记待办" = "Add to-do in ${applicationName}";
+"让 ${applicationName} 记一条待办" = "Save a task to ${applicationName}";
+"查看 ${applicationName} ${page}" = "View ${applicationName} ${page}";
+"打开 ${applicationName} ${page}" = "Open ${applicationName} ${page}";
+"用 ${applicationName} 生成今日简报" = "Create a daily brief with ${applicationName}";
 "让 ${applicationName} 总结今天" = "Have ${applicationName} summarize today";
-"运行 ${applicationName} 快捷消息" = "Run a saved message in ${applicationName}";

@@ -116,9 +116,6 @@ final class IOSSharedQuickActionsTests: XCTestCase {
         let legacy = try XCTUnwrap(reloaded.savedQuickActions().first { $0.id == action.id })
         XCTAssertEqual(legacy.title, String(localized: "未命名快捷消息", table: "AppIntents"))
         XCTAssertEqual(try reloaded.resolvedQuickActionPrompt(id: action.id, input: nil), "旧任务内容")
-        let entity = IOSSavedActionEntity(id: legacy.id, title: legacy.title)
-        XCTAssertEqual(entity.id, action.id)
-        XCTAssertEqual(entity.title, legacy.title)
         assertQuickActionError(.emptyTitle) { try reloaded.saveQuickAction(id: action.id, title: "", prompt: "编辑内容") }
     }
 
@@ -208,97 +205,6 @@ final class IOSSharedQuickActionsTests: XCTestCase {
         XCTAssertThrowsError(try operation(), file: file, line: line) {
             XCTAssertEqual($0 as? IOSSharedQuickActionError, expected, file: file, line: line)
         }
-    }
-}
-
-@MainActor
-final class IOSSavedActionIntentResolverTests: XCTestCase {
-    func testPlainTaskDoesNotRequestInput() async throws {
-        let fixture = try QuickActionFixture()
-        defer { fixture.cleanUp() }
-        let action = try fixture.store.saveQuickAction(title: "简报", prompt: "生成简报")
-        let result = try await IOSSavedActionIntentResolver.resolve(id: action.id, input: nil, settingsStore: { fixture.store }) {
-            XCTFail("Plain tasks must not ask for input")
-            return ""
-        }
-        XCTAssertEqual(result, action.prompt)
-    }
-
-    func testSuppliedInputDoesNotRequestAnotherValue() async throws {
-        let fixture = try QuickActionFixture()
-        defer { fixture.cleanUp() }
-        let action = try fixture.store.saveQuickAction(title: "翻译", prompt: "翻译 {input}")
-        let result = try await IOSSavedActionIntentResolver.resolve(id: action.id, input: "hello", settingsStore: { fixture.store }) {
-            XCTFail("Supplied input must not be requested again")
-            return ""
-        }
-        XCTAssertEqual(result, "翻译 hello")
-    }
-
-    func testMissingTemplateInputRequestsOnceAndReadsEditedTaskAfterAnswer() async throws {
-        let fixture = try QuickActionFixture()
-        defer { fixture.cleanUp() }
-        let action = try fixture.store.saveQuickAction(title: "翻译", prompt: "翻译 {input}")
-        var requests = 0
-        var reads = 0
-        let result = try await IOSSavedActionIntentResolver.resolve(id: action.id, input: nil, settingsStore: {
-            reads += 1
-            return fixture.reload()
-        }) {
-            requests += 1
-            try fixture.store.saveQuickAction(id: action.id, title: "总结", prompt: "总结 {輸入}")
-            return "hello"
-        }
-        XCTAssertEqual(requests, 1)
-        XCTAssertEqual(reads, 2)
-        XCTAssertEqual(result, "总结 hello")
-        XCTAssertEqual(fixture.reload().savedQuickActions().last?.prompt, "总结 {輸入}")
-    }
-
-    func testDeletedWhileRequestingInputFailsInsteadOfRunningOldEntity() async throws {
-        let fixture = try QuickActionFixture()
-        defer { fixture.cleanUp() }
-        let action = try fixture.store.saveQuickAction(title: "翻译", prompt: "翻译 {input}")
-        do {
-            _ = try await IOSSavedActionIntentResolver.resolve(id: action.id, input: nil, settingsStore: { fixture.reload() }) {
-                try fixture.store.deleteQuickAction(id: action.id)
-                return "hello"
-            }
-            XCTFail("Deleted task must not execute")
-        } catch {
-            XCTAssertEqual(error as? IOSSharedQuickActionError, .missingAction)
-        }
-    }
-
-    func testStaleIDDoesNotRequestInput() async throws {
-        let fixture = try QuickActionFixture()
-        defer { fixture.cleanUp() }
-        do {
-            _ = try await IOSSavedActionIntentResolver.resolve(id: UUID().uuidString, input: nil, settingsStore: { fixture.store }) {
-                XCTFail("Missing tasks must fail before asking for input")
-                return "hello"
-            }
-            XCTFail("Missing task must not execute")
-        } catch {
-            XCTAssertEqual(error as? IOSSharedQuickActionError, .missingAction)
-        }
-    }
-
-    func testEmptyAnswerFailsWithoutLoopingOrHandingOffPlaceholder() async throws {
-        let fixture = try QuickActionFixture()
-        defer { fixture.cleanUp() }
-        let action = try fixture.store.saveQuickAction(title: "翻译", prompt: "翻译 {input}")
-        var requests = 0
-        do {
-            _ = try await IOSSavedActionIntentResolver.resolve(id: action.id, input: nil, settingsStore: { fixture.store }) {
-                requests += 1
-                return " \n"
-            }
-            XCTFail("Empty answer must not execute")
-        } catch {
-            XCTAssertEqual(error as? IOSSharedQuickActionError, .missingInput)
-        }
-        XCTAssertEqual(requests, 1)
     }
 }
 

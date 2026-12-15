@@ -736,6 +736,19 @@ struct ChatView: View {
                 : macGatewayL("已预填来自系统分享的内容")
             composerState.isInputFocused = true
         }
+        .onChange(of: router.duetTabSelectionRevision, initial: true) { _, _ in
+            guard let targetTab = router.consumePendingDuetTab() else { return }
+            if targetTab != .chat {
+                dismissKeyboard()
+                composerState.isAttachExpanded = false
+            }
+            composerState.activeDuetTab = targetTab
+        }
+        .onChange(of: router.shortcutSubmissionRevision, initial: true) { _, _ in
+            guard router.consumePendingShortcutSubmission() else { return }
+            composerState.activeDuetTab = .chat
+            sendComposerMessage()
+        }
         .onChange(of: conversationStore.conversationSwitchedRevision) { _, _ in
             handleConversationSwitch()
         }

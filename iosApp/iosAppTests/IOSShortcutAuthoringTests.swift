@@ -5,36 +5,42 @@ import XCTest
 final class IOSShortcutAuthoringTests: XCTestCase {
     func testRegistryUsesRealAmberIntentTypeNamesAndParameterNames() {
         let types: [Any.Type] = [
-            IOSAskAmberIntent.self, IOSDailyBriefIntent.self, IOSNewConversationIntent.self,
-            IOSResumeLatestConversationIntent.self, IOSOpenActiveTaskIntent.self,
-            IOSContinueConversationIntent.self, IOSRunSavedActionIntent.self,
-            IOSRunDueWakeTasksIntent.self, IOSSignalWakeEventIntent.self, IOSOpenAndRunDueWakeTasksIntent.self,
-            IOSScheduleWakeTaskIntent.self, IOSScheduleEventWakeTaskIntent.self, IOSListWakeTasksIntent.self,
-            IOSCancelWakeTaskIntent.self, IOSRunWakeTaskIntent.self, IOSReadLatestAnswerIntent.self,
-            IOSWaitForWakeTaskIntent.self, IOSReadWakeTaskResultIntent.self,
-            IOSSendConversationMessageIntent.self, IOSRunSavedActionInBackgroundIntent.self,
+            IOSStartVoiceCallIntent.self,
+            IOSAskAmberIntent.self,
+            IOSSendImageToAmberIntent.self,
+            IOSAddAmberTodoIntent.self,
+            IOSOpenAmberTabIntent.self,
+            IOSDailyBriefIntent.self,
         ]
         XCTAssertEqual(Set(IOSShortcutAuthoringRegistry.actions.map(\.id)), Set(types.map { String(describing: $0) }))
-        let schedule = IOSShortcutAuthoringRegistry.actions.first { $0.id == "IOSScheduleWakeTaskIntent" }
-        XCTAssertEqual(schedule?.parameters.filter(\.required).map(\.name), ["taskTitle", "prompt", "date"])
-        XCTAssertEqual(schedule?.parameters.map(\.name), ["taskTitle", "prompt", "date", "conversation", "requiresForeground"])
-        let event = IOSShortcutAuthoringRegistry.actions.first { $0.id == "IOSSignalWakeEventIntent" }
-        XCTAssertEqual(event?.parameters.map(\.name), ["event", "content"])
-        // These key paths also fail compilation if an intent parameter is renamed.
-        _ = \IOSSignalWakeEventIntent.event
-        _ = \IOSSignalWakeEventIntent.content
-        _ = \IOSScheduleWakeTaskIntent.taskTitle
-        _ = \IOSScheduleWakeTaskIntent.prompt
-        _ = \IOSScheduleWakeTaskIntent.date
-        _ = \IOSScheduleWakeTaskIntent.conversation
-        _ = \IOSScheduleWakeTaskIntent.requiresForeground
-        _ = \IOSWaitForWakeTaskIntent.task
-        _ = \IOSWaitForWakeTaskIntent.timeoutSeconds
-        _ = \IOSReadWakeTaskResultIntent.task
+
+        let ask = IOSShortcutAuthoringRegistry.actions.first { $0.id == "IOSAskAmberIntent" }
+        XCTAssertEqual(ask?.parameters.filter(\.required).map(\.name), ["question"])
+        XCTAssertEqual(ask?.parameters.map(\.name), ["question", "target"])
+
+        let sendImage = IOSShortcutAuthoringRegistry.actions.first { $0.id == "IOSSendImageToAmberIntent" }
+        XCTAssertEqual(sendImage?.parameters.filter(\.required).map(\.name), ["image"])
+        XCTAssertEqual(sendImage?.parameters.map(\.name), ["image", "prompt"])
+
+        let todo = IOSShortcutAuthoringRegistry.actions.first { $0.id == "IOSAddAmberTodoIntent" }
+        XCTAssertEqual(todo?.parameters.filter(\.required).map(\.name), ["title"])
+        XCTAssertEqual(todo?.parameters.map(\.name), ["title", "dueDate"])
+
+        let openTab = IOSShortcutAuthoringRegistry.actions.first { $0.id == "IOSOpenAmberTabIntent" }
+        XCTAssertEqual(openTab?.parameters.map(\.name), ["page"])
+
+        // These key paths fail compilation if any intent parameter is renamed.
+        _ = \IOSAskAmberIntent.question
+        _ = \IOSAskAmberIntent.target
+        _ = \IOSSendImageToAmberIntent.image
+        _ = \IOSSendImageToAmberIntent.prompt
+        _ = \IOSAddAmberTodoIntent.title
+        _ = \IOSAddAmberTodoIntent.dueDate
+        _ = \IOSOpenAmberTabIntent.page
     }
 
     func testComposeDoesNotClaimThatTheShortcutWasInstalledOrVerified() async throws {
-        let result = try await compose(actions: [["action": "IOSRunDueWakeTasksIntent", "parameters": [:]]])
+        let result = try await compose(actions: [["action": "IOSStartVoiceCallIntent", "parameters": [:]]])
         XCTAssertEqual(result["ok"] as? Bool, true)
         XCTAssertEqual(result["status"] as? String, "plan_ready")
         XCTAssertEqual(result["installed"] as? Bool, false)
@@ -49,54 +55,68 @@ final class IOSShortcutAuthoringTests: XCTestCase {
     }
 
     func testMissingRequiredAndUnknownParametersAreRejected() async throws {
-        let missing = try await compose(actions: [["action": "IOSSignalWakeEventIntent", "parameters": [:]]])
+        let missing = try await compose(actions: [["action": "IOSAddAmberTodoIntent", "parameters": [:]]])
         XCTAssertEqual(missing["ok"] as? Bool, false)
-        XCTAssertTrue((missing["reason"] as? String)?.contains("event") == true)
+        XCTAssertTrue((missing["reason"] as? String)?.contains("title") == true)
+
         let unknown = try await compose(actions: [[
-            "action": "IOSRunDueWakeTasksIntent", "parameters": ["runEverything": true],
+            "action": "IOSStartVoiceCallIntent", "parameters": ["autoSpeak": true],
         ]])
         XCTAssertEqual(unknown["ok"] as? Bool, false)
-        XCTAssertTrue((unknown["reason"] as? String)?.contains("runEverything") == true)
+        XCTAssertTrue((unknown["reason"] as? String)?.contains("autoSpeak") == true)
     }
 
     func testUnknownActionsAndTopLevelKeysAreRejected() async throws {
-        let unknown = try await compose(actions: [["action": "InstallShortcutWithoutConfirmation", "parameters": [:]]])
+        let unknown = try await compose(actions: [["action": "IOSRunDueWakeTasksIntent", "parameters": [:]]])
         XCTAssertEqual(unknown["ok"] as? Bool, false)
         XCTAssertNotNil(unknown["supported_actions"])
+
         let root = try await execute([
-            "title": "任务", "goal": "测试", "install": true,
-            "actions": [["action": "IOSRunDueWakeTasksIntent", "parameters": [:]]],
+            "title": "语音对话", "goal": "测试", "install": true,
+            "actions": [["action": "IOSStartVoiceCallIntent", "parameters": [:]]],
         ])
         XCTAssertEqual(root["ok"] as? Bool, false)
         XCTAssertTrue((root["reason"] as? String)?.contains("install") == true)
     }
 
-    func testDatesBooleansAndShortcutVariableBindingsAreValidated() async throws {
-        let base: [String: Any] = ["taskTitle": "检查回复", "prompt": "检查已授权的回复", "date": "2026-10-19T16:00:00+08:00"]
-        var invalid = base
-        invalid["requiresForeground"] = "true"
-        let invalidResult = try await compose(actions: [["action": "IOSScheduleWakeTaskIntent", "parameters": invalid]])
-        XCTAssertEqual(invalidResult["ok"] as? Bool, false)
-        var variables = base
-        variables["date"] = "{{下次检查时间}}"
-        variables["requiresForeground"] = "{{是否需要界面}}"
-        variables["conversation"] = "{{目标对话}}"
-        let result = try await compose(actions: [["action": "IOSScheduleWakeTaskIntent", "parameters": variables]])
-        XCTAssertEqual(result["ok"] as? Bool, true)
-        let workflow = try XCTUnwrap(result["workflow"] as? [String: Any])
+    func testDatesChoicesFilesAndShortcutVariableBindingsAreValidated() async throws {
+        let invalidChoice = try await compose(actions: [[
+            "action": "IOSOpenAmberTabIntent", "parameters": ["page": "settings"],
+        ]])
+        XCTAssertEqual(invalidChoice["ok"] as? Bool, false)
+
+        let validChoice = try await compose(actions: [[
+            "action": "IOSOpenAmberTabIntent", "parameters": ["page": "tasks"],
+        ]])
+        XCTAssertEqual(validChoice["ok"] as? Bool, true)
+
+        let validTodo = try await compose(actions: [[
+            "action": "IOSAddAmberTodoIntent",
+            "parameters": ["title": "提交周报", "dueDate": "2026-12-16T18:00:00+08:00"],
+        ]])
+        XCTAssertEqual(validTodo["ok"] as? Bool, true)
+
+        let malformedDate = try await compose(actions: [[
+            "action": "IOSAddAmberTodoIntent",
+            "parameters": ["title": "提交周报", "dueDate": "tomorrow"],
+        ]])
+        XCTAssertEqual(malformedDate["ok"] as? Bool, false)
+
+        let screenshotWorkflow = try await compose(actions: [[
+            "action": "IOSSendImageToAmberIntent",
+            "parameters": ["image": "{{截屏}}", "prompt": "帮我提取里面的要点"],
+        ]])
+        XCTAssertEqual(screenshotWorkflow["ok"] as? Bool, true)
+        let workflow = try XCTUnwrap(screenshotWorkflow["workflow"] as? [String: Any])
         let actions = try XCTUnwrap(workflow["actions"] as? [[String: Any]])
         let parameters = try XCTUnwrap(actions.first?["parameters"] as? [String: Any])
-        XCTAssertEqual(parameters["date"] as? String, "{{下次检查时间}}")
-        XCTAssertTrue((result["variable_binding"] as? String)?.contains("不能把占位符文本直接填进最终动作") == true)
-        var malformedDate = base
-        malformedDate["date"] = "tomorrow"
-        let malformedResult = try await compose(actions: [["action": "IOSScheduleWakeTaskIntent", "parameters": malformedDate]])
-        XCTAssertEqual(malformedResult["ok"] as? Bool, false)
+        XCTAssertEqual(parameters["image"] as? String, "{{截屏}}")
+        XCTAssertTrue((screenshotWorkflow["variable_binding"] as? String)?.contains("不能把占位符文本直接填进最终动作") == true)
     }
 
     func testURLsRoundTripUnicodeAndQueryCharactersWithoutImportPayload() async throws {
-        let title = "Amber：检查 & 回复？#1/原稿 + 修订"
-        let result = try await compose(title: title, actions: [["action": "IOSReadLatestAnswerIntent", "parameters": [:]]])
+        let title = "Amber：截屏 & 提问？#1/语音 + 待办"
+        let result = try await compose(title: title, actions: [["action": "IOSDailyBriefIntent", "parameters": [:]]])
         let urls = try XCTUnwrap(result["urls"] as? [String: String])
         XCTAssertEqual(urls["create"], "shortcuts://create-shortcut")
         for key in ["open", "run"] {
@@ -108,27 +128,12 @@ final class IOSShortcutAuthoringTests: XCTestCase {
     }
 
     func testAutomationRequiresConfigurationAndAnActualTriggerReceipt() async throws {
-        let result = try await compose(actions: [["action": "IOSRunDueWakeTasksIntent", "parameters": [:]]], trigger: "每天上午 9 点")
+        let result = try await compose(actions: [["action": "IOSDailyBriefIntent", "parameters": [:]]], trigger: "每天上午 8 点")
         let steps = try XCTUnwrap(result["phone_ui_steps"] as? [[String: String]])
         XCTAssertTrue(steps.contains { $0["instruction"]?.contains("个人自动化界面") == true })
         let acceptance = try XCTUnwrap(result["acceptance"] as? [String])
         XCTAssertTrue(acceptance.contains { $0.contains("只手动运行快捷指令不能证明自动化触发成功") })
         XCTAssertEqual(result["verified"] as? Bool, false)
-    }
-
-    func testWaitActionIntegerBoundsRejectBooleansFractionsAndLongWaits() async throws {
-        for timeout: Any in [true, 0, 26, 1.5, "20"] {
-            let result = try await compose(actions: [[
-                "action": "IOSWaitForWakeTaskIntent", "parameters": ["task": "{{刚安排的任务}}", "timeoutSeconds": timeout],
-            ]])
-            XCTAssertEqual(result["ok"] as? Bool, false)
-        }
-        for timeout: Any in [1, 25, "{{等待秒数}}"] {
-            let result = try await compose(actions: [[
-                "action": "IOSWaitForWakeTaskIntent", "parameters": ["task": "{{刚安排的任务}}", "timeoutSeconds": timeout],
-            ]])
-            XCTAssertEqual(result["ok"] as? Bool, true)
-        }
     }
 
     func testCatalogIsLocalAndNeedsNoApproval() throws {
@@ -138,7 +143,7 @@ final class IOSShortcutAuthoringTests: XCTestCase {
         XCTAssertFalse(declaration.mandatoryApproval)
     }
 
-    private func compose(title: String = "Amber 自动化", actions: [[String: Any]], trigger: String? = nil) async throws -> [String: Any] {
+    private func compose(title: String = "Amber 快捷指令", actions: [[String: Any]], trigger: String? = nil) async throws -> [String: Any] {
         var input: [String: Any] = ["title": title, "goal": "完成已授权的工作", "actions": actions]
         if let trigger { input["trigger"] = trigger }
         return try await execute(input)

@@ -1,5 +1,13 @@
-"询问 ${applicationName}" = "询问 ${applicationName}";
+"用 ${applicationName} 语音对话" = "用 ${applicationName} 语音对话";
+"和 ${applicationName} 打电话" = "和 ${applicationName} 打电话";
+"启动 ${applicationName} 语音" = "启动 ${applicationName} 语音";
+"问 ${applicationName}" = "问 ${applicationName}";
 "让 ${applicationName} 帮我" = "让 ${applicationName} 帮我";
-"用 ${applicationName} 生成每日简报" = "用 ${applicationName} 生成每日简报";
+"发图片给 ${applicationName}" = "发图片给 ${applicationName}";
+"让 ${applicationName} 看这张图" = "让 ${applicationName} 看这张图";
+"用 ${applicationName} 记待办" = "用 ${applicationName} 记待办";
+"让 ${applicationName} 记一条待办" = "让 ${applicationName} 记一条待办";
+"查看 ${applicationName} ${page}" = "查看 ${applicationName} ${page}";
+"打开 ${applicationName} ${page}" = "打开 ${applicationName} ${page}";
+"用 ${applicationName} 生成今日简报" = "用 ${applicationName} 生成今日简报";
 "让 ${applicationName} 总结今天" = "让 ${applicationName} 总结今天";
-"运行 ${applicationName} 快捷消息" = "运行 ${applicationName} 快捷消息";
