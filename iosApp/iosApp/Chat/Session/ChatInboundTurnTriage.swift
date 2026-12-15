@@ -43,6 +43,32 @@ struct ChatInboundTurnTriage {
             .contains(where: normalized.hasPrefix) ? .independent : nil
     }
 
+    /// Distinguishes explicit stop / topic-switch / urgent abort interjections (which should
+    /// interrupt in-flight streaming or mark remaining tool plans stale immediately) from
+    /// supplemental constraints (which should be injected safely at the post-tool model round boundary).
+    static func requiresImmediateInterrupt(text: String, attachments: Bool = false) -> Bool {
+        let normalized = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！?？"))
+            .lowercased()
+        guard !normalized.isEmpty else { return false }
+        if !attachments {
+            let exactStops: Set<String> = [
+                "停", "停止", "停一下", "暂停", "暂停一下", "先停一下", "取消", "取消当前任务",
+                "全部停下", "全部停止", "停止所有任务", "暂停所有任务", "算了", "不用了",
+                "别做了", "不用做了", "不用查了", "stop", "stop all", "pause", "cancel", "abort",
+                "never mind", "nevermind", "forget it",
+            ]
+            if exactStops.contains(normalized) { return true }
+        }
+        let immediateInterruptPrefixes = [
+            "停下", "先停", "别查了", "别做了", "不用查了", "不用做了", "算了，", "算了,", "算了 ",
+            "换个话题", "换个问题", "换题", "另开一个任务", "重新开始", "先别",
+            "stop ", "cancel ", "abort ", "never mind", "nevermind", "switch topic", "new topic", "start over",
+        ]
+        return immediateInterruptPrefixes.contains(where: normalized.hasPrefix)
+    }
+
     var fallback: Decision {
         let status = !attachments && ["怎么了", "卡住了吗", "怎么这么久", "进度", "现在到哪了", "现在进展到哪一步了",
             "进展如何", "现在怎么样了", "做到哪了", "status", "progress", "what's happening", "are you stuck"].contains(normalized)

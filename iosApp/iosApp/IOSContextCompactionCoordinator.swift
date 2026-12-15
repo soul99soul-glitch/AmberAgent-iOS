@@ -210,27 +210,8 @@ final class IOSContextCompactionCoordinator {
         }
         var overheadEstimate = overhead(for: historyMessages)
 
-        let edited: (messages: [UIMessage], removedToolResults: Int)
-        if policy.enabled {
-            let keepRecentMessages = max(policy.keepRecentTurns * 2, 4)
-            edited = Self.editPreparedContext(
-                messages: uploadMessages,
-                keepRecentMessages: keepRecentMessages,
-                retainedToolCallIds: IOSJevToolRetentionService.shared.retainedToolCallIds(
-                    messages: uploadMessages,
-                    conversationId: conversationId?.toHexDashString(),
-                    keepRecentMessages: keepRecentMessages
-                )
-            )
-        } else {
-            edited = (uploadMessages, 0)
-        }
-        let removedToolResults = edited.removedToolResults
-
-        // Request-only system instructions retain their identity and budget, but are not durable history.
-        let editedMessages = edited.messages.filter { $0.role != MessageRole.system }
         guard policy.enabled, let conversationId else {
-            return systemMessages + Self.limitContext(editedMessages, size: contextMessageSize)
+            return systemMessages + Self.limitContext(historyMessages, size: contextMessageSize)
         }
 
         let conversationKey = String(describing: conversationId)
@@ -238,13 +219,36 @@ final class IOSContextCompactionCoordinator {
         let resolvedModelWindow = ChatContextSnapshot.resolvedContextWindowTokens(
             modelWindow: Self.intValue(params.model.contextWindowTokens), modelId: params.model.modelId
         )
+        let contextWindow = Self.estimateContextWindow(resolvedModelWindow)
+        let forceBudget = max(Int(Double(contextWindow) * policy.forceRatio), 1)
+        let softTotalBudget = max(forceBudget, 4_000)
+
+        // Check occupancy against the unedited prefix first: never pre-clear historical
+        // tool outputs below forceRatio (0.85), preserving Prompt Cache prefix stability.
         let plan = Self.planCompaction(
-            messages: editedMessages,
+            messages: historyMessages,
             activeCompacts: compacts,
             policy: policy,
             modelContextWindowTokens: resolvedModelWindow,
             extraTokenEstimate: overheadEstimate
         )
+        let uneditedPreparedMessages = Self.prepareMessagesWithCompacts(
+            messages: historyMessages,
+            activeCompacts: compacts,
+            policy: policy,
+            contextMessageSize: contextMessageSize,
+            removedToolResults: 0
+        )
+        let uneditedOverhead = overhead(for: uneditedPreparedMessages)
+        let uneditedEstimate = Self.estimateTokens(uneditedPreparedMessages) + uneditedOverhead
+        if !plan.shouldCompact && uneditedEstimate <= forceBudget {
+            try Self.assertFitsRequest(
+                messages: uneditedPreparedMessages,
+                overheadTokens: uneditedOverhead,
+                forceBudget: forceBudget
+            )
+            return systemMessages + uneditedPreparedMessages
+        }
 
         // A failed summary never blocks the send: the local budget fit below still
         // trims (with a visible notice) and `assertFitsRequest` stays the hard gate.
@@ -307,6 +311,20 @@ final class IOSContextCompactionCoordinator {
             compacts = store.load(conversationId: conversationKey)
         }
 
+        // Threshold reached: fold older uncovered tool outputs only as part of concentrated compaction.
+        let keepRecentMessages = max(policy.keepRecentTurns * 2, 4)
+        let edited = Self.editPreparedContext(
+            messages: uploadMessages,
+            keepRecentMessages: keepRecentMessages,
+            retainedToolCallIds: IOSJevToolRetentionService.shared.retainedToolCallIds(
+                messages: uploadMessages,
+                conversationId: conversationId.toHexDashString(),
+                keepRecentMessages: keepRecentMessages
+            )
+        )
+        let removedToolResults = edited.removedToolResults
+        let editedMessages = edited.messages.filter { $0.role != MessageRole.system }
+
         var preparedMessages = Self.prepareMessagesWithCompacts(
             messages: editedMessages,
             activeCompacts: compacts,
@@ -314,9 +332,6 @@ final class IOSContextCompactionCoordinator {
             contextMessageSize: contextMessageSize,
             removedToolResults: removedToolResults
         )
-        let contextWindow = Self.estimateContextWindow(resolvedModelWindow)
-        let forceBudget = max(Int(Double(contextWindow) * policy.forceRatio), 1)
-        let softTotalBudget = max(forceBudget, 4_000)
         // Compaction folds covered prompt transitions into a checkpoint. Recompute
         // their cost instead of reserving the now-removed history indefinitely.
         overheadEstimate = overhead(for: preparedMessages)

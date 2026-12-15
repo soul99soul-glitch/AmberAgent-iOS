@@ -6,11 +6,28 @@ import Foundation
 public final class IOSLiveInterjectionSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var generation = 0
+    private var toolInterruptGeneration = 0
     private var cancelProvider: (@Sendable () -> Void)?
     var revision: Int { lock.withLock { generation } }
+    var toolInterruptRevision: Int { lock.withLock { toolInterruptGeneration } }
     @TaskLocal static var toolPlanIsStale: (@Sendable () -> Bool)?
 
+    /// Explicit stop / topic-switch / urgent redirect: interrupts both in-flight
+    /// model streaming AND marks remaining calls in an active tool batch stale.
     func signal() {
+        let cancel = lock.withLock {
+            generation &+= 1
+            toolInterruptGeneration &+= 1
+            let current = cancelProvider
+            cancelProvider = nil
+            return current
+        }
+        cancel?()
+    }
+
+    /// Gentle supplemental constraint: wakes an active model stream without
+    /// aborting or marking an in-flight tool batch stale.
+    func signalModelBoundaryOnly() {
         let cancel = lock.withLock {
             generation &+= 1
             let current = cancelProvider
@@ -89,6 +106,7 @@ public final class IOSLiveInterjectionSignal: @unchecked Sendable {
 public final class IOSAgentToolEngine: @unchecked Sendable {
 
     public struct Configuration: Sendable {
+        public static let defaultMaxSteps = 128
         public let maxSteps: Int
         /// When true, tools returning `.needsApproval` pause the loop and
         /// surface `pendingApproval`. When false, an approval request is
@@ -100,8 +118,8 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         public let resumesWorker: Bool
         let includesCurrentTimeContext: Bool
 
-        public init(maxSteps: Int = 8, honorApprovalPause: Bool = true, fastFirstReasoning: Bool = false,
-                    routerReasoningName: String? = "OFF", workerReasoningName: String? = nil,
+        public init(maxSteps: Int = Configuration.defaultMaxSteps, honorApprovalPause: Bool = true, fastFirstReasoning: Bool = false,
+                    routerReasoningName: String? = nil, workerReasoningName: String? = nil,
                     resumesWorker: Bool = false, includesCurrentTimeContext: Bool = false) {
             self.maxSteps = maxSteps
             self.honorApprovalPause = honorApprovalPause
@@ -197,19 +215,6 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         #endif
     }
 
-    private static func workerReasoning(named name: String?, fallback: ReasoningLevel) -> ReasoningLevel {
-        switch name?.lowercased() {
-        case "high": return .high
-        case "xhigh": return .xhigh
-        case "medium": return .medium
-        case "auto": return .auto_
-        case "low": return .low
-        case "off": return .off
-        case "max": return .max
-        default: return fallback
-        }
-    }
-
     /// B2 前台内核投影:按节拍推送在途 assistant 的累加器快照。快照只在
     /// hook 非 nil(前台 kernel run)时生成——后台/子代理/小说流保持零快照
     /// 开销;48ms 与 CGC 的 streamSnapshotFlushDelayNanos 同一发布节拍,
@@ -285,6 +290,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         mailboxDrain: (@Sendable () async -> IOSMailboxDrainResult)? = nil,
         drainSteer: (@Sendable () async -> [UIMessage])? = nil,
         interjections: IOSLiveInterjectionSignal? = nil,
+        consumeEmittedImmediateAck: (@MainActor @Sendable () async -> String?)? = nil,
         prepareRequestMessages: (@Sendable ([UIMessage]) async throws -> [UIMessage])? = nil,
         sortPendingToolCalls: (@Sendable ([UIMessagePart.Tool]) -> [UIMessagePart.Tool])? = nil,
         preemptToolBatch: (@Sendable ([UIMessagePart.Tool]) async -> String?)? = nil,
@@ -311,6 +317,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
             mailboxDrain: mailboxDrain,
             drainSteer: drainSteer,
             interjections: interjections,
+            consumeEmittedImmediateAck: consumeEmittedImmediateAck,
             prepareRequestMessages: prepareRequestMessages,
             sortPendingToolCalls: sortPendingToolCalls,
             preemptToolBatch: preemptToolBatch,
@@ -389,6 +396,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         mailboxDrain: (@Sendable () async -> IOSMailboxDrainResult)?,
         drainSteer: (@Sendable () async -> [UIMessage])?,
         interjections: IOSLiveInterjectionSignal?,
+        consumeEmittedImmediateAck: (@MainActor @Sendable () async -> String?)?,
         prepareRequestMessages: (@Sendable ([UIMessage]) async throws -> [UIMessage])?,
         sortPendingToolCalls: (@Sendable ([UIMessagePart.Tool]) -> [UIMessagePart.Tool])?,
         preemptToolBatch: (@Sendable ([UIMessagePart.Tool]) async -> String?)?,
@@ -408,8 +416,6 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         var working = messages
         var effectiveParams = params
         var steps = 0
-        var pendingContinuationInstruction: String? = nil
-        var didAutoContinueOpeningPromise = false
         // I-5: one guard per `run()` invocation, never carried across runs.
         // The engine instance itself is long-lived/reused (SubAgent, chat
         // background handoff), so this must be a local — a guard stored on
@@ -429,7 +435,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         // real waste and a correctness hazard. Pre-execution does not consume
         // the `steps` budget: it is finishing work the prior (foreground) run
         // already started, not a fresh reasoning round.
-        let entryRevision = interjections?.revision ?? 0
+        let entryToolInterruptRevision = interjections?.toolInterruptRevision ?? 0
         let hasPendingTools = interjections != nil && working.contains { message in
             message.role == .assistant && message.getTools().contains { $0.output.isEmpty }
         }
@@ -438,7 +444,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         let preExistingResult = await batchExecutor.executePreExistingPendingTools(
             in: working,
             loopGuard: &loopGuard,
-            planIsStale: interjections.map { signal in { @Sendable in hadPendingInput || signal.revision != entryRevision } },
+            planIsStale: interjections.map { signal in { @Sendable in hadPendingInput || signal.toolInterruptRevision != entryToolInterruptRevision } },
             onToolExecutionStarted: onToolExecutionStarted,
             onPartialMessagesUpdated: onToolBatchProgress
         )
@@ -500,6 +506,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
 
         while steps < configuration.maxSteps {
             let revision = interjections?.revision ?? 0
+            let toolInterruptRevision = interjections?.toolInterruptRevision ?? 0
             if interjections != nil, let drainSteer {
                 let updates = await drainSteer()
                 if !updates.isEmpty {
@@ -508,7 +515,6 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 }
             }
             let priorCitationIDs = interjections == nil ? nil : citationTracker?.citationIds
-            let isRouterRound = configuration.fastFirstReasoning && steps == 0 && !configuration.resumesWorker
             let chunk: MessageChunk
             let cancelledBeforeProvider: Bool
             var transcriptRequest: PromptTranscriptRequest?
@@ -528,15 +534,6 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 )
             }
             do {
-                // P0-2 hook: request-only transform before every provider round.
-                // `working` stays the canonical transcript (tool outputs appended
-                // in place below); whatever the hook injects/compacts is what the
-                // model actually sees this round. Default (nil) = identity.
-                // B1: 钩子可抛(如上下文压缩失败)——落入下方通用 catch,与本轮
-                // provider 失败同路径收口(CG-C prepareAndStartStreaming 压缩失败
-                // → presentStreamError 的引擎侧等价)。
-                // Add guidance before the existing upload budget/compaction hook, so
-                // its fixed overhead is included without changing canonical messages.
                 #if os(iOS)
                 let plannedMessages = IOSPhoneAutomationRequestPolicy.requestMessages(
                     working,
@@ -548,22 +545,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 #endif
                 var requestMessages = try await prepareRequestMessages?(plannedMessages) ?? plannedMessages
                 requestMessages = requestMessagesWithCurrentTime(requestMessages)
-                let normalParams = await phoneRequestParams(effectiveParams, providerSetting: providerSetting)
-                let phoneCappedReasoning = normalParams !== effectiveParams
-                let requestParams: TextGenerationParams
-                if configuration.fastFirstReasoning && params.reasoningLevel != .off {
-                    if steps == 0 && !configuration.resumesWorker {
-                        let level = Self.workerReasoning(named: configuration.routerReasoningName, fallback: normalParams.reasoningLevel)
-                        requestParams = normalParams.replacingReasoningLevel(level)
-                    } else if phoneCappedReasoning {
-                        requestParams = normalParams
-                    } else {
-                        let level = Self.workerReasoning(named: configuration.workerReasoningName, fallback: normalParams.reasoningLevel)
-                        requestParams = normalParams.replacingReasoningLevel(level)
-                    }
-                } else {
-                    requestParams = normalParams
-                }
+                let requestParams = await phoneRequestParams(effectiveParams, providerSetting: providerSetting)
                 let preparedRequest = try await providerStep.prepareStepRequest(
                     providerSetting: providerSetting,
                     params: requestParams
@@ -580,11 +562,6 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                     )
                     requestMessages = prepared.messages
                     transcriptRequest = prepared
-                }
-                if let instruction = pendingContinuationInstruction {
-                    // Request-only steering: never append this synthetic message to working/history.
-                    requestMessages.append(UIMessage.companion.user(prompt: instruction))
-                    pendingContinuationInstruction = nil
                 }
                 requestMessages = Self.ensuringToolCallReasoningForThinkingRequest(
                     in: requestMessages,
@@ -608,26 +585,11 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                         )
                     }
                 }
-                let textCallback: (@Sendable (String) -> Void)?
-                let snapshotCallback: (@Sendable (UIMessage) -> Void)?
-                if configuration.fastFirstReasoning {
-                    if let onAssistantText {
-                        textCallback = { text in onAssistantText(IOSAssistantContinuationMarker.filteredText(text, final: false)) }
-                    } else { textCallback = nil }
-                    if let onAssistantMessageSnapshot {
-                        snapshotCallback = { message in
-                            onAssistantMessageSnapshot(IOSAssistantContinuationMarker.filteredMessage(message, final: false))
-                        }
-                    } else { snapshotCallback = nil }
-                } else {
-                    textCallback = onAssistantText
-                    snapshotCallback = onAssistantMessageSnapshot
-                }
                 let stream: @Sendable () async throws -> MessageChunk = { [providerStep, requestMessages] in
                     try await providerStep.streamStep(
                         request: preparedRequest, messages: requestMessages, citationTracker: citationTracker,
-                        onAssistantStage: onAssistantStage, onAssistantText: textCallback,
-                        onAssistantReasoning: onAssistantReasoning, onAssistantMessageSnapshot: snapshotCallback
+                        onAssistantStage: onAssistantStage, onAssistantText: onAssistantText,
+                        onAssistantReasoning: onAssistantReasoning, onAssistantMessageSnapshot: onAssistantMessageSnapshot
                     )
                 }
                 if let interjections {
@@ -650,8 +612,6 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                     || (failure.underlying as? URLError)?.code == .cancelled
                     || Task.isCancelled
                 if let assistant = failure.assistant {
-                    let assistant = configuration.fastFirstReasoning
-                        ? IOSAssistantContinuationMarker.filteredMessage(assistant, final: false) : assistant
                     let recorded = transcriptRequest.map {
                         PromptTranscript.shared.recordResponse(message: assistant, request: $0)
                     } ?? assistant
@@ -679,11 +639,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 return providerFailureResult(error, providerSetting: providerSetting, working: working, steps: steps, onMessagesUpdated: onMessagesUpdated)
             }
 
-            let originalAssistantMessage = assistantMessage(from: chunk)
-            let requestsContinuation = isRouterRound && IOSAssistantContinuationMarker.contains(in: originalAssistantMessage)
-            let rawAssistantMessage = configuration.fastFirstReasoning
-                ? originalAssistantMessage.map { IOSAssistantContinuationMarker.filteredMessage($0, final: true) }
-                : originalAssistantMessage
+            let rawAssistantMessage = assistantMessage(from: chunk)
             if Self.reachedOutputLimit(chunk) {
                 let recorded = rawAssistantMessage.map { message in
                     transcriptRequest.map { PromptTranscript.shared.recordResponse(message: message, request: $0) } ?? message
@@ -735,12 +691,25 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                     PromptTranscript.shared.recordResponse(message: retained, request: $0)
                 } ?? retained
             }
-            if let assistantMessage {
+            let emittedImmediateAck: String? = (steps == 0 && !configuration.resumesWorker)
+                ? await consumeEmittedImmediateAck?()
+                : nil
+            let assistantMessageWithAck: UIMessage?
+            if let ack = emittedImmediateAck?.trimmingCharacters(in: .whitespacesAndNewlines), !ack.isEmpty {
+                if let assistantMessage {
+                    assistantMessageWithAck = Self.mergingImmediateAck(ack, into: assistantMessage)
+                } else {
+                    assistantMessageWithAck = UIMessage.companion.assistant(prompt: ack)
+                }
+            } else {
+                assistantMessageWithAck = assistantMessage
+            }
+            if let assistantMessageWithAck {
                 // 入列前先脱敏：含明文密码/私钥的 tool 调用不能经
                 // onMessagesUpdated → ChatViewModel.messages，也不能经
                 // onAssistantTurnCompleted → 续跑快照落盘。执行用的原始参数
                 // 只留在 assistantMessage 的内存副本里（下面 pendingTools 取它）。
-                working.append(IOSSecretArgumentRedaction.redactingSecrets(in: assistantMessage))
+                working.append(IOSSecretArgumentRedaction.redactingSecrets(in: assistantMessageWithAck))
                 onMessagesUpdated?(working)
             }
 
@@ -753,38 +722,11 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 )
             }
 
-            if isRouterRound {
-                let stages = IOSAssistantContinuationMarker.stages(in: originalAssistantMessage)
-                if !stages.isEmpty { await onAssistantProgressPlan?(stages) }
-            }
-
             // Only fresh pending tools remain in the retained assistant turn.
             // Completed echoes are removed without discarding concurrent text
             // or a different tool call emitted by the same provider response.
             let pendingTools = batchExecutor.pendingToolCalls(in: assistantMessage)
             if pendingTools.isEmpty {
-                if requestsContinuation, steps + 1 < configuration.maxSteps,
-                   let assistantMessage,
-                   assistantMessage.parts.contains(where: { part in
-                       guard let text = part as? UIMessagePart.Text else { return false }
-                       return !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                   }) {
-                    steps += 1
-                    pendingContinuationInstruction = Self.explicitContinuationInstruction
-                    continue
-                }
-                if isRouterRound,
-                   !requestsContinuation,
-                   !didAutoContinueOpeningPromise,
-                   emittedTools.isEmpty,
-                   steps + 1 < configuration.maxSteps,
-                   let assistantMessage,
-                   Self.isUnfulfilledOpeningPromise(assistantMessage) {
-                    didAutoContinueOpeningPromise = true
-                    steps += 1
-                    pendingContinuationInstruction = Self.openingPromiseContinuationInstruction
-                    continue
-                }
                 let hasAssistantContent = assistantMessage?.parts.contains { part in
                     if let text = part as? UIMessagePart.Text {
                         return !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -860,7 +802,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 isUserInitiated: false,
                 loopGuard: &loopGuard,
                 resolveUnexposedToolCall: resolveUnexposedToolCall,
-                planIsStale: interjections.map { signal in { @Sendable in signal.revision != revision } },
+                planIsStale: interjections.map { signal in { @Sendable in signal.toolInterruptRevision != toolInterruptRevision } },
                 onToolExecutionStarted: onToolExecutionStarted,
                 baseMessages: working,
                 onPartialMessagesUpdated: onToolBatchProgress
@@ -1332,82 +1274,34 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
 
     // MARK: - Internals
 
-    private static let explicitContinuationInstruction =
-        "[本轮续答指令] 请接上文的快速回应，直接展开完整、深入的详细解答，不要重复开场白。"
-
-    static let openingPromiseContinuationInstruction =
-        "[本轮续推指令] 你刚才只给出了开场承诺，尚未调用工具或给出完整实质内容。请立即直接调用所需工具执行，或直接给出完整清晰的解答；不要重复开场白，不要再只给一句预告就结束。"
-
-    private static let openingPromiseMaxLength = 160
-    private static let listLineRegex = try! NSRegularExpression(
-        pattern: #"^(?:[-*•]|\d+[.、)）])\s*"#
-    )
-    private static let userAdviceOnlyRegex = try! NSRegularExpression(
-        pattern: #"(?:你可以先|建议你先|建议先|请先|你需要先|不妨先|记得先|最好先|你先把|你先去|你先查|你先看|你先试|您先|您可以先|\byou can first\b|\bplease first\b|\byou should first\b)"#,
-        options: [.caseInsensitive]
-    )
-    private static let agentSelfCommitmentRegex = try! NSRegularExpression(
-        pattern: #"(?:(?:我|俺|咱|咱们|本座|老哥|这边)(?:先|马上|立刻|这就|现在就)|(?:马上|立刻|这就|现在就)(?:帮|给|替|为|去)|(?:\blet me\b|\bi(?:'ll| will|'m going to| am going to)\b))"#,
-        options: [.caseInsensitive]
-    )
-    private static let sequentialPromiseRegex = try! NSRegularExpression(
-        pattern: #"先(?:把|去|查|看|搜|找|核|测|试|读|刷|拉|连|点|开|改|写|算|理|捋|梳|说清楚|讲清楚|说明白|确认|检查|排查|处理|整理|分析|帮|给|替|为)[^。！？\n]{0,45}(?:再|接着|然后|随后)"#
-    )
-    private static let explicitOpeningPromiseRegexes: [NSRegularExpression] = [
-        // 1. 明确动作预告（先把.../先去查.../先帮/给/替.../先查一下.../先说清楚...）
-        try! NSRegularExpression(
-            pattern: #"(?:先把.{1,30}|先去(?:查|看|搜|找|核|测|试|读|刷|拉|连|点|开|改|确认|检查|排查|处理|帮|给|替|为)|先(?:查|看|搜|找|核查|核对|确认|检查|排查|测试|试|读|刷)(?:一下|一遍|看看)|先(?:说清楚|讲清楚|说明白)|先(?:帮你|给你|替你|为你))"#
-        ),
-        // 2. 明确续作/重试/即时动作承诺短语
-        try! NSRegularExpression(
-            pattern: #"(?:再试一次|重新拉起来|接着把.{0,24}往下推|继续往下推|接着往下推|(?:马上|立刻|这就|现在就)(?:帮你|给你|替你|为你|去帮|去给|去替|去查|去看|去搜|去试|去拉|去连|去确认|去检查|去排查|去把|把)|稍等.{0,12}(?:查|看|搜|试|处理|拉|弄|核))"#
-        ),
-        // 3. 英文未兑现开场预告
-        try! NSRegularExpression(
-            pattern: #"\b(?:let me|i(?:'ll| will|'m going to| am going to))\s+(?:first\s+)?(?:check|look|inspect|search|find|fetch|read|verify|test|try|run|open|pull|re-?connect|restart|explain|clarify|handle|continue|take a look|dig into)\b|\b(?:first,\s*i(?:'ll| will)|i(?:'ll| will)\s+[^.!?\n]{1,40}\s+first)\b"#,
-            options: [.caseInsensitive]
-        ),
-    ]
-
-    private static func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.firstMatch(in: text, range: range) != nil
-    }
-
-    static func isUnfulfilledOpeningPromise(_ message: UIMessage) -> Bool {
-        guard message.role == MessageRole.assistant,
-              !message.parts.contains(where: { $0 is UIMessagePart.Tool }) else {
-            return false
+    /// Places a shown immediate-ack text part into Step 0's assistant message
+    /// right before `tool_calls` (and before main text unless duplicated), after
+    /// any leading `Reasoning` parts — never inside the reasoning chain, and
+    /// strictly after the current turn's user message so Prompt Cache prefixes stay untouched.
+    static func mergingImmediateAck(_ ack: String, into message: UIMessage) -> UIMessage {
+        let trimmedAck = ack.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAck.isEmpty, message.role == MessageRole.assistant else { return message }
+        if let firstText = message.parts.compactMap({ $0 as? UIMessagePart.Text }).first,
+           firstText.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(trimmedAck) {
+            return message
         }
-        let text = message.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined()
-        return isUnfulfilledOpeningPromise(text: text)
-    }
-
-    static func isUnfulfilledOpeningPromise(text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              trimmed.count <= openingPromiseMaxLength,
-              !trimmed.contains("```"),
-              !trimmed.hasSuffix("?"),
-              !trimmed.hasSuffix("？") else {
-            return false
+        var parts = message.parts
+        var insertIndex = 0
+        while insertIndex < parts.count, parts[insertIndex] is UIMessagePart.Reasoning {
+            insertIndex += 1
         }
-        let nonEmptyLines = trimmed
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard nonEmptyLines.count <= 2 else { return false }
-        let listLineCount = nonEmptyLines.filter { matches(listLineRegex, in: $0) }.count
-        guard listLineCount < 2 else { return false }
-
-        let hasAgentCommitment = matches(agentSelfCommitmentRegex, in: trimmed)
-        if matches(userAdviceOnlyRegex, in: trimmed), !hasAgentCommitment {
-            return false
-        }
-        if hasAgentCommitment, matches(sequentialPromiseRegex, in: trimmed) {
-            return true
-        }
-        return explicitOpeningPromiseRegexes.contains { matches($0, in: trimmed) }
+        parts.insert(UIMessagePart.Text(text: trimmedAck, metadata: nil), at: insertIndex)
+        return UIMessage(
+            id: message.id,
+            role: message.role,
+            parts: parts,
+            annotations: message.annotations,
+            createdAt: message.createdAt,
+            finishedAt: message.finishedAt,
+            modelId: message.modelId,
+            usage: message.usage,
+            translation: message.translation
+        )
     }
 
     private func assistantMessage(from chunk: MessageChunk) -> UIMessage? {
@@ -1503,6 +1397,13 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                     translation: message.translation
                 )
             }
+        }
+        if changed {
+            NSLog(
+                "[AgentToolEngine] synthesized tool_call reasoning for thinking request (level=%@, messages=%d)",
+                reasoningLevel.name,
+                messages.count
+            )
         }
         return changed ? updated : messages
     }

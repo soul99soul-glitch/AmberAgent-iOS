@@ -17,7 +17,11 @@ final class IOSPhoneAutomationRequestPolicyTests: XCTestCase {
         XCTAssertEqual(twice.filter(IOSPhoneAutomationRequestPolicy.isPlanningMessage).count, 1)
         XCTAssertEqual(twice.dropFirst().map(\.id), canonical.map(\.id))
         XCTAssertTrue(twice.first?.toText().contains("phone_run_flow") == true)
-        XCTAssertTrue(twice.first?.toText().contains("wrong feedback") == true)
+        XCTAssertFalse(twice.first?.toText().contains("word chips") == true)
+        XCTAssertFalse(twice.first?.toText().contains("For an exercise") == true)
+        XCTAssertFalse(twice.first?.toText().contains("wrong feedback") == true)
+        XCTAssertFalse(IOSPhoneAutomationRequestPolicy.flowPlanningPrompt.contains("For an exercise"))
+        XCTAssertFalse(IOSPhoneAutomationRequestPolicy.flowPlanningPrompt.contains("wrong feedback"))
     }
 
     func testPresentationGuidanceOnlyUsesAvailableToolsAndSurvivesCoalescedCleanup() {
@@ -60,26 +64,38 @@ final class IOSPhoneAutomationRequestPolicyTests: XCTestCase {
         XCTAssertEqual(summary.last?.id, user.id)
     }
 
-    func testOnlyAutomaticActiveSupportedPhoneRequestsUseLow() {
+    func testActivePhoneSessionPreservesUserReasoningAndOnlyLowersForDeterministicFlowOrExplicitLowLatency() {
         let provider = F.makeProviderSetting()
-        let params = Self.params()
-        for (automatic, active) in [(false, false), (false, true), (true, false)] {
+        for chosen in [ReasoningLevel.high, .xhigh, .auto_, .medium] {
+            let params = Self.params(reasoning: chosen)
             let unchanged = IOSPhoneAutomationRequestPolicy.requestParams(
-                params, provider: provider, automaticReasoning: automatic, activePhoneSession: active)
-            XCTAssertTrue(unchanged === params)
+                params, provider: provider, automaticReasoning: true, activePhoneSession: true)
+            XCTAssertTrue(unchanged === params, "General active phone session must preserve user reasoning \(chosen.name)")
+            XCTAssertEqual(unchanged.reasoningLevel, chosen)
         }
-        let low = IOSPhoneAutomationRequestPolicy.requestParams(
-            params, provider: provider, automaticReasoning: true, activePhoneSession: true)
-        XCTAssertEqual(low.reasoningLevel, .low)
-        XCTAssertEqual(low.model.id, params.model.id)
-        XCTAssertEqual(low.temperature, params.temperature)
-        XCTAssertEqual(low.topP, params.topP)
-        XCTAssertEqual(low.maxTokens, params.maxTokens)
-        XCTAssertEqual(low.tools.map(\.name), params.tools.map(\.name))
-        XCTAssertEqual(low.customHeaders.map(\.value), params.customHeaders.map(\.value))
-        XCTAssertEqual(low.customBody.count, params.customBody.count)
-        XCTAssertTrue(zip(low.customBody, params.customBody).allSatisfy { $0 === $1 })
-        XCTAssertEqual(params.reasoningLevel, .high)
+
+        // Narrow exception 1: pure deterministic phone_run_flow batch only.
+        let flowOnlyTools = IOSPhoneControlToolCatalog.declarations.filter { $0.name == "phone_run_flow" }
+        let flowParams = Self.params(reasoning: .high, tools: flowOnlyTools)
+        let loweredFlow = IOSPhoneAutomationRequestPolicy.requestParams(
+            flowParams, provider: provider, automaticReasoning: true, activePhoneSession: true)
+        XCTAssertEqual(loweredFlow.reasoningLevel, .low)
+        XCTAssertEqual(loweredFlow.model.id, flowParams.model.id)
+        XCTAssertEqual(loweredFlow.temperature, flowParams.temperature)
+        XCTAssertEqual(loweredFlow.topP, flowParams.topP)
+        XCTAssertEqual(loweredFlow.maxTokens, flowParams.maxTokens)
+        XCTAssertEqual(loweredFlow.tools.map(\.name), flowParams.tools.map(\.name))
+        XCTAssertEqual(loweredFlow.customHeaders.map(\.value), flowParams.customHeaders.map(\.value))
+        XCTAssertEqual(loweredFlow.customBody.count, flowParams.customBody.count)
+        XCTAssertTrue(zip(loweredFlow.customBody, flowParams.customBody).allSatisfy { $0 === $1 })
+        XCTAssertEqual(flowParams.reasoningLevel, .high)
+
+        // Narrow exception 2: user explicitly enabled low-latency mode.
+        let generalParams = Self.params(reasoning: .high)
+        let explicitLowLatency = IOSPhoneAutomationRequestPolicy.requestParams(
+            generalParams, provider: provider, automaticReasoning: false, activePhoneSession: true,
+            explicitLowLatencyMode: true)
+        XCTAssertEqual(explicitLowLatency.reasoningLevel, .low)
     }
 
     func testExplicitReasoningAndUnsupportedOrUnavailableModelsStayUnchanged() {
@@ -91,11 +107,13 @@ final class IOSPhoneAutomationRequestPolicyTests: XCTestCase {
         }
         for params in [Self.params(modelID: "deepseek-chat"), Self.params(abilities: []), Self.params(tools: [])] {
             XCTAssertTrue(IOSPhoneAutomationRequestPolicy.requestParams(
-                params, provider: provider, automaticReasoning: true, activePhoneSession: true) === params)
+                params, provider: provider, automaticReasoning: true, activePhoneSession: true,
+                explicitLowLatencyMode: true) === params)
         }
         let off = Self.params(reasoning: .off)
         XCTAssertTrue(IOSPhoneAutomationRequestPolicy.requestParams(
-            off, provider: provider, automaticReasoning: true, activePhoneSession: true) === off)
+            off, provider: provider, automaticReasoning: true, activePhoneSession: true,
+            explicitLowLatencyMode: true) === off)
     }
 
     static func params(

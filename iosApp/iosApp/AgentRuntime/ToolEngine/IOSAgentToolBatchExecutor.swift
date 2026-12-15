@@ -201,9 +201,16 @@ struct IOSAgentToolBatchExecutor {
             }
 
             // I-5 打转守护:在 I-2 parse 闸门之后、I-1 账本段之前判断——参数解析
-            // 失败的调用从未真正执行,不该计入重复签名;stop 分支不执行工具,
-            // 也不进 I-1 账本(不留 Started 记录),直接写停止说明并终止整批。
+            // 失败的调用从未真正执行,不该计入重复签名;rejectSingle 仅拒执本次
+            // 并继续同批其他独立调用;stop 才写停止说明并终止整批。
             let loopGuardVerdict = loopGuard.check(toolName: tool.toolName, input: tool.input)
+            if case .rejectSingle(let reason) = loopGuardVerdict {
+                outputs.append((tool, [UIMessagePart.Text(
+                    text: toolLoopGuardRejectedSingleJSON(toolName: tool.toolName, reason: reason),
+                    metadata: nil
+                )]))
+                continue
+            }
             if case .stop(let reason) = loopGuardVerdict {
                 outputs.append((tool, [UIMessagePart.Text(
                     text: toolLoopGuardStoppedJSON(toolName: tool.toolName, reason: reason),
@@ -411,10 +418,17 @@ struct IOSAgentToolBatchExecutor {
                 }
             }
             if var parts = resultParts {
-                // I-5 第 2 次相同签名:工具照常执行,把提醒追加为一个额外的
+                let outputReminder = loopGuard.recordResult(
+                    toolName: tool.toolName,
+                    input: tool.input,
+                    outputParts: parts
+                )
+                // I-5 重复调用提醒:工具照常执行,把提醒追加为一个额外的
                 // Text part(append,不替换),让模型下一轮看到自己在重复。
                 if case .proceedAndRemind(let reminder) = loopGuardVerdict {
                     parts.append(UIMessagePart.Text(text: reminder, metadata: nil))
+                } else if let outputReminder {
+                    parts.append(UIMessagePart.Text(text: outputReminder, metadata: nil))
                 }
                 outputs.append((tool, parts))
             }
@@ -500,6 +514,10 @@ struct IOSAgentToolBatchExecutor {
     /// other structured errors in this file — the call site does not execute
     /// the tool, so this is the only trace of "why" that ends up in the
     /// transcript.
+    private func toolLoopGuardRejectedSingleJSON(toolName: String, reason: String) -> String {
+        "{\"ok\":false,\"error\":\"tool_loop_guard_rejected_single\",\"tool\":\"\(sanitized(toolName))\",\"reason\":\"\(sanitized(reason))\"}"
+    }
+
     private func toolLoopGuardStoppedJSON(toolName: String, reason: String) -> String {
         "{\"ok\":false,\"error\":\"tool_loop_guard_stopped\",\"tool\":\"\(sanitized(toolName))\",\"reason\":\"\(sanitized(reason))\"}"
     }

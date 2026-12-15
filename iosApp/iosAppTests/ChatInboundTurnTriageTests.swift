@@ -718,4 +718,19 @@ final class ChatInboundTurnTriageTests: XCTestCase {
         XCTAssertEqual(upload.filter { $0.toText() == "补充风险提示" }.count, 1)
         XCTAssertFalse(upload.contains { $0.toText() == "接下来会补上风险提示。" })
     }
+
+    func testSteerClassifierDifferentiatesSupplementalConstraintsFromExplicitInterrupts() {
+        for supplement in ["改成只看不改", "顺便把输出整理成表格", "只看最近三天的数据", "不要发邮件", "also compare costs"] {
+            XCTAssertFalse(
+                ChatInboundTurnTriage.requiresImmediateInterrupt(text: supplement),
+                "Supplemental constraint must not force immediate interrupt: \(supplement)"
+            )
+        }
+        for interrupt in ["停", "停一下", "算了", "换个话题：帮我算个税", "不用查了，改查天气", "stop", "cancel", "switch topic"] {
+            XCTAssertTrue(
+                ChatInboundTurnTriage.requiresImmediateInterrupt(text: interrupt),
+                "Explicit stop/topic-switch must trigger immediate interrupt: \(interrupt)"
+            )
+        }
+    }
 }

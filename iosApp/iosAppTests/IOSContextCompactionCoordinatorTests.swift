@@ -648,6 +648,77 @@ final class IOSContextCompactionCoordinatorTests: XCTestCase {
         XCTAssertEqual(prepared.first?.role, MessageRole.system)
         XCTAssertEqual(prepared.first?.toText(), "System instruction that must survive early return")
     }
+
+    func testBelowCompactionThresholdPreservesHistoricalToolOutputsForPromptCacheStability() async throws {
+        let defaults = UserDefaults(suiteName: "Compaction-CacheProtect-\(UUID().uuidString)")!
+        let settings = IOSSharedSettingsStore(userDefaults: defaults).snapshot
+        let coordinator = IOSContextCompactionCoordinator(textProvider: SuccessfulCompactProvider())
+        let model = Model(
+            modelId: "test-model", displayName: "Test Model", id: KotlinUuid.companion.random(),
+            type: ModelType.chat, customHeaders: [], customBodies: [], inputModalities: [],
+            outputModalities: [], abilities: [], tools: Set<BuiltInTools>(),
+            contextWindowTokens: KotlinInt(value: 200_000), providerOverwrite: nil
+        )
+        let fallback = ProviderSetting.OpenAI(
+            id: KotlinUuid.companion.random(), enabled: true, name: "Test", models: [model],
+            balanceOption: BalanceOption(enabled: false, apiPath: "", resultPath: ""), builtIn: false,
+            descriptionText: nil, shortDescriptionText: nil, apiKey: "test", baseUrl: "https://example.test",
+            chatCompletionsPath: "/chat/completions", useResponseApi: false, authMode: .apiKey, brand: .generic
+        )
+        let params = TextGenerationParams(
+            model: model, temperature: nil, topP: nil, maxTokens: nil, tools: [], reasoningLevel: .off,
+            customHeaders: [], customBody: []
+        )
+        let conversationId = KotlinUuid.companion.random()
+        defer { try? coordinator.removeCompacts(conversationIds: [String(describing: conversationId)]) }
+
+        let oldToolOutput = #"{"ok":true,"config":"router-v2-stable-prefix-payload"}"#
+        let oldToolCall = UIMessagePart.Tool(
+            toolCallId: "old-tool-1",
+            toolName: "workspace_read",
+            input: #"{"path":"router.conf"}"#,
+            output: [UIMessagePart.Text(text: oldToolOutput, metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        let oldAssistant = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.assistant,
+            parts: [oldToolCall],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: chatNowLocalDateTime(),
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        // Build enough recent turns (> keepRecentTurns * 2) so the old tool output sits outside keepRecentMessages,
+        // while total occupancy remains far below forceRatio (0.85) of the 200k window.
+        var history: [UIMessage] = [UIMessage.companion.user(prompt: "read router config"), oldAssistant]
+        for turn in 0..<10 {
+            history.append(UIMessage.companion.user(prompt: "follow-up question \(turn)"))
+            history.append(UIMessage.companion.assistant(prompt: "concise answer \(turn)"))
+        }
+
+        let prepared = try await coordinator.prepareMessagesForRequest(
+            uploadMessages: history,
+            conversationId: conversationId,
+            settings: settings,
+            params: params,
+            fallbackProvider: fallback
+        )
+        let preparedTool = prepared
+            .flatMap(\.parts)
+            .compactMap { $0 as? UIMessagePart.Tool }
+            .first(where: { $0.toolCallId == "old-tool-1" })
+        let preparedOutputText = preparedTool?.output.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined() ?? ""
+        XCTAssertEqual(
+            preparedOutputText,
+            oldToolOutput,
+            "Below forceRatio (0.85), prepareMessagesForRequest must NOT pre-clear historical tool outputs and break Prompt Cache"
+        )
+    }
 }
 
 @MainActor

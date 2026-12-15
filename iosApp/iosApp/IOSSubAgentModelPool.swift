@@ -141,6 +141,9 @@ final class IOSSubAgentModelPool {
     }
 
     static func preferredReasoning(in supported: [ReasoningLevel], fallback: ReasoningLevel = .off) -> ReasoningLevel {
+        if fallback != .off && (supported.isEmpty || supported.contains(fallback)) {
+            return fallback
+        }
         for preferred in [ReasoningLevel.high, .xhigh, .medium, .auto_] {
             if supported.contains(preferred) { return preferred }
         }

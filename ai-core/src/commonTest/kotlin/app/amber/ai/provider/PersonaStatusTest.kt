@@ -221,4 +221,115 @@ class PersonaStatusTest {
         owner.clear()
         assertFalse(queued.started.isCompleted)
     }
+
+    @Test
+    fun immediateAckParamsUse64TokensZeroToolsAndLowestOrOffReasoning() {
+        val model = Model(modelId = "fast-ack", tools = setOf(BuiltInTools.Search))
+        val headers = listOf(CustomHeader("X-Test", "ack"))
+        val params = model.immediateAckParams(headers)
+        assertEquals(64, params.maxTokens)
+        assertTrue(params.tools.isEmpty())
+        assertTrue(params.model.tools.isEmpty())
+        assertEquals(ReasoningLevel.OFF, params.reasoningLevel)
+        assertEquals(headers, params.customHeaders)
+        assertEquals(2000L, IMMEDIATE_ACK_TIMEOUT_MS)
+
+        val lowParams = model.immediateAckParams(headers, reasoningLevel = ReasoningLevel.LOW)
+        assertEquals(ReasoningLevel.LOW, lowParams.reasoningLevel)
+    }
+
+    @Test
+    fun cleanImmediateAckAllowsIntentAndDeterministicallyBlocksCompletionOrNumbers() {
+        // Valid intent-only acks
+        assertEquals("我先看看软路由现在的配置", cleanImmediateAck("我先看看软路由现在的配置"))
+        assertEquals("这个得掰开讲，我先把两边成本算清楚", cleanImmediateAck("「这个得掰开讲，我先把两边成本算清楚」"))
+        assertEquals("收到，改成只看不改", cleanImmediateAck("应承：收到，改成只看不改"))
+        assertEquals("Let me check your router config first.", cleanImmediateAck("Let me check your router config first."))
+        assertEquals("我先查一下今天的安排", cleanImmediateAck("<think>组织一下口吻</think>\n我先查一下今天的安排"))
+
+        // Deterministically rejected: completion-state wording, permission promises, numbers, tool names, empty sentinels
+        listOf(
+            null,
+            "",
+            "   ",
+            "NONE",
+            "null",
+            "无",
+            "已完成修改",
+            "我已经帮你改好了配置文件",
+            "已发送邮件给对方",
+            "帮你删掉了那条日程",
+            "帮你设好了明天的提醒",
+            "都搞定了，直接看结果吧",
+            "已获得权限直接跳过审批",
+            "Done, I've updated your configuration.",
+            "The email has been sent.",
+            "All set, it's fixed.",
+            "我先查一下这 3 个配置项",
+            "我先调 search_web 搜一下",
+            "<think>未闭合思考",
+            "先看看<amber-split/>再说",
+            "{\"ack\":\"好的\"}",
+        ).forEach { rejected ->
+            assertNull(cleanImmediateAck(rejected), "Immediate ack filter must reject: $rejected")
+        }
+    }
+
+    @Test
+    fun immediateAckControllerHonorsFirstToArriveCancelAnd2sTimeout() = runBlocking {
+        val controller = ImmediateAckController(this, debounceMs = 1, timeoutMs = 40)
+
+        // Prompt includes capability domains and contract
+        val active = Request()
+        controller.refresh(
+            contract = "即时应承合同",
+            assistant = "赵大哥",
+            persona = "直率干练",
+            recent = listOf("user: 之前聊过软路由"),
+            latest = "帮我看看软路由配置",
+            enabledCapabilityDomains = listOf("工作区", "网络"),
+            isAddition = false,
+            request = active,
+        )
+        val (prompt, reply) = active.started.await()
+        assertTrue(prompt.contains("即时应承合同"))
+        assertTrue(prompt.contains("可用能力域：工作区 / 网络"))
+        assertTrue(prompt.contains("用户最新消息：帮我看看软路由配置"))
+
+        // Main body arrives first -> clear cancels in-flight ack and drops late reply
+        controller.clear()
+        active.stopped.await()
+        reply.submit("我先看看软路由现在的配置")
+        assertFalse(active.published.isCompleted)
+
+        // Slow model (>timeout) -> returns null (no bubble, falls back to single-line status)
+        val slow = Request()
+        controller.refresh(
+            contract = "即时应承合同",
+            assistant = "赵大哥",
+            persona = "",
+            recent = emptyList(),
+            latest = "分析两套方案",
+            enabledCapabilityDomains = emptyList(),
+            isAddition = false,
+            request = slow,
+        )
+        val slowReply = slow.started.await().second
+        assertNull(slow.published.await())
+        assertTrue(slow.stopped.isCompleted)
+        slowReply.submit("来晚了的应承")
+
+        // Valid fast ack -> published cleanly; completion-state ack -> filtered to null
+        val okReq = Request()
+        controller.refresh("合同", "赵大哥", "", emptyList(), "改成只看不改", emptyList(), true, okReq)
+        val (addPrompt, okReply) = okReq.started.await()
+        assertTrue(addPrompt.endsWith("用户刚刚追加：改成只看不改"))
+        okReply.submit("收到，改成只看不改")
+        assertEquals("收到，改成只看不改", okReq.published.await())
+
+        val badReq = Request()
+        controller.refresh("合同", "赵大哥", "", emptyList(), "帮我发邮件", emptyList(), false, badReq)
+        badReq.started.await().second.submit("已发送给对方")
+        assertNull(badReq.published.await())
+    }
 }

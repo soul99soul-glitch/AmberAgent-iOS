@@ -49,20 +49,31 @@ final class IOSChatBackgroundGenerationCoordinator {
     let subAgentModelPool = IOSSubAgentModelPool()
     var subAgentPoolFallbackRunIDs: Set<String> = []
 
-    /// Background continuations need enough rounds for a child-agent tool
-    /// chain to finish. Keep this separate from the user-configurable
-    /// foreground budget: background jobs have no settings UI, and six rounds
-    /// truncated ordinary subagent chains before they could report back.
-    /// Thirty is a bounded five-fold increase over the old cap of six.
-    static let backgroundToolLoopMaxSteps = 30
+    /// Background continuations inherit the user's configured tool-step budget
+    /// (default 128 + 2) instead of inverting down to a smaller hardcoded cap.
+    static var backgroundToolLoopMaxSteps: Int {
+        let defaults = UserDefaults.standard
+        let stored = defaults.object(forKey: IOSExecutionPreferenceKeys.chatMaxToolResumeCount) != nil
+            ? SettingsStore.clampChatMaxToolResumeCount(
+                defaults.integer(forKey: IOSExecutionPreferenceKeys.chatMaxToolResumeCount)
+            )
+            : SettingsStore.defaultChatMaxToolResumeCount
+        return stored + 2
+    }
+
+    static func backgroundToolLoopConfiguration(maxSteps: Int? = nil) -> IOSAgentToolEngine.Configuration {
+        IOSAgentToolEngine.Configuration(
+            maxSteps: max(1, maxSteps ?? backgroundToolLoopMaxSteps),
+            honorApprovalPause: false,
+            includesCurrentTimeContext: true
+        )
+    }
 
     /// The production engine configuration is shared with the regression test
     /// so it exercises the same budget used by `handle(_:)`.
-    static let backgroundToolLoopConfiguration = IOSAgentToolEngine.Configuration(
-        maxSteps: backgroundToolLoopMaxSteps,
-        honorApprovalPause: false,
-        includesCurrentTimeContext: true
-    )
+    static var backgroundToolLoopConfiguration: IOSAgentToolEngine.Configuration {
+        backgroundToolLoopConfiguration(maxSteps: nil)
+    }
 
     enum RunRecordResult: Equatable {
         case recorded

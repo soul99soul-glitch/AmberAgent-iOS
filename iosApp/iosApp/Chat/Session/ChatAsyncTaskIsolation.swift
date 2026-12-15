@@ -48,6 +48,11 @@ struct ChatRoundtripReplyContext: Equatable, Sendable {
 final class ChatAsyncTaskSlot {
     let personaStatus = PersonaStatusOwner()
     var personaFollowupID: String?
+    /// Shown immediate-ack text owned exclusively by this active run until Step 0 writes it into assistant history.
+    var emittedImmediateAckText: String?
+    var emittedImmediateAckMessageId: KotlinUuid?
+    var hasMainVisibleBodyArrived = false
+    var reasoningStartedUptime: TimeInterval?
 
     func discardPersonaFollowup(_ id: String) {
         guard personaFollowupID == id else { return }
@@ -152,7 +157,14 @@ final class ChatAsyncTaskSlot {
     var queuedPlaceholderMessageId: String?
     var isQueuedForConcurrencySlot: Bool = false
     var isTerminal: Bool = false {
-        didSet { if isTerminal { personaStatus.clear() } }
+        didSet {
+            if isTerminal {
+                personaStatus.clear()
+                emittedImmediateAckText = nil
+                emittedImmediateAckMessageId = nil
+                reasoningStartedUptime = nil
+            }
+        }
     }
 
     var host: ChatKernelRunHost?

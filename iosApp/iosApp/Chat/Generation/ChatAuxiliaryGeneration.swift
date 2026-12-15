@@ -257,6 +257,115 @@ extension ChatViewModel {
         }
     }
 
+    /// Resolves the model, provider, and lowest reasoning level for the parallel immediate-ack bypass.
+    /// Prefers the existing `titleModelId` auxiliary slot; falls back to the active session model with
+    /// `reasoning = OFF` (or lowest supported level when the model cannot disable reasoning).
+    static func resolveImmediateAckTarget(
+        settings: Settings,
+        fallbackModel: Model?
+    ) -> (model: Model, provider: ProviderSetting, reasoningLevel: ReasoningLevel)? {
+        let candidates = [settings.findModelById(uuid: settings.titleModelId), fallbackModel].compactMap { $0 }
+        for model in candidates {
+            guard let provider = ChatProviderConfiguration.provider(for: model, providers: settings.providers),
+                  ChatProviderConfiguration.issue(for: model, provider: provider) == nil else { continue }
+            let supported = model.reasoningOptions(provider: provider).map(\.level)
+            let level: ReasoningLevel
+            if !model.abilities.contains(.reasoning) || supported.isEmpty || supported.contains(.off) {
+                level = .off
+            } else {
+                level = [ReasoningLevel.low, .auto_, .medium].first { supported.contains($0) } ?? supported[0]
+            }
+            return (model, provider, level)
+        }
+        return nil
+    }
+
+    static func refreshImmediateAck(
+        _ owner: PersonaStatusOwner,
+        settings: IOSSharedSettingsStore,
+        soul: AgentSoulStore,
+        recent: [String],
+        latest: String,
+        enabledCapabilityDomains: [String],
+        addition: Bool,
+        conversationId: KotlinUuid?,
+        fallbackModel: Model?,
+        provider client: any IOSAgentTextProvider,
+        onPublish: @escaping @MainActor (String) -> Void
+    ) {
+        let snapshot = settings.snapshot
+        guard let target = Self.resolveImmediateAckTarget(settings: snapshot, fallbackModel: fallbackModel) else {
+            return
+        }
+        let assistant = snapshot.getCurrentAssistant()
+        let persona = [soul.tagline, soul.soulPrompt, assistant.systemPrompt].joined(separator: "\n")
+        owner.refreshImmediateAck(
+            contract: SoulPromptV2Catalog.shared.IMMEDIATE_ACK_CONTRACT,
+            assistant: soul.isDefault ? assistant.name : soul.displayName,
+            persona: persona,
+            recent: recent,
+            latest: latest,
+            enabledCapabilityDomains: enabledCapabilityDomains,
+            isAddition: addition,
+            onPublish: onPublish
+        ) { prompt in
+            let headers = ChatProviderConfiguration.requestHeaders(
+                for: target.provider,
+                assistant: assistant.customHeaders,
+                model: target.model.customHeaders,
+                conversationId: conversationId?.toHexDashString()
+            )
+            let params = target.model.immediateAckParams(
+                headers: headers,
+                reasoningLevel: target.reasoningLevel
+            )
+            let step = IOSAgentProviderStep(provider: client)
+            guard let request = try? await step.prepareStepRequest(providerSetting: target.provider, params: params),
+                  !Task.isCancelled else { return nil }
+            return await Self.streamImmediateAckText(step: step, request: request, prompt: prompt)
+        }
+    }
+
+    /// Streams at most one concise ack line or 96 characters, cancelling early if providers ignore max_tokens.
+    static func streamImmediateAckText(
+        step: IOSAgentProviderStep,
+        request: IOSAgentProviderStep.PreparedStepRequest,
+        prompt: String
+    ) async -> String? {
+        let (stream, continuation) = AsyncStream<String?>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let streamTask = Task {
+            let chunk = try? await step.streamStep(
+                request: request,
+                messages: [.companion.user(prompt: prompt)],
+                citationTracker: nil,
+                onAssistantStage: nil,
+                onAssistantText: { text in
+                    if let early = PersonaStatusOwner.earlyStopImmediateAckChunk(from: text) {
+                        continuation.yield(early)
+                        continuation.finish()
+                    }
+                },
+                onAssistantReasoning: nil,
+                onAssistantMessageSnapshot: nil
+            )
+            continuation.yield(chunk?.choices.first?.message?.toText())
+            continuation.finish()
+        }
+        defer {
+            streamTask.cancel()
+            continuation.finish()
+        }
+        return await withTaskCancellationHandler {
+            for await value in stream {
+                return value
+            }
+            return nil
+        } onCancel: {
+            streamTask.cancel()
+            continuation.finish()
+        }
+    }
+
     func refreshPersonaStatus(for slot: ChatAsyncTaskSlot, latest: String, addition: Bool) {
         let messages = addition ? slot.currentTranscript[...] : slot.baselineMessages.dropLast()
         let recent = messages.reversed().lazy.compactMap { message -> String? in
@@ -267,10 +376,81 @@ extension ChatViewModel {
             guard !text.isEmpty else { return nil }
             return "\(message.role == .user ? "user" : "assistant"): \(text)"
         }.prefix(4).reversed()
+        let recentList = Array(recent)
         Self.refreshPersonaStatus(slot.personaStatus, settings: sharedSettings, soul: agentSoulStore,
-                                 recent: Array(recent), latest: latest, addition: addition,
+                                 recent: recentList, latest: latest, addition: addition,
                                  conversationId: slot.conversationId, fallbackModel: slot.params.model,
                                  provider: auxiliaryTextProvider)
+        guard !slot.suppressTools, slot.voiceCallId == nil, slot.handoffAutoGreetKey == nil else { return }
+        let capabilityDomains = Self.immediateAckCapabilityDomains(for: slot, settings: sharedSettings)
+        Self.refreshImmediateAck(
+            slot.personaStatus,
+            settings: sharedSettings,
+            soul: agentSoulStore,
+            recent: recentList,
+            latest: latest,
+            enabledCapabilityDomains: capabilityDomains,
+            addition: addition,
+            conversationId: slot.conversationId,
+            fallbackModel: slot.params.model,
+            provider: auxiliaryTextProvider
+        ) { [weak self, weak slot] ackText in
+            guard let self, let slot, !slot.isTerminal else { return }
+            self.publishImmediateAckBubble(ackText, for: slot, isAddition: addition)
+        }
+    }
+
+    private func publishImmediateAckBubble(_ ackText: String, for slot: ChatAsyncTaskSlot, isAddition: Bool) {
+        guard !slot.isTerminal else { return }
+        if !isAddition, slot.hasMainVisibleBodyArrived { return }
+        guard let run = runRegistry.existingRun(for: slot.conversationId) else { return }
+        let state = run.state
+        if isAddition {
+            // Interjection ack updates the single-line status cleanly without colliding with Round 0 Step 0 text.
+            slot.personaStatus.publishPhrase(ackText)
+            if isCurrentConversation(state.conversationId) {
+                runActivityRevision &+= 1
+            }
+            return
+        }
+        guard slot.emittedImmediateAckText == nil else { return }
+        slot.emittedImmediateAckText = ackText
+        let messageId = slot.emittedImmediateAckMessageId ?? KotlinUuid.companion.random()
+        slot.emittedImmediateAckMessageId = messageId
+        let ackMessage = UIMessage(
+            id: messageId,
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Text(text: ackText, metadata: nil)],
+            annotations: [],
+            createdAt: IOSAgentToolEngine.nowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        slot.currentRoundAssistantMessageId = ChatMessageProjector.messageId(for: ackMessage)
+        spliceTaskProvisionalAssistant(ackMessage, for: slot, into: state)
+        if isCurrentConversation(state.conversationId) {
+            bumpMessageRevision(reason: .streamDelta, lagAllowance: 1)
+            runActivityRevision &+= 1
+        }
+    }
+
+    private static func immediateAckCapabilityDomains(
+        for slot: ChatAsyncTaskSlot,
+        settings: IOSSharedSettingsStore
+    ) -> [String] {
+        let names = Set(slot.toolExposureBridge?.fullToolDeclarations().map(\.name) ?? slot.params.tools.map(\.name))
+        guard !names.isEmpty else { return [] }
+        var domains: [String] = []
+        if names.contains(where: { IOSShortcutAuthoringToolCatalog.toolNames.contains($0) }) { domains.append("快捷指令") }
+        if names.contains(where: { IOSWakeToolCatalog.toolNames.contains($0) }) { domains.append("定时监控") }
+        if names.contains("generate_image") || settings.snapshot.enableWebSearch { domains.append("媒体") }
+        if names.contains(IOSRelayToolCatalog.deviceListToolName) { domains.append("跨端") }
+        if settings.isCapabilityGateEnabled(.workspace)
+            && names.contains(where: { IOSWorkspaceToolCatalog.supportedToolNames.contains($0) }) { domains.append("工作区") }
+        if names.contains(where: { IOSPhoneControlToolCatalog.isPhoneTool(name: $0) }) { domains.append("手机控制") }
+        return domains
     }
 
     static func makeAuxiliaryTextGenerationParams(

@@ -144,20 +144,25 @@ struct ChatSubAgentActivityBar: View {
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
+    private var runningCountBadgeLabel: some View {
+        let countText = Text(activeCount, format: .number)
+            .font(.system(size: 13, weight: .semibold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(AmberTheme.foreground)
+            .minimumScaleFactor(0.6)
+            .lineLimit(1)
+            .frame(width: 32, height: 32)
+        return countText
+            .modifier(ChatSubAgentActivityGlassModifier(reduceTransparency: reduceTransparency))
+            .frame(width: 40, height: 44)
+            .contentShape(Rectangle())
+    }
+
     private var runningCountBadge: some View {
         Button {
             setExpanded(!isExpanded)
         } label: {
-            Text(activeCount, format: .number)
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(AmberTheme.foreground)
-                .minimumScaleFactor(0.6)
-                .lineLimit(1)
-                .frame(width: 32, height: 32)
-                .modifier(ChatSubAgentActivityGlassModifier(reduceTransparency: reduceTransparency))
-                .frame(width: 40, height: 44)
-                .contentShape(Rectangle())
+            runningCountBadgeLabel
         }
         .buttonStyle(.plain)
         .disabled(!canExpand)
