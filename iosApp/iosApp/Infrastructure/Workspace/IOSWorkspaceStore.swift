@@ -960,15 +960,125 @@ final class IOSWorkspaceStore: Equatable {
         }
     }
 
+    static let toolOutputsRelativePrefix = "tool-outputs/"
+    private static let maxSpilledToolOutputFiles = 32
+    private static let maxSpilledToolOutputAgeSeconds: TimeInterval = 24 * 60 * 60
+
+    @ObservationIgnored private var toolOutputsDirectory: URL {
+        rootDirectory.appendingPathComponent("tool-outputs", isDirectory: true)
+    }
+
+    /// Saves an oversized tool output into a temporary workspace spill file under
+    /// `/workspace/tool-outputs/<name>.txt` without polluting the user-facing Files or Artifacts lists.
+    /// The model can read any slice via `workspace_file_read(path: ..., start_line:, end_line:)`.
+    func saveToolOutputSpill(
+        toolName: String,
+        toolCallId: String,
+        content: String,
+        now: Date = Date()
+    ) -> IOSToolOutputSpillPointer? {
+        guard !content.isEmpty else { return nil }
+        do {
+            try fileManager.createDirectory(at: toolOutputsDirectory, withIntermediateDirectories: true)
+            let safeTool = Self.safeFileName(toolName.isEmpty ? "tool" : toolName).prefix(28)
+            let rawSuffix = toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffixSource = rawSuffix.isEmpty ? UUID().uuidString : rawSuffix
+            let safeId = Self.safeFileName(suffixSource).prefix(16)
+            let filename = "\(safeTool)-\(safeId)-\(Int(now.timeIntervalSince1970)).txt"
+            let destination = toolOutputsDirectory.appendingPathComponent(filename, isDirectory: false)
+            try Data(content.utf8).write(to: destination, options: [.atomic])
+            pruneToolOutputSpills(now: now)
+            let lineCount = content.isEmpty ? 0 : content.utf8.reduce(1) { $0 + ($1 == 0x0A ? 1 : 0) }
+            return IOSToolOutputSpillPointer(
+                workspacePath: "/workspace/\(Self.toolOutputsRelativePrefix)\(filename)",
+                totalChars: content.count,
+                totalLines: lineCount
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    private func pruneToolOutputSpills(now: Date) {
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: toolOutputsDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = now.addingTimeInterval(-Self.maxSpilledToolOutputAgeSeconds)
+        var surviving: [(url: URL, modified: Date)] = []
+        for url in urls {
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modified < cutoff {
+                try? fileManager.removeItem(at: url)
+            } else {
+                surviving.append((url, modified))
+            }
+        }
+        if surviving.count > Self.maxSpilledToolOutputFiles {
+            surviving.sort { $0.modified > $1.modified }
+            for extra in surviving.dropFirst(Self.maxSpilledToolOutputFiles) {
+                try? fileManager.removeItem(at: extra.url)
+            }
+        }
+    }
+
+    private func toolOutputSpillURL(for rawPath: String) -> (url: URL, workspacePath: String)? {
+        var normalized = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized.hasPrefix("/workspace/") {
+            normalized = String(normalized.dropFirst("/workspace/".count))
+        } else if normalized.hasPrefix("workspace/") {
+            normalized = String(normalized.dropFirst("workspace/".count))
+        }
+        guard normalized.hasPrefix(Self.toolOutputsRelativePrefix) else { return nil }
+        let filename = String(normalized.dropFirst(Self.toolOutputsRelativePrefix.count))
+        guard !filename.isEmpty,
+              !filename.contains("/"),
+              !filename.contains("\\"),
+              filename != ".",
+              filename != "..",
+              !filename.contains("..") else {
+            return nil
+        }
+        let url = toolOutputsDirectory.appendingPathComponent(filename, isDirectory: false)
+        guard fileManager.fileExists(atPath: url.path) else { return nil }
+        return (url, "/workspace/\(Self.toolOutputsRelativePrefix)\(filename)")
+    }
+
     private func workspaceFileReadJSON(_ args: [String: Any]) async throws -> String {
         let raw = (args["file_id"] as? String)?.workspaceNilIfBlank
             ?? (args["path"] as? String)?.workspaceNilIfBlank
             ?? ""
+        let maxChars = ((args["max_chars"] as? Int) ?? 20_000).workspaceClamped(to: 1...IOSToolOutputLimits.maxRichOutputChars)
+        if let spill = toolOutputSpillURL(for: raw) {
+            let source = try Self.readWorkspaceFileLines(
+                from: spill.url,
+                startLine: args["start_line"],
+                endLine: args["end_line"],
+                maxChars: maxChars
+            )
+            let sizeBytes = (try? fileManager.attributesOfItem(atPath: spill.url.path)[.size] as? NSNumber)?.int64Value ?? Int64(source.text.utf8.count)
+            return Self.json([
+                "ok": true,
+                "id": spill.url.lastPathComponent,
+                "path": spill.workspacePath,
+                "name": spill.url.lastPathComponent,
+                "mime_type": "text/plain",
+                "size_bytes": sizeBytes,
+                "status": "ready",
+                "message": "Read spilled tool output.",
+                "text": source.text,
+                "text_chars": source.selectedCharacterCount,
+                "truncated": source.truncated,
+                "start_line": source.startLine,
+                "end_line": source.endLine,
+                "total_lines": source.totalLines
+            ])
+        }
         guard var record = fileRecord(idOrPath: raw) else {
             throw IOSWorkspaceStoreError.missingFile
         }
         let hasLineRange = args["start_line"] != nil || args["end_line"] != nil
-        let maxChars = ((args["max_chars"] as? Int) ?? 20_000).workspaceClamped(to: 1...80_000)
         if hasLineRange {
             let fileURL = fileURL(for: record)
             let source = try Self.readWorkspaceFileLines(

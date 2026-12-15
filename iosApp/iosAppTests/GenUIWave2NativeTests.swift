@@ -123,7 +123,7 @@ final class GenUIWave2NativeTests: XCTestCase {
             initialCheckpoint: nil
         )
 
-        // 1. Calendar wins the single-turn lock
+        // 1. Calendar direct-binding stages as delayed fallback so model-authored NATIVE_UI can still win
         let calJSON = #"{"ok":true,"events":[{"event_id":"e1","title":"架构评审","start_at":"2026-12-14T10:00:00+08:00","end_at":"2026-12-14T11:00:00+08:00","all_day":false}]}"#
         let calParts = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
             toolName: "calendar_events_list",
@@ -144,34 +144,80 @@ final class GenUIWave2NativeTests: XCTestCase {
             streamIndex: nil,
             metadata: nil
         )
-        XCTAssertNotNil(IOSGenUIWave2Runtime.toolSurfaceJSON(in: calTool))
-        XCTAssertTrue(ChatTaskStreamGrouping.isMediaBearing(calTool))
+        // Not attached prematurely while turn is still open — staged in arbiter as delayed fallback!
+        XCTAssertNil(IOSGenUIWave2Runtime.toolSurfaceJSON(in: calTool))
+        XCTAssertTrue(arbiter.hasStagedFallback())
 
-        let message = IOSChatForegroundFixtures.makeMessage(role: .assistant, parts: [
-            calTool, UIMessagePart.Text(text: blueprintFence, metadata: nil)
+        // 1a. If the turn finishes without any model-authored surface, delayed fallback commits onto the tool part!
+        let plainTurnMsg = IOSChatForegroundFixtures.makeMessage(role: .assistant, parts: [
+            calTool, UIMessagePart.Text(text: "明天上午 10 点有架构评审。", metadata: nil)
         ])
-        for succeeded in [false, true] {
-            let finalized = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
-                [message], baseline: [], succeeded: succeeded, setting: setting, allowsNativeFence: true
-            )
-            let parts = try XCTUnwrap(finalized.first?.parts)
-            let tool = try XCTUnwrap(parts.first as? UIMessagePart.Tool)
-            XCTAssertEqual(IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool) != nil, succeeded)
-            XCTAssertEqual((tool.output.first as? UIMessagePart.Text)?.text, calJSON)
-            XCTAssertTrue(parts.compactMap { $0 as? UIMessagePart.Text }
-                .compactMap(IOSGenUIWave2Runtime.textSurfaceJSON).isEmpty)
-        }
+        let fallbackArbiter = GenUiTurnArbiter(
+            owner: GenUiTurnOwnerKey(conversationId: "c-ios-fb", branchNodeId: "main", triggeringUserMessageId: "u-ios-fb"),
+            initialCheckpoint: nil
+        )
+        _ = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+            toolName: "calendar_events_list",
+            rawStructuredJSON: calJSON,
+            userPrompt: "看我明天日程",
+            existingParts: [UIMessagePart.Text(text: calJSON, metadata: nil)],
+            toolCallID: "call-cal",
+            sourceMessageID: "m1",
+            setting: setting,
+            arbiter: fallbackArbiter
+        )
+        let committedFallback = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+            [plainTurnMsg], baseline: [], succeeded: true, setting: setting, allowsNativeFence: true, arbiter: fallbackArbiter
+        )
+        let committedTool = try XCTUnwrap(committedFallback.first?.parts.first as? UIMessagePart.Tool)
+        XCTAssertNotNil(IOSGenUIWave2Runtime.toolSurfaceJSON(in: committedTool))
+        XCTAssertTrue(ChatTaskStreamGrouping.isMediaBearing(committedTool))
 
-        // 2. Concurrent render_native_ui in same turn is rejected with already_handled
+        // Failed turn discards staged fallback cleanly
+        let failedArbiter = GenUiTurnArbiter(
+            owner: GenUiTurnOwnerKey(conversationId: "c-ios-fail", branchNodeId: "main", triggeringUserMessageId: "u-ios-fail"),
+            initialCheckpoint: nil
+        )
+        _ = IOSGenUIWave2Runtime.attachDirectBoundSurfaceIfEligible(
+            toolName: "calendar_events_list",
+            rawStructuredJSON: calJSON,
+            userPrompt: "看我明天日程",
+            existingParts: [UIMessagePart.Text(text: calJSON, metadata: nil)],
+            toolCallID: "call-cal",
+            sourceMessageID: "m1",
+            setting: setting,
+            arbiter: failedArbiter
+        )
+        let failedFinalized = IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+            [plainTurnMsg], baseline: [], succeeded: false, setting: setting, allowsNativeFence: true, arbiter: failedArbiter
+        )
+        let failedTool = try XCTUnwrap(failedFinalized.first?.parts.first as? UIMessagePart.Tool)
+        XCTAssertNil(IOSGenUIWave2Runtime.toolSurfaceJSON(in: failedTool))
+
+        // 2. Model-authored render_native_ui in the same turn outranks staged direct-binding fallback and wins!
         let renderResult = IOSGenUIWave2Runtime.executeRenderNativeUITool(
-            arguments: #"{"fallback":"重复卡片","nodes":[{"id":"root","type":"Card","children":["t"]},{"id":"t","type":"Text","text":"hi"}],"data":{}}"#,
+            arguments: #"{"fallback":"自定义日程卡片","nodes":[{"id":"root","type":"Card","children":["t"]},{"id":"t","type":"Text","text":"hi"}],"data":{}}"#,
             toolCallID: "call-render",
             sourceMessageID: "m1",
             setting: setting,
             arbiter: arbiter
         )
-        guard case .failed(let reason) = renderResult else { return XCTFail("Duplicate card must not report success") }
-        XCTAssertTrue(reason.contains("already_handled"))
+        guard case .filledParts(let renderParts) = renderResult else {
+            return XCTFail("Model-authored NATIVE_UI must supersede staged TOOL_DIRECT_BINDING fallback")
+        }
+        XCTAssertFalse(renderParts.isEmpty)
+        XCTAssertFalse(arbiter.hasStagedFallback())
+
+        // A second render_native_ui after SHOWN is still rejected with already_handled
+        let duplicateRender = IOSGenUIWave2Runtime.executeRenderNativeUITool(
+            arguments: #"{"fallback":"重复卡片","nodes":[{"id":"root","type":"Card","children":["t"]},{"id":"t","type":"Text","text":"hi"}],"data":{}}"#,
+            toolCallID: "call-render-2",
+            sourceMessageID: "m1",
+            setting: setting,
+            arbiter: arbiter
+        )
+        guard case .failed(let dupReason) = duplicateRender else { return XCTFail("Duplicate card must not report success") }
+        XCTAssertTrue(dupReason.contains("already_handled"))
 
         // 3. Weather binds on iOS and keeps attribution
         let weatherJSON = #"{"ok":true,"location":"杭州","temperature_celsius":16,"condition":"小雨","observed_at":"2026-12-13T10:00:00+08:00","forecast":[{"date":"2026-12-13","condition":"小雨","high_celsius":17,"low_celsius":11,"precipitation_chance_percent":80},{"date":"2026-12-14","condition":"多云","high_celsius":18,"low_celsius":10,"precipitation_chance_percent":20}],"attribution":{"service":"Apple Weather","legal_text":"WeatherKit"}}"#

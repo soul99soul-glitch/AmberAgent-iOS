@@ -8,34 +8,61 @@ import UIKit
 @MainActor
 extension IOSChatBackgroundGenerationCoordinator: IOSThreadOrchestrationToolService.BackgroundScheduling {}
 
-/// A live background job can wait for the same in-app confirmation as a foreground job.
+/// A live background job (or sub-agent) can wait for the same in-app confirmation as a foreground job,
+/// bubbling to the parent conversation when `parentConversationId` is provided.
 @MainActor @Observable
 final class IOSBackgroundEgressApprovals {
     private struct Pending {
         let request: McpToolApprovalRequest
         let conversationId: String
+        let parentConversationId: String?
         let waiter: CheckedContinuation<Bool, Never>
     }
     private var pending: [Pending] = []
 
     func request(for conversationId: String?) -> McpToolApprovalRequest? {
-        pending.first { $0.conversationId == conversationId }?.request
+        guard let conversationId, !conversationId.isEmpty else { return nil }
+        return pending.first {
+            $0.conversationId == conversationId || $0.parentConversationId == conversationId
+        }?.request
     }
 
-    func wait(for request: McpToolApprovalRequest, conversationId: String) async -> Bool {
-        await withTaskCancellationHandler {
+    func wait(
+        for request: McpToolApprovalRequest,
+        conversationId: String,
+        parentConversationId: String? = nil
+    ) async -> Bool {
+        let normalizedParent = parentConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedParent = (normalizedParent?.isEmpty == false && normalizedParent != conversationId)
+            ? normalizedParent
+            : nil
+        return await withTaskCancellationHandler {
             await withCheckedContinuation { waiter in
                 if Task.isCancelled { waiter.resume(returning: false) }
-                else { pending.append(Pending(request: request, conversationId: conversationId, waiter: waiter)) }
+                else {
+                    pending.append(Pending(
+                        request: request,
+                        conversationId: conversationId,
+                        parentConversationId: resolvedParent,
+                        waiter: waiter
+                    ))
+                }
             }
         } onCancel: {
-            Task { @MainActor in _ = self.resolve(request.id, conversationId: conversationId, allow: false) }
+            Task { @MainActor in
+                _ = self.resolve(request.id, conversationId: conversationId, allow: false)
+            }
         }
     }
 
     @discardableResult
     func resolve(_ id: String, conversationId: String?, allow: Bool) -> Bool {
-        guard let index = pending.firstIndex(where: { $0.request.id == id && $0.conversationId == conversationId }) else { return false }
+        guard let index = pending.firstIndex(where: {
+            $0.request.id == id && (
+                $0.conversationId == conversationId
+                || (conversationId != nil && $0.parentConversationId == conversationId)
+            )
+        }) else { return false }
         let entry = pending.remove(at: index)
         entry.waiter.resume(returning: allow)
         return true
@@ -98,6 +125,55 @@ final class IOSChatBackgroundGenerationCoordinator {
         IOSExecutionPolicySnapshot?
     ) async -> Void)?
     var onToolOutcomeUnknown: (@MainActor (IOSToolOutcomeUnknownDescriptor) -> Void)?
+    private var backgroundJobStageObservers: [UUID: @MainActor (String, String) -> Void] = [:]
+    private var backgroundJobFinishedObservers: [UUID: @MainActor (String) -> Void] = [:]
+
+    @discardableResult
+    func addBackgroundJobObserver(
+        onStageChanged: @escaping @MainActor (String, String) -> Void,
+        onFinished: @escaping @MainActor (String) -> Void
+    ) -> UUID {
+        let token = UUID()
+        backgroundJobStageObservers[token] = onStageChanged
+        backgroundJobFinishedObservers[token] = onFinished
+        return token
+    }
+
+    func removeBackgroundJobObserver(_ token: UUID) {
+        backgroundJobStageObservers.removeValue(forKey: token)
+        backgroundJobFinishedObservers.removeValue(forKey: token)
+    }
+
+    func isJobActive(runId: String) -> Bool {
+        guard !runId.isEmpty else { return false }
+        if activeJobs.values.contains(where: { $0.runId == runId }) {
+            return true
+        }
+        let requestId = requestIdentifier(for: runId)
+        return activeDetachedResponseTasks[requestId] != nil
+            || activeDetachedResponseJobs[requestId] != nil
+    }
+
+    func steerActiveJob(runId: String, message: String) -> Bool {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let job = activeJobs.values.first(where: { $0.runId == runId }),
+              let owner = interjectionOwner,
+              let state = owner.runRegistry.run(for: job.conversationId)?.state else {
+            return false
+        }
+        owner.ensureSteerQueueLoaded(state: state)
+        let entry = IOSSteerQueueEntry(
+            id: "bg-steer-\(UUID().uuidString)",
+            text: trimmed,
+            createdAt: Date(),
+            targetRunId: runId,
+            status: .received
+        )
+        state.steerQueue.append(entry)
+        job.interjections.signalModelBoundaryOnly()
+        return true
+    }
 
     private var bundleIdentifier: String { Bundle.main.bundleIdentifier ?? "app.amber.ios" }
     private var permittedIdentifier: String { "\(bundleIdentifier).chat.*" }
@@ -1227,6 +1303,12 @@ final class IOSChatBackgroundGenerationCoordinator {
             presentation: presentation,
             force: true
         )
+        let resolvedStage = presentation.stage.rawValue
+        if !resolvedStage.isEmpty {
+            for observer in backgroundJobStageObservers.values {
+                observer(job.runId, resolvedStage)
+            }
+        }
     }
 
     /// Release the in-process/system-task owner while retaining the task map
@@ -1563,6 +1645,9 @@ final class IOSChatBackgroundGenerationCoordinator {
         for finishedRunId in finishedRunIds {
             ChatBotCollaborationRunner.shared.failTurn(runId: finishedRunId)
             IOSWebMountController.shared.releaseAgentOwnership(runId: finishedRunId)
+            for observer in backgroundJobFinishedObservers.values {
+                observer(finishedRunId)
+            }
             IOSPhoneControlController.shared.revoke(runID: finishedRunId)
         }
         for job in terminatedJobs {

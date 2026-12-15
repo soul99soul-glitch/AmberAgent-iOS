@@ -27,6 +27,12 @@ struct IOSSubAgentRoleDescriptor: Identifiable, Equatable {
 }
 
 enum IOSSubAgentRoleCatalog {
+    static let defaultMaxTurns = 16
+    static let minMaxTurns = 2
+    static let maxTurnsUpperBound = 32
+    static let defaultOutputBudgetChars = 12_000
+    static let maxOutputBudgetChars = IOSToolOutputLimits.maxStandardOutputChars
+
     static let builtIns: [IOSSubAgentRoleDescriptor] = [
         .init(
             id: "explorer",
@@ -39,7 +45,7 @@ enum IOSSubAgentRoleCatalog {
                 "workspace_file_read", "workspace_file_list", "workspace_file_search", "workspace_artifact_read",
                 "wm_stations", "wm_state", "wm_extract", "wm_get", "wm_find", "wm_wait", "wm_back", "wm_forward"
             ],
-            maxTurns: 4,
+            maxTurns: defaultMaxTurns,
             timeoutSeconds: 300,
             outputBudgetChars: 12_000,
             allowsBrowserAutomation: false
@@ -51,7 +57,7 @@ enum IOSSubAgentRoleCatalog {
             systemPrompt: "聚合历史上下文，明确哪些结论来自过往记录。",
             routing: "需要回忆过去对话、决策或跨会话主题时调用。",
             toolAllowlist: ["tools_list", "permissions_status", "runtime_status"],
-            maxTurns: 4,
+            maxTurns: defaultMaxTurns,
             timeoutSeconds: 300,
             outputBudgetChars: 12_000,
             allowsBrowserAutomation: false
@@ -63,7 +69,7 @@ enum IOSSubAgentRoleCatalog {
             systemPrompt: "进行高判断力复议，重点给出风险、反例和取舍。",
             routing: "长期影响大的决定、高风险重构、提交前二次复议时调用。",
             toolAllowlist: ["tools_list", "file_read_selected", "permissions_status", "runtime_status", "workspace_file_read", "workspace_file_search", "workspace_artifact_read"],
-            maxTurns: 4,
+            maxTurns: defaultMaxTurns,
             timeoutSeconds: 300,
             outputBudgetChars: 12_000,
             allowsBrowserAutomation: false
@@ -75,7 +81,7 @@ enum IOSSubAgentRoleCatalog {
             systemPrompt: "从视觉质量、信息层级和移动端可用性评审输出。",
             routing: "生成或评审视觉产物，并且在意版式和信息密度时调用。",
             toolAllowlist: ["tools_list", "file_read_selected", "workspace_file_read", "workspace_artifact_read"],
-            maxTurns: 3,
+            maxTurns: defaultMaxTurns,
             timeoutSeconds: 240,
             outputBudgetChars: 8_000,
             allowsBrowserAutomation: false
@@ -87,7 +93,7 @@ enum IOSSubAgentRoleCatalog {
             systemPrompt: "以中文表达质量为第一目标，保留事实边界。",
             routing: "中文写作、润色、邮件、文案或故事表达时调用。",
             toolAllowlist: ["tools_list", "file_read_selected", "workspace_file_read", "workspace_artifact_read"],
-            maxTurns: 3,
+            maxTurns: defaultMaxTurns,
             timeoutSeconds: 240,
             outputBudgetChars: 8_000,
             allowsBrowserAutomation: false
@@ -99,7 +105,7 @@ enum IOSSubAgentRoleCatalog {
             systemPrompt: "完成边界清晰的机械任务，不扩大范围。",
             routing: "翻译、格式化、抽取、命名等明确任务时调用。",
             toolAllowlist: ["tools_list"],
-            maxTurns: 2,
+            maxTurns: defaultMaxTurns,
             timeoutSeconds: 180,
             outputBudgetChars: 6_000,
             allowsBrowserAutomation: false
@@ -123,7 +129,7 @@ enum IOSSubAgentRoleCatalog {
                 "wm_click", "wm_tap", "wm_type", "wm_keys", "wm_scroll", "wm_select",
                 "wm_find", "wm_wait"
             ],
-            maxTurns: 8,
+            maxTurns: 24,
             timeoutSeconds: 600,
             outputBudgetChars: 12_000,
             allowsBrowserAutomation: true
@@ -273,7 +279,10 @@ final class SubAgentRunner {
         modelPool: IOSSubAgentModelPool = IOSSubAgentModelPool(),
         modelReservation: IOSSubAgentModelPool.Reservation? = nil,
         pixelNickname: String? = nil,
-        mainAgentName: String? = nil
+        mainAgentName: String? = nil,
+        parentRemainingSteps: Int? = nil,
+        approvalHandler: (@MainActor (IOSPendingToolApproval) async -> Bool)? = nil,
+        approvedToolExecutor: (@MainActor (IOSPendingToolApproval) async -> IOSAgentToolOutcome)? = nil
     ) async -> String {
         let role = Self.resolveDispatchRole(
             roleId: roleId,
@@ -459,10 +468,40 @@ final class SubAgentRunner {
             customBody: baseParams?.customBody ?? []
         )
 
+        let boundedMaxTurns: Int = {
+            if let parentRemainingSteps {
+                return max(1, min(role.maxTurns, parentRemainingSteps))
+            }
+            return role.maxTurns
+        }()
+        let trimmedParentConversationId = sourceConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveApprovalHandler: (@MainActor (IOSPendingToolApproval) async -> Bool)? = {
+            if let approvalHandler { return approvalHandler }
+            guard let parentConversationId = trimmedParentConversationId, !parentConversationId.isEmpty else {
+                return nil
+            }
+            return { pendingApproval in
+                let request = McpToolApprovalRequest(
+                    id: "subagent-\(executionId.uuidString)-\(pendingApproval.toolCallId)",
+                    serverName: "子代理 · \(assignedPixelNickname)",
+                    toolName: pendingApproval.toolName,
+                    argumentsPreview: String(pendingApproval.arguments.prefix(400)),
+                    reason: pendingApproval.reason
+                )
+                return await IOSChatBackgroundGenerationCoordinator.shared.egressApprovals.wait(
+                    for: request,
+                    conversationId: parentConversationId
+                )
+            }
+        }()
+
         let engine = IOSAgentToolEngine(
             provider: provider,
             executors: executors,
-            configuration: .init(maxSteps: role.maxTurns + 1, honorApprovalPause: false)
+            configuration: .init(
+                maxSteps: boundedMaxTurns + 1,
+                honorApprovalPause: effectiveApprovalHandler != nil
+            )
         )
 
         // Live stream: register a model keyed by the dispatch tool call so the
@@ -472,13 +511,22 @@ final class SubAgentRunner {
             SubAgentLiveModel(executionId: executionId.uuidString)
         }
         await MainActor.run { SubAgentLiveRegistry.shared.register(toolCallId: toolCallId, liveModel) }
+
+        let runTimeout = timeoutSeconds ?? TimeInterval(role.timeoutSeconds)
+        var activeProviderSetting = providerSetting
+        var activeParams = params
+        var activeMessages = messages
+        var remainingEngineSteps = boundedMaxTurns + 1
+        var totalStepsExecuted = 0
+        var approvalBubbleCount = 0
+
         var execution = await runEngine(
             engine,
-            providerSetting: providerSetting,
-            messages: messages,
-            params: params,
+            providerSetting: activeProviderSetting,
+            messages: activeMessages,
+            params: activeParams,
             executionId: executionId,
-            timeoutSeconds: timeoutSeconds ?? TimeInterval(role.timeoutSeconds),
+            timeoutSeconds: runTimeout,
             liveModel: liveModel
         )
         var poolFallbackReason: IOSSubAgentModelPool.PoolFallbackReason?
@@ -532,15 +580,101 @@ final class SubAgentRunner {
                 from: initialResult.messages,
                 minimumCount: messages.count
             )
+            activeProviderSetting = fallbackCandidate.provider
+            activeParams = fallbackParams
+            activeMessages = retryMessages
             execution = await runEngine(
                 engine,
-                providerSetting: fallbackCandidate.provider,
-                messages: retryMessages,
-                params: fallbackParams,
+                providerSetting: activeProviderSetting,
+                messages: activeMessages,
+                params: activeParams,
                 executionId: executionId,
-                timeoutSeconds: timeoutSeconds ?? TimeInterval(role.timeoutSeconds),
+                timeoutSeconds: runTimeout,
                 liveModel: liveModel
             )
+        }
+
+        // Parent-session approval bubbling & resume loop: when a sub-agent tool requires
+        // user approval, surface it in the parent session, wait for approve/deny, fill the
+        // tool call output, and resume the sub-agent loop without losing prior progress.
+        let maxApprovalResumes = 12
+        while case .result(let pausedResult) = execution,
+              let pendingApproval = pausedResult.pendingApproval,
+              let effectiveApprovalHandler,
+              !pausedResult.wasCancelled,
+              !Task.isCancelled,
+              approvalBubbleCount < maxApprovalResumes {
+            approvalBubbleCount += 1
+            totalStepsExecuted += pausedResult.stepsExecuted
+            remainingEngineSteps = max(1, remainingEngineSteps - max(pausedResult.stepsExecuted - 1, 0))
+            _ = taskStore.updateTask(
+                id: task.id,
+                status: .running,
+                logTail: "role=\(role.id)\nawaiting_parent_approval=\(pendingApproval.toolName)",
+                metadata: ["awaiting_parent_approval": pendingApproval.toolName]
+            )
+            let approved = await effectiveApprovalHandler(pendingApproval)
+            if Task.isCancelled {
+                execution = .cancelled
+                break
+            }
+            let outcome: IOSAgentToolOutcome
+            if approved {
+                if let approvedToolExecutor {
+                    outcome = await approvedToolExecutor(pendingApproval)
+                } else if let executor = executors[pendingApproval.toolName] {
+                    let box = SubAgentApprovedExecutorBox(executor: executor)
+                    outcome = await Self.executeApprovedTool(
+                        box,
+                        name: pendingApproval.toolName,
+                        arguments: pendingApproval.arguments
+                    )
+                } else {
+                    outcome = .failed("No executor registered for approved subagent tool `\(pendingApproval.toolName)`.")
+                }
+            } else {
+                outcome = .denied("用户在父会话拒绝了子代理对 \(pendingApproval.toolName) 的审批请求。")
+            }
+            let resolvedParts = Self.outcomeParts(for: pendingApproval.toolName, outcome: outcome)
+            activeMessages = Self.applyingResolvedToolOutput(
+                resolvedParts,
+                forToolCallId: pendingApproval.toolCallId,
+                toolName: pendingApproval.toolName,
+                arguments: pendingApproval.arguments,
+                in: pausedResult.messages
+            )
+            let resumeEngine = IOSAgentToolEngine(
+                provider: provider,
+                executors: executors,
+                configuration: .init(
+                    maxSteps: remainingEngineSteps,
+                    honorApprovalPause: true
+                )
+            )
+            execution = await runEngine(
+                resumeEngine,
+                providerSetting: activeProviderSetting,
+                messages: activeMessages,
+                params: activeParams,
+                executionId: executionId,
+                timeoutSeconds: runTimeout,
+                liveModel: liveModel
+            )
+        }
+        if case .result(let finalResult) = execution, totalStepsExecuted > 0 {
+            execution = .result(IOSAgentToolEngineResult(
+                messages: finalResult.messages,
+                stepsExecuted: totalStepsExecuted + finalResult.stepsExecuted,
+                pendingApproval: finalResult.pendingApproval,
+                hitStepLimit: finalResult.hitStepLimit,
+                providerFailureMessage: finalResult.providerFailureMessage,
+                durabilityFailureMessage: finalResult.durabilityFailureMessage,
+                toolOutcomeUnknown: finalResult.toolOutcomeUnknown,
+                hitOutputLimit: finalResult.hitOutputLimit,
+                wasCancelled: finalResult.wasCancelled,
+                guardStopped: finalResult.guardStopped,
+                yielded: finalResult.yielded
+            ))
         }
         await MainActor.run { liveModel.finish() }
 
@@ -865,9 +999,9 @@ final class SubAgentRunner {
                 systemPrompt: prompt,
                 routing: "模型按需组建的一次性专家；只使用只读工具。",
                 toolAllowlist: Array(IOSSubAgentToolPolicy.readOnlyParentToolNames).sorted(),
-                maxTurns: 4,
+                maxTurns: IOSSubAgentRoleCatalog.defaultMaxTurns,
                 timeoutSeconds: 300,
-                outputBudgetChars: 12_000,
+                outputBudgetChars: IOSSubAgentRoleCatalog.defaultOutputBudgetChars,
                 allowsBrowserAutomation: false
             )
         } else if let resolved = IOSSubAgentRoleCatalog.resolve(roleId: roleId) {
@@ -898,11 +1032,87 @@ final class SubAgentRunner {
             systemPrompt: base.systemPrompt,
             routing: base.routing,
             toolAllowlist: effectiveToolAllowlist,
-            maxTurns: Self.clamp(maxTurnsOverride ?? base.maxTurns, lower: 2, upper: 8),
+            maxTurns: Self.clamp(
+                maxTurnsOverride ?? base.maxTurns,
+                lower: IOSSubAgentRoleCatalog.minMaxTurns,
+                upper: IOSSubAgentRoleCatalog.maxTurnsUpperBound
+            ),
             timeoutSeconds: base.timeoutSeconds,
-            outputBudgetChars: Self.clamp(outputBudgetCharsOverride ?? base.outputBudgetChars, lower: 4_000, upper: 24_000),
+            outputBudgetChars: Self.clamp(
+                outputBudgetCharsOverride ?? base.outputBudgetChars,
+                lower: 4_000,
+                upper: IOSSubAgentRoleCatalog.maxOutputBudgetChars
+            ),
             allowsBrowserAutomation: base.allowsBrowserAutomation
         )
+    }
+
+    private nonisolated static func executeApprovedTool(
+        _ box: SubAgentApprovedExecutorBox,
+        name: String,
+        arguments: String
+    ) async -> IOSAgentToolOutcome {
+        await box.executor.execute(name: name, arguments: arguments, isUserInitiated: true)
+    }
+
+    private static func outcomeParts(for toolName: String, outcome: IOSAgentToolOutcome) -> [UIMessagePart] {
+        switch outcome {
+        case .filled(let text):
+            return [UIMessagePart.Text(text: text, metadata: nil)]
+        case .filledParts(let parts):
+            return parts
+        case .replanRequired(let parts):
+            return parts
+        case .denied(let reason):
+            return [UIMessagePart.Text(
+                text: IOSToolFailurePayload.json(toolName: toolName, reason: reason, denied: true, status: "denied"),
+                metadata: nil
+            )]
+        case .failed(let reason), .durabilityFailure(let reason), .needsApproval(let reason):
+            return [UIMessagePart.Text(
+                text: IOSToolFailurePayload.json(toolName: toolName, reason: reason, status: "failed"),
+                metadata: nil
+            )]
+        case .outcomeUnknown(let parts):
+            return parts
+        }
+    }
+
+    private static func applyingResolvedToolOutput(
+        _ outputParts: [UIMessagePart],
+        forToolCallId toolCallId: String,
+        toolName: String,
+        arguments: String,
+        in messages: [UIMessage]
+    ) -> [UIMessage] {
+        let targetKey = toolCallId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "\(toolName):\(arguments)"
+            : toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return messages.map { message in
+            guard message.role == MessageRole.assistant else { return message }
+            var changed = false
+            let parts = message.parts.map { part -> UIMessagePart in
+                guard let tool = part as? UIMessagePart.Tool,
+                      tool.output.isEmpty,
+                      IOSAgentToolBatchExecutor.toolCallKey(tool) == targetKey else {
+                    return part
+                }
+                changed = true
+                return PromptTranscript.shared.doCopyTool(tool: tool, input: tool.input, output: outputParts)
+            }
+            guard changed else { return message }
+            return UIMessage(
+                id: message.id,
+                role: message.role,
+                parts: parts,
+                annotations: message.annotations,
+                createdAt: message.createdAt,
+                finishedAt: message.finishedAt,
+                modelId: message.modelId,
+                usage: message.usage,
+                translation: message.translation
+            )
+        }
     }
 
     private static func clamp(_ value: Int, lower: Int, upper: Int) -> Int {
@@ -932,6 +1142,11 @@ private final class SubAgentTimeoutState {
 /// KMP message/config objects are immutable for one engine invocation but are
 /// not imported as Swift `Sendable`. The child task owns this box for the run;
 /// no field is read again by the parent while the engine is executing.
+private final class SubAgentApprovedExecutorBox: @unchecked Sendable {
+    let executor: any IOSToolExecutor
+    init(executor: any IOSToolExecutor) { self.executor = executor }
+}
+
 private final class SubAgentEngineInput: @unchecked Sendable {
     let engine: IOSAgentToolEngine
     let providerSetting: ProviderSetting

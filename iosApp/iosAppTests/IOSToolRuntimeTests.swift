@@ -358,13 +358,14 @@ final class IOSToolRuntimeTests: XCTestCase {
 
     // MARK: - 工具输出漏斗收口（真机 1MB Exa 全文 bug 的兜底层）
 
-    private func makeRuntime() -> ChatToolRuntime {
+    private func makeRuntime(workspaceStore: IOSWorkspaceStore? = nil) -> ChatToolRuntime {
         ChatToolRuntime(
             settingsStore: SettingsStore(),
             sharedSettings: IOSSharedSettingsStore(userDefaults: isolatedDefaults()),
             localToolExecutor: nil,
             searchTransport: IOSURLSessionSearchHTTPTransport(),
-            mcpManager: IOSMcpManager(serverProvider: { [] })
+            mcpManager: IOSMcpManager(serverProvider: { [] }),
+            workspaceStore: workspaceStore ?? IOSWorkspaceStore()
         )
     }
 
@@ -414,9 +415,55 @@ final class IOSToolRuntimeTests: XCTestCase {
         let resolved = runtime.messagesByFinishingToolCall(toolCall, outputText: giant, in: messages)
         let text = try cappedText(from: resolved)
 
-        XCTAssertLessThanOrEqual(text.count, IOSToolOutputLimits.maxOutputChars + 64)
+        XCTAssertLessThanOrEqual(text.count, IOSToolOutputLimits.maxRichOutputChars + 256)
         XCTAssertTrue(text.hasPrefix("abcdefghij"))
         XCTAssertTrue(text.contains("…[truncated"))
+        XCTAssertTrue(text.contains("/workspace/tool-outputs/"), "Oversized output must spill to a workspace temp artifact with path pointer")
+    }
+
+    func testDynamicToolOutputBudgetScalesWithContextWindowAndSpillsReadableWorkspaceArtifact() async throws {
+        // Standard vs rich content scaling inside [64K, 240K]
+        let standardSmall = IOSToolOutputLimits.maxOutputChars(forToolName: "search_web", contextWindowTokens: 128_000)
+        let standardLarge = IOSToolOutputLimits.maxOutputChars(forToolName: "search_web", contextWindowTokens: 400_000)
+        let richSmall = IOSToolOutputLimits.maxOutputChars(forToolName: "scrape_web", contextWindowTokens: 128_000)
+        let richLarge = IOSToolOutputLimits.maxOutputChars(forToolName: "scrape_web", contextWindowTokens: 400_000)
+        XCTAssertEqual(standardSmall, 64_000)
+        XCTAssertEqual(standardLarge, 80_000)
+        XCTAssertEqual(richSmall, 160_000)
+        XCTAssertEqual(richLarge, 240_000)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ToolSpill-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let workspace = IOSWorkspaceStore(baseDirectory: tempDir)
+        let runtime = makeRuntime(workspaceStore: workspace)
+        let toolCall = makePendingToolCall(toolName: "scrape_web")
+        let messages = [makeAssistantMessage(parts: [toolCall])]
+        let lines = (1...6_000).map { "LINE-\($0): " + String(repeating: "x", count: 50) }.joined(separator: "\n")
+
+        let resolved = runtime.messagesByFinishingToolCall(
+            toolCall,
+            outputParts: [UIMessagePart.Text(text: lines, metadata: nil)],
+            in: messages,
+            contextWindowTokens: 128_000
+        )
+        let preview = try cappedText(from: resolved)
+        XCTAssertLessThanOrEqual(preview.count, 160_000)
+        XCTAssertTrue(preview.hasPrefix("LINE-1:"))
+        XCTAssertTrue(preview.contains("LINE-6000:"), "Plain text cap preserves both head and tail preview")
+        let pathRange = try XCTUnwrap(preview.range(of: #"/workspace/tool-outputs/[^\s\)\.]+\.txt"#, options: .regularExpression))
+        let spillPath = String(preview[pathRange])
+
+        // Model can read back arbitrary slices of the spilled file via workspace_file_read without polluting user files.
+        XCTAssertTrue(workspace.files.isEmpty)
+        XCTAssertTrue(workspace.artifacts.isEmpty)
+        let readJSON = await workspace.executeTool(
+            toolName: "workspace_file_read",
+            input: #"{"path":"\#(spillPath)","start_line":3000,"end_line":3002}"#
+        )
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(readJSON.utf8)) as? [String: Any])
+        XCTAssertEqual(payload["ok"] as? Bool, true)
+        XCTAssertTrue((payload["text"] as? String)?.contains("LINE-3000:") == true)
+        XCTAssertTrue((payload["text"] as? String)?.contains("LINE-3002:") == true)
     }
 
     func testFunnelCapsGiantJSONFailureOutputKeepingOkFalseContract() throws {
@@ -429,7 +476,7 @@ final class IOSToolRuntimeTests: XCTestCase {
         let resolved = runtime.messagesByFinishingToolCall(toolCall, outputText: output, in: messages)
         let text = try cappedText(from: resolved)
 
-        XCTAssertLessThanOrEqual(text.count, IOSToolOutputLimits.maxOutputChars + 64)
+        XCTAssertLessThanOrEqual(text.count, IOSToolOutputLimits.maxStandardOutputChars + 256)
         // 保形：仍可解析，ok:false 判定键保留，failureReason 契约不破坏。
         let data = try XCTUnwrap(text.data(using: .utf8))
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -479,7 +526,7 @@ final class IOSToolRuntimeTests: XCTestCase {
         let resolved = runtime.messagesByFinishingToolCall(toolCall, outputText: raw, in: messages)
         let text = try cappedText(from: resolved)
 
-        XCTAssertLessThanOrEqual(text.count, IOSToolOutputLimits.maxOutputChars + 64)
+        XCTAssertLessThanOrEqual(text.count, IOSToolOutputLimits.maxStandardOutputChars + 256)
         let data = try XCTUnwrap(text.data(using: .utf8))
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(payload["ok"] as? Bool, true)

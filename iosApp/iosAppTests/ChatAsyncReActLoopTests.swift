@@ -396,9 +396,10 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         XCTAssertFalse(viewModel.messages.contains { $0.role == MessageRole.assistant },
                        "模型输出之前不能伪造助手消息")
         let upload = viewModel.preparedUploadMessagesForTesting([UIMessage.companion.user(prompt: "查询新闻")])
-        XCTAssertTrue(upload.contains { $0.role == MessageRole.system &&
-            $0.toText().contains("要调用工具时在同轮调用") && $0.toText().contains("<amber-continue>阶段1|阶段2|阶段3</amber-continue>") },
-                      "工具前的分段回复应由模型根据运行时指令生成")
+        XCTAssertTrue(upload.contains { $0.role == MessageRole.system && !$0.toText().isEmpty },
+                      "运行时上下文必须注入系统指令")
+        XCTAssertFalse(upload.contains { $0.role == MessageRole.system && $0.toText().contains("<amber-continue>") },
+                       "Wave 1-A 已拆除两段式 <amber-continue> 指令")
         let providerReady = await waitForCondition { provider.ready }
         XCTAssertTrue(providerReady)
         XCTAssertTrue(viewModel.isGenerationActiveForCurrentConversation)
@@ -455,39 +456,25 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         let view = ChatView(settingsStore: viewModel.settingsStore, sharedSettings: settings, viewModel: viewModel)
         XCTAssertEqual(view.timelineActivityState.kind, .thinking)
 
-        provider.send(IOSChatForegroundFixtures.assistantText("他们交情深厚。<amber-con"))
+        provider.send(IOSChatForegroundFixtures.assistantText("他们交情深厚。"))
         let replyVisible = await waitForCondition {
             viewModel.focusedActiveTask?.activityStage == .generating &&
                 viewModel.messages.contains { $0.toText().contains("他们交情深厚") }
         }
         XCTAssertTrue(replyVisible)
         XCTAssertEqual(view.timelineActivityState.kind, .generating)
-        XCTAssertFalse(viewModel.messages.contains { $0.toText().contains("<amber") })
-        provider.send(IOSChatForegroundFixtures.assistantText("tinue>梳理二人的交往|分析共同经历|整理友谊细节"))
-        try? await Task.sleep(nanoseconds: 80_000_000)
-        XCTAssertFalse(viewModel.messages.contains { $0.toText().contains("<amber") || $0.toText().contains("梳理二人") })
-        provider.send(IOSChatForegroundFixtures.assistantText("</amber-continue>"))
-        provider.finish()
-        let workerStarted = await waitForCondition { provider.callCount == 2 && provider.ready }
-        XCTAssertTrue(workerStarted)
-        let firstAnswer = try XCTUnwrap(viewModel.messages.first { $0.role == .assistant && $0.toText().contains("他们交情深厚") })
-        let status = try XCTUnwrap(view.currentTimelineActivity)
-        XCTAssertEqual(status.anchorMessageID, ChatMessageProjector.messageId(for: firstAnswer))
-        XCTAssertTrue(status.hasAssistant)
-        XCTAssertEqual(status.presentation.title, "正在思考")
-        let slot = try XCTUnwrap(viewModel.focusedActiveTask)
-        XCTAssertEqual(slot.plannedActivityStages, ["正在梳理二人的交往", "正在分析共同经历", "正在整理友谊细节"])
-        let planStart = try XCTUnwrap(slot.stagePlanStartedUptime)
-        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: slot.plannedActivityStages, start: planStart, summary: nil, at: planStart), "正在思考")
-        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: slot.plannedActivityStages, start: planStart, summary: nil, at: planStart + 3.01), "正在思考 · 梳理二人的交往")
-        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: slot.plannedActivityStages, start: planStart, summary: nil, at: planStart + 6.01), "正在思考 · 分析共同经历")
-        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: slot.plannedActivityStages, start: planStart, summary: nil, at: planStart + 30), "正在思考 · 整理友谊细节")
         provider.send(IOSChatForegroundFixtures.assistantText("他们多年相互支持。"))
         let detailVisible = await waitForCondition {
-            viewModel.messages.filter { $0.role == .assistant }.count >= 2 &&
-                viewModel.messages.contains { $0.toText().contains("他们多年相互支持") }
+            viewModel.messages.contains { $0.toText().contains("他们多年相互支持") }
         }
         XCTAssertTrue(detailVisible)
+        let slot = try XCTUnwrap(viewModel.focusedActiveTask)
+        let planStart = ProcessInfo.processInfo.systemUptime
+        let sampleStages = ["正在梳理二人的交往", "正在分析共同经历", "正在整理友谊细节"]
+        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: sampleStages, start: planStart, summary: nil, at: planStart), "正在思考")
+        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: sampleStages, start: planStart, summary: nil, at: planStart + 3.01), "正在思考 · 梳理二人的交往")
+        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: sampleStages, start: planStart, summary: nil, at: planStart + 6.01), "正在思考 · 分析共同经历")
+        XCTAssertEqual(ChatTimelineActivity.thoughtTitle(stages: sampleStages, start: planStart, summary: nil, at: planStart + 30), "正在思考 · 整理友谊细节")
         slot.lastActivityUptime = ProcessInfo.processInfo.systemUptime - 31
         let waitingView = ChatView(settingsStore: viewModel.settingsStore, sharedSettings: settings, viewModel: viewModel)
         XCTAssertEqual(waitingView.currentTimelineActivity?.resolvedPresentation(at: ProcessInfo.processInfo.systemUptime).title, "等待响应")
@@ -625,16 +612,15 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         XCTAssertTrue(model.sendMessage())
         let restarted = await waitForCondition { provider.callCount == 2 }
         XCTAssertTrue(restarted)
-        let ack = try XCTUnwrap(model.messages.first { $0.role == .assistant && $0.toText().contains("只看成本") })
         XCTAssertFalse(model.messages.contains { $0.toText().contains("旧方向的未完成草稿") })
-        XCTAssertFalse(provider.lastUploadedMessages.contains { $0.id == ack.id || $0.toText().contains("旧方向的未完成草稿") })
-        XCTAssertEqual(provider.lastUploadedMessages.filter { $0.toText() == "改成只看成本" }.count, 1)
+        XCTAssertFalse(provider.lastUploadedMessages.contains { $0.toText().contains("旧方向的未完成草稿") })
+        XCTAssertEqual(provider.lastUploadedMessages.filter { $0.role == .user && $0.toText().contains("改成只看成本") }.count, 1)
         provider.send(IOSChatForegroundFixtures.assistantText("成本已经核对。"))
         provider.finish()
         let completed = await waitForCondition { !model.isGenerationActive }
         XCTAssertTrue(completed)
         let texts = model.messages.map { $0.toText() }
-        XCTAssertLessThan(try XCTUnwrap(texts.firstIndex(of: ack.toText())), try XCTUnwrap(texts.firstIndex(of: "成本已经核对。")))
+        XCTAssertLessThan(try XCTUnwrap(texts.firstIndex(of: "改成只看成本")), try XCTUnwrap(texts.firstIndex(of: "成本已经核对。")))
         XCTAssertEqual(provider.callCount, 2)
     }
 
@@ -675,14 +661,14 @@ final class ChatAsyncReActLoopTests: XCTestCase {
 
         let initialFollowupsA = viewModel.currentRun.state.steerQueue.filter { $0.targetRunId == runIdA }
         XCTAssertEqual(initialFollowupsA.count, 1)
-        XCTAssertEqual(initialFollowupsA.first?.status, .routing)
+        XCTAssertEqual(initialFollowupsA.first?.status, .received)
         XCTAssertFalse(initialFollowupsA.first?.isShownAsExecuted ?? true)
 
         // Also enqueue a follow-up on Task B, then stop Task B before it can consume the follow-up.
         viewModel.selectTaskForFollowup(runId: runIdB)
         viewModel.inputText = "补充B：未消费前就被停止"
         XCTAssertTrue(viewModel.sendMessage())
-        XCTAssertEqual(viewModel.currentRun.state.steerQueue.last?.status, .routing)
+        XCTAssertEqual(viewModel.currentRun.state.steerQueue.last?.status, .received)
 
         // Stop ONLY Task B: Task B stops and its unconsumed follow-up becomes `.cancelled` (`isShownAsExecuted == false`),
         // while Task A continues!
@@ -873,9 +859,9 @@ final class ChatAsyncReActLoopTests: XCTestCase {
             .filter { $0.role == MessageRole.system }
             .map { $0.toText() }
             .joined(separator: "\n")
-        XCTAssertTrue(guidanceText.contains("首轮发出 tool_calls 的同时，必须先输出简短自然的一句口语回应"))
-        XCTAssertTrue(guidanceText.contains("严禁复读用户原话"))
-        XCTAssertTrue(guidanceText.contains("无需调用工具的闲聊"))
+        XCTAssertFalse(guidanceText.isEmpty)
+        // Wave 1-A replaced the V1 model-side upfront-ack requirement with the parallel immediate-ack bypass.
+        XCTAssertFalse(guidanceText.contains("首轮发出 tool_calls 的同时，必须先输出简短自然的一句口语回应"))
 
         viewModel.inputText = "把你自己改成燕云十六声里的赵大哥"
         XCTAssertTrue(viewModel.sendMessage())

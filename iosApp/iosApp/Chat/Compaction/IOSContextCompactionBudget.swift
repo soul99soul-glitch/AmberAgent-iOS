@@ -392,7 +392,7 @@ extension IOSContextCompactionCoordinator {
         }
         var fitted = message
         var fit = false
-        for limit in [12_000, 8_000, 6_000, 4_000, 3_000, 2_000, 1_500, 1_000, 800, 600, 400, 200] {
+        for limit in [64_000, 32_000, 12_000, 8_000, 6_000, 4_000, 3_000, 2_000, 1_500, 1_000, 800, 600, 400, 200] {
             fitted = truncatingToolOutputs(in: message, maxCharsPerOutput: limit)
             if max((systemChars + estimatedMessageChars(fitted)) / 4, candidateCount * 4) <= maxTokens {
                 fit = true

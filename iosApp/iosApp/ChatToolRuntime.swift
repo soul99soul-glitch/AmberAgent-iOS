@@ -93,6 +93,12 @@ final class ChatToolRuntime {
         }
         return arbiter
     }
+
+    func consumeGenUiTurnArbiter(for runId: String, conversationId: KotlinUuid?) -> GenUiTurnArbiter? {
+        let key = runId.isEmpty ? (conversationId?.toHexDashString() ?? "ephemeral") : runId
+        genUiTurnArbiterOrder.removeAll { $0 == key }
+        return genUiTurnArbiters.removeValue(forKey: key)
+    }
     lazy var subAgentRunner = SubAgentRunner()
     /// Legacy `subagent_dispatch` shares the same pool selection and
     /// reservation semantics as thread orchestration. Its provider/model count
@@ -1096,9 +1102,22 @@ final class ChatToolRuntime {
     func messagesByFinishingToolCall(
         _ targetToolCall: UIMessagePart.Tool,
         outputParts: [UIMessagePart],
-        in messages: [UIMessage]
+        in messages: [UIMessage],
+        contextWindowTokens: Int? = nil,
+        usedContextTokens: Int = 0
     ) -> [UIMessage] {
         var didFinishToolCall = false
+        let resolvedWindow: Int?
+        if let contextWindowTokens {
+            resolvedWindow = contextWindowTokens
+        } else if let currentModel = sharedSettings.snapshot.getCurrentChatModel() {
+            resolvedWindow = ChatContextSnapshot.resolvedContextWindowTokens(
+                modelWindow: currentModel.contextWindowTokens.map { Int(truncating: $0) },
+                modelId: currentModel.modelId
+            )
+        } else {
+            resolvedWindow = nil
+        }
 
         return messages.map { message in
             guard message.role == MessageRole.assistant else { return message }
@@ -1124,12 +1143,27 @@ final class ChatToolRuntime {
                 } else {
                     persistedInput = toolPart.input
                 }
-                // 工具输出统一收口：总文本超上限就地截断（JSON 形态保形），
-                // 防止 Exa 全文等巨量输出被持久化进会话。
+                // 工具输出动态收口（64K–240K）：按工具类别与模型窗口缩放；超限时将
+                // 完整输出落盘至当前工作区临时产物文件并返回预览 + 读取路径指针。
+                let outputBudget = IOSToolOutputLimits.maxOutputChars(
+                    forToolName: toolPart.toolName,
+                    contextWindowTokens: resolvedWindow,
+                    usedContextTokens: usedContextTokens
+                )
                 return PromptTranscript.shared.doCopyTool(
                     tool: toolPart,
                     input: persistedInput,
-                    output: ChatToolOutputFormatter.cappedToolOutputParts(outputParts)
+                    output: ChatToolOutputFormatter.cappedToolOutputParts(
+                        outputParts,
+                        maxChars: outputBudget,
+                        spill: { [workspaceStore] raw in
+                            workspaceStore.saveToolOutputSpill(
+                                toolName: toolPart.toolName,
+                                toolCallId: toolPart.toolCallId,
+                                content: raw
+                            )
+                        }
+                    )
                 )
             }
 

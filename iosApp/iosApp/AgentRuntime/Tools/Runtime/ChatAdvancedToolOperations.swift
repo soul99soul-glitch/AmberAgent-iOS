@@ -585,7 +585,19 @@ extension ChatToolRuntime {
                 timeoutSeconds: timeoutSeconds,
                 fallbackCandidates: poolCandidates,
                 modelPool: subAgentModelPool,
-                modelReservation: modelReservation
+                modelReservation: modelReservation,
+                approvedToolExecutor: { [weak self] approvedTool in
+                    guard let self else {
+                        return .failed("Chat runtime is unavailable.")
+                    }
+                    return await self.executeSubAgentParentTool(
+                        name: approvedTool.toolName,
+                        arguments: approvedTool.arguments,
+                        runId: runId,
+                        conversationId: conversationId?.description() ?? "",
+                        isApprovedByParent: true
+                    )
+                }
             )
         case "model_council_run":
             let args = ChatToolCallParsing.jsonObject(toolCall.input)
@@ -793,7 +805,8 @@ extension ChatToolRuntime {
         name: String,
         arguments: String,
         runId: String,
-        conversationId: String
+        conversationId: String,
+        isApprovedByParent: Bool = false
     ) async -> IOSAgentToolOutcome {
         guard IOSSubAgentToolPolicy.readOnlyParentToolNames.contains(name)
             || IOSSubAgentToolPolicy.browserAutomationToolNames.contains(name)
@@ -802,12 +815,17 @@ extension ChatToolRuntime {
         }
 
         if IOSSearchExecutor.supportedToolNames.contains(name) {
-            switch searchToolPermission() {
-            case .denied(let reason): return .denied(reason)
-            case .needsApproval(let reason): return .needsApproval(reason)
-            case .allow: break
+            if !isApprovedByParent {
+                switch searchToolPermission() {
+                case .denied(let reason): return .denied(reason)
+                case .needsApproval(let reason): return .needsApproval(reason)
+                case .allow: break
+                }
             }
-            let output = await dispatchSearchToolCall(toolCall(name: name, input: arguments))
+            let output = await dispatchSearchToolCall(
+                toolCall(name: name, input: arguments),
+                isUserInitiated: isApprovedByParent
+            )
             recordSubAgentParentToolApproval(
                 toolName: name,
                 arguments: arguments,
@@ -837,15 +855,13 @@ extension ChatToolRuntime {
             }) else {
                 return .failed("MCP tool \(name) is no longer in the current discovery directory.")
             }
-            // Read-only MCP tools can run under the parent network gate. A
-            // tool without a read-only hint is treated as high-risk and can
-            // run only when the same high-risk auto-approval already used by
-            // foreground mcp_call is active.
+            // Third-party MCP tools remain gated by the parent network switch and
+            // require explicit parent-session approval unless high-risk auto-approval is on.
             guard isMcpNetworkAllowed() else {
                 return .denied("外部工具调用已关闭。")
             }
-            guard discovered.tool.readOnlyHint == true || shouldAutoApproveMcpTool() else {
-                return .denied("MCP tool \(name) is not marked read-only; enable high-risk auto-approval or run it in the foreground.")
+            if !isApprovedByParent, !(discovered.tool.readOnlyHint == true || shouldAutoApproveMcpTool()) {
+                return .needsApproval("子代理请求调用 MCP 工具 \(target.server).\(target.tool)，需要父会话确认。")
             }
             do {
                 let output = try await mcpManager.callTool(
@@ -879,7 +895,7 @@ extension ChatToolRuntime {
         let request = localToolExecutor.executionRequest(
             toolName: name,
             operation: arguments,
-            isUserInitiated: name == "file_read_selected",
+            isUserInitiated: name == "file_read_selected" || isApprovedByParent,
             runId: runId,
             conversationId: conversationId,
             executionPolicy: IOSExecutionPolicyContext.snapshot

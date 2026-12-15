@@ -587,7 +587,10 @@ struct IOSSearchExecutor {
         return IOSSearchRequest(query: trimmedInput, maxResults: sanitizedMaxResults(defaultMaxResults))
     }
 
-    static func scrapeRequest(from toolInput: String, defaultMaxChars: Int = 12_000) throws -> IOSScrapeRequest {
+    static func scrapeRequest(
+        from toolInput: String,
+        defaultMaxChars: Int = IOSToolOutputLimits.minRichOutputChars
+    ) throws -> IOSScrapeRequest {
         let trimmedInput = toolInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInput.isEmpty else { throw IOSSearchExecutorError.missingURL }
 
@@ -746,17 +749,20 @@ struct IOSSearchExecutor {
     /// 标记），保持合法 JSON 可解析——status/ok 等判定键不被破坏。content 压到
     /// 地板仍超限（巨型 title 等）时再收缩 title；仍超限则原样返回（保 JSON
     /// 可解析优先，宁可略微超窗）。
-    private static func cappedScrapeOutput(_ output: [String: Any]) -> String {
+    private static func cappedScrapeOutput(
+        _ output: [String: Any],
+        maxChars: Int = IOSToolOutputLimits.maxOutputChars(forToolName: "scrape_web", contextWindowTokens: nil)
+    ) -> String {
         var candidate = output
         var string = jsonString(candidate)
-        guard string.count > IOSToolOutputLimits.maxOutputChars,
+        guard string.count > maxChars,
               let content = candidate["content"] as? String, !content.isEmpty else {
             return string
         }
         let originalChars = content.count
         var contentLength = content.count
         var iterations = 0
-        while string.count > IOSToolOutputLimits.maxOutputChars, contentLength > 256, iterations < 24 {
+        while string.count > maxChars, contentLength > 256, iterations < 24 {
             iterations += 1
             contentLength = max(contentLength / 2, 256)
             let truncated = String(content.prefix(contentLength))
@@ -766,7 +772,7 @@ struct IOSSearchExecutor {
             candidate["truncated"] = true
             string = jsonString(candidate)
         }
-        if string.count > IOSToolOutputLimits.maxOutputChars,
+        if string.count > maxChars,
            let title = candidate["title"] as? String, title.count > 200 {
             candidate["title"] = String(title.prefix(200))
             candidate["truncated"] = true
@@ -1218,7 +1224,7 @@ struct IOSSearchExecutor {
     }
 
     private static func sanitizedMaxChars(_ value: Int) -> Int {
-        min(max(value, 1_000), 40_000)
+        min(max(value, 1_000), IOSToolOutputLimits.maxRichOutputChars)
     }
 
     private static func uuidString(_ uuid: KotlinUuid) -> String {

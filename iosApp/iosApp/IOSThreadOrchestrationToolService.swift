@@ -128,6 +128,20 @@ final class IOSThreadOrchestrationToolService {
     /// FINAL_ANSWER 正文摘要长度；截断说明和原文引用不计入此限额。
     static let finalAnswerMaxChars = 2_000
 
+    /// R3 Phase 2: Foreground main-session run handed off to background via
+    /// `handoffCurrentGenerationToBackground`, tracked in the same addressable
+    /// registry as spawned sub-agents so `list_agents`, `send_message`,
+    /// `interrupt_agent`, and `<active-background-jobs>` see a single source of truth.
+    struct HandedOffBackgroundJob: Equatable, Sendable {
+        let runId: String
+        let conversationHex: String
+        let jobPath: String
+        let objective: String
+        var latestStage: String
+        let startedAtMillis: Int64
+        let isDurableResponse: Bool
+    }
+
     /// 后台 job 的调度面（生产 = `IOSChatBackgroundGenerationCoordinator.shared`，
     /// 测试注入 fake 捕获 handoff）。childThreadId 一律用 hex-dash 字符串传递，
     /// 避免在 Swift 侧从字符串重建 KotlinUuid。
@@ -156,6 +170,10 @@ final class IOSThreadOrchestrationToolService {
 
         @discardableResult
         func cancelJob(runId: String) -> Bool
+
+        func isJobActive(runId: String) -> Bool
+        @discardableResult
+        func steerActiveJob(runId: String, message: String) -> Bool
     }
 
 
@@ -209,6 +227,13 @@ final class IOSThreadOrchestrationToolService {
     private let waitTimeoutMinMs: Int64
     private let waitTimeoutMaxMs: Int64
     private let waitTimeoutDefaultMs: Int64
+    /// R3 Phase 2: Unified registry of foreground runs handed off to background.
+    private var handedOffJobsByRunId: [String: HandedOffBackgroundJob] = [:]
+    private var backgroundJobObserverCleanup: (@Sendable () -> Void)?
+
+    deinit {
+        backgroundJobObserverCleanup?()
+    }
 
     private func acquireFollowupGate(for targetHex: String) async {
         guard !inFlightFollowupTargets.insert(targetHex).inserted else { return }
@@ -301,6 +326,137 @@ final class IOSThreadOrchestrationToolService {
             waitTimeoutMaxMs: waitTimeoutMaxMs,
             waitTimeoutDefaultMs: waitTimeoutDefaultMs
         )
+        self.controlCommands.activeHandedOffJobsProvider = { [weak self] parentHex in
+            self?.activeHandedOffJobs(forConversationHex: parentHex) ?? []
+        }
+        self.controlCommands.resolveHandedOffJob = { [weak self] target, parentHex in
+            self?.resolveHandedOffJob(target: target, parentHex: parentHex)
+        }
+        self.controlCommands.unregisterHandedOffJob = { [weak self] runId in
+            self?.unregisterHandedOffBackgroundJob(runId: runId)
+        }
+        if let coordinator = backgroundCoordinator as? IOSChatBackgroundGenerationCoordinator {
+            let token = coordinator.addBackgroundJobObserver(
+                onStageChanged: { [weak self] runId, stage in
+                    self?.updateHandedOffBackgroundJobStage(runId: runId, stage: stage)
+                },
+                onFinished: { [weak self] runId in
+                    self?.unregisterHandedOffBackgroundJob(runId: runId)
+                }
+            )
+            self.backgroundJobObserverCleanup = { [weak coordinator] in
+                Task { @MainActor in
+                    coordinator?.removeBackgroundJobObserver(token)
+                }
+            }
+        }
+    }
+
+    // MARK: - R3 Phase 2 Unified Background Job Registry
+
+    @discardableResult
+    func registerHandedOffBackgroundJob(
+        runId: String,
+        conversationId: KotlinUuid,
+        objective: String,
+        latestStage: String = "running",
+        startedAtMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        isDurableResponse: Bool = false
+    ) -> HandedOffBackgroundJob {
+        let trimmedRunId = runId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let convHex = conversationId.toHexDashString()
+        let shortId = String(trimmedRunId.prefix(8)).lowercased()
+        let cleanObjective = objective
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\n", with: " ")
+        let job = HandedOffBackgroundJob(
+            runId: trimmedRunId,
+            conversationHex: convHex,
+            jobPath: "/root/bg_\(shortId.isEmpty ? "job" : shortId)",
+            objective: cleanObjective.isEmpty ? "后台继续执行当前任务" : String(cleanObjective.prefix(160)),
+            latestStage: latestStage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "running" : latestStage,
+            startedAtMillis: startedAtMillis,
+            isDurableResponse: isDurableResponse
+        )
+        handedOffJobsByRunId[trimmedRunId] = job
+        return job
+    }
+
+    func updateHandedOffBackgroundJobStage(runId: String, stage: String) {
+        guard var job = handedOffJobsByRunId[runId] else { return }
+        let trimmed = stage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        job.latestStage = String(trimmed.prefix(120))
+        handedOffJobsByRunId[runId] = job
+    }
+
+    func unregisterHandedOffBackgroundJob(runId: String) {
+        handedOffJobsByRunId.removeValue(forKey: runId)
+    }
+
+    func activeHandedOffJobs(forConversationHex conversationHex: String) -> [HandedOffBackgroundJob] {
+        let normalized = conversationHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return [] }
+        // Prune finished jobs against live background coordinator when it reports active state.
+        let staleIds = handedOffJobsByRunId.values
+            .filter { $0.conversationHex == normalized && !backgroundCoordinator.isJobActive(runId: $0.runId) }
+            .map(\.runId)
+        for staleId in staleIds {
+            handedOffJobsByRunId.removeValue(forKey: staleId)
+        }
+        return handedOffJobsByRunId.values
+            .filter { $0.conversationHex == normalized }
+            .sorted { $0.startedAtMillis < $1.startedAtMillis }
+    }
+
+    func resolveHandedOffJob(target rawTarget: String, parentHex: String) -> HandedOffBackgroundJob? {
+        let target = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return nil }
+        let active = activeHandedOffJobs(forConversationHex: parentHex)
+        if let exact = active.first(where: { $0.runId == target || $0.jobPath == target }) {
+            return exact
+        }
+        let lowered = target.lowercased()
+        let prefixMatches = active.filter {
+            $0.runId.lowercased().hasPrefix(lowered) || $0.jobPath.lowercased() == lowered
+        }
+        return prefixMatches.count == 1 ? prefixMatches.first : nil
+    }
+
+    func parentConversationHex(forChildHex childHex: String) async -> String? {
+        guard let edge = await IOSOrchestrationPersistence.edgeFor(
+            childThreadId: childHex,
+            threadEdgeDao: threadEdgeDaoProvider()
+        ) else {
+            return nil
+        }
+        return edge.parentThreadId
+    }
+
+    /// Synchronous dynamic `<active-background-jobs>` envelope for the foreground main turn.
+    /// Returns nil when no handed-off or child background jobs are currently active so normal
+    /// turns have zero prompt overhead and untouched cache prefixes.
+    func activeBackgroundJobsPromptBlock(forConversationHex conversationHex: String) -> String? {
+        let handedOff = activeHandedOffJobs(forConversationHex: conversationHex)
+        let activeSubAgentTasks = taskStore.tasks.filter { task in
+            task.kind == .subAgent
+                && task.status == .running
+                && task.metadata["source_conversation_id"] == conversationHex
+        }
+        guard !handedOff.isEmpty || !activeSubAgentTasks.isEmpty else { return nil }
+        var lines: [String] = ["<active-background-jobs>"]
+        for job in handedOff {
+            lines.append("- id=\(job.runId) target=\(job.jobPath) kind=handed_off stage=\(job.latestStage) objective=\"\(job.objective)\"")
+        }
+        for task in activeSubAgentTasks {
+            let target = task.metadata["child_thread_id"] ?? task.metadata["agent_path"] ?? task.id
+            let nickname = task.metadata["pixel_nickname"] ?? task.title
+            let obj = String(task.objective.replacingOccurrences(of: "\n", with: " ").prefix(120))
+            lines.append("- id=\(task.id) target=\(target) kind=subagent name=\(nickname) stage=running objective=\"\(obj)\"")
+        }
+        lines.append("Use send_message(target, message) to steer an active background job, interrupt_agent(target) to stop it, or list_agents to inspect status. Unrelated chat or new tasks can be handled normally in the foreground.")
+        lines.append("</active-background-jobs>")
+        return lines.joined(separator: "\n")
     }
 
     // MARK: - Dispatch
@@ -1494,6 +1650,9 @@ extension IOSThreadOrchestrationToolService.BackgroundScheduling {
     var activeSubAgentJobCount: Int { 0 }
     var activeModelCounts: [String: Int] { [:] }
     var activeProviderCounts: [String: Int] { [:] }
+    func isJobActive(runId: String) -> Bool { true }
+    @discardableResult
+    func steerActiveJob(runId: String, message: String) -> Bool { false }
 }
 
 private extension String {

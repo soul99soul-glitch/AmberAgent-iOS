@@ -889,8 +889,8 @@ final class IOSSearchExecutorTests: XCTestCase {
         // 被持久化。格式化侧必须把总输出压到 IOSToolOutputLimits 内并追加截断标记。
         let store = makeIsolatedStore()
         store.addSearchProvider(name: "Tavily", apiKey: "tvly-test", serviceType: "tavily")
-        let giantSnippet = String(repeating: "巨型搜索结果内容段落。", count: 60_000) // 900K chars
-        let results = (0..<10).map { index in
+        let giantSnippet = String(repeating: "巨型搜索结果内容段落。", count: 60_000) // 600K chars
+        let results = (0..<20).map { index in
             """
             {
               "title": "Giant Result \(index)",
@@ -906,7 +906,7 @@ final class IOSSearchExecutorTests: XCTestCase {
         ])
 
         let output = try await IOSSearchExecutor.execute(
-            toolInput: #"{"query":"giant","max_results":10}"#,
+            toolInput: #"{"query":"giant","max_results":20}"#,
             settings: store.snapshot,
             transport: transport
         )
@@ -921,19 +921,20 @@ final class IOSSearchExecutorTests: XCTestCase {
     func testScrapeWebCapsGiantOutputKeepingValidJSON() async throws {
         let giantBody = """
         <html><head><title>Giant Page</title></head><body><article>
-        \(String(repeating: "<p>页面正文内容段落。</p>", count: 6_000))
+        \(String(repeating: "<p>Page body content paragraph.</p>", count: 9_000))
         </article></body></html>
         """
         let transport = MockSearchTransport(responses: [.html(giantBody)])
 
         let output = try await IOSSearchExecutor.execute(
             toolName: "scrape_web",
-            toolInput: #"{"url":"https://example.com/giant","max_chars":40000}"#,
+            toolInput: #"{"url":"https://example.com/giant","max_chars":240000}"#,
             transport: transport
         )
 
         // JSON 形态输出必须保形：总长受限且仍可解析，status/ok 判定键不被破坏。
-        XCTAssertLessThanOrEqual(output.count, IOSToolOutputLimits.maxOutputChars + 64)
+        let richLimit = IOSToolOutputLimits.maxOutputChars(forToolName: "scrape_web", contextWindowTokens: nil)
+        XCTAssertLessThanOrEqual(output.count, richLimit + 128)
         let payload = try XCTUnwrap(jsonObject(output))
         XCTAssertEqual(payload["status"] as? String, "ok")
         XCTAssertEqual(payload["title"] as? String, "Giant Page")

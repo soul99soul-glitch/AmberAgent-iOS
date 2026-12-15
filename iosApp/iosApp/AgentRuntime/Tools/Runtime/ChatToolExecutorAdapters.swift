@@ -449,7 +449,17 @@ extension ChatToolRuntime {
                                 inputSnapshotRef: "tool_call:\(call.toolCallId)")) == true else {
                             return .durabilityFailure("无法保存跨设备发送的待确认状态。")
                         }
-                        let allow = await coordinator.egressApprovals.wait(for: request, conversationId: owner)
+                        let parentOwner: String?
+                        if isOrchestratedChild, let svc = self.orchestrationToolService {
+                            parentOwner = await svc.parentConversationHex(forChildHex: owner)
+                        } else {
+                            parentOwner = nil
+                        }
+                        let allow = await coordinator.egressApprovals.wait(
+                            for: request,
+                            conversationId: owner,
+                            parentConversationId: parentOwner
+                        )
                         guard !Task.isCancelled else { return .denied("任务已取消。") }
                         guard (try? await coordinator.runStore.transition(runId: runId, expected: .awaitingPermission, to: .running)) == true,
                               await ledger.recordToolCallStarted(runId: runId, toolCallId: call.toolCallId, toolName: toolName,

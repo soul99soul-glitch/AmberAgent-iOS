@@ -104,7 +104,7 @@ extension ChatViewModel {
                     if self.isCurrentConversation(owner.conversationId) { self.bumpMessageRevision(reason: .toolResultAppended) }
                 }
             }
-            let after = beforeWrite == baseline
+            let after = (saved || beforeWrite == baseline)
                 ? targetConversationId.flatMap { store?.writeBaseline(for: $0) } : baseline
             var accepted = owner.messagePersistencePendingCount > 1 ? previous?.acceptedBaselines ?? [] : []
             for value in [baseline, after].compactMap({ $0 }) where !accepted.contains(value) {

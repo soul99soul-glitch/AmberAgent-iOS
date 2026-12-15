@@ -740,10 +740,99 @@ final class IOSSubAgentEngineRunnerTests: XCTestCase {
         // Custom role identity + clamped budgets surface in the result.
         XCTAssertTrue(result.contains("\"role_id\":\"custom\""), result)
         XCTAssertTrue(result.contains("\"role_name\":\"Animation Reviewer\""), result)
-        // max_turns 99 -> clamped to 8; output budget 999999 -> clamped to
-        // 24000 chars. The report budget must not become a provider max-token
-        // limit; no parent limit means the provider chooses its normal limit.
+        // max_turns 99 -> clamped to 32 (Q4: default 16, upper 32); output budget
+        // clamped to IOSSubAgentRoleCatalog.maxOutputBudgetChars.
+        XCTAssertEqual(IOSSubAgentRoleCatalog.defaultMaxTurns, 16)
+        XCTAssertEqual(IOSSubAgentRoleCatalog.maxTurnsUpperBound, 32)
+        XCTAssertTrue(runner.lastTask?.budgetSummary.contains("turns 32") == true)
         XCTAssertNil(provider.seenMaxTokens)
+    }
+
+    func testRunViaEngineBubblesApprovalToParentAndResumesOnApproveAndDeny() async throws {
+        final class ApprovalGatedSearchExecutor: IOSToolExecutor {
+            var directCalls = 0
+            func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
+                directCalls += 1
+                if isUserInitiated {
+                    return .filled(#"{"ok":true,"results":["approved-hit"]}"#)
+                }
+                return .needsApproval("需要父会话确认 search_web")
+            }
+        }
+
+        // 1. Approved path: sub-agent pauses, bubbles approval to parent, executes tool, and finishes cleanly.
+        let searchCall = makeMessage(
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Tool(
+                toolCallId: "sub-call-1",
+                toolName: "search_web",
+                input: #"{"query":"amber"}"#,
+                output: [],
+                approvalState: ToolApprovalState.Auto.shared,
+                streamIndex: nil,
+                metadata: nil
+            )]
+        )
+        let reportCall = makeMessage(
+            role: MessageRole.assistant,
+            parts: [UIMessagePart.Tool(
+                toolCallId: "sub-report-1",
+                toolName: "subagent_report",
+                input: #"{"summary":"approved search completed"}"#,
+                output: [],
+                approvalState: ToolApprovalState.Auto.shared,
+                streamIndex: nil,
+                metadata: nil
+            )]
+        )
+        let doneText = makeMessage(role: MessageRole.assistant, parts: [UIMessagePart.Text(text: "Done.", metadata: nil)])
+        let approveProvider = ScriptedProvider([searchCall, reportCall, doneText])
+        let gatedExecutor = ApprovalGatedSearchExecutor()
+        var promptedTools: [String] = []
+        let runner = SubAgentRunner(taskStore: IOSAdvancedTaskStore(
+            userDefaults: UserDefaults(suiteName: "subagent-approval-\(UUID().uuidString)")!,
+            storageKey: "tasks"
+        ))
+
+        let approveResult = await runner.runViaEngine(
+            objective: "Search with parent approval",
+            roleId: "explorer",
+            requestedToolScope: ["search_web"],
+            providerSetting: makeProviderSetting(),
+            modelId: "test-model",
+            parentToolExecutors: ["search_web": gatedExecutor],
+            sourceConversationId: "parent-conv-1",
+            provider: approveProvider,
+            approvalHandler: { pending in
+                promptedTools.append(pending.toolName)
+                return true
+            }
+        )
+        XCTAssertEqual(promptedTools, ["search_web"])
+        XCTAssertTrue(approveResult.contains("\"ok\":true"), approveResult)
+        XCTAssertTrue(approveResult.contains("approved search completed"), approveResult)
+        XCTAssertEqual(gatedExecutor.directCalls, 2)
+
+        // 2. Denied path: sub-agent receives structured denial and resumes to conclude honestly.
+        let denyProvider = ScriptedProvider([
+            searchCall,
+            makeMessage(role: MessageRole.assistant, parts: [UIMessagePart.Text(text: "搜索未获父会话批准，已停止检索。", metadata: nil)])
+        ])
+        let denyExecutor = ApprovalGatedSearchExecutor()
+        let denyResult = await runner.runViaEngine(
+            objective: "Search denied by parent",
+            roleId: "explorer",
+            requestedToolScope: ["search_web"],
+            providerSetting: makeProviderSetting(),
+            modelId: "test-model",
+            parentToolExecutors: ["search_web": denyExecutor],
+            sourceConversationId: "parent-conv-1",
+            provider: denyProvider,
+            approvalHandler: { _ in false }
+        )
+        XCTAssertTrue(denyResult.contains("\"ok\":true"), denyResult)
+        XCTAssertTrue(denyResult.contains("搜索未获父会话批准"), denyResult)
+        XCTAssertEqual(denyExecutor.directCalls, 1)
     }
 
     func testRunViaEngineCustomRoleClampsLowBudgetsUpToDefaults() async {

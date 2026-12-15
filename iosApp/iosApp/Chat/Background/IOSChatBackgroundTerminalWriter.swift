@@ -7,10 +7,12 @@ import UIKit
 @MainActor
 extension IOSChatBackgroundGenerationCoordinator {
     func finalizeGenUI(_ messages: [UIMessage], job: IOSChatBackgroundRuntimeJob, succeeded: Bool) -> [UIMessage] {
-        IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+        let arbiter = job.toolRuntime.consumeGenUiTurnArbiter(for: job.runId, conversationId: job.conversationId)
+        return IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
             messages, baseline: job.runDisplayBaseline, succeeded: succeeded,
             setting: job.toolRuntime.sharedSettings.snapshot.agentRuntime.generativeUi,
-            allowsNativeFence: job.generativeUiRequirement.allowsNativeFence
+            allowsNativeFence: job.generativeUiRequirement.allowsNativeFence,
+            arbiter: arbiter
         )
     }
 

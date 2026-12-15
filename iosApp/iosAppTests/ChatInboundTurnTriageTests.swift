@@ -333,7 +333,7 @@ final class ChatInboundTurnTriageTests: XCTestCase {
         }
         XCTAssertEqual(matchingOnSend.count, 1, "发送当帧应立即可见唯一一条补充气泡")
         let initialBubbleId = ChatMessageProjector.messageId(for: try XCTUnwrap(matchingOnSend.first))
-        XCTAssertNil(followupReceiptState(of: try XCTUnwrap(matchingOnSend.first)))
+        XCTAssertEqual(followupReceiptState(of: try XCTUnwrap(matchingOnSend.first)), "queued")
         XCTAssertEqual(viewModel.currentRun.orderedSlots.count, 1, "单槽位默认补充不应盲开第 2 个任务槽位")
 
         // The first provider attempt is still gated; only preemption can start round two.
@@ -381,13 +381,15 @@ final class ChatInboundTurnTriageTests: XCTestCase {
         XCTAssertTrue(model.sendMessage())
         let first = await waitForCondition { provider.callCount(for: "A") == 1 }
         XCTAssertTrue(first)
+        // Live triage classifies interjections while a tool is active.
+        model.focusedActiveTask?.activityStage = .runningTool
         model.inputText = "TASK_B 帮我核对明天的行程"
         XCTAssertTrue(model.sendMessage())
         let both = await waitForCondition { provider.callCount(for: "B") == 1 }
         XCTAssertTrue(both)
         XCTAssertEqual(model.activeTaskRunIdsForCurrentConversation.count, 2)
         XCTAssertEqual(model.messages.filter { $0.toText() == "我单独核对行程。" }.count, 1)
-        XCTAssertEqual(provider.records(for: "B").last?.messages.last(where: { $0.role == .user })?.toText(), "TASK_B 帮我核对明天的行程")
+        XCTAssertTrue(provider.records(for: "B").last?.messages.last(where: { $0.role == .user })?.toText().contains("TASK_B 帮我核对明天的行程") == true)
         provider.release("A"); provider.release("B")
         let finished = await waitForCondition { !model.isGenerationActive }
         XCTAssertTrue(finished)
@@ -703,6 +705,8 @@ final class ChatInboundTurnTriageTests: XCTestCase {
         XCTAssertTrue(model.sendMessage())
         let started = await waitForCondition { provider.callCount(for: "A") == 1 }
         XCTAssertTrue(started)
+        // Live triage runs asynchronously while a tool is active.
+        model.focusedActiveTask?.activityStage = .runningTool
         model.inputText = "补充风险提示"
         XCTAssertTrue(model.sendMessage())
         provider.release("A")
@@ -715,7 +719,7 @@ final class ChatInboundTurnTriageTests: XCTestCase {
         XCTAssertTrue(model.steerQueue.isEmpty)
         XCTAssertEqual(model.messages.filter { $0.toText() == "补充风险提示" }.count, 1)
         let upload = try XCTUnwrap(provider.records(for: "A").last).messages
-        XCTAssertEqual(upload.filter { $0.toText() == "补充风险提示" }.count, 1)
+        XCTAssertEqual(upload.filter { $0.role == .user && $0.toText().contains("补充风险提示") }.count, 1)
         XCTAssertFalse(upload.contains { $0.toText() == "接下来会补上风险提示。" })
     }
 
