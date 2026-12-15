@@ -535,6 +535,7 @@ struct IOSHandOffContentToAmberIntent: IOSAmberNavigationIntent {
         "把文本、任务事项、动态便签或专职助手上下文直接递交给 Amber 处理。",
         table: "AppIntents"
     ))
+    static let supportedModes: IntentModes = .foreground(.immediate)
 
     @Parameter(title: LocalizedStringResource("内容", table: "AppIntents"))
     var text: String?
@@ -607,7 +608,8 @@ struct IOSHandOffContentToAmberIntent: IOSAmberNavigationIntent {
         return try IOSAppIntentError.validatedPrompt(truncated)
     }
 
-    func perform() async throws -> some IntentResult & OpensIntent & ProvidesDialog {
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
         let prompt = try Self.composeHandoffPrompt(
             text: text,
             instruction: instruction,
@@ -615,9 +617,7 @@ struct IOSHandOffContentToAmberIntent: IOSAmberNavigationIntent {
             task: task,
             note: note
         )
-        return try await openPrompt(
-            prompt,
-            dialog: IntentDialog(LocalizedStringResource("已把内容交给 Amber 处理。", table: "AppIntents"))
-        )
+        try submitPrompt(prompt, target: .current)
+        return .result(dialog: IntentDialog(LocalizedStringResource("已把内容交给 Amber 处理。", table: "AppIntents")))
     }
 }

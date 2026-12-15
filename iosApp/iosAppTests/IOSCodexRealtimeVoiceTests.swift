@@ -1714,7 +1714,9 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
 
         // 4. Subsequent text conversation context still includes all spoken transcripts.
         let contextMessages = vm.messagesByInjectingRuntimeContext(vm.messages)
-        let contextTexts = contextMessages.map { $0.toText() }
+        let contextTexts = contextMessages.map {
+            $0.role == .user ? ChatRuntimeContextBuilder.realUserText(of: $0) : $0.toText()
+        }
         XCTAssertTrue(contextTexts.contains("我到家了"))
         XCTAssertTrue(contextTexts.contains(longReply))
         XCTAssertTrue(contextTexts.contains("帮我查明天北京天气"))

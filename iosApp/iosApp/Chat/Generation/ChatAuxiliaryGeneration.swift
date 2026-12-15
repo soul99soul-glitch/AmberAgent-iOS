@@ -381,7 +381,9 @@ extension ChatViewModel {
                                  recent: recentList, latest: latest, addition: addition,
                                  conversationId: slot.conversationId, fallbackModel: slot.params.model,
                                  provider: auxiliaryTextProvider)
-        guard !slot.suppressTools, slot.voiceCallId == nil, slot.handoffAutoGreetKey == nil else { return }
+        let isVoiceDelegation = slot.onVoiceUpdate != nil
+            || slot.baselineMessages.last(where: { $0.role == .user }).map(ChatMessageProjector.isVoiceDelegationTrigger) == true
+        guard !slot.suppressTools, slot.voiceCallId == nil, !isVoiceDelegation, slot.handoffAutoGreetKey == nil else { return }
         let capabilityDomains = Self.immediateAckCapabilityDomains(for: slot, settings: sharedSettings)
         Self.refreshImmediateAck(
             slot.personaStatus,

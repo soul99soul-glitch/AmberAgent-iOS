@@ -1,6 +1,6 @@
 # Amber Cross-Device Health Sync Contract v1
 
-Status: **Frozen v1** (`schemaVersion = 1`)  
+Status: **Frozen v1** (`schemaVersion = 1`)
 Scope: iOS HealthKit ingestion & incremental upload → Cloud `HealthSyncStore` → Cloud Agent / macOS / Android / HarmonyOS consumption.
 
 ---
