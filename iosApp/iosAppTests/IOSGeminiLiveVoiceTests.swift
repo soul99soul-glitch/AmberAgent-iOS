@@ -68,6 +68,7 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
 
         let tools = try XCTUnwrap(setup["tools"] as? [[String: Any]])
         let decls = try XCTUnwrap(tools.first?["functionDeclarations"] as? [[String: Any]])
+        XCTAssertTrue(decls.contains { $0["name"] as? String == VoiceCompanionRequest.name })
         let delegateTool = try XCTUnwrap(decls.first)
         XCTAssertEqual(delegateTool["name"] as? String, "delegate_to_main_brain")
         XCTAssertEqual(delegateTool["behavior"] as? String, "NON_BLOCKING")
@@ -139,6 +140,12 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         XCTAssertEqual((setup["historyConfig"] as? [String: Bool])?["initialHistoryInClientContent"], true)
         let history = try XCTUnwrap(firstSocket.sentObjects.last?["clientContent"] as? [String: Any])
         XCTAssertEqual(history["turnComplete"] as? Bool, true)
+
+        try await transport.sendProactive("刚才有结果了。")
+        let proactive = try XCTUnwrap(firstSocket.sentObjects.last?["clientContent"] as? [String: Any])
+        XCTAssertEqual(proactive["turnComplete"] as? Bool, true)
+        let turns = try XCTUnwrap(proactive["turns"] as? [[String: Any]])
+        XCTAssertEqual((turns.first?["parts"] as? [[String: String]])?.first?["text"], "刚才有结果了。")
 
         // 1. Server sends PCM 24kHz audio + outputTranscription + interrupted -> flushes audio
         let pcm24k = Data([0x10, 0x00, 0x20, 0x00])
@@ -245,6 +252,33 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         await session.startCall(viewModel: vm, sharedSettings: settings)
         XCTAssertEqual(session.phase, .listening)
         return (session, vm, socket, audio, executor)
+    }
+
+    func testCompanionFunctionKeepsControlInThisCallAndPulsesAfterSilence() async throws {
+        let (session, vm, socket, _, executor) = try await startLiveCall()
+        defer { session.endCall() }
+        let call: [String: Any] = [
+            "name": VoiceCompanionRequest.name, "id": "companion-1",
+            "args": ["enabled": true, "durationMinutes": 45, "contextHint": "外面冷，想听故事"]
+        ]
+        socket.emitJSON(["toolCall": ["functionCalls": [call, call]]])
+        for _ in 0..<50 where socket.responses.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(socket.responses.count, 1)
+        let reply = try XCTUnwrap(socket.responses.first?["response"] as? [String: Any])
+        let result = try XCTUnwrap(reply["result"] as? String)
+        XCTAssertTrue(result.contains("45 分钟"))
+        XCTAssertTrue(result.contains("距上次互动"))
+        XCTAssertTrue(executor.executedPrompts.isEmpty)
+        session.pollProactiveVoice(now: Date().addingTimeInterval(21))
+        for _ in 0..<50 where socket.sentObjects.last?["clientContent"] == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let content = try XCTUnwrap(socket.sentObjects.last?["clientContent"] as? [String: Any])
+        let turns = try XCTUnwrap(content["turns"] as? [[String: Any]])
+        let text = try XCTUnwrap((turns.first?["parts"] as? [[String: String]])?.first?["text"])
+        XCTAssertTrue(text.contains("陪伴还剩约 45 分钟"))
+        XCTAssertTrue(text.contains("外面冷，想听故事"))
+        XCTAssertFalse(vm.messages.contains { $0.toText().contains("陪伴参考资料") })
     }
 
     func testManualInterruptSilencesOnlyCurrentGeminiTurnAndPreservesDelegation() async throws {

@@ -1045,6 +1045,16 @@ actor CodexRealtimeSignalingClient {
         }
     }
 
+    func sendProactive(_ text: String) async throws {
+        guard let socket = activeSocket else { throw CodexRealtimeError.sidebandNotConnected }
+        let item = CodexRealtimeInitialItem(role: .user, text: text).jsonObject()
+        let payload = try JSONSerialization.data(withJSONObject: ["type": "conversation.item.create", "item": item])
+        try await socket.sendText(String(decoding: payload, as: UTF8.self))
+        try Task.checkCancellation()
+        guard isCurrentSocket(socket) else { throw CodexRealtimeError.sidebandNotConnected }
+        try await socket.sendText(#"{"type":"response.create"}"#)
+    }
+
     func closeGracefully() async {
         if let socket = activeSocket {
             let closePayload = CodexRealtimeWireProtocol.makeSessionClosePayload()
@@ -1433,7 +1443,7 @@ enum CodexRealtimePromptBuilder {
         }
 
         // 4. Spoken style & main-brain delegation rules.
-        sections.append(VoiceCallPromptPolicy.spokenStylePrompt)
+        sections.append(VoiceCallPromptPolicy.baseStyle)
         sections.append("""
         【主脑委派规则】
         - 日常闲聊、快速问答、追问澄清请直接自然口语回答；后台有长任务运行时照常陪用户自然闲聊，不要因为闲聊中断正在跑的任务。

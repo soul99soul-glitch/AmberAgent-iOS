@@ -511,7 +511,11 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
             XCTAssertLessThanOrEqual(text.utf8.count, 500)
             reassembledResult.append(text)
         }
-        XCTAssertEqual(reassembledResult, longBrainResult)
+        let tag = try XCTUnwrap(reassembledResult.range(
+            of: #"^\[当前 \d{2}:\d{2} · 已通话 \d+ 分钟 · 距上次互动 \d+ (秒|分钟)\] "#,
+            options: .regularExpression
+        ))
+        XCTAssertEqual(String(reassembledResult[tag.upperBound...]), longBrainResult)
 
         // 3. Model speaks answer -> output_transcript.added + turn.done(assistant) synced to timeline
         fakeSocket.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"a1","text":"明天北京晴转多云，下午三点有产品评审。"}}"#)
