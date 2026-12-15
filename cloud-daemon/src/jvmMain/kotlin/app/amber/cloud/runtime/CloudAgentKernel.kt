@@ -1716,6 +1716,8 @@ class CloudAgentKernel(
             vault = vault,
             workspaceDir = workspaceDir,
             deviceContextStore = gatewayState.deviceContextStore,
+            healthSyncStore = gatewayState.healthSyncStore,
+            deviceToolMailbox = gatewayState.deviceToolMailbox,
             pairedIosDevicesProvider = { gatewayState.loadDevicesStrict() },
             deviceToolExecutor = deviceToolExecutor,
             proactiveMonitorStore = proactiveMonitorStore,

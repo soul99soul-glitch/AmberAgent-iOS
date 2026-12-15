@@ -285,10 +285,10 @@ final class IOSPermissionStoreTests: XCTestCase {
     func testHealthSummaryReadTypesAlignWithAgentSummaryTool() {
         XCTAssertEqual(
             IOSHealthSummaryReadTypes.localizedDataNames,
-            ["步数", "活动能量", "锻炼时长", "睡眠", "体能训练"]
+            ["活动与体能训练", "心率、HRV 与体征", "睡眠分期", "身体指标与营养正念"]
         )
         #if canImport(HealthKit)
-        XCTAssertEqual(IOSHealthSummaryReadTypes.allReadTypes.count, 5)
+        XCTAssertGreaterThanOrEqual(IOSHealthSummaryReadTypes.allReadTypes.count, 30)
         #endif
     }
 

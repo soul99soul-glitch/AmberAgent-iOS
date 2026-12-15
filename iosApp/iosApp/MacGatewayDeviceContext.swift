@@ -297,6 +297,7 @@ extension MacGatewayStore {
         if self.client === client, endpointRole == .cloud {
             await syncCloudMemoryIfNeeded(trigger: .foreground, observedRev: nil)
             let syncedTodos = await syncCloudTodos()
+            _ = await IOSHealthSyncService.shared.syncIfNeeded(trigger: .foreground)
             if self.client === client {
                 let bridge = ProactiveInsightSignalBridge.shared
                 if syncedTodos {
