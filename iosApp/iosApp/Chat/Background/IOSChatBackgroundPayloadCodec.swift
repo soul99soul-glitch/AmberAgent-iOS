@@ -354,6 +354,7 @@ extension IOSChatBackgroundGenerationCoordinator {
         let declarations = ToolKt.iosToolDeclarations(names: names)
             + IOSWakeToolCatalog.declarations.filter { names.contains($0.name) }
             + IOSShortcutAuthoringToolCatalog.declarations.filter { names.contains($0.name) }
+            + IOSShortcutRunnerToolCatalog.declarations.filter { names.contains($0.name) }
             + AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations().filter { names.contains($0.name) }
             + BotCollaborationToolCatalog.declarations.filter { names.contains($0.name) }
             + ([IOSMessageReactionToolCatalog.declaration].filter { names.contains($0.name) })

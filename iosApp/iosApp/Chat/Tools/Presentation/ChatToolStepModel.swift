@@ -470,6 +470,7 @@ struct ChatToolStepModel: Identifiable {
         PersonalTodoToolCatalog.completeToolName: "更新待办状态",
         PersonalTodoToolCatalog.listToolName: "查看待办列表",
         LeaveNoteToolCatalog.toolName: "留一条便签",
+        IOSShortcutRunnerToolCatalog.toolName: "运行快捷指令",
         IOSRelayToolCatalog.deviceListToolName: "查看已配对设备",
         IOSRelayToolCatalog.sendToDeviceToolName: "发消息给其他设备",
         IOSRelayToolCatalog.deviceCallToolName: "调用其他设备能力",
@@ -593,6 +594,8 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在查看待办列表")
         case LeaveNoteToolCatalog.toolName:
             return Self.localized("正在写便签")
+        case IOSShortcutRunnerToolCatalog.toolName:
+            return Self.localized("正在运行快捷指令")
         case IOSRelayToolCatalog.deviceListToolName,
              IOSRelayToolCatalog.sendToDeviceToolName,
              IOSRelayToolCatalog.deviceCallToolName,

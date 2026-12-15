@@ -57,6 +57,11 @@ extension ChatToolRuntime {
                 .filled(await IOSShortcutAuthoringToolExecutor.execute(input: arguments))
             }
         }
+        for name in IOSShortcutRunnerToolCatalog.toolNames where availableToolNames.contains(name) {
+            executors[name] = IOSClosureToolExecutor { _, _, _ in
+                .failed(IOSShortcutRunnerToolExecutor.backgroundDeniedJSON())
+            }
+        }
         let phoneExecutor = IOSPhoneControlToolExecutor(runID: runId)
         for name in IOSPhoneControlToolCatalog.toolNames where availableToolNames.contains(name) {
             if name == "phone_add_app" {
@@ -791,6 +796,7 @@ extension ChatToolRuntime {
         .union(IOSRelayToolCatalog.toolNames)
         .union(IOSWakeToolCatalog.toolNames)
         .union(IOSShortcutAuthoringToolCatalog.toolNames)
+        .union(IOSShortcutRunnerToolCatalog.toolNames)
         .union(IOSSkillToolCatalog.toolNames)
         .union(IOSMcpManagementToolCatalog.toolNames)
         .union(IOSProviderConfigToolCatalog.toolNames)

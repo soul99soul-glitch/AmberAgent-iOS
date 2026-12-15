@@ -938,8 +938,8 @@ extension ChatViewModel {
              [IOSPhoneControlToolCatalog.preflightToolName]),
             (["工作区", "文件", "保存文档", "workspace", "artifact"],
              ["workspace_list", "workspace_read", "workspace_search"]),
-            (["快捷指令", "shortcut"],
-             [IOSShortcutAuthoringToolCatalog.compose]),
+            (["快捷指令", "shortcut", "homekit", "米家", "开灯", "关灯", "备忘录", "专注模式", "低电量"],
+             [IOSShortcutRunnerToolCatalog.toolName, IOSShortcutAuthoringToolCatalog.compose]),
         ]
 
         let matchedBuckets = intentBuckets
@@ -1327,6 +1327,7 @@ final class ChatStaticToolDeclarationCache {
         var tools: [Tool] = []
         tools.append(contentsOf: IOSWakeToolCatalog.declarations)
         tools.append(contentsOf: IOSShortcutAuthoringToolCatalog.declarations)
+        tools.append(contentsOf: IOSShortcutRunnerToolCatalog.declarations)
         tools.append(IOSPhoneControlToolCatalog.preflightDeclaration)
         return tools
     }()

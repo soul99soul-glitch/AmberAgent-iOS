@@ -146,6 +146,12 @@ struct ChatComposerApprovalCards: View {
                     onApprove: {
                         viewModel.approvePendingMcpTool(requestId: request.id)
                     },
+                    onApproveAndWhitelist: request.shortcutWhitelistName.map { shortcutName in
+                        {
+                            IOSShortcutAllowlistStore.shared.add(shortcutName)
+                            viewModel.approvePendingMcpTool(requestId: request.id)
+                        }
+                    },
                     onDeny: {
                         viewModel.denyPendingMcpTool(requestId: request.id)
                     }

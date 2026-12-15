@@ -934,6 +934,7 @@ final class ChatToolRuntime {
         .union(IOSRelayToolCatalog.toolNames)
         .union(IOSWakeToolCatalog.toolNames)
         .union(IOSShortcutAuthoringToolCatalog.toolNames)
+        .union(IOSShortcutRunnerToolCatalog.toolNames)
         .union(IOSSkillToolCatalog.toolNames)
         .union(IOSMcpManagementToolCatalog.toolNames)
         .union(IOSProviderConfigToolCatalog.toolNames)
@@ -1162,6 +1163,8 @@ final class ChatToolRuntime {
         case let name where IOSWakeToolCatalog.toolNames.contains(name):
             true
         case let name where IOSShortcutAuthoringToolCatalog.toolNames.contains(name):
+            true
+        case let name where IOSShortcutRunnerToolCatalog.toolNames.contains(name):
             true
         case let name where IOSAppleAgentToolCatalog.toolNames.contains(name):
             IOSCapabilityRegistry.capability(forToolName: name).map { isCapabilityPolicyEnabled($0.id) } ?? false

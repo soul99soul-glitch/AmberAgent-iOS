@@ -887,6 +887,7 @@ enum IOSToolEffectClassMapping {
         }
         if toolName == IOSWakeToolCatalog.list { return .pure }
         if IOSShortcutAuthoringToolCatalog.toolNames.contains(toolName) { return .pure }
+        if IOSShortcutRunnerToolCatalog.toolNames.contains(toolName) { return .sideEffect }
         if toolName == IOSWakeToolCatalog.schedule || toolName == IOSWakeToolCatalog.cancel { return .sideEffect }
         if toolName == "tool_search" {
             // P0-a: local catalog search — no effect in the world.

@@ -346,6 +346,8 @@ extension ChatToolRuntime {
             return IOSPhoneControlToolExecutor.preflightJSON(controller: phoneControlOverride ?? phoneControl)
         case let name where IOSShortcutAuthoringToolCatalog.toolNames.contains(name):
             return await IOSShortcutAuthoringToolExecutor.execute(input: toolCall.input)
+        case IOSShortcutRunnerToolCatalog.toolName:
+            return await IOSShortcutRunnerToolExecutor.execute(arguments: toolCall.input)
         case let name where IOSWakeToolCatalog.toolNames.contains(name):
             return await IOSWakeToolExecutor.execute(
                 tool: toolCall,

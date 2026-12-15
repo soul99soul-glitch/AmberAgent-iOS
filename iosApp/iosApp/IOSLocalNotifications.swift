@@ -566,6 +566,7 @@ final class IOSDeepLinkInbox {
             guard let url = URL(string: value),
                   let destination = IOSAppDeepLink.parse(url) else { return nil }
             if case .agentPrompt = destination { return nil }
+            if case .shortcutCallback = destination { return nil }
             return url
         }
         var deduplicated: [URL] = []
