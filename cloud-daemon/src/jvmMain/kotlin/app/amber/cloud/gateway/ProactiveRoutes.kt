@@ -26,6 +26,7 @@ import app.amber.cloud.proactive.ProactiveWakeupRecord
 import app.amber.cloud.proactive.ProactiveWebhookRecord
 import app.amber.cloud.proactive.RestraintStatusSnapshot
 import app.amber.cloud.proactive.RestraintVerdict
+import app.amber.cloud.proactive.SilentDiscoveryNote
 import app.amber.cloud.proactive.readBoundedBody
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.security.CredentialRedactor
@@ -99,6 +100,7 @@ data class ProactiveSummaryResponseDto(
     val wakeups: List<ProactiveWakeupRecord> = emptyList(),
     val openLoopsCount: Int = 0,
     val mailWatches: List<MailWatchSummaryDto> = emptyList(),
+    val silentNotes: List<SilentDiscoveryNote> = emptyList(),
 )
 
 private fun MailWatchRecord.toSummaryDto(): MailWatchSummaryDto = MailWatchSummaryDto(
@@ -280,6 +282,7 @@ internal fun Application.configureProactiveRoutes(
                 wakeups = kernel.proactiveWakeupStore.listPending(),
                 openLoopsCount = activeLoops.count { it.kind != OpenLoopRecord.KIND_MAIL_WATCH || it.ownerId == device.id },
                 mailWatches = watches,
+                silentNotes = kernel.proactiveEngine.restraintGate.listSilentDiscoveries(20).filterNot { it.isPrivate },
             )
             call.respondJson(200, json.encodeToString(ProactiveSummaryResponseDto.serializer(), dto))
         }

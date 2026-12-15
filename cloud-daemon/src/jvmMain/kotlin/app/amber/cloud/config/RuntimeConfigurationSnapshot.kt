@@ -1,5 +1,6 @@
 package app.amber.cloud.config
 
+import app.amber.cloud.proactive.ProactiveDecisionPreFilter
 import app.amber.cloud.runtime.CloudModelClient
 import app.amber.cloud.tasks.CloudSearch
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -11,6 +12,7 @@ class RuntimeConfigurationSnapshot(
     val model: CloudModelClient,
     val search: CloudSearch,
     val proactiveL2Model: CloudModelClient? = null,
+    val geminiDecisionPreFilter: ProactiveDecisionPreFilter? = null,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<RuntimeConfigurationSnapshot>
 }

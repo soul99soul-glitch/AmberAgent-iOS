@@ -2,6 +2,8 @@ package app.amber.cloud.config
 
 import app.amber.cloud.gateway.PairedDevice
 import app.amber.cloud.proactive.CloudProactiveL2Judge
+import app.amber.cloud.proactive.GeminiDecisionConfig
+import app.amber.cloud.proactive.ProactiveDecisionPreFilter
 import app.amber.cloud.rules.ProceduralRuleRecord
 import app.amber.cloud.rules.ProceduralRuleStatus
 import app.amber.cloud.runtime.CloudModelClient
@@ -30,18 +32,29 @@ class CloudConfigurationManager internal constructor(
         CloudProactiveL2Judge.configuredModelClientOrNull(config = config, rawKey = key)
     },
     private val publicDigUseMainModel: Boolean = true,
+    private val geminiDecisionPreFilterFactory: (CloudDaemonConfig, String?) -> ProactiveDecisionPreFilter? = { config, key ->
+        CloudConfigLoader.createGeminiDecisionPreFilterOrNull(config = config, rawKey = key)
+    },
 ) {
     @Serializable private data class RequestRecord(val deviceId: String, val requestId: String, val operationHash: String, val revision: Int)
     @Serializable private data class State(
         val revision: Int, val model: ManagedModelSettings, val search: ManagedSearchSettings,
         val requests: List<RequestRecord> = emptyList(),
         val proactiveL2: ManagedProactiveL2Settings? = null,
+        val geminiDecisions: ManagedGeminiDecisionsSettings? = null,
     ) {
         fun resolvedProactiveL2(bootstrap: CloudDaemonConfig): ManagedProactiveL2Settings =
             proactiveL2 ?: ManagedProactiveL2Settings(
                 provider = bootstrap.proactiveL2Provider,
                 modelId = bootstrap.proactiveL2Model,
                 baseUrl = bootstrap.proactiveL2BaseUrl,
+            )
+
+        fun resolvedGeminiDecisions(bootstrap: CloudDaemonConfig): ManagedGeminiDecisionsSettings =
+            geminiDecisions ?: ManagedGeminiDecisionsSettings(
+                enabled = bootstrap.geminiDecisionsEnabled,
+                modelId = bootstrap.geminiDecisionsModel,
+                endpoint = bootstrap.geminiDecisionsEndpoint,
             )
     }
     private val json = Json { encodeDefaults = true }
@@ -106,6 +119,11 @@ class CloudConfigurationManager internal constructor(
         val publicLookupUrl = runCatching { URI(l2.baseUrl) }.getOrNull()
             ?.takeIf { it.userInfo == null && it.rawQuery == null && it.rawFragment == null }
             ?.let { publicLookupField(l2.baseUrl) }.orEmpty()
+        val gd = state.resolvedGeminiDecisions(bootstrap)
+        val gdKeyConfigured = !keys[CloudConfigLoader.KEY_GEMINI_DECISIONS_API_KEY].isNullOrBlank()
+        val gdEndpointUrl = runCatching { URI(gd.endpoint) }.getOrNull()
+            ?.takeIf { it.userInfo == null && it.rawQuery == null && it.rawFragment == null }
+            ?.let { publicLookupField(gd.endpoint) }.orEmpty()
         return ConfigurationView(
             gatewayId,
             state.revision,
@@ -116,6 +134,7 @@ class CloudConfigurationManager internal constructor(
                 configured("exaApiKey"),
                 configured("braveApiKey"),
                 configured("proactiveL2ApiKey"),
+                configured("geminiDecisionsApiKey"),
             ),
             mailModelDestination = snap.model.mailDestination,
             proactiveL2 = ProactiveL2ModelView(
@@ -124,6 +143,13 @@ class CloudConfigurationManager internal constructor(
                 modelId = publicLookupField(l2.modelId),
                 baseUrl = publicLookupUrl,
                 apiKeyConfigured = l2KeyConfigured,
+            ),
+            geminiDecisions = GeminiDecisionsModelView(
+                enabled = gd.enabled,
+                effectiveActive = snap.geminiDecisionPreFilter != null,
+                modelId = publicLookupField(gd.modelId),
+                endpoint = gdEndpointUrl,
+                apiKeyConfigured = gdKeyConfigured,
             ),
         )
     }
@@ -252,6 +278,14 @@ class CloudConfigurationManager internal constructor(
             credentialMutation = payload.credentials?.proactiveL2ApiKey,
             candidateKey = candidateKeys[l2KeyName],
         )
+        val gdKeyName = CloudConfigLoader.KEY_GEMINI_DECISIONS_API_KEY
+        val currentGeminiDecisions = state.resolvedGeminiDecisions(bootstrap)
+        val nextGeminiDecisions = resolveNextGeminiDecisions(
+            patch = patch?.geminiDecisions,
+            current = currentGeminiDecisions,
+            credentialMutation = payload.credentials?.geminiDecisionsApiKey,
+            candidateKey = candidateKeys[gdKeyName],
+        )
         val next = state.copy(
             revision = state.revision + 1,
             model = nextModel,
@@ -260,6 +294,9 @@ class CloudConfigurationManager internal constructor(
             proactiveL2 = if (lookupPatch != null || l2KeyName in mutations) {
                 nextProactiveL2
             } else state.proactiveL2,
+            geminiDecisions = if (patch?.geminiDecisions != null || gdKeyName in mutations) {
+                nextGeminiDecisions
+            } else state.geminiDecisions,
         )
         validateSearch(next.search)
         // Retention is not permission to forward a credential to a different provider/address.
@@ -267,6 +304,9 @@ class CloudConfigurationManager internal constructor(
             CloudConfigLoader.KEY_MODEL_API_KEY !in mutations) fail(422, "credential_action_required")
         if (!keys[l2KeyName].isNullOrBlank() && l2KeyName !in mutations &&
             !sameProactiveL2Destination(currentProactiveL2, nextProactiveL2)
+        ) fail(422, "credential_action_required")
+        if (!keys[gdKeyName].isNullOrBlank() && gdKeyName !in mutations &&
+            currentGeminiDecisions.endpoint.trim().trimEnd('/') != nextGeminiDecisions.endpoint.trim().trimEnd('/')
         ) fail(422, "credential_action_required")
         val allSecrets = (keys.values + candidateKeys.values).filterNotNull().filter(String::isNotBlank)
         val outwardValues = listOf(next.model.provider, next.model.modelId, next.model.baseUrl, next.search.mode, payload.requestId) + next.search.sources
@@ -276,6 +316,10 @@ class CloudConfigurationManager internal constructor(
         val l2OutwardValues = listOf(nextProactiveL2.provider, nextProactiveL2.modelId, nextProactiveL2.baseUrl)
         if (allSecrets.any { secret ->
                 l2OutwardValues.any { it == secret || secret.length >= 8 && it.contains(secret) }
+            }) fail(400, "invalid_configuration")
+        val gdOutwardValues = listOf(nextGeminiDecisions.modelId, nextGeminiDecisions.endpoint)
+        if (allSecrets.any { secret ->
+                gdOutwardValues.any { it == secret || secret.length >= 8 && it.contains(secret) }
             }) fail(400, "invalid_configuration")
         val candidate = try { buildSnapshot(next, candidateKeys) }
             catch (_: Exception) { fail(422, "invalid_configuration") }
@@ -291,6 +335,7 @@ class CloudConfigurationManager internal constructor(
     private fun buildSnapshot(config: State, credentials: Map<String, String?>): RuntimeConfigurationSnapshot {
         validateSearch(config.search)
         val l2 = config.resolvedProactiveL2(bootstrap)
+        val gd = config.resolvedGeminiDecisions(bootstrap)
         val runtime = bootstrap.copy(
             modelProvider = config.model.provider,
             modelId = config.model.modelId,
@@ -300,12 +345,16 @@ class CloudConfigurationManager internal constructor(
             proactiveL2Provider = l2.provider,
             proactiveL2Model = l2.modelId,
             proactiveL2BaseUrl = l2.baseUrl,
+            geminiDecisionsEnabled = gd.enabled,
+            geminiDecisionsModel = gd.modelId,
+            geminiDecisionsEndpoint = gd.endpoint,
         )
         val model = credentialSafeModel(modelFactory(runtime, credentials[CloudConfigLoader.KEY_MODEL_API_KEY]), credentials.values)
         val proactiveL2Model = proactiveL2ModelFactory(runtime, credentials[CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY])
             ?.let { credentialSafeModel(it, credentials.values) }
+        val geminiDecisionPreFilter = geminiDecisionPreFilterFactory(runtime, credentials[CloudConfigLoader.KEY_GEMINI_DECISIONS_API_KEY])
         val search = CloudSearch(http, vault, config.search.sources, config.search.mode, credentialLookup = { credentials[it] })
-        return RuntimeConfigurationSnapshot(config.revision, model, search, proactiveL2Model)
+        return RuntimeConfigurationSnapshot(config.revision, model, search, proactiveL2Model, geminiDecisionPreFilter)
     }
 
     private fun mutations(patch: CredentialPatch?, proactiveL2Patch: ProactiveL2SettingsPatch?): Map<String, String?> {
@@ -314,11 +363,12 @@ class CloudConfigurationManager internal constructor(
             "exaApiKey" to patch?.exaApiKey,
             "braveApiKey" to patch?.braveApiKey,
             "proactiveL2ApiKey" to patch?.proactiveL2ApiKey,
+            "geminiDecisionsApiKey" to patch?.geminiDecisionsApiKey,
         )
         return buildMap {
             for ((name, change) in values) {
                 if (change == null) continue
-                val invalidStatus = if (name == "proactiveL2ApiKey") 400 else 422
+                val invalidStatus = if (name == "proactiveL2ApiKey" || name == "geminiDecisionsApiKey") 400 else 422
                 val value = change.value?.trim().orEmpty()
                 when (change.action) {
                     "replace" -> if (value.isNotEmpty()) {
@@ -367,6 +417,36 @@ class CloudConfigurationManager internal constructor(
         }
     }
 
+    private fun resolveNextGeminiDecisions(
+        patch: GeminiDecisionsSettingsPatch?,
+        current: ManagedGeminiDecisionsSettings,
+        credentialMutation: CredentialMutation?,
+        candidateKey: String?,
+    ): ManagedGeminiDecisionsSettings {
+        if (patch == null) {
+            return if (credentialMutation?.action == "delete") {
+                current.copy(enabled = false)
+            } else {
+                current
+            }
+        }
+        if (!patch.enabled) {
+            val nextModel = patch.modelId?.trim()?.takeIf { it.isNotEmpty() } ?: current.modelId
+            val nextEndpoint = patch.endpoint?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() } ?: current.endpoint
+            return ManagedGeminiDecisionsSettings(enabled = false, modelId = nextModel, endpoint = nextEndpoint)
+        }
+        if (credentialMutation?.action == "delete" || candidateKey.isNullOrBlank()) fail(400, "invalid_configuration")
+        val modelId = (patch.modelId ?: current.modelId).trim().ifBlank { GeminiDecisionConfig.DEFAULT_MODEL }
+        if (modelId.length > 200 || modelId.any(Char::isISOControl)) fail(400, "invalid_configuration")
+        val endpoint = (patch.endpoint ?: current.endpoint).trim().trimEnd('/').ifBlank { GeminiDecisionConfig.DEFAULT_ENDPOINT }
+        if (endpoint.any(Char::isISOControl)) fail(400, "invalid_configuration")
+        val uri = runCatching { URI(endpoint) }.getOrNull()
+        if (uri == null || uri.scheme != "https" || uri.host.isNullOrBlank() ||
+            uri.userInfo != null || uri.rawQuery != null || uri.rawFragment != null
+        ) fail(400, "invalid_configuration")
+        return ManagedGeminiDecisionsSettings(enabled = true, modelId = modelId, endpoint = endpoint)
+    }
+
     private fun sameProactiveL2Destination(first: ManagedProactiveL2Settings, second: ManagedProactiveL2Settings): Boolean {
         fun provider(value: String) = value.trim().lowercase().let { if (it == "anthropic") "claude" else it }
         fun url(value: String) = value.trim().trimEnd('/')
@@ -409,9 +489,13 @@ class CloudConfigurationManager internal constructor(
             "exaApiKey" to "search.exa_key",
             "braveApiKey" to "search.brave_key",
             "proactiveL2ApiKey" to CloudConfigLoader.KEY_PROACTIVE_L2_API_KEY,
+            "geminiDecisionsApiKey" to CloudConfigLoader.KEY_GEMINI_DECISIONS_API_KEY,
         )
         internal fun hasManagedProactiveL2(vault: EnvelopeCredentialVault): Boolean =
             vault.getSecret(STATE_KEY)?.let { Json.decodeFromString<State>(it).proactiveL2 != null } ?: false
+
+        internal fun hasManagedGeminiDecisions(vault: EnvelopeCredentialVault): Boolean =
+            vault.getSecret(STATE_KEY)?.let { Json.decodeFromString<State>(it).geminiDecisions != null } ?: false
 
         fun requireManagementDevice(device: PairedDevice) {
             if (!device.trustedApprovalSurface || device.platform !in setOf("ios", "macos", "android", "harmony")) throw ConfigurationApiException(403, "untrusted_device")

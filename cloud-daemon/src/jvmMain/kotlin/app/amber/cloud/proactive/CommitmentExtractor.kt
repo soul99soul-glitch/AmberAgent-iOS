@@ -51,6 +51,7 @@ class CommitmentExtractor(
     private val onOptionalReaction: (suspend (conversationId: String, anchorEventId: String, userText: String, assistantText: String, emoji: String) -> Unit)? = null,
     private val openLoopScorer: OpenLoopScorer? = null,
     private val onDiagnosticError: (kind: String, detail: String) -> Unit = { _, _ -> },
+    private val decisionPreFilterProvider: () -> ProactiveDecisionPreFilter? = { null },
 ) : Closeable {
 
     private sealed interface QueueCommand {
@@ -62,6 +63,7 @@ class CommitmentExtractor(
             val wantsCommitments: Boolean,
             val openLoopAnchor: OpenLoopTurnAnchor?,
             val scoreOnly: Boolean,
+            val deferredPreFilter: Boolean = false,
         ) : QueueCommand
 
         data class Barrier(val deferred: CompletableDeferred<Unit>) : QueueCommand
@@ -142,12 +144,21 @@ class CommitmentExtractor(
         if (cleanConv.isEmpty() || cleanUser.isEmpty()) return false
         val nowMs = clockMs()
         val settings = restraintGate.statusSnapshot(nowMs)
-        val wantsCommitments = settings.commitmentExtractionEnabled && passesRegexGate(cleanUser.take(MAX_INPUT_USER_CHARS))
+        val hasDecisionPreFilter = decisionPreFilterProvider() != null
+        val wantsCommitments = if (hasDecisionPreFilter) {
+            settings.commitmentExtractionEnabled
+        } else {
+            settings.commitmentExtractionEnabled && passesRegexGate(cleanUser.take(MAX_INPUT_USER_CHARS))
+        }
         val anchor = openLoopAnchor?.takeIf {
-            openLoopScorer != null && (settings.heartbeatIntervalMinutes > 0 || OpenLoopStore.isUserResolutionOrStopText(cleanUser))
+            openLoopScorer != null && (
+                settings.heartbeatIntervalMinutes > 0 ||
+                    hasDecisionPreFilter ||
+                    OpenLoopStore.isUserResolutionOrStopText(cleanUser)
+                )
         }
         if (!wantsCommitments && anchor == null) return false
-        val scoreOnly = !wantsCommitments && !OpenLoopStore.isUserResolutionOrStopText(cleanUser)
+        val scoreOnly = !wantsCommitments && !hasDecisionPreFilter && !OpenLoopStore.isUserResolutionOrStopText(cleanUser)
         // Leave the bounded queue available for existing commitment work during a burst of optional turns.
         if (scoreOnly && !scoreOnlyPending.compareAndSet(false, true)) return false
         val sent = queue.trySend(
@@ -159,6 +170,7 @@ class CommitmentExtractor(
                 wantsCommitments = wantsCommitments,
                 openLoopAnchor = anchor,
                 scoreOnly = scoreOnly,
+                deferredPreFilter = hasDecisionPreFilter,
             )
         ).isSuccess
         if (scoreOnly && !sent) scoreOnlyPending.set(false)
@@ -198,12 +210,31 @@ class CommitmentExtractor(
     private suspend fun processTurn(turn: QueueCommand.ExtractTurn) {
         val nowMs = clockMs()
         val settings = restraintGate.statusSnapshot(nowMs)
-        val wantsCommitments = turn.wantsCommitments && settings.commitmentExtractionEnabled
         val memoryMode = runCatching { memoryModeProvider(turn.conversationId) }.getOrNull()
         if (memoryMode != ConversationMemoryMode.ENABLED) return
 
+        val preFilterDecision = if (turn.deferredPreFilter) {
+            decisionPreFilterProvider()?.let { preFilter ->
+                try {
+                    preFilter.preFilterTurn(turn.userText, turn.assistantText)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+        } else null
+        val wantsCommitments = when {
+            !turn.wantsCommitments || !settings.commitmentExtractionEnabled -> false
+            preFilterDecision != null -> preFilterDecision.hasCommitment
+            turn.deferredPreFilter -> passesRegexGate(turn.userText)
+            else -> true
+        }
+
         val zoneId = restraintGate.budgetConfig.zoneId
-        val prepared = turn.openLoopAnchor?.let { openLoopScorer?.prepare(it, turn.userText, turn.assistantText) }
+        val prepared = turn.openLoopAnchor?.let {
+            openLoopScorer?.prepare(it, turn.userText, turn.assistantText, precomputedDecision = preFilterDecision)
+        }
         if (!wantsCommitments && prepared == null) return
 
         val nowIso = Instant.ofEpochMilli(nowMs).atZone(zoneId).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
@@ -254,6 +285,7 @@ class CommitmentExtractor(
             CloudTokenBudgetExecutor.executeBounded(
                 model, restraintGate, messages,
                 maxOutputTokens = if (wantsCommitments) 1024 else 384, nowEpochMs = clockMs(),
+                forSilentDiscovery = true,
                 beforeDispatch = { tryConsumeDailyCallSlot(clockMs(), zoneId).also { scoreWasRequested = it } },
                 whenUnavailable = ::originalCommitments,
             )

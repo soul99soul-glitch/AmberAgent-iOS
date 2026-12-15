@@ -36,6 +36,25 @@ import kotlinx.serialization.json.JsonObject
     val apiKeyConfigured: Boolean,
     val supportedProviders: List<String> = listOf("openai", "claude", "deepseek"),
 )
+@Serializable data class ManagedGeminiDecisionsSettings(
+    val enabled: Boolean,
+    val modelId: String,
+    val endpoint: String,
+)
+@Serializable data class GeminiDecisionsSettingsPatch(
+    val enabled: Boolean,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val modelId: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val endpoint: String? = null,
+)
+@Serializable data class GeminiDecisionsModelView(
+    val enabled: Boolean,
+    val effectiveActive: Boolean,
+    val modelId: String,
+    val endpoint: String,
+    val apiKeyConfigured: Boolean,
+)
 @Serializable data class ModelSettingsPatch(
     val provider: String,
     val modelId: String,
@@ -53,6 +72,8 @@ import kotlinx.serialization.json.JsonObject
     val search: ManagedSearchSettings? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val proactiveL2: ProactiveL2SettingsPatch? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val geminiDecisions: GeminiDecisionsSettingsPatch? = null,
 )
 @Serializable data class CredentialMutation(val action: String, val value: String? = null)
 @Serializable data class CredentialPatch(
@@ -61,6 +82,8 @@ import kotlinx.serialization.json.JsonObject
     val braveApiKey: CredentialMutation? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val proactiveL2ApiKey: CredentialMutation? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val geminiDecisionsApiKey: CredentialMutation? = null,
 )
 @Serializable data class ConfigurationEnvelopePayload(
     val version: Int,
@@ -80,6 +103,7 @@ import kotlinx.serialization.json.JsonObject
     val exaApiKey: ConfiguredCredential,
     val braveApiKey: ConfiguredCredential,
     val proactiveL2ApiKey: ConfiguredCredential = ConfiguredCredential(false),
+    val geminiDecisionsApiKey: ConfiguredCredential = ConfiguredCredential(false),
 )
 @Serializable data class ConfigurationView(
     val gatewayId: String, val revision: Int, val model: ManagedModelSettings, val search: ManagedSearchSettings,
@@ -88,6 +112,8 @@ import kotlinx.serialization.json.JsonObject
     val supportedModelProviders: List<String> = listOf("openai", "claude"),
     val supportedSearchSources: List<String> = listOf("bing", "duckduckgo", "exa", "brave"),
     val proactiveL2: ProactiveL2ModelView? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val geminiDecisions: GeminiDecisionsModelView? = null,
 )
 @Serializable data class ConfigurationReceipt(val requestId: String, val revision: Int, val currentRevision: Int, val replayed: Boolean, val effective: String = "next_task")
 @Serializable data class ConfigurationImportKey(
