@@ -208,9 +208,13 @@ final class IOSPermissionStoreTests: XCTestCase {
             globalAutoApprove: true,
             highRiskAutoApprove: true
         ))
-        // Apple 写入工具为 L2（完全托管自动放行），读取工具为 L1（日常自动与完全托管放行）。
+        // 日程/提醒创建与完成是本地可逆写，归 L1；修改/删除仍为 L2；健康摘要读取为 L1。
         XCTAssertEqual(
             IOSToolApprovalPolicyResolver.tier(forToolName: IOSAppleAgentToolCatalog.calendarEventCreate),
+            .l1RoutineLocalWrite
+        )
+        XCTAssertEqual(
+            IOSToolApprovalPolicyResolver.tier(forToolName: IOSAppleAgentToolCatalog.calendarEventDelete),
             .l2HighRiskExternal
         )
         XCTAssertEqual(
@@ -311,5 +315,96 @@ final class IOSPermissionStoreTests: XCTestCase {
             defaultEnabled: true, canOpenSettings: false,
             gate: IOSPlatformToolGate(requiresFreshUserPresence: true, allowRunScopedReuse: false, allowGlobalAutoApproval: false)
         )
+    }
+
+    // MARK: - Harness 去护栏共识 Q1
+
+    func testExplicitRiskTierTable() {
+        let tier = IOSToolApprovalPolicyResolver.tier(forToolName:)
+        // L0 设备内纯只读
+        XCTAssertEqual(tier(IOSAppleAgentToolCatalog.calendarEventsList), .l0ReadOnly)
+        XCTAssertEqual(tier(IOSAppleAgentToolCatalog.remindersList), .l0ReadOnly)
+        XCTAssertEqual(tier("workspace_file_read"), .l0ReadOnly)
+        XCTAssertEqual(tier(IOSWeatherToolCatalog.toolName), .l0ReadOnly)
+        // L1 公开网络只读
+        XCTAssertEqual(tier("search_web"), .l1RoutineLocalWrite)
+        XCTAssertEqual(tier("scrape_web"), .l1RoutineLocalWrite)
+        // L1 本地可逆写
+        XCTAssertEqual(tier("workspace_file_write"), .l1RoutineLocalWrite)
+        XCTAssertEqual(tier("workspace_file_edit"), .l1RoutineLocalWrite)
+        XCTAssertEqual(tier(IOSAppleAgentToolCatalog.reminderCreate), .l1RoutineLocalWrite)
+        XCTAssertEqual(tier(IOSAppleAgentToolCatalog.reminderComplete), .l1RoutineLocalWrite)
+        // 删除、记忆写入、MCP 仍为 L2；人机交互为 L3
+        XCTAssertEqual(tier("workspace_artifact_delete"), .l2HighRiskExternal)
+        XCTAssertEqual(tier(IOSAppleAgentToolCatalog.reminderDelete), .l2HighRiskExternal)
+        XCTAssertEqual(tier("memory_tool"), .l2HighRiskExternal)
+        XCTAssertEqual(tier("mcp_call"), .l2HighRiskExternal)
+        XCTAssertEqual(tier("ask_user"), .l3HumanInteractionOnly)
+    }
+
+    func testPublicSearchIsL1AutoInDailyAutoButAskedInCautious() {
+        let l1 = IOSToolApprovalPolicyResolver.tier(forToolName: "search_web")
+        XCTAssertTrue(IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: l1, capabilityPolicy: .askEveryTime, globalAutoApprove: true, highRiskAutoApprove: false
+        ))
+        XCTAssertFalse(IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: l1, capabilityPolicy: .askEveryTime, globalAutoApprove: false, highRiskAutoApprove: false
+        ))
+        // 记忆写入（L2）在日常自动下仍询问
+        XCTAssertFalse(IOSToolApprovalPolicyResolver.shouldAutoApprove(
+            tier: IOSToolApprovalPolicyResolver.tier(forToolName: "memory_tool"),
+            capabilityPolicy: .askEveryTime, globalAutoApprove: true, highRiskAutoApprove: false
+        ))
+    }
+
+    func testWorkspaceEditAutoApprovedInDailyAutoButDeleteStillAsks() async throws {
+        let defaults = isolatedDefaults()
+        let permissionStore = IOSPermissionStore(userDefaults: defaults, taskStore: nil)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executor = IOSLocalToolExecutor(
+            permissionStore: permissionStore,
+            documentStore: DocumentAccessStore(),
+            workspaceStore: IOSWorkspaceStore(baseDirectory: root)
+        )
+        let daily = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [:], globalAutoApproveEnabled: true, highRiskAutoApproveEnabled: false,
+            execJavaScriptEnabled: false, webSearchEnabled: true
+        )
+        func run(_ tool: String, _ input: String) async -> IOSLocalToolExecutionOutput {
+            await executor.execute(IOSLocalToolExecutionRequest(
+                toolName: tool, operation: input, scopeDigest: "", payloadDigest: "",
+                isUserInitiated: false, runId: "r", conversationId: "c", executionPolicy: daily
+            ))
+        }
+        if case .needsUserAction(let reason) = await run("workspace_file_write", #"{"path":"notes/a.md","content":"hi"}"#) {
+            XCTFail("dailyAuto should auto-approve reversible workspace write: \(reason)")
+        }
+        guard case .needsUserAction = await run("workspace_artifact_delete", #"{"path":"notes/a.md"}"#) else {
+            return XCTFail("workspace delete must still ask in dailyAuto")
+        }
+    }
+
+    func testFreshInstallSeedsDailyAutoAndLegacyUserIsNotMigrated() throws {
+        let fresh = isolatedDefaults()
+        XCTAssertTrue(IOSExecutionApprovalModeDefaults.seedIfNeeded(in: fresh))
+        XCTAssertEqual(
+            IOSExecutionApprovalMode.resolved(
+                globalAutoApprove: fresh.bool(forKey: IOSExecutionApprovalModeDefaults.globalAutoApproveKey),
+                highRiskAutoApprove: fresh.bool(forKey: IOSExecutionApprovalModeDefaults.highRiskAutoApproveKey)
+            ),
+            .dailyAuto
+        )
+        // 只播种一次：用户之后改回谨慎档不会被再次覆盖。
+        fresh.set(false, forKey: IOSExecutionApprovalModeDefaults.globalAutoApproveKey)
+        XCTAssertFalse(IOSExecutionApprovalModeDefaults.seedIfNeeded(in: fresh))
+        XCTAssertFalse(fresh.bool(forKey: IOSExecutionApprovalModeDefaults.globalAutoApproveKey))
+
+        // 存量用户：已有任何 app.amber.* 持久化 → 不改信任档。
+        let legacy = isolatedDefaults()
+        legacy.set(Data(), forKey: "app.amber.ios.settings")
+        XCTAssertFalse(IOSExecutionApprovalModeDefaults.seedIfNeeded(in: legacy))
+        XCTAssertNil(legacy.object(forKey: IOSExecutionApprovalModeDefaults.globalAutoApproveKey))
+        XCTAssertNil(legacy.object(forKey: IOSExecutionApprovalModeDefaults.highRiskAutoApproveKey))
     }
 }

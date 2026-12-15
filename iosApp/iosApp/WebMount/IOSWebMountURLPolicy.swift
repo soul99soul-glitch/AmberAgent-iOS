@@ -88,6 +88,34 @@ struct IOSWebMountURLPolicy {
         self.resolvePublicHost = resolvePublicHost
     }
 
+    /// WebMount 公开未列名站点的隔离只读浏览工具（Harness 去护栏共识 Q1）。
+    /// 点击/输入/表单/截图送视觉模型/站点增删/清 cookie 不在其中，仍独立审批。
+    static let unlistedPublicReadOnlyToolNames: Set<String> = [
+        "wm_stations", "wm_tab_list", "wm_tab_new", "wm_tab_close",
+        "wm_open", "wm_state", "wm_observe", "wm_extract", "wm_get",
+        "wm_visual_snapshot", "wm_back", "wm_forward", "wm_scroll",
+        "wm_find", "wm_wait",
+    ]
+
+    /// 是否允许本次调用访问未列名的公网站点。私网/回环/SSRF 校验与此无关，始终生效。
+    /// - 完全托管：沿用旧行为，全部放行。
+    /// - 日常自动：只读浏览放行；交互类动作须用户逐次批准（批准后的同一调用放行）。
+    /// - 谨慎确认：只能访问已登记站点。
+    static func allowsUnlistedPublicHost(
+        toolName: String,
+        mode: IOSExecutionApprovalMode,
+        isUserApproved: Bool
+    ) -> Bool {
+        switch mode {
+        case .fullAutonomy:
+            return true
+        case .dailyAuto:
+            return isUserApproved || unlistedPublicReadOnlyToolNames.contains(toolName)
+        case .cautious:
+            return false
+        }
+    }
+
     func allowingPublicUserNavigation() -> Self {
         var policy = self
         policy.allowUnlistedHosts = true

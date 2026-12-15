@@ -701,8 +701,9 @@ final class IOSJevClient {
     }
 
     private func decide(
-        _ input: RequestInput, preparedBody: Data?, policy: IOSJevPolicy, deadlineMs: Int?, cacheKey: String?
+        _ input: RequestInput, preparedBody: Data?, policy basePolicy: IOSJevPolicy, deadlineMs: Int?, cacheKey: String?
     ) async throws -> IOSJevDecision {
+        let policy = basePolicy.resolved(for: input.style)
         let apiKey = Self.sanitizedAPIKey(input.apiKey)
         guard !apiKey.isEmpty else { throw IOSJevRequestError.missingKey }
         let model = Self.sanitizedModelIdentifier(input.model)
@@ -726,7 +727,7 @@ final class IOSJevClient {
         }
 
         let bodyData = try preparedBody ?? PreparedRequest(input).body
-        let maxRequestBytes = input.assets.isEmpty ? policy.maxRequestBytes : IOSJevPolicy.maxImageRequestBytes
+        let maxRequestBytes = input.assets.isEmpty ? policy.maxRequestBytes : IOSJevPolicy.maxImageRequestBytes(for: input.style)
         guard bodyData.count <= maxRequestBytes else {
             throw IOSJevRequestError.requestTooLarge(bytes: bodyData.count)
         }

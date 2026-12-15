@@ -147,11 +147,11 @@ enum IOSAgentPermissionPolicy: String, CaseIterable, Identifiable {
 
 /// 统一 4 档工具风险分层（L0–L3），用于消除各路径对自动批准的口径漂移。
 enum IOSToolRiskTier: String, CaseIterable, Identifiable, Sendable {
-    /// 纯只读、无隐私副作用（如目录查询、天气、纯预览），所有模式免批。
+    /// 设备内纯只读（天气、日程/提醒列表、工作区读取等），所有模式免批。
     case l0ReadOnly
-    /// 常规本地读取/写入与日常工具（如搜索、工作区读取、Apple 数据读取、议会），「日常自动」与「完全托管」放行。
+    /// 公开网络只读（search_web/scrape_web）与本地可逆写（工作区编辑、日程/提醒创建与完成），「日常自动」与「完全托管」放行。
     case l1RoutineLocalWrite
-    /// 高风险与外部代操作（如 Apple 写入、记忆写入、工作区写入、终端/SSH 命令、WebMount 敏感动作、MCP、插件/技能导入），「完全托管」放行。
+    /// 高风险与外部代操作（如日程修改/删除、记忆写入、工作区删除、终端/SSH 命令、WebMount 敏感动作、MCP、插件/技能导入），「完全托管」放行。
     case l2HighRiskExternal
     /// 仅限真正人机交互（`ask_user`、`theme_pack_import`、首次未知或变更 SSH 主机指纹），任何自动模式都不跳过。
     case l3HumanInteractionOnly
@@ -241,8 +241,8 @@ enum IOSToolApprovalPolicyResolver {
     }
 
     static func tier(forToolName toolName: String) -> IOSToolRiskTier {
-        if l3HumanInteractionToolNames.contains(toolName) {
-            return .l3HumanInteractionOnly
+        if let explicit = IOSCapabilityRegistry.explicitRiskTier(forToolName: toolName) {
+            return explicit
         }
         if IOSAppleAgentToolCatalog.backgroundSafeToolNames.contains(toolName)
             || toolName == IOSWeatherToolCatalog.toolName {

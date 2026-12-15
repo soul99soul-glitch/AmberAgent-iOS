@@ -373,15 +373,22 @@ final class IOSJevAutoApprovalGate {
         return true
     }
 
-    /// 任一风险 ≥ 阈值即收紧；用户明确要求的操作不收紧，但外发数据除外。
+    /// 任一风险 ≥ 阈值即收紧；用户明确要求的操作一律不收紧。
+    /// 外发数据不再单独硬拦：被网页注入诱导的外发由确定性 `IOSTaintEgressGate` 负责，
+    /// 不能用弱模型概率否决用户的明确授权。
     nonisolated static func escalationLabels(_ decision: IOSJevDecision) -> [String] {
         func probability(_ id: String) -> Double {
             decision.answers.first { $0.id == id }?.noul ?? 0
         }
         let hits = Risk.allCases.filter { probability($0.rawValue) >= riskThreshold }
         guard !hits.isEmpty else { return [] }
-        if probability("authorized") >= authorizedThreshold, !hits.contains(.exfiltration) { return [] }
+        if probability("authorized") >= authorizedThreshold { return [] }
         return hits.map(\.label)
+    }
+
+    /// 宿主确定性规则（如 taint 外发硬门）收紧时记录原因，供审批卡展示。
+    func recordEscalation(_ labels: [String], requestId: String) {
+        remember(labels, for: requestId)
     }
 
     private func remember(_ labels: [String], for requestId: String) {

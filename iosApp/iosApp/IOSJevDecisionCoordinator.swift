@@ -532,7 +532,7 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
         }
         guard state.utf8.count <= settings.policy.maxStateBytes else { return .failed("state_too_large") }
         let bodyBytes = request.body.count
-        let maximumBytes = assets.isEmpty ? settings.policy.maxRequestBytes : IOSJevPolicy.maxImageRequestBytes
+        let maximumBytes = assets.isEmpty ? settings.policy.maxRequestBytes : IOSJevPolicy.maxImageRequestBytes(for: settings.apiStyle)
         guard bodyBytes <= maximumBytes else { return .failed("request_too_large") }
         guard let reservation = beginBudget(turnKey: context.turnBudgetKey, stateBytes: state.utf8.count, bodyBytes: bodyBytes, policy: settings.policy) else {
             return .skipped("budget_exhausted")

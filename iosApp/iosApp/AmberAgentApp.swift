@@ -24,6 +24,10 @@ struct AmberAgentApp: App {
         }
         #endif
         IOSAppLanguagePreference.normalize()
+        // 新安装默认「日常自动」；存量用户不迁移。测试宿主不写共享 defaults。
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            IOSExecutionApprovalModeDefaults.seedIfNeeded()
+        }
         // Explicit device acceptance uses the normal new-conversation/model/tool path.
         if ProcessInfo.processInfo.arguments.contains("-amber-phone-popup-close-inspection-once") {
             Task { @MainActor in

@@ -482,12 +482,65 @@ final class IOSWebMountVisualApprovalTests: IOSWebMountToolTestCase {
                 webSearchEnabled: false
             )
         ))
-        guard case .webMountResult(let blockedText) = blockedOutput else {
-            return XCTFail("Expected allowlist-restored WebMount result, got \(blockedOutput)")
+        // 日常自动：未列名公网页面上的只读浏览放行（共识 Q1 WebMount 解耦）。
+        guard case .webMountResult(let readText) = blockedOutput else {
+            return XCTFail("Expected daily-auto read-only WebMount result, got \(blockedOutput)")
         }
-        let blocked = try jsonObject(blockedText)
-        XCTAssertEqual(blocked["denied"] as? Bool, true)
-        XCTAssertEqual(blocked["error_code"] as? String, "high_risk_auto_approve_required")
+        XCTAssertNotEqual(try jsonObject(readText)["error_code"] as? String, "high_risk_auto_approve_required")
+
+        // 日常自动：同一页面上的点击转为逐次审批，而不是自动执行或直接拒绝。
+        let clickOutput = await executor.execute(IOSLocalToolExecutionRequest(
+            toolName: "wm_click",
+            operation: IOSWebMountController.json(["session_id": sessionId, "target": "@e1"]),
+            scopeDigest: "",
+            payloadDigest: "",
+            isUserInitiated: false,
+            runId: "off-run",
+            conversationId: "high-risk-conversation",
+            executionPolicy: IOSExecutionPolicySnapshot(
+                capabilityPolicies: [:],
+                globalAutoApproveEnabled: true,
+                highRiskAutoApproveEnabled: false,
+                execJavaScriptEnabled: false,
+                webSearchEnabled: false
+            )
+        ))
+        guard case .needsUserAction = clickOutput else {
+            return XCTFail("Expected click on unlisted host to need approval, got \(clickOutput)")
+        }
+
+        // 谨慎确认：仍只认已登记站点。
+        XCTAssertFalse(IOSWebMountURLPolicy.allowsUnlistedPublicHost(
+            toolName: "wm_state", mode: .cautious, isUserApproved: false
+        ))
+    }
+
+    func testUnlistedPublicHostScopeDecoupledFromFullAutonomy() {
+        XCTAssertTrue(IOSWebMountURLPolicy.allowsUnlistedPublicHost(toolName: "wm_open", mode: .dailyAuto, isUserApproved: false))
+        XCTAssertTrue(IOSWebMountURLPolicy.allowsUnlistedPublicHost(toolName: "wm_extract", mode: .dailyAuto, isUserApproved: false))
+        XCTAssertFalse(IOSWebMountURLPolicy.allowsUnlistedPublicHost(toolName: "wm_click", mode: .dailyAuto, isUserApproved: false))
+        XCTAssertFalse(IOSWebMountURLPolicy.allowsUnlistedPublicHost(toolName: "wm_type", mode: .dailyAuto, isUserApproved: false))
+        XCTAssertFalse(IOSWebMountURLPolicy.allowsUnlistedPublicHost(toolName: "wm_screenshot", mode: .dailyAuto, isUserApproved: false))
+        XCTAssertTrue(IOSWebMountURLPolicy.allowsUnlistedPublicHost(toolName: "wm_click", mode: .dailyAuto, isUserApproved: true))
+        XCTAssertTrue(IOSWebMountURLPolicy.allowsUnlistedPublicHost(toolName: "wm_click", mode: .fullAutonomy, isUserApproved: false))
+        XCTAssertFalse(IOSWebMountURLPolicy.allowsUnlistedPublicHost(toolName: "wm_open", mode: .cautious, isUserApproved: false))
+    }
+
+    func testUnlistedPublicHostScopeStillBlocksPrivateAddresses() async {
+        let settings = IOSWebMountSettings(userDefaults: UserDefaults(suiteName: "wm-private-\(UUID().uuidString)")!)
+        let policy = IOSWebMountURLPolicy(settings: settings, allowUnlistedHosts: true)
+        for url in ["https://127.0.0.1/", "https://192.168.1.10/admin", "https://10.0.0.1/", "https://localhost/"] {
+            guard case .failure = policy.validate(url) else {
+                return XCTFail("Private host must stay blocked: \(url)")
+            }
+        }
+        let resolved = await policy.validateResolvedPublicHost(
+            "https://public-looking.amber.invalid/", resolveHost: { _ in ["192.168.0.5"] }
+        )
+        guard case .failure(let error) = resolved else {
+            return XCTFail("DNS answer in private range must be rejected")
+        }
+        XCTAssertEqual(error.errorCode, "dns_non_public_address")
     }
 
     func testWebMountGetDeniesHtmlAndSensitiveValueSelectors() async throws {

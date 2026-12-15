@@ -87,6 +87,33 @@ struct IOSExecutionPolicySnapshot: Codable, Equatable, Sendable {
     }
 }
 
+/// 新安装默认信任档（Harness 去护栏共识 Q1）。
+///
+/// 只在首次启动且本机没有任何 Amber 持久化痕迹时写入 `dailyAuto`；
+/// 存量用户（任何 `app.amber.` 键已存在）只打标记、不改信任档。
+/// 判定偏向"存量"：误判只会让新用户停在谨慎档，不会静默放宽老用户。
+enum IOSExecutionApprovalModeDefaults {
+    static let globalAutoApproveKey = "app.amber.ios.globalAutoApprove"
+    static let highRiskAutoApproveKey = "app.amber.ios.highRiskAutoApprove"
+    static let seedMarkerKey = "app.amber.ios.executionApprovalMode.installSeed.v1"
+    static let freshInstallMode: IOSExecutionApprovalMode = .dailyAuto
+
+    /// 返回 true 表示本次把全新安装设为了 `dailyAuto`。
+    @discardableResult
+    static func seedIfNeeded(in defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: seedMarkerKey) == nil else { return false }
+        let hasExistingState = defaults.dictionaryRepresentation().keys.contains {
+            $0.hasPrefix("app.amber.")
+        }
+        defaults.set(true, forKey: seedMarkerKey)
+        guard !hasExistingState else { return false }
+        let flags = freshInstallMode.storageFlags
+        defaults.set(flags.globalAutoApprove, forKey: globalAutoApproveKey)
+        defaults.set(flags.highRiskAutoApprove, forKey: highRiskAutoApproveKey)
+        return true
+    }
+}
+
 struct IOSToolApprovalRecord: Codable, Equatable, Identifiable {
     var id: String
     var capabilityId: String

@@ -1,6 +1,67 @@
 import Foundation
 @preconcurrency import Shared
 
+/// 确定性 taint 外发硬门（Harness 去护栏共识 Q2）。
+///
+/// 本轮（最后一条用户消息之后）已读入不可信外部内容（网页、第三方 MCP、手机屏幕文本），
+/// 且即将调用向非本人目标外发数据的工具时，本次调用改走人工审批。只看工具名与转录，
+/// 不调用任何模型；用户批准后的执行不经过批执行器，因此不会被重复拦截。
+/// 发往用户本人设备（Relay）、本机工作区、子代理的工具不算外发。
+enum IOSTaintEgressGate {
+    /// 由批执行器在单次工具执行期间设置；审批裁决入口读取。
+    @TaskLocal static var requiresHumanApproval = false
+
+    static let reasonLabel = "已读取外部内容后外发数据"
+
+    /// 产出不可信外部内容的工具。
+    static func isUntrustedSource(_ toolName: String) -> Bool {
+        if untrustedSourceToolNames.contains(toolName) { return true }
+        if toolName.hasPrefix("wm_") { return !webMountNonContentToolNames.contains(toolName) }
+        return ToolKt.isExpandedMcpToolName(name: toolName)
+    }
+
+    /// 向非本人目标外发数据的工具。
+    static func isEgress(toolName: String, input: String) -> Bool {
+        if egressToolNames.contains(toolName) || ToolKt.isExpandedMcpToolName(name: toolName) {
+            return true
+        }
+        // 复合网页动作只有带文本输入时才把数据写给第三方页面；纯点击/滚动由 WebMount 自身的后果审批负责。
+        if ["wm_act", "wm_run_goal"].contains(toolName) {
+            return input.contains("\"text\"")
+        }
+        return false
+    }
+
+    /// 本轮转录是否已含不可信外部内容。
+    static func currentTurnIsTainted(_ messages: [UIMessage]) -> Bool {
+        let lastUser = messages.lastIndex { $0.role == MessageRole.user }
+        let turn = lastUser.map { messages[messages.index(after: $0)...] } ?? messages[...]
+        return turn.contains { message in
+            message.role == MessageRole.assistant && message.parts.contains { part in
+                guard let tool = part as? UIMessagePart.Tool else { return false }
+                return !tool.output.isEmpty && isUntrustedSource(tool.toolName)
+            }
+        }
+    }
+
+    private static let untrustedSourceToolNames: Set<String> = [
+        "search_web", "scrape_web",
+        "mcp_call", "mcp_test",
+        "phone_observe", "phone_act", "phone_run_goal", "phone_run_flow",
+        "phone_scroll_until", "phone_collect_list", "phone_clipboard",
+    ]
+
+    private static let webMountNonContentToolNames: Set<String> = [
+        "wm_stations", "wm_tab_list", "wm_tab_close", "wm_site_add", "wm_site_remove", "wm_clear_session",
+    ]
+
+    private static let egressToolNames: Set<String> = [
+        "mcp_call",
+        "wm_type", "wm_keys",
+        "terminal_execute", "terminal_job_start", "ios_shell_execute", "ios_ish_execute", "ish_handoff",
+    ]
+}
+
 struct IOSAgentToolBatchExecutor {
     private static let toolTerminalLedgerFailureMessage = "tool result ledger write failed"
     private let executors: [String: any IOSToolExecutor]
@@ -134,6 +195,7 @@ struct IOSAgentToolBatchExecutor {
         var guardStopped = false
         var requiresReplan = false
         var lastFlushedCount = 0
+        var turnIsTainted = baseMessages.map(IOSTaintEgressGate.currentTurnIsTainted) ?? false
 
         // Blueprint §4.1: when render tools (`render_native_ui` / `render_live_widget`) arrive
         // in the same batch as business tools, hold render candidates until business tools settle
@@ -325,8 +387,12 @@ struct IOSAgentToolBatchExecutor {
             if planIsStale?() == true {
                 result = .replanRequired([UIMessagePart.Text(text: toolReplanRequiredJSON(toolName: tool.toolName), metadata: nil)])
             } else if let executor {
-                result = await IOSLiveInterjectionSignal.$toolPlanIsStale.withValue(planIsStale) {
-                    await executor.execute(tool: tool, isUserInitiated: isUserInitiated)
+                let taintEscalation = !isUserInitiated && turnIsTainted
+                    && IOSTaintEgressGate.isEgress(toolName: tool.toolName, input: tool.input)
+                result = await IOSTaintEgressGate.$requiresHumanApproval.withValue(taintEscalation) {
+                    await IOSLiveInterjectionSignal.$toolPlanIsStale.withValue(planIsStale) {
+                        await executor.execute(tool: tool, isUserInitiated: isUserInitiated)
+                    }
                 }
             } else {
                 result = .failed("[engine] no executor registered for tool `\(tool.toolName)`")
@@ -444,6 +510,7 @@ struct IOSAgentToolBatchExecutor {
                 } else if let outputReminder {
                     parts.append(UIMessagePart.Text(text: outputReminder, metadata: nil))
                 }
+                if IOSTaintEgressGate.isUntrustedSource(tool.toolName) { turnIsTainted = true }
                 outputs.append((tool, parts))
             }
         }
