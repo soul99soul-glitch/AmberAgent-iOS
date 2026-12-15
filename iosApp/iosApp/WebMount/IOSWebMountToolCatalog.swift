@@ -23,7 +23,7 @@ enum IOSWebMountToolCatalog {
         .init(name: "wm_tab_list", description: "List up to three foreground iOS WebMount sessions.", requiresUserAction: false),
         .init(name: "wm_tab_new", description: "Create a new foreground iOS WebMount session, bounded to three sessions.", requiresUserAction: false),
         .init(name: "wm_tab_close", description: "Close one foreground iOS WebMount session by session_id.", requiresUserAction: false),
-        .init(name: "wm_open", description: "Open a URL in a local WKWebView session. Unlisted public hosts require high-risk auto-approve.", requiresUserAction: false),
+        .init(name: "wm_open", description: "Open a URL in a local WKWebView session. Under daily auto, unlisted public hosts allow read-only browsing while interactive actions prompt for approval; cautious mode requires a registered station.", requiresUserAction: false),
         .init(name: "wm_state", description: "Read current WKWebView status, title, redacted URL, and page state.", requiresUserAction: false),
         .init(name: "wm_observe", description: "Read state, visible text, links, interactive elements, and visual candidates without cookies or headers.", requiresUserAction: false),
         .init(name: "wm_extract", description: "Extract readable or interactive page content through a read-only bridge.", requiresUserAction: false),

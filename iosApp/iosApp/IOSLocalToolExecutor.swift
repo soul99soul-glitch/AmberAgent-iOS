@@ -577,9 +577,9 @@ final class IOSLocalToolExecutor {
             if policy == .askEveryTime || capability.gate.requiresFreshUserPresence {
                 let globalAutoApprove = executionPolicy?.globalAutoApproveEnabled ?? Self.isGlobalAutoApproveEnabled
                 let highRiskAutoApprove = executionPolicy?.highRiskAutoApproveEnabled ?? Self.isHighRiskAutoApproveEnabled
-                // WebMount applies high-risk policy again at the URL and page-
-                // action boundary. Global approval may enter that controller;
-                // only high-risk approval enables unlisted public hosts.
+                // WebMount applies URL and page-action policy again at the
+                // controller boundary: daily auto allows read-only browsing on
+                // unlisted public hosts while gating interactive mutations.
                 let autoApprove = globalAutoApprove || highRiskAutoApprove
                 if autoApprove {
                     return .allow(capabilityId: capability.id)
