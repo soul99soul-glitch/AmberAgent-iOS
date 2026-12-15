@@ -280,7 +280,7 @@ final class IOSOrchestrationToolTests: IOSOrchestrationToolTestCase {
 
         let result = parseJSON(await service.execute(
             toolName: "spawn_agent",
-            arguments: spawnArguments(taskName: "clean-history", message: "独立任务", forkTurns: "all"),
+            arguments: spawnArguments(taskName: "clean_history", message: "独立任务", forkTurns: "all"),
             providerSetting: makeProviderSetting(), params: makeParams(), runId: "parent-pending-tools"
         ))
 
