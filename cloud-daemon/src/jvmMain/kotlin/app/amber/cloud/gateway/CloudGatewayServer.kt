@@ -368,26 +368,18 @@ fun Application.configureCloudGateway(
             val toolCallId = body["toolCallId"]?.jsonPrimitive?.contentOrNull
             val allow = body["allow"]?.jsonPrimitive?.booleanOrNull
 
-            // H-02 temporary containment: client self-reported foreground/biometric headers and
-            // JSON booleans are never accepted as proof for L3 (remote L3 stays suspended).
-            // Preserve the legacy foreground/biometric surface check for ordinary (L1/L2) approvals only.
             val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
-            val foregroundHeader = call.request.header("X-Amber-Trusted-Foreground")?.trim()?.lowercase()
-            val foregroundBody = body["trustedForeground"]?.jsonPrimitive?.booleanOrNull
-            val foreground = (foregroundHeader == "true" || foregroundBody == true) &&
-                foregroundHeader != "false" && foregroundBody != false
-            val biometricHeader = call.request.header("X-Amber-Biometric-Verified")?.lowercase()
-            val biometricBody = body["biometricVerified"]?.jsonPrimitive?.booleanOrNull
-            val biometricVerified = (biometricHeader == "true" || biometricBody == true) &&
-                biometricHeader != "false" && biometricBody != false
-            val trustedNativeSurface = device.isTrustedApprovalSurface(surfaceHeader) && foreground && biometricVerified
+            val trustedNativeSurface = device.isTrustedApprovalSurface(surfaceHeader) && call.hasApprovalVerification(
+                trustedForeground = body["trustedForeground"]?.jsonPrimitive?.booleanOrNull,
+                biometricVerified = body["biometricVerified"]?.jsonPrimitive?.booleanOrNull,
+            )
 
             val decisionResult = state.processDecision(
                 sessionKey = sessionKey,
                 toolCallId = toolCallId,
                 allow = allow,
                 actorDevice = device.id,
-                trustedForegroundSource = false,
+                trustedForegroundSource = trustedNativeSurface,
                 trustedNativeSurface = trustedNativeSurface,
             )
             if (decisionResult.error != null) {
@@ -577,18 +569,17 @@ private fun buildPairingBootstrap(
     )
 }
 
+// Both API versions accept client assertions in headers or JSON. A conflicting value vetoes approval.
+internal fun ApplicationCall.hasApprovalVerification(trustedForeground: Boolean?, biometricVerified: Boolean?): Boolean {
+    fun confirmed(header: String, body: Boolean?): Boolean {
+        val values = request.headers.getAll(header) ?: return body == true
+        return body != false && values.all { it.trim().equals("true", ignoreCase = true) }
+    }
+    return confirmed("X-Amber-Trusted-Foreground", trustedForeground) &&
+        confirmed("X-Amber-Biometric-Verified", biometricVerified)
+}
+
 internal fun PairedDevice.isTrustedApprovalSurface(surface: String?): Boolean =
     trustedApprovalSurface && platform.trim().lowercase() in CloudGatewayState.NATIVE_PLATFORMS &&
-        surface !in UNTRUSTED_SURFACES
-
-private val UNTRUSTED_SURFACES = setOf(
-    "lockscreen",
-    "notification",
-    "banner",
-    "dynamic_island",
-    "watch",
-    "im",
-    "telegram",
-    "feishu",
-    "cloud_self",
-)
+        // DesktopCloudClient omits the surface header, older native clients send "foreground".
+        (surface == null || surface == "app" || surface == "foreground")
