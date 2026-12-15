@@ -269,6 +269,19 @@ final class DesktopCascadedVoiceCallTransport: VoiceCallTransport {
         return false
     }
 
+    static func sanitizedVoiceStatusLine(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lowered = trimmed.lowercased()
+        if lowered.hasPrefix("正在思考 ·") || lowered.hasPrefix("正在思考·")
+            || lowered.hasPrefix("正在调用 ") || lowered.hasPrefix("calling tool")
+            || lowered.range(of: #"[a-z][a-z0-9]*_[a-z0-9_]+"#, options: .regularExpression) != nil {
+            return nil
+        }
+        return trimmed
+    }
+
     private func publishStatus(
         workspace: DesktopWorkspace,
         activeTask: DesktopWorkspace.ActiveGeneration?,
@@ -277,10 +290,12 @@ final class DesktopCascadedVoiceCallTransport: VoiceCallTransport {
         let status: String?
         var isActing = false
         if let runningTool = assistant.tools.last(where: { $0.status == .running || $0.status == .pending }) {
-            status = "正在调用 \(runningTool.name)…"
+            let humanTitle = DesktopToolActivity(runningTool).title
+            status = Self.sanitizedVoiceStatusLine(humanTitle)
             isActing = true
-        } else if let phrase = activeTask?.personaStatus?.phrase, !phrase.isEmpty {
-            status = phrase
+        } else if let phrase = activeTask?.personaStatus?.phrase,
+                  let clean = Self.sanitizedVoiceStatusLine(phrase) {
+            status = clean
             isActing = activeTask?.personaStatus?.toolActive == true
         } else if activeTask != nil {
             status = "正在思考…"
@@ -1528,6 +1543,8 @@ extension DesktopWorkspace {
                 return self.voiceCall.endFromTool(
                     conversationID: conversationID, expectedEpoch: epoch, immediate: request.immediate == true
                 )
+            case .companion:
+                return VoiceCallTool.result("unsupported_on_macos", ok: false, fields: ["message": "macOS 端暂不支持陪伴模式切换。"])
             }
         }
     }

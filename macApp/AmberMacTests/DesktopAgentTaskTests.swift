@@ -139,17 +139,29 @@ import XCTest
     func testGlobalCoversOrdinaryToolsOnlyAndHighRiskCoversEverythingAndPersists() {
         let defaults = UserDefaults(suiteName: "amber.autoapprove.\(UUID().uuidString)")!
         let tasks = DesktopAgentTasks(defaults: defaults)
-        XCTAssertFalse(tasks.autoApproves("workspace_file_write"))
-        XCTAssertFalse(tasks.autoApproves("terminal_exec"))
-        tasks.autoApprove = true
+        // Q1: Fresh install defaults to `dailyAuto` (ordinary auto-approved, high-risk still asks).
+        XCTAssertEqual(tasks.trustProfile, .dailyAuto)
+        XCTAssertTrue(tasks.autoApprove)
+        XCTAssertFalse(tasks.autoApproveHighRisk)
         XCTAssertTrue(tasks.autoApproves("workspace_file_write"))
         XCTAssertTrue(tasks.autoApproves("memory_tool"))
         XCTAssertFalse(tasks.autoApproves("terminal_exec"), "shell stays behind 高风险自动批准")
         XCTAssertFalse(tasks.autoApproves("workspace_artifact_delete"))
         XCTAssertFalse(tasks.autoApproves("mcp_call_tool"))
+
+        // Explicit downgrade to cautious persists and blocks ordinary writes.
+        tasks.trustProfile = .cautious
+        XCTAssertFalse(tasks.autoApproves("workspace_file_write"))
+        XCTAssertFalse(tasks.autoApproves("terminal_exec"))
+        let reopenedCautious = DesktopAgentTasks(defaults: defaults)
+        XCTAssertEqual(reopenedCautious.trustProfile, .cautious)
+        XCTAssertFalse(reopenedCautious.autoApprove)
+
+        // Upgrade to full autonomy covers high-risk tools and persists.
         tasks.autoApproveHighRisk = true
         XCTAssertTrue(tasks.autoApproves("terminal_exec"))
         let reopened = DesktopAgentTasks(defaults: defaults)
+        XCTAssertEqual(reopened.trustProfile, .fullAutonomy)
         XCTAssertTrue(reopened.autoApprove)
         XCTAssertTrue(reopened.autoApproveHighRisk)
     }

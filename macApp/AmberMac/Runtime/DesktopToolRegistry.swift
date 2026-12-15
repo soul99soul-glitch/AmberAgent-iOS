@@ -21,7 +21,9 @@ struct DesktopSkillToolScope: Sendable {
             CrossDeviceToolNames.deviceScreenSnapshot,
             DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
             CrossDeviceToolNames.deviceSendFile,
-            CrossDeviceToolNames.delegateTo].contains(name) { return true }
+            CrossDeviceToolNames.delegateTo,
+            DesktopCloudHealthTools.summaryToolName,
+            DesktopCloudHealthTools.detailToolName].contains(name) { return true }
         return allowed?.contains(name) ?? true
     }
 }
@@ -103,6 +105,8 @@ enum DesktopToolRegistry {
         deviceScreenRecordDeclaration,
         deviceCallDeclaration,
         delegateToDeclaration,
+        DesktopCloudHealthTools.summaryDeclaration,
+        DesktopCloudHealthTools.detailDeclaration,
     ]
 
     static let deviceListDeclaration = DesktopToolDeclaration(
@@ -500,7 +504,10 @@ enum DesktopToolRegistry {
              GenUINativeSurface.renderLiveToolName: return .pure
         case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message",
              "todo_add", "todo_complete", "leave_note": return .idempotent
-        case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar", CrossDeviceToolNames.deviceList: return .networkRead
+        case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
+             CrossDeviceToolNames.deviceList,
+             DesktopCloudHealthTools.summaryToolName,
+             DesktopCloudHealthTools.detailToolName: return .networkRead
         case DesktopCrossDevicePhase2ToolNames.sendToDevice,
              CrossDeviceToolNames.deviceCall, CrossDeviceToolNames.deviceScreenSnapshot,
              DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,

@@ -235,6 +235,9 @@ final class DesktopSettings {
     @ObservationIgnored let voiceSecrets: any DesktopVoiceSecretStore
     @ObservationIgnored let loadCodexTokens: (String) -> IOSCodexAuthTokens?
     @ObservationIgnored let loadSIWCCredentials: (String) -> DesktopSIWCCredentials?
+    /// True iff `desktop.settings.v1` already existed in `defaults` before this launch initialized.
+    /// Used by `DesktopAgentTasks` to distinguish fresh installs from existing users (Q1).
+    @ObservationIgnored let hadPersistedSettingsOnLaunch: Bool
     @ObservationIgnored private var isInitializing = true
 
     private struct Record: Codable {
@@ -279,6 +282,7 @@ final class DesktopSettings {
         self.loadCodexTokens = loadCodexTokens
         self.loadSIWCCredentials = loadSIWCCredentials
         let persistedData = defaults.data(forKey: Self.persistedSettingsKey)
+        hadPersistedSettingsOnLaunch = persistedData != nil
         hasSettingsRecoveryCopy = defaults.data(forKey: Self.recoverySettingsKey) != nil
         let record = persistedData.flatMap { try? JSONDecoder().decode(Record.self, from: $0) }
         if let persistedData, record == nil {

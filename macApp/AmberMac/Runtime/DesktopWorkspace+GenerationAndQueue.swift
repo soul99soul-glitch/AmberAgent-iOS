@@ -267,6 +267,18 @@ extension DesktopWorkspace {
         if let conversation = conversations.first(where: { $0.id == owner }) {
             active.personaStatus?.refresh(soul: agentSoul, systemPrompt: settings.systemPrompt, history: conversation.messages,
                                          latest: text, isAddition: true)
+            if active.immediateAckEnabled {
+                active.personaStatus?.refreshImmediateAck(
+                    soul: agentSoul,
+                    systemPrompt: settings.systemPrompt,
+                    history: conversation.messages,
+                    latest: text,
+                    enabledCapabilityDomains: active.immediateAckDomains,
+                    isAddition: true
+                ) { [weak self] ack in
+                    self?.applyPublishedImmediateAck(ack, conversationID: owner, token: active.token, isAddition: true)
+                }
+            }
         }
         supplementTargets[owner] = nil
         return true
@@ -475,6 +487,7 @@ extension DesktopWorkspace {
         taskTitle: String? = nil,
         statusInput: String? = nil,
         voiceCallID: String? = nil,
+        isVoiceDelegation: Bool = false,
         transientUserPrompt: String? = nil,
         disableTools: Bool = false,
         autoGreetContinuityId: String? = nil,
@@ -590,6 +603,23 @@ extension DesktopWorkspace {
                 || voiceCallID != nil || autoGreetContinuityId != nil,
             enableLiveWidgets: settings.genUILiveWidgetsEnabled
         )
+        let resolvedIsVoiceDelegation = isVoiceDelegation || (resolvedUserMessage?.isHiddenFromTimeline == true && voiceCallID == nil)
+        let immediateAckEnabled = effectiveToolsEnabled
+            && !isSpecialistBotForPlanning
+            && !generativeUiRepairAttempted
+            && voiceCallID == nil
+            && !resolvedIsVoiceDelegation
+            && autoGreetContinuityId == nil
+            && roundtripId == nil
+            && statusProvider != nil
+        let immediateAckDomains = immediateAckEnabled
+            ? enabledCapabilityDomains(
+                toolsEnabled: effectiveToolsEnabled,
+                subagentsEnabled: effectiveSubagentsEnabled,
+                schedulingAllowed: !generativeUiRepairAttempted,
+                interactiveToolsAllowed: !disableTools
+            )
+            : []
         let originalHistory = generativeUiRequirement.required && !generativeUiRepairAttempted ? providerHistory : nil
         do {
             providerHistory = try requestMessages(
@@ -604,7 +634,8 @@ extension DesktopWorkspace {
                 subagentsEnabled: effectiveSubagentsEnabled,
                 schedulingAllowed: !generativeUiRepairAttempted,
                 interactiveToolsAllowed: !disableTools,
-                genUIPolicy: genUIPolicy
+                genUIPolicy: genUIPolicy,
+                hostImmediateAckEnabled: immediateAckEnabled
             )
         } catch {
             if let greetId = autoGreetContinuityId {
@@ -636,9 +667,21 @@ extension DesktopWorkspace {
             let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
             let executeVoiceCall = (disableTools || isSpecialistBotSession) ? nil : voiceCallExecutor(for: conversationID)
             let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
+            let executeHealthTool: (@MainActor @Sendable (String, String) async -> String)?
             let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
             if !disableTools && cloudSelf != nil {
                 let ownerHex = conversationID.uuidString.lowercased()
+                executeHealthTool = { [weak self] toolName, argsJSON in
+                    guard let store = self?.cloudSelf else {
+                        return DesktopCloudHealthTools.encodeJSON([
+                            "ok": false,
+                            "tool": toolName,
+                            "error": "cloud_not_paired",
+                            "message": "当前 Mac 尚未连接 Amber 云端，无法读取 iPhone 同步的健康数据。",
+                        ])
+                    }
+                    return await store.executeHealthTool(name: toolName, argumentsJSON: argsJSON)
+                }
                 executeRelayTool = { [weak self] toolName, argsJSON, egressAuthorization in
                     guard let store = self?.cloudSelf else {
                         return #"{"ok":false,"error":"cloud_not_paired"}"#
@@ -686,6 +729,7 @@ extension DesktopWorkspace {
                 }
             } else {
                 executeRelayTool = nil
+                executeHealthTool = nil
                 resolveEgressTarget = nil
             }
             let relayHop = DesktopBotCollaborationCoordinator.extractRelayHop(from: resolvedUserMessage)
@@ -749,6 +793,15 @@ extension DesktopWorkspace {
                     },
                     executeVoiceCall: executeVoiceCall,
                     executeRelayTool: executeRelayTool,
+                    executeHealthTool: executeHealthTool,
+                    consumeEmittedImmediateAck: { [weak self] in
+                        guard let self, var active = self.activeTasks[token] else { return nil }
+                        let ack = active.emittedImmediateAckText ?? active.personaStatus?.consumeImmediateAck()
+                        active.emittedImmediateAckText = nil
+                        _ = active.personaStatus?.consumeImmediateAck()
+                        self.activeTasks[token] = active
+                        return ack
+                    },
                     resolveEgressTarget: resolveEgressTarget,
                     currentPairedDeviceIDs: { [weak self] in
                         guard let store = self?.cloudSelf, let selfID = store.connection?.deviceId else { return [] }
@@ -772,6 +825,8 @@ extension DesktopWorkspace {
                 usesTools: usesTools,
                 task: nil,
                 lastCheckpoint: Date(),
+                immediateAckEnabled: immediateAckEnabled,
+                immediateAckDomains: immediateAckDomains,
                 autoGreetContinuityId: autoGreetContinuityId,
                 roundtripId: roundtripId,
                 roundtripSourceDeviceName: roundtripSourceDeviceName,
@@ -783,12 +838,17 @@ extension DesktopWorkspace {
                 generativeUiOriginalHistory: originalHistory,
                 roundtripRepairOriginalAssistantIDs: roundtripRepairOriginalAssistantIDs
             )
+            var immediateAckLaunch: (history: [DesktopMessage], latest: String)?
             if !isSpecialistBotSession && !generativeUiRepairAttempted {
                 state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
                 if let latest = resolvedUserMessage, autoGreetContinuityId == nil {
                     let history = messages.filter { $0.id != latest.id && !otherOwnedIDs.contains($0.id) }
+                    let latestInput = statusInput ?? latest.textForEditing
                     state.personaStatus?.refresh(soul: agentSoul, systemPrompt: settings.systemPrompt, history: history,
-                                                latest: statusInput ?? latest.textForEditing, isAddition: false)
+                                                latest: latestInput, isAddition: false)
+                    if immediateAckEnabled {
+                        immediateAckLaunch = (history, latestInput)
+                    }
                 }
             }
             state.task = Task { [weak self] in
@@ -801,6 +861,18 @@ extension DesktopWorkspace {
                 }
             }
             activeTasks[token] = state
+            if let launch = immediateAckLaunch {
+                state.personaStatus?.refreshImmediateAck(
+                    soul: agentSoul,
+                    systemPrompt: settings.systemPrompt,
+                    history: launch.history,
+                    latest: launch.latest,
+                    enabledCapabilityDomains: immediateAckDomains,
+                    isAddition: false
+                ) { [weak self] ack in
+                    self?.applyPublishedImmediateAck(ack, conversationID: conversationID, token: token, isAddition: false)
+                }
+            }
             syncConversationGenerationFlags(conversationID)
         } catch {
             if let greetId = autoGreetContinuityId {
@@ -835,6 +907,38 @@ extension DesktopWorkspace {
         apply(events, for: conversationID, checkpoint: checkpoint)
     }
 
+    static func mergingImmediateAckPrefix(_ ack: String, into text: String) -> String {
+        let trimmedAck = ack.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAck.isEmpty else { return text }
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedText.isEmpty { return trimmedAck }
+        if trimmedText.hasPrefix(trimmedAck) { return text }
+        return "\(trimmedAck)\n\n\(text)"
+    }
+
+    func applyPublishedImmediateAck(_ ack: String, conversationID: UUID, token: UUID, isAddition: Bool) {
+        let trimmed = ack.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var active = activeTasks[token],
+              active.conversationID == conversationID,
+              isAddition || !active.hasMainVisibleBodyArrived,
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        active.emittedImmediateAckText = trimmed
+        active.personaStatus?.clearPhraseOnly()
+        activeTasks[token] = active
+        guard let messageID = active.assistantID ?? active.ownedMessageIDs.last,
+              let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let previous = conversations[index].messages[messageIndex]
+        guard previous.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let priorRevision = transcriptRevision, priorChange = transcriptTailChange
+        var reply = previous
+        reply.text = trimmed
+        conversations[index].messages[messageIndex] = reply
+        if messageIndex == conversations[index].messages.count - 1 {
+            noteTranscriptTailUpdate(from: previous, to: reply, priorRevision: priorRevision, priorChange: priorChange)
+        }
+    }
+
     func apply(_ events: [DesktopProviderEvent], for conversationID: UUID, token: UUID? = nil, checkpoint: Bool = true) {
         let resolvedToken = token ?? activeTasks(in: conversationID).last?.token
         guard let resolvedToken,
@@ -848,12 +952,17 @@ extension DesktopWorkspace {
             case .snapshot(let text, let reasoning, let canonicalJSON, let unsupportedPartCount, let tools):
                 guard let messageID = active.assistantID ?? active.ownedMessageIDs.last,
                       let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }) else { continue }
-                active.personaStatus?.received(text: text, tools: tools)
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    active.hasMainVisibleBodyArrived = true
+                    active.personaStatus?.markMainBodyArrived()
+                }
+                let effectiveText = active.emittedImmediateAckText.map { Self.mergingImmediateAckPrefix($0, into: text) } ?? text
+                active.personaStatus?.received(text: effectiveText, tools: tools)
                 updateAvatarToolActivity(token: resolvedToken, tools: tools)
                 let priorRevision = transcriptRevision, priorChange = transcriptTailChange
                 let previous = conversations[index].messages[messageIndex]
                 var reply = previous
-                reply.text = text
+                reply.text = effectiveText
                 reply.reasoning = reasoning
                 reply.canonicalJSON = canonicalJSON
                 reply.unsupportedPartCount = unsupportedPartCount
@@ -868,16 +977,25 @@ extension DesktopWorkspace {
                 }
             case .transcript(let turns):
                 guard !turns.isEmpty else { continue }
+                var effectiveTurns = turns
                 if let reply = turns.last(where: { $0.role == .assistant }) {
+                    if !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        active.hasMainVisibleBodyArrived = true
+                        active.personaStatus?.markMainBodyArrived()
+                    }
                     active.personaStatus?.received(text: reply.text, tools: reply.tools)
                     updateAvatarToolActivity(token: resolvedToken, tools: reply.tools)
                 }
+                if let ack = active.emittedImmediateAckText, !ack.isEmpty,
+                   let firstIdx = effectiveTurns.firstIndex(where: { $0.role == .assistant }) {
+                    effectiveTurns[firstIdx].text = Self.mergingImmediateAckPrefix(ack, into: effectiveTurns[firstIdx].text)
+                }
                 let priorRevision = transcriptRevision, priorChange = transcriptTailChange
                 let previousTail = conversations[index].messages.last
-                let onlyTail = turns.count == 1 && active.ownedMessageIDs.count == 1
+                let onlyTail = effectiveTurns.count == 1 && active.ownedMessageIDs.count == 1
                     && active.ownedMessageIDs.first == previousTail?.id
-                replaceTaskTurnsInPlace(turns, for: &active, in: &conversations[index].messages)
-                let progressReply = turns.first { $0.id == active.initialAssistantID || $0.id == active.assistantID }
+                replaceTaskTurnsInPlace(effectiveTurns, for: &active, in: &conversations[index].messages)
+                let progressReply = effectiveTurns.first { $0.id == active.initialAssistantID || $0.id == active.assistantID }
                 updateToolHeadline(&active, from: progressReply)
                 let nextTail = conversations[index].messages.last
                 if onlyTail, let previousTail, let nextTail {
@@ -1395,7 +1513,8 @@ extension DesktopWorkspace {
                 triggerUserMessageID: message.id,
                 taskTitle: taskTitle,
                 statusInput: text,
-                voiceCallID: delegationItemId == nil ? voiceCallID : nil
+                voiceCallID: delegationItemId == nil ? voiceCallID : nil,
+                isVoiceDelegation: delegationItemId != nil
             )
 
             guard let newToken = activeTaskOrder.last(where: { !previousTokens.contains($0) }),

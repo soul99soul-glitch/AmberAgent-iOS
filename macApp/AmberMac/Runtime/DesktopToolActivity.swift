@@ -145,6 +145,13 @@ struct DesktopToolActivity: Equatable {
             action = ("正在读取历史对话", "已读取历史对话"); detail = string("conversation_id", "title")
         case "agent_soul_get":
             action = ("正在读取形象人设", "已读取形象人设")
+        case DesktopCloudHealthTools.summaryToolName:
+            action = ("正在读取健康概览", "已读取健康概览")
+            englishAction = ("Reading health summary", "Read health summary")
+        case DesktopCloudHealthTools.detailToolName:
+            action = ("正在读取健康明细", "已读取健康明细")
+            englishAction = ("Reading health details", "Read health details")
+            detail = DesktopCloudHealthTools.domainDisplayName(string("domain"))
         case "agent_soul_update":
             action = ("正在更新形象人设", "已更新形象人设"); detail = string("display_name", "displayName")
         case "react_to_message":

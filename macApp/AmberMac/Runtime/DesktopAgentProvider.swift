@@ -161,6 +161,9 @@ import CryptoKit
             if DesktopCrossDevicePhase2ToolNames.isCrossDeviceTool(declaration.name) {
                 return context.executeRelayTool != nil
             }
+            if DesktopCloudHealthTools.allToolNames.contains(declaration.name) {
+                return context.executeHealthTool != nil
+            }
             return !context.isSpecialistBot || declaration.name != "agent_soul_update"
         }
         // §4.1: Hard-strip cross-device messaging tools during incoming roundtrip turns while preserving local tools.
@@ -196,6 +199,10 @@ import CryptoKit
                                  CrossDeviceToolNames.delegateTo]
             if !isRoundtripTurn {
                 residentTools.append(DesktopCrossDevicePhase2ToolNames.sendToDevice)
+            }
+            if context.executeHealthTool != nil {
+                residentTools.append(DesktopCloudHealthTools.summaryToolName)
+                residentTools.append(DesktopCloudHealthTools.detailToolName)
             }
             if !context.isSpecialistBot {
                 residentTools.append("ask_user")
@@ -254,6 +261,7 @@ import CryptoKit
                     executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
                     executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
                     executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
+                    executeHealthTool: context.executeHealthTool,
                     resolveEgressTarget: context.resolveEgressTarget,
                     currentPairedDeviceIDs: context.currentPairedDeviceIDs,
                     roundtripId: context.roundtripId,
@@ -269,7 +277,8 @@ import CryptoKit
                 let result = await self.resume(ResumeWiring(provider: provider, params: params, exposure: exposure,
                     executor: executor, sink: sink, ledger: ledger, runID: id,
                     promptCaching: DesktopEnginePromptCaching.appliesCaching(configuration: configuration),
-                    persistTurns: persistTurns, drainSteer: context.drainSteer),
+                    persistTurns: persistTurns, drainSteer: context.drainSteer,
+                    consumeEmittedImmediateAck: context.consumeEmittedImmediateAck),
                     messages: input, budget: toolRounds)
                 sink.update(result.messages)
                 let timeReason = timeout.fired ? DesktopAgentStopReason.timeLimit(minutes: runMinutes) : nil
@@ -405,6 +414,7 @@ import CryptoKit
         let promptCaching: Bool
         let persistTurns: @MainActor @Sendable ([DesktopMessage]) async -> Bool
         let drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])?
+        let consumeEmittedImmediateAck: (@MainActor @Sendable () async -> String?)?
     }
 
     private func resume(_ wiring: ResumeWiring, messages: sending [UIMessage], budget: Int) async -> IOSAgentToolEngineResult {
@@ -422,7 +432,7 @@ import CryptoKit
                 guard !turns.isEmpty else { return [] }
                 // The workspace retains leased entries until the next durable checkpoint acknowledges their IDs.
                 return (try? DesktopProviderBridge.shared.messages(json: DesktopJSON.encode(turns))) ?? []
-            }, prepareRequestMessages: { values in
+            }, consumeEmittedImmediateAck: wiring.consumeEmittedImmediateAck, prepareRequestMessages: { values in
                 guard await wiring.sink.checkpoint(values, persist: wiring.persistTurns) else { throw DesktopRuntimeError.message("工具会话保存失败，后续执行已停止。") }
                 return values
             }, onAssistantTurnCompleted: { await wiring.sink.checkpoint($0, persist: wiring.persistTurns) },
@@ -452,7 +462,17 @@ import CryptoKit
         return String(decoding: try JSONSerialization.data(withJSONObject: objects, options: [.sortedKeys]), as: UTF8.self)
     }
 
-    func executeToolForTesting(runID: UUID, owner: UUID, name: String, argumentsJSON: String) async throws -> (succeeded: Bool, message: String) {
+    func executeToolForTesting(
+        runID: UUID,
+        owner: UUID,
+        name: String,
+        argumentsJSON: String,
+        callID: String = UUID().uuidString,
+        approvalPolicy: DesktopApprovalPolicy? = DesktopApprovalPolicy(autoApproveOrdinary: true, autoApproveHighRisk: true),
+        executeHealthTool: (@MainActor @Sendable (String, String) async -> String)? = nil,
+        executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
+        taintState: DesktopTurnTaintState? = nil
+    ) async throws -> (succeeded: Bool, message: String) {
         let declarations = DesktopToolRegistry.declarations + (plugins?.activeToolDeclarations ?? [])
         let tools = try DesktopProviderBridge.shared.declarations(json: Self.schemaJSON(declarations))
         let exposure = IosToolExposureBridge(tools: tools)
@@ -460,8 +480,11 @@ import CryptoKit
         let executor = DesktopAgentExecutor(runID: runID, owner: owner, tasks: tasks, files: files,
             knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure, sourceMessageIDs: [],
             collaborations: collaborations, searchSettings: searchSettings, plugins: plugins,
-            approvalPolicy: DesktopApprovalPolicy(autoApproveOrdinary: true, autoApproveHighRisk: true))
-        let message = try DesktopProviderBridge.shared.toolInvocation(callId: UUID().uuidString, name: name, arguments: argumentsJSON)
+            approvalPolicy: approvalPolicy,
+            executeRelayTool: executeRelayTool,
+            executeHealthTool: executeHealthTool,
+            taintState: taintState)
+        let message = try DesktopProviderBridge.shared.toolInvocation(callId: callID, name: name, arguments: argumentsJSON)
         guard let tool = message.parts.compactMap({ $0 as? UIMessagePart.Tool }).first else {
             throw DesktopRuntimeError.message("无法构造测试工具调用。")
         }
@@ -469,6 +492,7 @@ import CryptoKit
         case .filled(let output): return (true, output)
         case .filledParts(let parts):
             return (true, parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n"))
+        case .needsApproval(let reason): return (false, "needs_approval:\(reason)")
         case .failed(let reason), .denied(let reason): return (false, reason)
         default: return (false, "unknown")
         }
@@ -688,6 +712,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
     let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
     let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
+    let executeHealthTool: (@MainActor @Sendable (String, String) async -> String)?
+    let taintState: DesktopTurnTaintState
     @MainActor private var pendingEgress: (callId: String, grant: CrossDeviceEgressAuthorization)?
     let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
     let currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)?
@@ -713,6 +739,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         VoiceCallTool.name,
         CrossDeviceToolNames.deviceList,
         CrossDeviceToolNames.deviceCall,
+        DesktopCloudHealthTools.summaryToolName,
+        DesktopCloudHealthTools.detailToolName,
         DesktopBotCollaborationConstants.botCreateToolName,
         DesktopBotCollaborationConstants.botListToolName,
         DesktopBotCollaborationConstants.botSendMessageToolName
@@ -730,6 +758,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
+        executeHealthTool: (@MainActor @Sendable (String, String) async -> String)? = nil,
+        taintState: DesktopTurnTaintState? = nil,
         resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
         currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil,
         roundtripId: String? = nil,
@@ -746,6 +776,11 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.executeNoteTool = executeNoteTool
         self.executeVoiceCall = executeVoiceCall
         self.executeRelayTool = executeRelayTool
+        self.executeHealthTool = executeHealthTool
+        let initialTaintSources = (roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? ["cross_device_roundtrip"]
+            : []
+        self.taintState = taintState ?? DesktopTurnTaintState(initialSources: initialTaintSources)
         self.resolveEgressTarget = resolveEgressTarget
         self.currentPairedDeviceIDs = currentPairedDeviceIDs
         self.roundtripId = roundtripId
@@ -807,12 +842,17 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
+        let taintForcedApproval = taintState.requiresForcedApproval(
+            for: tool.toolName,
+            arguments: tool.input,
+            pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
+        )
         let singleApproval = DesktopCrossDevicePhase2ToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
         let egressApproval = DesktopCrossDevicePhase2ToolNames.isEgressTool(tool.toolName, arguments: tool.input)
-        let approval = singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
+        let approval = taintForcedApproval || singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
             && !Self.approvalFreeResidentTools.contains(tool.toolName))
         let autoApproveHighRiskEnabled = await MainActor.run { tasks.autoApproveHighRisk }
-        let isFullAutonomousInteractive = policy == nil && autoApproveHighRiskEnabled
+        let isFullAutonomousInteractive = policy == nil && autoApproveHighRiskEnabled && !taintForcedApproval
         var resolvedEgressForAutoApprove: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)? = nil
         var allowCrossDeviceUnattended = false
         if approval && (singleApproval || egressApproval) && isFullAutonomousInteractive {
@@ -831,7 +871,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             )
         }
         let autoApproved: Bool
-        if allowCrossDeviceUnattended {
+        if taintForcedApproval {
+            autoApproved = false
+        } else if allowCrossDeviceUnattended {
             autoApproved = true
         } else if approval && !singleApproval && !egressApproval {
             autoApproved = await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) }
@@ -875,7 +917,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     guard approvedEgressAuthorization != nil else { return .denied("这次发送授权已失效。") }
                 }
             } else {
-                var approvalReason = "请核对操作内容后允许一次或拒绝。"
+                var approvalReason = taintForcedApproval
+                    ? taintState.approvalReason(for: tool.toolName)
+                    : "请核对操作内容后允许一次或拒绝。"
                 if egressApproval {
                     let resolved = await MainActor.run {
                         resolveEgressTarget?(tool.toolName, tool.input)
@@ -891,11 +935,14 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                         return .failed("请先选择可用的目标设备，再发起发送。")
                     }
                     await MainActor.run { pendingEgress = (tool.toolCallId, grant) }
-                    approvalReason = DesktopCrossDevicePhase2ToolNames.egressApprovalReason(
+                    let egressReason = DesktopCrossDevicePhase2ToolNames.egressApprovalReason(
                         for: tool.toolName,
                         arguments: tool.input,
                         targetDeviceName: resolved?.displayName
                     )
+                    approvalReason = taintForcedApproval
+                        ? "\(taintState.approvalReason(for: tool.toolName)) \(egressReason)"
+                        : egressReason
                 } else if tool.toolName == "plugin_install" {
                     guard let plugins else { return .failed("插件运行时未初始化。") }
                     do {
@@ -984,6 +1031,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                         )
                     }
                 }
+                taintState.recordToolCompletionIfUntrusted(toolName: tool.toolName, arguments: tool.input)
                 return .filledParts(parts)
             case GenUINativeSurface.renderNativeToolName:
                 return genUiLock.withLock {
@@ -1045,8 +1093,14 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 guard let executeRelayTool else { return .failed("当前未配对云端，无法使用跨设备能力。") }
                 output = await executeRelayTool(name, tool.input, approvedEgressAuthorization)
                 if let image = CrossDeviceToolNames.imageOutputURL(name, output: output) {
+                    taintState.recordToolCompletionIfUntrusted(toolName: name, arguments: tool.input)
                     return .filledParts([UIMessagePart.Text(text: output, metadata: nil), UIMessagePart.Image(url: image, metadata: nil)])
                 }
+            case DesktopCloudHealthTools.summaryToolName, DesktopCloudHealthTools.detailToolName:
+                guard let executeHealthTool else {
+                    return .failed("当前未配对云端，无法读取 iPhone 同步的健康数据。")
+                }
+                output = await executeHealthTool(tool.toolName, tool.input)
             case DesktopMessageReactionTool.toolName:
                 guard let applyLocalReaction else {
                     return .failed("当前会话不支持本机表情回应。")
@@ -1079,6 +1133,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             case "mcp_list", "mcp_describe_tool", "mcp_call_tool":
                 output = try await mcp.perform(name: tool.toolName, argumentsJSON: tool.input)
                 if tool.toolName == "mcp_call_tool" {
+                    taintState.recordToolCompletionIfUntrusted(toolName: tool.toolName, arguments: tool.input)
                     return .filledParts(try await MainActor.run {
                         guard let object = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else {
                             throw DesktopRuntimeError.message("MCP结果不是JSON对象。")
@@ -1158,6 +1213,11 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     return .failed("当前桌面工具目录没有此执行器。")
                 }
             }
+            taintState.recordToolCompletionIfUntrusted(
+                toolName: tool.toolName,
+                arguments: tool.input,
+                pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
+            )
             if genUIPolicy.toolDirectBinding,
                GenUiToolDirectBinder.shared.isDirectBindableTool(toolName: tool.toolName, platform: DesktopGenUIWave2Runtime.platformName) {
                 let boundParts = genUiLock.withLock {

@@ -225,20 +225,88 @@ struct DesktopApprovalPolicy: Codable, Equatable, Sendable {
     }
 }
 
+/// Q1 unified 3-tier trust profile, backward-compatible with `desktop.agent-auto-approve`
+/// and `desktop.agent-auto-approve-high-risk`.
+enum DesktopTrustProfile: String, CaseIterable, Identifiable, Codable, Sendable {
+    case cautious
+    case dailyAuto
+    case fullAutonomy
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cautious: "谨慎确认"
+        case .dailyAuto: "日常自动"
+        case .fullAutonomy: "完全托管"
+        }
+    }
+
+    var shortDescription: String {
+        switch self {
+        case .cautious: "修改数据或调用外部服务前先问你"
+        case .dailyAuto: "常用读取与日常操作自动放行，高风险与外发操作先问你"
+        case .fullAutonomy: "日常与高风险操作自动放行，遇外部不可信内容后的外发仍需确认"
+        }
+    }
+
+    static func resolved(autoApprove: Bool, autoApproveHighRisk: Bool) -> Self {
+        if autoApproveHighRisk { return .fullAutonomy }
+        if autoApprove { return .dailyAuto }
+        return .cautious
+    }
+
+    var storageFlags: (autoApprove: Bool, autoApproveHighRisk: Bool) {
+        switch self {
+        case .cautious: (false, false)
+        case .dailyAuto: (true, false)
+        case .fullAutonomy: (true, true)
+        }
+    }
+}
+
 @MainActor @Observable
 final class DesktopAgentTasks {
+    static let trustProfileDefaultsKey = "desktop.agent-trust-profile"
+    static let toolsEnabledDefaultsKey = "desktop.agent-tools-enabled"
+    static let subagentsEnabledDefaultsKey = "desktop.agent-subagents-enabled"
+    static let autoApproveDefaultsKey = "desktop.agent-auto-approve"
+    static let autoApproveHighRiskDefaultsKey = "desktop.agent-auto-approve-high-risk"
+
     private(set) var records: [DesktopAgentTask] = []
     private(set) var errorMessage: String?
     var toolsEnabled: Bool {
-        didSet { defaults.set(toolsEnabled, forKey: "desktop.agent-tools-enabled") }
+        didSet { defaults.set(toolsEnabled, forKey: Self.toolsEnabledDefaultsKey) }
     }
-    /// iOS parity:「全局自动批准」runs ordinary tools without asking;「高风险自动批准」also runs shell,
-    /// deletion and external MCP calls. Both default off.
+    /// iOS parity:「日常自动」runs ordinary tools without asking;「完全托管」also runs shell,
+    /// deletion and external MCP calls (unless taint-gated).
+    /// Fresh installs default to `dailyAuto`; existing users' persisted preferences are NEVER silently migrated.
     var autoApprove: Bool {
-        didSet { defaults.set(autoApprove, forKey: "desktop.agent-auto-approve") }
+        didSet {
+            defaults.set(autoApprove, forKey: Self.autoApproveDefaultsKey)
+            syncPersistedTrustProfile()
+        }
     }
     var autoApproveHighRisk: Bool {
-        didSet { defaults.set(autoApproveHighRisk, forKey: "desktop.agent-auto-approve-high-risk") }
+        didSet {
+            defaults.set(autoApproveHighRisk, forKey: Self.autoApproveHighRiskDefaultsKey)
+            syncPersistedTrustProfile()
+        }
+    }
+
+    var trustProfile: DesktopTrustProfile {
+        get { DesktopTrustProfile.resolved(autoApprove: autoApprove, autoApproveHighRisk: autoApproveHighRisk) }
+        set {
+            let flags = newValue.storageFlags
+            if autoApprove != flags.autoApprove { autoApprove = flags.autoApprove }
+            if autoApproveHighRisk != flags.autoApproveHighRisk { autoApproveHighRisk = flags.autoApproveHighRisk }
+            defaults.set(newValue.rawValue, forKey: Self.trustProfileDefaultsKey)
+        }
+    }
+
+    private func syncPersistedTrustProfile() {
+        let resolved = DesktopTrustProfile.resolved(autoApprove: autoApprove, autoApproveHighRisk: autoApproveHighRisk)
+        defaults.set(resolved.rawValue, forKey: Self.trustProfileDefaultsKey)
     }
 
     /// The interactive policy: the two global switches.
@@ -253,7 +321,7 @@ final class DesktopAgentTasks {
 
     /// Lets the model dispatch read-only sub-agents mid-conversation; needs the tool loop, so it runs through it.
     var subagentsEnabled: Bool {
-        didSet { defaults.set(subagentsEnabled, forKey: "desktop.agent-subagents-enabled") }
+        didSet { defaults.set(subagentsEnabled, forKey: Self.subagentsEnabledDefaultsKey) }
     }
     @ObservationIgnored let journal: DesktopAgentJournal
     @ObservationIgnored private let storesArchivedToolPayloads: Bool
@@ -275,14 +343,41 @@ final class DesktopAgentTasks {
     @ObservationIgnored var onUnattendedApproval: (@MainActor (UUID, DesktopToolApproval?) -> Void)?
     @ObservationIgnored var onUnattendedApprovalDecision: (@MainActor (UUID, String, Bool, String?) -> Void)?
 
-    init(directory: URL? = nil, defaults: UserDefaults = .standard, notifications: DesktopNotifications? = nil) {
+    init(
+        directory: URL? = nil,
+        defaults: UserDefaults = .standard,
+        notifications: DesktopNotifications? = nil,
+        isExistingInstall: Bool? = nil
+    ) {
         self.defaults = defaults
         self.storesArchivedToolPayloads = directory != nil
         self.notifications = notifications
-        toolsEnabled = defaults.bool(forKey: "desktop.agent-tools-enabled")
-        subagentsEnabled = defaults.bool(forKey: "desktop.agent-subagents-enabled")
-        autoApprove = defaults.bool(forKey: "desktop.agent-auto-approve")
-        autoApproveHighRisk = defaults.bool(forKey: "desktop.agent-auto-approve-high-risk")
+        toolsEnabled = defaults.bool(forKey: Self.toolsEnabledDefaultsKey)
+        subagentsEnabled = defaults.bool(forKey: Self.subagentsEnabledDefaultsKey)
+        if let rawProfile = defaults.string(forKey: Self.trustProfileDefaultsKey),
+           let savedProfile = DesktopTrustProfile(rawValue: rawProfile) {
+            let flags = savedProfile.storageFlags
+            autoApprove = flags.autoApprove
+            autoApproveHighRisk = flags.autoApproveHighRisk
+        } else {
+            let hasLegacyAgentKeys = defaults.object(forKey: Self.autoApproveDefaultsKey) != nil
+                || defaults.object(forKey: Self.autoApproveHighRiskDefaultsKey) != nil
+                || defaults.object(forKey: Self.toolsEnabledDefaultsKey) != nil
+                || defaults.object(forKey: Self.subagentsEnabledDefaultsKey) != nil
+            let hasExistingInstallMarker = isExistingInstall ?? (defaults.object(forKey: "desktop.settings.v1") != nil)
+            if hasLegacyAgentKeys || hasExistingInstallMarker {
+                // Existing user: strictly preserve prior preferences without silent migration.
+                autoApprove = defaults.bool(forKey: Self.autoApproveDefaultsKey)
+                autoApproveHighRisk = defaults.bool(forKey: Self.autoApproveHighRiskDefaultsKey)
+            } else {
+                // Q1: Fresh install only defaults trust profile to `dailyAuto`.
+                autoApprove = true
+                autoApproveHighRisk = false
+                defaults.set(DesktopTrustProfile.dailyAuto.rawValue, forKey: Self.trustProfileDefaultsKey)
+                defaults.set(true, forKey: Self.autoApproveDefaultsKey)
+                defaults.set(false, forKey: Self.autoApproveHighRiskDefaultsKey)
+            }
+        }
         journal = DesktopAgentJournal(directory: directory)
         loading = Task {
             do { records = try await journal.load() }
