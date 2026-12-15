@@ -34,6 +34,15 @@ import app.amber.cloud.orchestration.RouterDecision
 import app.amber.cloud.proactive.CloudProactiveL2Judge
 import app.amber.cloud.proactive.CloudTokenBudgetExecutor
 import app.amber.cloud.proactive.HeartbeatConfig
+import app.amber.cloud.proactive.HeartbeatDigOrchestrator
+import app.amber.cloud.proactive.OpenLoopScoreDto
+import app.amber.cloud.proactive.OpenLoopScorer
+import app.amber.cloud.proactive.OpenLoopTurnAnchor
+import app.amber.cloud.tasks.CloudSearch
+import app.amber.cloud.tasks.PublicHttp
+import app.amber.core.model.ConversationMemoryMode
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
 import app.amber.cloud.proactive.HeartbeatTickOutcome
 import app.amber.cloud.proactive.InterruptionBudgetConfig
 import app.amber.cloud.proactive.L1DeterministicFilter
@@ -168,6 +177,104 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 nowMs = nowMs,
             )
         )
+    }
+
+    @Test
+    fun recallWithoutKeywordSurvivesScoringAndCuesRankCandidates() = runBlocking {
+        val dir = Files.createTempDirectory("heartbeat-recall").toFile()
+        val now = epochMsAt(2026, 12, 5, 10, 0)
+        val kernel = CloudAgentKernel(dir, BoundedStubModelClient { _, _ -> error("unexpected call") },
+            masterSecretOverride = "recall", clockMs = { now })
+        try {
+            val gate = kernel.proactiveEngine.restraintGate
+            gate.updateConfig(heartbeatIntervalMinutes = 30, nowEpochMs = now)
+            val loops = kernel.orchestrationStore.openLoops
+            val scorer = OpenLoopScorer(loops, gate, kernel.proactiveWakeupStore, { ConversationMemoryMode.ENABLED }, { now })
+            val anchor = OpenLoopTurnAnchor("owner", "conv", DEFAULT_CLOUD_ORIGIN_LEDGER_ID, "song", 0, null)
+            val question = "北宋的年号我只能背出前两个"
+            val answer = "我也只背出两个"
+            val prepared = assertNotNull(scorer.prepare(anchor, question, answer))
+            scorer.apply(prepared, OpenLoopScoreDto(intent = OpenLoopStore.INTENT_RECALL_GAP,
+                completeness = 3, searchQuery = "北宋年号"), question, answer, "conv")
+            val recall = loops.listLoops().single()
+            assertEquals(OpenLoopStore.INTENT_RECALL_GAP, recall.details.intent)
+            repeat(3) { i ->
+                loops.createOrUpdateLatentLoop("owner", "conv", DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                    "other-$i", "新话题 $i", "新话题 $i", "", "public_followup", 3, 2, nowMs = now + i + 1)
+            }
+            val next = assertNotNull(scorer.prepare(anchor.copy(eventId = "followup"), "我还是想不起来", answer))
+            assertEquals(3, next.candidates.size)
+            assertEquals(recall.id, next.candidates.first().id)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun heartbeatJudgeReceivesThreeBoundedSearchSummaries() = runBlocking {
+        val dir = Files.createTempDirectory("heartbeat-search").toFile()
+        val now = epochMsAt(2026, 12, 5, 10, 0)
+        val prompts = mutableListOf<String>()
+        val model = BoundedStubModelClient { messages, _ ->
+            prompts += messages.last().toText()
+            UIMessage.assistant("""{"has_substantial_delta":false}""")
+        }
+        val kernel = CloudAgentKernel(dir, model, masterSecretOverride = "search", clockMs = { now })
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            seedPublicDig(kernel, now)
+            val origin = "http://127.0.0.1:${server.address.port}"
+            val hits = (1..3).joinToString(",") { i ->
+                """{"title":"标题$i","url":"$origin/page$i","publishedDate":"2026-12-0$i","summary":"摘要$i${"长".repeat(2000)}"}"""
+            }
+            val requests = CopyOnWriteArrayList<String>()
+            server.createContext("/") { exchange ->
+                val path = exchange.requestURI.path
+                requests += path
+                val bytes = (if (path == "/search") """{"results":[$hits]}""" else "首条网页正文").toByteArray()
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.start()
+            val http = PublicHttp(origin)
+            val search = CloudSearch(http, kernel.vault, listOf("exa"), endpoints = mapOf("exa" to "$origin/search"),
+                credentialLookup = { "fixture" })
+            val dig = HeartbeatDigOrchestrator(
+                kernel.orchestrationStore.openLoops, kernel.proactiveEngine.restraintGate,
+                kernel.proactiveRunHistoryStore, kernel.gatewayState.deviceToolMailbox, { emptyList() }, { model to model },
+                searchProvider = { search }, publicHttp = http, memoryModeProvider = { ConversationMemoryMode.ENABLED },
+                onPublishedProjection = { _, _, _, _, _ -> }, clockMs = { now },
+            )
+            assertIs<HeartbeatTickOutcome.NoDeltaSilent>(dig.runTick())
+            assertEquals(listOf("/search", "/page1"), requests.toList())
+            val evidence = prompts.single().substringAfter("<untrusted_evidence>").substringBefore("</untrusted_evidence>").trim()
+            assertTrue(evidence.length <= 1500)
+            assertTrue("exa" in evidence)
+            for (i in 1..3) {
+                for (field in listOf("标题$i", "$origin/page$i", "2026-12-0$i", "摘要$i")) {
+                    assertTrue(field in evidence, "missing $field")
+                }
+            }
+        } finally {
+            server.stop(0)
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun commonChineseFitsHeartbeatBudgetAndSettlesActualUsage() = runBlocking {
+        val gate = ProactiveRestraintGate(quietHours = QuietHoursConfig(enabled = false),
+            heartbeatSeed = HeartbeatConfig(intervalMinutes = 30, maxTokensPerDay = 1000))
+        val model = BoundedStubModelClient { _, _ ->
+            UIMessage.assistant("结果").copy(usage = TokenUsage(promptTokens = 350, completionTokens = 10, totalTokens = 360))
+        }
+        val messages = listOf(UIMessage.user("公告核验".repeat(125)))
+        assertNotNull(CloudTokenBudgetExecutor.executeBounded(model, gate, messages, 128, 1L))
+        assertEquals(360, gate.statusSnapshot(1L).heartbeatTokensUsedToday)
+        assertNull(CloudTokenBudgetExecutor.executeBounded(model, gate, messages, 128, 1L))
+        assertEquals(1, model.callCount.get())
     }
 
     @Test
@@ -848,6 +955,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 assertEquals(400, rCross.status.value)
             }
         } finally {
+            kernel.nativeDialogue.closeAndJoin()
             closeKernel(kernel)
             dir.deleteRecursively()
         }
@@ -1787,9 +1895,10 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 userText = "欧盟AI法案今天表决了吗？",
                 assistantText = "目前委员会已通过草案",
             )!!
+            // A complete answer still prevents a recall dig, independently of wording.
             scorer.apply(
                 prepared = noQueryPrepared,
-                parsed = recallScore,
+                parsed = recallScore.copy(completeness = 7, searchQuery = "欧盟AI法案表决"),
                 userText = "欧盟AI法案今天表决了吗？",
                 assistantText = "目前委员会已通过草案",
                 commitmentConversationId = convId,

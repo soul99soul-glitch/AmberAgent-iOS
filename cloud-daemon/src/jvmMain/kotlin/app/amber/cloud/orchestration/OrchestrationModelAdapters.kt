@@ -66,7 +66,7 @@ internal fun routerBatchContext(input: RouterTurnInput): String = buildString {
  * 生产 Router 大脑：只向模型声明 Router 专属工具（派单/引导/读取/诊断/召回），绝不声明执行类工具。
  * - `dispatch_work` → 解析为 [RouterDecision.dispatch]（由 Router 走持久化 WorkItem 队列，替代内存同步 spawn_subagent）；
  * - `steer_worker` → [RouterDecision.steer]；
- * - 只读工具在本轮内执行一次并把结果回灌给模型生成最终回复。
+ * - 只读回执逐轮回灌，最后一次读取后仅允许模型归纳回答。
  */
 class ModelRouterBrain(
     private val modelClient: CloudModelClient,
@@ -175,12 +175,19 @@ class ModelRouterBrain(
         } else {
             RouterDecision(reply, dispatch, steer, proposal, cancel)
         }
-        repeat(maxReadSteps + 1) { step ->
+        // The initial request and maxReadSteps follow-ups may read tools.
+        var step = 0
+        while (true) {
+            val synthesisOnly = step > maxReadSteps
             if (step > 0 && !turnPrivacyState.usedPrivateDeviceData && messages.firstOrNull()?.role == MessageRole.SYSTEM) {
                 contextMessages(input).firstOrNull { it.role == MessageRole.SYSTEM }?.let { messages[0] = it }
             }
             // Once the model sees private evidence, only further reads of the same source may leave this turn.
-            val declared = if (turnPrivacyState.usedPrivateDeviceData) tools.filter { it.name == "device_tool_invoke" } else tools
+            val declared = when {
+                synthesisOnly -> emptyList()
+                turnPrivacyState.usedPrivateDeviceData -> tools.filter { it.name == "device_tool_invoke" }
+                else -> tools
+            }
             val receipt = if (turnPrivacyState.usedPrivateMailSource.get()) mailReceipt() else null
             if (receipt != null && mailQuoteSource(receipt, client.mailDestination) == null) {
                 return RouterDecision(reply = "邮件接收授权已变更，请在 Mac 确认当前主模型。", containsPrivateDeviceData = true)
@@ -194,7 +201,13 @@ class ModelRouterBrain(
                 return RouterDecision(reply = "私人查询未能完成。", containsPrivateDeviceData = true)
             }
             val calls = answer.getTools()
-            reply = answer.toText().takeIf { it.isNotBlank() } ?: reply
+            val text = answer.toText().takeIf { it.isNotBlank() }
+            if (synthesisOnly) {
+                // Never execute a fabricated call or reuse a pre-receipt progress message.
+                reply = text
+                return decision().copy(completedTextTurn = calls.isEmpty() && text != null)
+            }
+            reply = text ?: reply
             if (calls.isEmpty()) return decision()
             var needsFollowup = false
             val parsedCalls = calls.map { call ->
@@ -257,8 +270,8 @@ class ModelRouterBrain(
             messages += answer.copy(parts = answer.parts.map { part ->
                 if (part is UIMessagePart.Tool) executed.firstOrNull { it.toolCallId == part.toolCallId } ?: part else part
             })
+            step++
         }
-        return decision().copy(completedTextTurn = false)
     }
 
     private fun fitRouterRequest(messages: List<UIMessage>, declared: List<Tool>): List<UIMessage> {
@@ -307,7 +320,7 @@ class ModelRouterBrain(
         const val DEFAULT_ROUTER_SYSTEM_PROMPT = """你是云端主对话协调层，负责对话交流、派单与汇报。按本轮提供的角色与用户自然交流：
 - 主人要求到点提醒、查看或取消提醒时，直接使用 proactive_wakeup_create、proactive_wakeup_list 或 proactive_wakeup_cancel；
 - 其他需要实际执行的工作一律用 dispatch_work 派给后台 Worker，不要自己伪造执行结果；
-- 回复简短（不超过 100 词），保持当前形象人设口吻；
+- 保持当前形象人设口吻，按问题需要完整作答；
 - 简单问题直接给实质答案，不先生成通用确认；后台任务有状态反馈时不重复确认。阶段交流只报告新发现、阶段变化、阻塞或需要用户决定的事项，不重复说“继续查”“还在看”；
 - 对外回复中不要提及内部工具名、原始参数或推理过程。"""
     }

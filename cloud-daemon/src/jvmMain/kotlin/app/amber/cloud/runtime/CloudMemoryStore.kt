@@ -765,6 +765,8 @@ class CloudMemoryStore(
         val active = local + global
         val localIds = local.map { it.id }.toSet()
         if (active.isEmpty()) return emptyList()
+        // The stable prefix and ranked recall each get a candidate quota. CloudContextManager
+        // charges both against the same request budget.
         val stableCore = if (stableCoreForPrompt) active.filter { it.scope == MemoryScope.CORE }.sortedBy { it.id }.take(limit)
             else emptyList()
         val recallCandidates = if (stableCoreForPrompt) active.filter { it.scope != MemoryScope.CORE } else active
@@ -779,7 +781,7 @@ class CloudMemoryStore(
                     terms.count { term -> record.content.lowercase().contains(term) }
                 }
                 .thenByDescending { it.updatedAt }
-        ).take(limit - stableCore.size)
+        ).take(limit)
     }
 
     @Synchronized

@@ -40,15 +40,25 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - 无法强制输出上限（`supportsBoundedOutput == false`）的 provider 跳过可选调用；
  * - 调用前在 `restraintGate` 当日 token 额度内原子预留 `estimatedInput + maxOutputTokens`；
  * - 成功后按真实 `reply.usage` 结算释放多余额度；
- * - `usage == null`、超时或异常时保守保留预留上界。
+ * - `usage == null`、超时或异常时保守保留全部预留额。
  */
 object CloudTokenBudgetExecutor {
     fun estimateInputTokensUpperBound(messages: List<UIMessage>): Int {
-        val textBound = messages.sumOf { msg ->
-            // Text-only heartbeat prompts can contain rare CJK characters and emoji split into byte tokens.
-            msg.toText().encodeToByteArray().size + 32
+        // Budget common Chinese at one token per character and ASCII at about three
+        // characters per token. Keep byte-sized headroom for rare text and emoji.
+        return 128 + messages.sumOf { msg ->
+            var ascii = 0
+            var tokens = 32
+            for (ch in msg.toText()) {
+                when {
+                    ch.code < 128 -> ascii++
+                    ch in '\u4e00'..'\u9fff' || ch in '\u3000'..'\u303f' || ch in '\uff01'..'\uff5e' -> tokens++
+                    ch.isSurrogate() || ch.code < 0x800 -> tokens += 2
+                    else -> tokens += 3
+                }
+            }
+            tokens + (ascii + 2) / 3
         }
-        return (textBound + 128).coerceAtLeast(64)
     }
 
     suspend fun executeBounded(
@@ -186,10 +196,22 @@ class OpenLoopScorer(
             restraintGate.quietHours.isInQuietHours(now) || memoryModeProvider(anchor.conversationId) != ConversationMemoryMode.ENABLED
         ) return null
         if (isTrivialChitchat(userText) && existing.none { it.status == OpenLoopRecord.STATUS_OBSERVING }) return null
-        if (anchor.quotedEventId == null && !FACT_REQUEST.containsMatchIn(userText) &&
-            !RECALL_GAP.containsMatchIn(userText) &&
-            !UNANSWERED_FACT.containsMatchIn(assistantText)) return null
-        return Prepared(anchor, existing.filter { it.kind == OpenLoopRecord.KIND_LATENT }.take(3), settings.heartbeatConfigVersion)
+        val asksFact = FACT_REQUEST.containsMatchIn(userText)
+        val recallGap = RECALL_GAP.containsMatchIn(userText)
+        val unanswered = UNANSWERED_FACT.containsMatchIn(assistantText)
+        // Quoted topics take precedence. Cues only rank the three context slots,
+        // preserving recency for ties and leaving intent classification to the model.
+        val candidates = existing.filter { it.kind == OpenLoopRecord.KIND_LATENT }.sortedWith(
+            compareByDescending<OpenLoopRecord> { it.anchorEventId == anchor.quotedEventId }
+                .thenByDescending { loop ->
+                    var score = 0
+                    if (recallGap && loop.details.intent == OpenLoopStore.INTENT_RECALL_GAP) score++
+                    if (asksFact && (loop.details.searchQuery != null || loop.details.targetUrl != null)) score++
+                    if (unanswered && loop.completeness <= 3) score++
+                    score
+                }
+        ).take(3)
+        return Prepared(anchor, candidates, settings.heartbeatConfigVersion)
     }
 
     suspend fun isCurrent(prepared: Prepared): Boolean {
@@ -217,7 +239,6 @@ class OpenLoopScorer(
         val isPublicFollowupIntent = isRecall || isNews
         val searchQuery = parsed.searchQuery?.trim()?.takeIf { it.isNotEmpty() }
         if (isPublicFollowupIntent && searchQuery == null) return
-        if (isRecall && !RECALL_GAP.containsMatchIn(userText)) return
         val question = parsed.questionSummary.ifBlank {
             if (isPublicFollowupIntent) searchQuery.orEmpty() else userText
         }
@@ -916,7 +937,9 @@ class HeartbeatDigOrchestrator(
     }
 
     private suspend fun fetchSearchEvidence(searchRes: SearchResults): PublicEvidenceFetchResult? {
-        val top = searchRes.results.firstOrNull() ?: return null
+        val hits = searchRes.results.take(3)
+        if (hits.isEmpty()) return null
+        val top = hits.first()
         val pageExcerpt = try {
             val httpRes = publicHttp.request(top.url, method = "GET", maxBytes = 128_000)
             if (httpRes.status in 200..299) stripHtmlNoise(httpRes.text()).take(1_500) else ""
@@ -925,8 +948,18 @@ class HeartbeatDigOrchestrator(
         } catch (_: Exception) {
             ""
         }
-        val combined = listOf(top.title, top.snippet, pageExcerpt).filter { it.isNotBlank() }.joinToString("\n")
-        return publicEvidence("公开搜索", "search", top.url, combined, 1_500, top.publishedDate)
+        // Share the existing evidence window before appending the top page excerpt.
+        val snippetLimit = 1_500
+        val perHit = snippetLimit / hits.size - 1
+        val summaries = hits.joinToString("\n") { hit ->
+            val source = canonicalizeUrl(hit.url).take(160)
+            val date = hit.publishedDate.orEmpty().take(32)
+            val providers = hit.sources.joinToString(", ").take(32)
+            val heading = listOf(hit.title.take(100), date, providers, source).filter { it.isNotBlank() }.joinToString(" · ")
+            "$heading\n${hit.snippet}".take(perHit)
+        }
+        val combined = "$summaries\n$pageExcerpt".trim()
+        return publicEvidence("公开搜索", "search", top.url, combined, snippetLimit, top.publishedDate)
     }
 
     private suspend fun judgePublicDelta(

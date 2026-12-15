@@ -229,6 +229,46 @@ class SoulPromptV2Phase0Test {
     }
 
     @Test
+    fun fullCorePrefixStillLeavesRoomForRelevantRecall() {
+        val dir = Files.createTempDirectory("cloud-core-recall").toFile()
+        try {
+            val store = CloudMemoryStore(dir)
+            val core = List(8) { store.upsertMemory("核心资料 $it", MemoryScope.CORE) }
+            val match = store.upsertMemory("极光观测地点在北岸")
+            repeat(8) { store.upsertMemory("普通记录 $it") }
+            val recalled = store.recallForPrompt("极光", stableCoreForPrompt = true)
+            assertEquals(core, recalled.take(8))
+            assertEquals(8, recalled.drop(8).size)
+            assertEquals(match, recalled[8])
+            assertEquals(8, store.recallForPrompt("极光").size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun oversizedRecallDoesNotHideShorterMemoryWithinSharedBudget() {
+        val dir = Files.createTempDirectory("cloud-recall-budget").toFile()
+        try {
+            val store = CloudMemoryStore(dir)
+            val core = store.upsertMemory("用户住在北岸", MemoryScope.CORE)
+            val large = store.upsertMemory("旧观测日志".repeat(500))
+            val small = store.upsertMemory("今晚看极光")
+            val manager = CloudContextManager(dir)
+            val request = manager.prepareRequestMessages(
+                "系统", listOf(core, large, small), "recall", listOf(UIMessage.user("行程")),
+                tokenBudget = 256, includeCurrentTime = false, rendererVersion = PromptRendererVersion.V2,
+            )
+            assertTrue(manager.estimateTokens(request) <= 256)
+            assertTrue(core.content in request.first().toText())
+            assertFalse("旧观测日志" in request.last().toText())
+            assertTrue(small.content in request.last().toText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun phase1CloudDefect7FullBudgetRouterIsolationAndPrefixStability() {
         val dir = Files.createTempDirectory("amber-soul-v2-phase1-cloud").toFile()
         try {
