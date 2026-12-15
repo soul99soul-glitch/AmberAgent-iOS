@@ -318,6 +318,26 @@ enum ChatToolApprovalRequestBuilder {
         )
     }
 
+    static func iosShortcutRun(
+        for toolCall: UIMessagePart.Tool,
+        request: IOSShortcutRunRequest
+    ) -> McpToolApprovalRequest {
+        var lines = ["快捷指令：\(request.name)"]
+        if let input = request.input, !input.isEmpty {
+            let redacted = IOSCredentialRedactor.redactCredentials(input)
+            lines.append("输入：\(String(redacted.prefix(160)))")
+        }
+        lines.append(request.waitForCallback ? "方式：运行并等待结果回执" : "方式：仅触发运行")
+        return McpToolApprovalRequest(
+            id: ChatToolCallParsing.requestId(for: toolCall),
+            serverName: "iPhone",
+            toolName: toolCall.toolName,
+            argumentsPreview: lines.joined(separator: "\n"),
+            reason: "“\(request.name)”不在自动运行白名单中，请确认是否运行。",
+            shortcutWhitelistName: request.name
+        )
+    }
+
     @MainActor
     private static func appleArgumentsPreview(toolName: String, arguments: [String: Any]) -> String {
         if let comparison = IOSEventKitAgentToolExecutor.approvalComparisonPreview(

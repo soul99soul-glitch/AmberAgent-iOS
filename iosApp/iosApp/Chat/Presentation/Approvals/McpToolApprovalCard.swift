@@ -3,6 +3,7 @@ import SwiftUI
 struct McpToolApprovalCard: View {
     let request: McpToolApprovalRequest
     let onApprove: () -> Void
+    var onApproveAndWhitelist: (() -> Void)? = nil
     let onDeny: () -> Void
     @Environment(\.colorScheme) private var colorScheme
     @State private var showsFullSkillChanges = false
@@ -15,9 +16,11 @@ struct McpToolApprovalCard: View {
             : (isThemeTryOn ? AmberTheme.accent : AmberTheme.accentCyan)
         let isAlarmTool = request.isAppleCapability && IOSAppleAgentToolCatalog.alarmToolNames.contains(request.toolName)
         let denyTitle = isAlarmTool ? IOSAlarmCopy.denyButton : (request.themePackPreview == nil ? "拒绝" : "还原")
-        let approveTitle = request.toolName.hasSuffix("_cancel")
-            ? (IOSAppleAgentToolCatalog.alarmToolNames.contains(request.toolName) ? IOSAlarmCopy.cancelButton : "取消")
-            : (isAlarmTool ? IOSAlarmCopy.approveButton : (isDestructive ? "删除" : (request.themePackPreview == nil ? "批准" : "套用")))
+        let approveTitle = request.shortcutWhitelistName != nil
+            ? "仅本次运行"
+            : (request.toolName.hasSuffix("_cancel")
+                ? (IOSAppleAgentToolCatalog.alarmToolNames.contains(request.toolName) ? IOSAlarmCopy.cancelButton : "取消")
+                : (isAlarmTool ? IOSAlarmCopy.approveButton : (isDestructive ? "删除" : (request.themePackPreview == nil ? "批准" : "套用"))))
         return ToolApprovalCardChrome(
             icon: request.systemImage,
             tint: chrome,
@@ -73,6 +76,20 @@ struct McpToolApprovalCard: View {
                         AmberTheme.accentAmber.opacity(0.10),
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
+            }
+
+            if let shortcutName = request.shortcutWhitelistName,
+               let onApproveAndWhitelist {
+                Button(action: onApproveAndWhitelist) {
+                    Label("允许并加入白名单（以后免确认）", systemImage: "checkmark.shield.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AmberTheme.accent)
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .padding(.horizontal, 10)
+                        .background(AmberTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("允许运行 \(shortcutName) 并加入自动运行白名单")
             }
 
             if request.soulImportPreview == nil

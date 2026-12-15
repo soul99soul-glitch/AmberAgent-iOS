@@ -37,6 +37,8 @@ enum IOSAppDeepLink {
         case cloudDialogue
         /// iOS Share Sheet prefill handoff (`amber://share/<handoffID>`).
         case shareInbox(handoffID: String)
+        /// Apple Shortcuts x-callback-url return (`amber://shortcut-callback/<token>/<success|error|cancel>`).
+        case shortcutCallback(IOSShortcutCallbackPayload)
     }
 
     static func parse(
@@ -113,6 +115,21 @@ enum IOSAppDeepLink {
         case ("share", let parts) where parts.count == 1 && queryItems.isEmpty:
             guard isSafeIdentifier(parts[0], maxLength: 64) else { return nil }
             return .shareInbox(handoffID: parts[0])
+        case ("shortcut-callback", let parts) where parts.count == 2:
+            guard isSafeIdentifier(parts[0], maxLength: 64),
+                  let outcome = IOSShortcutCallbackPayload.Outcome(rawValue: parts[1].lowercased()) else {
+                return nil
+            }
+            let result = queryItems.first(where: { $0.name == "result" })?.value
+            let errorMessage = queryItems.first(where: { $0.name == "errorMessage" })?.value
+            let errorCode = queryItems.first(where: { $0.name == "errorCode" })?.value
+            return .shortcutCallback(IOSShortcutCallbackPayload(
+                token: parts[0],
+                outcome: outcome,
+                result: result,
+                errorMessage: errorMessage,
+                errorCode: errorCode
+            ))
         case ("gateway", ["pair"]):
             guard queryItems.count == 1, queryItems[0].name == "p",
                   let payload = queryItems[0].value,
@@ -199,6 +216,23 @@ enum IOSAppDeepLink {
             guard isSafeIdentifier(handoffID, maxLength: 64) else { return nil }
             components.host = "share"
             components.path = "/\(handoffID)"
+        case .shortcutCallback(let payload):
+            guard isSafeIdentifier(payload.token, maxLength: 64) else { return nil }
+            components.host = "shortcut-callback"
+            components.path = "/\(payload.token)/\(payload.outcome.rawValue)"
+            var items: [URLQueryItem] = []
+            if let result = payload.result {
+                items.append(URLQueryItem(name: "result", value: result))
+            }
+            if let errorMessage = payload.errorMessage {
+                items.append(URLQueryItem(name: "errorMessage", value: errorMessage))
+            }
+            if let errorCode = payload.errorCode {
+                items.append(URLQueryItem(name: "errorCode", value: errorCode))
+            }
+            if !items.isEmpty {
+                components.queryItems = items
+            }
         case .gatewayPair(let payload):
             guard isSafeIdentifier(payload, maxLength: MacGatewayPairingPayload.maximumLinkLength) else { return nil }
             components.host = "gateway"

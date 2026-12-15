@@ -348,6 +348,8 @@ extension ChatToolRuntime {
             )
         } else if pending.toolCall.toolName == "phone_add_app" {
             audit = ("ios.phone.control", "iPhone controllable app scope expansion")
+        } else if pending.toolCall.toolName == IOSShortcutRunnerToolCatalog.toolName {
+            audit = ("ios.shortcuts.run", "iOS Shortcut execution")
         } else {
             audit = ("ios.skills.management", "local Skill operation")
         }
@@ -465,6 +467,13 @@ extension ChatToolRuntime {
             resultText = ChatToolOutputFormatter.toolFailureJSON(
                 toolName: pending.toolCall.toolName,
                 reason: "用户拒绝将该应用加入可控列表。",
+                denied: true,
+                status: "denied"
+            )
+        } else if pending.toolCall.toolName == IOSShortcutRunnerToolCatalog.toolName {
+            resultText = ChatToolOutputFormatter.toolFailureJSON(
+                toolName: pending.toolCall.toolName,
+                reason: "用户拒绝运行该快捷指令。",
                 denied: true,
                 status: "denied"
             )

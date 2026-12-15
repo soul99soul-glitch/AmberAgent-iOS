@@ -230,6 +230,8 @@ struct IOSAppleIntegrationsView: View {
                         .font(.caption)
                         .foregroundStyle(AmberTheme.muted)
                         .fixedSize(horizontal: false, vertical: true)
+                    Divider().overlay(AmberTheme.borderSoft).padding(.vertical, 2)
+                    IOSShortcutAllowlistSectionView()
                 }
                 .font(.subheadline)
                 .foregroundStyle(AmberTheme.foreground)

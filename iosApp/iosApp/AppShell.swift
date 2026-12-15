@@ -852,6 +852,9 @@ struct AppShell: View {
             Task(priority: .utility) { @MainActor in
                 await self.cleanupLegacyCloudReplyCardsOnceIfNeeded()
             }
+            Task(priority: .utility) { @MainActor in
+                await IOSAmberSpotlightIndexer.donateAllEntities()
+            }
 
             await IOSAdvancedTaskStore.shared.hydrateAsyncIfNeeded()
             let interruptedCouncilTaskIds = IOSAdvancedTaskStore.shared.markInterruptedCouncilTasks()
@@ -1186,6 +1189,9 @@ struct AppShell: View {
             pendingAgentActivityTarget = target
             pendingAgentActivityURL = url
             Task { await openPendingAgentActivityIfReady() }
+        case .shortcutCallback(let payload):
+            IOSShortcutCallbackCoordinator.shared.deliver(payload)
+            IOSDeepLinkInbox.shared.acknowledge(url)
         default:
             pendingAppDeepLinkDestination = destination
             pendingAppDeepLinkURL = url
@@ -1517,6 +1523,8 @@ struct AppShell: View {
             pendingAgentActivityTarget = target
             pendingAgentActivityURL = nil
             Task { await openPendingAgentActivityIfReady() }
+        case .shortcutCallback(let payload):
+            IOSShortcutCallbackCoordinator.shared.deliver(payload)
         }
         guard pendingAppDeepLinkDestination == destination,
               pendingAppDeepLinkURL == sourceURL else { return }

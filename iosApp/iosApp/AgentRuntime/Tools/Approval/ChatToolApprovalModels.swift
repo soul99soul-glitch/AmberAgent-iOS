@@ -235,6 +235,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
     let soulImportPreview: SoulImportPreview?
     let mcpImportPreview: McpImportPreview?
     let themePackPreview: AmberThemePackDocument?
+    let shortcutWhitelistName: String?
 
     init(
         id: String,
@@ -246,7 +247,8 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
         soulImportPreview: SoulImportPreview? = nil,
         mcpImportPreview: McpImportPreview? = nil,
         themePackPreview: AmberThemePackDocument? = nil,
-        egressAuthorization: CrossDeviceEgressAuthorization? = nil
+        egressAuthorization: CrossDeviceEgressAuthorization? = nil,
+        shortcutWhitelistName: String? = nil
     ) {
         self.egressAuthorization = egressAuthorization
         self.id = id
@@ -258,6 +260,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
         self.soulImportPreview = soulImportPreview
         self.mcpImportPreview = mcpImportPreview
         self.themePackPreview = themePackPreview
+        self.shortcutWhitelistName = shortcutWhitelistName
     }
 
     var isCrossDeviceTool: Bool {
@@ -279,6 +282,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
         } else if serverName == "iPhone" {
             switch toolName {
             case "phone_add_app": "确认扩展可控应用"
+            case IOSShortcutRunnerToolCatalog.toolName: "确认运行快捷指令"
             case let name where name.hasPrefix("calendar_"): "确认日历操作"
             case let name where name.hasPrefix("reminder_"): "确认提醒事项操作"
             case let name where name.hasPrefix("notification_"): "确认通知操作"
@@ -331,6 +335,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
     /// 但用纯字符串集合表达，避免审批模型反向依赖工具目录类型。
     var isHighRiskLocalMutation: Bool {
         toolName == "phone_add_app"
+            || toolName == IOSShortcutRunnerToolCatalog.toolName
             || (!isAppleCapability && IOSSecretArgumentRedaction.carriesCredential(toolName))
     }
 
@@ -343,6 +348,8 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
         return switch toolName {
         case "phone_add_app":
             "批准后，该应用会加入允许控制的 App 列表（当前任务立即生效，后续任务保留）。"
+        case IOSShortcutRunnerToolCatalog.toolName:
+            "该快捷指令不在自动运行白名单中；批准后将跳转系统「快捷指令」执行。"
         case IOSAppleAgentToolCatalog.alarmSchedule:
             IOSAlarmCopy.scheduleWarning
         case IOSAppleAgentToolCatalog.alarmCancel:
@@ -359,6 +366,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
     static func displayName(for toolName: String) -> String {
         let names = [
             "phone_add_app": "添加可控应用",
+            IOSShortcutRunnerToolCatalog.toolName: "运行快捷指令",
             "calendar_events_list": "查看日历事件",
             "calendar_event_create": "新建日历事件",
             "calendar_event_update": "更新日历事件",
@@ -423,6 +431,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
             default: return "laptopcomputer.and.iphone"
             }
         }
+        if toolName == IOSShortcutRunnerToolCatalog.toolName { return "bolt.square" }
         if toolName.hasPrefix("calendar_") { return "calendar.badge.clock" }
         if toolName.hasPrefix("reminder_") { return "checklist" }
         if toolName.hasPrefix("notification_") { return "bell.badge" }

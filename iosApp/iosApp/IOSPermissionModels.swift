@@ -259,6 +259,7 @@ enum IOSToolApprovalPolicyResolver {
             || toolName == "recipe_import"
             || toolName == "skill_import"
             || toolName == "phone_add_app"
+            || toolName == IOSShortcutRunnerToolCatalog.toolName
             || toolName == "mcp_call"
             || toolName == "mcp_import_from_skill"
             || IOSWorkspaceToolCatalog.writeToolNames.contains(toolName) {

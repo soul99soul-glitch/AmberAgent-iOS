@@ -178,6 +178,29 @@ final class ChatDynamicToolLifecycle {
             }
         }
 
+        if toolName == IOSShortcutRunnerToolCatalog.toolName {
+            switch IOSShortcutRunnerToolExecutor.prepareExecution(
+                arguments: pending.toolCall.input,
+                allowlist: .shared
+            ) {
+            case .invalid(let errorJSON), .denied(let errorJSON):
+                return .completed(runtime.messagesByFinishingToolCall(
+                    pending.toolCall,
+                    outputText: errorJSON,
+                    in: pending.baseMessages,
+                    conversationId: pending.conversationId
+                ))
+            case .requiresApproval(let request):
+                let approval = ChatToolApprovalRequestBuilder.iosShortcutRun(
+                    for: pending.toolCall,
+                    request: request
+                )
+                return .waitingForApproval(.mcp(approval))
+            case .allowAutomatically:
+                break
+            }
+        }
+
         if toolName == "phone_add_app" {
             let controller = pending.phoneControl ?? runtime.phoneControl
             let executor = IOSPhoneControlToolExecutor(runID: pending.runId, controller: controller)

@@ -1034,6 +1034,7 @@ final class IOSChatBackgroundGenerationCoordinator {
             // Restore declarations outside KMP iosToolDeclarations without widening the frozen catalog.
             let extra = IOSWakeToolCatalog.declarations
                 + IOSShortcutAuthoringToolCatalog.declarations
+                + IOSShortcutRunnerToolCatalog.declarations
                 + AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations()
                 + BotCollaborationToolCatalog.declarations
                 + [IOSMessageReactionToolCatalog.declaration]
