@@ -93,6 +93,7 @@ final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
         viewModel: ChatViewModel,
         executionTarget: AmberComposerExecutionTarget,
         isCloudMainDialogueActive: Bool,
+        work: VoiceCallWork = VoiceCallWork(),
         hostAvailabilityProvider: (@MainActor () -> VoiceHostAvailability)? = nil,
         localHangupForRemoteHost: (() -> String)? = nil,
         onHostNotice: (@MainActor (String) -> Void)? = nil
@@ -103,6 +104,7 @@ final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
             viewModel: viewModel,
             executionTarget: executionTarget,
             isCloudMainDialogueActive: isCloudMainDialogueActive,
+            work: work,
             hostAvailabilityProvider: hostAvailabilityProvider
         )
     }
@@ -945,6 +947,11 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         try await signalingClient.sendSessionContextAppend(text: trimmed)
     }
 
+    func sendProactive(_ text: String) async throws {
+        guard !isStopped, !isReconnecting else { throw CodexRealtimeError.sidebandNotConnected }
+        try await signalingClient.sendProactive(text)
+    }
+
     func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel? = nil) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isStopped, !isReconnecting, !trimmed.isEmpty else { return }
@@ -1187,6 +1194,12 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         guard !trimmedPrompt.isEmpty, activeDelegationItemId != itemId,
               seenDelegationItemIds.insert(itemId).inserted else { return }
 
+        if trimmedPrompt.hasPrefix(VoiceCompanionRequest.name) {
+            let json = String(trimmedPrompt.dropFirst(VoiceCompanionRequest.name.count))
+            let result = VoiceCompanionRequest.decode(json).flatMap { callbacks?.setCompanion?($0) }
+            answerDelegation(itemId, result ?? "陪伴设置参数不完整，请重新确认。")
+            return
+        }
         if trimmedPrompt != VoiceCallPromptPolicy.realtimeHangupCommand {
             if callbacks?.shouldSuppressDelegation?() == true {
                 answerDelegation(itemId, "这句由客户端处理，请勿重复执行、推断审批结果或重复播报。", channel: .commentary)
@@ -1303,15 +1316,16 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
                 text = "后台任务未能完成：\(reason)。请简短如实告诉用户。"
                 visibleReply = false
             }
+            let timedText = self.callbacks?.clockTag.map { "\($0()) \(text)" } ?? text
             var delivered = false
             do {
                 if self.delegationNeedsSessionContext {
                     // The item ID belongs to the previous wire session.
                     try await self.signalingClient.sendSessionContextAppend(
-                        text: "【重连前的后台任务结果，请简短告知用户】\n\(text)", channel: .speakable
+                        text: "【重连前的后台任务结果，请简短告知用户】\n\(timedText)", channel: .speakable
                     )
                 } else {
-                    try await self.signalingClient.sendDelegationContextAppend(delegationItemId: itemId, text: text)
+                    try await self.signalingClient.sendDelegationContextAppend(delegationItemId: itemId, text: timedText)
                 }
                 delivered = true
             } catch {

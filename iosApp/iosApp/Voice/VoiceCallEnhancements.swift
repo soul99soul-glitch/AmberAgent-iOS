@@ -79,8 +79,8 @@ enum VoicePendingInteraction: Equatable, Sendable {
         return .approval(Approval(
             id: item.sourceKey,
             category: .mcp,
-            title: item.toolName,
-            summary: item.detail,
+            title: item.displayToolName,
+            summary: item.displayDetail,
             isHighRisk: highRisk,
             allowsVerbalApprove: !item.requiresLocalApproval && !highRisk,
             requestRunId: nil,
@@ -109,7 +109,9 @@ enum VoicePendingInteraction: Equatable, Sendable {
     func spokenAnnouncementPrompt() -> String {
         switch self {
         case .approval(let item):
-            let detail = item.summary.isEmpty ? item.title : "\(item.title)（\(item.summary)）"
+            let title = VoiceMilestoneThrottle.isInternal(item.title) ? "这项操作" : item.title
+            let detail = item.summary.isEmpty || VoiceMilestoneThrottle.isInternal(item.summary)
+                ? title : "\(title)（\(item.summary)）"
             if !item.allowsVerbalApprove {
                 return "当前有一项需要你在屏幕上手动处理的安全确认：\(detail)。口头无法直接批准，你可以说“拒绝”取消，或者在屏幕上查看确认。"
             }
@@ -723,6 +725,13 @@ struct VoiceMilestoneThrottle: Sendable {
         "正在为你查一下", "正在为你查一下…"
     ]
 
+    static func isInternal(_ text: String) -> Bool {
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).lowercased()
+        return noisyStatusLines.contains(line)
+            || ["正在思考", "思考中", "正在调用", "调用工具", "正在使用工具", "正在转交", "正在由 amber 主脑", "正在交给 amber 主脑", "正在处理任务", "thinking...", "calling tool"].contains(where: line.hasPrefix)
+            || line.range(of: #"[a-z][a-z0-9]*_[a-z0-9_]+|^tool\s*[:：]|^mcp[.:]"#, options: .regularExpression) != nil
+    }
+
     init(minIntervalSeconds: TimeInterval = 6.0) {
         self.minIntervalSeconds = max(1.0, minIntervalSeconds)
     }
@@ -748,7 +757,7 @@ struct VoiceMilestoneThrottle: Sendable {
         let normalized = trimmed
             .trimmingCharacters(in: CharacterSet(charactersIn: ".。… "))
             .lowercased()
-        guard !normalized.isEmpty, !Self.noisyStatusLines.contains(normalized) else {
+        guard !normalized.isEmpty, !Self.isInternal(normalized) else {
             return nil
         }
 
@@ -790,6 +799,7 @@ struct VoiceHostRoutingDecision: Equatable, Sendable {
 /// without ever mutating persisted `MacGatewayStore` host selection.
 enum VoiceHostIntentRouter {
     private static let macPatterns: [String] = [
+        "让imac", "让 imac", "用imac", "用 imac", "在imac", "在 imac", "交给imac", "交给 imac", "imac帮我", "imac 帮我",
         "让mac", "让 mac", "用mac", "用 mac", "去mac", "去 mac", "在mac", "在 mac",
         "叫mac", "叫 mac", "转给mac", "转给 mac", "交给mac", "交给 mac", "mac帮我", "mac 帮我",
         "让电脑", "在电脑上", "用电脑", "去电脑", "到电脑上", "叫电脑", "交给电脑",

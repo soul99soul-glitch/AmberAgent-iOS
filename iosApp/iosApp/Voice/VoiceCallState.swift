@@ -214,7 +214,13 @@ enum VoiceCallPromptPolicy {
     - 当用户明确说“挂了吧”“拜拜”“先这样”或要求结束通话，先简短自然道别，随即发起 client 委派，委派 prompt 只填写 \(realtimeHangupCommand)，请 Amber 主脑执行。挂断交给工具，别假装已经挂断。委派结果已安排挂断时，无需再播报。
     """
 
-    static let spokenStylePrompt = """
+    @MainActor static var spokenStylePrompt: String {
+        let time = VoiceCallRuntimeRegistry.shared.clockContext?() ?? ""
+        return baseStyle + "\n" + time + "\n" + VoiceCompanionRequest.guidance
+            + "\n通过 voice_call 的 set_voice_companion_mode 动作设置 enabled、durationMinutes 和 contextHint。"
+    }
+
+    static let baseStyle = """
     【语音通话模式（仅本通电话生效）】
     你正在与用户进行实时语音通话。请遵守以下口语交流规则：
     1. 像真人打电话一样自然简洁地说话，禁止念出或输出 Markdown 排版符号（如 #、**、列表编号、代码块标记、表格线、裸网址）。
@@ -230,17 +236,19 @@ enum VoiceCallTool {
     static let invitationIdentifierPrefix = "amber.voice-call-invitation."
     static let invitationTitle = "Amber 邀请你语音通话"
     static let invitationBody = "点按接通语音。"
-    static let description = "发起、结束或查询 Amber 语音通话。仅当用户明确要求语音通话或明确同意语音联系时调用 start。用户要求挂断时调用 end，默认等当前回复播完再挂断。在标准语音中，调用 end 后用一句自然的告别语作为最终回复。"
-    static let schema = #"{"type":"object","properties":{"action":{"type":"string","enum":["start","end","status"]},"reason":{"type":"string"},"immediate":{"type":"boolean","default":false,"description":"仅用于 end，立即挂断并跳过告别播报"}},"required":["action"],"additionalProperties":false}"#
+    static let description = "发起、结束或查询 Amber 语音通话。仅当用户明确要求语音通话或明确同意语音联系时调用 start。用户要求挂断时调用 end，默认等当前回复播完再挂断。在标准语音中，调用 end 后用一句自然的告别语作为最终回复。通话时用 set_voice_companion_mode 开启、延长或退出陪伴，需传 enabled。"
+    static let schema = #"{"type":"object","properties":{"action":{"type":"string","enum":["start","end","status","set_voice_companion_mode"]},"enabled":{"type":"boolean"},"durationMinutes":{"type":"integer","minimum":1},"contextHint":{"type":"string"},"reason":{"type":"string"},"immediate":{"type":"boolean","default":false,"description":"仅用于 end，立即挂断并跳过告别播报"}},"required":["action"],"additionalProperties":false}"#
 
     enum Action: String, Decodable {
         case start, end, status
+        case companion = "set_voice_companion_mode"
 
         var title: String {
             switch self {
             case .start: "发起语音通话"
             case .end: "结束语音通话"
             case .status: "查看通话状态"
+            case .companion: "调整语音陪伴"
             }
         }
     }
@@ -375,6 +383,7 @@ final class VoiceCallRuntimeRegistry {
 
     private var activeConversationIds: Set<String> = []
     private var anonymousCallCount = 0
+    var clockContext: (() -> String)?
     var lastCompletedRecapCandidate: VoiceCallRecapCandidate?
 
     var hasActiveCall: Bool { !activeConversationIds.isEmpty || anonymousCallCount > 0 }
@@ -393,6 +402,7 @@ final class VoiceCallRuntimeRegistry {
         } else {
             anonymousCallCount = max(0, anonymousCallCount - 1)
         }
+        if !hasActiveCall { clockContext = nil }
     }
 
     func recordCompletedCall(durationSeconds: Int, conversationId: String?, endedAt: Date = .now) {
@@ -425,6 +435,7 @@ final class VoiceCallRuntimeRegistry {
     func resetForTesting() {
         activeConversationIds.removeAll()
         anonymousCallCount = 0
+        clockContext = nil
         lastCompletedRecapCandidate = nil
     }
 
@@ -498,6 +509,8 @@ struct VoiceCallTransportCallbacks {
     var onAssistantTranscriptDelta: ((String, Bool) -> Void)? = nil
     /// Optional non-fatal host routing notice (e.g. requested Mac/Cloud not paired, gracefully falling back).
     var onHostNotice: ((String) -> Void)? = nil
+    var clockTag: (() -> String)? = nil
+    var setCompanion: ((VoiceCompanionRequest) -> String)? = nil
     /// The local voice session is already handling this user utterance or a pending decision.
     var shouldSuppressDelegation: (() -> Bool)? = nil
 }
@@ -518,6 +531,7 @@ protocol VoiceCallTransport: AnyObject {
     func start() async throws
     func submitUserUtterance(_ text: String) async throws
     func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async
+    func sendProactive(_ text: String) async throws
     func steerActiveDelegation(_ instruction: String) -> Bool
     func setInputMuted(_ muted: Bool)
     func setRemoteVolume(_ value: Double)
@@ -535,6 +549,9 @@ extension VoiceCallTransport {
     var canCancelActiveDelegation: Bool { true }
     func start() async throws {}
     func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async {}
+    func sendProactive(_ text: String) async throws {
+        await injectRealtimeContext(text, channel: .speakable)
+    }
     func steerActiveDelegation(_ instruction: String) -> Bool { false }
     func setInputMuted(_ muted: Bool) {}
     func setRemoteVolume(_ value: Double) {}

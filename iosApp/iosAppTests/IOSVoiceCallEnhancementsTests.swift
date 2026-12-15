@@ -218,21 +218,167 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertNil(throttle.accept(status: "正在思考…", now: t0))
         XCTAssertNil(throttle.accept(status: "正在由 Amber 主脑处理任务…", now: t0))
 
+        for status in ["正在思考 · 计划", "思考中…检索", "正在调用 search_web…", "正在调用：get_time", "search_web", "  正在思考...  "] {
+            XCTAssertNil(throttle.accept(status: status, now: t0), status)
+        }
+
         // Meaningful milestone passes.
-        XCTAssertEqual(throttle.accept(status: "正在调用 search_web…", now: t0), "正在调用 search_web…")
+        XCTAssertEqual(throttle.accept(status: "已经找到相关资料。", now: t0), "已经找到相关资料。")
 
         // Within 6s window is throttled even if status text changes.
         XCTAssertNil(throttle.accept(status: "正在读取网页内容…", now: t0.addingTimeInterval(3.0)))
 
         // Same status after >= 6s is deduplicated.
-        XCTAssertNil(throttle.accept(status: "正在调用 search_web…", now: t0.addingTimeInterval(7.0)))
+        XCTAssertNil(throttle.accept(status: "已经找到相关资料。", now: t0.addingTimeInterval(7.0)))
 
         // Distinct milestone after >= 6s passes.
         XCTAssertEqual(
             throttle.accept(status: "正在整理对比结果…", now: t0.addingTimeInterval(7.0)),
             "正在整理对比结果…"
         )
-        XCTAssertNil(throttle.accept(status: "正在调用 search_web…", now: t0.addingTimeInterval(14)))
+        XCTAssertNil(throttle.accept(status: "已经找到相关资料。", now: t0.addingTimeInterval(14)))
+    }
+
+    func testVoiceClockAndCompanionSilenceWindows() throws {
+        let start = Date(timeIntervalSince1970: 0)
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        var clock = VoiceCallPacing(start: start)
+        let now = start.addingTimeInterval(195)
+        XCTAssertTrue(clock.anchor(now: now, zone: zone).contains("1970年1月1日 星期四 08:03:15"))
+        XCTAssertTrue(clock.anchor(now: now, zone: zone).contains("Asia/Shanghai"))
+        XCTAssertTrue(clock.anchor(now: now, zone: zone).contains("08:00:00"))
+        XCTAssertEqual(clock.tag(now: now, zone: zone), "[当前 08:03 · 已通话 3 分钟 · 距上次互动 3 分钟]")
+        XCTAssertTrue(clock.configure(.init(enabled: true), now: start))
+        XCTAssertEqual(clock.companionEnd, start.addingTimeInterval(1800))
+        func tick(_ seconds: TimeInterval, busy: Bool = false) -> VoiceCallPacing.Pulse? {
+            clock.pulse(now: start.addingTimeInterval(seconds), busy: busy, hasWork: false)
+        }
+        XCTAssertNil(tick(19))
+        XCTAssertNil(tick(20, busy: true))
+        XCTAssertEqual(tick(21), .companion(minutesLeft: 30))
+        XCTAssertNil(tick(40))
+        XCTAssertEqual(tick(560), .companion(minutesLeft: 21))
+        XCTAssertEqual(tick(1680), .offerExtension)
+        XCTAssertEqual(tick(1700), .companion(minutesLeft: 2))
+        XCTAssertTrue(clock.configure(.init(enabled: true, durationMinutes: 15), now: start.addingTimeInterval(1710)))
+        XCTAssertEqual(clock.companionEnd, start.addingTimeInterval(2700))
+        XCTAssertEqual(tick(1800), .companion(minutesLeft: 15))
+        XCTAssertEqual(tick(2580), .offerExtension)
+        XCTAssertNil(tick(2700, busy: true))
+        XCTAssertEqual(tick(2701), .goodbye)
+    }
+
+    func testOrdinarySilenceDoesNotBurnOrHangUpOverWork() {
+        let start = Date()
+        var clock = VoiceCallPacing(start: start)
+        XCTAssertFalse(clock.configure(.init(enabled: true, durationMinutes: 0), now: start))
+        XCTAssertTrue(clock.configure(.init(enabled: true, durationMinutes: 45), now: start))
+        XCTAssertEqual(clock.companionEnd, start.addingTimeInterval(2700))
+        XCTAssertTrue(clock.configure(.init(enabled: false), now: start))
+        func tick(_ seconds: TimeInterval, hasWork: Bool = false) -> VoiceCallPacing.Pulse? {
+            clock.pulse(now: start.addingTimeInterval(seconds), busy: false, hasWork: hasWork)
+        }
+        XCTAssertNil(tick(149))
+        XCTAssertNil(tick(150, hasWork: true))
+        XCTAssertEqual(tick(151), .checkIn)
+        clock.interacted(at: start.addingTimeInterval(160), user: false)
+        XCTAssertNil(tick(304))
+        XCTAssertNil(tick(540, hasWork: true))
+        XCTAssertEqual(tick(541), .goodbye)
+        clock.interacted(at: start.addingTimeInterval(542), user: true)
+        XCTAssertNil(tick(543))
+        XCTAssertEqual(tick(692), .checkIn)
+    }
+
+    func testMultipleVoiceResultsWaitForBothSpeakersAndDoNotLeakAcrossHangup() async throws {
+        let settings = makeIsolatedSettingsStore()
+        var preferences = settings.voiceSettings
+        preferences.callEngineMode = .codexRealtime
+        settings.voiceSettings = preferences
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let transport = MockRealtimeVoiceTransport()
+        var instructions = ""
+        let session = VoiceCallSession(
+            permissionChecker: GrantedPermissionChecker(), audioPipeline: NoopAudioPipeline(),
+            cuePlayer: NoopCuePlayer(), realtimeTransportFactory: {
+                instructions = $0.instructions
+                return transport
+            }, postCallDigestEnabled: false
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        XCTAssertTrue(instructions.contains("本次语音通话开始"))
+        XCTAssertTrue(instructions.contains("set_voice_companion_mode"))
+        let work = session.work
+        transport.emitUserSpeechStart()
+        transport.emitUserDelta("我在说话")
+        work.track(id: "mac") { "机票订好了。" }
+        work.track(id: "mac") { "不应重复。" }
+        work.track(id: "cloud") { "云端没能完成。" }
+        try await waitUntil { work.results.count == 2 }
+        let expected = work.results
+        XCTAssertEqual(Set(expected), ["机票订好了。", "云端没能完成。"])
+        session.pollProactiveVoice()
+        XCTAssertTrue(transport.injectedContexts.isEmpty)
+        transport.emitUserTurn("我在说话")
+        transport.emitAssistantDelta("我听到了")
+        session.pollProactiveVoice()
+        XCTAssertTrue(transport.injectedContexts.isEmpty)
+        transport.emitAssistantTurn("我听到了")
+        session.pollProactiveVoice()
+        try await waitUntil { transport.injectedContexts.count == 1 }
+        XCTAssertTrue(transport.injectedContexts[0].text.contains(expected[0]))
+        XCTAssertTrue(transport.injectedContexts[0].text.contains("已通话"))
+        session.pollProactiveVoice()
+        XCTAssertEqual(work.results.count, 1)
+        transport.emitAssistantTurn("明白了")
+        session.pollProactiveVoice()
+        try await waitUntil { transport.injectedContexts.count == 2 }
+        XCTAssertTrue(transport.injectedContexts[1].text.contains(expected[1]))
+        work.track(id: "local") { nil }
+        XCTAssertTrue(work.isActive)
+        session.endCall()
+        XCTAssertFalse(work.isActive)
+        XCTAssertTrue(work.results.isEmpty)
+    }
+
+    func testLocalAndCodexCompanionRequestsUseSameArguments() async throws {
+        let json = #"{"action":"set_voice_companion_mode","enabled":true,"durationMinutes":45}"#
+        XCTAssertEqual(VoiceCallTool.Request.parse(json)?.action, .companion)
+        XCTAssertNil(VoiceCompanionRequest.decode(#"{"durationMinutes":45}"#))
+        let signaling = makeStubSignalingClient()
+        let executor = MockDelegationExecutor()
+        let transport = CodexRealtimeVoiceTransport(
+            signalingClient: signaling.client, peerEngine: MockPeerEngine(),
+            delegationExecutor: executor, instructions: "test"
+        )
+        var received: VoiceCompanionRequest?
+        transport.attach(callbacks: VoiceCallTransportCallbacks(
+            onAssistantTextDelta: { _ in }, onAssistantTurnCompleted: {}, onAssistantTurnFailed: { _ in },
+            onStatusChanged: { _, _ in }, setCompanion: { received = $0; return "陪伴已开启" }
+        ))
+        try await transport.start()
+        defer { transport.stop() }
+        signaling.socket.enqueueIncoming(#"{"type":"delegation.created","item":{"id":"voice-1","target":"client","type":"delegation","content":[{"type":"input_text","text":"set_voice_companion_mode{\"enabled\":true,\"durationMinutes\":45}"}]}}"#)
+        try await waitUntil { signaling.socket.sentTexts.contains { $0.contains("陪伴已开启") } }
+        XCTAssertEqual(received, VoiceCompanionRequest.decode(json))
+        XCTAssertTrue(executor.startedItemIds.isEmpty)
+    }
+
+    func testCodexProactiveSpeechCreatesItemThenRequestsResponse() async throws {
+        let signaling = makeStubSignalingClient()
+        let transport = CodexRealtimeVoiceTransport(
+            signalingClient: signaling.client, peerEngine: MockPeerEngine(),
+            delegationExecutor: MockDelegationExecutor(), instructions: "test"
+        )
+        try await transport.start()
+        defer { transport.stop() }
+        try await transport.sendProactive("刚才有结果了。")
+        let sent = try signaling.socket.sentTexts.suffix(2).map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+        XCTAssertEqual(sent.compactMap { $0["type"] as? String }, ["conversation.item.create", "response.create"])
+        XCTAssertTrue(signaling.socket.sentTexts.contains { $0.contains("刚才有结果了") })
     }
 
     func testRealtimeTransportUsesDualTrackAndThreeStateRoutingAndPreservesDelegationOnReconnect() async throws {
@@ -1269,6 +1415,9 @@ private final class MockRealtimeVoiceTransport: VoiceCallTransport {
     }
     func emitUserDelta(_ text: String) {
         callbacks?.onUserTranscriptDelta?(UUID().uuidString, text)
+    }
+    func emitAssistantDelta(_ text: String) {
+        callbacks?.onAssistantTextDelta(text)
     }
     func emitAssistantTurn(_ text: String) {
         callbacks?.onAssistantTranscriptCompleted?(text, false)

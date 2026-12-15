@@ -45,6 +45,7 @@ struct GeminiLiveFunctionCall: Equatable, Sendable {
     let name: String
     let task: String
     let reason: String?
+    var companion: VoiceCompanionRequest? = nil
 }
 
 enum GeminiLiveServerEvent: Equatable, Sendable {
@@ -167,6 +168,19 @@ enum GeminiLiveWireProtocol {
                                     ]
                                 ],
                                 "required": ["task"]
+                            ]
+                        ],
+                        [
+                            "name": VoiceCompanionRequest.name,
+                            "description": "按用户意愿进入、延长或退出陪伴。时长为新增分钟，默认 30。",
+                            "parameters": [
+                                "type": "OBJECT",
+                                "properties": [
+                                    "enabled": ["type": "BOOLEAN"],
+                                    "durationMinutes": ["type": "INTEGER"],
+                                    "contextHint": ["type": "STRING"]
+                                ],
+                                "required": ["enabled"]
                             ]
                         ]
                     ]
@@ -353,7 +367,9 @@ enum GeminiLiveWireProtocol {
                     id: id,
                     name: name,
                     task: task.trimmingCharacters(in: .whitespacesAndNewlines),
-                    reason: reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    reason: reason?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    companion: name == VoiceCompanionRequest.name
+                        ? (try? JSONDecoder().decode(VoiceCompanionRequest.self, from: JSONSerialization.data(withJSONObject: args))) : nil
                 )
             }
             if !parsedCalls.isEmpty {
@@ -959,6 +975,15 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
         try await webSocket.send(jsonObject: payload)
     }
 
+    func sendProactive(_ text: String) async throws {
+        guard !isStopped, !isSilentHandoffInProgress, isSetupComplete, let webSocket else {
+            throw GeminiLiveError.connectionClosed( "语音连接暂不可用", recoverable: true)
+        }
+        try await webSocket.send(jsonObject: GeminiLiveWireProtocol.buildClientContentMessage(
+            turns: [(role: "user", text: text)], turnComplete: true
+        ))
+    }
+
     func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isStopped, !isSilentHandoffInProgress, isSetupComplete, let webSocket else { return }
@@ -1360,6 +1385,15 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
 
     private func handleFunctionCall(_ call: GeminiLiveFunctionCall) {
         guard seenFunctionCallIDs.insert(call.id).inserted else { return }
+        if call.name == VoiceCompanionRequest.name {
+            let reply = call.companion.flatMap { callbacks?.setCompanion?($0) }
+            let response = GeminiLiveWireProtocol.buildToolResponseMessage(
+                callId: call.id, name: call.name, resultText: reply ?? "陪伴设置参数不完整。",
+                ok: reply != nil, model: model
+            )
+            Task { @MainActor [weak self] in await self?.sendToolResponse(response) }
+            return
+        }
         guard call.name == GeminiLiveWireProtocol.delegationToolName else {
             let unsupported = GeminiLiveWireProtocol.buildToolResponseMessage(
                 callId: call.id,
@@ -1416,7 +1450,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
                 let response = GeminiLiveWireProtocol.buildToolResponseMessage(
                     callId: call.id,
                     name: call.name,
-                    resultText: outcome.text,
+                    resultText: self.callbacks?.clockTag.map { "\($0()) \(outcome.text)" } ?? outcome.text,
                     ok: true, model: self.model
                 )
                 await self.sendToolResponse(response)

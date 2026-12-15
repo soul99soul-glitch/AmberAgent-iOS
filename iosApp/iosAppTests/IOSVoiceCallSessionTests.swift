@@ -412,6 +412,13 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertFalse(CascadedVoiceCallTransport.isReply(result, to: receipt))
         result.causedByRequestId = "request"
         XCTAssertTrue(CascadedVoiceCallTransport.isReply(result, to: receipt))
+        result.text = ""
+        XCTAssertTrue(CascadedVoiceCallTransport.isReply(result, to: receipt))
+        result.outcome = .failed
+        XCTAssertTrue(CascadedVoiceCallTransport.isReply(result, to: receipt))
+        result.outcomeUnknown = true
+        XCTAssertFalse(CascadedVoiceCallTransport.isReply(result, to: receipt))
+        result.outcomeUnknown = false
         result.kind = .processEvent
         XCTAssertFalse(CascadedVoiceCallTransport.isReply(result, to: receipt))
     }
