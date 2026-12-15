@@ -148,7 +148,9 @@ extension DesktopCloudClient {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let body = try encoder.encode(request)
-        var headers: [String: String] = [:]
+        var headers: [String: String] = [
+            "X-Amber-Surface": "app",
+        ]
         if trustedForeground { headers["X-Amber-Trusted-Foreground"] = "true" }
         if biometricVerified { headers["X-Amber-Biometric-Verified"] = "true" }
         let res = try await sendRawWithHeaders(

@@ -202,6 +202,8 @@ struct DesktopRunContext: Sendable {
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
     let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
     let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
+    let executeHealthTool: (@MainActor @Sendable (String, String) async -> String)?
+    let consumeEmittedImmediateAck: (@MainActor @Sendable () async -> String?)?
     let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
     let currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)?
     /// D-lite: snapshot of online paired devices with `toolSpecs` for augmenting `device_call` description.
@@ -224,6 +226,8 @@ struct DesktopRunContext: Sendable {
         executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
+        executeHealthTool: (@MainActor @Sendable (String, String) async -> String)? = nil,
+        consumeEmittedImmediateAck: (@MainActor @Sendable () async -> String?)? = nil,
         resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
         currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil,
         onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = [],
@@ -240,6 +244,8 @@ struct DesktopRunContext: Sendable {
         self.executeBotTool = executeBotTool; self.applyLocalReaction = applyLocalReaction
         self.executeTodoTool = executeTodoTool; self.executeNoteTool = executeNoteTool
         self.executeVoiceCall = executeVoiceCall; self.executeRelayTool = executeRelayTool
+        self.executeHealthTool = executeHealthTool
+        self.consumeEmittedImmediateAck = consumeEmittedImmediateAck
         self.resolveEgressTarget = resolveEgressTarget
         self.currentPairedDeviceIDs = currentPairedDeviceIDs
         self.onlineDevicesForToolSpecs = onlineDevicesForToolSpecs
@@ -292,6 +298,35 @@ extension DesktopGeneration {
                     case .transcript(let turns):
                         text = turns.last { $0.role == .assistant }?.text ?? text
                         if let early = PersonaStatusOwner.earlyStopChunk(from: text) {
+                            cancel()
+                            return early
+                        }
+                    case .complete: return text
+                    case .failed, .cancelled: return nil
+                    }
+                }
+            }
+            return nil
+        } onCancel: { self.cancel() }
+    }
+
+    /// Read the first non-empty immediate-ack line (up to 96 chars) and cancel the stream early.
+    func firstImmediateAckLine() async -> String? {
+        await withTaskCancellationHandler {
+            var text = ""
+            for await _ in signals {
+                guard !Task.isCancelled else { return nil }
+                for event in drain() {
+                    switch event {
+                    case .snapshot(let value, _, _, _, _):
+                        text = value
+                        if let early = PersonaStatusOwner.earlyStopImmediateAckChunk(from: text) {
+                            cancel()
+                            return early
+                        }
+                    case .transcript(let turns):
+                        text = turns.last { $0.role == .assistant }?.text ?? text
+                        if let early = PersonaStatusOwner.earlyStopImmediateAckChunk(from: text) {
                             cancel()
                             return early
                         }

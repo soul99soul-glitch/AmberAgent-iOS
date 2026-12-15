@@ -452,6 +452,10 @@ final class DesktopWorkspace {
         var task: Task<Void, Never>?
         var lastCheckpoint: Date
         var personaStatus: DesktopPersonaStatus?
+        var immediateAckEnabled: Bool = false
+        var immediateAckDomains: [String] = []
+        var emittedImmediateAckText: String? = nil
+        var hasMainVisibleBodyArrived: Bool = false
         var autoGreetContinuityId: String? = nil
         var roundtripId: String? = nil
         var roundtripSourceDeviceName: String? = nil
@@ -1522,7 +1526,7 @@ final class DesktopWorkspace {
 
     /// Enabled capability domains advertised inside Layer 4A `<operating-guide>` for the main session.
     /// Strictly filtered by current session permissions so disabled capabilities are never advertised.
-    private func enabledCapabilityDomains(
+    func enabledCapabilityDomains(
         toolsEnabled: Bool, subagentsEnabled: Bool, schedulingAllowed: Bool,
         interactiveToolsAllowed: Bool
     ) -> [String] {
@@ -1537,6 +1541,7 @@ final class DesktopWorkspace {
             }
             if interactiveToolsAllowed && cloudSelf?.connection != nil {
                 domains.append("跨端")
+                domains.append("健康")
             }
             if plugins.isCoreEnabled(.imageGeneration) {
                 domains.append("媒体")
@@ -1621,6 +1626,7 @@ final class DesktopWorkspace {
                                  schedulingAllowed: Bool = true,
                                  interactiveToolsAllowed: Bool? = nil,
                                  genUIPolicy: DesktopGenUIRunPolicy = .disabled,
+                                 hostImmediateAckEnabled: Bool = false,
                                  now: Date = Date(),
                                  timeZone: TimeZone = .current,
                                  rendererVersion: DesktopPromptRendererVersion? = nil,
@@ -1655,6 +1661,7 @@ final class DesktopWorkspace {
                 schedulingAllowed: schedulingAllowed,
                 interactiveToolsAllowed: interactiveToolsAllowed ?? (toolsEnabled ?? agentTasks.toolsEnabled),
                 genUIPolicy: genUIPolicy,
+                hostImmediateAckEnabled: hostImmediateAckEnabled,
                 now: now,
                 timeZone: timeZone,
                 activeProceduralRules: activeProceduralRules ?? cloudSelf?.rules ?? []
@@ -1673,6 +1680,7 @@ final class DesktopWorkspace {
                                    schedulingAllowed: Bool,
                                    interactiveToolsAllowed: Bool,
                                    genUIPolicy: DesktopGenUIRunPolicy,
+                                   hostImmediateAckEnabled: Bool,
                                    now: Date,
                                    timeZone: TimeZone,
                                    activeProceduralRules: [DesktopProceduralRule]) throws -> [DesktopMessage] {
@@ -1722,7 +1730,8 @@ final class DesktopWorkspace {
                 enabledCapabilityDomains: enabledCapabilityDomains(
                     toolsEnabled: toolsEnabled, subagentsEnabled: subagentsEnabled,
                     schedulingAllowed: schedulingAllowed, interactiveToolsAllowed: interactiveToolsAllowed
-                )
+                ),
+                hostImmediateAckEnabled: hostImmediateAckEnabled
             )
             // Layer 4B: Session-stable conditional capability modules (zero bloat in casual chat)
             var layer4BModules: [String] = []

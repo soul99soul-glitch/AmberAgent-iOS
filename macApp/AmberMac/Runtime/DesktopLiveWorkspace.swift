@@ -10,7 +10,11 @@ import Foundation
         let notifications = DesktopNotifications(settings: settings)
         let files = DesktopWorkspaceFiles(directory: directory.appendingPathComponent("workspaces", isDirectory: true),
             locationsFile: directory.appendingPathComponent("workspace-locations.json"))
-        let tasks = DesktopAgentTasks(directory: directory.appendingPathComponent("agent-runs", isDirectory: true), notifications: notifications)
+        let tasks = DesktopAgentTasks(
+            directory: directory.appendingPathComponent("agent-runs", isDirectory: true),
+            notifications: notifications,
+            isExistingInstall: settings.hadPersistedSettingsOnLaunch
+        )
         let knowledge = DesktopKnowledgeStore()
         let agentSoul = DesktopAgentSoulStore(
             knowledge: knowledge,

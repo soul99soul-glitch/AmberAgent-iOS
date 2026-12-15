@@ -87,6 +87,7 @@ final class DesktopCodexRealtimeCredentialProvider: CodexRealtimeCredentialProvi
 // MARK: - Prompt & Context Helpers (macOS)
 
 enum DesktopCodexRealtimePromptBuilder {
+    @MainActor
     static func buildInstructions(agentName: String, soulMarkdown: String? = nil) -> String {
         let name = agentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Amber"

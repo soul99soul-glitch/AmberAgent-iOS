@@ -87,7 +87,7 @@ final class DesktopSoulPromptV2Phase0Tests: XCTestCase {
         let manifest = try JSONDecoder().decode(SoulV2Manifest.self, from: manifestData)
 
         XCTAssertEqual(manifest.version, DesktopSoulPromptV2Catalog.manifestVersion)
-        XCTAssertEqual(manifest.revision, "2026-12-11.1")
+        XCTAssertEqual(manifest.revision, "2026-12-15.1")
         XCTAssertEqual(manifest.revision, DesktopSoulPromptV2Catalog.manifestRevision)
         XCTAssertEqual(manifest.encoding, "utf-8")
         XCTAssertEqual(manifest.newline, "lf")
