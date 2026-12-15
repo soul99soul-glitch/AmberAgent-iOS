@@ -683,7 +683,10 @@ struct ChatRuntimeContextBuilder {
         // Layer 4A: General operating guide (main session ONLY; Specialist Bot never inherits Layer 4A).
         if isMainSession {
             let domains = resolvedEnabledCapabilityDomains()
-            let guideText = SoulPromptV2Catalog.shared.renderOperatingGuideV2(enabledCapabilityDomains: domains)
+            let guideText = SoulPromptV2Catalog.shared.renderOperatingGuideV2(
+                enabledCapabilityDomains: domains,
+                hostImmediateAckEnabled: true
+            )
             staticSystemSections.append(PromptTranscript.shared.sectionMessage(name: "operatingGuide", text: guideText))
         }
 

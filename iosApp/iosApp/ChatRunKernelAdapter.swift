@@ -115,6 +115,8 @@ final class ChatRunKernelAdapter {
         /// 轮边界 mailbox 消费(引擎钩子,先于 drainSteer——序同 CG-C
         /// nextRoundMessagesAfterMailboxAndSteerConsumption :3701-3702)。
         let mailboxDrain: (@Sendable () async -> IOSMailboxDrainResult)?
+        /// Consumes the shown immediate-ack text once so Step 0 writes it before `tool_calls`.
+        var consumeEmittedImmediateAck: (@MainActor @Sendable () async -> String?)? = nil
         /// B1: citation 剥离 tracker,逐段透传给引擎(引擎终态统一 flush
         /// remainder 进 result.messages);Host 在 run 终态读 citationIds
         /// 记 memory 使用。适配器 cancel 时用同一 tracker 把 remainder 折进
@@ -353,6 +355,7 @@ final class ChatRunKernelAdapter {
                     mailboxDrain: request.mailboxDrain,
                     drainSteer: request.drainSteer,
                     interjections: request.interjections,
+                    consumeEmittedImmediateAck: request.consumeEmittedImmediateAck,
                     prepareRequestMessages: { messages in
                         // G7 预算耗尽收尾提示(CG-C :3684 静态同款,upload-only:
                         // 引擎 working 保持权威,提示只进本轮上传)。budget.usedCount

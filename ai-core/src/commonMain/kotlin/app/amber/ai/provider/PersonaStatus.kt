@@ -13,6 +13,9 @@ private const val PERSONA_STATUS_MAX_TOKENS = 24
 internal const val PERSONA_STATUS_TIMEOUT_MS = 4000L
 private const val PERSONA_STATUS_DEBOUNCE_MS = 150L
 private const val PERSONA_STATUS_TEMPERATURE = 0.6f
+internal const val IMMEDIATE_ACK_MAX_TOKENS = 64
+const val IMMEDIATE_ACK_TIMEOUT_MS = 2000L
+private const val IMMEDIATE_ACK_TEMPERATURE = 0.5f
 private const val DEFAULT_ASSISTANT_NAME = "Amber"
 
 /** Keep the session model's identity and credentials, without invoking its hosted tools. */
@@ -23,6 +26,22 @@ fun Model.personaStatusParams(headers: List<CustomHeader>): TextGenerationParams
         maxTokens = PERSONA_STATUS_MAX_TOKENS,
         tools = emptyList(),
         reasoningLevel = ReasoningLevel.OFF,
+        customHeaders = headers,
+    )
+
+/**
+ * Parallel immediate-ack bypass request parameters (~64 tokens, 0 tools, reasoning OFF or lowest supported).
+ */
+fun Model.immediateAckParams(
+    headers: List<CustomHeader>,
+    reasoningLevel: ReasoningLevel = ReasoningLevel.OFF,
+): TextGenerationParams =
+    TextGenerationParams(
+        model = copy(tools = emptySet()),
+        temperature = IMMEDIATE_ACK_TEMPERATURE,
+        maxTokens = IMMEDIATE_ACK_MAX_TOKENS,
+        tools = emptyList(),
+        reasoningLevel = reasoningLevel,
         customHeaders = headers,
     )
 
@@ -236,4 +255,172 @@ internal fun cleanPersonaStatus(raw: String?): String? {
         return candidate
     }
     return null
+}
+
+/**
+ * Controller for the parallel immediate-ack bypass (R3 Route C).
+ * Enforces first-to-arrive wins (calling [clear] cancels any in-flight request and prevents late publish)
+ * and a 2s timeout so models that cannot disable reasoning fall back to single-line status without emitting a bubble.
+ */
+class ImmediateAckController internal constructor(
+    private val scope: CoroutineScope,
+    private val debounceMs: Long,
+    private val timeoutMs: Long,
+) {
+    constructor() : this(
+        CoroutineScope(Dispatchers.Main.immediate),
+        PERSONA_STATUS_DEBOUNCE_MS,
+        IMMEDIATE_ACK_TIMEOUT_MS,
+    )
+
+    private var job: Job? = null
+
+    fun refresh(
+        contract: String,
+        assistant: String,
+        persona: String,
+        recent: List<String>,
+        latest: String,
+        enabledCapabilityDomains: List<String>,
+        isAddition: Boolean,
+        request: PersonaStatusRequest,
+    ) {
+        clear()
+        val prompt = buildImmediateAckPrompt(
+            contract = contract,
+            assistant = assistant,
+            persona = persona,
+            recent = recent,
+            latest = latest,
+            enabledCapabilityDomains = enabledCapabilityDomains,
+            isAddition = isAddition,
+        ) ?: return
+        job = scope.launch {
+            if (isAddition) delay(debounceMs)
+            val result = CompletableDeferred<String?>()
+            val raw = try {
+                withTimeoutOrNull(timeoutMs) {
+                    request.start(prompt, PersonaStatusReply(result))
+                    result.await()
+                }
+            } finally {
+                result.cancel()
+                request.cancel()
+            }
+            request.publish(cleanImmediateAck(raw))
+        }
+    }
+
+    fun clear() {
+        job?.cancel()
+        job = null
+    }
+}
+
+fun buildImmediateAckPrompt(
+    contract: String,
+    assistant: String,
+    persona: String,
+    recent: List<String>,
+    latest: String,
+    enabledCapabilityDomains: List<String> = emptyList(),
+    isAddition: Boolean = false,
+): String? {
+    val normalizedLatest = collapseWhitespace(latest).take(300)
+    if (normalizedLatest.isEmpty()) return null
+    val normalizedAssistant = collapseWhitespace(assistant).ifEmpty { DEFAULT_ASSISTANT_NAME }.take(60)
+    val normalizedPersona = normalizePersonaCore(persona)
+    val normalizedRecent = recent
+        .map { collapseWhitespace(it) }
+        .filter { it.isNotEmpty() }
+        .takeLast(4)
+        .map { it.take(120) }
+    val normalizedDomains = enabledCapabilityDomains
+        .map { collapseWhitespace(it) }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .take(12)
+
+    return buildList {
+        val trimmedContract = contract.trim()
+        if (trimmedContract.isNotEmpty()) {
+            add(trimmedContract)
+        }
+        add("角色：$normalizedAssistant")
+        if (normalizedPersona.isNotEmpty()) {
+            add("人设：$normalizedPersona")
+        }
+        if (normalizedDomains.isNotEmpty()) {
+            add("可用能力域：${normalizedDomains.joinToString(" / ")}")
+        }
+        if (normalizedRecent.isNotEmpty()) {
+            add("最近对话：")
+            addAll(normalizedRecent)
+        }
+        add((if (isAddition) "用户刚刚追加：" else "用户最新消息：") + normalizedLatest)
+    }.joinToString("\n")
+}
+
+private val immediateAckLabelPrefix = Regex(
+    "^(?:应承|即时应承|接话|回复|输出|ack|reply|output)\\s*[:：]\\s*",
+    RegexOption.IGNORE_CASE,
+)
+private val immediateAckEmptySentinels = setOf(
+    "null", "none", "empty", "n/a", "na", "skip", "无", "空", "无需应承", "不应承", "跳过",
+)
+private val immediateAckControlTag = Regex("<amber-[a-z0-9_-]+[^>]*>", RegexOption.IGNORE_CASE)
+private val immediateAckCompletionChinese = Regex(
+    "(?:已完成|已改好|已修改|已更新|已发送|已发出去|已提交|已删除|已安排|已设置|已保存|已关闭|已开启|已搞定|已创建|已建好|" +
+        "已经完成|已经改好|已经修改|已经更新|已经发送|已经删除|已经安排|已经设置|已经保存|已经搞定|已经帮你|" +
+        "帮你改好了|帮你发了|帮你删了|帮你删掉了|帮你设好了|都搞定了|处理完了|改好了|改完了|写好了|删掉了|发过去了|发完了|弄好了|设好了|建好了|" +
+        "已授权|已获得权限|跳过审批|不需要确认|无需确认)",
+)
+private val immediateAckCompletionEnglish = Regex(
+    "\\b(?:completed|already\\s+done|all\\s+set|i(?:'ve|\\s+have)\\s+(?:updated|sent|deleted|fixed|scheduled|saved|changed|completed|done)|" +
+        "(?:is|has\\s+been)\\s+(?:fixed|updated|sent|deleted|saved|completed|scheduled)|" +
+        "permission\\s+granted|already\\s+sent)\\b",
+    RegexOption.IGNORE_CASE,
+)
+private val immediateAckConcreteNumber = Regex("\\d+(?:[.,:]\\d+)?")
+
+/**
+ * Deterministic sanitizer and safety filter for parallel immediate-ack output.
+ * Returns null for empty/chitchat sentinels, tool names, control tags, completion-state wording,
+ * permission guarantees, or concrete numeric claims.
+ */
+fun cleanImmediateAck(raw: String?): String? {
+    if (raw.isNullOrBlank()) return null
+
+    val withoutThink = raw.replace(closedThinkTag, "")
+    if (openThinkTag.containsMatchIn(withoutThink)) return null
+    if (withoutThink.contains("```")) return null
+
+    val lines = withoutThink.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+    if (lines.size != 1) return null
+
+    var candidate = lines[0]
+    while (true) {
+        val before = candidate
+        candidate = candidate.trim()
+        candidate = candidate.replaceFirst(listPrefix, "")
+        candidate = candidate.replaceFirst(immediateAckLabelPrefix, "")
+        candidate = candidate.trim { it in wrappingChars }
+        candidate = candidate.trim()
+        if (candidate == before) break
+    }
+    if (candidate.isEmpty()) return null
+    if (candidate.lowercase() in immediateAckEmptySentinels) return null
+    if (candidate.any { it in bracketChars }) return null
+    if (immediateAckControlTag.containsMatchIn(candidate)) return null
+    if (snakeCaseTool.containsMatchIn(candidate)) return null
+    if (immediateAckCompletionChinese.containsMatchIn(candidate)) return null
+    if (immediateAckCompletionEnglish.containsMatchIn(candidate)) return null
+    if (immediateAckConcreteNumber.containsMatchIn(candidate)) return null
+
+    val hasHan = candidate.any { it.isHan() }
+    if (hasHan) {
+        return candidate.takeIf { it.length in 3..48 }
+    }
+    val wordCount = candidate.split(whitespaceRun).count { it.isNotEmpty() }
+    return candidate.takeIf { it.length in 4..120 && wordCount <= 20 && candidate.any { c -> c.isAsciiLetter() } }
 }

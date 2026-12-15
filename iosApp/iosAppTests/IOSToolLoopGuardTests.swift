@@ -38,26 +38,73 @@ final class IOSToolLoopGuardTests: XCTestCase {
         XCTAssertFalse(reminder.isEmpty)
     }
 
-    func testThirdIdenticalCallStops() {
+    func testThirdIdenticalWriteCallStops() {
         var guardian = IOSToolLoopGuard()
-        _ = guardian.check(toolName: "search", input: "{\"query\":\"a\"}")
-        _ = guardian.check(toolName: "search", input: "{\"query\":\"a\"}")
-        let verdict = guardian.check(toolName: "search", input: "{\"query\":\"a\"}")
+        _ = guardian.check(toolName: "workspace_write", input: "{\"path\":\"a.txt\",\"content\":\"1\"}")
+        _ = guardian.check(toolName: "workspace_write", input: "{\"path\":\"a.txt\",\"content\":\"1\"}")
+        let verdict = guardian.check(toolName: "workspace_write", input: "{\"path\":\"a.txt\",\"content\":\"1\"}")
         guard case .stop(let reason) = verdict else {
-            return XCTFail("Expected stop on the 3rd identical call, got \(verdict)")
+            return XCTFail("Expected hard stop on the 3rd identical write call, got \(verdict)")
         }
-        XCTAssertTrue(reason.contains("search"), "stop reason should name the tool, was: \(reason)")
+        XCTAssertTrue(reason.contains("workspace_write"), "stop reason should name the tool, was: \(reason)")
     }
 
-    func testFourthAndBeyondIdenticalCallsAlsoStop() {
+    func testFourthAndBeyondIdenticalWriteCallsAlsoStop() {
         var guardian = IOSToolLoopGuard()
         for _ in 0..<3 {
-            _ = guardian.check(toolName: "search", input: "{\"query\":\"a\"}")
+            _ = guardian.check(toolName: "workspace_write", input: "{\"path\":\"a.txt\"}")
         }
-        let verdict = guardian.check(toolName: "search", input: "{\"query\":\"a\"}")
+        let verdict = guardian.check(toolName: "workspace_write", input: "{\"path\":\"a.txt\"}")
         guard case .stop = verdict else {
-            return XCTFail("Expected stop to persist past the 3rd repeat, got \(verdict)")
+            return XCTFail("Expected stop to persist past the 3rd write repeat, got \(verdict)")
         }
+    }
+
+    func testDynamicReadOnlyWithChangingOutputNeverRejectsOrStops() {
+        var guardian = IOSToolLoopGuard()
+        for step in 1...6 {
+            let verdict = guardian.check(toolName: "phone_observe", input: #"{"session":"s1"}"#)
+            XCTAssertEqual(verdict, .proceed, "Changing read-only observation output at step \(step) must keep proceeding")
+            let reminder = guardian.recordResult(
+                toolName: "phone_observe",
+                input: #"{"session":"s1"}"#,
+                outputParts: [UIMessagePart.Text(text: #"{"screen":"step-\#(step)","timestamp":\#(step * 1000)}"#, metadata: nil)]
+            )
+            XCTAssertNil(reminder, "Progressing output must not emit stagnation reminder")
+        }
+    }
+
+    func testDynamicReadOnlyWithUnchangedOutputRejectsSingleAt3And4ThenStopsAt5() {
+        var guardian = IOSToolLoopGuard()
+        // Call 1: executes, records baseline effective hash (volatile timestamp ignored).
+        XCTAssertEqual(guardian.check(toolName: "phone_observe", input: #"{"session":"s1"}"#), .proceed)
+        XCTAssertNil(guardian.recordResult(
+            toolName: "phone_observe",
+            input: #"{"session":"s1"}"#,
+            outputParts: [UIMessagePart.Text(text: #"{"screen":"same","timestamp":1000}"#, metadata: nil)]
+        ))
+        // Call 2: executes, returns same effective content (only timestamp changed) -> returns reminder.
+        XCTAssertEqual(guardian.check(toolName: "phone_observe", input: #"{"session":"s1"}"#), .proceed)
+        let reminder = guardian.recordResult(
+            toolName: "phone_observe",
+            input: #"{"session":"s1"}"#,
+            outputParts: [UIMessagePart.Text(text: #"{"screen":"same","timestamp":2000}"#, metadata: nil)]
+        )
+        XCTAssertEqual(reminder, IOSToolLoopGuard.reminderText)
+        // Call 3: soft single rejection (does not kill batch or whole run).
+        guard case .rejectSingle(let reason3) = guardian.check(toolName: "phone_observe", input: #"{"session":"s1"}"#) else {
+            return XCTFail("Expected rejectSingle on 3rd stagnant read-only observation")
+        }
+        XCTAssertTrue(reason3.contains("phone_observe"))
+        // Call 4: still soft single rejection.
+        guard case .rejectSingle = guardian.check(toolName: "phone_observe", input: #"{"session":"s1"}"#) else {
+            return XCTFail("Expected rejectSingle on 4th stagnant read-only observation")
+        }
+        // Call 5: 5 consecutive no-progress repeats -> hard stop.
+        guard case .stop(let reason5) = guardian.check(toolName: "phone_observe", input: #"{"session":"s1"}"#) else {
+            return XCTFail("Expected hard stop on 5th consecutive stagnant read-only observation")
+        }
+        XCTAssertTrue(reason5.contains("phone_observe"))
     }
 
     func testDifferentArgumentsDoNotTriggerRemindOrStop() {
@@ -78,20 +125,20 @@ final class IOSToolLoopGuardTests: XCTestCase {
     func testSemanticallyIdenticalJSONObjectFormattingCountsAsTheSameSignature() {
         var guardian = IOSToolLoopGuard()
         XCTAssertEqual(
-            guardian.check(toolName: "search", input: #"{"query":"a","limit":3}"#),
+            guardian.check(toolName: "workspace_write", input: #"{"path":"a","limit":3}"#),
             .proceed
         )
         guard case .proceedAndRemind = guardian.check(
-            toolName: "search",
-            input: #"{ "limit" : 3, "query" : "a" }"#
+            toolName: "workspace_write",
+            input: #"{ "limit" : 3, "path" : "a" }"#
         ) else {
             return XCTFail("JSON whitespace and key order must not bypass the second-call reminder")
         }
         guard case .stop = guardian.check(
-            toolName: "search",
-            input: #"{"limit":3,"query":"a"}"#
+            toolName: "workspace_write",
+            input: #"{"limit":3,"path":"a"}"#
         ) else {
-            return XCTFail("semantically identical JSON must stop on the third call")
+            return XCTFail("semantically identical JSON must stop on the third write call")
         }
     }
 
@@ -329,37 +376,33 @@ final class IOSToolLoopGuardTests: XCTestCase {
         XCTAssertFalse(result.guardStopped)
     }
 
-    /// The model calls `search` with the exact same arguments 3 times in a
-    /// row (a fresh `toolCallId` each time, as a real provider would issue,
-    /// but identical `toolName`+`input`). Expected: 1st executes normally,
-    /// 2nd executes AND carries the reminder, 3rd never reaches the executor
-    /// and the run gets one final tool-free provider turn before returning
-    /// `guardStopped == true` rather than leaving the transcript on a tool row.
-    func testEngineRemindsOnSecondRepeatAndStopsOnThird() async {
-        let repeatedInput = "{\"query\":\"same thing\"}"
+    /// Write tool called 3 times with identical args: 1st executes, 2nd executes + reminds,
+    /// 3rd hard-stops and triggers one tool-free summary turn.
+    func testEngineRemindsOnSecondWriteRepeatAndStopsOnThird() async {
+        let repeatedInput = #"{"path":"notes.md","content":"same"}"#
         let provider = ScriptedProvider([
-            toolCallMessage(toolCallId: "tc-1", toolName: "search", input: repeatedInput),
-            toolCallMessage(toolCallId: "tc-2", toolName: "search", input: repeatedInput),
-            toolCallMessage(toolCallId: "tc-3", toolName: "search", input: repeatedInput),
+            toolCallMessage(toolCallId: "tc-1", toolName: "workspace_write", input: repeatedInput),
+            toolCallMessage(toolCallId: "tc-2", toolName: "workspace_write", input: repeatedInput),
+            toolCallMessage(toolCallId: "tc-3", toolName: "workspace_write", input: repeatedInput),
             message(role: MessageRole.assistant, parts: [UIMessagePart.Text(text: "final summary", metadata: nil)])
         ])
         let executor = RecordingExecutor(.filled("{\"ok\":true}"))
         let engine = IOSAgentToolEngine(
             provider: provider,
-            executors: ["search": executor],
+            executors: ["workspace_write": executor],
             configuration: .init(maxSteps: 8)
         )
 
         let result = await engine.run(
             providerSetting: makeProviderSetting(),
-            messages: [userMessage("look this up three times")],
+            messages: [userMessage("write three times")],
             params: makeParams()
         )
 
-        XCTAssertEqual(executor.calls.count, 2, "the 3rd identical call must never reach the executor")
-        XCTAssertTrue(result.guardStopped, "run must report guardStopped rather than a silent completion")
-        XCTAssertFalse(result.hitStepLimit, "guard stop is a distinct terminal from the step-limit terminal")
-        XCTAssertEqual(provider.callCount, 4, "the engine must request exactly one tool-free final answer after stopping")
+        XCTAssertEqual(executor.calls.count, 2, "the 3rd identical write call must never reach the executor")
+        XCTAssertTrue(result.guardStopped, "write loop must hard-stop rather than silently complete")
+        XCTAssertFalse(result.hitStepLimit)
+        XCTAssertEqual(provider.callCount, 4)
         XCTAssertEqual(result.stepsExecuted, 4)
         XCTAssertEqual(
             result.messages.last?.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(),
@@ -372,22 +415,83 @@ final class IOSToolLoopGuardTests: XCTestCase {
 
         let firstOutput = toolParts.first(where: { $0.toolCallId == "tc-1" })?.output
             .compactMap { $0 as? UIMessagePart.Text }.map(\.text) ?? []
-        XCTAssertEqual(firstOutput, ["{\"ok\":true}"], "1st call must execute normally with no reminder attached")
+        XCTAssertEqual(firstOutput, ["{\"ok\":true}"])
 
         let secondOutput = toolParts.first(where: { $0.toolCallId == "tc-2" })?.output
             .compactMap { $0 as? UIMessagePart.Text }.map(\.text) ?? []
-        XCTAssertEqual(secondOutput.count, 2, "2nd call executes AND carries an appended reminder")
+        XCTAssertEqual(secondOutput.count, 2)
         XCTAssertEqual(secondOutput.first, "{\"ok\":true}")
         XCTAssertEqual(secondOutput.last, IOSToolLoopGuard.reminderText)
 
         let thirdOutput = toolParts.first(where: { $0.toolCallId == "tc-3" })?.output
             .compactMap { $0 as? UIMessagePart.Text }.first?.text ?? ""
         XCTAssertTrue(thirdOutput.contains("\"error\":\"tool_loop_guard_stopped\""), "output was: \(thirdOutput)")
-        XCTAssertTrue(thirdOutput.contains("search"), "output was: \(thirdOutput)")
-        // F5 fix: without `"ok":false`, this stop notice rendered as a
-        // succeeded step in the tool timeline (`failureReason` only checks
-        // `ok`/`denied`/`status`/`exit_code`).
+        XCTAssertTrue(thirdOutput.contains("workspace_write"), "output was: \(thirdOutput)")
         XCTAssertTrue(thirdOutput.contains("\"ok\":false"), "output was: \(thirdOutput)")
+    }
+
+    /// Dynamic read-only observation with unchanged output: 3rd repeat rejects ONLY that single call
+    /// with a synthetic correction while independent sibling calls in the same batch STILL execute
+    /// and the run continues cleanly to the next model round.
+    func testEngineReadOnlyRejectsSingleAt3WithoutKillingSiblingOrRunAndStopsAt5() async {
+        let repeatedInput = #"{"query":"same thing"}"#
+        let batchWithSibling = message(role: MessageRole.assistant, parts: [
+            toolPart(toolCallId: "tc-3", toolName: "search", input: repeatedInput),
+            toolPart(toolCallId: "tc-sibling", toolName: "phone_status", input: "{}")
+        ])
+        let provider = ScriptedProvider([
+            toolCallMessage(toolCallId: "tc-1", toolName: "search", input: repeatedInput),
+            toolCallMessage(toolCallId: "tc-2", toolName: "search", input: repeatedInput),
+            batchWithSibling,
+            message(role: MessageRole.assistant, parts: [UIMessagePart.Text(text: "recovered cleanly", metadata: nil)])
+        ])
+        let searchExecutor = RecordingExecutor(.filled(#"{"ok":true,"hits":[]}"#))
+        let statusExecutor = RecordingExecutor(.filled(#"{"ok":true,"connected":true}"#))
+        let engine = IOSAgentToolEngine(
+            provider: provider,
+            executors: ["search": searchExecutor, "phone_status": statusExecutor],
+            configuration: .init(maxSteps: 8)
+        )
+
+        let result = await engine.run(
+            providerSetting: makeProviderSetting(),
+            messages: [userMessage("check status and search")],
+            params: makeParams()
+        )
+
+        XCTAssertFalse(result.guardStopped, "3rd stagnant read-only call must NOT abort the whole run")
+        XCTAssertEqual(searchExecutor.calls.count, 2, "3rd stagnant read-only call must be skipped")
+        XCTAssertEqual(statusExecutor.calls.count, 1, "independent sibling tool in same batch MUST still execute")
+        XCTAssertEqual(result.messages.last?.toText(), "recovered cleanly")
+
+        let tc3Out = result.messages.flatMap(\.parts).compactMap { $0 as? UIMessagePart.Tool }
+            .first(where: { $0.toolCallId == "tc-3" })?.output
+            .compactMap { ($0 as? UIMessagePart.Text)?.text }.joined() ?? ""
+        XCTAssertTrue(tc3Out.contains("tool_loop_guard_rejected_single"), "output was: \(tc3Out)")
+
+        // Now verify 5 consecutive stagnant read-only calls DO hard-stop.
+        let hardStopProvider = ScriptedProvider([
+            toolCallMessage(toolCallId: "r-1", toolName: "search", input: repeatedInput),
+            toolCallMessage(toolCallId: "r-2", toolName: "search", input: repeatedInput),
+            toolCallMessage(toolCallId: "r-3", toolName: "search", input: repeatedInput),
+            toolCallMessage(toolCallId: "r-4", toolName: "search", input: repeatedInput),
+            toolCallMessage(toolCallId: "r-5", toolName: "search", input: repeatedInput),
+            message(role: MessageRole.assistant, parts: [UIMessagePart.Text(text: "stopped after 5", metadata: nil)])
+        ])
+        let stagnantExecutor = RecordingExecutor(.filled(#"{"ok":true,"hits":[]}"#))
+        let stopEngine = IOSAgentToolEngine(
+            provider: hardStopProvider,
+            executors: ["search": stagnantExecutor],
+            configuration: .init(maxSteps: 10)
+        )
+        let stopResult = await stopEngine.run(
+            providerSetting: makeProviderSetting(),
+            messages: [userMessage("repeat five times")],
+            params: makeParams()
+        )
+        XCTAssertEqual(stagnantExecutor.calls.count, 2)
+        XCTAssertTrue(stopResult.guardStopped, "5 consecutive stagnant read-only repeats must hard-stop")
+        XCTAssertEqual(stopResult.messages.last?.toText(), "stopped after 5")
     }
 
     func testEngineDoesNotTripGuardForDistinctArguments() async {
@@ -452,23 +556,23 @@ final class IOSToolLoopGuardTests: XCTestCase {
     }
 
     func testPreExistingBatchPropagatesGuardStopAndResolvesRemainingTools() async {
-        let repeatedInput = #"{"query":"same"}"#
+        let repeatedInput = #"{"path":"same.txt","content":"x"}"#
         let preExisting = message(role: MessageRole.assistant, parts: [
-            toolPart(toolCallId: "tc-1", toolName: "search", input: repeatedInput),
-            toolPart(toolCallId: "tc-2", toolName: "search", input: repeatedInput),
-            toolPart(toolCallId: "tc-3", toolName: "search", input: repeatedInput),
-            toolPart(toolCallId: "tc-4", toolName: "workspace_write", input: #"{"path":"a"}"#),
+            toolPart(toolCallId: "tc-1", toolName: "workspace_write", input: repeatedInput),
+            toolPart(toolCallId: "tc-2", toolName: "workspace_write", input: repeatedInput),
+            toolPart(toolCallId: "tc-3", toolName: "workspace_write", input: repeatedInput),
+            toolPart(toolCallId: "tc-4", toolName: "phone_act", input: #"{"action":"tap"}"#),
         ])
         let provider = ScriptedProvider([
             message(role: MessageRole.assistant, parts: [UIMessagePart.Text(text: "pre-existing summary", metadata: nil)])
         ])
-        let searchExecutor = RecordingExecutor()
         let writeExecutor = RecordingExecutor()
+        let phoneExecutor = RecordingExecutor()
         let engine = IOSAgentToolEngine(
             provider: provider,
             executors: [
-                "search": searchExecutor,
                 "workspace_write": writeExecutor,
+                "phone_act": phoneExecutor,
             ],
             configuration: .init(maxSteps: 8)
         )
@@ -482,8 +586,8 @@ final class IOSToolLoopGuardTests: XCTestCase {
         XCTAssertTrue(result.guardStopped)
         XCTAssertEqual(result.stepsExecuted, 1)
         XCTAssertEqual(provider.callCount, 1, "a pre-existing guard stop still needs one tool-free final answer")
-        XCTAssertEqual(searchExecutor.calls.count, 2)
-        XCTAssertEqual(writeExecutor.calls.count, 0, "tools after the terminal guard stop must never execute")
+        XCTAssertEqual(writeExecutor.calls.count, 2)
+        XCTAssertEqual(phoneExecutor.calls.count, 0, "tools after the terminal guard stop must never execute")
 
         let outputs = result.messages
             .flatMap(\.parts)

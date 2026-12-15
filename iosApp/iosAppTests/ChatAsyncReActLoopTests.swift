@@ -306,18 +306,15 @@ final class ChatAsyncReActLoopTests: XCTestCase {
 
     func testActualStreamDrivesGlobalStatusAndPartialReply() async throws {
         let scripted = IOSAgentToolEngineTestCase.ParamsRecordingProvider([
-            IOSChatForegroundFixtures.assistantText("他们交情深厚。<amber-continue>梳理二人的交往|分析共同经历|整理友谊细节</amber-continue>"),
-            IOSChatForegroundFixtures.assistantText("他们相互支持，交往多年。")
+            IOSChatForegroundFixtures.assistantText("他们交情深厚，相互支持，交往多年。")
         ])
         let directEngine = IOSAgentToolEngine(provider: scripted, executors: [:],
             configuration: .init(fastFirstReasoning: true, routerReasoningName: "OFF", workerReasoningName: "HIGH"))
         let directResult = await directEngine.run(providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
             messages: [UIMessage.companion.user(prompt: "他们关系如何？")],
             params: IOSChatForegroundFixtures.makeParams(toolNames: []).replacingReasoningLevel(.high))
-        XCTAssertEqual(scripted.recordedParams.map(\.reasoningLevel), [.off, .high])
-        XCTAssertEqual(directResult.messages.filter { $0.role == .assistant }.count, 2)
-        XCTAssertFalse(directResult.messages.contains { $0.toText().contains("<amber-") || $0.toText().contains("本轮续答指令") })
-        XCTAssertTrue(scripted.recordedMessages.last?.contains { $0.toText().contains("本轮续答指令") } ?? false)
+        XCTAssertEqual(scripted.recordedParams.map(\.reasoningLevel), [.high], "Foreground run must preserve user high reasoning on round 0")
+        XCTAssertEqual(directResult.messages.filter { $0.role == .assistant }.count, 1)
         let simpleProvider = IOSAgentToolEngineTestCase.ParamsRecordingProvider([
             IOSChatForegroundFixtures.assistantText("你好。")
         ])
@@ -326,7 +323,7 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         let simpleResult = await simpleEngine.run(providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
             messages: [UIMessage.companion.user(prompt: "你好")],
             params: IOSChatForegroundFixtures.makeParams(toolNames: []).replacingReasoningLevel(.high))
-        XCTAssertEqual(simpleProvider.recordedParams.map(\.reasoningLevel), [.low], "不支持 off 时回退 low")
+        XCTAssertEqual(simpleProvider.recordedParams.map(\.reasoningLevel), [.high], "不再对前台首轮强制降推理")
         XCTAssertEqual(simpleResult.messages.filter { $0.role == .assistant }.count, 1, "简单问题不强制二次调用")
         let split = IOSChatForegroundFixtures.assistantMessage(parts: [
             UIMessagePart.Text(text: "结论<amber-", metadata: nil),
@@ -1224,6 +1221,83 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         provider.send(IOSChatForegroundFixtures.assistantText("查GPT6.2\n我会继续长篇大论"))
         let result = await task.value
         XCTAssertEqual(result, "查GPT6.2")
+    }
+
+    func testImmediateAckFirstToArriveCancellationAndThinkingSummaryTakeover() async throws {
+        // 1. Main body arrives before ack completes -> ack is cancelled and late response is never published.
+        let owner = PersonaStatusOwner()
+        var published: [String] = []
+        let (gate, release) = AsyncStream<String?>.makeStream()
+        owner.refreshImmediateAck(
+            contract: SoulPromptV2Catalog.shared.IMMEDIATE_ACK_CONTRACT,
+            assistant: "赵大哥",
+            persona: "直率干练",
+            recent: [],
+            latest: "分析两套架构成本",
+            enabledCapabilityDomains: ["工作区"],
+            isAddition: false,
+            onPublish: { published.append($0) },
+            generate: { _ in
+                for await value in gate { return value }
+                return nil
+            }
+        )
+        owner.markMainBodyArrived()
+        release.yield("我先把两边成本算清楚")
+        release.finish()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertTrue(published.isEmpty, "Once main body arrives, late immediate ack must never publish")
+        XCTAssertNil(owner.immediateAckText)
+
+        // 2. Completion-state wording is deterministically rejected; valid intent ack publishes cleanly.
+        let owner2 = PersonaStatusOwner()
+        var published2: [String] = []
+        owner2.refreshImmediateAck(
+            contract: SoulPromptV2Catalog.shared.IMMEDIATE_ACK_CONTRACT,
+            assistant: "赵大哥",
+            persona: "",
+            recent: [],
+            latest: "帮我改下配置",
+            enabledCapabilityDomains: [],
+            isAddition: false,
+            onPublish: { published2.append($0) },
+            generate: { _ in "已经帮你改好了" }
+        )
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertTrue(published2.isEmpty, "Completion-state wording must be filtered out deterministically")
+
+        owner2.refreshImmediateAck(
+            contract: SoulPromptV2Catalog.shared.IMMEDIATE_ACK_CONTRACT,
+            assistant: "赵大哥",
+            persona: "",
+            recent: [],
+            latest: "帮我看看软路由配置",
+            enabledCapabilityDomains: ["工作区"],
+            isAddition: false,
+            onPublish: { published2.append($0) },
+            generate: { _ in "我先看看软路由现在的配置" }
+        )
+        let ackPublished = await waitForCondition { published2 == ["我先看看软路由现在的配置"] }
+        XCTAssertTrue(ackPublished)
+        XCTAssertEqual(owner2.consumeImmediateAck(), "我先看看软路由现在的配置")
+        XCTAssertNil(owner2.consumeImmediateAck(), "Immediate ack must be consumed at most once")
+
+        // 3. >3s thinking summary takes priority over stale persona status phrase in ChatTimelineActivity.
+        let slot = ChatAsyncTaskSlot(
+            conversationId: nil, inputDigest: "ack-thought", anchorUserMessageId: "u1",
+            phoneControlUserInitiated: false,
+            providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
+            params: IOSChatForegroundFixtures.makeParams(toolNames: []),
+            toolExposureBridge: nil, recipeCatalogSnapshot: nil, baselineMessages: []
+        )
+        slot.personaStatus.publishPhrase("理理思路")
+        let activity = ChatTimelineActivity(
+            anchorMessageID: "u1", hasAssistant: false,
+            presentation: .activity(kind: .thinking, title: "正在思考", systemImage: "sparkles", tint: .amber),
+            tool: nil, taskSlot: slot, plannedStages: [], stagePlanStartedUptime: nil,
+            liveReasoningSummary: "对比两套方案成本", tracksTaskLiveness: false, showsThought: true
+        )
+        XCTAssertEqual(activity.resolvedPresentation(at: 10).title, "正在思考 · 对比两套方案成本")
     }
 
     func testSameIDProvisionalVisibleGrowthResetsKeepaliveButDuplicateBlankAndReasoningDoNot() throws {

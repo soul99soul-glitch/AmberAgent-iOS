@@ -145,13 +145,14 @@ struct ChatSubAgentActivityBar: View {
     }
 
     private var runningCountBadgeLabel: some View {
-        Text(activeCount, format: .number)
+        let countText = Text(activeCount, format: .number)
             .font(.system(size: 13, weight: .semibold, design: .rounded))
             .monospacedDigit()
             .foregroundStyle(AmberTheme.foreground)
             .minimumScaleFactor(0.6)
             .lineLimit(1)
             .frame(width: 32, height: 32)
+        return countText
             .modifier(ChatSubAgentActivityGlassModifier(reduceTransparency: reduceTransparency))
             .frame(width: 40, height: 44)
             .contentShape(Rectangle())

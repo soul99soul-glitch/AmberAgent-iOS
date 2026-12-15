@@ -177,6 +177,7 @@ struct ChatGenerationBindings {
     var recordTaskToolActivity: @MainActor (String, String) -> Void = { _, _ in }
     var recordTaskProgressPlan: @MainActor ([String]) -> Void = { _ in }
     var recordTaskReasoning: @MainActor (String?) -> Void = { _ in }
+    var consumeEmittedImmediateAck: @MainActor () -> String? = { nil }
     var setProvisionalAssistant: @MainActor (UIMessage) -> Bool = { _ in false }
     var recordStreamHeartbeat: @MainActor () -> Void = {}
     var abandonCompletionFeedback: @MainActor (String) -> Void = { _ in }

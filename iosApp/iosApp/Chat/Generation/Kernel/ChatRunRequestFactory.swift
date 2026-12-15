@@ -98,21 +98,6 @@ final class ChatRunRequestFactory {
             effectiveEnsurePhoneControlClaimed = ensurePhoneControlClaimed
             effectivePrepareUploadMessages = prepareUploadMessages
         }
-        let reasoningLevels = bindings.foregroundReasoningLevels(effectiveParams.model)
-        let workerReasoning = IOSSubAgentModelPool.preferredReasoning(in: reasoningLevels, fallback: effectiveParams.reasoningLevel)
-        let hasActivePhoneTools = effectiveParams.tools.contains {
-            IOSPhoneControlToolCatalog.isPhoneTool(name: $0.name)
-        }
-        let lastAssistantHadTools =
-            initialMessages.last(where: { $0.role == MessageRole.assistant })?.getTools().isEmpty == false
-            || bindings.getMessages().last(where: { $0.role == MessageRole.assistant })?.getTools().isEmpty == false
-        let routerReasoning: String?
-        if hasActivePhoneTools || lastAssistantHadTools {
-            routerReasoning = reasoningLevels.contains(.low) ? "LOW" : nil
-        } else {
-            routerReasoning = reasoningLevels.isEmpty || reasoningLevels.contains(.off)
-                ? "OFF" : (reasoningLevels.contains(.low) ? "LOW" : nil)
-        }
         return ChatRunKernelAdapter.RunRequest(
             provider: adapterProvider,
             providerSetting: providerSetting,
@@ -131,9 +116,9 @@ final class ChatRunRequestFactory {
             phoneAutomaticReasoning: effectivePhoneAutomaticReasoning,
             phoneControl: phoneControl,
             ensurePhoneControlClaimed: effectiveEnsurePhoneControlClaimed,
-            fastFirstReasoning: bindings.isForegroundRouterRun(),
-            routerReasoningName: routerReasoning,
-            workerReasoningName: workerReasoning.name,
+            fastFirstReasoning: false,
+            routerReasoningName: nil,
+            workerReasoningName: nil,
             maxToolResumeCount: maxToolResumeCount,
             interjections: bindings.interjections,
             drainSteer: {
@@ -142,6 +127,9 @@ final class ChatRunRequestFactory {
             },
             mailboxDrain: {
                 await bindingsBox.drainMailbox(conversationBox)
+            },
+            consumeEmittedImmediateAck: {
+                await bindingsBox.consumeEmittedImmediateAck()
             },
             citationTracker: citationTracker,
             prepareUploadMessages: effectivePrepareUploadMessages,
@@ -189,6 +177,11 @@ private struct UncheckedHostBindingsBox: @unchecked Sendable {
     @MainActor
     func drainMailbox(_ conversation: UncheckedHostConversationIdBox) async -> IOSMailboxDrainResult {
         IOSMailboxDrainResult(values: await value.drainMailbox(conversation.value))
+    }
+
+    @MainActor
+    func consumeEmittedImmediateAck() -> String? {
+        value.consumeEmittedImmediateAck()
     }
 }
 

@@ -37,7 +37,7 @@ final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
     }
 
     @MainActor
-    func testRouterOffThenWorkerHighPreservesToolContextAndOff() async {
+    func testForegroundPreservesUserReasoningAcrossRoundsWithoutRouterOrWorkerOverride() async {
         let provider = ParamsRecordingProvider([
             toolCallMessage(toolCallId: "tier-test", toolName: "echo", input: "{}"), assistantText("done")
         ])
@@ -45,7 +45,7 @@ final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
                                         configuration: .init(fastFirstReasoning: true, workerReasoningName: "HIGH"))
         _ = await engine.run(providerSetting: makeProviderSetting(), messages: [userMessage("ask")],
                              params: makeParams(tools: []).replacingReasoningLevel(.low))
-        XCTAssertEqual(provider.recordedParams.map(\.reasoningLevel), [.off, .high])
+        XCTAssertEqual(provider.recordedParams.map(\.reasoningLevel), [.low, .low])
         XCTAssertTrue(provider.recordedMessages.last?.flatMap(\.parts).contains { $0 is UIMessagePart.Tool } ?? false,
                       "当前任务的后续工具轮必须保留自身工具上下文")
 
@@ -60,25 +60,27 @@ final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
             configuration: .init(fastFirstReasoning: true, workerReasoningName: "HIGH", resumesWorker: true))
         _ = await resumedEngine.run(providerSetting: makeProviderSetting(), messages: [userMessage("ask")],
                                     params: makeParams(tools: []).replacingReasoningLevel(.medium))
-        XCTAssertEqual(resumedProvider.recordedParams.map(\.reasoningLevel), [.high], "审批恢复不应退回首轮 low")
+        XCTAssertEqual(resumedProvider.recordedParams.map(\.reasoningLevel), [.medium], "审批恢复保留用户选择的推理档位")
         let fallbackProvider = ParamsRecordingProvider([
             toolCallMessage(toolCallId: "tier-fallback", toolName: "echo", input: "{}"), assistantText("done")
         ])
         let fallbackEngine = IOSAgentToolEngine(provider: fallbackProvider, executors: ["echo": RecordingExecutor(.filled("done"))],
             configuration: .init(fastFirstReasoning: true, workerReasoningName: "MEDIUM"))
         _ = await fallbackEngine.run(providerSetting: makeProviderSetting(), messages: [userMessage("ask")],
-                                     params: makeParams(tools: []).replacingReasoningLevel(.low))
-        XCTAssertEqual(fallbackProvider.recordedParams.map(\.reasoningLevel), [.off, .medium])
+                                     params: makeParams(tools: []).replacingReasoningLevel(.xhigh))
+        XCTAssertEqual(fallbackProvider.recordedParams.map(\.reasoningLevel), [.xhigh, .xhigh])
         XCTAssertEqual(IOSSubAgentModelPool.preferredReasoning(in: [.auto_, .medium, .xhigh, .high]), .high)
         XCTAssertEqual(IOSSubAgentModelPool.preferredReasoning(in: [.auto_, .medium, .xhigh]), .xhigh)
         XCTAssertEqual(IOSSubAgentModelPool.preferredReasoning(in: [.auto_, .medium]), .medium)
         XCTAssertEqual(IOSSubAgentModelPool.preferredReasoning(in: [.low, .off]), .low)
+        XCTAssertEqual(IOSSubAgentModelPool.preferredReasoning(in: [.auto_, .medium, .xhigh, .high], fallback: .xhigh), .xhigh)
+        XCTAssertEqual(IOSSubAgentModelPool.preferredReasoning(in: [.auto_, .medium, .xhigh, .high], fallback: .auto_), .auto_)
     }
 
     @MainActor
-    func testActivePhoneSessionKeepsLowReasoningUnderFastFirstWorkerOverride() async {
+    func testActivePhoneSessionPreservesUserHighReasoningWithoutIndiscriminateLowOverride() async {
         let provider = ParamsRecordingProvider([
-            toolCallMessage(toolCallId: "launch-duo", toolName: "phone_act", input: #"{"action":"launch","bundle_id":"com.duolingo.DuolingoMobile"}"#),
+            toolCallMessage(toolCallId: "launch-duo", toolName: "phone_act", input: #"{"action":"launch","bundle_id":"com.example.App"}"#),
             assistantText("done")
         ])
         let launchExecutor = RecordingExecutor(.filled(#"{"outcome":"completed"}"#))
@@ -100,11 +102,11 @@ final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
         )
         _ = await engine.run(
             providerSetting: makeProviderSetting(),
-            messages: [userMessage("帮我做多邻国")],
+            messages: [userMessage("帮我操作手机")],
             params: phoneParams
         )
-        XCTAssertEqual(provider.recordedParams.map(\.reasoningLevel), [.off, .low],
-                       "手机自动化激活后后续轮次必须维持 .low，不能被 workerReasoningName=HIGH 覆盖回高推理")
+        XCTAssertEqual(provider.recordedParams.map(\.reasoningLevel), [.high, .high],
+                       "多步手机操控必须尊重用户选择的 .high 推理档位，不得因手机会话活跃而无差别降为 .low")
     }
 
     func testLastAllowedToolRoundLeavesSteerQueuedForTheNextRun() async {
@@ -763,131 +765,160 @@ final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
     }
 
     @MainActor
-    func testRouterUnfulfilledOpeningPromiseAutoContinuesOnceAndSwitchesToWorkerReasoning() async {
-        let opening1 = "宝宝，这回俺先把控制重新拉起来，接着把那 12 题往下推…"
-        let provider1 = ParamsRecordingProvider([
-            assistantText(opening1),
-            toolCallMessage(toolCallId: "tc-resume", toolName: "echo", input: "{}"),
-            assistantText("控制已重新拉起并推进完成。")
+    func testImmediateAckWritesIntoStep0BeforeToolCallsWithoutTouchingReasoningOrHistoryPrefix() async throws {
+        let historyUser = userMessage("earlier turn")
+        let historyAssistant = assistantText("earlier reply")
+        let currentUser = userMessage("帮我查一下软路由配置")
+        let instant = KotlinInstant.companion.fromEpochMilliseconds(epochMilliseconds: 1_700_000_000_000)
+        let step0FromModel = IOSChatForegroundFixtures.assistantMessage(parts: [
+            UIMessagePart.Reasoning(reasoning: "需要读取路由配置", createdAt: instant, finishedAt: instant, metadata: nil),
+            UIMessagePart.Tool(
+                toolCallId: "tc-router",
+                toolName: "echo",
+                input: #"{"path":"router.conf"}"#,
+                output: [],
+                approvalState: ToolApprovalState.Auto.shared,
+                streamIndex: nil,
+                metadata: nil
+            )
         ])
-        let executor = RecordingExecutor(.filled(#"{"ok":true}"#))
-        let engine1 = IOSAgentToolEngine(
-            provider: provider1,
-            executors: ["echo": executor],
-            configuration: .init(maxSteps: 6, fastFirstReasoning: true, routerReasoningName: "OFF", workerReasoningName: "HIGH")
-        )
-        let result1 = await engine1.run(
-            providerSetting: makeProviderSetting(),
-            messages: [userMessage("继续推完那 12 题")],
-            params: makeParams(tools: ["echo"]).replacingReasoningLevel(.high)
-        )
-        XCTAssertEqual(provider1.recordedParams.map(\.reasoningLevel), [.off, .high, .high],
-                       "首轮未兑现开场承诺自动续推后，次轮必须切回 workerReasoning 档位")
-        XCTAssertEqual(executor.calls.count, 1, "自动续推后模型应顺利调用工具执行")
-        XCTAssertTrue(result1.messages.contains { $0.role == .assistant && $0.toText() == opening1 },
-                      "已上屏的首轮开场白必须保留")
-        XCTAssertTrue(
-            provider1.recordedMessages[1].contains { $0.toText() == IOSAgentToolEngine.openingPromiseContinuationInstruction },
-            "次轮请求必须注入 request-only 续推指令"
-        )
-        XCTAssertFalse(
-            result1.messages.contains { $0.toText().contains("[本轮续推指令]") },
-            "request-only 续推指令不得写入持久化历史"
-        )
-
-        let opening2 = "宝宝，俺先说清楚‘为啥没权限’这件事，再试一次能不能真刷回来——不给你猜。"
-        let provider2 = ParamsRecordingProvider([
-            assistantText(opening2),
-            assistantText("原因是当前手机控制权被另一任务占用，等它释放后再刷新即可。")
-        ])
-        let engine2 = IOSAgentToolEngine(
-            provider: provider2,
-            executors: [:],
-            configuration: .init(maxSteps: 6, fastFirstReasoning: true, routerReasoningName: "OFF", workerReasoningName: "HIGH")
-        )
-        let result2 = await engine2.run(
-            providerSetting: makeProviderSetting(),
-            messages: [userMessage("为什么没权限")],
-            params: makeParams(tools: []).replacingReasoningLevel(.high)
-        )
-        XCTAssertEqual(provider2.recordedParams.map(\.reasoningLevel), [.off, .high])
-        XCTAssertEqual(result2.messages.filter { $0.role == .assistant }.count, 2)
-        XCTAssertFalse(result2.messages.contains { $0.toText().contains("[本轮续推指令]") })
-    }
-
-    @MainActor
-    func testRouterUnfulfilledOpeningPromiseAutoContinuesAtMostOnce() async {
         let provider = ParamsRecordingProvider([
-            assistantText("宝宝，这回俺先把控制重新拉起来，接着把那 12 题往下推…"),
-            assistantText("我先再去查一下，马上给你消息。"),
-            assistantText("must-not-reach")
+            step0FromModel,
+            assistantText("当前软路由开启了双 WAN 负载均衡。")
         ])
+        let executor = RecordingExecutor(.filled(#"{"ok":true,"mode":"dual_wan"}"#))
+        var pendingAck: String? = "我先看看软路由现在的配置"
         let engine = IOSAgentToolEngine(
             provider: provider,
-            executors: [:],
-            configuration: .init(maxSteps: 6, fastFirstReasoning: true, routerReasoningName: "OFF", workerReasoningName: "HIGH")
+            executors: ["echo": executor],
+            configuration: .init(maxSteps: 6)
         )
         let result = await engine.run(
             providerSetting: makeProviderSetting(),
-            messages: [userMessage("继续")],
-            params: makeParams(tools: []).replacingReasoningLevel(.high)
+            messages: [historyUser, historyAssistant, currentUser],
+            params: makeParams(tools: ["echo"]).replacingReasoningLevel(.high),
+            consumeEmittedImmediateAck: {
+                let value = pendingAck
+                pendingAck = nil
+                return value
+            }
         )
-        XCTAssertEqual(provider.recordedParams.count, 2, "每轮 run 最多自动续推 1 次，绝不死循环")
-        XCTAssertEqual(provider.recordedParams.map(\.reasoningLevel), [.off, .high])
+
+        // History prefix before current user turn is completely untouched (Prompt Cache safe).
+        XCTAssertEqual(result.messages[0].id, historyUser.id)
+        XCTAssertEqual(result.messages[1].id, historyAssistant.id)
+        XCTAssertEqual(result.messages[2].id, currentUser.id)
+
+        // Step 0 assistant message places ack text AFTER reasoning and BEFORE tool_calls, never inside reasoning.
+        let step0 = result.messages[3]
+        XCTAssertEqual(step0.role, .assistant)
+        let reasoningPart = try XCTUnwrap(step0.parts[0] as? UIMessagePart.Reasoning)
+        XCTAssertEqual(reasoningPart.reasoning, "需要读取路由配置", "Immediate ack must never be merged into reasoning chain")
+        let ackPart = try XCTUnwrap(step0.parts[1] as? UIMessagePart.Text)
+        XCTAssertEqual(ackPart.text, "我先看看软路由现在的配置")
+        XCTAssertTrue(step0.parts[2] is UIMessagePart.Tool, "Immediate ack text must precede tool_calls in Step 0")
+
+        // Round 1 sees Step 0's ack before tool_calls so the model advances directly without repeating opening.
+        let round1Messages = try XCTUnwrap(provider.recordedMessages.last)
+        XCTAssertTrue(round1Messages.contains { $0.role == .assistant && $0.toText().contains("我先看看软路由现在的配置") })
         XCTAssertEqual(result.stepsExecuted, 2)
-        XCTAssertFalse(result.hitStepLimit)
-        XCTAssertFalse(result.messages.contains { $0.toText().contains("must-not-reach") })
     }
 
     @MainActor
-    func testRouterNormalShortRepliesAndChitchatNeverTriggerOpeningPromiseContinuation() async {
-        let normalReplies = [
-            "你好",
-            "好的知道了",
-            "答案是 42",
-            "建议你先重启一下手机，再试一次。",
-            "你可以先把缓存清掉，再试一次。",
-            "分数比较要先看分母再看分子。",
-            "要不要我先帮你查一下？",
-            "我先睡了，晚安！",
-            "我已经帮你查过了，今天没有安排。",
-            "The answer is 42."
-        ]
-        for reply in normalReplies {
-            XCTAssertFalse(
-                IOSAgentToolEngine.isUnfulfilledOpeningPromise(text: reply),
-                "正常短问答/闲聊/建议绝不能误判为未兑现开场承诺: \(reply)"
-            )
+    func testGentleSteerInjectsAtPostToolRoundBoundaryWithoutKillingInFlightBatch() async throws {
+        let twoToolBatch = IOSChatForegroundFixtures.assistantMessage(parts: [
+            UIMessagePart.Tool(toolCallId: "t1", toolName: "first", input: "{}", output: [],
+                               approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil),
+            UIMessagePart.Tool(toolCallId: "t2", toolName: "second", input: "{}", output: [],
+                               approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        ])
+        let provider = ParamsRecordingProvider([twoToolBatch, assistantText("按补充约束整理完毕")])
+        let signal = IOSLiveInterjectionSignal()
+        let firstExec = RecordingExecutor(.filled(#"{"ok":true,"step":1}"#))
+        let secondExec = RecordingExecutor(.filled(#"{"ok":true,"step":2}"#))
+        final class SteerQueueBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [UIMessage] = []
+            func append(_ message: UIMessage) { lock.withLock { items.append(message) } }
+            func drain() -> [UIMessage] {
+                lock.withLock {
+                    let drained = items
+                    items.removeAll()
+                    return drained
+                }
+            }
         }
-        let promiseReplies = [
-            "宝宝，这回俺先把控制重新拉起来，接着把那 12 题往下推…",
-            "宝宝，俺先说清楚‘为啥没权限’这件事，再试一次能不能真刷回来——不给你猜。",
-            "好的，我先去帮你查一下今天的日程。",
-            "行，马上给你查。",
-            "Let me check your calendar first.",
-            "I'll first inspect the status and then retry."
-        ]
-        for reply in promiseReplies {
-            XCTAssertTrue(
-                IOSAgentToolEngine.isUnfulfilledOpeningPromise(text: reply),
-                "未兑现开场承诺应被命中: \(reply)"
-            )
-        }
+        let queuedSteer = SteerQueueBox()
 
-        let provider = ParamsRecordingProvider([assistantText("答案是 42")])
         let engine = IOSAgentToolEngine(
             provider: provider,
-            executors: [:],
-            configuration: .init(maxSteps: 6, fastFirstReasoning: true, routerReasoningName: "OFF", workerReasoningName: "HIGH")
+            executors: ["first": firstExec, "second": secondExec],
+            configuration: .init(maxSteps: 6)
         )
         let result = await engine.run(
             providerSetting: makeProviderSetting(),
-            messages: [userMessage("6 乘 7 等于多少")],
-            params: makeParams(tools: []).replacingReasoningLevel(.high)
+            messages: [userMessage("先查两项数据")],
+            params: makeParams(tools: ["first", "second"]),
+            drainSteer: { queuedSteer.drain() },
+            interjections: signal,
+            onToolExecutionStarted: { name, _ in
+                if name == "first" {
+                    // Supplemental constraint arrives mid-batch: gentle steer must NOT abort `second`.
+                    queuedSteer.append(UIMessage.companion.user(prompt: "改成只看不改，用表格输出"))
+                    signal.signalModelBoundaryOnly()
+                }
+            }
         )
-        XCTAssertEqual(provider.recordedParams.map(\.reasoningLevel), [.off])
-        XCTAssertEqual(result.stepsExecuted, 1)
-        XCTAssertEqual(result.messages.filter { $0.role == .assistant }.count, 1)
+
+        XCTAssertEqual(firstExec.calls.count, 1)
+        XCTAssertEqual(secondExec.calls.count, 1, "Supplemental constraint must NOT kill sibling tool in active batch")
+        let round2Messages = try XCTUnwrap(provider.recordedMessages.last)
+        XCTAssertEqual(round2Messages.last?.toText(), "改成只看不改，用表格输出",
+                       "Supplemental constraint must be injected cleanly at the post-tool model round boundary")
+        XCTAssertEqual(result.messages.last?.toText(), "按补充约束整理完毕")
+    }
+
+    @MainActor
+    func testWave1ADeGuardPreservesUserReasoningAcrossRoundsAndRemovesLowStepCaps() async {
+        // 1. User chooses high / xhigh / auto: round 0 and round 1+ must preserve the chosen level verbatim.
+        for chosen in [ReasoningLevel.high, .xhigh, .auto_] {
+            let provider = ParamsRecordingProvider([
+                toolCallMessage(toolCallId: "tc-keep-\(chosen.name)", toolName: "echo", input: "{}"),
+                assistantText("done")
+            ])
+            let engine = IOSAgentToolEngine(
+                provider: provider,
+                executors: ["echo": RecordingExecutor(.filled("ok"))],
+                configuration: .init(fastFirstReasoning: true, routerReasoningName: "OFF", workerReasoningName: "HIGH")
+            )
+            _ = await engine.run(
+                providerSetting: makeProviderSetting(),
+                messages: [userMessage("deep analysis")],
+                params: makeParams(tools: ["echo"]).replacingReasoningLevel(chosen)
+            )
+            XCTAssertEqual(
+                provider.recordedParams.map(\.reasoningLevel),
+                [chosen, chosen],
+                "Foreground run must pass user reasoning \(chosen.name) verbatim on round 0 and round 1+"
+            )
+        }
+
+        // 2. SubAgent pool preferredReasoning must respect an explicit/native fallback instead of overriding to .high.
+        XCTAssertEqual(
+            IOSSubAgentModelPool.preferredReasoning(in: [.auto_, .medium, .xhigh, .high], fallback: .xhigh),
+            .xhigh
+        )
+        XCTAssertEqual(
+            IOSSubAgentModelPool.preferredReasoning(in: [.auto_, .medium, .xhigh, .high], fallback: .auto_),
+            .auto_
+        )
+
+        // 3. Default engine maxSteps must not be an implicit cap of 8, and background config must not invert to 30.
+        XCTAssertGreaterThanOrEqual(IOSAgentToolEngine.Configuration().maxSteps, SettingsStore.defaultChatMaxToolResumeCount)
+        XCTAssertGreaterThanOrEqual(
+            IOSChatBackgroundGenerationCoordinator.backgroundToolLoopConfiguration.maxSteps,
+            SettingsStore.defaultChatMaxToolResumeCount
+        )
     }
 
 }

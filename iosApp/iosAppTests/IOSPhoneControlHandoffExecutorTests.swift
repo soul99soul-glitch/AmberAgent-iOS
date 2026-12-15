@@ -300,7 +300,7 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
                 await MainActor.run { budgetInputs.counts.append(policyCount) }
                 return messages
             })
-        XCTAssertEqual(provider.params.map(\.reasoningLevel), [.high, .low])
+        XCTAssertEqual(provider.params.map(\.reasoningLevel), [.high, .high])
         XCTAssertTrue(harness.controller.hasRequestedSession(runID: harness.runID))
         XCTAssertEqual(budgetInputs.counts, [1, 1])
         XCTAssertTrue(provider.uploads.allSatisfy { $0.filter(IOSPhoneAutomationRequestPolicy.isPlanningMessage).count == 1 })
@@ -315,11 +315,11 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
         }
 
         // A fresh engine receives completed phone calls as history on handoff.
-        // The same active owner, rather than historical text, retains the policy.
+        // General multi-step phone sessions preserve the user's selected reasoning level.
         let continued = PhonePlanningProvider(script: [IOSChatForegroundFixtures.assistantText("continued")])
         _ = await phonePlanningEngine(harness: harness, provider: continued).run(
             providerSetting: providerSetting, messages: result.messages, params: params)
-        XCTAssertEqual(continued.params.map(\.reasoningLevel), [.low])
+        XCTAssertEqual(continued.params.map(\.reasoningLevel), [.high])
         XCTAssertEqual(params.reasoningLevel, .high)
         await harness.controller.stop(runID: harness.runID)
 

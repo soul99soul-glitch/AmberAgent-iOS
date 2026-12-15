@@ -5,14 +5,15 @@ object AgentLoopBudgetPrompt {
         val stage = stage(stepIndex, maxSteps) ?: return ""
         val remaining = remainingSteps(stepIndex, maxSteps)
         return when (stage) {
-            AgentLoopBudgetStage.WARN ->
-                "Agent loop budget: $remaining steps remain. Avoid starting new branches; reuse gathered evidence and call only tools that clearly unblock the final answer."
-
-            AgentLoopBudgetStage.TIGHT ->
-                "Agent loop budget: $remaining steps remain. Start converging now; call only essential tools and prepare a final answer from the evidence already gathered."
-
             AgentLoopBudgetStage.FINAL ->
-                "Agent loop budget: $remaining steps remain. Do not start more tool work; provide the final answer now and explicitly note any unfinished items."
+                if (remaining <= 0) {
+                    "Loop step limit reached. Provide the final answer from gathered evidence and explicitly note any unfinished items."
+                } else {
+                    "Final loop step ($remaining step remaining). Provide the final answer from gathered evidence and explicitly note any unfinished items."
+                }
+
+            AgentLoopBudgetStage.WARN,
+            AgentLoopBudgetStage.TIGHT -> ""
         }
     }
 
@@ -21,28 +22,11 @@ object AgentLoopBudgetPrompt {
 
     fun stage(stepIndex: Int, maxSteps: Int): AgentLoopBudgetStage? {
         val remaining = remainingSteps(stepIndex, maxSteps)
-        if (maxSteps <= SMALL_LOOP_MAX_STEPS) {
-            return when {
-                remaining <= 0 -> AgentLoopBudgetStage.FINAL
-                remaining <= 1 -> AgentLoopBudgetStage.FINAL
-                remaining <= 2 && stepIndex > 0 -> AgentLoopBudgetStage.TIGHT
-                remaining <= 3 && stepIndex > 0 -> AgentLoopBudgetStage.WARN
-                else -> null
-            }
-        }
-        return when {
-            remaining <= 0 -> AgentLoopBudgetStage.FINAL
-            remaining <= 2 -> AgentLoopBudgetStage.FINAL
-            remaining <= 6 -> AgentLoopBudgetStage.TIGHT
-            remaining <= 12 -> AgentLoopBudgetStage.WARN
-            else -> null
-        }
+        return if (remaining <= 1) AgentLoopBudgetStage.FINAL else null
     }
 
     private fun remainingSteps(stepIndex: Int, maxSteps: Int): Int =
         (maxSteps - stepIndex).coerceAtLeast(0)
-
-    private const val SMALL_LOOP_MAX_STEPS = 4
 }
 
 enum class AgentLoopBudgetStage {

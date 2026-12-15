@@ -7,9 +7,12 @@ import Observation
 @MainActor @Observable
 final class PersonaStatusOwner {
     private(set) var phrase: String?
+    private(set) var immediateAckText: String?
     #if !AMBER_MAC_PREVIEW
     @ObservationIgnored private let controller = PersonaStatusController()
+    @ObservationIgnored private let ackController = ImmediateAckController()
     #endif
+    @ObservationIgnored private var ackSuppressedByMainBody = false
 
     func refresh(assistant: String, persona: String, recent: [String], latest: String,
                  isAddition: Bool, generate: @escaping @MainActor (String) async -> String?) {
@@ -23,10 +26,75 @@ final class PersonaStatusOwner {
         #endif
     }
 
-    func clear() {
+    /// Launches the parallel immediate-ack bypass for this run (first-to-arrive wins).
+    /// If main body text has already arrived for a non-addition turn, this is a no-op.
+    func refreshImmediateAck(
+        contract: String,
+        assistant: String,
+        persona: String,
+        recent: [String],
+        latest: String,
+        enabledCapabilityDomains: [String],
+        isAddition: Bool,
+        onPublish: @escaping @MainActor (String) -> Void,
+        generate: @escaping @MainActor (String) async -> String?
+    ) {
+        if !isAddition && ackSuppressedByMainBody { return }
+        if isAddition { ackSuppressedByMainBody = false }
+        #if !AMBER_MAC_PREVIEW
+        ackController.refresh(
+            contract: contract,
+            assistant: assistant,
+            persona: persona,
+            recent: recent,
+            latest: latest,
+            enabledCapabilityDomains: enabledCapabilityDomains,
+            isAddition: isAddition,
+            request: ProviderRequest(generate: generate) { [weak self] value in
+                guard let self, let clean = value, !clean.isEmpty else { return }
+                guard isAddition || !self.ackSuppressedByMainBody else { return }
+                self.immediateAckText = clean
+                onPublish(clean)
+            }
+        )
+        #endif
+    }
+
+    /// Called as soon as the main model emits its first visible body text: cancels any
+    /// in-flight immediate-ack request so a late ack can never interrupt or insert after the main body.
+    func markMainBodyArrived() {
+        ackSuppressedByMainBody = true
+        #if !AMBER_MAC_PREVIEW
+        ackController.clear()
+        #endif
+    }
+
+    /// Consumes the shown immediate ack once so Step 0 writes it cleanly before tool_calls.
+    func consumeImmediateAck() -> String? {
+        let value = immediateAckText
+        immediateAckText = nil
+        return value
+    }
+
+    /// Clears only the single-line status phrase (e.g., when >3s thinking summary takes over).
+    func clearPhraseOnly() {
         #if !AMBER_MAC_PREVIEW
         controller.clear()
         #endif
+        if phrase != nil { phrase = nil }
+    }
+
+    func publishPhrase(_ value: String) {
+        if phrase != value { phrase = value }
+    }
+
+    func clear() {
+        #if !AMBER_MAC_PREVIEW
+        controller.clear()
+        ackController.clear()
+        #endif
+        ackSuppressedByMainBody = false
+        immediateAckText = nil
         if phrase != nil { phrase = nil }
     }
 
@@ -41,6 +109,11 @@ final class PersonaStatusOwner {
             return String(trimmedStart)
         }
         return nil
+    }
+
+    /// Early stop for immediate-ack streams when providers ignore `max_tokens: 64`.
+    nonisolated static func earlyStopImmediateAckChunk(from accumulated: String, maxCharacters: Int = 96) -> String? {
+        earlyStopChunk(from: accumulated, maxCharacters: maxCharacters)
     }
 }
 

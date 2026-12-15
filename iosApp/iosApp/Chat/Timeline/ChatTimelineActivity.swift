@@ -76,6 +76,13 @@ struct ChatTimelineActivity: Equatable {
         if tracksTaskLiveness, let taskSlot, uptime - taskSlot.lastActivityUptime >= 30 {
             return .activity(kind: .waiting, title: "等待响应", systemImage: "clock", tint: .amber)
         }
+        if showsThought, let summary = liveReasoningSummary, !summary.isEmpty {
+            return .activity(kind: presentation.kind,
+                             title: Self.thoughtTitle(stages: plannedStages, start: stagePlanStartedUptime,
+                                                      summary: summary, at: uptime),
+                             detail: presentation.detail, systemImage: presentation.systemImage,
+                             tint: presentation.tint, toolID: presentation.toolID)
+        }
         if let phrase = taskSlot?.personaStatus.phrase, showsThought || presentation.kind == .generating {
             return .activity(kind: .thinking, title: phrase, systemImage: presentation.systemImage, tint: presentation.tint)
         }

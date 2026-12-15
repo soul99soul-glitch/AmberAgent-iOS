@@ -253,4 +253,34 @@ class SoulPromptV2CatalogTest {
             ),
         )
     }
+
+    @Test
+    fun immediateAckContractAndDeMicromanagedOperatingGuideMatchConsensus() {
+        // Mechanical micromanagement removed from Layer 3 & Layer 4A
+        assertFalse(SoulPromptV2Catalog.DEFAULT_PERSONA_SOUL.contains("不主动扩张"))
+        assertFalse(SoulPromptV2Catalog.OPERATING_GUIDE.contains("重试一次"))
+
+        // Frozen four-platform immediate-ack contract guarantees intent-only, no completion wording, empty on chitchat
+        val contract = SoulPromptV2Catalog.IMMEDIATE_ACK_CONTRACT
+        assertTrue(contract.contains("意图"))
+        assertTrue(contract.contains("完成态"))
+        assertTrue(contract.contains("数字"))
+        assertTrue(contract.contains("权限"))
+        assertTrue(contract.contains("空字符串"))
+
+        // Non-bypass operating guide keeps round-0 self-ack instruction for platforms without bypass yet
+        val standardGuide = SoulPromptV2Catalog.renderOperatingGuideV2(listOf("工作区"))
+        assertTrue(standardGuide.contains("首轮在同一条回复里给一句有信息量的短接话"))
+        assertFalse(standardGuide.contains(SoulPromptV2Catalog.IMMEDIATE_ACK_HOST_NOTICE))
+
+        // When immediate-ack bypass is enabled, remove round-0 self-ack prompt and add host-ack notice
+        val bypassGuide = SoulPromptV2Catalog.renderOperatingGuideV2(
+            enabledCapabilityDomains = listOf("工作区"),
+            hostImmediateAckEnabled = true,
+        )
+        assertFalse(bypassGuide.contains("首轮在同一条回复里给一句有信息量的短接话"))
+        assertFalse(bypassGuide.contains("调工具前的首轮接话固定 1 条"))
+        assertTrue(bypassGuide.contains(SoulPromptV2Catalog.IMMEDIATE_ACK_HOST_NOTICE))
+        assertTrue(bypassGuide.contains("本会话可发现能力域：工作区。"))
+    }
 }

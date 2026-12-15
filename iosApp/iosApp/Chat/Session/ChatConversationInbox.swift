@@ -50,9 +50,25 @@ extension ChatViewModel {
     }
 
     func signalSteer(for entry: IOSSteerQueueEntry, state: ChatConversationRunState) {
+        let hasAttachments = !entry.images.isEmpty || entry.selectedFile != nil
+        let immediateInterrupt = ChatInboundTurnTriage.requiresImmediateInterrupt(
+            text: entry.text,
+            attachments: hasAttachments
+        )
         if let target = entry.targetRunId {
-            runRegistry.existingRun(for: state.conversationId)?.slot(forRunId: target)?.interjections.signal()
-            IOSChatBackgroundGenerationCoordinator.shared.interjectionSignal(runId: target)?.signal()
+            let slot = runRegistry.existingRun(for: state.conversationId)?.slot(forRunId: target)
+            if immediateInterrupt {
+                slot?.interjections.signal()
+                IOSChatBackgroundGenerationCoordinator.shared.interjectionSignal(runId: target)?.signal()
+            } else {
+                // Supplemental constraint: never abort an in-flight tool batch.
+                // If a tool is currently executing, let it finish and inject at the post-tool
+                // model round boundary; if the model stream is waiting, wake only the model boundary.
+                if slot?.activityStage != .runningTool {
+                    slot?.interjections.signalModelBoundaryOnly()
+                }
+                IOSChatBackgroundGenerationCoordinator.shared.interjectionSignal(runId: target)?.signalModelBoundaryOnly()
+            }
         }
         if let id = state.conversationId?.toHexDashString() {
             Task { await inboxIO.signal(conversationIdHex: id) }

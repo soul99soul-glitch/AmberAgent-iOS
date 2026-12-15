@@ -453,7 +453,7 @@ extension ChatViewModel {
                           self.sharedSettings.snapshot.findModelById(uuid: model.id) != nil else { return [] }
                     return self.sharedSettings.subAgentReasoningLevels(modelId: model.id.toHexDashString())
                 },
-                isForegroundRouterRun: { !state.isOrchestratedChild },
+                isForegroundRouterRun: { false },
                 recordTaskToolActivity: { [weak self, weak taskSlot] name, input in
                     guard let self, let taskSlot, !taskSlot.isTerminal else { return }
                     let solePeerName: String? = if name == CrossDeviceToolNames.sendToDevice {
@@ -497,6 +497,9 @@ extension ChatViewModel {
                     let now = ProcessInfo.processInfo.systemUptime
                     var summary: String?
                     if let reasoning, !reasoning.isEmpty {
+                        if taskSlot.reasoningStartedUptime == nil {
+                            taskSlot.reasoningStartedUptime = now
+                        }
                         guard now - taskSlot.reasoningSummaryUpdatedUptime >= IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_SECONDS else { return }
                         let tail = String(reasoning.suffix(256))
                         let sentence = tail.components(separatedBy: CharacterSet(charactersIn: "。！？!?\n，、：:;；"))
@@ -511,19 +514,62 @@ extension ChatViewModel {
                         taskSlot.reasoningSummaryUpdatedUptime = now
                     } else {
                         taskSlot.reasoningSummaryUpdatedUptime = 0
+                        taskSlot.reasoningStartedUptime = nil
                     }
                     if taskSlot.liveReasoningSummary != summary {
                         taskSlot.liveReasoningSummary = summary
+                        if summary != nil {
+                            // >3s thinking wait takes over the single-line status smoothly.
+                            taskSlot.personaStatus.clearPhraseOnly()
+                        }
                         if self.isCurrentConversation(state.conversationId) { self.runActivityRevision &+= 1 }
                     }
                 },
+                consumeEmittedImmediateAck: { [weak taskSlot] in
+                    guard let taskSlot, !taskSlot.isTerminal else { return nil }
+                    let ack = taskSlot.emittedImmediateAckText ?? taskSlot.personaStatus.consumeImmediateAck()
+                    taskSlot.emittedImmediateAckText = nil
+                    taskSlot.emittedImmediateAckMessageId = nil
+                    _ = taskSlot.personaStatus.consumeImmediateAck()
+                    return ack
+                },
                 setProvisionalAssistant: { [weak self, weak taskSlot] message in
                     guard let self, let taskSlot, !taskSlot.isTerminal else { return false }
-                    let messageID = ChatMessageProjector.messageId(for: message)
-                    let structuralChange = taskSlot.generatedMessages.last?.id != message.id ||
+                    let hasVisibleMainBody = message.parts.contains { part in
+                        guard let text = part as? UIMessagePart.Text else { return false }
+                        return !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                    if hasVisibleMainBody {
+                        taskSlot.hasMainVisibleBodyArrived = true
+                        taskSlot.personaStatus.markMainBodyArrived()
+                    }
+                    let effectiveMessage: UIMessage
+                    if let ack = taskSlot.emittedImmediateAckText, !ack.isEmpty {
+                        let merged = IOSAgentToolEngine.mergingImmediateAck(ack, into: message)
+                        if let ackMessageId = taskSlot.emittedImmediateAckMessageId {
+                            // Reuse the immediate-ack message ID while streaming so the bubble stays anchored in place.
+                            effectiveMessage = UIMessage(
+                                id: ackMessageId,
+                                role: merged.role,
+                                parts: merged.parts,
+                                annotations: merged.annotations,
+                                createdAt: merged.createdAt,
+                                finishedAt: merged.finishedAt,
+                                modelId: merged.modelId,
+                                usage: merged.usage,
+                                translation: merged.translation
+                            )
+                        } else {
+                            effectiveMessage = merged
+                        }
+                    } else {
+                        effectiveMessage = message
+                    }
+                    let messageID = ChatMessageProjector.messageId(for: effectiveMessage)
+                    let structuralChange = taskSlot.generatedMessages.last?.id != effectiveMessage.id ||
                         taskSlot.currentRoundAssistantMessageId != messageID
                     taskSlot.currentRoundAssistantMessageId = messageID
-                    self.spliceTaskProvisionalAssistant(message, for: taskSlot, into: state)
+                    self.spliceTaskProvisionalAssistant(effectiveMessage, for: taskSlot, into: state)
                     if structuralChange, self.isCurrentConversation(state.conversationId) {
                         self.runActivityRevision &+= 1
                     }
