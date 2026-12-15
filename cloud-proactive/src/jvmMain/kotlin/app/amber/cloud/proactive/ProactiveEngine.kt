@@ -7,6 +7,7 @@ import app.amber.cloud.channel.OutboundReceipt
 import app.amber.cloud.channels.FeishuCalendarEvent
 import app.amber.cloud.security.CredentialRedactor
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CancellationException
 import java.net.InetAddress
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -49,13 +50,14 @@ data class ProactiveEngineMetrics(
     val pushedCount: Int,
     val suppressedQuietHoursCount: Int,
     val deferredByBudgetCount: Int,
+    val decisionPreFilterDroppedCount: Int = 0,
 )
 
 /**
  * Amber 云端本体主动引擎 v1（Proactive Intelligence Engine）。
  *
  * 完整串联：
- * 五类触发源 -> L1 确定性零成本预筛 -> L2 廉价小模型 `noteworthy` 评分 -> 静默时段与打扰预算桶 -> L3 主动卡片产出与通道投递。
+ * 五类触发源 -> L1 确定性零成本预筛 -> 可选 Gemini Decision 1 预筛 -> L2 廉价小模型 `noteworthy` 评分 -> 静默时段与打扰预算桶 -> L3 主动卡片产出与通道投递。
  */
 class ProactiveEngine(
     val l1Filter: L1DeterministicFilter = L1DeterministicFilter(),
@@ -64,6 +66,7 @@ class ProactiveEngine(
     httpClient: HttpClient? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     dnsResolver: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() },
+    @Volatile var decisionPreFilterProvider: () -> ProactiveDecisionPreFilter? = { null },
 ) {
     private val watchtowerHttp by lazy { WatchtowerHttp(httpClient, dnsResolver) }
 
@@ -74,6 +77,7 @@ class ProactiveEngine(
     private val pushed = AtomicInteger(0)
     private val suppressedQuiet = AtomicInteger(0)
     private val deferredBudget = AtomicInteger(0)
+    private val decisionPreFilterDropped = AtomicInteger(0)
 
     private val registeredSources = mutableListOf<TriggerSource>()
 
@@ -90,6 +94,7 @@ class ProactiveEngine(
             pushedCount = pushed.get(),
             suppressedQuietHoursCount = suppressedQuiet.get(),
             deferredByBudgetCount = deferredBudget.get(),
+            decisionPreFilterDroppedCount = decisionPreFilterDropped.get(),
         )
 
     /**
@@ -165,15 +170,35 @@ class ProactiveEngine(
                 val l2Score: L2NoteworthyScore? = if (l1.skipL2 || l1.bypassL2ForScheduledBriefing) {
                     null
                 } else {
-                    l2Calls.incrementAndGet()
-                    l2Judge.evaluate(
-                        L2EvaluationRequest(
-                            signalId = l1.signalId,
-                            category = l1.category,
-                            topicKey = l1.topicKey,
-                            deltaSummary = l1.deltaSummary,
-                        )
+                    val l2Request = L2EvaluationRequest(
+                        signalId = l1.signalId,
+                        category = l1.category,
+                        topicKey = l1.topicKey,
+                        deltaSummary = l1.deltaSummary,
                     )
+                    val preFilterDecision = decisionPreFilterProvider()?.let { preFilter ->
+                        try {
+                            preFilter.preFilterSignal(l2Request)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    }
+                    if (preFilterDecision != null && !preFilterDecision.shouldProceedToL2) {
+                        decisionPreFilterDropped.incrementAndGet()
+                        L2NoteworthyScore(
+                            noteworthy = false,
+                            urgency = preFilterDecision.urgencyLevel ?: 1,
+                            importance = preFilterDecision.importanceLevel ?: 1,
+                            actionable = false,
+                            recommendedChannel = "pulse",
+                            summary = "结构化预筛判定无实质打扰价值，已静默忽略",
+                        )
+                    } else {
+                        l2Calls.incrementAndGet()
+                        l2Judge.evaluate(l2Request)
+                    }
                 }
 
                 val effectiveNoteworthy = if (l1.skipL2) true else (l2Score?.noteworthy ?: true)
@@ -184,7 +209,7 @@ class ProactiveEngine(
                 }
                 val effectiveSummary = CredentialRedactor.redact(l2Score?.summary?.ifBlank { l1.title } ?: l1.title)
 
-                // Stage 2.5: 静默时段与打扰预算桶节制阀门
+                // Stage 2.5: 静默时段与打扰预算桶节制阀门（静默发现便签与外发强推送解耦）
                 val verdict = restraintGate.evaluateAndConsume(
                     topicKey = l1.topicKey,
                     summary = effectiveSummary,
@@ -197,6 +222,7 @@ class ProactiveEngine(
                     signalId = l1.signalId,
                     allowMorningBuffer = l1.retryableDedupKey == null,
                     preferActiveDelivery = l1.preferActiveDelivery,
+                    title = l1.title,
                 )
 
                 return when (verdict) {

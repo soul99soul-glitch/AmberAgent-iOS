@@ -67,13 +67,18 @@ object CloudTokenBudgetExecutor {
         messages: List<UIMessage>,
         maxOutputTokens: Int,
         nowEpochMs: Long,
+        forSilentDiscovery: Boolean = false,
         beforeDispatch: () -> Boolean = { true },
         whenUnavailable: suspend () -> UIMessage? = { null },
     ): UIMessage? {
         if (!client.supportsBoundedOutput) return whenUnavailable()
         val boundedMaxOut = maxOutputTokens.coerceIn(32, 4_096)
         val upperBound = estimateInputTokensUpperBound(messages) + boundedMaxOut
-        val reservation = restraintGate.reserveHeartbeatTokens(upperBound, nowEpochMs) ?: return whenUnavailable()
+        val reservation = restraintGate.reserveHeartbeatTokens(
+            estimatedUpperBoundTokens = upperBound,
+            nowEpochMs = nowEpochMs,
+            forSilentDiscovery = forSilentDiscovery,
+        ) ?: return whenUnavailable()
         val dispatch = try {
             beforeDispatch()
         } catch (t: Throwable) {
@@ -167,6 +172,7 @@ class OpenLoopScorer(
     private val wakeupStore: ProactiveWakeupStore,
     private val memoryModeProvider: suspend (String) -> ConversationMemoryMode?,
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val decisionPreFilterProvider: () -> ProactiveDecisionPreFilter? = { null },
 ) {
     data class Prepared(
         val anchor: OpenLoopTurnAnchor,
@@ -178,12 +184,27 @@ class OpenLoopScorer(
         }
     }
 
-    suspend fun prepare(anchor: OpenLoopTurnAnchor, userText: String, assistantText: String): Prepared? {
+    suspend fun prepare(
+        anchor: OpenLoopTurnAnchor,
+        userText: String,
+        assistantText: String,
+        precomputedDecision: TurnPreFilterDecision? = null,
+    ): Prepared? {
         val now = clockMs()
         val existing = store.listLoops(
             statuses = OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES, conversationId = anchor.conversationId,
         ).filter { it.ownerId == anchor.ownerId && it.originLedgerId == anchor.originLedgerId }
-        if (OpenLoopStore.isUserResolutionOrStopText(userText)) {
+        val decision = precomputedDecision ?: decisionPreFilterProvider()?.let { preFilter ->
+            try {
+                preFilter.preFilterTurn(userText, assistantText)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        val userResolved = decision?.userResolved ?: OpenLoopStore.isUserResolutionOrStopText(userText)
+        if (userResolved) {
             for (loop in existing) {
                 if (anchor.quotedEventId == null || loop.anchorEventId == anchor.quotedEventId) {
                     store.closeLoop(loop.id, OpenLoopRecord.STATUS_RESOLVED, now, loop.version, anchor.sourceHeadSeq)
@@ -192,10 +213,16 @@ class OpenLoopScorer(
             return null
         }
         val settings = restraintGate.statusSnapshot(now)
+        // Q6 解耦：静默时段仅抑制外发强推送，不阻断后台记录未闭环线索
         if (settings.heartbeatIntervalMinutes == 0 || settings.heartbeatMaxTokensPerDay == 0 ||
-            restraintGate.quietHours.isInQuietHours(now) || memoryModeProvider(anchor.conversationId) != ConversationMemoryMode.ENABLED
+            memoryModeProvider(anchor.conversationId) != ConversationMemoryMode.ENABLED
         ) return null
-        if (isTrivialChitchat(userText) && existing.none { it.status == OpenLoopRecord.STATUS_OBSERVING }) return null
+        val skipAsChitchat = if (decision != null) {
+            !decision.hasOpenLoop
+        } else {
+            isTrivialChitchat(userText)
+        }
+        if (skipAsChitchat && existing.none { it.status == OpenLoopRecord.STATUS_OBSERVING }) return null
         val asksFact = FACT_REQUEST.containsMatchIn(userText)
         val recallGap = RECALL_GAP.containsMatchIn(userText)
         val unanswered = UNANSWERED_FACT.containsMatchIn(assistantText)
@@ -215,9 +242,7 @@ class OpenLoopScorer(
     }
 
     suspend fun isCurrent(prepared: Prepared): Boolean {
-        val now = clockMs()
         return restraintGate.currentHeartbeatConfigVersion() == prepared.configVersion &&
-            !restraintGate.quietHours.isInQuietHours(now) &&
             memoryModeProvider(prepared.anchor.conversationId) == ConversationMemoryMode.ENABLED
     }
 
@@ -337,6 +362,7 @@ class HeartbeatDigOrchestrator(
     private val clockMs: () -> Long = System::currentTimeMillis,
     internal var publicFetcherOverride: (suspend (OpenLoopRecord) -> PublicEvidenceFetchResult?)? = null,
     private val onDiagnosticError: (kind: String, detail: String) -> Unit = { _, _ -> },
+    private val decisionPreFilterProvider: () -> ProactiveDecisionPreFilter? = { null },
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val inFlight = AtomicBoolean(false)
@@ -365,10 +391,8 @@ class HeartbeatDigOrchestrator(
         if (snap.heartbeatIntervalMinutes <= 0) {
             return HeartbeatTickOutcome.Skipped("heartbeat_disabled")
         }
-        if (restraintGate.quietHours.isInQuietHours(nowMs)) {
-            return HeartbeatTickOutcome.Skipped("quiet_hours")
-        }
-        if (!restraintGate.isHeartbeatTickDue(nowMs)) {
+        // Q6 解耦：免打扰时段仅抑制外发强推送，不阻断后台静默发现与便签落盘
+        if (!restraintGate.isHeartbeatTickDue(nowMs, allowQuietHoursDiscovery = true)) {
             return HeartbeatTickOutcome.Skipped("interval_not_elapsed")
         }
 
@@ -428,7 +452,8 @@ class HeartbeatDigOrchestrator(
         val claimAt = clockMs()
         val loop = synchronized(restraintGate) {
             openLoopStore.claimPublicAttempt(candidate.id, candidate.version, claimAt) {
-                restraintGate.currentHeartbeatConfigVersion() == configVersionAtClaim && restraintGate.tryConsumeHeartbeatDig(claimAt)
+                restraintGate.currentHeartbeatConfigVersion() == configVersionAtClaim &&
+                    restraintGate.tryConsumeHeartbeatDig(claimAt, forSilentDiscovery = true)
             }
         } ?: return HeartbeatTickOutcome.Skipped("public_attempt_unavailable")
         val headSeqAtClaim = loop.sourceHeadSeq
@@ -469,6 +494,25 @@ class HeartbeatDigOrchestrator(
         if (!heartbeatAllowed(configVersionAtClaim, judgeAt) || loop.expiresAtMs <= judgeAt ||
             memoryModeProvider(loop.conversationId) != ConversationMemoryMode.ENABLED
         ) return HeartbeatTickOutcome.AbortedBeforePublish(loop.id, "config_or_auth_revoked")
+        // 可选 Gemini Decision 1 结构化预筛（仅公开证据，未配置或调用失败时干净回退生成式 judge）
+        val preFilterDecision = decisionPreFilterProvider()?.let { preFilter ->
+            try {
+                preFilter.preFilterPublicDelta(
+                    questionSummary = if (includeConversationSummaries) loop.details.questionSummary else "",
+                    answerSummary = if (includeConversationSummaries) loop.details.answerSummary else "",
+                    evidenceSnippet = fetched.rawSnippet,
+                    intent = loop.details.intent,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        if (preFilterDecision != null && !preFilterDecision.hasSubstantialDelta) {
+            openLoopStore.recordDigAttempt(loop.id, loop.version, nowMs, newFingerprint = normalizedFingerprint)
+            return HeartbeatTickOutcome.NoDeltaSilent(loop.id, "decision_prefilter_no_delta")
+        }
         val judgment = judgePublicDelta(
             client = judgeClient,
             loop = loop,
@@ -573,8 +617,8 @@ class HeartbeatDigOrchestrator(
             return judgeMailCandidates(loop, watch, configVersionAtClaim)
         }
 
-        // Outbound call is about to be sent: consume 1 daily dig slot (§4.3.1).
-        val reservedDay = restraintGate.tryReserveHeartbeatDig(clockMs())
+        // Outbound call is about to be sent: consume 1 daily dig slot (§4.3.1, Q6 静默时段允许后台静默发现).
+        val reservedDay = restraintGate.tryReserveHeartbeatDig(clockMs(), forSilentDiscovery = true)
             ?: return HeartbeatTickOutcome.Skipped("daily_digs_exhausted")
 
         val args = buildMailDeltaArgs(watch)
@@ -755,8 +799,7 @@ class HeartbeatDigOrchestrator(
 
     private fun heartbeatAllowed(version: Long, nowMs: Long): Boolean {
         val snap = restraintGate.statusSnapshot(nowMs)
-        return snap.heartbeatIntervalMinutes > 0 && !restraintGate.quietHours.isInQuietHours(nowMs) &&
-            snap.heartbeatConfigVersion == version
+        return snap.heartbeatIntervalMinutes > 0 && snap.heartbeatConfigVersion == version
     }
 
     private fun mailAuthorizationCurrent(watch: MailWatchRecord, destination: String?): Boolean {
@@ -809,6 +852,7 @@ class HeartbeatDigOrchestrator(
         }
         val watch = loop.authRef?.let(openLoopStore::getMailWatch)
         var gateTier = 2
+        var gateSilentNoteOnly = false
         val topicKey = loop.details.topicKey.ifBlank {
             if (payload.isPrivate) "mail:watch:${loop.authRef ?: loop.id}" else "openloop:${loop.id}"
         }
@@ -838,8 +882,13 @@ class HeartbeatDigOrchestrator(
                         noteworthy = true,
                         nowEpochMs = clockMs(),
                         isPrivateSource = payload.isPrivate,
+                        title = if (payload.isPrivate) "" else payload.title,
+                        allowSilentNoteOnDeliverySuppression = true,
                     )
-                    (verdict as? RestraintVerdict.AllowedToPush)?.also { gateTier = it.tier }
+                    (verdict as? RestraintVerdict.AllowedToPush)?.also {
+                        gateTier = it.tier
+                        gateSilentNoteOnly = it.silentNoteOnly
+                    }
                 },
             )
         }
@@ -860,12 +909,12 @@ class HeartbeatDigOrchestrator(
                     category = TriggerCategory.EDGE_NODE_EVENT,
                     topicKey = topicKey,
                     title = if (payload.isPrivate) "授权邮件跟进" else "公开来源跟进",
-                    outcome = "pushed",
-                    summary = "已补回原会话",
+                    outcome = if (gateSilentNoteOnly) "silent_note" else "pushed",
+                    summary = if (gateSilentNoteOnly) "已静默落盘至动态便签" else "已补回原会话",
                     timestampEpochMs = nowMs,
                 )
-                // Strictly public + tier 3 only may optionally notify; private mail NEVER enters IM/APNs lock-screen/morning buffer!
-                if (!payload.isPrivate && gateTier >= 3) {
+                // Strictly public + tier 3 + non-silentNoteOnly may optionally notify; private mail NEVER enters IM/APNs lock-screen/morning buffer!
+                if (!payload.isPrivate && !gateSilentNoteOnly && gateTier >= 3) {
                     onPublicHighTierNotify(
                         loop.conversationId,
                         payload.signalId,
@@ -986,6 +1035,7 @@ class HeartbeatDigOrchestrator(
             messages = listOf(UIMessage.system(systemPrompt), UIMessage.user(userPrompt)),
             maxOutputTokens = MAX_JUDGE_OUTPUT_TOKENS,
             nowEpochMs = nowMs,
+            forSilentDiscovery = true,
         ) ?: return null
         return parseJudgment(reply.toText())
     }
@@ -1026,6 +1076,7 @@ class HeartbeatDigOrchestrator(
             messages = listOf(UIMessage.system(systemPrompt), UIMessage.user(userPrompt)),
             maxOutputTokens = MAX_JUDGE_OUTPUT_TOKENS,
             nowEpochMs = nowMs,
+            forSilentDiscovery = true,
         ) ?: return null
         return parseJudgment(reply.toText())
     }

@@ -54,6 +54,7 @@ internal fun loadConfiguredDaemon(
             persistenceFile = File(proactiveDir, "restraint-gate.json"),
             heartbeatSeed = config.toHeartbeatConfig(),
         ),
+        decisionPreFilterProvider = { manager.snapshot().geminiDecisionPreFilter },
     )
     val kernel = CloudAgentKernel(
         dataDir = dataDir, modelClient = manager.modelClient, masterSecretOverride = masterSecret,

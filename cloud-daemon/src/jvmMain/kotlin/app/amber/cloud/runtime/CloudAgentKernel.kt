@@ -194,6 +194,7 @@ class CloudAgentKernel(
             budgetConfig = InterruptionBudgetConfig(),
             persistenceFile = File(File(dataDir, "proactive"), "restraint-gate.json"),
         ),
+        decisionPreFilterProvider = { configurationManager?.snapshot()?.geminiDecisionPreFilter },
     ),
     val workerApprovals: Boolean = false,
     val workerApprovalTtlMs: Long = 30 * 60_000L,
@@ -203,11 +204,16 @@ class CloudAgentKernel(
     val clockMs: () -> Long = System::currentTimeMillis,
     publicL2ModelClient: CloudModelClient? = null,
     publicDigUseMainModel: Boolean = true,
+    decisionPreFilter: app.amber.cloud.proactive.ProactiveDecisionPreFilter? = null,
 ) : ChannelIngress {
 
     private val explicitPublicL2ModelClient: CloudModelClient? = publicL2ModelClient
     val publicL2ModelClient: CloudModelClient?
         get() = explicitPublicL2ModelClient ?: configurationManager?.snapshot()?.proactiveL2Model
+
+    private val explicitDecisionPreFilter: app.amber.cloud.proactive.ProactiveDecisionPreFilter? = decisionPreFilter
+    val decisionPreFilter: app.amber.cloud.proactive.ProactiveDecisionPreFilter?
+        get() = explicitDecisionPreFilter ?: configurationManager?.snapshot()?.geminiDecisionPreFilter
 
     private val logger = LoggerFactory.getLogger(CloudAgentKernel::class.java)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -423,6 +429,7 @@ class CloudAgentKernel(
         wakeupStore = proactiveWakeupStore,
         memoryModeProvider = ::logicalConversationMemoryMode,
         clockMs = clockMs,
+        decisionPreFilterProvider = { decisionPreFilter },
     )
     val commitmentExtractor: CommitmentExtractor = CommitmentExtractor(
         wakeupStore = proactiveWakeupStore,
@@ -435,6 +442,7 @@ class CloudAgentKernel(
         openLoopScorer = openLoopScorer,
         clockMs = clockMs,
         onDiagnosticError = ::recordProactiveDiagnosticError,
+        decisionPreFilterProvider = { decisionPreFilter },
         onOptionalReaction = { convId, anchorId, userText, assistantText, emoji ->
             val dialogueInput = orchestrationStore.dialogue.findById(anchorId)
             if (dialogueInput != null) {
@@ -493,6 +501,7 @@ class CloudAgentKernel(
             },
             clockMs = clockMs,
             onDiagnosticError = ::recordProactiveDiagnosticError,
+            decisionPreFilterProvider = { decisionPreFilter },
         )
     }
 
@@ -518,6 +527,9 @@ class CloudAgentKernel(
     )
 
     init {
+        if (explicitDecisionPreFilter != null) {
+            proactiveEngine.decisionPreFilterProvider = { decisionPreFilter }
+        }
         registerBuiltinTools()
         proactiveEngine.registerTriggerSource(watchtowerTriggerSource)
         proactiveEngine.registerTriggerSource(deviceContextPrepTriggerSource)
@@ -1232,44 +1244,46 @@ class CloudAgentKernel(
             createPrimaryIfMissing = true,
         )
 
-        // 3. Dispatch outbound card to all registered connectors where the owner has a bound private chat
-        for ((kind, connector) in connectors) {
-            val ownerChatId = ownerBinding.getOwnerDirectChatId(kind.wireName) ?: continue
-            val outbound = OutboundMessage(
-                channel = kind,
-                chatId = ownerChatId,
-                text = card.markdownBody,
-                conversationId = PRIMARY_CONVERSATION_ID.toString(),
-                silent = pushed.restraintVerdict.silentDelivery,
-                card = card,
-                idempotencyKey = "proactive:$signalId:${kind.wireName}",
-            )
-            val receipt = try {
-                connector.sendWithReceipt(outbound)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                OutboundReceipt(false, kind.wireName, outbound.idempotencyKey.orEmpty(), note = "proactive_delivery_failed")
+        // 3. Dispatch outbound card to IM connectors and push gateways ONLY when not silentNoteOnly (Q6 解耦)
+        if (!pushed.restraintVerdict.silentNoteOnly) {
+            for ((kind, connector) in connectors) {
+                val ownerChatId = ownerBinding.getOwnerDirectChatId(kind.wireName) ?: continue
+                val outbound = OutboundMessage(
+                    channel = kind,
+                    chatId = ownerChatId,
+                    text = card.markdownBody,
+                    conversationId = PRIMARY_CONVERSATION_ID.toString(),
+                    silent = pushed.restraintVerdict.silentDelivery,
+                    card = card,
+                    idempotencyKey = "proactive:$signalId:${kind.wireName}",
+                )
+                val receipt = try {
+                    connector.sendWithReceipt(outbound)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    OutboundReceipt(false, kind.wireName, outbound.idempotencyKey.orEmpty(), note = "proactive_delivery_failed")
+                }
+                if (firstReceipt == null) {
+                    firstReceipt = receipt
+                }
             }
-            if (firstReceipt == null) {
-                firstReceipt = receipt
-            }
-        }
 
-        val hidePreview = proactiveEngine.restraintGate.statusSnapshot(clockMs()).pushHidePreview
-        gatewayState.sendToPairedAppleDevices(
-            "proactive-push-failed",
-            urgent = pushed.restraintVerdict.urgency == ProactiveUrgency.URGENT,
-        ) { device ->
-            gatewayState.buildProactivePushPayload(
-                device = device,
-                signalId = signalId,
-                silentDelivery = pushed.restraintVerdict.silentDelivery,
-                urgency = pushed.restraintVerdict.urgency,
-                cardTitle = card.title,
-                cardBody = card.markdownBody,
-                hidePreview = hidePreview,
-            )
+            val hidePreview = proactiveEngine.restraintGate.statusSnapshot(clockMs()).pushHidePreview
+            gatewayState.sendToPairedAppleDevices(
+                "proactive-push-failed",
+                urgent = pushed.restraintVerdict.urgency == ProactiveUrgency.URGENT,
+            ) { device ->
+                gatewayState.buildProactivePushPayload(
+                    device = device,
+                    signalId = signalId,
+                    silentDelivery = pushed.restraintVerdict.silentDelivery,
+                    urgency = pushed.restraintVerdict.urgency,
+                    cardTitle = card.title,
+                    cardBody = card.markdownBody,
+                    hidePreview = hidePreview,
+                )
+            }
         }
 
         return pushed.copy(card = card, receipt = firstReceipt, durablyRecorded = true)

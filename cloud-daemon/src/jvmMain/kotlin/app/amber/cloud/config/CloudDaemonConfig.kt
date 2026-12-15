@@ -15,8 +15,11 @@ import app.amber.cloud.gateway.FcmPushSender
 import app.amber.cloud.gateway.HmsConfig
 import app.amber.cloud.gateway.HmsPushSender
 import app.amber.cloud.gateway.PairedDevice
+import app.amber.cloud.proactive.GeminiDecisionConfig
+import app.amber.cloud.proactive.GeminiDecisionPreFilter
 import app.amber.cloud.proactive.HeartbeatConfig
 import app.amber.cloud.proactive.InterruptionBudgetConfig
+import app.amber.cloud.proactive.ProactiveDecisionPreFilter
 import app.amber.cloud.proactive.QuietHoursConfig
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.security.EnvelopeCredentialVault
@@ -51,6 +54,9 @@ data class CloudDaemonConfig(
     val proactiveL2Provider: String = "deepseek",
     val proactiveL2Model: String = "deepseek-chat",
     val proactiveL2BaseUrl: String = "https://api.deepseek.com/v1",
+    val geminiDecisionsEnabled: Boolean = false,
+    val geminiDecisionsModel: String = GeminiDecisionConfig.DEFAULT_MODEL,
+    val geminiDecisionsEndpoint: String = GeminiDecisionConfig.DEFAULT_ENDPOINT,
     val quietHoursEnabled: Boolean = true,
     val quietHoursStart: String = "23:00",
     val quietHoursEnd: String = "08:00",
@@ -170,6 +176,15 @@ object CloudConfigLoader {
     const val KEY_PROACTIVE_L2_API_KEY = "proactive.l2_api_key"
     const val ENV_PROACTIVE_L2_API_KEY = "AMBER_PROACTIVE_L2_API_KEY"
 
+    const val KEY_GEMINI_DECISIONS_ENABLED = "proactive.gemini_decisions_enabled"
+    const val ENV_GEMINI_DECISIONS_ENABLED = "AMBER_GEMINI_DECISIONS_ENABLED"
+    const val KEY_GEMINI_DECISIONS_MODEL = "proactive.gemini_decisions_model"
+    const val ENV_GEMINI_DECISIONS_MODEL = "AMBER_GEMINI_DECISIONS_MODEL"
+    const val KEY_GEMINI_DECISIONS_ENDPOINT = "proactive.gemini_decisions_endpoint"
+    const val ENV_GEMINI_DECISIONS_ENDPOINT = "AMBER_GEMINI_DECISIONS_ENDPOINT"
+    const val KEY_GEMINI_DECISIONS_API_KEY = "proactive.gemini_decisions_api_key"
+    const val ENV_GEMINI_DECISIONS_API_KEY = "AMBER_GEMINI_DECISIONS_API_KEY"
+
     const val KEY_PROACTIVE_QUIET_ENABLED = "proactive.quiet_hours_enabled"
     const val ENV_PROACTIVE_QUIET_ENABLED = "AMBER_PROACTIVE_QUIET_HOURS_ENABLED"
     const val KEY_PROACTIVE_QUIET_START = "proactive.quiet_hours_start"
@@ -229,6 +244,7 @@ object CloudConfigLoader {
         KEY_FEISHU_WEBHOOK_SECRET to ENV_FEISHU_WEBHOOK_SECRET,
         KEY_FEISHU_CALDAV_PASSWORD to ENV_FEISHU_CALDAV_PASSWORD,
         KEY_PROACTIVE_L2_API_KEY to ENV_PROACTIVE_L2_API_KEY,
+        KEY_GEMINI_DECISIONS_API_KEY to ENV_GEMINI_DECISIONS_API_KEY,
         KEY_MODEL_API_KEY to ENV_MODEL_API_KEY,
         "search.exa_key" to "AMBER_SEARCH_EXA_KEY",
         "search.brave_key" to "AMBER_SEARCH_BRAVE_KEY",
@@ -261,9 +277,11 @@ object CloudConfigLoader {
         val managed = CloudConfigurationManager.STATE_KEY in vault.listSecretKeys()
         // 1. Ingest all secret values into unified EnvelopeCredentialVault
         for ((configKey, envName) in SECRET_MAPPINGS) {
-            val managedCredential = if (configKey == KEY_PROACTIVE_L2_API_KEY) {
-                CloudConfigurationManager.hasManagedProactiveL2(vault)
-            } else managed && configKey in CloudConfigurationManager.KEY_NAMES.values
+            val managedCredential = when (configKey) {
+                KEY_PROACTIVE_L2_API_KEY -> CloudConfigurationManager.hasManagedProactiveL2(vault)
+                KEY_GEMINI_DECISIONS_API_KEY -> CloudConfigurationManager.hasManagedGeminiDecisions(vault)
+                else -> managed && configKey in CloudConfigurationManager.KEY_NAMES.values
+            }
             val rawSecret = if (managedCredential) null else resolveValue(configKey, envName)
             if (rawSecret != null) {
                 if (CredentialRedactor.isPlaceholderCredential(rawSecret)) {
@@ -290,6 +308,9 @@ object CloudConfigLoader {
             proactiveL2Provider = resolveValue(KEY_PROACTIVE_L2_PROVIDER, ENV_PROACTIVE_L2_PROVIDER) ?: "deepseek",
             proactiveL2Model = resolveValue(KEY_PROACTIVE_L2_MODEL, ENV_PROACTIVE_L2_MODEL) ?: "deepseek-chat",
             proactiveL2BaseUrl = resolveValue(KEY_PROACTIVE_L2_BASE_URL, ENV_PROACTIVE_L2_BASE_URL) ?: "https://api.deepseek.com/v1",
+            geminiDecisionsEnabled = resolveValue(KEY_GEMINI_DECISIONS_ENABLED, ENV_GEMINI_DECISIONS_ENABLED)?.toBooleanStrictOrNull() ?: false,
+            geminiDecisionsModel = resolveValue(KEY_GEMINI_DECISIONS_MODEL, ENV_GEMINI_DECISIONS_MODEL) ?: GeminiDecisionConfig.DEFAULT_MODEL,
+            geminiDecisionsEndpoint = resolveValue(KEY_GEMINI_DECISIONS_ENDPOINT, ENV_GEMINI_DECISIONS_ENDPOINT) ?: GeminiDecisionConfig.DEFAULT_ENDPOINT,
             quietHoursEnabled = resolveValue(KEY_PROACTIVE_QUIET_ENABLED, ENV_PROACTIVE_QUIET_ENABLED)?.toBooleanStrictOrNull() ?: true,
             quietHoursStart = resolveValue(KEY_PROACTIVE_QUIET_START, ENV_PROACTIVE_QUIET_START) ?: "23:00",
             quietHoursEnd = resolveValue(KEY_PROACTIVE_QUIET_END, ENV_PROACTIVE_QUIET_END) ?: "08:00",
@@ -341,6 +362,34 @@ object CloudConfigLoader {
     ): SecretValue? {
         val loader = ChannelSecretLoader(vault = vault, envProvider = { env[it] }, logger = logger)
         return loader.resolveOptionalSecret(KEY_PROACTIVE_L2_API_KEY, ENV_PROACTIVE_L2_API_KEY)
+    }
+
+    fun createGeminiDecisionPreFilterOrNull(
+        config: CloudDaemonConfig,
+        vault: EnvelopeCredentialVault,
+        env: Map<String, String> = System.getenv(),
+        httpClient: HttpClient? = null,
+    ): ProactiveDecisionPreFilter? {
+        val rawKey = env[ENV_GEMINI_DECISIONS_API_KEY]?.trim()?.takeIf { it.isNotEmpty() }
+            ?: vault.getSecret(KEY_GEMINI_DECISIONS_API_KEY)?.trim()?.takeIf { it.isNotEmpty() }
+        return createGeminiDecisionPreFilterOrNull(config = config, rawKey = rawKey, httpClient = httpClient)
+    }
+
+    fun createGeminiDecisionPreFilterOrNull(
+        config: CloudDaemonConfig,
+        rawKey: String?,
+        httpClient: HttpClient? = null,
+    ): ProactiveDecisionPreFilter? {
+        if (!config.geminiDecisionsEnabled) return null
+        val key = rawKey?.trim()?.takeIf { it.isNotEmpty() }
+            ?.takeUnless { CredentialRedactor.isPlaceholderCredential(it) }
+            ?: return null
+        val model = config.geminiDecisionsModel.trim().ifBlank { GeminiDecisionConfig.DEFAULT_MODEL }
+        val endpoint = config.geminiDecisionsEndpoint.trim().ifBlank { GeminiDecisionConfig.DEFAULT_ENDPOINT }
+        val decisionConfig = runCatching {
+            GeminiDecisionConfig(apiKey = key, model = model, endpoint = endpoint)
+        }.getOrNull() ?: return null
+        return GeminiDecisionPreFilter(config = decisionConfig, httpClient = httpClient)
     }
 
     fun createTelegramChannelOrNull(
