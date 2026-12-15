@@ -63,7 +63,7 @@ struct ChatScrollToBottomButton: View {
 }
 
 /// Apple Music dock 风格的独立圆形发送/停止键 —— 与输入胶囊分离的原生 Liquid Glass。
-/// 发送与停止状态由图标表达，圆形玻璃保留半透底色。
+/// 可发送时显示强调色圆底和白色箭头，生成时在半透玻璃底上显示红色方块，禁用时显示灰色箭头。
 /// 内部可见(非 private),以便模型议会等其他页面复用同一颗原生发送键。
 struct ComposerDockSendButton: View {
     var isLoading: Bool
@@ -95,7 +95,10 @@ struct ComposerDockSendButton: View {
             }
             .frame(width: diameter, height: diameter)
             .contentShape(Circle())
-            .modifier(ComposerDockCircleGlass(interactive: false))
+            .modifier(ComposerDockCircleGlass(
+                interactive: false,
+                tint: !isLoading && sendEnabled ? AmberTheme.accent : nil
+            ))
         }
         .buttonStyle(.plain)
         .disabled(!isActionable)
@@ -105,7 +108,7 @@ struct ComposerDockSendButton: View {
 
     private var iconColor: Color {
         if isLoading { return AmberTheme.accentRed }
-        return sendEnabled ? AmberTheme.foreground : AmberTheme.muted
+        return sendEnabled ? .white : AmberTheme.muted
     }
 }
 
@@ -336,21 +339,28 @@ struct ComposerInputTextView: UIViewRepresentable {
 
 struct ComposerDockCircleGlass: ViewModifier {
     var interactive: Bool = true
+    var tint: Color? = nil
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .background(AmberTheme.glass.opacity(0.16), in: Circle())
+                .background(tint?.opacity(0.88) ?? AmberTheme.glass.opacity(0.16), in: Circle())
                 .glassEffect(.regular.interactive(interactive), in: Circle())
                 .overlay {
                     Circle()
-                        .strokeBorder(AmberTheme.border.opacity(0.36), lineWidth: 0.5)
+                        .strokeBorder((tint ?? AmberTheme.border).opacity(tint == nil ? 0.36 : 0.48), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 }
         } else {
             content
-                .background(.ultraThinMaterial, in: Circle())
+                .background {
+                    if let tint {
+                        Circle().fill(tint)
+                    } else {
+                        Circle().fill(.ultraThinMaterial)
+                    }
+                }
                 .overlay {
                     Circle().stroke(AmberTheme.border.opacity(0.42), lineWidth: 0.5)
                 }
