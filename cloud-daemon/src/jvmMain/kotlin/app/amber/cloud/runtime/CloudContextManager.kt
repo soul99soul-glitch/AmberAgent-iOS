@@ -483,7 +483,7 @@ class CloudContextManager(
                 for (record in dynamicMemories) {
                     val line = "- ${CredentialRedactor.redact(record.content)}"
                     val lineTokens = estimateTextTokens("$line\n")
-                    if (usedMemTokens + lineTokens > remainingOptionalBudget) break
+                    if (usedMemTokens + lineTokens > remainingOptionalBudget) continue
                     chosenLines += line
                     usedMemTokens += lineTokens
                 }

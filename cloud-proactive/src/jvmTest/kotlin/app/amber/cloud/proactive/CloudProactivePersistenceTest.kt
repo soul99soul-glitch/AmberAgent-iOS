@@ -54,6 +54,19 @@ class CloudProactivePersistenceTest {
     }
 
     @Test
+    fun `heartbeat charges above estimate and keeps missing usage reserved in the daily total`() {
+        val day = epochMsAt(2026, 11, 23, 10, 0)
+        val gate = ProactiveRestraintGate(heartbeatSeed = HeartbeatConfig(intervalMinutes = 30, maxTokensPerDay = 500))
+        val measured = assertNotNull(gate.reserveHeartbeatTokens(200, day))
+        val unmeasured = assertNotNull(gate.reserveHeartbeatTokens(150, day))
+        gate.settleHeartbeatTokens(measured, 350, day)
+        gate.settleHeartbeatTokens(unmeasured, null, day)
+        assertEquals(500, gate.statusSnapshot(day).heartbeatTokensUsedToday)
+        assertEquals(0, gate.statusSnapshot(day).heartbeatTokensReservedToday)
+        assertNull(gate.reserveHeartbeatTokens(1, day))
+    }
+
+    @Test
     fun `heartbeat reservations respect off and quiet and do not cross local days`() {
         val day = epochMsAt(2026, 11, 23, 22, 0)
         val night = epochMsAt(2026, 11, 23, 23, 0)

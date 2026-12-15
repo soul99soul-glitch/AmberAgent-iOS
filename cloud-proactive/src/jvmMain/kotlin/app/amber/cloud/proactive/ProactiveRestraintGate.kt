@@ -118,7 +118,7 @@ data class HeartbeatConfig(
 
 /**
  * 单次新功能模型调用的当日 token 原子预留凭据（§4.3.2）。
- * 预留时即按上界持久化计入当日消耗；完成后按真实 usage 结算释放多余额度，崩溃/超时/缺失 usage 则保守保留上界。
+ * 预留时计入当日消耗，完成后按真实 usage 退补差额。崩溃、超时或缺失 usage 时保留全部预留额。
  */
 data class HeartbeatTokenReservation(
     val id: String,
@@ -593,9 +593,9 @@ class ProactiveRestraintGate(
     }
 
     /**
-     * 为单次新功能模型调用原子预留当日 token 额度（输入上界 + 可强制最大输出）。
-     * 预留时即按上界持久化计入 `heartbeatTokensToday`；结算时按实际 usage 退还多余部分。
-     * 崩溃/超时/缺失 usage 时自然按上界保守记账。
+     * 为单次新功能模型调用原子预留当日 token 额度（输入估算 + 可强制最大输出）。
+     * 预留时持久化计入 `heartbeatTokensToday`，结算时按实际 usage 退补差额。
+     * 崩溃、超时或缺失 usage 时保留全部预留额。
      */
     @Synchronized
     fun reserveHeartbeatTokens(estimatedUpperBoundTokens: Int, nowEpochMs: Long): HeartbeatTokenReservation? {
@@ -622,7 +622,7 @@ class ProactiveRestraintGate(
     /**
      * 结算一次 token 预留：
      * - `actualUsedTokens != null`：释放多预留部分（或补记超额部分），并落盘；
-     * - `actualUsedTokens == null`（缺失 usage / 超时 / 失败）：保留预留上界不变，仅清除活跃预留标记。
+     * - `actualUsedTokens == null`（缺失 usage / 超时 / 失败）：保留全部预留额，仅清除活跃预留标记。
      */
     @Synchronized
     fun settleHeartbeatTokens(
