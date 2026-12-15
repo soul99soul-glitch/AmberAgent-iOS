@@ -144,20 +144,29 @@ struct ChatSubAgentActivityBar: View {
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
+    // 从 Button label 拆出：Swift 6.4 对整条修饰链类型检查超时。
+    private var runningCountText: some View {
+        Text(activeCount, format: .number)
+            .font(.system(size: 13, weight: .semibold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(AmberTheme.foreground)
+            .minimumScaleFactor(0.6)
+            .lineLimit(1)
+    }
+
+    private var runningCountLabel: some View {
+        runningCountText
+            .frame(width: 32, height: 32)
+            .modifier(ChatSubAgentActivityGlassModifier(reduceTransparency: reduceTransparency))
+            .frame(width: 40, height: 44)
+            .contentShape(Rectangle())
+    }
+
     private var runningCountBadge: some View {
         Button {
             setExpanded(!isExpanded)
         } label: {
-            Text(activeCount, format: .number)
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(AmberTheme.foreground)
-                .minimumScaleFactor(0.6)
-                .lineLimit(1)
-                .frame(width: 32, height: 32)
-                .modifier(ChatSubAgentActivityGlassModifier(reduceTransparency: reduceTransparency))
-                .frame(width: 40, height: 44)
-                .contentShape(Rectangle())
+            runningCountLabel
         }
         .buttonStyle(.plain)
         .disabled(!canExpand)

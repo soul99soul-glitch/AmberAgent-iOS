@@ -433,12 +433,19 @@ final class IOSLocalToolExecutor {
                         capability: capability
                     ),
                     context: webMountContext,
-                    allowUnlistedHosts: webMountAllowsUnlistedHosts(
+                    allowUnlistedHosts: webMountUnlistedPublicHostScope(
                         request: request,
                         capability: capability
                     ),
                     visualRead: visualRead
                 )
+                // 日常自动下，未列名公网页面上的交互动作转为逐次审批，而不是直接拒绝。
+                if !request.isUserInitiated,
+                   Self.webMountUnlistedHostDenied(output),
+                   !webMountAllowsUnlistedHosts(request: request, capability: capability),
+                   globalAutoApproveEnabled(for: request) {
+                    return .needsUserAction("在未登记的公开网站上点击、输入或提交需要你确认。")
+                }
                 // A batch may already have dispatched earlier steps. Return its
                 // partial result so consequence approval cannot replay it.
                 // Human handoff still uses its completion card without replay.
@@ -681,7 +688,8 @@ final class IOSLocalToolExecutor {
         }
         // 统一 4 档分层 × 3 档模式：完全托管向下兼容 L1 + L2，单项旧策略 askEveryTime 不再覆盖完全托管。
         let isWrite = IOSWorkspaceToolCatalog.writeToolNames.contains(request.toolName)
-        let tier: IOSToolRiskTier = isWrite ? .l2HighRiskExternal : .l1RoutineLocalWrite
+        // 读取归 L0；可逆编辑归 L1；删除仍归 L2（见 IOSCapabilityRegistry 显式分级表）。
+        let tier = IOSToolApprovalPolicyResolver.tier(forToolName: request.toolName)
         if request.isUserInitiated || IOSToolApprovalPolicyResolver.shouldAutoApprove(
             tier: tier,
             capabilityPolicy: policy,
@@ -1015,6 +1023,15 @@ final class IOSLocalToolExecutor {
         return reason
     }
 
+    private static func webMountUnlistedHostDenied(_ output: String) -> Bool {
+        guard let data = output.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        let code = object["error_code"] as? String
+        return code == "high_risk_auto_approve_required" || code == "host_not_allowed"
+    }
+
     private static func webMountHumanActionReason(_ output: String) -> String? {
         guard let data = output.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1145,12 +1162,30 @@ final class IOSLocalToolExecutor {
         request.executionPolicy?.highRiskAutoApproveEnabled ?? Self.isHighRiskAutoApproveEnabled
     }
 
+    /// 完全托管（高风险自动批准）：WebMount 全部动作自动批准并可访问任意公网站点。
     private func webMountAllowsUnlistedHosts(
         request: IOSLocalToolExecutionRequest,
         capability: IOSPlatformCapability
     ) -> Bool {
         let policy = request.executionPolicy?.policy(for: capability) ?? permissionStore.policy(for: capability)
         return policy == .autoApproveHighRisk || highRiskAutoApproveEnabled(for: request)
+    }
+
+    /// 未列名公网站点的 URL 范围；与动作自动批准解耦（见 `IOSWebMountURLPolicy.allowsUnlistedPublicHost`）。
+    private func webMountUnlistedPublicHostScope(
+        request: IOSLocalToolExecutionRequest,
+        capability: IOSPlatformCapability
+    ) -> Bool {
+        if webMountAllowsUnlistedHosts(request: request, capability: capability) { return true }
+        let mode = IOSExecutionApprovalMode.resolved(
+            globalAutoApprove: globalAutoApproveEnabled(for: request),
+            highRiskAutoApprove: highRiskAutoApproveEnabled(for: request)
+        )
+        return IOSWebMountURLPolicy.allowsUnlistedPublicHost(
+            toolName: request.toolName,
+            mode: mode,
+            isUserApproved: request.isUserInitiated
+        )
     }
 
     private static func sha256(_ value: String) -> String {

@@ -587,8 +587,8 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                         return try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: tapBudget)
                     },
                     candidateLimit: {
-                        // Jev reserves three options (handback/needs_screenshot/wait) within its 64 cap.
-                        max(1, min(64, IOSSharedSettingsStore.loadPersistedJevSettings().policy.maxCandidates) - 3)
+                        // Jev reserves three options (handback/needs_screenshot/wait) within its cap.
+                        max(1, IOSJevPhoneControlService.candidateCap(IOSSharedSettingsStore.loadPersistedJevSettings()) - 3)
                     }
                 ))
                 let priorRecipes = PhoneRecipeStore.candidates(bundleID: request.bundleID, goal: request.goal)

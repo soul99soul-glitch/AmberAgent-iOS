@@ -767,22 +767,10 @@ final class IOSRecipeApprovalCheckpointTests: IOSRecipeIntegrationTestCase {
             runtime: runtime, toolCall: call, snapshot: snapshot, bridge: bridge,
             runId: runId
         )
-        // 现行 catalog 把 workspace_file_read 归 sideEffect——先过审批卡，
-        // 批准后读取必然缺失的文件。
-        guard case .waitingForApproval(.recipe(let request)) = result else {
-            return XCTFail("expected step approval, got \(result)")
-        }
-        let resolution = await resolveRecipeApproval(
-            runtime: runtime,
-            ledger: ledger,
-            request: request,
-            decision: .approve,
-            toolCall: call,
-            runId: runId,
-            toolExposureBridge: bridge
-        )
-        guard case .resumed(let messages) = resolution else {
-            return XCTFail("expected failed recipe result after approved read, got \(resolution)")
+        // workspace_file_read 是设备内纯只读（L0，共识 Q1），不再先弹审批卡；
+        // 直接读取必然缺失的文件。
+        guard case .completed(let messages) = result else {
+            return XCTFail("expected direct failed recipe result for L0 read, got \(result)")
         }
         let output = try XCTUnwrap(toolOutputText(in: messages, toolCallId: call.toolCallId))
         let parsed = try XCTUnwrap(parse(output))

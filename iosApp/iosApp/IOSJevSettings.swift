@@ -311,6 +311,43 @@ struct IOSJevProvider: Equatable, Sendable {
 struct IOSJevPolicy: Codable, Equatable, Sendable {
     /// A resized phone JPEG fits here without raising the text-only request budget.
     static let maxImageRequestBytes = 2 * 1_024 * 1_024
+
+    /// Gemini Decisions API 的放宽上限（Harness 去护栏共识）。其他方言保持旧窄上限。
+    enum GeminiDecisionsLimits {
+        static let maxQuestions = 128
+        static let maxCandidates = 255
+        static let maxStateBytes = 512 * 1_024
+        static let maxRequestBytes = 1 * 1_024 * 1_024
+        static let maxImageRequestBytes = 8 * 1_024 * 1_024
+    }
+
+    static func maxImageRequestBytes(for style: IOSJevAPIStyle) -> Int {
+        style == .geminiDecisions ? GeminiDecisionsLimits.maxImageRequestBytes : maxImageRequestBytes
+    }
+
+    /// 按方言给出生效上限：只放宽仍等于默认值的字段，手工改过的值原样保留。
+    func resolved(for style: IOSJevAPIStyle) -> IOSJevPolicy {
+        guard style == .geminiDecisions else { return self }
+        let defaults = IOSJevPolicy()
+        var policy = self
+        if policy.maxQuestions == defaults.maxQuestions { policy.maxQuestions = GeminiDecisionsLimits.maxQuestions }
+        if policy.maxCandidates == defaults.maxCandidates { policy.maxCandidates = GeminiDecisionsLimits.maxCandidates }
+        if policy.maxStateBytes == defaults.maxStateBytes { policy.maxStateBytes = GeminiDecisionsLimits.maxStateBytes }
+        if policy.maxRequestBytes == defaults.maxRequestBytes { policy.maxRequestBytes = GeminiDecisionsLimits.maxRequestBytes }
+        return policy
+    }
+
+    /// `resolved(for:)` 的逆：把方言放宽值还原成默认值，避免放宽值被写回持久化。
+    func unresolved(for style: IOSJevAPIStyle) -> IOSJevPolicy {
+        guard style == .geminiDecisions else { return self }
+        let defaults = IOSJevPolicy()
+        var policy = self
+        if policy.maxQuestions == GeminiDecisionsLimits.maxQuestions { policy.maxQuestions = defaults.maxQuestions }
+        if policy.maxCandidates == GeminiDecisionsLimits.maxCandidates { policy.maxCandidates = defaults.maxCandidates }
+        if policy.maxStateBytes == GeminiDecisionsLimits.maxStateBytes { policy.maxStateBytes = defaults.maxStateBytes }
+        if policy.maxRequestBytes == GeminiDecisionsLimits.maxRequestBytes { policy.maxRequestBytes = defaults.maxRequestBytes }
+        return policy
+    }
     /// 当前策略版本；存量低于该值的策略整体回默认（阈值无 UI 可编辑，重设无损）。
     static let currentPolicyVersion = 3
     /// 手机目标循环阈值的独立迁移版本（见 init(from:)）。
@@ -514,7 +551,12 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
     var providerModelStyle: IOSJevAPIStyle?
     var modes: [IOSJevUseCase: IOSJevMode] = [:]
     var dataScopes: [IOSJevUseCase: Set<IOSJevDataScope>] = [:]
-    var policy: IOSJevPolicy = IOSJevPolicy()
+    /// 持久化的策略（方言无关）。读 `policy` 得到当前方言的生效上限。
+    private var storedPolicy: IOSJevPolicy = IOSJevPolicy()
+    var policy: IOSJevPolicy {
+        get { storedPolicy.resolved(for: apiStyle) }
+        set { storedPolicy = newValue.unresolved(for: apiStyle) }
+    }
 
     static var productionEndpoint: URL { IOSJevProvider.typesafe.endpoint }
     static var recommendedModelVersion: String { IOSJevProvider.typesafe.defaultModel }
@@ -572,12 +614,12 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
             guard let useCase = IOSJevUseCase(rawValue: key) else { return nil }
             return (useCase, Set(values.compactMap(IOSJevDataScope.init(rawValue:))))
         })
-        policy = try container.decodeIfPresent(IOSJevPolicy.self, forKey: .policy) ?? IOSJevPolicy()
+        storedPolicy = try container.decodeIfPresent(IOSJevPolicy.self, forKey: .policy) ?? IOSJevPolicy()
         // 策略版本迁移：低于 currentPolicyVersion 的存量策略整体回默认。
         // v1→v2 主要变化是预算量级（6→2000/轮，1000→100000/日）；阈值无 UI
         // 可编辑，重置只丢手工改过的值。
-        if policy.policyVersion < IOSJevPolicy.currentPolicyVersion {
-            policy = IOSJevPolicy()
+        if storedPolicy.policyVersion < IOSJevPolicy.currentPolicyVersion {
+            storedPolicy = IOSJevPolicy()
             for useCase in IOSJevUseCase.allCases where modes[useCase] == .active {
                 modes[useCase] = .shadow
             }
@@ -601,7 +643,7 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
             Dictionary(uniqueKeysWithValues: dataScopes.map { ($0.key.rawValue, $0.value.map(\.rawValue).sorted()) }),
             forKey: .dataScopes
         )
-        try container.encode(policy, forKey: .policy)
+        try container.encode(storedPolicy, forKey: .policy)
     }
 
     private enum CodingKeys: String, CodingKey {

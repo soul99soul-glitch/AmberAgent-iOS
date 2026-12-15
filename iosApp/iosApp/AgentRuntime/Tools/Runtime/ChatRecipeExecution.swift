@@ -978,7 +978,8 @@ final class ChatRecipeExecution {
             return .proceed
         }
         let isWrite = IOSWorkspaceToolCatalog.writeToolNames.contains(toolName)
-        let tier: IOSToolRiskTier = isWrite ? .l2HighRiskExternal : .l1RoutineLocalWrite
+        // 读取归 L0；可逆编辑归 L1；删除仍归 L2（见 IOSCapabilityRegistry 显式分级表）。
+        let tier = IOSToolApprovalPolicyResolver.tier(forToolName: toolName)
         if IOSToolApprovalPolicyResolver.shouldAutoApprove(
             tier: tier,
             capabilityPolicy: policy,

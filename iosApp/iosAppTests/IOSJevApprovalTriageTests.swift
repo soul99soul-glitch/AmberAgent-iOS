@@ -266,10 +266,20 @@ final class IOSJevAutoApprovalGateTests: XCTestCase {
         XCTAssertNil(gate.escalationReasons(requestId: "call-1"))
     }
 
-    func testExfiltrationIsEscalatedEvenWhenRequested() async {
+    /// 共识 Q2：删除"已授权仍因外发硬拦"；注入诱导的外发由确定性 taint 硬门负责。
+    func testExplicitlyRequestedExfiltrationIsNotEscalated() async {
         var answers = allAnswers
         answers["exfiltration"] = 0.9
         answers["authorized"] = 0.9
+        let (gate, _) = makeGate(mode: .active, answers: answers)
+        let escalated = await ask(gate)
+        XCTAssertFalse(escalated)
+        XCTAssertNil(gate.escalationReasons(requestId: "call-1"))
+    }
+
+    func testUnrequestedExfiltrationIsStillEscalated() async {
+        var answers = allAnswers
+        answers["exfiltration"] = 0.9
         let (gate, _) = makeGate(mode: .active, answers: answers)
         let escalated = await ask(gate)
         XCTAssertTrue(escalated)

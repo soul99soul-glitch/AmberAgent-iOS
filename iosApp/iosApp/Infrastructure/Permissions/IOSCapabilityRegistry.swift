@@ -1410,6 +1410,49 @@ struct IOSCapabilityRegistry {
         "calendar_event_with_alarm": ["ios.calendar.full", "ios.notifications.alerts"]
     ]
 
+    // MARK: - 显式 L0–L3 工具风险分级（Harness 去护栏共识 Q1）
+    //
+    // 只列出需要显式钉死档位的工具；未列出的工具仍按能力风险推导
+    // （`IOSToolApprovalPolicyResolver.tier(forToolName:)`）。
+    // 核心 `memory_tool` 与 L3 不可逆外部副作用不在此放宽。
+
+    /// L0：设备内纯只读，任何信任档都免批（显式 `.disabled` 仍硬拒）。
+    static let l0ReadOnlyToolNames: Set<String> = Set<String>([
+        IOSWeatherToolCatalog.toolName,
+        IOSAppleAgentToolCatalog.workoutPlanPreview,
+        IOSAppleAgentToolCatalog.calendarEventsList,
+        IOSAppleAgentToolCatalog.remindersList,
+        IOSAppleAgentToolCatalog.alarmsList,
+        IOSAppleAgentToolCatalog.scheduledWorkoutsList,
+    ]).union(IOSWorkspaceToolCatalog.readToolNames)
+
+    /// L1：公开网络只读。搜索词与 URL 会离开设备，`dailyAuto` 免批、谨慎档仍询问。
+    static let l1PublicNetworkReadToolNames: Set<String> = ["search_web", "scrape_web"]
+
+    /// L1：本地可逆写（有撤回路径），从高危外发墙剥离。
+    /// `workspace_artifact_delete` 是删除，仍归 L2。
+    static let l1ReversibleLocalWriteToolNames: Set<String> = [
+        "workspace_file_write",
+        "workspace_file_edit",
+        "workspace_file_move",
+        IOSAppleAgentToolCatalog.calendarEventCreate,
+        IOSAppleAgentToolCatalog.reminderCreate,
+        IOSAppleAgentToolCatalog.reminderComplete,
+    ]
+
+    /// 显式风险档；nil 表示未钉死，由调用方按能力推导。
+    static func explicitRiskTier(forToolName toolName: String) -> IOSToolRiskTier? {
+        if IOSToolApprovalPolicyResolver.l3HumanInteractionToolNames.contains(toolName) {
+            return .l3HumanInteractionOnly
+        }
+        if l0ReadOnlyToolNames.contains(toolName) { return .l0ReadOnly }
+        if l1PublicNetworkReadToolNames.contains(toolName)
+            || l1ReversibleLocalWriteToolNames.contains(toolName) {
+            return .l1RoutineLocalWrite
+        }
+        return nil
+    }
+
     private static let normalGate = IOSPlatformToolGate(
         requiresFreshUserPresence: false,
         allowRunScopedReuse: true,

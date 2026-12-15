@@ -587,6 +587,14 @@ final class ChatToolRuntime {
         // SSH profile 写：高风险自动批准 = 直接放行（不送 Jev）；未开启 = 直接弹卡
         // （也不送 Jev，避免白白花一次外部复核）。只看开关，不看该能力自身的 policy。
         if IOSSecretArgumentRedaction.carriesCredential(toolCall.toolName) { return false }
+        // 确定性 taint 外发硬门：不依赖 Jev 开关，也不调用任何模型。
+        if IOSTaintEgressGate.requiresHumanApproval, hasAutoApprovalPolicy(for: toolCall) {
+            autoApprovalGate.recordEscalation(
+                [IOSTaintEgressGate.reasonLabel],
+                requestId: ChatToolCallParsing.requestId(for: toolCall)
+            )
+            return true
+        }
         guard sharedSettings.jevSettings.effectiveMode(for: .autoApprovalGate) != .off,
               hasAutoApprovalPolicy(for: toolCall) else { return false }
         let name = toolCall.toolName
