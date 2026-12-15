@@ -18,6 +18,8 @@ enum IOSToolOutputLimits {
         case richContent
     }
 
+    /// 默认上下文窗口 token 估算值（与 `ChatContextSnapshot.defaultContextWindowTokens` 保持一致，供 iOS/macOS 共享编译）。
+    static let defaultContextWindowTokens = 200_000
     /// 常规工具输出默认下限（64K 字符，取代旧 12K 硬顶）。
     static let maxOutputChars = 64_000
     /// 常规工具动态预算区间：64K–80K。
@@ -68,7 +70,7 @@ enum IOSToolOutputLimits {
         usedContextTokens: Int = 0
     ) -> Int {
         let window = (contextWindowTokens.flatMap { $0 > 0 ? $0 : nil })
-            ?? Int(ChatContextSnapshot.defaultContextWindowTokens)
+            ?? Self.defaultContextWindowTokens
         let remainingTokens = max(window - max(usedContextTokens, 0), 32_000)
 
         switch category(forToolName: toolName) {
