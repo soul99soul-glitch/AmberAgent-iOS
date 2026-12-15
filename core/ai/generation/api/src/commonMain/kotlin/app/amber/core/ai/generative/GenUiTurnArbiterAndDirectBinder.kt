@@ -30,11 +30,19 @@ data class GenUiTurnOwnerKey(
 
 @Serializable
 enum class GenUiSurfaceSourceKind(val priority: Int) {
-    LIVE_WIDGET(1),
-    NATIVE_UI(2),
-    TOOL_DIRECT_BINDING(3),
+    TOOL_DIRECT_BINDING(1),
+    LIVE_WIDGET(2),
+    NATIVE_UI(3),
     REQUIRED_DELIVERY(4),
 }
+
+@Serializable
+data class GenUiStagedFallback(
+    val sourceId: String,
+    val surfaceId: String,
+    val surfaceJson: String,
+    val revision: Int = 1,
+)
 
 @Serializable
 enum class GenUiTurnLockPhase {
@@ -53,6 +61,7 @@ data class GenUiTurnCheckpoint(
     val surfaceId: String? = null,
     val revision: Int = 0,
     val repairCount: Int = 0,
+    val stagedFallback: GenUiStagedFallback? = null,
 ) {
     fun toJsonString(): String = GenUiNativeContract.json.encodeToString(this)
 
@@ -75,11 +84,13 @@ data class GenUiArbitrationDecision(
 )
 
 /**
- * Single-turn surface arbiter (blueprint §4.1 "一轮一把锁"):
+ * Single-turn surface arbiter (Q5 delayed-fallback revision):
  * - Serializes `IDLE → RESERVED → SHOWN → SEALED`.
- * - Priority: REQUIRED_DELIVERY > TOOL_DIRECT_BINDING > NATIVE_UI > LIVE_WIDGET.
- * - When a render tool (`render_native_ui`) arrives in the same batch as business tools,
- *   the render candidate is held until business tools finish adjudication.
+ * - Priority: REQUIRED_DELIVERY > NATIVE_UI > LIVE_WIDGET > TOOL_DIRECT_BINDING.
+ * - Static `TOOL_DIRECT_BINDING` templates are staged as a delayed fallback instead of
+ *   immediately calling `markShown`, so model-authored `NATIVE_UI` / `LIVE_WIDGET` cards
+ *   can win the turn without being preempted. If the turn finishes idle with no model-authored
+ *   surface, `commitStagedFallbackIfIdle()` commits the staged template as fallback.
  * - Once SHOWN, only the winning source may update; late arrivals receive `alreadyHandled = true`.
  * - Invalid pre-display reservations release the lock; post-display failures degrade in place without switching surface.
  */
@@ -93,6 +104,7 @@ class GenUiTurnArbiter(
     private var surfaceId: String? = initialCheckpoint?.surfaceId
     private var revision: Int = initialCheckpoint?.revision ?: 0
     private var repairCount: Int = initialCheckpoint?.repairCount ?: 0
+    private var stagedFallback: GenUiStagedFallback? = initialCheckpoint?.stagedFallback
     private var pendingBusinessToolCount: Int = 0
     private var degradedInPlace: Boolean = false
 
@@ -104,6 +116,7 @@ class GenUiTurnArbiter(
         surfaceId = surfaceId,
         revision = revision,
         repairCount = repairCount,
+        stagedFallback = stagedFallback,
     )
 
     fun beginToolBatch(businessToolCount: Int) {
@@ -123,9 +136,94 @@ class GenUiTurnArbiter(
     }
 
     /**
+     * Stages a static `TOOL_DIRECT_BINDING` surface as a delayed fallback without locking the turn
+     * as `SHOWN`. Model-authored `NATIVE_UI` / `LIVE_WIDGET` calls later in the same turn can still
+     * win and supersede this fallback; otherwise `commitStagedFallbackIfIdle()` publishes it on turn end.
+     */
+    fun stageDirectBindingFallback(
+        sourceId: String,
+        candidateSurfaceId: String,
+        surfaceJson: String,
+        revision: Int = 1,
+    ): GenUiArbitrationDecision {
+        if (phase == GenUiTurnLockPhase.SEALED || phase == GenUiTurnLockPhase.SHOWN) {
+            return GenUiArbitrationDecision(
+                granted = false,
+                alreadyHandled = true,
+                reason = if (phase == GenUiTurnLockPhase.SEALED) "turn_already_sealed" else "turn_already_shown_by_winner",
+                phase = phase,
+                winnerKind = winnerKind,
+                surfaceId = surfaceId,
+            )
+        }
+        if (phase == GenUiTurnLockPhase.RESERVED &&
+            (winnerKind?.priority ?: 0) > GenUiSurfaceSourceKind.TOOL_DIRECT_BINDING.priority
+        ) {
+            return GenUiArbitrationDecision(
+                granted = false,
+                alreadyHandled = true,
+                reason = "lower_priority_than_reserved",
+                phase = phase,
+                winnerKind = winnerKind,
+                surfaceId = surfaceId,
+            )
+        }
+        if (stagedFallback == null || stagedFallback?.sourceId == sourceId) {
+            stagedFallback = GenUiStagedFallback(
+                sourceId = sourceId,
+                surfaceId = candidateSurfaceId,
+                surfaceJson = surfaceJson,
+                revision = revision,
+            )
+            return GenUiArbitrationDecision(
+                granted = true,
+                held = true,
+                alreadyHandled = false,
+                reason = "staged_delayed_fallback",
+                phase = phase,
+                winnerKind = winnerKind,
+                surfaceId = candidateSurfaceId,
+            )
+        }
+        return GenUiArbitrationDecision(
+            granted = false,
+            alreadyHandled = true,
+            reason = "fallback_already_staged",
+            phase = phase,
+            winnerKind = winnerKind,
+            surfaceId = stagedFallback?.surfaceId,
+        )
+    }
+
+    fun hasStagedFallback(): Boolean = stagedFallback != null
+
+    /**
+     * Commits the staged `TOOL_DIRECT_BINDING` fallback at turn completion if and only if
+     * no higher-priority surface (`REQUIRED_DELIVERY` / `NATIVE_UI` / `LIVE_WIDGET`) won the turn.
+     */
+    fun commitStagedFallbackIfIdle(): GenUiStagedFallback? {
+        val pending = stagedFallback ?: return null
+        stagedFallback = null
+        guardIdleForFallback() ?: return null
+        phase = GenUiTurnLockPhase.SEALED
+        winnerKind = GenUiSurfaceSourceKind.TOOL_DIRECT_BINDING
+        winnerSourceId = pending.sourceId
+        surfaceId = pending.surfaceId
+        revision = pending.revision
+        return pending
+    }
+
+    private fun guardIdleForFallback(): Unit? =
+        if (phase == GenUiTurnLockPhase.IDLE) Unit else null
+
+    fun discardStagedFallback() {
+        stagedFallback = null
+    }
+
+    /**
      * Request reservation for a surface candidate.
-     * If `kind == NATIVE_UI` or `LIVE_WIDGET` while business tools in the same batch are still unsettled,
-     * returns `held = true` so the caller waits for business tool adjudication before executing.
+     * `NATIVE_UI` and `LIVE_WIDGET` outrank `TOOL_DIRECT_BINDING` and are never blocked by
+     * staged direct-binding fallbacks or pending business tools.
      */
     fun reserve(
         kind: GenUiSurfaceSourceKind,
@@ -148,19 +246,6 @@ class GenUiTurnArbiter(
                 granted = isSameOwner,
                 alreadyHandled = !isSameOwner,
                 reason = if (isSameOwner) "same_winner_update" else "turn_already_shown_by_winner",
-                phase = phase,
-                winnerKind = winnerKind,
-                surfaceId = surfaceId,
-            )
-        }
-        if ((kind == GenUiSurfaceSourceKind.NATIVE_UI || kind == GenUiSurfaceSourceKind.LIVE_WIDGET) &&
-            pendingBusinessToolCount > 0
-        ) {
-            return GenUiArbitrationDecision(
-                granted = false,
-                held = true,
-                alreadyHandled = false,
-                reason = "held_pending_business_tool_adjudication",
                 phase = phase,
                 winnerKind = winnerKind,
                 surfaceId = surfaceId,
@@ -215,6 +300,9 @@ class GenUiTurnArbiter(
         winnerSourceId = sourceId
         surfaceId = shownSurfaceId
         revision = shownRevision
+        if (kind != GenUiSurfaceSourceKind.TOOL_DIRECT_BINDING) {
+            stagedFallback = null
+        }
         return GenUiArbitrationDecision(
             granted = true,
             reason = "shown",

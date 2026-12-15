@@ -37,6 +37,9 @@ final class IOSOrchestrationControlCommands {
     private let waitTimeoutMinMs: Int64
     private let waitTimeoutMaxMs: Int64
     private let waitTimeoutDefaultMs: Int64
+    var activeHandedOffJobsProvider: (@MainActor (String) -> [IOSThreadOrchestrationToolService.HandedOffBackgroundJob])?
+    var resolveHandedOffJob: (@MainActor (String, String) -> IOSThreadOrchestrationToolService.HandedOffBackgroundJob?)?
+    var unregisterHandedOffJob: (@MainActor (String) -> Void)?
 
     init(
         conversationStoreProvider: @escaping () -> IOSConversationStore?,
@@ -108,11 +111,31 @@ final class IOSOrchestrationControlCommands {
                 "run_status": runsByConversation[edge.childThreadId] ?? "none",
             ])
         }
+        let handedOffJobs = activeHandedOffJobsProvider?(parentHex) ?? []
+        var backgroundJobItems: [[String: Any]] = []
+        for job in handedOffJobs {
+            if let pathPrefix, !job.jobPath.hasPrefix(pathPrefix) { continue }
+            let entry: [String: Any] = [
+                "kind": "handed_off_background",
+                "run_id": job.runId,
+                "child_thread_id": job.runId,
+                "conversation_id": job.conversationHex,
+                "agent_path": job.jobPath,
+                "objective": job.objective,
+                "latest_stage": job.latestStage,
+                "status": IOSThreadOrchestrationToolService.EdgeStatus.open,
+                "run_status": "running",
+                "is_durable_response": job.isDurableResponse,
+            ]
+            items.append(entry)
+            backgroundJobItems.append(entry)
+        }
         let capacity = capacitySnapshot()
         return IOSWorkspaceStore.json([
             "ok": true,
             "tool": "list_agents",
             "threads": items,
+            "background_jobs": backgroundJobItems,
             "count": items.count,
             "model_pool": modelPoolSnapshot(),
             "max_concurrent_runs": capacity.maxConcurrentRuns,
@@ -189,6 +212,22 @@ final class IOSOrchestrationControlCommands {
         }
         let parentHex = parentConversationId.toHexDashString()
 
+        // R3 Phase 2: Allow stopping a foreground run handed off to background via the same registry.
+        if let handedOff = resolveHandedOffJob?(target, parentHex) {
+            let cancelled = backgroundCoordinator.cancelJob(runId: handedOff.runId)
+            unregisterHandedOffJob?(handedOff.runId)
+            return IOSWorkspaceStore.json([
+                "ok": true,
+                "tool": "interrupt_agent",
+                "target": target,
+                "kind": "handed_off_background",
+                "run_id": handedOff.runId,
+                "child_thread_id": handedOff.runId,
+                "previous_status": cancelled ? "running" : "idle",
+                "thread_status": IOSThreadOrchestrationToolService.EdgeStatus.closed,
+            ])
+        }
+
         // 按 childThreadId 或 agentPath 解析；必须是 run 锚定会话的 descendant。
         let dao = threadEdgeDaoProvider()
         let targetEdge: IOSOrchestrationPersistence.ThreadEdgeSnapshot?
@@ -257,6 +296,50 @@ final class IOSOrchestrationControlCommands {
                 code: IOSThreadOrchestrationToolService.ErrorCode.missingContext,
                 reason: "当前会话不可用，无法确定发送方线程。"
             )
+        }
+        // R3 Phase 2: Steer a handed-off background run through the unified steer/mailbox path
+        // without creating a second steer queue.
+        if let handedOff = resolveHandedOffJob?(targetRaw, runConversationId.toHexDashString()) {
+            let steeredViaLiveQueue = backgroundCoordinator.steerActiveJob(
+                runId: handedOff.runId,
+                message: trimmedMessage
+            )
+            if !steeredViaLiveQueue {
+                let senderAgentPath = await IOSOrchestrationPersistence.agentPath(
+                    of: runConversationId.toHexDashString(),
+                    threadEdgeDao: threadEdgeDaoProvider()
+                )
+                let envelope = MailboxEnvelopeEntity(
+                    id: "msg-\(UUID().uuidString)",
+                    authorThreadId: senderAgentPath,
+                    recipientThreadId: handedOff.conversationHex,
+                    type: MailboxEnvelopeType.message.name,
+                    payload: trimmedMessage,
+                    triggerTurn: false,
+                    parentTurnId: handedOff.runId,
+                    createdAt: Int64(Date().timeIntervalSince1970 * 1000),
+                    deliveredAt: nil
+                )
+                do {
+                    try await IOSOrchestrationPersistence.enqueue(mailboxDao: mailboxDaoProvider(), envelope: envelope)
+                } catch {
+                    return IOSThreadOrchestrationToolService.errorJSON(
+                        toolName: "send_message",
+                        code: IOSThreadOrchestrationToolService.ErrorCode.startFailed,
+                        reason: "后台任务纠偏消息入队失败，请重试。"
+                    )
+                }
+                await activityCenter.signal(conversationIdHex: handedOff.conversationHex)
+            }
+            return IOSWorkspaceStore.json([
+                "ok": true,
+                "tool": "send_message",
+                "target": targetRaw,
+                "kind": "handed_off_background",
+                "run_id": handedOff.runId,
+                "recipient_thread_id": handedOff.conversationHex,
+                "status": steeredViaLiveQueue ? "steered" : "queued",
+            ])
         }
         let resolved = await resolveTarget(targetRaw, runConversationId: runConversationId)
         guard case .success(let target) = resolved else {

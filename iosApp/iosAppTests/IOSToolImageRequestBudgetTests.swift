@@ -13,17 +13,18 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
         let messages = (1...5).map { assistant([screenshotTool(id: "s\($0)")]) }
         let budgeted = IOSToolImageRequestBudget.apply(messages)
 
+        XCTAssertEqual(IOSToolImageRequestBudget.keepRecentToolResults, 3)
         XCTAssertEqual(budgeted.count, messages.count)
         for (index, message) in budgeted.enumerated() {
             let tool = try XCTUnwrap(message.parts.first as? UIMessagePart.Tool)
             XCTAssertEqual(tool.toolCallId, "s\(index + 1)")
             XCTAssertEqual((tool.output.first as? UIMessagePart.Text)?.text, #"{"screenshot_observation_id":"s\#(index + 1)"}"#)
-            if index < 4 {
+            if index < 2 {
                 XCTAssertFalse(tool.output.contains { $0 is UIMessagePart.Image })
                 XCTAssertEqual((tool.output.last as? UIMessagePart.Text)?.text,
                                IOSToolImageRequestBudget.placeholderText(step: index + 1))
             } else {
-                XCTAssertTrue(tool.output.last is UIMessagePart.Image, "latest one keeps its screenshot")
+                XCTAssertTrue(tool.output.last is UIMessagePart.Image, "latest 3 keep their screenshots")
                 XCTAssertTrue(message === messages[index], "unchanged messages are reused as-is")
             }
         }
@@ -31,9 +32,9 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
     }
 
     func testCountsToolResultsNotMessagesWhenOneAssistantHoldsManySteps() throws {
-        let message = assistant((1...4).map { screenshotTool(id: "s\($0)") })
+        let message = assistant((1...5).map { screenshotTool(id: "s\($0)") })
         let parts = IOSToolImageRequestBudget.apply([message])[0].parts.compactMap { $0 as? UIMessagePart.Tool }
-        XCTAssertEqual(parts.map { $0.output.contains { $0 is UIMessagePart.Image } }, [false, false, false, true])
+        XCTAssertEqual(parts.map { $0.output.contains { $0 is UIMessagePart.Image } }, [false, false, true, true, true])
     }
 
     func testLatestToolResultKeepsOnlyItsNewestFrame() throws {
@@ -62,11 +63,15 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
             metadata: nil
         )
         let step2 = screenshotTool(id: "p2")
-        let budgeted = IOSToolImageRequestBudget.apply([assistant([step1]), assistant([step2])])
+        let step3 = screenshotTool(id: "p3")
+        let step4 = screenshotTool(id: "p4")
+        let budgeted = IOSToolImageRequestBudget.apply([assistant([step1]), assistant([step2]), assistant([step3]), assistant([step4])])
         let omittedTool = try XCTUnwrap(budgeted[0].parts.first as? UIMessagePart.Tool)
         let summaryText = try XCTUnwrap((omittedTool.output.last as? UIMessagePart.Text)?.text)
         XCTAssertTrue(summaryText.contains("phone_observe(com.tencent.xin, completed)"))
         XCTAssertTrue(budgeted[1].parts.compactMap { $0 as? UIMessagePart.Tool }.first?.output.last is UIMessagePart.Image)
+        XCTAssertTrue(budgeted[2].parts.compactMap { $0 as? UIMessagePart.Tool }.first?.output.last is UIMessagePart.Image)
+        XCTAssertTrue(budgeted[3].parts.compactMap { $0 as? UIMessagePart.Tool }.first?.output.last is UIMessagePart.Image)
     }
 
     func testUserAttachedImagesAreNeverTouched() throws {
@@ -87,9 +92,10 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
             let view = IOSToolImageRequestBudget.apply(Array(canonical.prefix(count)))
             let texts = view.map(outputSignature)
             if let previous {
-                // Everything except the newest kept window is byte-identical to the last round
+                // Everything before the newest kept window (3 frames) is byte-identical to the last round
                 // (the window only moves forward; a dropped image stays dropped).
-                XCTAssertEqual(Array(texts.prefix(previous.count - 2)), Array(previous.prefix(previous.count - 2)))
+                let stablePrefix = max(0, previous.count - IOSToolImageRequestBudget.keepRecentToolResults)
+                XCTAssertEqual(Array(texts.prefix(stablePrefix)), Array(previous.prefix(stablePrefix)))
             }
             // Re-applying to an already budgeted view (background continuation) changes nothing.
             XCTAssertEqual(IOSToolImageRequestBudget.apply(view).map(outputSignature), texts)
@@ -104,7 +110,7 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
 
     func testPreparedRequestDropsOldScreenshotsThroughCoordinator() throws {
         let png = Self.syntheticScreenshotPNG()
-        let messages = (1...6).map { assistant([screenshotTool(id: "s\($0)", imageURL: "data:image/png;base64,\(png.base64EncodedString())")]) }
+        let messages = (1...8).map { assistant([screenshotTool(id: "s\($0)", imageURL: "data:image/png;base64,\(png.base64EncodedString())")]) }
         let before = IOSContextCompactionCoordinator.estimatedTokensForRequest(messages)
         let after = IOSContextCompactionCoordinator.estimatedTokensForRequest(IOSToolImageRequestBudget.apply(messages))
         XCTAssertLessThan(after, before / 2)
@@ -118,15 +124,17 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
             assistant([screenshotTool(id: "s2", missingBlob: true)]),
             assistant([screenshotTool(id: "s3")]),
             assistant([screenshotTool(id: "s4")]),
-            assistant([screenshotTool(id: "s5", missingBlob: true)]),
+            assistant([screenshotTool(id: "s5")]),
+            assistant([screenshotTool(id: "s6", missingBlob: true)]),
         ]
         let outputs = IOSToolImageRequestBudget.apply(messages).map(outputSignature)
         let missing = "T:" + IOSToolImageRequestBudget.missingBlobText
         XCTAssertTrue(outputs[0].hasSuffix("T:" + IOSToolImageRequestBudget.placeholderText(step: 1)))
         XCTAssertTrue(outputs[1].hasSuffix(missing))
-        XCTAssertTrue(outputs[2].hasSuffix("T:" + IOSToolImageRequestBudget.placeholderText(step: 3)))
-        XCTAssertTrue(outputs[3].hasSuffix("I:data:image/png;base64,iVBORw0KGgo="), "missing blobs do not take the single kept slot")
-        XCTAssertTrue(outputs[4].hasSuffix(missing), "a missing blob is never sent even when it is the latest")
+        XCTAssertTrue(outputs[2].hasSuffix("I:data:image/png;base64,iVBORw0KGgo="), "missing blobs do not shrink the 3-frame window")
+        XCTAssertTrue(outputs[3].hasSuffix("I:data:image/png;base64,iVBORw0KGgo="))
+        XCTAssertTrue(outputs[4].hasSuffix("I:data:image/png;base64,iVBORw0KGgo="))
+        XCTAssertTrue(outputs[5].hasSuffix(missing), "a missing blob is never sent even when it is the latest")
         XCTAssertFalse(outputs.joined().contains(Self.missingBlobURL))
 
         // Numbering is unchanged when the view is budgeted again (background continuation).

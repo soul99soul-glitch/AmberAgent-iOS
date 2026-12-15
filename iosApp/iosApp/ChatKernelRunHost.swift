@@ -889,6 +889,17 @@ final class ChatKernelRunHost {
         }
         guard didStart else { return false }
 
+        let objective = handoff.displayMessages.last(where: { $0.role == MessageRole.user })
+            .map(ChatRuntimeContextBuilder.realUserText) ?? ""
+        toolRuntime.orchestrationToolService?.registerHandedOffBackgroundJob(
+            runId: runId,
+            conversationId: handoff.conversationId,
+            objective: objective,
+            latestStage: "running",
+            startedAtMillis: handoff.startedAt,
+            isDurableResponse: false
+        )
+
         adapter?.detachForBackgroundHandoff()
         runTask?.cancel()
         runTask = nil
@@ -962,6 +973,18 @@ final class ChatKernelRunHost {
               durableResponseSession?.canDetach(handoff: backgroundHandoff) == true,
               canHandoffActiveTool,
               !hasPendingToolApproval else { return false }
+        if let handoff = backgroundHandoff {
+            let objective = handoff.displayMessages.last(where: { $0.role == MessageRole.user })
+                .map(ChatRuntimeContextBuilder.realUserText) ?? ""
+            toolRuntime.orchestrationToolService?.registerHandedOffBackgroundJob(
+                runId: runId,
+                conversationId: handoff.conversationId,
+                objective: objective,
+                latestStage: "running",
+                startedAtMillis: handoff.startedAt,
+                isDurableResponse: true
+            )
+        }
         durableResponseSession?.provider.cancelLocalStream()
         adapter?.detachForBackgroundHandoff()
         runTask?.cancel()

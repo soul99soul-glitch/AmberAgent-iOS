@@ -217,13 +217,11 @@ class GenUiWave3LiveTest {
         )
         assertTrue(disabledFence.all { it.surfaceJson == null })
 
-        // Turn arbiter priority: REQUIRED_DELIVERY > TOOL_DIRECT_BINDING > NATIVE_UI > LIVE_WIDGET
+        // Turn arbiter priority: REQUIRED_DELIVERY > NATIVE_UI > LIVE_WIDGET > TOOL_DIRECT_BINDING
         val arbiter = GenUiTurnArbiter(GenUiTurnOwnerKey("c1", "main", "u1"))
-        arbiter.beginToolBatch(businessToolCount = 1)
-        val heldLive = arbiter.reserve(GenUiSurfaceSourceKind.LIVE_WIDGET, "tc_live", "s_live")
-        assertTrue(heldLive.held)
-        assertFalse(heldLive.granted)
-        arbiter.markBusinessToolSettled()
+        val stagedFallback = arbiter.stageDirectBindingFallback("tc_cal", "s_cal", """{"v":2,"surfaceId":"s_cal"}""")
+        assertTrue(stagedFallback.granted)
+        assertTrue(stagedFallback.held)
 
         val liveReserved = arbiter.reserve(GenUiSurfaceSourceKind.LIVE_WIDGET, "tc_live", "s_live")
         assertTrue(liveReserved.granted)
@@ -231,6 +229,7 @@ class GenUiWave3LiveTest {
         val nativeWins = arbiter.markShown(GenUiSurfaceSourceKind.NATIVE_UI, "tc_native", "s_native")
         assertTrue(nativeWins.granted)
         assertEquals(GenUiSurfaceSourceKind.NATIVE_UI, nativeWins.winnerKind)
+        assertFalse(arbiter.hasStagedFallback())
         // Late LIVE_WIDGET sees alreadyHandled
         val lateLive = arbiter.reserve(GenUiSurfaceSourceKind.LIVE_WIDGET, "tc_live2", "s_live2")
         assertFalse(lateLive.granted)

@@ -65,7 +65,7 @@ final class IOSIntelligentUIRequestPolicyTests: XCTestCase {
             XCTAssertEqual(plan.params.tools.map(\.name), params.tools.map(\.name))
         }
         let plan = IOSGenerativeUiRequestPolicy.plan(setting: makeSetting(enableActions: false),
-            messages: [UIMessage.companion.user(prompt: "用智能 UI 展示时间线")], params: makeParams())
+            messages: [UIMessage.companion.user(prompt: "[ROUTE:diagram] 用智能 UI 展示时间线")], params: makeParams())
         XCTAssertTrue(plan.requirement.required)
         XCTAssertFalse(try XCTUnwrap(plan.uploadMessages.first?.toText()).contains(IOSIntelligentUIProtocol.capabilityPrompt))
     }
@@ -143,8 +143,10 @@ final class IOSIntelligentUIRequestPolicyTests: XCTestCase {
         let request = UIMessage.companion.user(prompt: "用智能 UI 帮我学习三省六部制，直接翻卡和做选择题")
         let plan = IOSGenerativeUiRequestPolicy.plan(setting: makeSetting(), messages: [request], params: makeParams())
         XCTAssertFalse(plan.requirement.required, "主题名称不能强制将原生学习卡补绘成 SVG。")
-        let diagram = UIMessage.companion.user(prompt: "画一个三省六部制流程图")
-        XCTAssertTrue(IOSGenerativeUiRequestPolicy.plan(setting: makeSetting(), messages: [diagram], params: makeParams()).requirement.required)
+        let proseDiagram = UIMessage.companion.user(prompt: "画一个三省六部制流程图")
+        XCTAssertFalse(IOSGenerativeUiRequestPolicy.plan(setting: makeSetting(), messages: [proseDiagram], params: makeParams()).requirement.required)
+        let explicitDiagram = UIMessage.companion.user(prompt: "[ROUTE:diagram]\n画一个三省六部制流程图")
+        XCTAssertTrue(IOSGenerativeUiRequestPolicy.plan(setting: makeSetting(), messages: [explicitDiagram], params: makeParams()).requirement.required)
     }
 
     func testHistoryAndFencedExamplesDoNotRequestTaskUi() {

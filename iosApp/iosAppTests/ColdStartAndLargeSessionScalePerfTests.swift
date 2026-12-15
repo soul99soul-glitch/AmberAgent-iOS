@@ -120,8 +120,8 @@ final class ColdStartAndLargeSessionScalePerfTests: XCTestCase {
         let hydratedForUpload = IOSConversationBlobResolver.hydrateMessagesForUpload(budgeted)
         XCTAssertFalse(IOSConversationBlobResolver.containsBlobURL(in: hydratedForUpload))
         let hydratedURLs = Self.collectImageURLs(in: hydratedForUpload)
-        // 5 top-level images (indices 0, 10, 20, 30, 40) + 2 kept recent tool screenshots = 7 surviving images.
-        XCTAssertEqual(hydratedURLs.count, 7)
+        // 5 top-level images (indices 0, 10, 20, 30, 40) + 3 kept recent tool screenshots = 8 surviving images.
+        XCTAssertEqual(hydratedURLs.count, 5 + IOSToolImageRequestBudget.keepRecentToolResults)
         XCTAssertTrue(hydratedURLs.allSatisfy { $0.hasPrefix("data:image/png;base64,") })
 
         // 5) Missing blob degrades gracefully during upload hydration without crashing.

@@ -303,6 +303,16 @@ extension ChatViewModel {
                 annotations: user.annotations, createdAt: user.createdAt, finishedAt: user.finishedAt,
                 modelId: user.modelId, usage: user.usage, translation: user.translation)
         }
+        if !state.isOrchestratedChild,
+           let conversationID = state.conversationId?.toHexDashString(),
+           let jobsBlock = orchestrationToolService.activeBackgroundJobsPromptBlock(forConversationHex: conversationID),
+           let index = withContext.lastIndex(where: { $0.role == .user }) {
+            let user = withContext[index]
+            let jobsPart = UIMessagePart.Text(text: "\n\n\(jobsBlock)", metadata: nil)
+            withContext[index] = UIMessage(id: user.id, role: user.role, parts: user.parts + [jobsPart],
+                annotations: user.annotations, createdAt: user.createdAt, finishedAt: user.finishedAt,
+                modelId: user.modelId, usage: user.usage, translation: user.translation)
+        }
         return withContext
     }
 

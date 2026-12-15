@@ -34,6 +34,75 @@ final class IOSOrchestrationToolTests: IOSOrchestrationToolTestCase {
         XCTAssertEqual(child?.memoryMode, .polluted)
     }
 
+    func testHandedOffBackgroundJobUnifiedRegistryListSteerInterruptAndPrompt() async throws {
+        let base = makeTempDirectory("HandedOffRegistry")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = makeStore(directory: base)
+        await store.newConversation()
+        let parentId = try XCTUnwrap(store.currentConversation?.id)
+        let parentHex = parentId.toHexDashString()
+        let db = makeDatabase(directory: base)
+        let scheduler = FakeBackgroundScheduler()
+        let service = makeService(store: store, db: db, scheduler: scheduler, currentConversationId: { parentId })
+
+        // Register a foreground run handed off to background via handoffCurrentGenerationToBackground
+        let registered = service.registerHandedOffBackgroundJob(
+            runId: "run-bg-12345678",
+            conversationId: parentId,
+            objective: "整理本周竞品动态并输出对比报告",
+            latestStage: "searching: competitor updates"
+        )
+        XCTAssertEqual(registered.jobPath, "/root/bg_run-bg-1")
+
+        // 1. Dynamic `<active-background-jobs>` envelope reflects the handed-off run
+        let promptBlock = try XCTUnwrap(service.activeBackgroundJobsPromptBlock(forConversationHex: parentHex))
+        XCTAssertTrue(promptBlock.contains("<active-background-jobs>"))
+        XCTAssertTrue(promptBlock.contains("run-bg-12345678"))
+        XCTAssertTrue(promptBlock.contains("/root/bg_run-bg-1"))
+        XCTAssertTrue(promptBlock.contains("searching: competitor updates"))
+
+        // 2. list_agents surfaces the handed-off job alongside sub-agents
+        let listResult = parseJSON(await service.execute(
+            toolName: "list_agents",
+            arguments: "{}",
+            providerSetting: makeProviderSetting(),
+            params: makeParams(),
+            runId: "fg-turn-2",
+            conversationId: parentId
+        ))
+        XCTAssertEqual(listResult["ok"] as? Bool, true)
+        let bgJobs = try XCTUnwrap(listResult["background_jobs"] as? [[String: Any]])
+        XCTAssertEqual(bgJobs.count, 1)
+        XCTAssertEqual(bgJobs.first?["run_id"] as? String, "run-bg-12345678")
+
+        // 3. send_message steers the handed-off job via unified mailbox/steer path
+        let steerResult = parseJSON(await service.execute(
+            toolName: "send_message",
+            arguments: #"{"target":"/root/bg_run-bg-1","message":"只保留最近 7 天的动态"}"#,
+            providerSetting: makeProviderSetting(),
+            params: makeParams(),
+            runId: "fg-turn-2",
+            conversationId: parentId
+        ))
+        XCTAssertEqual(steerResult["ok"] as? Bool, true)
+        XCTAssertEqual(steerResult["kind"] as? String, "handed_off_background")
+        let pendingMail = try await db.mailboxDao().pendingForRecipient(recipientId: parentHex)
+        XCTAssertTrue(pendingMail.contains { $0.payload.contains("只保留最近 7 天的动态") })
+
+        // 4. interrupt_agent cancels and unregisters cleanly without leaking stale entries
+        let interruptResult = parseJSON(await service.execute(
+            toolName: "interrupt_agent",
+            arguments: #"{"target":"/root/bg_run-bg-1"}"#,
+            providerSetting: makeProviderSetting(),
+            params: makeParams(),
+            runId: "fg-turn-2",
+            conversationId: parentId
+        ))
+        XCTAssertEqual(interruptResult["ok"] as? Bool, true)
+        XCTAssertEqual(scheduler.cancelledRunIds, ["run-bg-12345678"])
+        XCTAssertNil(service.activeBackgroundJobsPromptBlock(forConversationHex: parentHex))
+    }
+
     // MARK: - spawn 全链路
 
     func testSpawnDoesNotSaveChildOrStartWhenEdgeWriteFails() async throws {

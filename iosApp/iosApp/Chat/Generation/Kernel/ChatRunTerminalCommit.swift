@@ -513,10 +513,12 @@ final class ChatRunTerminalCommit {
     }
 
     private func finalizeGenUI(_ messages: [UIMessage], run: Run, succeeded: Bool) -> [UIMessage] {
-        IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
+        let arbiter = toolRuntime.consumeGenUiTurnArbiter(for: run.runId, conversationId: run.conversationId)
+        return IOSGenUIWave2Runtime.finalizeAssistantGenUIFences(
             messages, baseline: run.displayBaseline, succeeded: succeeded,
             setting: toolRuntime.sharedSettings.snapshot.agentRuntime.generativeUi,
-            allowsNativeFence: run.allowsNativeFence
+            allowsNativeFence: run.allowsNativeFence,
+            arbiter: arbiter
         )
     }
 }

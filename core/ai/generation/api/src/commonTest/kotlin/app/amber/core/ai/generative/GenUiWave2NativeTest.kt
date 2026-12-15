@@ -403,30 +403,42 @@ class GenUiWave2NativeTest {
     }
 
     @Test
-    fun singleTurnArbiterPrioritizesDirectBindingOverConcurrentRenderTool() {
+    fun singleTurnArbiterStagesDirectBindingAsDelayedFallbackSoNativeUiCanWin() {
         val owner = GenUiTurnOwnerKey("conv-1", "branch-1", "user-1")
         val arbiter = GenUiTurnArbiter(owner)
 
-        // Same batch contains 1 business tool (calendar) + 1 render_native_ui
-        arbiter.beginToolBatch(businessToolCount = 1)
-        val held = arbiter.reserve(GenUiSurfaceSourceKind.NATIVE_UI, "call-render", "surf-render")
-        assertFalse(held.granted)
-        assertTrue(held.held)
+        // Business tool stages a static direct-binding fallback without locking SHOWN
+        val staged = arbiter.stageDirectBindingFallback(
+            sourceId = "call-cal",
+            candidateSurfaceId = "surf-cal",
+            surfaceJson = """{"v":2,"surfaceId":"surf-cal"}""",
+            revision = 1,
+        )
+        assertTrue(staged.granted)
+        assertTrue(staged.held)
+        assertEquals(GenUiTurnLockPhase.IDLE, staged.phase)
+        assertTrue(arbiter.hasStagedFallback())
 
-        // Calendar direct-binding settles and wins the turn
-        val calWin = arbiter.markShown(GenUiSurfaceSourceKind.TOOL_DIRECT_BINDING, "call-cal", "surf-cal", shownRevision = 1)
-        arbiter.markBusinessToolSettled()
-        assertTrue(calWin.granted)
-
-        // Now held render_native_ui retries -> gets alreadyHandled (at most 1 card per turn)
-        val renderRetry = arbiter.reserve(GenUiSurfaceSourceKind.NATIVE_UI, "call-render", "surf-render")
-        assertFalse(renderRetry.granted)
-        assertTrue(renderRetry.alreadyHandled)
+        // Model-authored render_native_ui in the same turn wins over staged static template
+        val nativeWin = arbiter.markShown(GenUiSurfaceSourceKind.NATIVE_UI, "call-render", "surf-render", shownRevision = 1)
+        assertTrue(nativeWin.granted)
+        assertEquals(GenUiSurfaceSourceKind.NATIVE_UI, nativeWin.winnerKind)
+        assertFalse(arbiter.hasStagedFallback())
+        assertNull(arbiter.commitStagedFallbackIfIdle())
 
         // Checkpoint round-trip preserves winner & phase
         val restored = GenUiTurnArbiter(owner, GenUiTurnCheckpoint.fromJsonString(arbiter.checkpoint().toJsonString()))
         val late = restored.reserve(GenUiSurfaceSourceKind.NATIVE_UI, "call-late", "surf-late")
         assertTrue(late.alreadyHandled)
+
+        // When no model-authored surface is produced, delayed fallback commits cleanly at turn end
+        val fallbackArbiter = GenUiTurnArbiter(owner)
+        fallbackArbiter.stageDirectBindingFallback("call-cal-2", "surf-cal-2", """{"v":2,"surfaceId":"surf-cal-2"}""", 1)
+        val committed = assertNotNull(fallbackArbiter.commitStagedFallbackIfIdle())
+        assertEquals("call-cal-2", committed.sourceId)
+        assertEquals("surf-cal-2", committed.surfaceId)
+        assertEquals(GenUiTurnLockPhase.SEALED, fallbackArbiter.checkpoint().phase)
+        assertEquals(GenUiSurfaceSourceKind.TOOL_DIRECT_BINDING, fallbackArbiter.checkpoint().winnerKind)
     }
 
     @Test

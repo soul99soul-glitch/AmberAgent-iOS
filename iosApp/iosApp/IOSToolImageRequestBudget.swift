@@ -22,9 +22,10 @@ import ImageIO
 /// Images attached by the user (or generated into message parts) are top-level message
 /// parts, not tool outputs, and are never changed.
 enum IOSToolImageRequestBudget {
-    /// Keep only the latest 1 low-res compressed frame in multi-step phone control & voice contexts;
-    /// convert older frames into compact text summaries.
-    static let keepRecentToolResults = 1
+    /// Keep the latest 3 tool-result screenshots in multi-step visual & phone contexts
+    /// (supporting before/after comparison plus the latest frame), while converting older
+    /// frames into compact text summaries. Context compaction still protects overall budget.
+    static let keepRecentToolResults = 3
     static let placeholderPrefix = "[较早的截图已省略"
     static var missingBlobMetadataKey: String { ConversationBlobsKt.MISSING_BLOB_METADATA_KEY }
     static let missingBlobText = "[截图文件缺失]"

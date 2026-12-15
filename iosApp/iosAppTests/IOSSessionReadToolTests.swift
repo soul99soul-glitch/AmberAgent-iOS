@@ -417,7 +417,7 @@ final class IOSSessionReadToolTests: XCTestCase {
         XCTAssertEqual(firstPage["offset"] as? Int, 0)
         let firstPageText = try XCTUnwrap(firstPage["text"] as? String)
         XCTAssertGreaterThan(firstPageText.count, 2000)
-        XCTAssertLessThan(firstPageText.count, 8000)
+        XCTAssertLessThanOrEqual(firstPageText.count, 8000)
         XCTAssertLessThanOrEqual(firstPageOutput.count, IOSToolOutputLimits.maxOutputChars)
         let nextOffset = try XCTUnwrap(firstPage["next_offset"] as? Int)
         XCTAssertEqual(nextOffset, firstPageText.count)

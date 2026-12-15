@@ -229,14 +229,25 @@ enum IOSGenUIWave2Runtime {
             return existingParts
         }
         if let arbiter {
-            let decision = arbiter.markShown(
-                kind: .toolDirectBinding,
+            // Q5 delayed fallback: stage static direct-binding without locking SHOWN so
+            // model-authored `render_native_ui` / `render_live_widget` / `genui` fences
+            // can win the turn; otherwise `finalizeAssistantGenUIFences` commits it at turn end.
+            _ = arbiter.stageDirectBindingFallback(
                 sourceId: toolCallID,
-                shownSurfaceId: surface.surfaceId,
-                shownRevision: Int32(surface.revision)
+                candidateSurfaceId: surface.surfaceId,
+                surfaceJson: surfaceJSON,
+                revision: Int32(surface.revision)
             )
-            guard decision.granted else { return existingParts }
+            return existingParts
         }
+        return mergingDirectBoundSurface(surfaceJSON, fallback: surface.fallback, into: existingParts)
+    }
+
+    private static func mergingDirectBoundSurface(
+        _ surfaceJSON: String,
+        fallback: String,
+        into existingParts: [UIMessagePart]
+    ) -> [UIMessagePart] {
         if let textIdx = existingParts.firstIndex(where: { $0 is UIMessagePart.Text }),
            let textPart = existingParts[textIdx] as? UIMessagePart.Text {
             var next = existingParts
@@ -247,14 +258,16 @@ enum IOSGenUIWave2Runtime {
             return next
         }
         let fallbackPart = IosToolOutputJsonBridge.shared.mergeTextMetadata(
-            part: UIMessagePart.Text(text: surface.fallback, metadata: nil),
+            part: UIMessagePart.Text(text: fallback, metadata: nil),
             updates: [GenUINativeSurface.metadataKey: surfaceJSON]
         )
         return existingParts + [fallbackPart]
     }
 
     /// Finalizes top-level `genui` fences in new assistant messages into ordered
-    /// `[beforeText, Text(fallback, metadata["amber.genui.surface"]), afterText]` (§2.4).
+    /// `[beforeText, Text(fallback, metadata["amber.genui.surface"]), afterText]` (§2.4),
+    /// and commits any staged `TOOL_DIRECT_BINDING` delayed fallback if the turn succeeded
+    /// without a model-authored surface.
     /// Always creates new `UIMessagePart.Text` and `UIMessage` instances (never mutates in place)
     /// so `ChatRowContentHashCache` detects the update cleanly.
     static func finalizeAssistantGenUIFences(
@@ -262,21 +275,20 @@ enum IOSGenUIWave2Runtime {
         baseline: [UIMessage],
         succeeded: Bool,
         setting: GenerativeUiSetting,
-        allowsNativeFence: Bool
+        allowsNativeFence: Bool,
+        arbiter: GenUiTurnArbiter? = nil
     ) -> [UIMessage] {
         let baselineIDs = Set(baseline.map { $0.id.toHexDashString() })
-        var allowSurface = succeeded && allowsNativeFence && setting.enabled && setting.enableSemanticGeneration
-        if allowSurface {
-            allowSurface = !messages.contains { message in
-                message.role == .assistant && !baselineIDs.contains(message.id.toHexDashString())
-                    && message.parts.contains { part in
-                        if let tool = part as? UIMessagePart.Tool { return toolSurfaceJSON(in: tool) != nil }
-                        if let text = part as? UIMessagePart.Text { return textSurfaceJSON(in: text) != nil }
-                        return false
-                    }
-            }
+        var hasExistingSurface = messages.contains { message in
+            message.role == .assistant && !baselineIDs.contains(message.id.toHexDashString())
+                && message.parts.contains { part in
+                    if let tool = part as? UIMessagePart.Tool { return toolSurfaceJSON(in: tool) != nil }
+                    if let text = part as? UIMessagePart.Text { return textSurfaceJSON(in: text) != nil }
+                    return false
+                }
         }
-        return messages.map { message in
+        var allowSurface = succeeded && allowsNativeFence && setting.enabled && setting.enableSemanticGeneration && !hasExistingSurface
+        var finalized = messages.map { message -> UIMessage in
             guard message.role == .assistant else { return message }
             let msgID = message.id.toHexDashString()
             guard !baselineIDs.contains(msgID) else { return message }
@@ -338,6 +350,13 @@ enum IOSGenUIWave2Runtime {
                             updates: [GenUINativeSurface.metadataKey: rawSurface]
                         )
                         nextParts.append(merged)
+                        _ = arbiter?.markShown(
+                            kind: .nativeUi,
+                            sourceId: "fence_\(msgID.prefix(8))_p\(partCounter)",
+                            shownSurfaceId: "fence_\(msgID.prefix(8))_p\(partCounter)",
+                            shownRevision: 1
+                        )
+                        hasExistingSurface = true
                         allowSurface = false
                     } else {
                         nextParts.append(basePart)
@@ -357,6 +376,52 @@ enum IOSGenUIWave2Runtime {
                 translation: message.translation
             )
         }
+
+        if !succeeded {
+            arbiter?.discardStagedFallback()
+            return finalized
+        }
+        if !hasExistingSurface,
+           setting.enabled,
+           setting.enableToolDirectBinding,
+           let staged = arbiter?.commitStagedFallbackIfIdle() {
+            let fallbackText = GenUINativeSurface.decodeValidated(from: staged.surfaceJson)?.fallback ?? ""
+            var committed = false
+            finalized = finalized.map { message in
+                guard !committed,
+                      message.role == .assistant,
+                      !baselineIDs.contains(message.id.toHexDashString()) else { return message }
+                var changed = false
+                let nextParts = message.parts.map { part -> UIMessagePart in
+                    guard !committed,
+                          let tool = part as? UIMessagePart.Tool,
+                          tool.toolCallId == staged.sourceId else { return part }
+                    committed = true
+                    changed = true
+                    let mergedOutput = mergingDirectBoundSurface(
+                        staged.surfaceJson,
+                        fallback: fallbackText,
+                        into: tool.output
+                    )
+                    return PromptTranscript.shared.doCopyTool(tool: tool, input: tool.input, output: mergedOutput)
+                }
+                guard changed else { return message }
+                return UIMessage(
+                    id: message.id,
+                    role: message.role,
+                    parts: nextParts,
+                    annotations: message.annotations,
+                    createdAt: message.createdAt,
+                    finishedAt: message.finishedAt,
+                    modelId: message.modelId,
+                    usage: message.usage,
+                    translation: message.translation
+                )
+            }
+        } else {
+            arbiter?.discardStagedFallback()
+        }
+        return finalized
     }
 
     private static func textWithoutSurface(_ part: UIMessagePart.Text) -> UIMessagePart.Text {

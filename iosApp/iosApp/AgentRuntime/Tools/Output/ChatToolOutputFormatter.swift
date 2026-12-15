@@ -296,27 +296,30 @@ enum ChatToolOutputFormatter {
     }
 
     /// 工具输出收口上限（对齐 exec 工具 `max_output_chars` 语义）：文本总量超
-    /// [maxChars] 时截断并追加可见标记。JSON 形态输出保形截断（保留所有键与
-    /// ok/status/exit_code 判定），普通文本保留头部、截断尾部。已带
-    /// `[tool output compacted]` 压缩标记的输出豁免，不二次截断。
+    /// [maxChars] 时截断并追加可见标记；提供 [spill] 时先将完整原始输出落盘至
+    /// 工作区临时产物并返回读取路径指针，不静默丢信息。JSON 形态输出保形截断
+    /// （保留所有键与 ok/status/exit_code 判定），普通文本保留头尾预览并截断中间。
+    /// 已带 `[tool output compacted]` 压缩标记的输出豁免，不二次截断。
     static func cappedToolOutputParts(
         _ parts: [UIMessagePart],
-        maxChars: Int = IOSToolOutputLimits.maxOutputChars
+        maxChars: Int = IOSToolOutputLimits.maxOutputChars,
+        spill: ((String) -> IOSToolOutputSpillPointer?)? = nil
     ) -> [UIMessagePart] {
         let texts = parts.compactMap { $0 as? UIMessagePart.Text }
         guard !texts.isEmpty else { return parts }
         let totalChars = texts.reduce(0) { $0 + $1.text.count }
         guard totalChars > maxChars else { return parts }
         guard !partsContainsCompactedMarker(parts) else { return parts }
+        let spillPointer = spill?(texts.map(\.text).joined(separator: "\n"))
         if texts.count == 1,
            let only = texts.first,
-           let capped = cappedStructuredJSON(only.text, maxChars: maxChars) {
+           let capped = cappedStructuredJSON(only.text, maxChars: maxChars, spill: spillPointer) {
             return parts.map { part in
                 guard let text = part as? UIMessagePart.Text else { return part }
                 return PromptTranscript.shared.doCopyText(part: text, text: capped)
             }
         }
-        return cappedPlainTextParts(parts, maxChars: maxChars)
+        return cappedPlainTextParts(parts, maxChars: maxChars, spill: spillPointer)
     }
 
     private static func partsContainsCompactedMarker(_ parts: [UIMessagePart]) -> Bool {
@@ -327,14 +330,18 @@ enum ChatToolOutputFormatter {
     }
 
     /// JSON 对象保形截断：从最长字符串值开始减半，保持所有键（含 ok/status/
-    /// exit_code 判定键）与结构，最终追加 truncated 标记。不可保形时返回 nil。
-    private static func cappedStructuredJSON(_ raw: String, maxChars: Int) -> String? {
+    /// exit_code 判定键）与结构，最终追加 truncated 标记与可选落盘路径指针。不可保形时返回 nil。
+    private static func cappedStructuredJSON(
+        _ raw: String,
+        maxChars: Int,
+        spill: IOSToolOutputSpillPointer? = nil
+    ) -> String? {
         guard let data = raw.data(using: .utf8),
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
         }
         if isWebMountPayload(object) {
-            return cappedWebMountJSON(object, raw: raw, maxChars: maxChars)
+            return cappedWebMountJSON(object, raw: raw, maxChars: maxChars, spill: spill)
         }
         var working: [String: Any] = object
         var string = jsonString(working)
@@ -354,13 +361,24 @@ enum ChatToolOutputFormatter {
         // 只剩不可裁短的字段时保留 JSON，避免转为纯文本截断而破坏操作引用。
         guard truncated else { return raw }
         working["truncated"] = true
+        if let spill {
+            working["full_output_path"] = spill.workspacePath
+            working["full_output_chars"] = spill.totalChars
+            working["full_output_lines"] = spill.totalLines
+            working["read_hint"] = spill.readHint
+        }
         working["truncation_note"] = IOSToolOutputLimits.truncationMarker(
-            droppedChars: max(raw.count - string.count, 0)
+            droppedChars: max(raw.count - string.count, 0),
+            spill: spill
         )
         string = jsonString(working)
         if string.count > maxChars {
             working["truncation_note"] = nil
             string = jsonString(working)
+            if string.count > maxChars, spill != nil {
+                working["read_hint"] = nil
+                string = jsonString(working)
+            }
         }
         return string
     }
@@ -383,7 +401,8 @@ enum ChatToolOutputFormatter {
     private static func cappedWebMountJSON(
         _ original: [String: Any],
         raw: String,
-        maxChars: Int
+        maxChars: Int,
+        spill: IOSToolOutputSpillPointer? = nil
     ) -> String {
         var working = original
         var fields: [String: [String: Any]] = [:]
@@ -393,15 +412,24 @@ enum ChatToolOutputFormatter {
             payload["truncated"] = true
             var truncation: [String: Any] = [
                 "fields": fields,
-                "read_more": "Use wm_find or wm_get with the same session_id and snapshot_id, or observe again to retrieve omitted entries."
+                "read_more": spill?.readHint
+                    ?? "Use wm_find or wm_get with the same session_id and snapshot_id, or observe again to retrieve omitted entries."
             ]
+            if let spill {
+                truncation["full_output_path"] = spill.workspacePath
+                truncation["full_output_chars"] = spill.totalChars
+                truncation["full_output_lines"] = spill.totalLines
+                payload["full_output_path"] = spill.workspacePath
+                payload["read_hint"] = spill.readHint
+            }
             if budgetExceeded {
                 truncation["budget_exceeded"] = true
                 payload["budget_exceeded"] = true
             }
             payload["truncation"] = truncation
             payload["truncation_note"] = IOSToolOutputLimits.truncationMarker(
-                droppedChars: max(raw.count - jsonString(working).count, 0)
+                droppedChars: max(raw.count - jsonString(working).count, 0),
+                spill: spill
             )
             return jsonString(payload)
         }
@@ -529,7 +557,33 @@ enum ChatToolOutputFormatter {
         }.joined(separator: ".")
     }
 
-    private static func cappedPlainTextParts(_ parts: [UIMessagePart], maxChars: Int) -> [UIMessagePart] {
+    private static func cappedPlainTextParts(
+        _ parts: [UIMessagePart],
+        maxChars: Int,
+        spill: IOSToolOutputSpillPointer? = nil
+    ) -> [UIMessagePart] {
+        // Single-text fast path: preserve head + tail preview with clean truncation marker & spill path
+        // so the model sees both the start and conclusion while being able to read any omitted slice.
+        let textIndices = parts.indices.filter { parts[$0] is UIMessagePart.Text }
+        if textIndices.count == 1,
+           let idx = textIndices.first,
+           let only = parts[idx] as? UIMessagePart.Text,
+           only.text.count > maxChars,
+           maxChars >= 1_000 {
+            let probeMarker = IOSToolOutputLimits.truncationMarker(droppedChars: only.text.count, spill: spill)
+            let contentBudget = max(256, maxChars - probeMarker.count - 2)
+            let headBudget = Int(Double(contentBudget) * 0.72)
+            let tailBudget = max(0, contentBudget - headBudget)
+            let head = String(only.text.prefix(headBudget))
+            let tail = tailBudget > 0 ? String(only.text.suffix(tailBudget)) : ""
+            let dropped = max(only.text.count - head.count - tail.count, 0)
+            let marker = IOSToolOutputLimits.truncationMarker(droppedChars: dropped, spill: spill)
+            let combined = tail.isEmpty ? (head + marker) : (head + marker + "\n" + tail)
+            var next = parts
+            next[idx] = PromptTranscript.shared.doCopyText(part: only, text: combined)
+            return next
+        }
+
         var remaining = maxChars
         var droppedChars = 0
         var result: [UIMessagePart] = []
@@ -553,7 +607,7 @@ enum ChatToolOutputFormatter {
         let last = result[lastTextIndex] as! UIMessagePart.Text
         let marked = PromptTranscript.shared.doCopyText(
             part: last,
-            text: last.text + IOSToolOutputLimits.truncationMarker(droppedChars: droppedChars)
+            text: last.text + IOSToolOutputLimits.truncationMarker(droppedChars: droppedChars, spill: spill)
         )
         result[lastTextIndex] = marked
         return result
