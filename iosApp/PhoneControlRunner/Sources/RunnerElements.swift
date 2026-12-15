@@ -442,12 +442,13 @@ enum ExpandedIsland {
   /// The collapsing swipe, or nil when SpringBoard shows no expanded island titled `title`.
   /// The title node must sit inside a full-width pill hugging the top of the screen: the compact
   /// island, a notification banner and home-screen icons (or their labels) never qualify.
-  static func collapseSwipe(springBoard: UINode, title: String, screen: CGSize) -> (from: CGPoint, to: CGPoint)? {
+  static func collapseSwipe(springBoard: UINode, title: String, screen: CGSize, over point: CGPoint? = nil) -> (from: CGPoint, to: CGPoint)? {
     guard screen.width > 0, screen.height > screen.width, !title.isEmpty else { return nil }
     let band = min(160, screen.height * 0.2)
     for node in springBoard.descendants() {
       let labelTitle = node.label.map { String($0.prefix { !",，\n".contains($0) }) }
-      guard labelTitle == title || node.identifier == title else { continue }
+      let exactTitle = labelTitle == title || node.identifier == title
+      guard exactTitle || labelTitle?.hasPrefix(title + " ") == true else { continue }
       var pill: UINode?
       var current: UINode? = node
       while let candidate = current, candidate.type != "XCUIElementTypeIcon" {
@@ -456,8 +457,13 @@ enum ExpandedIsland {
       }
       // Reached an icon (or its label inside one): not an island.
       guard current == nil, let pill, pill.rect.contains(node.center) else { continue }
-      let start = CGPoint(x: screen.width / 2, y: pill.rect.midY)
-      guard !pill.descendants().contains(where: {
+      if let point, !pill.rect.contains(point) { continue }
+      // A combined title and localized status needs a control, unlike a bare name such as "Amber Music".
+      let contents = pill.descendants()
+      guard exactTitle || pill.type == "XCUIElementTypeButton"
+        || contents.contains(where: { $0.type == "XCUIElementTypeButton" }) else { continue }
+      let start = CGPoint(x: pill.rect.midX, y: pill.rect.midY)
+      guard !contents.contains(where: {
         ($0.type == "XCUIElementTypeButton" || $0.type == "XCUIElementTypeIcon") && $0.rect.contains(start)
       }) else { return nil }
       return (start, CGPoint(x: start.x, y: 4))

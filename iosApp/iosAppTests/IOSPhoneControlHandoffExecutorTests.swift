@@ -62,7 +62,7 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
         await harness.controller.stop(runID: harness.runID)
     }
 
-    func testIslandCollapseOnlyOnceAfterAdoptionBeforeObservationAndFailureIsNonfatal() async throws {
+    func testIslandCollapseRetriesBeforeEachObservationAfterTimeout() async throws {
         let harness = try await Harness()
         defer { harness.dispose() }
         let keepAlive = BackgroundGenerationKeepAlive.shared
@@ -81,7 +81,9 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
             return XCTFail("The optional swipe must not fail the launch: \(harness.http.paths), \(result)")
         }
         _ = await harness.executor.execute(name: "phone_observe", arguments: "{}", isUserInitiated: true)
-        XCTAssertEqual(harness.http.mutationPaths, ["/wda/apps/activate", "/amber/collapse-island"])
+        XCTAssertEqual(harness.http.mutationPaths, [
+            "/wda/apps/activate", "/amber/collapse-island", "/amber/collapse-island",
+        ])
         let index = try XCTUnwrap(harness.http.paths.firstIndex(of: "/amber/collapse-island"))
         XCTAssertEqual(harness.http.paths[index - 1], "/wda/settle")
         XCTAssertEqual(harness.http.paths[index + 1], "/source")

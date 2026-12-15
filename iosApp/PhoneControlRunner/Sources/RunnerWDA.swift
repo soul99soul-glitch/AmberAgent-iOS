@@ -194,14 +194,20 @@ extension RunnerTests {
     return UINode(raw: root, parent: nil, pid: target.pid)
   }
 
-  /// Explicit, authenticated request before the client's first scoped observation.
-  /// Never synthesize a touch as a side effect of GET or an unrelated action.
-  func collapseExpandedIsland(foregroundPID: Int32) -> Bool {
+  /// A top-edge action can arrive after the last observation, while the banner has reopened.
+  func clearIsland(over point: CGPoint) throws {
+    guard point.y < 120 else { return }
+    let pid = foreground().pid
+    guard pid > 0 else { return }
+    _ = try collapseExpandedIsland(foregroundPID: pid, over: point)
+  }
+
+  func collapseExpandedIsland(foregroundPID: Int32, over point: CGPoint? = nil) throws -> Bool {
     guard let springBoard = IPURBridge.systemApplicationElement() else { return false }
     let pid = IPURBridge.pid(forAXElement: springBoard)
     let screen = windowSizePoints()
-    guard pid > 0, screen.width > 0, screen.height > screen.width,
-          let probe = IPURBridge.accessibilityElement(at: CGPoint(x: screen.width / 2, y: 57)),
+    guard pid > 0, foregroundPID != pid, screen.width > 0, screen.height > screen.width,
+          let probe = IPURBridge.accessibilityElement(at: point ?? CGPoint(x: screen.width / 2, y: 57)),
           IPURBridge.pid(forAXElement: probe) == pid else { return false }
     let tree = IPURBridge.wdaTree(
       forAXElement: springBoard, maxDepth: Self.defaultMaxDepth, maxNodes: Self.defaultMaxNodes,
@@ -209,16 +215,26 @@ extension RunnerTests {
     guard let root = tree[IPURTreeRootKey] as? [String: Any],
           let swipe = ExpandedIsland.collapseSwipe(
             springBoard: UINode(raw: root, parent: nil, pid: pid),
-            title: ExpandedIsland.defaultTitle, screen: screen) else { return false }
+            title: ExpandedIsland.defaultTitle, screen: screen, over: point) else { return false }
 
     // The card can disappear while AX is building the tree. Recheck its actual drag origin.
     IPURBridge.invalidateRequestCache()
     guard foreground().pid == foregroundPID, windowSizePoints() == screen,
           let hit = IPURBridge.accessibilityElement(at: swipe.from),
-          IPURBridge.pid(forAXElement: hit) == pid, claimIslandSwipe() else { return false }
-    guard IPURBridge.synthesizeDrag(from: swipe.from, to: swipe.to, duration: 0.15, pid: pid) == nil
-    else { return false }
-    Thread.sleep(forTimeInterval: 0.35)  // Let the island settle before the next screenshot.
+          IPURBridge.pid(forAXElement: hit) == pid, beginIslandSwipe(foregroundPID: foregroundPID),
+          IPURBridge.synthesizeDrag(from: swipe.from, to: swipe.to, duration: 0.15, pid: 0) == nil
+    else {
+      if point != nil { throw RunnerError.failed("Amber banner still covers the target") }
+      return false
+    }
+    Thread.sleep(forTimeInterval: 0.35)
+    IPURBridge.invalidateRequestCache()
+    guard foreground().pid == foregroundPID, windowSizePoints() == screen,
+          let target = IPURBridge.accessibilityElement(at: point ?? swipe.from),
+          IPURBridge.pid(forAXElement: target) != pid else {
+      if point != nil { throw RunnerError.failed("Target unavailable after collapsing Amber banner") }
+      return false
+    }
     return true
   }
 
@@ -409,8 +425,9 @@ extension RunnerTests {
     coveringElement(node, ancestors: Self.ancestors(of: node), subtree: { node }) == nil
   }
 
-  /// Refuses, before any gesture, when another view covers `node`'s centre.
+  /// Clear Amber before testing reachability, or a covered search field fails before tapPoint.
   private func ensureReachable(_ node: UINode, id: String) throws {
+    try clearIsland(over: node.center)
     let stored = elements.node(id).map(Self.ancestors(of:)) ?? []
     guard let blocker = coveringElement(
       node, ancestors: stored, subtree: { (try? self.freshNode(id, depth: 8)) ?? node })
@@ -422,6 +439,11 @@ extension RunnerTests {
 
   /// Taps a point through synthesis, falling back to XCUICoordinate.
   func tapPoint(_ point: CGPoint) throws {
+    try clearIsland(over: point)
+    try tapClearedPoint(point)
+  }
+
+  private func tapClearedPoint(_ point: CGPoint) throws {
     let screen = windowSizePoints()
     guard screen.width <= 0 || TapBounds.onScreen(point, screen) else {
       throw RunnerError.invalidArgument(
@@ -463,7 +485,7 @@ extension RunnerTests {
       error.dropped = false
       throw error
     }
-    try tapPoint(node.center)
+    try tapClearedPoint(node.center)
     return .value(NSNull())
   }
 
@@ -474,7 +496,7 @@ extension RunnerTests {
     var node = try freshOrRelocated(id)
     if node.isFocused { return (node, true) }
     try ensureReachable(node, id: id)
-    try tapPoint(node.center)
+    try tapClearedPoint(node.center)
     let deadline = Date().addingTimeInterval(1.0)
     while Date() < deadline {
       RunLoop.current.run(until: Date().addingTimeInterval(0.1))
@@ -702,7 +724,7 @@ extension RunnerTests {
         throw RunnerError.failed("touchAndHold failed: \(error)")
       }
     case "tap":
-      try tapPoint(center)
+      try tapClearedPoint(center)
     case "doubleTap":
       try synthesizePaths([
         touch([("down", center, 0), ("up", center, 0.05)]),
@@ -769,6 +791,7 @@ extension RunnerTests {
       default: throw RunnerError.invalidArgument("unknown direction '\(direction)'")
       }
       let duration = action == "swipe" ? 0.15 : 0.5
+      try clearIsland(over: center)
       if let error = IPURBridge.synthesizeDrag(from: center, to: end, duration: duration, pid: 0) {
         throw RunnerError.failed("\(action) failed: \(error)")
       }
@@ -887,6 +910,11 @@ extension RunnerTests {
         "action point (\(Int(off.x)), \(Int(off.y))) is outside the \(Int(screen.width))x\(Int(screen.height)) screen; nothing was sent")
     }
     if !paths.isEmpty {
+      for path in paths {
+        if let first = path.first, let x = first["x"] as? Double, let y = first["y"] as? Double {
+          try clearIsland(over: CGPoint(x: x, y: y))
+        }
+      }
       if let error = timed("Synthesize", { IPURBridge.synthesizeTouchPaths(paths, name: "ipu-w3c-actions") }) {
         // A single tap can still go through the public coordinate API.
         if let point = W3CActions.singleTapFallbackPoint(paths) {

@@ -126,8 +126,7 @@ public actor PhoneRunnerClient {
     private func collapseIslandIfNeeded(over app: ActiveApp) async throws {
         guard let shouldCollapseIsland, !outcomeUnknown, await shouldCollapseIsland(app.bundleID) else { return }
         try checkCanContinue()
-        self.shouldCollapseIsland = nil
-        // A timeout or an older runner must never fail the observation or replay a gesture.
+        // The banner may appear late or expand again. Let the runner throttle actual swipes.
         _ = try? await http.request(method: "POST", path: "/amber/collapse-island",
                                     body: .object(["pid": .number(Double(app.pid))]), timeoutInterval: 2)
         try checkCanContinue()

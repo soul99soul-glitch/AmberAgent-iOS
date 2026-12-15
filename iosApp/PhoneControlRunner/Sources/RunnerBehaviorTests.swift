@@ -41,15 +41,17 @@ final class RunnerBehaviorTests: XCTestCase {
     }
   }
 
-  func testIslandSwipeIsConsumedBeforeSynthesisAndDisarmedByShutdown() throws {
+  func testIslandSwipeThrottlesByForegroundAppAndDisarmsOnShutdown() throws {
     let runner = RunnerTests()
-    XCTAssertTrue(runner.claimIslandSwipe())
-    XCTAssertFalse(runner.claimIslandSwipe())
+    XCTAssertTrue(runner.beginIslandSwipe(foregroundPID: 1, now: 10))
+    XCTAssertFalse(runner.beginIslandSwipe(foregroundPID: 1, now: 11))
+    XCTAssertTrue(runner.beginIslandSwipe(foregroundPID: 1, now: 11.51))
+    XCTAssertTrue(runner.beginIslandSwipe(foregroundPID: 2, now: 12))
 
     let stopping = RunnerTests()
     let shutdown = HTTPRequest(method: "POST", path: "/shutdown", query: [:], headers: [:], body: Data())
     XCTAssertNil(stopping.inlineResponse(shutdown))
-    XCTAssertFalse(stopping.claimIslandSwipe())
+    XCTAssertFalse(stopping.beginIslandSwipe(foregroundPID: 1, now: 10))
     let missingTarget = HTTPRequest(method: "POST", path: "/amber/collapse-island", query: [:], headers: [:], body: Data())
     XCTAssertThrowsError(try stopping.route(missingTarget))
   }
@@ -74,6 +76,15 @@ final class RunnerBehaviorTests: XCTestCase {
     let swipe = try XCTUnwrap(ExpandedIsland.collapseSwipe(springBoard: expanded, title: "Amber", screen: screen))
     XCTAssertEqual(swipe.from, CGPoint(x: 201, y: 57.5))
     XCTAssertEqual(swipe.to, CGPoint(x: 201, y: 4))
+
+    for label in ["Amber 正在接收回复", "Amber 正在执行工具", "Amber 正在操作手机",
+                  "Amber Receiving response", "Amber Running tool"] {
+      let pill = springBoard([node("XCUIElementTypeButton", label, x: 12, y: 12, width: 378, height: 91, [
+        node("XCUIElementTypeButton", "停止", x: 310, y: 30, width: 50, height: 50),
+      ])])
+      XCTAssertNotNil(ExpandedIsland.collapseSwipe(springBoard: pill, title: "Amber", screen: screen, over: CGPoint(x: 90, y: 65)))
+      XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: pill, title: "Amber", screen: screen, over: CGPoint(x: 90, y: 110)))
+    }
 
     let compact = springBoard([node("XCUIElementTypeOther", "Amber", x: 140, y: 11, width: 122, height: 37)])
     XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: compact, title: "Amber", screen: screen))
