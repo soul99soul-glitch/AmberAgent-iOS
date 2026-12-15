@@ -230,7 +230,7 @@ final class DesktopCascadedVoiceCallTransport: VoiceCallTransport {
                 trackedAssistantID = assistant.id
                 deliveredAssistantCharCount = 0
             }
-            let fullText = assistant.text
+            let fullText = SpeechTextNormalizer.assistantReply(assistant.text, streaming: activeTask != nil)
             if fullText.count > deliveredAssistantCharCount {
                 let startIdx = fullText.index(fullText.startIndex, offsetBy: deliveredAssistantCharCount)
                 let delta = String(fullText[startIdx...])
@@ -274,7 +274,7 @@ final class DesktopCascadedVoiceCallTransport: VoiceCallTransport {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let lowered = trimmed.lowercased()
-        if lowered.hasPrefix("正在思考 ·") || lowered.hasPrefix("正在思考·")
+        if lowered.hasPrefix("正在思考") || lowered.hasPrefix("思考中") || lowered.contains("<think>")
             || lowered.hasPrefix("正在调用 ") || lowered.hasPrefix("calling tool")
             || lowered.range(of: #"[a-z][a-z0-9]*_[a-z0-9_]+"#, options: .regularExpression) != nil {
             return nil

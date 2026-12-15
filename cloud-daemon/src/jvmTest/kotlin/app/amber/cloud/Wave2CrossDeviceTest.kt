@@ -848,7 +848,8 @@ class Wave2CrossDeviceTest {
             val cloudUnifiedId = CloudGatewayState.unifiedApprovalId("amber:run-cloud-l3", "tc-cloud-l3")
             for (path in listOf("/v2/approvals/$cloudUnifiedId/resolve", "/v1/amber/decision")) {
                 suspend fun expectPending(
-                    surface: String = "app",
+                    surface: String? = "app",
+                    secondSurface: String? = null,
                     foregroundHeader: Boolean = true,
                     biometricHeader: Boolean = true,
                     foregroundBody: Boolean = true,
@@ -856,7 +857,8 @@ class Wave2CrossDeviceTest {
                 ) {
                     val response = client.post(path) {
                         header(HttpHeaders.Authorization, "Bearer $iosToken")
-                        header("X-Amber-Surface", surface)
+                        surface?.let { header("X-Amber-Surface", it) }
+                        secondSurface?.let { header("X-Amber-Surface", it) }
                         header("X-Amber-Trusted-Foreground", foregroundHeader.toString())
                         header("X-Amber-Biometric-Verified", biometricHeader.toString())
                         contentType(ContentType.Application.Json)
@@ -872,6 +874,8 @@ class Wave2CrossDeviceTest {
                     assertEquals("tc-cloud-l3", state.getSession("amber:run-cloud-l3")?.pendingApproval?.toolCallId)
                     assertTrue(decided.isEmpty())
                 }
+                expectPending(surface = null)
+                expectPending(secondSurface = "notification")
                 expectPending(surface = "notification")
                 expectPending(surface = "lockscreen")
                 expectPending(surface = "web")

@@ -8,8 +8,36 @@ enum SpeechTextNormalizer {
     static let tableSpokenCue = "表格内容我放在聊天记录里了。"
     static let linkSpokenCue = "相关链接已放在记录里"
 
+    /// Filter the cumulative reply before computing speech deltas. An open reasoning
+    /// block stays silent until its closing tag arrives in a later snapshot.
+    static func assistantReply(_ raw: String, streaming: Bool = false) -> String {
+        var text = raw
+        if text.contains("<") {
+            text = text.replacingOccurrences(
+                of: #"(?is)<think\b[^>]*>.*?(?:</think\s*>|\z)"#, with: "", options: .regularExpression
+            )
+            if streaming, let start = text.lastIndex(of: "<") {
+                let tail = text[start...].lowercased()
+                if "<think>".hasPrefix(tail) || (tail.hasPrefix("<think") && !tail.contains(">")) {
+                    text.removeSubrange(start...)
+                }
+            }
+        }
+        if streaming {
+            let start = text.lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+            let tail = text[start...].trimmingCharacters(in: .whitespaces)
+            if !tail.isEmpty && ("正在思考中".hasPrefix(tail) || "思考中".hasPrefix(tail)) {
+                text.removeSubrange(start...)
+            }
+        }
+        return text.replacingOccurrences(
+            of: #"(?m)^\h*(?:正在思考中?|思考中)[.…。\h]*(?:·[^\r\n]*)?(?:\r?\n|\z)"#,
+            with: "", options: .regularExpression
+        )
+    }
+
     static func normalizeForSpeech(_ raw: String) -> String {
-        var text = stripAssistantBubbleSplitMarkers(text: raw, stripIncompleteStreamingTail: true)
+        var text = assistantReply(stripAssistantBubbleSplitMarkers(text: raw, stripIncompleteStreamingTail: true))
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
 
         // 1. Replace fenced code blocks (closed and unclosed trailing fences).

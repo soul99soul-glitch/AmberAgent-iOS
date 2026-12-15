@@ -577,6 +577,7 @@ class IOSAgentToolEngineTestCase: XCTestCase {
 
     actor RecordingLedger: IOSAgentRunLedgering {
         private let preparation: IOSToolTransactionPreparation
+        private let preparedToolID: String?
         private let requestSnapshotResult: Bool
         private let terminalResult: Bool
         private var finishedOutcomes: [String] = []
@@ -586,10 +587,12 @@ class IOSAgentToolEngineTestCase: XCTestCase {
 
         init(
             preparation: IOSToolTransactionPreparation = .ready,
+            preparedToolID: String? = nil,
             requestSnapshotResult: Bool = true,
             terminalResult: Bool = true
         ) {
             self.preparation = preparation
+            self.preparedToolID = preparedToolID
             self.requestSnapshotResult = requestSnapshotResult
             self.terminalResult = terminalResult
         }
@@ -611,6 +614,7 @@ class IOSAgentToolEngineTestCase: XCTestCase {
             effectClass: IOSToolEffectClass
         ) async -> IOSToolTransactionPreparation {
             preparedCallIDs.append(toolCallId)
+            if let preparedToolID, preparedToolID != toolCallId { return .ready }
             return preparation
         }
 

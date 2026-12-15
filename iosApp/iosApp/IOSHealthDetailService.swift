@@ -63,6 +63,8 @@ struct IOSHealthHeartVitalsDailyMetrics: Codable, Equatable, Sendable {
     var vo2MaxMlKgMin: Double?
     var bloodOxygenPct: Double?
     var respiratoryRateBpm: Double?
+    // HealthKit returns an absolute temperature. The user's baseline is not supplied.
+    var sleepingWristTempC: Double?
     var sleepingWristTempDeltaC: Double?
     var bloodPressureSystolicMmHg: Double?
     var bloodPressureDiastolicMmHg: Double?
@@ -72,7 +74,7 @@ struct IOSHealthHeartVitalsDailyMetrics: Codable, Equatable, Sendable {
         heartRateAvgBpm == nil && heartRateMinBpm == nil && heartRateMaxBpm == nil
             && restingHeartRateBpm == nil && walkingHeartRateAvgBpm == nil && hrvSdnnMs == nil
             && vo2MaxMlKgMin == nil && bloodOxygenPct == nil && respiratoryRateBpm == nil
-            && sleepingWristTempDeltaC == nil && bloodPressureSystolicMmHg == nil
+            && sleepingWristTempC == nil && sleepingWristTempDeltaC == nil && bloodPressureSystolicMmHg == nil
             && bloodPressureDiastolicMmHg == nil && bloodGlucoseMgDl == nil
     }
 }
@@ -221,6 +223,7 @@ struct IOSHealthBloodPressureSample: Codable, Equatable, Sendable {
 struct IOSHealthVitalsDetailPayload: Codable, Equatable, Sendable {
     let bloodOxygen: [IOSHealthTimestampValue]
     let respiratoryRate: [IOSHealthTimestampValue]
+    let sleepingWristTempC: [IOSHealthTimestampValue]?
     let sleepingWristTempDelta: [IOSHealthTimestampValue]
     let bloodPressure: [IOSHealthBloodPressureSample]
     let bloodGlucose: [IOSHealthTimestampValue]
@@ -962,13 +965,14 @@ final class IOSHealthDetailService: IOSHealthDetailProviding {
                     sourceName: $0.sourceRevision.source.name
                 )
             },
-            sleepingWristTempDelta: temp.map {
+            sleepingWristTempC: temp.map {
                 IOSHealthTimestampValue(
                     timestampIso: IOSHealthAggregation.isoString(from: $0.startDate, timeZone: tz),
                     value: IOSHealthAggregation.round2($0.quantity.doubleValue(for: .degreeCelsius())),
                     sourceName: $0.sourceRevision.source.name
                 )
             },
+            sleepingWristTempDelta: [],
             bloodPressure: bpSamples,
             bloodGlucose: glucose.map {
                 IOSHealthTimestampValue(

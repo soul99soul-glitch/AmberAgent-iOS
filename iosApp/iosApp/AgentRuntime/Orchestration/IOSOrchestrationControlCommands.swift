@@ -214,7 +214,13 @@ final class IOSOrchestrationControlCommands {
 
         // R3 Phase 2: Allow stopping a foreground run handed off to background via the same registry.
         if let handedOff = resolveHandedOffJob?(target, parentHex) {
-            let cancelled = backgroundCoordinator.cancelJob(runId: handedOff.runId)
+            guard backgroundCoordinator.cancelJob(runId: handedOff.runId) else {
+                return IOSThreadOrchestrationToolService.errorJSON(
+                    toolName: "interrupt_agent",
+                    code: "cancel_failed",
+                    reason: "未能停止此后台任务，请刷新任务状态后重试。"
+                )
+            }
             unregisterHandedOffJob?(handedOff.runId)
             return IOSWorkspaceStore.json([
                 "ok": true,
@@ -223,7 +229,7 @@ final class IOSOrchestrationControlCommands {
                 "kind": "handed_off_background",
                 "run_id": handedOff.runId,
                 "child_thread_id": handedOff.runId,
-                "previous_status": cancelled ? "running" : "idle",
+                "previous_status": "running",
                 "thread_status": IOSThreadOrchestrationToolService.EdgeStatus.closed,
             ])
         }

@@ -216,6 +216,7 @@ final class ChatToolRuntime {
         runId: String,
         conversationId: KotlinUuid?
     ) -> Bool {
+        guard !IOSTaintEgressGate.requiresHumanApproval else { return false }
         if !IOSAgentTerminalToolCatalog.supportedToolNames.contains(toolName)
             || toolName == IOSAmberShellToolCatalog.executeToolName {
             return false

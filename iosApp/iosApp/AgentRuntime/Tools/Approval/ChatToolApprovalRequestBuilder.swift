@@ -320,7 +320,8 @@ enum ChatToolApprovalRequestBuilder {
 
     static func iosShortcutRun(
         for toolCall: UIMessagePart.Tool,
-        request: IOSShortcutRunRequest
+        request: IOSShortcutRunRequest,
+        reason: String? = nil
     ) -> McpToolApprovalRequest {
         var lines = ["快捷指令：\(request.name)"]
         if let input = request.input, !input.isEmpty {
@@ -333,7 +334,7 @@ enum ChatToolApprovalRequestBuilder {
             serverName: "iPhone",
             toolName: toolCall.toolName,
             argumentsPreview: lines.joined(separator: "\n"),
-            reason: "“\(request.name)”不在自动运行白名单中，请确认是否运行。",
+            reason: reason ?? "“\(request.name)”不在自动运行白名单中，请确认是否运行。",
             shortcutWhitelistName: request.name
         )
     }

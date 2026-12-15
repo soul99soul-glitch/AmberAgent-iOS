@@ -143,9 +143,9 @@ internal fun Application.configureApprovalsRoutes(
                 return@post call.respondError(400, "invalid_resolve_request")
             }
 
-            val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
+            val surfaceHeader = call.approvalSurface()
             val trustedNativeSurface = device.isTrustedApprovalSurface(surfaceHeader)
-            val trustedForeground = trustedNativeSurface &&
+            val trustedForeground = surfaceHeader != null && trustedNativeSurface &&
                 call.hasApprovalVerification(req.trustedForeground, req.biometricVerified)
 
             val outcome = state.resolveUnifiedApproval(

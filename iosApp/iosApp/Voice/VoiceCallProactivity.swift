@@ -142,7 +142,8 @@ final class VoiceCallWork {
     }
 
     static func summary(host: String, text: String) -> String {
-        let clean = stripAssistantBubbleSplitMarkers(text: text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = SpeechTextNormalizer.assistantReply(stripAssistantBubbleSplitMarkers(text: text))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !VoiceMilestoneThrottle.isInternal(clean) else { return "\(host)那边已经处理好了。" }
         return "\(host)有结果了。\(VoiceDualTrackFormatter.format(clean).spokenSummary)"
     }

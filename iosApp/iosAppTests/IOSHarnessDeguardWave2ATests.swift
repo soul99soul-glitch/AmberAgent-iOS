@@ -10,7 +10,6 @@ final class IOSHarnessDeguardWave2ATests: XCTestCase {
 
     // MARK: - Fixtures
 
-
     private func tool(_ id: String, _ name: String, input: String = "{}", output: String? = nil) -> UIMessagePart.Tool {
         UIMessagePart.Tool(
             toolCallId: id, toolName: name, input: input,
@@ -45,6 +44,7 @@ final class IOSHarnessDeguardWave2ATests: XCTestCase {
 
         XCTAssertTrue(IOSTaintEgressGate.isEgress(toolName: "mcp_call", input: "{}"))
         XCTAssertTrue(IOSTaintEgressGate.isEgress(toolName: "wm_type", input: "{}"))
+        XCTAssertTrue(IOSTaintEgressGate.isEgress(toolName: "run_ios_shortcut", input: "{}"))
         XCTAssertTrue(IOSTaintEgressGate.isEgress(toolName: "terminal_execute", input: "{}"))
         XCTAssertTrue(IOSTaintEgressGate.isEgress(toolName: "wm_act", input: #"{"steps":[{"type":"type","text":"x"}]}"#))
         XCTAssertFalse(IOSTaintEgressGate.isEgress(toolName: "wm_act", input: #"{"steps":[{"type":"click"}]}"#))
@@ -60,6 +60,39 @@ final class IOSHarnessDeguardWave2ATests: XCTestCase {
         XCTAssertFalse(IOSTaintEgressGate.currentTurnIsTainted([oldWeb, user]), "上一轮读过网页不污染新一轮")
         let pending = assistant([tool("p", "scrape_web")])
         XCTAssertFalse(IOSTaintEgressGate.currentTurnIsTainted([user, pending]), "未执行的调用不算已读入")
+    }
+
+    func testAppliedInterjectionPreservesTaintWhenResumingPendingTool() async {
+        let recorder = RecordingExecutor()
+        let executor = IOSAgentToolBatchExecutor(executors: ["mcp_call": recorder], ledger: nil, ledgerRunId: nil)
+        let user = UIMessage.companion.user(prompt: "查网页")
+        let followup = UIMessage(id: KotlinUuid.companion.random(), role: .user,
+            parts: [IosToolOutputJsonBridge.shared.textPart(text: "继续", metadata: [
+                "chat_followup_state": Kotlinx_serialization_jsonJson.companion.parseToJsonElement(string: #""applied""#)
+            ])], annotations: [], createdAt: user.createdAt, finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+        var guardState = IOSToolLoopGuard()
+        let messages = [user, assistant([tool("read", "scrape_web", output: "page")]), followup,
+                        assistant([tool("out", "mcp_call")])]
+        _ = await executor.executePreExistingPendingTools(in: messages, loopGuard: &guardState, onToolExecutionStarted: nil)
+        XCTAssertEqual(recorder.sawTaint["mcp_call"], true)
+    }
+
+    func testReplayedReadEscalatesNextCallWithoutExecutingReadAgain() async {
+        let recorder = RecordingExecutor()
+        let payload = IosToolOutputJsonBridge.shared.encode(parts: [UIMessagePart.Text(text: "page", metadata: nil)])
+        let ledger = IOSAgentToolEngineTestCase.RecordingLedger(
+            preparation: .replay(resultPayload: payload), preparedToolID: "read"
+        )
+        let executor = IOSAgentToolBatchExecutor(
+            executors: ["scrape_web": recorder, "mcp_call": recorder], ledger: ledger, ledgerRunId: "resume"
+        )
+        var guardState = IOSToolLoopGuard()
+        _ = await executor.executePreExistingPendingTools(
+            in: [assistant([tool("read", "scrape_web"), tool("out", "mcp_call")])],
+            loopGuard: &guardState, onToolExecutionStarted: nil
+        )
+        XCTAssertNil(recorder.sawTaint["scrape_web"])
+        XCTAssertEqual(recorder.sawTaint["mcp_call"], true)
     }
 
     func testEgressAfterUntrustedReadInSameBatchIsEscalated() async {

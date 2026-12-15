@@ -35,7 +35,11 @@ internal fun Application.configureHealthSyncRoutes(
             } catch (_: IllegalArgumentException) {
                 return@post call.respondGatewayError(400, "invalid_health_sync_payload")
             }
-            when (val outcome = healthStore.upsert(device, request)) {
+            // The device may have been unpaired while the body was being received.
+            val outcome = state.withPairedDevice(device) {
+                healthStore.upsert(device, request)
+            } ?: return@post call.respondGatewayError(401, "unauthorized")
+            when (outcome) {
                 is HealthSyncStore.UpsertOutcome.Invalid -> {
                     call.respondGatewayError(outcome.status, outcome.error)
                 }

@@ -222,9 +222,10 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
                 trackedAssistantMessageId = msgId
                 deliveredAssistantCharCount = 0
             }
-            let fullText = stripAssistantBubbleSplitMarkers(text: assistant.parts.compactMap {
+            let rawText = stripAssistantBubbleSplitMarkers(text: assistant.parts.compactMap {
                 ($0 as? UIMessagePart.Text)?.text
             }.joined(separator: "\n"))
+            let fullText = SpeechTextNormalizer.assistantReply(rawText, streaming: reason != .generationCompleted)
             finalLocalReply = fullText
             finalReplyIsVisible = !ChatMessageProjector.isVoiceCallTranscript(assistant)
             if voiceCallId == nil, fullText.count > deliveredAssistantCharCount {

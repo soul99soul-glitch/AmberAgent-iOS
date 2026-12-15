@@ -151,6 +151,19 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
 
     // MARK: - 2. Dual-Track Delivery Formatter
 
+    func testVoiceOutputKeepsOnlyAnswerAcrossReasoningAndStatusLines() {
+        let reply = "正在思考…\n<think>内部推理\n第二行</think>可以出发了。<think>还没结束"
+        XCTAssertEqual(VoiceDualTrackFormatter.format(reply).spokenSummary, "可以出发了。")
+        XCTAssertEqual(VoiceDualTrackFormatter.formatForRealtimeDelegation(reply, producedVisibleTimelineReply: false), "可以出发了。")
+        XCTAssertEqual(VoiceCallWork.summary(host: "Mac", text: reply), "Mac有结果了。可以出发了。")
+        XCTAssertEqual(VoiceDualTrackFormatter.stripFormatting("先说结论。<THINK>内部推理"), "先说结论。")
+        XCTAssertEqual(VoiceDualTrackFormatter.stripFormatting("我正在思考这个问题。"), "我正在思考这个问题。")
+        XCTAssertTrue(VoiceMilestoneThrottle.isInternal("<think>内部推理"))
+        XCTAssertEqual(SpeechTextNormalizer.normalizeForSpeech("正在思考中…\n<think>不要念出来</think>可以出发了。"), "可以出发了。")
+        XCTAssertEqual(SpeechTextNormalizer.assistantReply("正在思考中", streaming: true), "")
+        XCTAssertEqual(SpeechTextNormalizer.assistantReply("先看这里。<think mode=\"deep\"", streaming: true), "先看这里。")
+    }
+
     func testDualTrackFormatterStripsMarkdownCodeAndURLsAndAddsScreenHint() {
         let rich = """
         ### 修复已完成

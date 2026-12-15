@@ -89,7 +89,17 @@ final class IOSOrchestrationToolTests: IOSOrchestrationToolTestCase {
         let pendingMail = try await db.mailboxDao().pendingForRecipient(recipientId: parentHex)
         XCTAssertTrue(pendingMail.contains { $0.payload.contains("只保留最近 7 天的动态") })
 
-        // 4. interrupt_agent cancels and unregisters cleanly without leaking stale entries
+        // Recovery can temporarily prevent cancellation. Keep the run visible and retryable.
+        scheduler.cancelReturn = false
+        let refused = parseJSON(await service.execute(
+            toolName: "interrupt_agent", arguments: #"{"target":"/root/bg_run-bg-1"}"#,
+            providerSetting: makeProviderSetting(), params: makeParams(), runId: "fg-turn-2", conversationId: parentId
+        ))
+        XCTAssertEqual(refused["ok"] as? Bool, false)
+        XCTAssertEqual(refused["error"] as? String, "cancel_failed")
+        XCTAssertNotNil(service.activeBackgroundJobsPromptBlock(forConversationHex: parentHex))
+
+        scheduler.cancelReturn = true
         let interruptResult = parseJSON(await service.execute(
             toolName: "interrupt_agent",
             arguments: #"{"target":"/root/bg_run-bg-1"}"#,
@@ -99,7 +109,7 @@ final class IOSOrchestrationToolTests: IOSOrchestrationToolTestCase {
             conversationId: parentId
         ))
         XCTAssertEqual(interruptResult["ok"] as? Bool, true)
-        XCTAssertEqual(scheduler.cancelledRunIds, ["run-bg-12345678"])
+        XCTAssertEqual(scheduler.cancelledRunIds, ["run-bg-12345678", "run-bg-12345678"])
         XCTAssertNil(service.activeBackgroundJobsPromptBlock(forConversationHex: parentHex))
     }
 

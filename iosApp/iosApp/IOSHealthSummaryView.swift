@@ -537,7 +537,7 @@ final class IOSHealthAgentSummaryService: IOSHealthAgentSummaryProviding {
                 vo2MaxMlKgMin: vo2[day].map(IOSHealthAggregation.round2),
                 bloodOxygenPct: spo2[day].map { IOSHealthAggregation.round2($0 * 100.0) },
                 respiratoryRateBpm: resp[day].map(IOSHealthAggregation.round2),
-                sleepingWristTempDeltaC: wristTemp[day].map(IOSHealthAggregation.round2),
+                sleepingWristTempC: wristTemp[day].map(IOSHealthAggregation.round2),
                 bloodPressureSystolicMmHg: bpSys[day].map(IOSHealthAggregation.round2),
                 bloodPressureDiastolicMmHg: bpDia[day].map(IOSHealthAggregation.round2),
                 bloodGlucoseMgDl: glucose[day].map(IOSHealthAggregation.round2)

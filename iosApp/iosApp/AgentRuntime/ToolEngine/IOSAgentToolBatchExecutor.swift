@@ -3,13 +3,14 @@ import Foundation
 
 /// 确定性 taint 外发硬门（Harness 去护栏共识 Q2）。
 ///
-/// 本轮（最后一条用户消息之后）已读入不可信外部内容（网页、第三方 MCP、手机屏幕文本），
+/// 本轮（含中途插话）已读入不可信外部内容（网页、第三方 MCP、手机屏幕文本），
 /// 且即将调用向非本人目标外发数据的工具时，本次调用改走人工审批。只看工具名与转录，
 /// 不调用任何模型；用户批准后的执行不经过批执行器，因此不会被重复拦截。
 /// 发往用户本人设备（Relay）、本机工作区、子代理的工具不算外发。
 enum IOSTaintEgressGate {
     /// 由批执行器在单次工具执行期间设置；审批裁决入口读取。
     @TaskLocal static var requiresHumanApproval = false
+    @TaskLocal static var inheritedTaint = false
 
     static let reasonLabel = "已读取外部内容后外发数据"
 
@@ -34,7 +35,14 @@ enum IOSTaintEgressGate {
 
     /// 本轮转录是否已含不可信外部内容。
     static func currentTurnIsTainted(_ messages: [UIMessage]) -> Bool {
-        let lastUser = messages.lastIndex { $0.role == MessageRole.user }
+        let lastUser = messages.lastIndex { message in
+            guard message.role == .user else { return false }
+            // Applied follow-ups steer the same run, including after an approval pause.
+            return !message.parts.contains { part in
+                guard let text = part as? UIMessagePart.Text else { return false }
+                return IosToolOutputJsonBridge.shared.metadataString(part: text, key: "chat_followup_state") == "applied"
+            }
+        }
         let turn = lastUser.map { messages[messages.index(after: $0)...] } ?? messages[...]
         return turn.contains { message in
             message.role == MessageRole.assistant && message.parts.contains { part in
@@ -46,7 +54,9 @@ enum IOSTaintEgressGate {
 
     private static let untrustedSourceToolNames: Set<String> = [
         "search_web", "scrape_web",
-        "mcp_call", "mcp_test",
+        "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
+        "mcp_call", "mcp_test", "mcp_call_tool", "mcp_describe_tool",
+        "device_call", "device_screen_snapshot",
         "phone_observe", "phone_act", "phone_run_goal", "phone_run_flow",
         "phone_scroll_until", "phone_collect_list", "phone_clipboard",
     ]
@@ -58,6 +68,7 @@ enum IOSTaintEgressGate {
     private static let egressToolNames: Set<String> = [
         "mcp_call",
         "wm_type", "wm_keys",
+        "run_ios_shortcut",
         "terminal_execute", "terminal_job_start", "ios_shell_execute", "ios_ish_execute", "ish_handoff",
     ]
 }
@@ -195,7 +206,8 @@ struct IOSAgentToolBatchExecutor {
         var guardStopped = false
         var requiresReplan = false
         var lastFlushedCount = 0
-        var turnIsTainted = baseMessages.map(IOSTaintEgressGate.currentTurnIsTainted) ?? false
+        var turnIsTainted = IOSTaintEgressGate.inheritedTaint
+            || baseMessages.map(IOSTaintEgressGate.currentTurnIsTainted) == true
 
         // Blueprint §4.1: when render tools (`render_native_ui` / `render_live_widget`) arrive
         // in the same batch as business tools, hold render candidates until business tools settle
@@ -321,6 +333,9 @@ struct IOSAgentToolBatchExecutor {
                 case .replay(let resultPayload, let replayRequiresReplan):
                     requiresReplan = replayRequiresReplan
                     if let replayed = Self.decodeToolOutput(resultPayload) {
+                        if !replayed.isEmpty && IOSTaintEgressGate.isUntrustedSource(tool.toolName) {
+                            turnIsTainted = true
+                        }
                         outputs.append((tool, replayed))
                     } else {
                         outputs.append((tool, [UIMessagePart.Text(
@@ -390,8 +405,10 @@ struct IOSAgentToolBatchExecutor {
                 let taintEscalation = !isUserInitiated && turnIsTainted
                     && IOSTaintEgressGate.isEgress(toolName: tool.toolName, input: tool.input)
                 result = await IOSTaintEgressGate.$requiresHumanApproval.withValue(taintEscalation) {
-                    await IOSLiveInterjectionSignal.$toolPlanIsStale.withValue(planIsStale) {
-                        await executor.execute(tool: tool, isUserInitiated: isUserInitiated)
+                    await IOSTaintEgressGate.$inheritedTaint.withValue(turnIsTainted) {
+                        await IOSLiveInterjectionSignal.$toolPlanIsStale.withValue(planIsStale) {
+                            await executor.execute(tool: tool, isUserInitiated: isUserInitiated)
+                        }
                     }
                 }
             } else {

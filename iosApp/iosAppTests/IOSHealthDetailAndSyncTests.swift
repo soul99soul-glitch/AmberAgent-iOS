@@ -11,6 +11,26 @@ final class IOSHealthDetailAndSyncTests: XCTestCase {
 
     private let fixedNow = Date(timeIntervalSince1970: 1_797_336_000) // 2026-12-15T12:00:00Z
 
+    func testAbsoluteWristTemperatureSurvivesSyncWithoutInventingADelta() throws {
+        let metrics = IOSHealthHeartVitalsDailyMetrics(sleepingWristTempC: 35.42)
+        XCTAssertFalse(metrics.isEmpty)
+        XCTAssertNil(metrics.sleepingWristTempDeltaC)
+        let sample = IOSHealthTimestampValue(timestampIso: "2026-12-15T01:00:00Z", value: 35.42, sourceName: nil)
+        let vitals = IOSHealthVitalsDetailPayload(
+            bloodOxygen: [], respiratoryRate: [], sleepingWristTempC: [sample], sleepingWristTempDelta: [],
+            bloodPressure: [], bloodGlucose: [], vo2Max: [], restingHeartRate: [], walkingHeartRate: []
+        )
+        let response = IOSHealthDetailQueryResponse(
+            domain: .vitals, startDate: "2026-12-15", endDate: "2026-12-15", capturedAtEpochMs: 1,
+            sleepStages: nil, heartRateSeries: nil, hrvSeries: nil, workoutsDetail: nil,
+            vitals: vitals, bodyComposition: nil, nutrition: nil, activityHourly: nil
+        )
+        let shard = try XCTUnwrap(IOSDefaultHealthSyncDataSource.nonEmptyShard(date: response.startDate, response: response))
+        let decoded = try JSONDecoder().decode(IOSHealthVitalsDetailPayload.self, from: JSONEncoder().encode(shard.payload))
+        XCTAssertEqual(decoded.sleepingWristTempC, [sample])
+        XCTAssertTrue(decoded.sleepingWristTempDelta.isEmpty)
+    }
+
     func testSleepStagesAggregationComputesBreakdownAndBedWakeBounds() {
         let base = ISO8601DateFormatter().date(from: "2026-12-14T23:00:00Z")!
         let segments: [IOSHealthAggregation.RawSleepSegmentInput] = [
@@ -276,13 +296,14 @@ final class IOSHealthDetailAndSyncTests: XCTestCase {
         ]
         let transport = HealthSyncTransportDouble()
         var mirroredConsent: Bool?
+        var deviceID = "dev-1"
 
         let now = fixedNow
         let sync = IOSHealthSyncService(
             preferences: prefs,
             dataSource: dataSource,
             transportProvider: { transport },
-            deviceInfoProvider: { .init(deviceId: "dev-1", deviceName: "iPhone", platform: "ios", appVersion: "1.0") },
+            deviceInfoProvider: { .init(deviceId: deviceID, deviceName: "iPhone", platform: "ios", appVersion: "1.0") },
             onConsentMirror: { mirroredConsent = $0 },
             nowProvider: { now },
             calendar: utcCalendar
@@ -303,12 +324,18 @@ final class IOSHealthDetailAndSyncTests: XCTestCase {
         XCTAssertEqual(second, .unchanged)
         XCTAssertEqual(transport.uploadedRequests.count, 1)
 
+        // A new pairing has no shards, even if every local sample is unchanged.
+        deviceID = "dev-2"
+        let repaired = await sync.syncNow(forceFull: false)
+        XCTAssertEqual(repaired, .synced(summaries: 1, details: 1))
+        XCTAssertEqual(transport.uploadedRequests.last?.sourceDevice.deviceId, "dev-2")
+
         // Turning off blocks future syncs and clears mirrored consent
         sync.setSyncEnabled(false, triggerInitialSync: false)
         XCTAssertEqual(mirroredConsent, false)
         let afterOff = await sync.syncNow(forceFull: true)
         XCTAssertEqual(afterOff, .disabled)
-        XCTAssertEqual(transport.uploadedRequests.count, 1)
+        XCTAssertEqual(transport.uploadedRequests.count, 2)
     }
 }
 

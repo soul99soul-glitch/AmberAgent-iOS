@@ -9,9 +9,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.File
 import java.nio.file.Files
@@ -194,8 +191,8 @@ class HealthSyncStore(
             ensureOwnerOnlyDir(detailsRoot)
 
             val today = currentReferenceDate(nowMs, cleanTimezone)
-            val summaryCutoff = today.minusDays(summaryRetentionDays.toLong())
-            val detailCutoff = today.minusDays(detailRetentionDays.toLong())
+            val summaryCutoff = today.minusDays((summaryRetentionDays - 1).toLong())
+            val detailCutoff = today.minusDays((detailRetentionDays - 1).toLong())
 
             var upsertedSummaries = 0
             var skippedStaleSummaries = 0
@@ -285,34 +282,34 @@ class HealthSyncStore(
         requestedDeviceId: String? = null,
         includeWorkouts: Boolean = true,
     ): QueryOutcome<HealthSummaryQueryResponseDto> {
-        val nowMs = clockMs()
-        val today = currentReferenceDate(nowMs, null)
-        val range = resolveDateRange(
-            today = today,
-            days = days,
-            startDate = startDate,
-            endDate = endDate,
-            defaultDays = 7,
-            maxSpanDays = 365,
-        ) ?: return QueryOutcome.Invalid(400, "invalid_date_range")
-
-        val earliestCached = today.minusDays((summaryRetentionDays - 1).toLong())
-        val outsideCacheWindow = range.first.isBefore(earliestCached)
-
         return synchronized(lock) {
             val targetIds = selectDeviceIdsLocked(pairedDeviceIds, requestedDeviceId)
-            val metas = ArrayList<HealthSyncDeviceMeta>()
+            // A merged query follows the most recently synced source's calendar.
+            val metas = targetIds.mapNotNull { id ->
+                readJsonFile<HealthSyncDeviceMeta>(File(deviceDirectory(id), "meta.json"))
+            }.sortedByDescending { it.lastSyncedAtEpochMs }
+            val nowMs = clockMs()
+            val today = currentReferenceDate(nowMs, metas.firstOrNull()?.timezone)
+            val range = resolveDateRange(
+                today = today,
+                days = days,
+                startDate = startDate,
+                endDate = endDate,
+                defaultDays = 7,
+                maxSpanDays = 365,
+            ) ?: return QueryOutcome.Invalid(400, "invalid_date_range")
+
+            val earliestCached = today.minusDays((summaryRetentionDays - 1).toLong())
+            val outsideCacheWindow = range.first.isBefore(earliestCached)
+
             val bestByDate = LinkedHashMap<String, HealthSyncDailySummaryDto>()
 
             for (devId in targetIds) {
                 val devDir = deviceDirectory(devId)
-                val meta = readJsonFile<HealthSyncDeviceMeta>(File(devDir, "meta.json"))
-                if (meta != null) metas += meta
-
                 val summariesDir = File(devDir, "summaries")
                 if (!summariesDir.isDirectory) continue
 
-                var cursor = range.first
+                var cursor = maxOf(range.first, earliestCached)
                 while (!cursor.isAfter(range.second)) {
                     val dayStr = cursor.toString()
                     val shard = readJsonFile<HealthSyncDailySummaryDto>(File(summariesDir, "$dayStr.json"))
@@ -335,7 +332,7 @@ class HealthSyncStore(
                     range = HealthDateRangeDto(range.first.toString(), range.second.toString()),
                     cacheWindowDays = summaryRetentionDays,
                     outsideCacheWindow = outsideCacheWindow,
-                    sourceDevices = metas.sortedByDescending { it.lastSyncedAtEpochMs },
+                    sourceDevices = metas,
                     days = bestByDate.values.sortedBy { it.date },
                 )
             )
@@ -355,37 +352,37 @@ class HealthSyncStore(
         if (cleanDomain !in CANONICAL_DETAIL_DOMAINS) {
             return QueryOutcome.Invalid(400, "invalid_health_domain")
         }
-        val nowMs = clockMs()
-        val today = currentReferenceDate(nowMs, null)
-        val effectiveStart = startDate?.trim()?.takeIf { it.isNotEmpty() } ?: date?.trim()?.takeIf { it.isNotEmpty() }
-        val effectiveEnd = endDate?.trim()?.takeIf { it.isNotEmpty() } ?: date?.trim()?.takeIf { it.isNotEmpty() }
-        val range = resolveDateRange(
-            today = today,
-            days = if (effectiveStart == null && effectiveEnd == null) 1 else null,
-            startDate = effectiveStart,
-            endDate = effectiveEnd,
-            defaultDays = 1,
-            maxSpanDays = 31,
-        ) ?: return QueryOutcome.Invalid(400, "invalid_date_range")
-
-        val earliestCached = today.minusDays((detailRetentionDays - 1).toLong())
-        val outsideCacheWindow = range.first.isBefore(earliestCached)
-        val cleanWorkoutId = workoutId?.trim()?.takeIf { it.isNotEmpty() }
-
         return synchronized(lock) {
             val targetIds = selectDeviceIdsLocked(pairedDeviceIds, requestedDeviceId)
-            val metas = ArrayList<HealthSyncDeviceMeta>()
+            // A merged query follows the most recently synced source's calendar.
+            val metas = targetIds.mapNotNull { id ->
+                readJsonFile<HealthSyncDeviceMeta>(File(deviceDirectory(id), "meta.json"))
+            }.sortedByDescending { it.lastSyncedAtEpochMs }
+            val nowMs = clockMs()
+            val today = currentReferenceDate(nowMs, metas.firstOrNull()?.timezone)
+            val effectiveStart = startDate?.trim()?.takeIf { it.isNotEmpty() } ?: date?.trim()?.takeIf { it.isNotEmpty() }
+            val effectiveEnd = endDate?.trim()?.takeIf { it.isNotEmpty() } ?: date?.trim()?.takeIf { it.isNotEmpty() }
+            val range = resolveDateRange(
+                today = today,
+                days = if (effectiveStart == null && effectiveEnd == null) 1 else null,
+                startDate = effectiveStart,
+                endDate = effectiveEnd,
+                defaultDays = 1,
+                maxSpanDays = 31,
+            ) ?: return QueryOutcome.Invalid(400, "invalid_date_range")
+
+            val earliestCached = today.minusDays((detailRetentionDays - 1).toLong())
+            val outsideCacheWindow = range.first.isBefore(earliestCached)
+            val cleanWorkoutId = workoutId?.trim()?.takeIf { it.isNotEmpty() }
+
             val items = ArrayList<HealthSyncDetailShardDto>()
 
             for (devId in targetIds) {
                 val devDir = deviceDirectory(devId)
-                val meta = readJsonFile<HealthSyncDeviceMeta>(File(devDir, "meta.json"))
-                if (meta != null) metas += meta
-
                 val detailsRoot = File(devDir, "details")
                 if (!detailsRoot.isDirectory) continue
 
-                var cursor = range.first
+                var cursor = maxOf(range.first, earliestCached)
                 while (!cursor.isAfter(range.second)) {
                     val dayStr = cursor.toString()
                     val shardFile = File(File(detailsRoot, dayStr), "$cleanDomain.json")
@@ -410,7 +407,7 @@ class HealthSyncStore(
                     range = HealthDateRangeDto(range.first.toString(), range.second.toString()),
                     cacheWindowDays = detailRetentionDays,
                     outsideCacheWindow = outsideCacheWindow,
-                    sourceDevices = metas.sortedByDescending { it.lastSyncedAtEpochMs },
+                    sourceDevices = metas,
                     items = items.sortedWith(compareBy({ it.date }, { it.deviceId.orEmpty() })),
                 )
             )
@@ -425,13 +422,14 @@ class HealthSyncStore(
 
     fun purgeExpired(): Int = synchronized(lock) {
         if (!storageDir.isDirectory) return 0
-        val today = currentReferenceDate(clockMs(), null)
-        val summaryCutoff = today.minusDays(summaryRetentionDays.toLong())
-        val detailCutoff = today.minusDays(detailRetentionDays.toLong())
+        val nowMs = clockMs()
         var total = 0
         storageDir.listFiles()?.forEach { child ->
             if (child.isDirectory) {
-                total += pruneDeviceLocked(child, summaryCutoff, detailCutoff)
+                val meta = readJsonFile<HealthSyncDeviceMeta>(File(child, "meta.json"))
+                val today = currentReferenceDate(nowMs, meta?.timezone)
+                total += pruneDeviceLocked(child, today.minusDays((summaryRetentionDays - 1).toLong()),
+                    today.minusDays((detailRetentionDays - 1).toLong()))
             }
         }
         total
@@ -456,9 +454,9 @@ class HealthSyncStore(
     }
 
     private fun filterWorkoutDetail(shard: HealthSyncDetailShardDto, workoutId: String): HealthSyncDetailShardDto? {
-        val workouts = shard.payload["workouts"]?.jsonArray ?: return null
+        val workouts = shard.payload["workouts"] as? JsonArray ?: return null
         val matched = workouts.filter { elem ->
-            elem.jsonObject["id"]?.jsonPrimitive?.contentOrNull == workoutId
+            ((elem as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull == workoutId
         }
         if (matched.isEmpty()) return null
         val filteredPayload = buildJsonObject {

@@ -320,9 +320,10 @@ enum IOSGenUIWave2Runtime {
                     nextParts.append(part)
                     continue
                 }
+                let surfacePrefix = "fence_\(msgID.prefix(8))_p\(partCounter)"
                 let segments = GenUiNativeBridge.shared.splitTopLevelGenUiFences(
                     markdown: textPart.text,
-                    surfaceIdPrefix: "fence_\(msgID.prefix(8))_p\(partCounter)",
+                    surfaceIdPrefix: surfacePrefix,
                     sourceMessageId: msgID,
                     succeeded: allowSurface,
                     maxLiveChars: setting.maxWidgetCodeChars,
@@ -352,8 +353,8 @@ enum IOSGenUIWave2Runtime {
                         nextParts.append(merged)
                         _ = arbiter?.markShown(
                             kind: .nativeUi,
-                            sourceId: "fence_\(msgID.prefix(8))_p\(partCounter)",
-                            shownSurfaceId: "fence_\(msgID.prefix(8))_p\(partCounter)",
+                            sourceId: surfacePrefix,
+                            shownSurfaceId: surfacePrefix,
                             shownRevision: 1
                         )
                         hasExistingSurface = true

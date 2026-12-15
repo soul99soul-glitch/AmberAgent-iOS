@@ -99,7 +99,9 @@ import Observation
             }
             guard let self, !Task.isCancelled, isAddition || !self.previewAckSuppressed,
                   let clean = Self.cleanImmediateAckFallback(raw), !clean.isEmpty else { return }
-            self.previewImmediateAckText = clean
+            if !isAddition {
+                self.previewImmediateAckText = clean
+            }
             onPublish(clean)
         }
         #endif
@@ -129,6 +131,11 @@ import Observation
     func clearPhraseOnly() {
         waiting = false
         owner.clearPhraseOnly()
+    }
+
+    func publishPhrase(_ value: String) {
+        waiting = true
+        owner.publishPhrase(value)
     }
 
     func received(text: String, tools: [DesktopToolCall]) {

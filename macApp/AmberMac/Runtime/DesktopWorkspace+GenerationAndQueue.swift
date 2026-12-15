@@ -921,8 +921,19 @@ extension DesktopWorkspace {
         guard !trimmed.isEmpty,
               var active = activeTasks[token],
               active.conversationID == conversationID,
-              isAddition || !active.hasMainVisibleBodyArrived,
               let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        if isAddition {
+            // Interjection ack updates only the single-line status (matching iOS) and is discarded
+            // if the user withdrew all supplements for this run before the callback arrived.
+            let hasActiveSupplement = instructionQueue.contains {
+                $0.conversationID == conversationID && $0.kind == .supplement
+                    && $0.runID == token && ($0.status == .pending || $0.status == .delivering)
+            }
+            guard hasActiveSupplement else { return }
+            active.personaStatus?.publishPhrase(trimmed)
+            return
+        }
+        guard !active.hasMainVisibleBodyArrived, active.emittedImmediateAckText == nil else { return }
         active.emittedImmediateAckText = trimmed
         active.personaStatus?.clearPhraseOnly()
         activeTasks[token] = active

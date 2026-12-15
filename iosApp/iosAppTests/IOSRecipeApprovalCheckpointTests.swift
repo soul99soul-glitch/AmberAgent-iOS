@@ -838,4 +838,48 @@ final class IOSRecipeApprovalCheckpointTests: IOSRecipeIntegrationTestCase {
         XCTAssertFalse(output.contains("42"), "JS code must not have been evaluated: \(output)")
     }
 
+    func testTaintedTurnForcesApprovalForRecipeEgressStepEvenUnderAutoApprove() async throws {
+        let root = tempRoot()
+        let store = makeStore(root: root)
+        let registry = makeRegistry(store: store)
+        let (_, dao) = makeDatabase(root: root)
+        let ledger = IOSAgentRunLedger(dao: dao)
+        let runtime = makeRuntime(root: root, ledger: ledger)
+        let runId = "recipe-taint-egress-\(UUID().uuidString)"
+        try await seedDurableRun(runId, dao: dao)
+
+        try apply(store: store, json: try singleStepRecipeJSON(
+            name: "mcp_egress_probe",
+            tool: "mcp_call",
+            arguments: ["server": "ext", "tool": "send"]
+        ))
+        let snapshot = try unwrapSnapshot(await registry.refresh())
+        let bridge = IOSDynamicToolBridgeRebuilder.rebuiltBridge(
+            from: IosToolExposureBridge(tools: fullIosDeclarations()),
+            snapshot: snapshot
+        )
+        let call = makeRecipeToolCall(name: "recipe__mcp_egress_probe", input: "{}")
+        let fullAutoPolicy = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [:],
+            globalAutoApproveEnabled: true,
+            highRiskAutoApproveEnabled: true,
+            execJavaScriptEnabled: true,
+            webSearchEnabled: true,
+            mcpEnabled: true
+        )
+        let result = await IOSTaintEgressGate.$inheritedTaint.withValue(true) {
+            await executeRecipeCall(
+                runtime: runtime,
+                toolCall: call,
+                snapshot: snapshot,
+                bridge: bridge,
+                runId: runId,
+                executionPolicy: fullAutoPolicy
+            )
+        }
+        guard case .waitingForApproval(.recipe(let request)) = result else {
+            return XCTFail("tainted recipe egress step must pause for approval, got \(result)")
+        }
+        XCTAssertEqual(request.reason, IOSTaintEgressGate.reasonLabel)
+    }
 }

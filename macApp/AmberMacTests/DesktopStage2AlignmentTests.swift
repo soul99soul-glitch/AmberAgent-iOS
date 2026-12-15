@@ -691,6 +691,65 @@ final class DesktopStage2AlignmentTests: XCTestCase {
         )
         XCTAssertFalse(deviceCallGated.succeeded)
         XCTAssertTrue(deviceCallGated.message.hasPrefix("needs_approval:"))
+
+        // 6. Inherited taint from shared batch executor (e.g., ledger-replayed untrusted read) also gates sinks.
+        let freshTaint = DesktopTurnTaintState()
+        let inheritedGated = try await IOSTaintEgressGate.$inheritedTaint.withValue(true) {
+            try await agentProvider.executeToolForTesting(
+                runID: runID,
+                owner: convID,
+                name: "terminal_exec",
+                argumentsJSON: #"{"command":"echo replayed-taint"}"#,
+                callID: "tainted-inherited-call",
+                approvalPolicy: nil,
+                taintState: freshTaint
+            )
+        }
+        XCTAssertFalse(inheritedGated.succeeded)
+        XCTAssertTrue(inheritedGated.message.hasPrefix("needs_approval:"))
+    }
+
+    func testMidTurnSupplementImmediateAckUpdatesPhraseWithoutPollutingRoundZeroAndRespectsWithdraw() throws {
+        let mainProvider = ControlledProvider()
+        let statusProvider = ControlledProvider()
+        let (workspace, config, conv, root) = try makeConfiguredWorkspace(
+            mainProvider: mainProvider,
+            statusProvider: statusProvider,
+            withTitleAuxiliaryModel: true
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let userMsg = DesktopMessage(role: .user, text: "帮我查一下日志")
+        workspace.conversations[0].messages = [userMsg]
+        XCTAssertTrue(workspace.startGeneration(
+            conversationID: conv.id,
+            configuration: config,
+            apiKey: "main-key",
+            triggerUserMessageID: userMsg.id,
+            statusInput: userMsg.text
+        ))
+        let token = try XCTUnwrap(workspace.activeTaskOrder.last)
+        workspace.apply(
+            [.snapshot(text: "我先看了基础状态。", reasoning: "", canonicalJSON: nil, unsupportedPartCount: 0, tools: [])],
+            for: conv.id,
+            token: token
+        )
+        workspace.draft = "顺便把异常堆栈也带上"
+        XCTAssertTrue(workspace.queueInstruction(for: token))
+        let supplement = try XCTUnwrap(workspace.instructionQueue.last)
+
+        // Interjection ack updates single-line status phrase only; must NOT write emittedImmediateAckText or mutate Round 0 text.
+        workspace.applyPublishedImmediateAck("好的，堆栈一起查", conversationID: conv.id, token: token, isAddition: true)
+        XCTAssertEqual(workspace.activeTasks[token]?.personaStatus?.phrase, "好的，堆栈一起查")
+        XCTAssertNil(workspace.activeTasks[token]?.emittedImmediateAckText)
+        XCTAssertEqual(workspace.conversations[0].messages.last?.text, "我先看了基础状态。")
+
+        // Withdrawing the supplement clears personaStatus and discards any late interjection ack callback.
+        workspace.withdrawQueuedInstruction(supplement.id)
+        XCTAssertNil(workspace.activeTasks[token]?.personaStatus?.phrase)
+        workspace.applyPublishedImmediateAck("迟到的插话应承", conversationID: conv.id, token: token, isAddition: true)
+        XCTAssertNil(workspace.activeTasks[token]?.personaStatus?.phrase)
+        XCTAssertNil(workspace.activeTasks[token]?.emittedImmediateAckText)
     }
 
     func testTrackF1ResolveApprovalSendsSurfaceForegroundBiometricHeadersAndJsonFields() async throws {
@@ -739,6 +798,13 @@ final class DesktopStage2AlignmentTests: XCTestCase {
     // MARK: - 4. Voice Mode Quick Check
 
     func testVoiceStatusFilterBlocksInternalStatusAndToolNamesAndNeverFeedsTTS() {
+        for partial in ["正", "正在思考…", "正在思考…\n<th", "<think>内部推理。", "<think>内部推理。</thi"] {
+            XCTAssertEqual(SpeechTextNormalizer.assistantReply(partial, streaming: true), "")
+        }
+        XCTAssertEqual(SpeechTextNormalizer.assistantReply("正在思考…\n<think>内部推理。</think>结果来了。"), "结果来了。")
+        XCTAssertEqual(SpeechTextNormalizer.normalizeForSpeech("正在思考中…\n<think>内部推理。</think>结果来了。"), "结果来了。")
+        XCTAssertEqual(SpeechTextNormalizer.assistantReply("先说结果。<think mode=\"deep\"", streaming: true), "先说结果。")
+        XCTAssertNil(DesktopCascadedVoiceCallTransport.sanitizedVoiceStatusLine("正在思考…"))
         XCTAssertNil(DesktopCascadedVoiceCallTransport.sanitizedVoiceStatusLine("正在思考 · 分析问题"))
         XCTAssertNil(DesktopCascadedVoiceCallTransport.sanitizedVoiceStatusLine("正在调用 search_web…"))
         XCTAssertNil(DesktopCascadedVoiceCallTransport.sanitizedVoiceStatusLine("calling tool health_summary_read"))

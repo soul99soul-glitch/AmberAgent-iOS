@@ -18,6 +18,7 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
+import io.ktor.server.request.ApplicationReceivePipeline
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -157,6 +158,64 @@ class HealthSyncStoreAndRoutesTest {
               ]
             }
         """.trimIndent()
+    }
+
+    @Test
+    fun unpairDuringRequestBodyReadCannotRecreateDeletedShards() = testApplication {
+        val dir = Files.createTempDirectory("health-revoke").toFile()
+        val state = CloudGatewayState(dataDir = dir)
+        try {
+            val ios = state.pairDevice(state.issuePairingTicket(), "ios", "iPhone") as CloudGatewayState.PairResult.Success
+            application {
+                configureCloudGateway(state)
+                receivePipeline.intercept(ApplicationReceivePipeline.Before) {
+                    assertTrue(state.unpairDevice(ios.deviceId))
+                }
+            }
+            val response = client.post("/v2/health/sync") {
+                bearerAuth(ios.token)
+                contentType(ContentType.Application.Json)
+                setBody(syncPayloadJson(LocalDate.now(ZoneOffset.UTC), System.currentTimeMillis()))
+            }
+            assertEquals(401, response.status.value)
+            assertFalse(state.healthSyncStore.deviceDirectory(ios.deviceId).exists())
+        } finally {
+            state.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localMidnightAndInclusiveRetentionFollowSourceTimezone() = testApplication {
+        val dir = Files.createTempDirectory("health-local-day").toFile()
+        var now = Instant.parse("2026-12-15T16:05:00Z")
+        val state = CloudGatewayState(dataDir = dir, clockEpochSeconds = { now.epochSecond.toDouble() })
+        try {
+            val ios = state.pairDevice(state.issuePairingTicket(), "ios", "iPhone") as CloudGatewayState.PairResult.Success
+            application { configureCloudGateway(state) }
+            val today = LocalDate.parse("2026-12-16")
+            val response = client.post("/v2/health/sync") {
+                bearerAuth(ios.token)
+                contentType(ContentType.Application.Json)
+                setBody(syncPayloadJson(today, now.toEpochMilli(), extraOldSummaryDate = today.minusDays(90),
+                    extraOldDetailDate = today.minusDays(30)).replace("UTC", "Asia/Shanghai"))
+            }
+            assertEquals(200, response.status.value)
+            suspend fun count(path: String, field: String): Int {
+                val result = client.get("/v2/health/$path") { bearerAuth(ios.token) }
+                return json.parseToJsonElement(result.bodyAsText()).jsonObject.getValue(field).jsonArray.size
+            }
+            assertEquals(1, count("summary?days=1", "days"))
+            assertEquals(1, count("detail?domain=sleep_stages", "items"))
+            assertEquals(1, count("summary?days=100", "days"))
+            assertEquals(0, count("detail?domain=sleep_stages&date=${today.minusDays(30)}", "items"))
+            now = now.plusSeconds(30L * 86400)
+            assertEquals(0, count("detail?domain=sleep_stages&date=$today", "items"))
+            assertEquals(2, state.healthSyncStore.purgeExpired())
+        } finally {
+            state.close()
+            dir.deleteRecursively()
+        }
     }
 
     @Test

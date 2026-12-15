@@ -53,7 +53,9 @@ final class PersonaStatusOwner {
             request: ProviderRequest(generate: generate) { [weak self] value in
                 guard let self, let clean = value, !clean.isEmpty else { return }
                 guard isAddition || !self.ackSuppressedByMainBody else { return }
-                self.immediateAckText = clean
+                if !isAddition {
+                    self.immediateAckText = clean
+                }
                 onPublish(clean)
             }
         )

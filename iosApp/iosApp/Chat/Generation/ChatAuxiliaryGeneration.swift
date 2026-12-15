@@ -408,6 +408,7 @@ extension ChatViewModel {
         guard let run = runRegistry.existingRun(for: slot.conversationId) else { return }
         let state = run.state
         if isAddition {
+            guard slot.personaFollowupID != nil else { return }
             // Interjection ack updates the single-line status cleanly without colliding with Round 0 Step 0 text.
             slot.personaStatus.publishPhrase(ackText)
             if isCurrentConversation(state.conversationId) {

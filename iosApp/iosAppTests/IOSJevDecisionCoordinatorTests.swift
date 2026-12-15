@@ -708,6 +708,33 @@ final class IOSJevDecisionCoordinatorTests: XCTestCase {
 
     // MARK: Config change
 
+    func testProviderSwitchDuringKeyReadDoesNotCachePreviousKey() async {
+        let box = SettingsBox(makeSettings())
+        let transport = JevStubTransport { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "new-test-key")
+            return (Data(), self.httpResponse(status: 400))
+        }
+        let coordinator = IOSJevDecisionCoordinator(deps: .init(
+            client: IOSJevClient(transport: transport),
+            settingsProvider: { box.get() },
+            apiKeyProvider: {
+                var settings = box.get()
+                guard settings.apiStyle == .systemone else { return "new-test-key" }
+                // Simulate switching providers while the old keychain read is in flight.
+                settings.setAPIStyle(.geminiDecisions)
+                box.set(settings)
+                return "old-test-key"
+            },
+            now: { Date() }
+        ))
+        let (scopes, state, questions, context) = makeDecideCall()
+        for _ in 0..<2 {
+            _ = await coordinator.decide(useCase: .toolDiscovery, requiredScopes: scopes, state: state,
+                                         questions: questions, context: context, cacheKey: "switch")
+        }
+        XCTAssertEqual(transport.calls, 1)
+    }
+
     func testConfigChangeDuringFlightDiscardsResult() async {
         let box = SettingsBox(makeSettings())
         let gate = continuationGate()

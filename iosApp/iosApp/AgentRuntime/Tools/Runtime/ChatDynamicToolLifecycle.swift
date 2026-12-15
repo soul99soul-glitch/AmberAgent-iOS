@@ -196,7 +196,15 @@ final class ChatDynamicToolLifecycle {
                     request: request
                 )
                 return .waitingForApproval(.mcp(approval))
-            case .allowAutomatically:
+            case .allowAutomatically(let request):
+                if IOSTaintEgressGate.requiresHumanApproval {
+                    let approval = ChatToolApprovalRequestBuilder.iosShortcutRun(
+                        for: pending.toolCall,
+                        request: request,
+                        reason: IOSTaintEgressGate.reasonLabel
+                    )
+                    return .waitingForApproval(.mcp(approval))
+                }
                 break
             }
         }

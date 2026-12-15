@@ -421,6 +421,105 @@ final class IOSToolRuntimeTests: XCTestCase {
         XCTAssertTrue(text.contains("/workspace/tool-outputs/"), "Oversized output must spill to a workspace temp artifact with path pointer")
     }
 
+    func testTaintedCallRequiresFreshApprovalForTerminalAndSubAgent() async throws {
+        let runtime = makeRuntime()
+        runtime.autoApproveIshForRun("parent")
+        func granted() -> Bool {
+            runtime.isIshAutoApproved(toolName: "terminal_execute", input: "{}", runId: "parent", conversationId: nil)
+        }
+        XCTAssertTrue(granted())
+        let result = await IOSTaintEgressGate.$requiresHumanApproval.withValue(true) {
+            XCTAssertFalse(granted())
+            return await runtime.executeSubAgentParentTool(
+                name: "wm_type", arguments: "{}", runId: "parent", conversationId: "conversation"
+            )
+        }
+        guard case .needsApproval(let reason) = result else {
+            return XCTFail("Tainted subagent writes must pause for the parent")
+        }
+        XCTAssertEqual(reason, IOSTaintEgressGate.reasonLabel)
+        XCTAssertTrue(granted())
+    }
+
+    func testTaintedAllowlistedShortcutRequiresApproval() async throws {
+        let runtime = makeRuntime()
+        let allowlist = IOSShortcutAllowlistStore.shared
+        let priorEntries = allowlist.entries
+        defer { allowlist.setEntries(priorEntries) }
+        allowlist.setEntries(["打开客厅灯"])
+
+        let model = Model(
+            modelId: "gpt-4o-mini",
+            displayName: "GPT-4o Mini",
+            id: KotlinUuid.companion.random(),
+            type: .chat,
+            customHeaders: [],
+            customBodies: [],
+            inputModalities: [],
+            outputModalities: [],
+            abilities: [],
+            tools: Set<BuiltInTools>(),
+            contextWindowTokens: nil,
+            providerOverwrite: nil
+        )
+        let provider = IOSCouncilRoomRunner.makeProviderSetting(
+            baseUrl: "https://example.com/v1",
+            apiKey: "test-key"
+        )
+        let params = TextGenerationParams(
+            model: model,
+            temperature: nil,
+            topP: nil,
+            maxTokens: nil,
+            tools: IOSShortcutRunnerToolCatalog.declarations,
+            reasoningLevel: .off,
+            customHeaders: [],
+            customBody: []
+        )
+        let toolCall = UIMessagePart.Tool(
+            toolCallId: "shortcut-taint-1",
+            toolName: IOSShortcutRunnerToolCatalog.toolName,
+            input: #"{"name":"打开客厅灯","input":"secret"}"#,
+            output: [],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        let context = ChatPendingToolApproval(
+            toolCall: toolCall,
+            providerSetting: provider,
+            params: params,
+            runId: "run-shortcut-taint",
+            startedAt: 1,
+            inputDigest: "digest",
+            conversationId: nil,
+            baseMessages: [UIMessage.companion.assistant(prompt: "")]
+        )
+        let outcome = await IOSTaintEgressGate.$requiresHumanApproval.withValue(true) {
+            await runtime.execute(
+                ChatPendingToolCall(kind: .advanced, toolCall: toolCall),
+                context: context
+            )
+        }
+        guard case .waitingForApproval(.mcp(let request)) = outcome else {
+            return XCTFail("Tainted allowlisted shortcut must pause for approval, got \(outcome)")
+        }
+        XCTAssertEqual(request.toolName, IOSShortcutRunnerToolCatalog.toolName)
+        XCTAssertEqual(request.reason, IOSTaintEgressGate.reasonLabel)
+    }
+
+    func testSpillsWithSharedCallIdPrefixDoNotOverwriteEachOther() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let workspace = IOSWorkspaceStore(baseDirectory: temp)
+        let now = Date()
+        let first = try XCTUnwrap(workspace.saveToolOutputSpill(
+            toolName: "scrape_web", toolCallId: "call_same_prefix_001", content: "first", now: now))
+        let second = try XCTUnwrap(workspace.saveToolOutputSpill(
+            toolName: "scrape_web", toolCallId: "call_same_prefix_002", content: "second", now: now))
+        XCTAssertNotEqual(first.workspacePath, second.workspacePath)
+    }
+
     func testDynamicToolOutputBudgetScalesWithContextWindowAndSpillsReadableWorkspaceArtifact() async throws {
         // Standard vs rich content scaling inside [64K, 240K]
         let standardSmall = IOSToolOutputLimits.maxOutputChars(forToolName: "search_web", contextWindowTokens: 128_000)

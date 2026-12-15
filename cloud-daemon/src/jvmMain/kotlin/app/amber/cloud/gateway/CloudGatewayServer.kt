@@ -368,7 +368,7 @@ fun Application.configureCloudGateway(
             val toolCallId = body["toolCallId"]?.jsonPrimitive?.contentOrNull
             val allow = body["allow"]?.jsonPrimitive?.booleanOrNull
 
-            val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
+            val surfaceHeader = call.approvalSurface()
             val trustedNativeSurface = device.isTrustedApprovalSurface(surfaceHeader) && call.hasApprovalVerification(
                 trustedForeground = body["trustedForeground"]?.jsonPrimitive?.booleanOrNull,
                 biometricVerified = body["biometricVerified"]?.jsonPrimitive?.booleanOrNull,
@@ -379,7 +379,7 @@ fun Application.configureCloudGateway(
                 toolCallId = toolCallId,
                 allow = allow,
                 actorDevice = device.id,
-                trustedForegroundSource = trustedNativeSurface,
+                trustedForegroundSource = surfaceHeader != null && trustedNativeSurface,
                 trustedNativeSurface = trustedNativeSurface,
             )
             if (decisionResult.error != null) {
@@ -569,6 +569,12 @@ private fun buildPairingBootstrap(
     )
 }
 
+// Only ordinary approvals and the owner's local sync may omit the surface on legacy clients.
+internal fun ApplicationCall.approvalSurface(): String? {
+    val headers = request.headers.getAll("X-Amber-Surface") ?: return null
+    return headers.singleOrNull()?.trim()?.lowercase() ?: "invalid"
+}
+
 // Both API versions accept client assertions in headers or JSON. A conflicting value vetoes approval.
 internal fun ApplicationCall.hasApprovalVerification(trustedForeground: Boolean?, biometricVerified: Boolean?): Boolean {
     fun confirmed(header: String, body: Boolean?): Boolean {
@@ -581,5 +587,4 @@ internal fun ApplicationCall.hasApprovalVerification(trustedForeground: Boolean?
 
 internal fun PairedDevice.isTrustedApprovalSurface(surface: String?): Boolean =
     trustedApprovalSurface && platform.trim().lowercase() in CloudGatewayState.NATIVE_PLATFORMS &&
-        // DesktopCloudClient omits the surface header, older native clients send "foreground".
         (surface == null || surface == "app" || surface == "foreground")

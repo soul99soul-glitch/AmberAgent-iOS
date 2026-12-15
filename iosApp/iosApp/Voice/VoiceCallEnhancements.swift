@@ -479,7 +479,7 @@ enum VoiceDualTrackFormatter {
         producedVisibleTimelineReply: Bool = true,
         maxSpokenChars: Int = defaultMaxSpokenChars
     ) -> VoiceDualTrackResult {
-        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = SpeechTextNormalizer.assistantReply(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return VoiceDualTrackResult(spokenSummary: "已完成处理。", hasRichScreenContent: false)
         }
@@ -546,7 +546,7 @@ enum VoiceDualTrackFormatter {
         _ rawText: String,
         producedVisibleTimelineReply: Bool
     ) -> String {
-        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = SpeechTextNormalizer.assistantReply(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "已完成处理。" }
         let result = format(trimmed, producedVisibleTimelineReply: producedVisibleTimelineReply)
         if !producedVisibleTimelineReply && !result.hasRichScreenContent { return trimmed }
@@ -558,7 +558,7 @@ enum VoiceDualTrackFormatter {
 
     /// Strips fenced code blocks, Markdown syntax, tables, bare URLs, and citation tags.
     static func stripFormatting(_ raw: String) -> String {
-        var text = raw
+        var text = SpeechTextNormalizer.assistantReply(raw)
 
         if text.contains("|") {
             text = ChatStreamingMarkdownBlockParser.blocks(in: text).compactMap {
@@ -727,7 +727,7 @@ struct VoiceMilestoneThrottle: Sendable {
 
     static func isInternal(_ text: String) -> Bool {
         let line = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).lowercased()
-        return noisyStatusLines.contains(line)
+        return text.localizedCaseInsensitiveContains("<think>") || noisyStatusLines.contains(line)
             || ["正在思考", "思考中", "正在调用", "调用工具", "正在使用工具", "正在转交", "正在由 amber 主脑", "正在交给 amber 主脑", "正在处理任务", "thinking...", "calling tool"].contains(where: line.hasPrefix)
             || line.range(of: #"[a-z][a-z0-9]*_[a-z0-9_]+|^tool\s*[:：]|^mcp[.:]"#, options: .regularExpression) != nil
     }

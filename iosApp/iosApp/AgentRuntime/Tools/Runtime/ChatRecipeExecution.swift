@@ -173,6 +173,9 @@ final class ChatRecipeExecution {
     ) async -> RecipeAdvanceOutcome {
         var runner = makeRecipeRunner(manifest: state.manifest, context: context, bridge: bridge)
         var skipGate = skipGateForFirstStep
+        var recipeTainted = IOSTaintEgressGate.inheritedTaint
+            || IOSTaintEgressGate.currentTurnIsTainted(context.baseMessages)
+            || state.plan.steps.prefix(state.nextStepIndex).contains { IOSTaintEgressGate.isUntrustedSource($0.tool) }
         while state.nextStepIndex < state.plan.steps.count {
             let step = state.plan.steps[state.nextStepIndex]
             runner = makeRecipeRunner(
@@ -286,11 +289,20 @@ final class ChatRecipeExecution {
             }
 
             if !skipGate {
-                switch await recipeStepGate(
+                let gateDecision: RecipeStepGate
+                let baseGate = await recipeStepGate(
                     tool: step.tool,
                     argsJSON: argsJSON,
                     context: context
-                ) {
+                )
+                if case .proceed = baseGate,
+                   recipeTainted,
+                   IOSTaintEgressGate.isEgress(toolName: step.tool, input: argsJSON) {
+                    gateDecision = .approvalRequired(reason: IOSTaintEgressGate.reasonLabel)
+                } else {
+                    gateDecision = baseGate
+                }
+                switch gateDecision {
                 case .unsupported(let reason):
                     let error = IOSRecipeRunError.stepFailed(stepId: step.id, tool: step.tool, message: reason)
                     await recordRecipeLevelFinished(
@@ -378,10 +390,15 @@ final class ChatRecipeExecution {
             skipGate = false
 
             do {
-                let output = try await runner.runStep(
-                    plan: state.plan, step: step, executionId: state.executionId,
-                    inputs: state.inputs, stepOutputs: state.stepOutputs
-                )
+                let output = try await IOSTaintEgressGate.$inheritedTaint.withValue(recipeTainted) {
+                    try await runner.runStep(
+                        plan: state.plan, step: step, executionId: state.executionId,
+                        inputs: state.inputs, stepOutputs: state.stepOutputs
+                    )
+                }
+                if IOSTaintEgressGate.isUntrustedSource(step.tool) {
+                    recipeTainted = true
+                }
                 state.stepOutputs[step.id] = output
                 state.completedSteps.append(step.id)
                 state.nextStepIndex += 1

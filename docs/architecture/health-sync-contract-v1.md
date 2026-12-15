@@ -58,7 +58,7 @@ All metric fields are nullable/optional. Units are fixed and canonical across al
     "vo2MaxMlKgMin": 46.5,
     "bloodOxygenPct": 98.4,
     "respiratoryRateBpm": 14.8,
-    "sleepingWristTempDeltaC": 0.12,
+    "sleepingWristTempC": 35.42,
     "bloodPressureSystolicMmHg": 118.0,
     "bloodPressureDiastolicMmHg": 76.0,
     "bloodGlucoseMgDl": 92.0
@@ -104,6 +104,8 @@ All metric fields are nullable/optional. Units are fixed and canonical across al
   ]
 }
 ```
+
+The optional `sleepingWristTempC` field carries [HealthKit’s absolute sleeping wrist temperature](https://developer.apple.com/documentation/healthkit/hkquantitytypeidentifier/applesleepingwristtemperature) in degrees Celsius. Reserve `sleepingWristTempDeltaC` and `sleepingWristTempDelta` for actual differences from a known baseline. Omit the summary delta and leave the detail delta array empty when no baseline is available.
 
 ### HealthKit 4-Category Coverage (iOS)
 
@@ -218,7 +220,8 @@ Each detail shard in `details[]` has the envelope:
   {
     "bloodOxygen": [{ "timestampIso": "...", "pct": 98.5, "sourceName": "Apple Watch" }],
     "respiratoryRate": [{ "timestampIso": "...", "bpm": 14.5, "sourceName": "Apple Watch" }],
-    "sleepingWristTempDelta": [{ "timestampIso": "...", "deltaC": 0.12, "sourceName": "Apple Watch" }],
+    "sleepingWristTempC": [{ "timestampIso": "...", "value": 35.42, "sourceName": "Apple Watch" }],
+    "sleepingWristTempDelta": [],
     "bloodPressure": [{ "timestampIso": "...", "systolicMmHg": 118.0, "diastolicMmHg": 76.0, "sourceName": "Health" }],
     "bloodGlucose": [{ "timestampIso": "...", "mgDl": 92.0, "sourceName": "Health" }],
     "vo2Max": [{ "timestampIso": "...", "mlKgMin": 46.5, "sourceName": "Apple Watch" }],

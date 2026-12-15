@@ -842,8 +842,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
-        let taintForcedApproval = taintState.requiresForcedApproval(
-            for: tool.toolName,
+        let isTurnTainted = taintState.isTainted || IOSTaintEgressGate.inheritedTaint
+        let taintForcedApproval = isTurnTainted && DesktopTaintGuard.isProtectedSink(
+            toolName: tool.toolName,
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )

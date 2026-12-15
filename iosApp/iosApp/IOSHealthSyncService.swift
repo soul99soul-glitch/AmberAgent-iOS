@@ -15,6 +15,7 @@ final class IOSHealthSyncPreferenceStore {
 
     private static let enabledKey = "ios.health.cloudSync.enabled.v1"
     private static let lastSyncedAtMsKey = "ios.health.cloudSync.lastSyncedAtMs.v1"
+    private static let syncedDeviceKey = "ios.health.cloudSync.syncedDevice.v1"
     private static let shardHashesKey = "ios.health.cloudSync.shardHashes.v1"
 
     private let defaults: UserDefaults
@@ -48,12 +49,18 @@ final class IOSHealthSyncPreferenceStore {
         }
     }
 
+    var syncedDeviceID: String? {
+        get { defaults.string(forKey: Self.syncedDeviceKey) }
+        set { defaults.set(newValue, forKey: Self.syncedDeviceKey) }
+    }
+
     var shardHashes: [String: String] {
         get { (defaults.dictionary(forKey: Self.shardHashesKey) as? [String: String]) ?? [:] }
         set { defaults.set(newValue, forKey: Self.shardHashesKey) }
     }
 
     func clearSyncCursor() {
+        defaults.removeObject(forKey: Self.syncedDeviceKey)
         defaults.removeObject(forKey: Self.shardHashesKey)
         defaults.removeObject(forKey: Self.lastSyncedAtMsKey)
     }
@@ -249,7 +256,8 @@ final class IOSDefaultHealthSyncDataSource: IOSHealthSyncDataSource {
             return IOSHealthSyncDetailShard(date: date, domain: response.domain.rawValue, capturedAtEpochMs: response.capturedAtEpochMs, payload: .workoutsDetail(p))
         case .vitals:
             guard let p = response.vitals else { return nil }
-            let hasAny = !p.bloodOxygen.isEmpty || !p.respiratoryRate.isEmpty || !p.sleepingWristTempDelta.isEmpty
+            let hasAny = !p.bloodOxygen.isEmpty || !p.respiratoryRate.isEmpty
+                || p.sleepingWristTempC?.isEmpty == false || !p.sleepingWristTempDelta.isEmpty
                 || !p.bloodPressure.isEmpty || !p.bloodGlucose.isEmpty || !p.vo2Max.isEmpty
                 || !p.restingHeartRate.isEmpty || !p.walkingHeartRate.isEmpty
             guard hasAny else { return nil }
@@ -424,18 +432,23 @@ final class IOSHealthSyncService {
             return await existing.value
         }
 
+        let sourceDevice = deviceInfoProvider()
         let task = Task { @MainActor [weak self] () -> IOSHealthSyncOutcome in
             guard let self else { return .disabled }
-            return await self.performSync(transport: transport, now: now, forceFull: forceFull)
+            return await self.performSync(transport: transport, sourceDevice: sourceDevice, now: now, forceFull: forceFull)
         }
         activeSyncTask = task
         let outcome = await task.value
-        activeSyncTask = nil
+        if activeSyncTask == task {
+            activeSyncTask = nil
+            isSyncing = false
+        }
         return outcome
     }
 
     private func performSync(
         transport: any IOSHealthSyncTransport,
+        sourceDevice: IOSHealthSyncSourceDevice,
         now: Date,
         forceFull: Bool
     ) async -> IOSHealthSyncOutcome {
@@ -443,7 +456,6 @@ final class IOSHealthSyncService {
         isSyncing = true
         lastSyncError = nil
         lastAttemptAt = now
-        defer { isSyncing = false }
 
         guard let summaryRange = IOSHealthAggregation.resolveRange(
             days: Self.summaryRetentionDays,
@@ -485,7 +497,9 @@ final class IOSHealthSyncService {
             )
             guard preferences.isSyncEnabled else { return .disabled }
 
-            var storedHashes = forceFull ? [:] : preferences.shardHashes
+            try Task.checkCancellation()
+            let sameSource = preferences.syncedDeviceID == sourceDevice.deviceId
+            var storedHashes = forceFull || !sameSource ? [:] : preferences.shardHashes
             var pendingSummaries: [(key: String, hash: String, item: IOSHealthFullDailySummary)] = []
             var pendingDetails: [(key: String, hash: String, item: IOSHealthSyncDetailShard)] = []
 
@@ -516,7 +530,6 @@ final class IOSHealthSyncService {
                 return .unchanged
             }
 
-            let sourceDevice = deviceInfoProvider()
             let capturedAtMs = Int64((now.timeIntervalSince1970 * 1_000).rounded())
             let tzId = calendar.timeZone.identifier
 
@@ -543,7 +556,9 @@ final class IOSHealthSyncService {
                     dailySummaries: sBatch.map(\.item),
                     details: dBatch.map(\.item)
                 )
+                guard deviceInfoProvider().deviceId == sourceDevice.deviceId else { return .notPaired }
                 let response = try await transport.syncHealth(request)
+                try Task.checkCancellation()
                 totalUpsertedSummaries += response.upsertedSummaries
                 totalUpsertedDetails += response.upsertedDetails
 
@@ -561,6 +576,7 @@ final class IOSHealthSyncService {
                 return validDetailPrefixSet.contains { key.hasPrefix($0) }
             }
             preferences.shardHashes = prunedHashes
+            preferences.syncedDeviceID = sourceDevice.deviceId
             preferences.lastSyncedAtMs = capturedAtMs
             lastSyncedAt = now
             lastUpsertedSummaries = totalUpsertedSummaries
@@ -569,6 +585,7 @@ final class IOSHealthSyncService {
         } catch is CancellationError {
             return .disabled
         } catch {
+            guard !Task.isCancelled else { return .disabled }
             let msg = error.localizedDescription
             lastSyncError = msg
             return .failed(msg)

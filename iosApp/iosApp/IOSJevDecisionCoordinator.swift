@@ -118,7 +118,7 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
     private var activeInFlightByRun: [String: Int] = [:]
     private var activeInFlight = 0
     private var shadowInFlight = 0
-    private var cachedApiKey: String?
+    private var cachedApiKey: (style: IOSJevAPIStyle, value: String)?
 
     private var consecutiveTransientFailures = 0
     private var cooldownUntil: Date?
@@ -358,7 +358,9 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
             }
             return results
         }
-        let rawApiKey: String = synchronized { cachedApiKey } ?? deps.apiKeyProvider()
+        let rawApiKey = synchronized {
+            cachedApiKey?.style == settings.apiStyle ? cachedApiKey?.value : nil
+        } ?? deps.apiKeyProvider()
         let apiKey = IOSJevClient.sanitizedAPIKey(rawApiKey)
         guard !apiKey.isEmpty else {
             for item in prepared {
@@ -367,9 +369,12 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
             }
             return results
         }
-        synchronized { cachedApiKey = apiKey }
-        guard synchronized({ configurationChangeDepth == 0 && configurationEpoch == epochAtStart }),
-              deps.settingsProvider().revision == settings.revision else {
+        // An old Keychain read may finish after the provider change cleared the cache.
+        guard deps.settingsProvider().revision == settings.revision, synchronized({
+            guard configurationChangeDepth == 0, configurationEpoch == epochAtStart else { return false }
+            cachedApiKey = (settings.apiStyle, apiKey)
+            return true
+        }) else {
             for item in prepared { results[item.part.id] = .skipped(reason: "config_changed") }
             return results
         }

@@ -176,11 +176,6 @@ final class IOSThreadOrchestrationToolService {
         func steerActiveJob(runId: String, message: String) -> Bool
     }
 
-
-
-
-
-
     private let conversationStoreProvider: () -> IOSConversationStore?
     private let mailboxDaoProvider: () -> MailboxDao
     private let threadEdgeDaoProvider: () -> ThreadEdgeDao

@@ -801,7 +801,7 @@ extension ChatToolRuntime {
         })
     }
 
-    private func executeSubAgentParentTool(
+    func executeSubAgentParentTool(
         name: String,
         arguments: String,
         runId: String,
@@ -812,6 +812,11 @@ extension ChatToolRuntime {
             || IOSSubAgentToolPolicy.browserAutomationToolNames.contains(name)
             || ToolKt.isExpandedMcpToolName(name: name) else {
             return .denied("SubAgent parent scope does not allow \(name).")
+        }
+
+        // This adapter dispatches directly, outside the foreground auto-approval review.
+        if !isApprovedByParent, IOSTaintEgressGate.requiresHumanApproval {
+            return .needsApproval(IOSTaintEgressGate.reasonLabel)
         }
 
         if IOSSearchExecutor.supportedToolNames.contains(name) {

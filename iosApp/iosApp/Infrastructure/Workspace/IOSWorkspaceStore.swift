@@ -984,7 +984,7 @@ final class IOSWorkspaceStore: Equatable {
             let rawSuffix = toolCallId.trimmingCharacters(in: .whitespacesAndNewlines)
             let suffixSource = rawSuffix.isEmpty ? UUID().uuidString : rawSuffix
             let safeId = Self.safeFileName(suffixSource).prefix(16)
-            let filename = "\(safeTool)-\(safeId)-\(Int(now.timeIntervalSince1970)).txt"
+            let filename = "\(safeTool)-\(safeId)-\(UUID().uuidString).txt"
             let destination = toolOutputsDirectory.appendingPathComponent(filename, isDirectory: false)
             try Data(content.utf8).write(to: destination, options: [.atomic])
             pruneToolOutputSpills(now: now)
