@@ -205,8 +205,7 @@ class Stage2ApprovalAndDelegationTest {
         assertEquals(true, approvalObj["requiresLocalApproval"]?.jsonPrimitive?.booleanOrNull)
         assertEquals("ssh_profile_create: prod.internal", approvalObj["targetSummary"]?.jsonPrimitive?.contentOrNull)
 
-        // H-02 temporary containment: self-declared foreground/biometric headers are never accepted
-        // as proof for remote L3 approval; target-local L3 stays 403 and remote deny remains 200.
+        // A target-local session still rejects even a verified foreground phone.
         val deny403 = client.post("/v1/amber/decision") {
             bearerAuth(token)
             header("X-Amber-Trusted-Foreground", "true")
@@ -225,6 +224,7 @@ class Stage2ApprovalAndDelegationTest {
 
         val allowSelfDeclared403 = client.post("/v1/amber/decision") {
             bearerAuth(token)
+            header("X-Amber-Surface", "app")
             header("X-Amber-Trusted-Foreground", "true")
             header("X-Amber-Biometric-Verified", "true")
             contentType(ContentType.Application.Json)

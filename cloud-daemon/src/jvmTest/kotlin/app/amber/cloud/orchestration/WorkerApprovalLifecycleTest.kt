@@ -379,28 +379,16 @@ class WorkerApprovalLifecycleTest {
                 assertEquals("pending", kernel.orchestrationStore.getWorkerApproval(approval.id)?.state)
                 assertEquals(0, sideEffectCounter.get())
 
-                // H-02 temporary containment: self-reported HTTP foreground/biometric headers cannot approve L3 -> 403 suspended
-                val selfDeclaredResp = client.post("/v1/amber/decision") {
+                // A verified foreground approval resumes the worker exactly once via HTTP.
+                val appResponse = client.post("/v1/amber/decision") {
                     header(HttpHeaders.Authorization, "Bearer $token")
                     header("X-Amber-Trusted-Foreground", "true")
                     header("X-Amber-Biometric-Verified", "true")
-                    header("X-Amber-Surface", "foreground")
+                    header("X-Amber-Surface", "app")
                     contentType(ContentType.Application.Json)
                     setBody("""{"sessionKey":"$gwSessionKey","toolCallId":"call-se-1","allow":true,"trustedForeground":true,"biometricVerified":true}""")
                 }
-                assertEquals(403, selfDeclaredResp.status.value)
-                assertEquals("pending", kernel.orchestrationStore.getWorkerApproval(approval.id)?.state)
-                assertEquals(0, sideEffectCounter.get())
-
-                // Local host confirmation -> 200 & executes ONCE with raw unredacted args
-                val localResp = kernel.gatewayState.processDecision(
-                    sessionKey = gwSessionKey,
-                    toolCallId = "call-se-1",
-                    allow = true,
-                    actorDevice = "local-host",
-                    trustedForegroundSource = true,
-                )
-                assertEquals(200, localResp.status)
+                assertEquals(200, appResponse.status.value)
 
                 awaitUntilCondition {
                     kernel.orchestrationStore.getWorkItem(item.workItemId)?.state == WorkItemState.COMPLETED

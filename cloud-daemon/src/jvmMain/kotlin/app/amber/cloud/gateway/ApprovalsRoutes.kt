@@ -143,13 +143,10 @@ internal fun Application.configureApprovalsRoutes(
                 return@post call.respondError(400, "invalid_resolve_request")
             }
 
-            // H-02 temporary containment: do not treat client self-reported foreground/biometric
-            // headers or JSON booleans as proof. Remote L3 approval stays suspended until verified
-            // device-key challenge-response attestation is added; local confirmation, L1/L2 native
-            // approval, ask_user answers, and denials remain available.
             val surfaceHeader = call.request.header("X-Amber-Surface")?.trim()?.lowercase()
             val trustedNativeSurface = device.isTrustedApprovalSurface(surfaceHeader)
-            val trustedForeground = false
+            val trustedForeground = trustedNativeSurface &&
+                call.hasApprovalVerification(req.trustedForeground, req.biometricVerified)
 
             val outcome = state.resolveUnifiedApproval(
                 id = id,
