@@ -171,12 +171,13 @@ final class IOSDeviceToolConsentStore {
         var mediaBridge: Bool = false
         var calendar: Bool = false
         var reminders: Bool = false
+        var health: Bool = false
         var screenSnapshot: Bool = false
 
         init() {}
 
         private enum CodingKeys: String, CodingKey {
-            case deviceStatus, clipboard, mediaBridge, calendar, reminders, screenSnapshot
+            case deviceStatus, clipboard, mediaBridge, calendar, reminders, health, screenSnapshot
         }
 
         init(from decoder: Decoder) throws {
@@ -186,6 +187,7 @@ final class IOSDeviceToolConsentStore {
             mediaBridge = try c.decodeIfPresent(Bool.self, forKey: .mediaBridge) ?? false
             calendar = try c.decodeIfPresent(Bool.self, forKey: .calendar) ?? false
             reminders = try c.decodeIfPresent(Bool.self, forKey: .reminders) ?? false
+            health = try c.decodeIfPresent(Bool.self, forKey: .health) ?? false
             screenSnapshot = try c.decodeIfPresent(Bool.self, forKey: .screenSnapshot) ?? false
         }
     }
@@ -225,13 +227,17 @@ final class IOSDeviceToolConsentStore {
         get { state.reminders }
         set { update { $0.reminders = newValue } }
     }
+    var health: Bool {
+        get { state.health }
+        set { update { $0.health = newValue } }
+    }
     var screenSnapshot: Bool {
         get { state.screenSnapshot }
         set { update { $0.screenSnapshot = newValue } }
     }
 
     var anyEnabled: Bool {
-        state.deviceStatus || state.clipboard || state.mediaBridge || state.calendar || state.reminders || state.screenSnapshot
+        state.deviceStatus || state.clipboard || state.mediaBridge || state.calendar || state.reminders || state.health || state.screenSnapshot
     }
 
     var consentMap: [String: Bool] {
@@ -241,6 +247,7 @@ final class IOSDeviceToolConsentStore {
             "mediaBridge": state.mediaBridge,
             "calendar": state.calendar,
             "reminders": state.reminders,
+            "health": state.health,
             "screen.snapshot": state.screenSnapshot,
         ]
     }
@@ -272,6 +279,8 @@ final class IOSDeviceToolExecutor {
         "device_media_read",
         "local_calendar_list",
         "local_reminders_list",
+        IOSHealthAgentToolCatalog.toolName,
+        IOSHealthAgentToolCatalog.detailToolName,
     ]
 
     struct MediaAssetSummary: Sendable, Equatable {
@@ -323,6 +332,7 @@ final class IOSDeviceToolExecutor {
         case "device_media_latest", "device_media_search", "device_media_read": "mediaBridge"
         case "local_calendar_list": "calendar"
         case "local_reminders_list": "reminders"
+        case IOSHealthAgentToolCatalog.toolName, IOSHealthAgentToolCatalog.detailToolName: "health"
         case "screen.snapshot": "screen.snapshot"
         default: nil
         }
@@ -602,6 +612,30 @@ final class IOSDeviceToolExecutor {
                     "capturedAtMs": startedMs,
                 ])
             }
+
+        case IOSHealthAgentToolCatalog.toolName:
+            let inputData = (try? JSONSerialization.data(
+                withJSONObject: call.args.mapValues(\.jsonAny),
+                options: [.sortedKeys]
+            )) ?? Data("{}".utf8)
+            let raw = await IOSHealthAgentToolExecutor.execute(input: String(decoding: inputData, as: UTF8.self))
+            if let parsed = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] {
+                let ok = (parsed["ok"] as? Bool) ?? false
+                return finish(ok ? "ok" : "error", parsed)
+            }
+            return finish("error", ["reason": "health_encode_failed"])
+
+        case IOSHealthAgentToolCatalog.detailToolName:
+            let inputData = (try? JSONSerialization.data(
+                withJSONObject: call.args.mapValues(\.jsonAny),
+                options: [.sortedKeys]
+            )) ?? Data("{}".utf8)
+            let raw = await IOSHealthDetailToolExecutor.execute(input: String(decoding: inputData, as: UTF8.self))
+            if let parsed = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] {
+                let ok = (parsed["ok"] as? Bool) ?? false
+                return finish(ok ? "ok" : "error", parsed)
+            }
+            return finish("error", ["reason": "health_encode_failed"])
 
         default:
             return finish("unsupported", ["reason": "unsupported_tool"])

@@ -111,6 +111,10 @@ final class IOSCapabilityRegistryTests: XCTestCase {
             "ios.health.read"
         )
         XCTAssertEqual(
+            IOSCapabilityRegistry.capability(forToolName: IOSHealthAgentToolCatalog.detailToolName)?.id,
+            "ios.health.read"
+        )
+        XCTAssertEqual(
             IOSCapabilityRegistry.capability(forToolName: IOSAppleAgentToolCatalog.calendarEventsList)?.id,
             "ios.calendar.full"
         )

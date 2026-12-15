@@ -34,8 +34,8 @@ struct IOSSyncBackup {
         "conversation-recaps.json",
         threadEdgesEntry,
     ]
-    private static let healthToolName = IOSHealthAgentToolCatalog.toolName
-    private static let healthToolNameUTF8 = Data(healthToolName.utf8)
+    private static let healthToolNames = IOSHealthAgentToolCatalog.toolNames
+    private static let healthToolNamesUTF8 = healthToolNames.map { Data($0.utf8) }
     private static let executionCardKeyUTF8 = Data(ChatExecutionCardMetadata.key.utf8)
 
     /// Exports an encrypted backup archive. Includes settings (always) plus an
@@ -145,7 +145,7 @@ struct IOSSyncBackup {
                 guard let document = try await storage.exportConversationDocument(id: id) else { continue }
                 let data = Data(document.utf8)
                 // SQLite exports canonical Kotlin JSON, where ASCII metadata keys are literal.
-                if data.range(of: healthToolNameUTF8) != nil || data.range(of: executionCardKeyUTF8) != nil {
+                if healthToolNamesUTF8.contains(where: { data.range(of: $0) != nil }) || data.range(of: executionCardKeyUTF8) != nil {
                     let sources = autoreleasepool { HealthSources(data) }
                     guard !sources.isProtected else { continue }
                     for lineID in sources.legacyLineIDs {
@@ -327,7 +327,11 @@ struct IOSSyncBackup {
 
         private mutating func inspect(_ value: Any) {
             if let object = value as? [String: Any] {
-                if object["toolName"] as? String == healthToolName || object["tool_name"] as? String == healthToolName {
+                if let name = object["toolName"] as? String, healthToolNames.contains(name) {
+                    isProtected = true
+                    return
+                }
+                if let name = object["tool_name"] as? String, healthToolNames.contains(name) {
                     isProtected = true
                     return
                 }

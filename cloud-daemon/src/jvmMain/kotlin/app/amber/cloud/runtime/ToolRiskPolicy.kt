@@ -70,12 +70,17 @@ object ToolRiskPolicy {
         "device_media_read",
     ) + P3_VIRTUAL_SCREEN_TOOLS
 
+    val P3_HEALTH_TOOLS = setOf(
+        "health_summary_read",
+        "health_detail_read",
+    )
+
     val P3_DEVICE_L1_TOOLS = P3_PERSONAL_MAIL_TOOLS + setOf(
         "local_calendar_list",
         "local_reminders_list",
         "local_history_search",
         "local_memory_search",
-    ) + P3_WAVE1_CROSS_DEVICE_TOOLS
+    ) + P3_WAVE1_CROSS_DEVICE_TOOLS + P3_HEALTH_TOOLS
 
     val P3_CLIENT_CALLABLE_TOOLS = P3_DEVICE_L1_TOOLS +
         P3_CROSS_DEVICE_SCREEN_TOOLS +

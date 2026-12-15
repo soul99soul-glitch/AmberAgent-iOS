@@ -114,6 +114,7 @@ fun Application.configureCloudGateway(
     configureRelayRoutes(state, state.relayStore)
     configureApprovalsRoutes(state, agentApi)
     configureTodoSyncRoutes(state, state.todoSyncStore)
+    configureHealthSyncRoutes(state, state.healthSyncStore)
     configureHandoffRoutes(state, state.handoffStore)
     configureDeviceEventRoutes(state, state.deviceEventBus, state.sessionCheckpointStore)
     configureCrossDeviceInboxRoutes(state)

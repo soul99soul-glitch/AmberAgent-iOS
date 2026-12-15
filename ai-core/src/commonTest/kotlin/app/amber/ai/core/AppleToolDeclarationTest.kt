@@ -62,6 +62,7 @@ class AppleToolDeclarationTest {
     fun sensitiveAppleReadsAndNotificationsAlsoRequireFreshApproval() {
         val names = listOf(
             "health_summary_read",
+            "health_detail_read",
             "calendar_events_list",
             "reminders_list",
             "notification_schedule",

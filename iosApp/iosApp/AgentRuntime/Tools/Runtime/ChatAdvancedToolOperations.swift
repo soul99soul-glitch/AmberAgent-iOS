@@ -358,6 +358,8 @@ extension ChatToolRuntime {
             return await IOSWeatherToolExecutor.execute(input: toolCall.input)
         case IOSHealthAgentToolCatalog.toolName:
             return await IOSHealthAgentToolExecutor.execute(input: toolCall.input)
+        case IOSHealthAgentToolCatalog.detailToolName:
+            return await IOSHealthDetailToolExecutor.execute(input: toolCall.input)
         case let name where IOSAppleAgentToolCatalog.eventKitToolNames.contains(name):
             return await IOSEventKitAgentToolExecutor.execute(toolName: name, input: toolCall.input, runId: runId)
         case let name where IOSAppleAgentToolCatalog.notificationToolNames.contains(name):

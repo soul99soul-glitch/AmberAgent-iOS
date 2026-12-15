@@ -381,6 +381,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
             "workouts_scheduled_list": "查看已安排训练",
             "workout_scheduled_remove": "移除健身计划",
             "health_summary_read": "读取健康摘要",
+            "health_detail_read": "读取健康明细",
             "weather_read": "读取天气",
             "ssh_profile_list": "查看 SSH Profile",
             "ssh_profile_create": "新建 SSH Profile",

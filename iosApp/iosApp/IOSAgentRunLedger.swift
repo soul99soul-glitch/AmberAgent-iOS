@@ -921,7 +921,7 @@ enum IOSToolEffectClassMapping {
             return .pure
         }
         if toolName == IOSWeatherToolCatalog.toolName
-            || toolName == IOSHealthAgentToolCatalog.toolName
+            || IOSHealthAgentToolCatalog.toolNames.contains(toolName)
             || toolName == IOSAppleAgentToolCatalog.calendarEventsList
             || toolName == IOSAppleAgentToolCatalog.remindersList {
             return .pure

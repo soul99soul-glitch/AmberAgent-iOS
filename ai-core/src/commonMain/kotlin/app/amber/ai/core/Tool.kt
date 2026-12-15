@@ -640,14 +640,55 @@ fun createWeatherReadToolDeclaration(): Tool = Tool(
 fun createHealthSummaryReadToolDeclaration(): Tool = Tool(
     name = "health_summary_read",
     description = """
-        Read a compact HealthKit activity and sleep summary for the current user after foreground permission.
-        Returns daily steps, active energy, exercise minutes, sleep duration, and optional recent workouts.
-        Use only when the user explicitly asks for personal health or fitness analysis.
+        Read full-category HealthKit daily summaries for the current user after foreground permission.
+        Covers Activity (steps, walking/running distance, flights climbed, active & basal energy, exercise & stand time, daylight, workouts),
+        Heart & Vitals (heart rate avg/min/max, resting HR, walking HR, HRV SDNN, VO2Max, blood oxygen, respiratory rate, sleeping wrist temp, blood pressure, blood glucose),
+        Sleep (total asleep, in-bed, awake, REM, core, deep), and Body & Lifestyle (weight, body fat, BMI, lean mass, water, nutrition macros, caffeine, mindfulness).
+        Supports custom date ranges via start_date/end_date or recent days. Unauthorized metrics are omitted honestly.
     """.trimIndent(),
     parameters = {
         objSchema() {
-                intProp("days", "Optional number of recent days, clamped to 1...30. Defaults to 7.")
-                boolProp("include_workouts", "Optional. Include up to 20 recent workout summaries. Defaults to true.")
+                intProp("days", "Optional number of recent days (1...365). Defaults to 7 when start_date/end_date are omitted.")
+                strProp("start_date", "Optional inclusive start date in YYYY-MM-DD (local calendar).")
+                strProp("end_date", "Optional inclusive end date in YYYY-MM-DD (local calendar).")
+                boolProp("include_workouts", "Optional. Include workout overviews for the date range. Defaults to true.")
+            }
+    },
+    needsApproval = true,
+    mandatoryApproval = true,
+    allowsAutoApproval = false,
+    execute = { emptyList() },
+)
+
+fun createHealthDetailReadToolDeclaration(): Tool = Tool(
+    name = "health_detail_read",
+    description = """
+        Read granular HealthKit details for a specific domain and date/range or workout ID after foreground permission.
+        Supports sleep stages (per-segment start/end & source), bucketed heart rate series, HRV series, rich workout details (avg/max HR, pace, metadata),
+        vitals readings, body composition samples, nutrition breakdown, and hourly activity buckets.
+    """.trimIndent(),
+    parameters = {
+        objSchema(required = listOf("domain")) {
+                strProp(
+                    "domain",
+                    "Required detail domain to read.",
+                    enum = listOf(
+                        "sleep_stages",
+                        "heart_rate_series",
+                        "hrv_series",
+                        "workouts_detail",
+                        "vitals",
+                        "body_composition",
+                        "nutrition",
+                        "activity_hourly",
+                    ),
+                )
+                strProp("date", "Optional single local date in YYYY-MM-DD. Defaults to today when start_date/end_date are omitted.")
+                strProp("start_date", "Optional inclusive start date in YYYY-MM-DD (max 31-day span per call).")
+                strProp("end_date", "Optional inclusive end date in YYYY-MM-DD (max 31-day span per call).")
+                strProp("workout_id", "Optional workout UUID to filter workouts_detail.")
+                intProp("bucket_minutes", "Optional bucket size in minutes (5...60, default 15) for heart_rate_series.")
+                intProp("limit", "Optional maximum sample/item count (1...200, default 50).")
             }
     },
     needsApproval = true,
@@ -1410,6 +1451,7 @@ private val IOS_TOOL_DECLARATION_PROVIDERS: Map<String, () -> Tool> = mapOf(
     "runtime_status" to ::createRuntimeStatusToolDeclaration,
     "weather_read" to ::createWeatherReadToolDeclaration,
     "health_summary_read" to ::createHealthSummaryReadToolDeclaration,
+    "health_detail_read" to ::createHealthDetailReadToolDeclaration,
     "calendar_events_list" to ::createCalendarEventsListToolDeclaration,
     "calendar_event_create" to ::createCalendarEventCreateToolDeclaration,
     "calendar_event_update" to ::createCalendarEventUpdateToolDeclaration,

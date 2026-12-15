@@ -291,6 +291,7 @@ class DeviceToolMailbox(
                     (normalizedPlatform == "macos" || it !in ToolRiskPolicy.P3_MAC_DELEGATED_TOOLS) &&
                     (normalizedPlatform == "android" || it !in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) &&
                     (normalizedPlatform == "android" || it != DEVICE_WAKE_TOOL) &&
+                    (normalizedPlatform == "ios" || it !in ToolRiskPolicy.P3_HEALTH_TOOLS) &&
                     (it != SCREEN_RECORD_TOOL || normalizedPlatform in setOf("android", "macos"))
             }
             .toSet()
@@ -1702,6 +1703,7 @@ class DeviceToolMailbox(
             "memory",
             "calendar",
             "reminders",
+            "health",
             "mailRead",
             "mailWatch",
             "deviceStatus",
@@ -1741,6 +1743,7 @@ class DeviceToolMailbox(
             "local_mail_delta" -> "mailWatch"
             "local_calendar_list" -> "calendar"
             "local_reminders_list" -> "reminders"
+            "health_summary_read", "health_detail_read" -> "health"
             "local_history_search" -> "history"
             "local_memory_search" -> "memory"
             "device_status" -> "deviceStatus"

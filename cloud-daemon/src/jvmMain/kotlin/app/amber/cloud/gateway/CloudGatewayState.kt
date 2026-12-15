@@ -316,6 +316,10 @@ class CloudGatewayState(
         storageFile = File(dataDir, "todos-sync.json"),
         clockMs = { (clockEpochSeconds() * 1_000.0).toLong() },
     )
+    val healthSyncStore = HealthSyncStore(
+        storageDir = File(dataDir, "health-sync"),
+        clockMs = { (clockEpochSeconds() * 1_000.0).toLong() },
+    )
     val handoffStore = HandoffStore(relayStore = relayStore, clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
     val deviceEventBus = DeviceEventBus(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
     val sessionCheckpointStore = DeviceSessionCheckpointStore(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
@@ -363,6 +367,7 @@ class CloudGatewayState(
         loadSessionsFromDisk()
         loadSchedulesFromDisk()
         deviceContextStore.purgeExpired()
+        healthSyncStore.purgeExpired()
         deviceToolMailbox.onCallQueued = { deviceId, item, conversationId ->
             eventBus.publish(
                 type = CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED,
@@ -713,6 +718,7 @@ class CloudGatewayState(
         deviceToolMailbox.removeDevice(deviceId)
         deviceCallWakeupCooldownByDevice.remove(deviceId)
         deviceContextStore.delete(deviceId)
+        healthSyncStore.deleteDevice(deviceId)
         macMergeStore.removeDevice(deviceId)
         deviceEventBus.removeDevice(deviceId)
         sessionCheckpointStore.removeDevice(deviceId)

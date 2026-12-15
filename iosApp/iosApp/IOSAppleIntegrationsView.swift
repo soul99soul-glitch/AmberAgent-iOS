@@ -353,7 +353,8 @@ enum IOSAppleAgentToolCatalog {
         .union(alarmToolNames)
         .union(pickerToolNames)
         .union(workoutToolNames)
-        .union([IOSHealthAgentToolCatalog.toolName, IOSWeatherToolCatalog.toolName])
+        .union(IOSHealthAgentToolCatalog.toolNames)
+        .union([IOSWeatherToolCatalog.toolName])
     static let approvalRequiredToolNames = toolNames
         .subtracting(pickerToolNames)
         .subtracting(backgroundSafeToolNames)

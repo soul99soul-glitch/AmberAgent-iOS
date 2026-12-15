@@ -3,6 +3,11 @@ package app.amber.cloud.runtime
 import app.amber.cloud.agents.GLOBAL_MEMORY_AGENT_ID
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.gateway.DeviceContextSnapshotStore
+import app.amber.cloud.gateway.DeviceInvokeOutcome
+import app.amber.cloud.gateway.DeviceToolMailbox
+import app.amber.cloud.gateway.HealthDetailQueryResponseDto
+import app.amber.cloud.gateway.HealthSummaryQueryResponseDto
+import app.amber.cloud.gateway.HealthSyncStore
 import app.amber.cloud.gateway.PairedDevice
 import app.amber.cloud.orchestration.RouterTurnAuthContext
 import app.amber.cloud.proactive.ProactiveMonitorRecord
@@ -50,6 +55,8 @@ internal object CloudBuiltinTools {
         vault: EnvelopeCredentialVault,
         workspaceDir: File,
         deviceContextStore: DeviceContextSnapshotStore? = null,
+        healthSyncStore: HealthSyncStore? = null,
+        deviceToolMailbox: DeviceToolMailbox? = null,
         pairedIosDevicesProvider: () -> List<PairedDevice> = { emptyList() },
         deviceToolExecutor: DeviceToolInvokeExecutor? = null,
         proactiveMonitorStore: ProactiveMonitorStore? = null,
@@ -618,6 +625,225 @@ internal object CloudBuiltinTools {
                 }
             )
         }
+
+        if (healthSyncStore != null) {
+            registerHealthTools(
+                toolRegistry = toolRegistry,
+                healthSyncStore = healthSyncStore,
+                deviceToolMailbox = deviceToolMailbox,
+                pairedDevicesProvider = pairedIosDevicesProvider,
+            )
+        }
+    }
+
+    private fun registerHealthTools(
+        toolRegistry: CloudToolRegistry,
+        healthSyncStore: HealthSyncStore,
+        deviceToolMailbox: DeviceToolMailbox?,
+        pairedDevicesProvider: () -> List<PairedDevice>,
+    ) {
+        suspend fun tryIosMailboxPassthrough(
+            toolName: String,
+            forwardArgs: JsonObject,
+            requestedDeviceId: String?,
+            pairedDevices: List<PairedDevice>,
+        ): Pair<String, kotlinx.serialization.json.JsonElement?> {
+            val mailbox = deviceToolMailbox ?: return "unavailable" to null
+            val caps = mailbox.listCapabilities()
+            val pairedIosIds = pairedDevices
+                .filter { it.platform.equals("ios", ignoreCase = true) }
+                .map { it.id }
+                .toSet()
+            val candidate = caps.firstOrNull { cap ->
+                cap.deviceId in pairedIosIds &&
+                    (requestedDeviceId == null || cap.deviceId == requestedDeviceId) &&
+                    toolName in cap.tools
+            } ?: return "offline" to null
+            if (!candidate.live) return "offline" to null
+            if (!DeviceToolMailbox.isToolConsentSatisfied(toolName, candidate.consent)) {
+                return "consent_disabled" to null
+            }
+            return when (val outcome = mailbox.invoke(deviceId = candidate.deviceId, tool = toolName, args = forwardArgs)) {
+                is DeviceInvokeOutcome.Completed -> {
+                    if (outcome.status == "ok") "succeeded" to outcome.result else "device_error" to outcome.result
+                }
+                is DeviceInvokeOutcome.Error -> "offline" to null
+            }
+        }
+
+        toolRegistry.register(
+            CloudToolDefinition(
+                name = "health_summary_read",
+                description = "读取已同步到 Amber 云端的全项每日健康概览（最近 90 天：活动、心率/HRV/体征、睡眠分期、身体/营养/正念、训练概览）；超出云端缓存窗口时，若 iOS 在线且已授权可自动透传实时查询。",
+                parameters = app.amber.cloud.tasks.schema(
+                    """{"days":{"type":"integer","description":"最近天数，默认 7（云端缓存 90 天）"},"start_date":{"type":"string","description":"可选开始日期 YYYY-MM-DD"},"end_date":{"type":"string","description":"可选结束日期 YYYY-MM-DD"},"include_workouts":{"type":"boolean","description":"是否包含训练概览，默认 true"},"device_id":{"type":"string","description":"可选：指定来源设备 ID"}}"""
+                ),
+                highRisk = false,
+                effect = ToolEffect.PURE,
+                ownerOnly = true,
+            ) { args ->
+                val days = args["days"]?.jsonPrimitive?.intOrNull
+                val startDate = args["start_date"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val endDate = args["end_date"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val includeWorkouts = args["include_workouts"]?.jsonPrimitive?.booleanOrNull ?: true
+                val deviceId = args["device_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val paired = runCatching { pairedDevicesProvider() }.getOrDefault(emptyList())
+                val pairedIds = paired.map { it.id }.toSet()
+
+                when (
+                    val res = healthSyncStore.querySummary(
+                        pairedDeviceIds = pairedIds,
+                        days = days,
+                        startDate = startDate,
+                        endDate = endDate,
+                        requestedDeviceId = deviceId,
+                        includeWorkouts = includeWorkouts,
+                    )
+                ) {
+                    is HealthSyncStore.QueryOutcome.Invalid -> buildJsonObject {
+                        put("ok", false)
+                        put("tool", "health_summary_read")
+                        put("error", res.error)
+                    }
+                    is HealthSyncStore.QueryOutcome.Ok -> {
+                        val dto = res.data
+                        val needsLiveFallback = dto.outsideCacheWindow || dto.days.isEmpty()
+                        var fallbackStatus = "not_needed"
+                        var liveResult: kotlinx.serialization.json.JsonElement? = null
+                        if (needsLiveFallback) {
+                            val forward = buildJsonObject {
+                                if (days != null) put("days", days)
+                                if (startDate != null) put("start_date", startDate)
+                                if (endDate != null) put("end_date", endDate)
+                                put("include_workouts", includeWorkouts)
+                            }
+                            val (status, result) = tryIosMailboxPassthrough("health_summary_read", forward, deviceId, paired)
+                            fallbackStatus = status
+                            liveResult = result
+                        }
+                        if (fallbackStatus == "succeeded" && liveResult != null) {
+                            buildJsonObject {
+                                put("ok", true)
+                                put("tool", "health_summary_read")
+                                put("source", "ios_live_passthrough")
+                                put("ios_live_fallback", "succeeded")
+                                put("live_result", liveResult)
+                            }
+                        } else {
+                            val encoded = toolJson.encodeToJsonElement(HealthSummaryQueryResponseDto.serializer(), dto).jsonObject
+                            buildJsonObject {
+                                encoded.forEach { (k, v) -> put(k, v) }
+                                put("tool", "health_summary_read")
+                                put("source", "cloud_cache")
+                                put("ios_live_fallback", fallbackStatus)
+                                if (dto.outsideCacheWindow) {
+                                    put(
+                                        "coverage_note",
+                                        "云端仅缓存最近 ${dto.cacheWindowDays} 天健康概览；超出窗口的历史需 iOS 在线且开启云端健康同步才可透传读取（当前状态：$fallbackStatus）。",
+                                    )
+                                } else if (dto.days.isEmpty()) {
+                                    put(
+                                        "coverage_note",
+                                        "云端当前时间段无已同步健康概览（云端缓存窗口 ${dto.cacheWindowDays} 天；请在 iPhone「设置 → 健康摘要」开启「同步健康数据到 Amber 云端」）。",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
+        toolRegistry.register(
+            CloudToolDefinition(
+                name = "health_detail_read",
+                description = "读取已同步到 Amber 云端的按域健康明细（最近 30 天：睡眠分期、心率序列、HRV 序列、训练明细、体征、体成分、营养正念、每小时活动）；超出 30 天窗口时，若 iOS 在线且已授权可自动透传实时查询。",
+                parameters = app.amber.cloud.tasks.schema(
+                    """{"domain":{"type":"string","enum":["sleep_stages","heart_rate_series","hrv_series","workouts_detail","vitals","body_composition","nutrition","activity_hourly"]},"date":{"type":"string","description":"可选单日 YYYY-MM-DD"},"start_date":{"type":"string","description":"可选开始日期 YYYY-MM-DD"},"end_date":{"type":"string","description":"可选结束日期 YYYY-MM-DD"},"workout_id":{"type":"string","description":"可选训练 UUID（用于 workouts_detail 过滤）"},"bucket_minutes":{"type":"integer","description":"可选心率分桶分钟数 5..60"},"limit":{"type":"integer","description":"可选条数上限 1..200"},"device_id":{"type":"string","description":"可选来源设备 ID"}}""",
+                    "domain",
+                ),
+                highRisk = false,
+                effect = ToolEffect.PURE,
+                ownerOnly = true,
+            ) { args ->
+                val domain = args["domain"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val date = args["date"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val startDate = args["start_date"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val endDate = args["end_date"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val workoutId = args["workout_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val bucketMinutes = args["bucket_minutes"]?.jsonPrimitive?.intOrNull
+                val limit = args["limit"]?.jsonPrimitive?.intOrNull
+                val deviceId = args["device_id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                val paired = runCatching { pairedDevicesProvider() }.getOrDefault(emptyList())
+                val pairedIds = paired.map { it.id }.toSet()
+
+                when (
+                    val res = healthSyncStore.queryDetail(
+                        pairedDeviceIds = pairedIds,
+                        domain = domain,
+                        date = date,
+                        startDate = startDate,
+                        endDate = endDate,
+                        workoutId = workoutId,
+                        requestedDeviceId = deviceId,
+                    )
+                ) {
+                    is HealthSyncStore.QueryOutcome.Invalid -> buildJsonObject {
+                        put("ok", false)
+                        put("tool", "health_detail_read")
+                        put("error", res.error)
+                    }
+                    is HealthSyncStore.QueryOutcome.Ok -> {
+                        val dto = res.data
+                        val needsLiveFallback = dto.outsideCacheWindow || dto.items.isEmpty()
+                        var fallbackStatus = "not_needed"
+                        var liveResult: kotlinx.serialization.json.JsonElement? = null
+                        if (needsLiveFallback) {
+                            val forward = buildJsonObject {
+                                put("domain", domain)
+                                if (date != null) put("date", date)
+                                if (startDate != null) put("start_date", startDate)
+                                if (endDate != null) put("end_date", endDate)
+                                if (workoutId != null) put("workout_id", workoutId)
+                                if (bucketMinutes != null) put("bucket_minutes", bucketMinutes)
+                                if (limit != null) put("limit", limit)
+                            }
+                            val (status, result) = tryIosMailboxPassthrough("health_detail_read", forward, deviceId, paired)
+                            fallbackStatus = status
+                            liveResult = result
+                        }
+                        if (fallbackStatus == "succeeded" && liveResult != null) {
+                            buildJsonObject {
+                                put("ok", true)
+                                put("tool", "health_detail_read")
+                                put("source", "ios_live_passthrough")
+                                put("ios_live_fallback", "succeeded")
+                                put("live_result", liveResult)
+                            }
+                        } else {
+                            val encoded = toolJson.encodeToJsonElement(HealthDetailQueryResponseDto.serializer(), dto).jsonObject
+                            buildJsonObject {
+                                encoded.forEach { (k, v) -> put(k, v) }
+                                put("tool", "health_detail_read")
+                                put("source", "cloud_cache")
+                                put("ios_live_fallback", fallbackStatus)
+                                if (dto.outsideCacheWindow) {
+                                    put(
+                                        "coverage_note",
+                                        "云端仅缓存最近 ${dto.cacheWindowDays} 天健康明细；超出窗口的历史需 iOS 在线且开启云端健康同步才可透传读取（当前状态：$fallbackStatus）。",
+                                    )
+                                } else if (dto.items.isEmpty()) {
+                                    put(
+                                        "coverage_note",
+                                        "云端当前时间段无已同步的 $domain 明细（云端明细缓存窗口 ${dto.cacheWindowDays} 天；当前 iOS 透传状态：$fallbackStatus）。",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
     }
 
     private const val MAX_WAKEUP_DELAY_MINUTES = 90L * 24L * 60L
