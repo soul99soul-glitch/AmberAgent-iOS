@@ -428,6 +428,11 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         let unrelated = VoiceCompanionRequest.parseDelegationPrompt("帮我查明天上海天气")
         XCTAssertFalse(unrelated.matched)
         XCTAssertNil(unrelated.request)
+        let status = VoiceCompanionRequest.parseDelegationPrompt(
+            #"voice_call: {"action":"status","reason":"set_voice_companion_mode","enabled":true}"#
+        )
+        XCTAssertFalse(status.matched)
+        XCTAssertNil(status.request)
 
         // Guidance and classic voice_call schema should empower the model clearly without rigid guardrails.
         XCTAssertTrue(VoiceCompanionRequest.guidance.contains("set_voice_companion_mode"))
@@ -699,6 +704,10 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertNil(session.companionEndDate)
         XCTAssertTrue(session.isActive)
         transport.emitAssistantTurn("好的，那我先安静听你说。")
+        // The model may switch off companion mode while a silence pulse is queued on MainActor.
+        _ = transport.invokeSetCompanion(.init(enabled: true))
+        session.pollProactiveVoice(now: Date().addingTimeInterval(15))
+        _ = transport.invokeSetCompanion(.init(enabled: false))
         session.pollProactiveVoice(now: Date().addingTimeInterval(15))
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(transport.injectedContexts.count, 1)

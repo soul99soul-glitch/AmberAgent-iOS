@@ -53,8 +53,11 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
             if body.hasPrefix("("), body.hasSuffix(")") {
                 body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if body.contains(name) {
-                if let decoded = decode(body) { return (true, decoded) }
+            if body.hasPrefix("{") {
+                guard VoiceCallTool.Request.parse(body)?.action == .companion else { return (false, nil) }
+                return (true, decode(body))
+            }
+            if firstMatchedString(in: body, pattern: #"(?:^|,)\s*action\s*[:=]\s*["']?(\w+)["']?\s*(?:,|$)"#) == name {
                 return (true, parseKeyValueBody(body))
             }
         }
