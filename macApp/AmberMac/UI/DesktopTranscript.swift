@@ -324,7 +324,8 @@ struct DesktopTranscript: View {
                                         summary: voiceCallSummary,
                                         assistantDisplayName: resolvedAssistantName
                                     )
-                                }
+                                },
+                                retry: { workspace.retryVoiceMinutes(voiceCallSummary.callID, in: conversation.id) }
                             )
                             .equatable()
                         } else {
@@ -568,8 +569,9 @@ struct DesktopTranscript: View {
         .accessibilityIdentifier("conversation-transcript")
         .sheet(item: $selectedVoiceCallSheet) { item in
             DesktopVoiceCallDetailSheet(
-                summary: item.summary,
+                summary: conversation.messages.last(where: { $0.voiceCallSummary?.callID == item.id })?.voiceCallSummary ?? item.summary,
                 entries: visibleRowsCache.entries(for: item.summary.callID, in: conversation.messages),
+                retry: { workspace.retryVoiceMinutes(item.id, in: conversation.id) },
                 userDisplayName: workspace.settings.userDisplayName,
                 assistantDisplayName: item.assistantDisplayName
             )

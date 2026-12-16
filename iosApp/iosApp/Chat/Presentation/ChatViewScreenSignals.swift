@@ -833,6 +833,8 @@ extension ChatView {
             router.navigate(to: .subAgentConversation(id: id))
         case let .openToolDetail(tool):
             duetSelectedToolTarget = ToolDetailTarget(tool: tool)
+        case let .retryVoiceMinutes(id):
+            viewModel.retryVoiceMinutes(id)
         case let .openVoiceCallTranscript(summary):
             let entries = ChatVoiceCallMetadata.transcriptEntries(
                 forCallId: summary.callId,

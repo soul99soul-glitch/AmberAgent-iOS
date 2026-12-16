@@ -22,6 +22,7 @@ struct ExpandedVoiceSummariesKey: PreferenceKey {
 struct VoiceCallSummaryCardView: View {
     let card: VoiceCallSummaryCardModel
     let onTap: () -> Void
+    var retry: () -> Void = {}
     var onExpansionChange: (() -> Void)? = nil
 
     #if DEBUG
@@ -53,7 +54,7 @@ struct VoiceCallSummaryCardView: View {
     }
 
     private var hasExpandableDigest: Bool {
-        !card.summaryPoints.isEmpty || !card.extractedTodos.isEmpty || !card.extractedMemories.isEmpty
+        card.summaryPoints.count > (card.minutes.overview == nil ? 2 : 0) || !card.displayMinutes.actionItems.isEmpty || !card.extractedMemories.isEmpty
     }
 
     var body: some View {
@@ -70,10 +71,10 @@ struct VoiceCallSummaryCardView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(card.summaryPoints.isEmpty ? "语音通话" : "通话纪要")
+                        Text(card.minutes.heading)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(AmberTheme.foreground)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
 
                         Text(metadataLine)
                             .font(.caption.monospacedDigit())
@@ -97,51 +98,60 @@ struct VoiceCallSummaryCardView: View {
             .buttonStyle(.plain)
             .accessibilityHint("点击查看完整语音通话记录")
 
-            if !card.summaryPoints.isEmpty {
-                Divider()
-                    .overlay(AmberTheme.separator.opacity(0.65))
-
-                let visiblePoints = isSummaryExpanded
-                    ? Array(card.summaryPoints.prefix(VoiceCallPostCallExtractor.maxSummaryPoints))
-                    : Array(card.summaryPoints.prefix(2))
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(Array(visiblePoints.enumerated()), id: \.offset) { _, point in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Circle()
-                                .fill(AmberTheme.accent.opacity(0.75))
-                                .frame(width: 4.5, height: 4.5)
-                                .offset(y: -1.5)
-                            Text(point)
-                                .font(.caption)
-                                .foregroundStyle(AmberTheme.foreground2)
-                                .lineLimit(isSummaryExpanded ? nil : 1)
-                                .fixedSize(horizontal: false, vertical: isSummaryExpanded)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-
-                    if isSummaryExpanded {
-                        if !card.extractedTodos.isEmpty {
-                            VStack(alignment: .leading, spacing: 3) {
-                                ForEach(card.extractedTodos, id: \.self) { todo in
-                                    Label(todo, systemImage: "checklist")
-                                        .font(.caption2)
-                                        .foregroundStyle(AmberTheme.accent)
-                                        .lineLimit(1)
-                                }
+            if card.minutes.digestStatus == .generating {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("正在整理纪要…").font(.caption)
+                }
+            } else if card.minutes.digestStatus == .ready {
+                Divider().overlay(AmberTheme.separator.opacity(0.65))
+                if let error = card.minutes.digestError { Text(error).font(.caption).foregroundStyle(AmberTheme.muted) }
+                if let overview = card.minutes.overview {
+                    Text(overview).font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
+                let visiblePoints = isSummaryExpanded ? card.summaryPoints
+                    : card.minutes.overview == nil ? Array(card.summaryPoints.prefix(2)) : []
+                if !visiblePoints.isEmpty || isSummaryExpanded {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(Array(visiblePoints.enumerated()), id: \.offset) { _, point in
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Circle()
+                                    .fill(AmberTheme.accent.opacity(0.75))
+                                    .frame(width: 4.5, height: 4.5)
+                                    .offset(y: -1.5)
+                                Text(point)
+                                    .font(.caption)
+                                    .foregroundStyle(AmberTheme.foreground2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .padding(.top, 2)
                         }
-                        if !card.extractedMemories.isEmpty {
-                            VStack(alignment: .leading, spacing: 3) {
-                                ForEach(card.extractedMemories, id: \.self) { memory in
-                                    Label(memory, systemImage: "sparkles")
-                                        .font(.caption2)
-                                        .foregroundStyle(AmberTheme.muted)
-                                        .lineLimit(1)
+
+                        if isSummaryExpanded {
+                            if !card.displayMinutes.actionItems.isEmpty {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    ForEach(card.displayMinutes.actionItems, id: \.self) { todo in
+                                        Label(todo, systemImage: "checklist")
+                                            .font(.caption2)
+                                            .foregroundStyle(AmberTheme.accent)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
                                 }
+                                .padding(.top, 2)
                             }
-                            .padding(.top, 1)
+                            if !card.extractedMemories.isEmpty {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    ForEach(card.extractedMemories, id: \.self) { memory in
+                                        Label(memory, systemImage: "sparkles")
+                                            .font(.caption2)
+                                            .foregroundStyle(AmberTheme.muted)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                .padding(.top, 1)
+                            }
                         }
                     }
                 }
@@ -149,8 +159,8 @@ struct VoiceCallSummaryCardView: View {
                 if hasExpandableDigest {
                     HStack(spacing: 8) {
                         if !isSummaryExpanded {
-                            if !card.extractedTodos.isEmpty {
-                                Label("待办 +\(card.extractedTodos.count)", systemImage: "checklist")
+                            if !card.displayMinutes.actionItems.isEmpty {
+                                Label("待办 +\(card.displayMinutes.actionItems.count)", systemImage: "checklist")
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(AmberTheme.accent)
                                     .padding(.horizontal, 7)
@@ -189,7 +199,13 @@ struct VoiceCallSummaryCardView: View {
                         #endif
                     }
                 }
-            } else if !card.previewLines.isEmpty {
+            } else if card.canGenerateMinutes {
+                HStack {
+                    if card.minutes.digestStatus == .failed { Text("纪要暂未生成").foregroundStyle(AmberTheme.muted) }
+                    Button("整理纪要", action: retry).buttonStyle(.borderless)
+                }.font(.caption)
+            }
+            if card.minutes.digestStatus == .idle && !card.previewLines.isEmpty {
                 Divider()
                     .overlay(AmberTheme.separator.opacity(0.65))
 
@@ -205,8 +221,7 @@ struct VoiceCallSummaryCardView: View {
                                 Text(line.text)
                                     .font(.caption)
                                     .foregroundStyle(AmberTheme.foreground2)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+                                    .lineLimit(2)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
@@ -237,6 +252,10 @@ struct VoiceCallSummaryCardView: View {
 /// Bottom sheet showing the full chronological transcript for a single voice call.
 struct VoiceCallTranscriptSheetView: View {
     let target: VoiceCallTranscriptSheetTarget
+    let viewModel: ChatViewModel
+    @State private var fullTranscript: [VoiceCallTranscriptEntry]?
+    @State private var latestMinutes: VoiceCallMinutes?
+    private var minutes: VoiceCallMinutes { latestMinutes ?? target.summary.displayMinutes }
 
     @Environment(\.dismiss) private var dismiss
 
@@ -260,10 +279,10 @@ struct VoiceCallTranscriptSheetView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("通话记录")
+                    Text(minutes.heading)
                         .font(.headline)
                         .foregroundStyle(AmberTheme.foreground)
-                    Text(subtitle)
+                    Text([(fullTranscript ?? target.entries).first?.timestampLabel, subtitle].compactMap { $0 }.joined(separator: " · "))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(AmberTheme.muted)
                 }
@@ -283,68 +302,43 @@ struct VoiceCallTranscriptSheetView: View {
                 .accessibilityLabel("关闭")
             }
             .padding(.horizontal, 18)
+            .onChange(of: viewModel.messageRevision, initial: true) {
+                latestMinutes = viewModel.messages.reversed().lazy.compactMap { ChatVoiceCallMetadata.summaryCard(for: $0) }
+                    .first { $0.callId == target.id }?.displayMinutes
+            }
+            .task(id: target.id) {
+                guard let id = viewModel.currentRun.state.conversationId,
+                      let stored = try? await viewModel.conversationStore?.messagesForExport(for: id) else { return }
+                let merged = VoiceCallPostCallDigestCoordinator.mergeTranscriptMessages(persisted: stored, live: viewModel.messages)
+                fullTranscript = ChatVoiceCallMetadata.transcriptEntries(forCallId: target.id, in: merged)
+            }
             .padding(.top, 18)
             .padding(.bottom, 14)
 
             Divider()
                 .overlay(AmberTheme.separator)
 
-            if target.entries.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 28, weight: .regular))
-                        .foregroundStyle(AmberTheme.muted2)
-                    Text("暂无可展开的口语转写记录")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(AmberTheme.foreground2)
-                    Text("本次通话的对话内容已直接保留在聊天时间线中。")
-                        .font(.caption)
-                        .foregroundStyle(AmberTheme.muted)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(32)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        if !target.summary.summaryPoints.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("通话纪要")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(AmberTheme.accent)
-                                ForEach(Array(target.summary.summaryPoints.enumerated()), id: \.offset) { _, point in
-                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                        Circle()
-                                            .fill(AmberTheme.accent.opacity(0.75))
-                                            .frame(width: 4.5, height: 4.5)
-                                            .offset(y: -1.5)
-                                        Text(point)
-                                            .font(.footnote)
-                                            .foregroundStyle(AmberTheme.foreground)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(AmberTheme.surface)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(AmberTheme.borderSoft.opacity(0.8), lineWidth: 0.5)
-                            )
+            let entries = fullTranscript ?? target.entries
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if !entries.isEmpty || minutes.digestStatus == .ready {
+                        VoiceMinutesDetail(minutes: minutes, hasTranscript: !entries.isEmpty) {
+                            viewModel.retryVoiceMinutes(target.id)
                         }
-
-                        ForEach(target.entries) { entry in
-                            transcriptRow(entry)
-                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 14))
+                        Divider()
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 16)
+                    Text("通话原文").font(.subheadline.bold())
+                    if entries.isEmpty {
+                        Label("暂无可展开的口语转写记录", systemImage: "waveform")
+                            .font(.subheadline).foregroundStyle(AmberTheme.muted)
+                    }
+                    ForEach(entries) { entry in transcriptRow(entry) }
                 }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
             }
         }
         .background(AmberTheme.background)

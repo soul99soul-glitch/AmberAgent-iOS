@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Upgraded timeline card for a completed voice call: shows duration, turn count,
-/// and up to 2 truncated lines of original transcript preview without calling an LLM.
+/// The transcript stays available while the minutes are being prepared.
 /// Clicking opens `DesktopVoiceCallDetailSheet` with the full chronological transcript.
 struct DesktopVoiceCallSummaryCard: View, Equatable {
     let summary: DesktopVoiceCallSummary
@@ -11,6 +10,7 @@ struct DesktopVoiceCallSummaryCard: View, Equatable {
     let assistantDisplayName: String
     let highlighted: Bool
     let onSelect: () -> Void
+    var retry: () -> Void = {}
 
     @State private var hovering = false
 
@@ -47,93 +47,115 @@ struct DesktopVoiceCallSummaryCard: View, Equatable {
     }
 
     var body: some View {
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    ZStack {
-                        Circle()
-                            .fill(DesktopTheme.honeySoft)
-                            .frame(width: 30, height: 30)
-                        Image(systemName: "phone.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(DesktopTheme.accent)
-                    }
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: onSelect) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(DesktopTheme.honeySoft)
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "phone.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(DesktopTheme.accent)
+                        }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text("语音通话")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(summary.digest.heading)
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(DesktopTheme.ink)
-                            Text("·")
-                                .font(.system(size: 12))
-                                .foregroundStyle(DesktopTheme.inkTertiary)
-                            Text(summary.formattedDuration)
-                                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                .foregroundStyle(DesktopTheme.inkSecondary)
-                            Text("·")
-                                .font(.system(size: 12))
-                                .foregroundStyle(DesktopTheme.inkTertiary)
-                            Text("\(resolvedTurnCount) 轮")
+                            Text("\(summary.formattedDuration) · \(resolvedTurnCount) 轮对话")
                                 .font(.system(size: 12, weight: .medium).monospacedDigit())
                                 .foregroundStyle(DesktopTheme.inkSecondary)
                         }
+
+                        Spacer(minLength: 8)
+
+                        HStack(spacing: 4) {
+                            Text("查看记录")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(hovering ? DesktopTheme.accent : DesktopTheme.inkTertiary)
                     }
 
-                    Spacer(minLength: 8)
-
-                    HStack(spacing: 4) {
-                        Text("查看记录")
-                            .font(.system(size: 11.5, weight: .medium))
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
+                    .contentShape(Rectangle())
+                    if summary.digest.digestStatus == .generating {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text("正在整理纪要…")
+                        }
+                    } else if summary.digest.digestStatus == .ready {
+                        Rectangle().fill(DesktopTheme.hairline).frame(height: 0.75)
+                        VStack(alignment: .leading, spacing: 5) {
+                            if let error = summary.digest.digestError { Text(error).font(.caption) }
+                            if let overview = summary.digest.overview {
+                                Text(overview).lineLimit(4)
+                            } else {
+                                ForEach(Array(summary.digest.keyPoints.prefix(3).enumerated()), id: \.offset) { _, point in
+                                    Text("• " + point)
+                                }
+                            }
+                        }
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        if !summary.digest.actionItems.isEmpty {
+                            Label("待办 \(summary.digest.actionItems.count)", systemImage: "checklist").font(.caption)
+                        }
                     }
-                    .foregroundStyle(hovering ? DesktopTheme.accent : DesktopTheme.inkTertiary)
-                }
+                    if summary.digest.digestStatus == .idle && !previewLines.isEmpty {
+                        Rectangle()
+                            .fill(DesktopTheme.hairline)
+                            .frame(height: 0.75)
 
-                if !previewLines.isEmpty {
-                    Rectangle()
-                        .fill(DesktopTheme.hairline)
-                        .frame(height: 0.75)
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(Array(previewLines.enumerated()), id: \.offset) { _, line in
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text(speakerLabel(for: line.role))
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(line.role == .user ? DesktopTheme.accentInk : DesktopTheme.inkTertiary)
-                                    .lineLimit(1)
-                                Text(line.text)
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(DesktopTheme.inkSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(Array(previewLines.enumerated()), id: \.offset) { _, line in
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(speakerLabel(for: line.role))
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(line.role == .user ? DesktopTheme.accentInk : DesktopTheme.inkTertiary)
+                                        .lineLimit(1)
+                                    Text(line.text)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(DesktopTheme.inkSecondary)
+                                        .lineLimit(2)
+                                        .truncationMode(.tail)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
                     }
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(maxWidth: 460, alignment: .leading)
-            .background(
-                highlighted ? DesktopTheme.honeySoft : DesktopTheme.card,
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        hovering || highlighted ? DesktopTheme.honeyEdge : DesktopTheme.hairline,
-                        lineWidth: 0.75
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .buttonStyle(.plain)
+            if !transcriptEntries.isEmpty, summary.digest.digestStatus == .failed || summary.digest.digestStatus == .idle {
+                HStack {
+                    if summary.digest.digestStatus == .failed { Text("纪要暂未生成").foregroundStyle(.secondary) }
+                    Button("整理纪要", action: retry).buttonStyle(.borderless)
+                }
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 460, alignment: .leading)
+        .background(
+            highlighted ? DesktopTheme.honeySoft : DesktopTheme.card,
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    hovering || highlighted ? DesktopTheme.honeyEdge : DesktopTheme.hairline,
+                    lineWidth: 0.75
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onHover { hovering = $0 }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("语音通话，时长 \(summary.formattedDuration)，共 \(resolvedTurnCount) 轮，点击查看完整对话记录")
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(summary.digest.heading)，时长 \(summary.formattedDuration)，共 \(resolvedTurnCount) 轮，点击查看完整对话记录")
         .accessibilityIdentifier("voice-call-card-\(summary.callID)")
     }
 
@@ -146,6 +168,7 @@ struct DesktopVoiceCallSummaryCard: View, Equatable {
 struct DesktopVoiceCallDetailSheet: View {
     let summary: DesktopVoiceCallSummary
     let entries: [DesktopVoiceCallTranscriptEntry]
+    var retry: () -> Void = {}
     let userDisplayName: String
     let assistantDisplayName: String
 
@@ -182,25 +205,24 @@ struct DesktopVoiceCallDetailSheet: View {
                 .fill(DesktopTheme.hairline)
                 .frame(height: 1)
 
-            if entries.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 26))
-                        .foregroundStyle(DesktopTheme.inkTertiary)
-                    Text("暂无可展示的口语转写记录")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(DesktopTheme.inkSecondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(entries) { entry in
-                            entryRow(entry)
-                        }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if !entries.isEmpty || summary.digest.digestStatus == .ready {
+                        VoiceMinutesDetail(minutes: summary.digest, hasTranscript: !entries.isEmpty, retry: retry)
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 14))
+                            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+                        Divider()
                     }
-                    .padding(18)
+                    Text("通话原文").font(.subheadline.bold())
+                    if entries.isEmpty {
+                        Label("暂无可展示的口语转写记录", systemImage: "waveform")
+                            .font(.system(size: 13.5)).foregroundStyle(DesktopTheme.inkSecondary)
+                    }
+                    ForEach(entries) { entry in entryRow(entry) }
                 }
+                .padding(18)
             }
         }
         .frame(minWidth: 480, idealWidth: 540, minHeight: 400, idealHeight: 540)
@@ -220,10 +242,11 @@ struct DesktopVoiceCallDetailSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("语音通话记录")
+                Text(summary.digest.heading)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(DesktopTheme.ink)
-                Text("\(summary.formattedDuration) · 共 \(resolvedTurnCount) 轮 · \(entries.count) 条对话")
+                let start = entries.first?.timestamp.map { Self.timeFormatter.string(from: $0) + " · " } ?? ""
+                Text("\(start)\(summary.formattedDuration) · 共 \(resolvedTurnCount) 轮 · \(entries.count) 条对话")
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(DesktopTheme.inkSecondary)
             }

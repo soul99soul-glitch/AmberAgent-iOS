@@ -16,6 +16,7 @@ enum ChatListAction {
     case openMiniApps
     case openSubagentConversation(id: String)
     case openToolDetail(tool: UIMessagePart.Tool)
+    case retryVoiceMinutes(String)
     case openVoiceCallTranscript(summary: VoiceCallSummaryCardModel)
     case openLocalQuote(conversationID: String, messageID: String)
     case quoteReply(MacGatewayCloudDialogueReplyTo)

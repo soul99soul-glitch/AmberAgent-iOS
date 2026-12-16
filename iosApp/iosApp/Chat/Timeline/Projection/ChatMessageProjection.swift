@@ -243,7 +243,14 @@ struct VoiceCallSummaryCardModel: Equatable, Identifiable, Sendable {
     let durationSeconds: Int
     let turnCount: Int
     let previewLines: [VoiceCallSummaryPreviewLine]
-    let summaryPoints: [String]
+    let minutes: VoiceCallMinutes
+    var summaryPoints: [String] { minutes.keyPoints }
+    var canGenerateMinutes: Bool { !previewLines.isEmpty || turnCount > 0 }
+    var displayMinutes: VoiceCallMinutes {
+        var value = minutes
+        if value.actionItems.isEmpty { value.actionItems = extractedTodos }
+        return value
+    }
     let extractedTodos: [String]
     let extractedMemories: [String]
 
@@ -252,6 +259,7 @@ struct VoiceCallSummaryCardModel: Equatable, Identifiable, Sendable {
         durationSeconds: Int,
         turnCount: Int,
         previewLines: [VoiceCallSummaryPreviewLine],
+        minutes: VoiceCallMinutes? = nil,
         summaryPoints: [String] = [],
         extractedTodos: [String] = [],
         extractedMemories: [String] = []
@@ -260,7 +268,7 @@ struct VoiceCallSummaryCardModel: Equatable, Identifiable, Sendable {
         self.durationSeconds = durationSeconds
         self.turnCount = turnCount
         self.previewLines = previewLines
-        self.summaryPoints = summaryPoints
+        self.minutes = minutes ?? .read(nil, legacy: summaryPoints, todos: extractedTodos)
         self.extractedTodos = extractedTodos
         self.extractedMemories = extractedMemories
     }
@@ -270,13 +278,6 @@ struct VoiceCallSummaryCardModel: Equatable, Identifiable, Sendable {
     var formattedDuration: String {
         VoiceCallSummaryFormatter.formatDuration(seconds: durationSeconds)
     }
-}
-
-struct VoiceCallTranscriptEntry: Equatable, Identifiable, Sendable {
-    let id: String
-    let isUser: Bool
-    let text: String
-    let timestampLabel: String?
 }
 
 enum ChatVoiceCallMetadata {
@@ -327,6 +328,7 @@ enum ChatVoiceCallMetadata {
         durationSeconds: Int,
         turnCount: Int,
         previewLines: [VoiceCallSummaryPreviewLine],
+        minutes: VoiceCallMinutes? = nil,
         summaryPoints: [String] = [],
         extractedTodos: [String] = [],
         extractedMemories: [String] = []
@@ -342,6 +344,7 @@ enum ChatVoiceCallMetadata {
            let previewJSON = String(data: encodedPreview, encoding: .utf8) {
             result[previewLinesKey] = jsonStringElement(previewJSON)
         }
+        if let encoded = minutes?.encoded { result[VoiceCallMinutes.metadataKey] = jsonStringElement(encoded) }
         if !summaryPoints.isEmpty,
            let encodedPoints = try? JSONEncoder().encode(summaryPoints),
            let pointsJSON = String(data: encodedPoints, encoding: .utf8) {
@@ -423,7 +426,8 @@ enum ChatVoiceCallMetadata {
                 durationSeconds: max(0, duration),
                 turnCount: max(0, turns),
                 previewLines: previewLines,
-                summaryPoints: summaryPoints,
+                minutes: .read(IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: VoiceCallMinutes.metadataKey),
+                               legacy: summaryPoints, todos: extractedTodos),
                 extractedTodos: extractedTodos,
                 extractedMemories: extractedMemories
             )

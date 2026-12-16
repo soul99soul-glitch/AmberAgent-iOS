@@ -104,6 +104,9 @@ targets:
       - path: ../iosApp/iosApp/Voice/CloudTTSProviders.swift
       - path: ../iosApp/iosApp/Voice/StreamingAudioPlayer.swift
       - path: ../iosApp/iosApp/Voice/VoiceCallState.swift
+      - path: ../iosApp/iosApp/Voice/VoiceCallMinutes.swift
+      - path: ../iosApp/iosApp/Voice/VoiceMinutesDetail.swift
+      - path: ../iosApp/iosApp/PersonalInbox/TaskCaptureCandidate.swift
       - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
       - path: ../iosApp/iosApp/Voice/GeminiLiveVoiceTransport.swift
       - path: ../iosApp/iosApp/Voice/GeminiTranscribeLiveASRService.swift
@@ -260,6 +263,9 @@ targets:
       - path: ../iosApp/iosApp/Voice/CloudTTSProviders.swift
       - path: ../iosApp/iosApp/Voice/StreamingAudioPlayer.swift
       - path: ../iosApp/iosApp/Voice/VoiceCallState.swift
+      - path: ../iosApp/iosApp/Voice/VoiceCallMinutes.swift
+      - path: ../iosApp/iosApp/Voice/VoiceMinutesDetail.swift
+      - path: ../iosApp/iosApp/PersonalInbox/TaskCaptureCandidate.swift
       - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
       - path: ../iosApp/iosApp/Voice/GeminiLiveVoiceTransport.swift
       - path: ../iosApp/iosApp/Voice/GeminiTranscribeLiveASRService.swift

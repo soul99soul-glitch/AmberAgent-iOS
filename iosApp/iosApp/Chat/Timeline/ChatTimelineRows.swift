@@ -47,6 +47,7 @@ struct ChatSwiftUIMessageBubble: View, @MainActor Equatable {
             onOpenMiniApp: { appId in onAction(.openMiniApp(appId: appId)) },
             onOpenMiniApps: { onAction(.openMiniApps) },
             onOpenSubagentConversation: { onAction(.openSubagentConversation(id: $0)) },
+            onRetryVoiceMinutes: { onAction(.retryVoiceMinutes($0)) },
             onOpenVoiceCallTranscript: { onAction(.openVoiceCallTranscript(summary: $0)) },
             onQuoteReply: { onAction(.quoteReply($0)) },
             onToggleLocalReaction: { emoji in
@@ -301,6 +302,7 @@ private struct ChatMessageHostedBubble: View {
             onOpenMiniApp: { appId in onAction(.openMiniApp(appId: appId)) },
             onOpenMiniApps: { onAction(.openMiniApps) },
             onOpenSubagentConversation: { onAction(.openSubagentConversation(id: $0)) },
+            onRetryVoiceMinutes: { onAction(.retryVoiceMinutes($0)) },
             onOpenVoiceCallTranscript: { onAction(.openVoiceCallTranscript(summary: $0)) },
             onQuoteReply: { onAction(.quoteReply($0)) },
             onToggleLocalReaction: { emoji in

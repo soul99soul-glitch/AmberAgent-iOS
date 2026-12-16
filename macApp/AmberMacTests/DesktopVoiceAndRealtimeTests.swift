@@ -842,6 +842,8 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
     @MainActor
     final class StubTextProvider: DesktopTextProvider {
         var completesImmediately = true
+        var response: String?
+        var requests: [DesktopProviderConfiguration] = []
         func start(
             configuration: DesktopProviderConfiguration,
             apiKey: String,
@@ -849,6 +851,8 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             responseID: UUID
         ) throws -> DesktopGeneration {
             let gen = DesktopGeneration()
+            requests.append(configuration)
+            if let response { gen.yield(.snapshot(text: response, reasoning: "")) }
             if completesImmediately { gen.yield(.complete) }
             return gen
         }
@@ -1256,6 +1260,72 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         XCTAssertTrue(finalMsgs.contains { $0.role == .assistant && $0.text == "有需要再告诉我。" })
 
         session.endCall()
+    }
+
+    func testPostCallMinutesReplaceOriginalCardAndRetryOnce() async throws {
+        let settings = makeSettings()
+        var config = try XCTUnwrap(settings.selectedProvider)
+        config.modelID = "voice-test"
+        try settings.saveProvider(config, apiKey: "test-key")
+        let conversation = DesktopConversation(title: "纪要")
+        let provider = StubTextProvider()
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([conversation]),
+                                         provider: provider, initialConversations: [conversation])
+        let id = "test-minutes"
+        workspace.appendRealtimeVoiceTranscriptMessage(role: .user, text: "下周五安排一次评审会议", callID: id, in: conversation.id)
+        workspace.appendVoiceCallSummaryMarker(callID: id, durationSeconds: 12, turnCount: 1, in: conversation.id)
+        func marker() -> DesktopMessage? { workspace.selectedConversation?.messages.last }
+        let original = try XCTUnwrap(marker())
+        XCTAssertEqual(original.voiceCallSummary?.digest.digestStatus, .generating)
+        for _ in 0..<100 where marker()?.voiceCallSummary?.digest.digestStatus == .generating { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(marker()?.voiceCallSummary?.digest.digestStatus, .failed)
+        XCTAssertEqual(marker()?.voiceCallSummary?.digest.keyPoints, [])
+        provider.response = #"{"title":"确认下周评审会议安排","overview":"约定周五评审。","key_points":["周五召开评审会。"],"action_items":["准备会议"]}"#
+        for _ in 0..<2 {
+            workspace.retryVoiceMinutes(id, in: conversation.id)
+            workspace.retryVoiceMinutes(id, in: conversation.id)
+            XCTAssertEqual(marker()?.voiceCallSummary?.digest.digestStatus, .generating)
+            for _ in 0..<100 where marker()?.voiceCallSummary?.digest.digestStatus == .generating { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(marker()?.voiceCallSummary?.digest.digestStatus, .ready)
+            XCTAssertEqual(marker()?.voiceCallSummary?.digest.actionItems, ["准备会议"])
+            XCTAssertEqual(marker()?.id, original.id)
+        }
+        XCTAssertEqual(provider.requests.count, 3)
+        XCTAssertEqual(provider.requests.last?.selectedModel?.temperature, 0.2)
+        XCTAssertEqual(provider.requests.last?.selectedModel?.reasoning, .off)
+        XCTAssertEqual(provider.requests.last?.selectedModel?.maxOutputTokens, 1600)
+        XCTAssertEqual(workspace.selectedConversation?.messages.count, 2)
+        let previous = try XCTUnwrap(marker()?.voiceCallSummary?.digest)
+        provider.response = nil
+        workspace.retryVoiceMinutes(id, in: conversation.id)
+        let pending = try XCTUnwrap(marker()?.voiceCallSummary?.digest)
+        XCTAssertNotNil(pending.generationOwner)
+        XCTAssertEqual(pending.keyPoints, previous.keyPoints)
+        XCTAssertEqual(pending.actionItems, previous.actionItems)
+        var changed = try XCTUnwrap(marker()?.voiceCallSummary)
+        changed.durationSeconds = 18
+        let index = try XCTUnwrap(workspace.conversations.firstIndex(where: { $0.id == conversation.id }))
+        let row = workspace.conversations[index].messages.count - 1
+        workspace.conversations[index].messages[row].applyVoiceCallSummary(changed)
+        for _ in 0..<100 where marker()?.voiceCallSummary?.digest.digestStatus == .generating {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let restored = try XCTUnwrap(marker()?.voiceCallSummary)
+        XCTAssertEqual(restored.durationSeconds, 18)
+        XCTAssertEqual(restored.digest.digestStatus, .ready)
+        XCTAssertEqual(restored.digest.markdown, previous.markdown)
+        XCTAssertNotNil(restored.digest.digestError)
+        XCTAssertNil(restored.digest.generationOwner)
+        XCTAssertFalse(VoiceMinutesAttempt.isActive(pending.generationOwner))
+        provider.response = #"{"overview":"旧请求"}"#
+        workspace.retryVoiceMinutes(id, in: conversation.id)
+        let stale = try XCTUnwrap(marker()?.voiceCallSummary?.digest.generationOwner)
+        var replacement = restored
+        replacement.minutes = .init(digestStatus: .ready, overview: "新纪要")
+        workspace.conversations[index].messages[row].applyVoiceCallSummary(replacement)
+        for _ in 0..<100 where VoiceMinutesAttempt.isActive(stale) { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(VoiceMinutesAttempt.isActive(stale))
+        XCTAssertEqual(marker()?.voiceCallSummary?.digest.overview, "新纪要")
     }
 
     func testCascadedSpeechRemainsInCardDuringStreamingAndAfterHangup() async throws {

@@ -150,6 +150,8 @@ extension DesktopVoiceAndRealtimeTests {
         let legacy = try card(kind: "summary", previewKey: "amber.voice_call_preview", speakerKey: "role")
         let summary = try XCTUnwrap(ios.voiceCallSummary)
         XCTAssertEqual(legacy.voiceCallSummary, summary)
+        XCTAssertEqual(summary.digest.digestStatus, .idle)
+        XCTAssertEqual(summary.digest.heading, "语音通话")
         XCTAssertEqual(summary.previewLines, [DesktopVoiceCallPreviewLine(role: .user, text: "你好")])
         let written = DesktopMessage.voiceCallSummaryMessage(summary: summary)
         let data = Data(try XCTUnwrap(written.canonicalJSON).utf8)
@@ -176,12 +178,17 @@ extension DesktopVoiceAndRealtimeTests {
 
     func testVoiceCallCardRollsUpMultiTurnTranscriptsPreservesDelegationAndContext() async throws {
         let settings = makeSettings()
+        var config = try XCTUnwrap(settings.selectedProvider)
+        config.modelID = "voice-test"
+        try settings.saveProvider(config, apiKey: "test-key")
+        let minutesProvider = StubTextProvider()
+        minutesProvider.response = "# 确认后台进程运行情况\n检查已完成。\n- 后台进程均正常。"
         let legacyUser = DesktopMessage(role: .user, text: "历史旧气泡保持不动")
         let conversation = DesktopConversation(title: "通话卡片验收", messages: [legacyUser])
         let workspace = DesktopWorkspace(
             settings: settings,
             storage: DesktopMemoryConversationStorage([conversation]),
-            provider: StubTextProvider(),
+            provider: minutesProvider,
             initialConversations: [conversation]
         )
         let convID = try XCTUnwrap(workspace.selectedID)
@@ -266,6 +273,14 @@ extension DesktopVoiceAndRealtimeTests {
         XCTAssertFalse(projectedRows[1].isVoiceCallTranscript)
 
         let cardSummary = try XCTUnwrap(projectedRows[2].voiceCallSummary)
+        XCTAssertEqual(cardSummary.digest.digestStatus, .generating)
+        for _ in 0..<100 where workspace.selectedConversation?.messages.last?.voiceCallSummary?.digest.digestStatus == .generating {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let finished = try XCTUnwrap(workspace.selectedConversation?.messages.last)
+        XCTAssertEqual(finished.id, projectedRows[2].id)
+        XCTAssertEqual(finished.voiceCallSummary?.digest.digestStatus, .ready)
+        XCTAssertEqual(finished.voiceCallSummary?.digest.keyPoints, ["后台进程均正常。"])
         XCTAssertEqual(cardSummary.durationSeconds, 85)
         XCTAssertEqual(cardSummary.turnCount, 3)
         XCTAssertEqual(cardSummary.previewLines.count, 2)

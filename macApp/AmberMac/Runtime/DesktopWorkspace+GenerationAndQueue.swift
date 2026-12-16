@@ -1612,11 +1612,24 @@ extension DesktopWorkspace {
         )
         guard resolvedTurns > 0 || !entries.isEmpty else { return }
 
+        let input = entries.map {
+            VoiceCallTranscriptEntry(id: $0.id.uuidString, isUser: $0.role == .user, text: $0.text, timestampLabel: nil)
+        }
+        let summarize = voiceSummarizer()
+        var minutes = VoiceCallMinutes.initial(input, available: summarize != nil)
+        let previous = conversations[index].messages.last(where: { $0.voiceCallSummary?.callID == callID })?.voiceCallSummary
+        var attempt: VoiceMinutesAttempt?
+        if minutes.digestStatus == .generating {
+            attempt = VoiceMinutesAttempt(callID)
+            if let attempt { minutes = (previous?.digest ?? minutes).generating(attempt.id) }
+            else { minutes = previous?.digest ?? .init(digestStatus: .failed) }
+        }
         let summary = DesktopVoiceCallSummary(
             callID: callID,
             durationSeconds: max(0, durationSeconds),
             turnCount: resolvedTurns,
-            previewLines: DesktopVoiceCallCardModel.previewLines(from: entries)
+            previewLines: DesktopVoiceCallCardModel.previewLines(from: entries),
+            minutes: minutes
         )
         if let existingIndex = conversations[index].messages.lastIndex(where: { $0.voiceCallSummary?.callID == callID }) {
             var updated = conversations[index].messages.remove(at: existingIndex)
@@ -1628,6 +1641,74 @@ extension DesktopWorkspace {
         }
         conversations[index].updatedAt = Date()
         persist(conversations[index])
+        if let attempt, let summarize {
+            generateMinutes(attempt, duration: summary.durationSeconds, entries: input, owner: conversationID, summarize: summarize)
+        }
+    }
+
+    private func voiceSummarizer() -> (@MainActor (String) async -> String?)? {
+        guard var request = try? requestConfiguration(.recap),
+              let index = request.0.models.firstIndex(where: { $0.id == request.0.selectedModel?.id }) else { return nil }
+        request.0.models[index].maxOutputTokens = 1600
+        request.0.models[index].temperature = 0.2
+        request.0.models[index].reasoning = .off
+        request.0.models[index].customBody = nil
+        return { [provider] prompt in
+            let run = try? provider.start(configuration: request.0, apiKey: request.1,
+                                          messages: [DesktopMessage(role: .user, text: prompt)], responseID: UUID())
+            return await run?.finalText()
+        }
+    }
+
+    func retryVoiceMinutes(_ callID: String, in owner: UUID) {
+        guard !isStorageReadOnlyLegacyFallback,
+              let i = conversations.firstIndex(where: { $0.id == owner }),
+              let j = conversations[i].messages.lastIndex(where: { $0.voiceCallSummary?.callID == callID }),
+              var summary = conversations[i].messages[j].voiceCallSummary,
+              summary.digest.digestStatus != .generating else { return }
+        let input = DesktopVoiceCallCardModel.transcriptEntries(forCallID: callID, in: conversations[i].messages).map {
+            VoiceCallTranscriptEntry(id: $0.id.uuidString, isUser: $0.role == .user, text: $0.text, timestampLabel: nil)
+        }
+        let summarize = voiceSummarizer()
+        guard !input.isEmpty else { return }
+        guard let summarize else {
+            summary.minutes = summary.digest.recovered
+            conversations[i].messages[j].applyVoiceCallSummary(summary)
+            persist(conversations[i])
+            return
+        }
+        guard let attempt = VoiceMinutesAttempt(callID) else { return }
+        summary.minutes = summary.digest.generating(attempt.id)
+        conversations[i].messages[j].applyVoiceCallSummary(summary)
+        persist(conversations[i])
+        generateMinutes(attempt, duration: summary.durationSeconds, entries: input, owner: owner, summarize: summarize)
+    }
+
+    private func generateMinutes(_ attempt: VoiceMinutesAttempt, duration: Int, entries: [VoiceCallTranscriptEntry],
+                                 owner: UUID, summarize: @escaping @MainActor (String) async -> String?) {
+        let save = persistence
+        Task { @MainActor in
+            var result: VoiceCallMinutes?
+            defer {
+                finishVoiceMinutes(attempt, owner: owner, result: result)
+                attempt.finish()
+            }
+            await save?.value
+            guard !Task.isCancelled, !isStorageReadOnlyLegacyFallback, !unsavedConversationIDs.contains(owner) else { return }
+            result = await VoiceCallPostCallExtractor.summarizeWithAuxModel(
+                entries: entries, durationSeconds: duration, auxSummarizer: summarize)?.minutes
+        }
+    }
+
+    private func finishVoiceMinutes(_ attempt: VoiceMinutesAttempt, owner: UUID, result: VoiceCallMinutes?) {
+        guard let i = conversations.firstIndex(where: { $0.id == owner }),
+              let j = conversations[i].messages.lastIndex(where: { $0.voiceCallSummary?.callID == attempt.callID }),
+              var current = conversations[i].messages[j].voiceCallSummary,
+              current.digest.generationOwner == attempt.id else { return }
+        current.minutes = Task.isCancelled || isStorageReadOnlyLegacyFallback ? current.digest.recovered
+            : result ?? current.digest.recovered
+        conversations[i].messages[j].applyVoiceCallSummary(current)
+        if !isStorageReadOnlyLegacyFallback { persist(conversations[i]) }
     }
 
     /// §4: Persists or updates a `crossDeviceCard` message in the target (or currently selected) local conversation

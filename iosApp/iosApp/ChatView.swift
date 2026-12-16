@@ -591,7 +591,7 @@ struct ChatView: View {
             .amberFloatingSheet(detents: [.medium, .large])
         }
         .sheet(item: $selectedVoiceCallSheet) { target in
-            VoiceCallTranscriptSheetView(target: target)
+            VoiceCallTranscriptSheetView(target: target, viewModel: viewModel)
                 .amberFloatingSheet(detents: [.medium, .large])
         }
         .overlay {

@@ -455,13 +455,15 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         } else {
             previewJSON = "[]"
         }
-        applyCanonicalTextMetadata([
+        var fields = [
             Self.voiceCallIDKey: summary.callID,
             Self.voiceCallKindKey: Self.voiceCallSummaryKind,
             Self.voiceCallDurationKey: String(max(0, summary.durationSeconds)),
             Self.voiceCallTurnCountKey: String(max(0, summary.turnCount)),
             Self.voiceCallPreviewKey: previewJSON
-        ])
+        ]
+        fields[VoiceCallMinutes.metadataKey] = summary.minutes?.encoded
+        applyCanonicalTextMetadata(fields)
     }
 
     var voiceCallTranscriptID: String? {
@@ -507,11 +509,16 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         } else {
             previewLines = []
         }
+        let legacy = (meta["amber.voice_call_summary_points"] as? String).flatMap {
+            try? JSONDecoder().decode([String].self, from: Data($0.utf8))
+        } ?? []
+        let raw = meta[VoiceCallMinutes.metadataKey] as? String
         return DesktopVoiceCallSummary(
             callID: callID,
             durationSeconds: max(0, durationSeconds),
             turnCount: max(0, turnCount),
-            previewLines: previewLines
+            previewLines: previewLines,
+            minutes: raw == nil && legacy.isEmpty ? nil : .read(raw, legacy: legacy)
         )
     }
 
@@ -1267,6 +1274,8 @@ struct DesktopVoiceCallSummary: Codable, Equatable, Identifiable, Sendable {
     var durationSeconds: Int
     var turnCount: Int
     var previewLines: [DesktopVoiceCallPreviewLine]
+    var minutes: VoiceCallMinutes?
+    var digest: VoiceCallMinutes { minutes ?? .init(digestStatus: .idle) }
 
     var id: String { callID }
 

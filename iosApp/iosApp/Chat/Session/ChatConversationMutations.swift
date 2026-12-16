@@ -367,6 +367,9 @@ extension ChatViewModel {
         durationSeconds: Int,
         turnCount: Int,
         voiceCallId: String? = nil,
+        digestAvailable: Bool = false,
+        digestEnabled: Bool = true,
+        attemptID: UUID? = nil,
         in conversation: ChatConversationRunState? = nil
     ) -> (messageId: String, callId: String, persistence: Task<Bool, Never>)? {
         let owner = conversation ?? currentRun.state
@@ -378,11 +381,14 @@ extension ChatViewModel {
         let userEntryCount = entries.filter(\.isUser).count
         let resolvedTurnCount = max(turnCount, userEntryCount > 0 ? userEntryCount : (entries.isEmpty ? 0 : 1))
         let previewLines = ChatVoiceCallMetadata.buildPreviewLines(from: entries)
+        var minutes = digestEnabled ? VoiceCallMinutes.initial(entries, available: digestAvailable) : .init(digestStatus: .idle)
+        if minutes.digestStatus == .generating { minutes.generationOwner = attemptID }
         let metadata = ChatVoiceCallMetadata.makeSummaryCardMetadata(
             callId: resolvedCallId,
             durationSeconds: durationSeconds,
             turnCount: resolvedTurnCount,
-            previewLines: previewLines
+            previewLines: previewLines,
+            minutes: minutes
         )
         let now = chatNowLocalDateTime()
         let summaryMessage = UIMessage(
@@ -405,25 +411,69 @@ extension ChatViewModel {
         return (messageId, resolvedCallId, persistence)
     }
 
-    /// Updates an existing call-end summary card in place once asynchronous post-call digestion
-    /// finishes producing summary bullets, saved todos, and long-term memories.
+    func retryVoiceMinutes(_ callId: String) {
+        let owner = currentRun.state
+        guard let attempt = VoiceMinutesAttempt(callId) else { return }
+        Task { @MainActor in
+            defer { finishVoiceMinutes(attempt, in: owner) }
+            guard !rejectMessageMutationIfNeeded(in: owner),
+                  conversationStore?.isImportingConversationDocuments != true,
+                  let marker = owner.messages.last(where: { ChatVoiceCallMetadata.summaryCard(for: $0)?.callId == callId }),
+                  let card = ChatVoiceCallMetadata.summaryCard(for: marker),
+                  card.minutes.digestStatus != .generating else { return }
+            let id = ChatMessageProjector.messageId(for: marker)
+            guard await updateVoiceCallSummaryMarker(messageId: id, callId: callId,
+                minutes: card.minutes.generating(attempt.id), in: owner), !Task.isCancelled else { return }
+            let stored: [UIMessage]?
+            if let uuid = owner.conversationId { stored = try? await conversationStore?.messagesForExport(for: uuid) }
+            else { stored = nil }
+            let messages = VoiceCallPostCallDigestCoordinator.mergeTranscriptMessages(persisted: stored, live: owner.messages)
+            let entries = ChatVoiceCallMetadata.transcriptEntries(forCallId: callId, in: messages)
+            _ = await VoiceCallPostCallDigestCoordinator.runPostCallDigest(
+                callId: callId, summaryMessageId: id, entries: entries, durationSeconds: card.durationSeconds,
+                conversationId: owner.conversationId?.toHexDashString(), conversation: owner, viewModel: self,
+                sharedSettings: sharedSettings, manual: true, auxSummarizer: entries.isEmpty ? nil : voiceSummarizer(for: owner.conversationId))
+        }
+    }
+
+    // A rejected write or interrupted task must not leave the visible card spinning.
+    func finishVoiceMinutes(_ attempt: VoiceMinutesAttempt, in owner: ChatConversationRunState) {
+        defer { attempt.finish() }
+        guard let index = owner.messages.lastIndex(where: {
+            ChatVoiceCallMetadata.summaryCard(for: $0)?.callId == attempt.callID
+        }), let card = ChatVoiceCallMetadata.summaryCard(for: owner.messages[index]),
+           card.minutes.generationOwner == attempt.id else { return }
+        replaceVoiceMarker(at: index, in: owner, card: card, minutes: card.minutes.recovered)
+    }
+
+    @discardableResult
     func updateVoiceCallSummaryMarker(
-        messageId: String,
-        callId: String,
-        summaryPoints: [String],
-        extractedTodos: [String],
-        extractedMemories: [String],
-        in conversation: ChatConversationRunState? = nil
-    ) async {
-        let owner = conversation ?? currentRun.state
-        guard !summaryPoints.isEmpty || !extractedTodos.isEmpty || !extractedMemories.isEmpty else { return }
+        messageId: String, callId: String, minutes: VoiceCallMinutes,
+        extractedTodos: [String] = [], extractedMemories: [String] = [],
+        in owner: ChatConversationRunState
+    ) async -> Bool {
         guard !rejectMessageMutationIfNeeded(in: owner),
               conversationStore?.isImportingConversationDocuments != true,
               let index = owner.messages.lastIndex(where: { ChatMessageProjector.messageId(for: $0) == messageId }),
-              let existingCard = ChatVoiceCallMetadata.summaryCard(for: owner.messages[index]),
-              existingCard.callId == callId else {
-            return
+              let card = ChatVoiceCallMetadata.summaryCard(for: owner.messages[index]),
+              card.callId == callId else { return false }
+        let resolved = minutes.digestStatus == .failed ? card.minutes.recovered : minutes
+        let updated = replaceVoiceMarker(at: index, in: owner, card: card, minutes: resolved,
+                                         extractedTodos: extractedTodos, extractedMemories: extractedMemories)
+        guard let store = conversationStore, let conversationId = owner.conversationId else { return true }
+        guard await store.replaceBackgroundMessage(updated, in: conversationId) else {
+            if owner.messages.indices.contains(index), owner.messages[index] === updated {
+                replaceVoiceMarker(at: index, in: owner, card: card, minutes: card.minutes.recovered)
+            }
+            return false
         }
+        return true
+    }
+
+    @discardableResult
+    private func replaceVoiceMarker(at index: Int, in owner: ChatConversationRunState,
+                                    card existingCard: VoiceCallSummaryCardModel, minutes: VoiceCallMinutes,
+                                    extractedTodos: [String] = [], extractedMemories: [String] = []) -> UIMessage {
         let existing = owner.messages[index]
         let summaryText = existing.parts
             .compactMap { ($0 as? UIMessagePart.Text)?.text }
@@ -434,9 +484,10 @@ extension ChatViewModel {
             durationSeconds: existingCard.durationSeconds,
             turnCount: existingCard.turnCount,
             previewLines: existingCard.previewLines,
-            summaryPoints: summaryPoints,
-            extractedTodos: extractedTodos,
-            extractedMemories: extractedMemories
+            minutes: minutes,
+            summaryPoints: minutes.keyPoints,
+            extractedTodos: extractedTodos.isEmpty ? existingCard.extractedTodos : extractedTodos,
+            extractedMemories: extractedMemories.isEmpty ? existingCard.extractedMemories : extractedMemories
         )
         let updated = UIMessage(
             id: existing.id,
@@ -454,9 +505,7 @@ extension ChatViewModel {
         )
         owner.messages[index] = updated
         if isCurrentConversation(owner.conversationId) { bumpMessageRevision(reason: .assistantStreamClosed) }
-        if let store = conversationStore, let conversationId = owner.conversationId {
-            _ = await store.replaceBackgroundMessage(updated, in: conversationId)
-        }
+        return updated
     }
 
     /// A device call or delegation can start as a card and finish as attributed prose.

@@ -172,7 +172,7 @@ extension ChatViewModel {
     }
 
     /// 用辅助模型跑一次单轮文本生成(OpenAIKmpProviderAdapter 内部按服务商类型分发 OpenAI/Claude)。
-    func runAuxModel(model: Model, prompt: String, conversationId: KotlinUuid?, maxTokens: KotlinInt? = nil) async -> String? {
+    func runAuxModel(model: Model, prompt: String, conversationId: KotlinUuid?, maxTokens: KotlinInt? = nil, temperature: KotlinFloat? = nil) async -> String? {
         let snapshot = sharedSettings.snapshot
         guard let provider = ChatProviderConfiguration.provider(
             for: model,
@@ -187,7 +187,7 @@ extension ChatViewModel {
                 model: model.customHeaders,
                 conversationId: conversationId?.toHexDashString()
             ),
-            assistantBodies: assistant.customBodies, maxTokens: maxTokens
+            assistantBodies: assistant.customBodies, maxTokens: maxTokens, temperature: temperature
         )
         do {
             let chunk = try await auxiliaryTextProvider.generateText(
@@ -473,11 +473,11 @@ extension ChatViewModel {
         model: Model,
         assistantHeaders: [CustomHeader],
         assistantBodies: [CustomBody],
-        maxTokens: KotlinInt? = nil
+        maxTokens: KotlinInt? = nil, temperature: KotlinFloat? = nil
     ) -> TextGenerationParams {
         TextGenerationParams(
             model: model,
-            temperature: nil,
+            temperature: temperature,
             topP: nil,
             maxTokens: maxTokens,
             tools: [],

@@ -3510,7 +3510,7 @@ final class VoiceCallSession {
         clearFallbackNotice()
         pendingUserTranscript = ""
         provisionalUserMessageId = nil
-        let finishedCallId = activeCallId
+        let finishedCallId = activeCallId ?? UUID().uuidString.lowercased()
         activeCallId = nil
         realtimeAssistantBuffer = ""
         isDelegationInFlight = false
@@ -3546,34 +3546,29 @@ final class VoiceCallSession {
         teardownHandle = nil
 
         if appendTimelineSummary, let viewModel = boundViewModel, let callConversation {
+            let attempt = postCallDigestEnabled && boundSettingsStore != nil && turns > 0
+                ? VoiceMinutesAttempt(finishedCallId) : nil
+            let summarize = attempt != nil
+                ? viewModel.voiceSummarizer(for: callConversation.conversationId) : nil
             let summaryInfo = viewModel.appendVoiceCallSummaryMarker(
                 durationSeconds: durationSeconds,
                 turnCount: turns,
                 voiceCallId: finishedCallId,
+                digestAvailable: summarize != nil,
+                digestEnabled: postCallDigestEnabled,
+                attemptID: attempt?.id,
                 in: callConversation
             )
-            if postCallDigestEnabled,
+            if let attempt,
                let summaryInfo,
                let sharedSettings = boundSettingsStore {
                 let convId = activeConversationId
                 let todoStore = postCallTodoStore
                 let allowsGlobalMemory = allowsGlobalMemoryProvider?(convId)
-                let auxModel = viewModel.resolveAuxModel(sharedSettings.snapshot.suggestionModelId)
                 let conversationUUID = callConversation.conversationId
-                var auxSummarizer: (@MainActor (String) async -> String?)? = nil
-                if let auxModel {
-                    auxSummarizer = { @MainActor [weak viewModel] (prompt: String) async -> String? in
-                        guard let viewModel else { return nil }
-                        return await viewModel.runAuxModel(
-                            model: auxModel,
-                            prompt: prompt,
-                            conversationId: conversationUUID,
-                            maxTokens: KotlinInt(value: 800)
-                        )
-                    }
-                }
-                Task { @MainActor [weak viewModel] in
-                    guard let viewModel, await summaryInfo.persistence.value else { return }
+                Task { @MainActor in
+                    defer { viewModel.finishVoiceMinutes(attempt, in: callConversation) }
+                    guard await summaryInfo.persistence.value, !Task.isCancelled else { return }
                     let persistedMessages: [UIMessage]?
                     if let conversationUUID {
                         persistedMessages = try? await viewModel.conversationStore?.messagesForExport(for: conversationUUID)
@@ -3585,7 +3580,6 @@ final class VoiceCallSession {
                         live: callConversation.messages
                     )
                     let entries = ChatVoiceCallMetadata.transcriptEntries(forCallId: summaryInfo.callId, in: fullMessages)
-                    guard !entries.isEmpty else { return }
                     _ = await VoiceCallPostCallDigestCoordinator.runPostCallDigest(
                         callId: summaryInfo.callId,
                         summaryMessageId: summaryInfo.messageId,
@@ -3597,10 +3591,10 @@ final class VoiceCallSession {
                         sharedSettings: sharedSettings,
                         todoStore: todoStore,
                         allowsGlobalMemory: allowsGlobalMemory,
-                        auxSummarizer: auxSummarizer
+                        auxSummarizer: summarize
                     )
                 }
-            }
+            } else { attempt?.finish() }
         }
         callConversation = nil
         activeConversationId = nil

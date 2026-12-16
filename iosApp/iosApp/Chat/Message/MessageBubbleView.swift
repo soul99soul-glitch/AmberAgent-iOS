@@ -84,6 +84,7 @@ private final class MessageBubbleActionBox {
     var onOpenMiniApp: (String) -> Void = { _ in }
     var onOpenMiniApps: () -> Void = {}
     var onOpenSubagentConversation: ((String) -> Void)? = nil
+    var onRetryVoiceMinutes: ((String) -> Void)? = nil
     var onOpenVoiceCallTranscript: ((VoiceCallSummaryCardModel) -> Void)? = nil
     var onQuoteReply: ((MacGatewayCloudDialogueReplyTo) -> Void)? = nil
     var onToggleLocalReaction: ((String) -> Void)? = nil
@@ -117,6 +118,7 @@ struct MessageBubbleView: View {
     var onOpenMiniApp: (String) -> Void = { _ in }
     var onOpenMiniApps: () -> Void = {}
     var onOpenSubagentConversation: ((String) -> Void)? = nil
+    var onRetryVoiceMinutes: ((String) -> Void)? = nil
     var onOpenVoiceCallTranscript: ((VoiceCallSummaryCardModel) -> Void)? = nil
     var onQuoteReply: ((MacGatewayCloudDialogueReplyTo) -> Void)? = nil
     var onToggleLocalReaction: ((String) -> Void)? = nil
@@ -173,6 +175,7 @@ struct MessageBubbleView: View {
             actionBox.onOpenMiniApp = onOpenMiniApp
             actionBox.onOpenMiniApps = onOpenMiniApps
             actionBox.onOpenSubagentConversation = onOpenSubagentConversation
+            actionBox.onRetryVoiceMinutes = onRetryVoiceMinutes
             actionBox.onOpenVoiceCallTranscript = onOpenVoiceCallTranscript
             actionBox.onQuoteReply = onQuoteReply
             actionBox.onToggleLocalReaction = onToggleLocalReaction
@@ -848,8 +851,9 @@ private struct MessageBubbleStatefulContent: View {
                 VoiceCallSummaryCardView(
                     card: voiceCallCard,
                     onTap: { onOpenVoiceCallTranscript?(voiceCallCard) },
+                    retry: { actions.onRetryVoiceMinutes?(voiceCallCard.callId) },
                     onExpansionChange: {
-                        ChatTimelineRowLayoutInvalidation.markRowDirty(messageHexID)
+                        ChatTimelineRowLayoutInvalidation.markRowDirty(messageHexID, remeasureOnChildUpdate: true)
                     }
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)

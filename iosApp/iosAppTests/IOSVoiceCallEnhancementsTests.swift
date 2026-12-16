@@ -481,21 +481,7 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
     }
 
     func testCascadedCompanionModeRequiresExplicitToolCallPulsesAfterSilenceAndStopsOnExpiry() async throws {
-        let model = Model(
-            modelId: "companion-fixture", displayName: "Companion Fixture", id: KotlinUuid.companion.random(),
-            type: .chat, customHeaders: [], customBodies: [], inputModalities: [], outputModalities: [], abilities: [],
-            tools: Set<BuiltInTools>(), contextWindowTokens: nil, providerOverwrite: nil
-        )
-        let providerSetting = ProviderSetting.OpenAI(
-            id: KotlinUuid.companion.random(), enabled: true, name: "Fixture", models: [model],
-            balanceOption: BalanceOption(enabled: false, apiPath: "", resultPath: ""), builtIn: false,
-            descriptionText: nil, shortDescriptionText: nil, apiKey: "synthetic-key", baseUrl: "https://example.test/v1",
-            chatCompletionsPath: "/chat/completions", useResponseApi: false, authMode: .apiKey, brand: .generic
-        )
-        let settings = makeIsolatedSettingsStore()
-        _ = settings.addProvider(providerSetting)
-        settings.setCurrentChatModelId(model.id.description())
-        settings.setCurrentAssistantChatModelId(model.id.description())
+        let settings = makeVoiceAuxSettings()
         var voicePrefs = settings.voiceSettings
         voicePrefs.callEngineMode = .cascaded
         settings.voiceSettings = voicePrefs
@@ -1747,8 +1733,7 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         ]
 
         let digest = VoiceCallPostCallExtractor.extractLocally(from: entries)
-        XCTAssertFalse(digest.summaryPoints.isEmpty)
-        XCTAssertLessThanOrEqual(digest.summaryPoints.count, 4)
+        XCTAssertEqual(digest.summaryPoints, [])
         XCTAssertTrue(digest.todos.contains { $0.title.contains("买猫粮") && $0.explicit })
         XCTAssertTrue(digest.todos.contains { $0.title.contains("张总") && !$0.explicit })
         XCTAssertFalse(digest.todos.contains { $0.title.contains("牛奶") })
@@ -1978,9 +1963,9 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         let candidates = quotes.map { TaskCaptureCandidate(title: $0, quote: $0, explicit: true, isAction: true) }
         XCTAssertEqual(VoiceCallPostCallExtractor.resolveAuxTodoCandidates(candidates, entries: entries),
                        [.init(title: "提醒我更新项目排期", explicit: true)])
-        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse(#"{"todos":[{}]}"#)?.todos)
-        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse(#"{"todos":[{"title":"更新项目排期","quote":"更新项目排期","explicit":1,"is_action":true}]}"#)?.todos)
-        XCTAssertEqual(VoiceCallPostCallExtractor.parseAuxResponse(#"{"todos":[]}"#)?.todos, [])
+        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse(#"{"overview":"已确认安排。","todos":[{}]}"#)?.todos)
+        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse(#"{"overview":"已确认安排。","todos":[{"title":"更新项目排期","quote":"更新项目排期","explicit":1,"is_action":true}]}"#)?.todos)
+        XCTAssertEqual(VoiceCallPostCallExtractor.parseAuxResponse(#"{"overview":"已确认安排。","todos":[]}"#)?.todos, [])
     }
 
     func testPostCallAuxTodoContractAndLocalVoiceRecallGapNote() async throws {
@@ -2039,6 +2024,9 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
             nowMs: nowMs,
             auxSummarizer: nil
         )
+        let failed = try XCTUnwrap(conversation.messages.last.flatMap(ChatVoiceCallMetadata.summaryCard))
+        XCTAssertEqual(failed.minutes.digestStatus, .failed)
+        XCTAssertEqual(failed.summaryPoints, [])
         XCTAssertTrue(notesStore.state.notes.isEmpty)
 
         // ③ User did NOT express a recall gap -> 0 recall notes even if aux returns recall_gap.
@@ -2141,12 +2129,9 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertTrue(prompt.contains("第18轮议题讨论内容"), "Middle turn must be preserved")
         XCTAssertTrue(prompt.contains("明天上午十点评审最终上线清单"), "Closing turn must be preserved")
 
-        // 2. Local fallback evenly samples head, middle, and tail up to 8 points for long calls.
-        let localLong = VoiceCallPostCallExtractor.extractLocally(from: mediumEntries, durationSeconds: 600)
-        XCTAssertGreaterThanOrEqual(localLong.summaryPoints.count, 6)
-        XCTAssertLessThanOrEqual(localLong.summaryPoints.count, 8)
-        XCTAssertTrue(localLong.summaryPoints.first?.contains("开场重点讨论") == true)
-        XCTAssertTrue(localLong.summaryPoints.last?.contains("明天上午十点评审最终上线清单") == true || localLong.summaryPoints.last?.contains("第34轮") == true)
+        XCTAssertEqual(VoiceCallPostCallExtractor.extractLocally(from: mediumEntries, durationSeconds: 600).summaryPoints, [])
+        let longChunks = VoiceCallPostCallExtractor.chunkTranscriptEntries(mediumEntries)
+        XCTAssertEqual(longChunks.flatMap { $0 }.map(\.text).joined(), mediumEntries.map(\.text).joined())
 
         // 3. Extra-long transcript (>12,000 chars) triggers Map-Reduce chunking + final merge preserving opening/middle/closing.
         var extraLongEntries: [VoiceCallTranscriptEntry] = []
@@ -2213,8 +2198,10 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         }
         XCTAssertNil(reduced)
         let local = VoiceCallPostCallExtractor.extractLocally(from: entries)
-        XCTAssertTrue(local.summaryPoints.first?.contains("开场议题与预算") == true)
-        XCTAssertTrue(local.summaryPoints.last?.contains("最后确认明天上线") == true)
+        XCTAssertEqual(local.summaryPoints, [])
+        XCTAssertEqual(calls, 2)
+        XCTAssertTrue(chunks.first?.first?.text.hasPrefix("开场议题与预算") == true)
+        XCTAssertTrue(chunks.last?.last?.text.hasSuffix("最后确认明天上线") == true)
 
         let secret = VoiceCallTranscriptEntry(
             id: "sensitive", isUser: true, text: "提醒我保存验证码：654321。下周评审产品方案。", timestampLabel: nil
@@ -2332,12 +2319,182 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         session.endCall()
     }
 
-    func testVoiceCallSessionPostCallDigestUpdatesSummaryCardAndPersistsDeduplicatedTodo() async throws {
+    private func makeVoiceAuxSettings() -> IOSSharedSettingsStore {
+        let model = Model(
+            modelId: "companion-fixture", displayName: "Companion Fixture", id: KotlinUuid.companion.random(),
+            type: .chat, customHeaders: [], customBodies: [], inputModalities: [], outputModalities: [], abilities: [],
+            tools: Set<BuiltInTools>(), contextWindowTokens: nil, providerOverwrite: nil
+        )
+        let providerSetting = ProviderSetting.OpenAI(
+            id: KotlinUuid.companion.random(), enabled: true, name: "Fixture", models: [model],
+            balanceOption: BalanceOption(enabled: false, apiPath: "", resultPath: ""), builtIn: false,
+            descriptionText: nil, shortDescriptionText: nil, apiKey: "synthetic-key", baseUrl: "https://example.test/v1",
+            chatCompletionsPath: "/chat/completions", useResponseApi: false, authMode: .apiKey, brand: .generic
+        )
         let settings = makeIsolatedSettingsStore()
+        _ = settings.addProvider(providerSetting)
+        settings.setCurrentChatModelId(model.id.description())
+        settings.setCurrentAssistantChatModelId(model.id.description())
+        return settings
+    }
+
+    func testManualMinutesFromIdleThenFailedThenReadyKeepSameMessage() async throws {
+        let settings = makeVoiceAuxSettings()
+        let aux = ScriptedCompanionAuxProvider(responses: [
+            "invalid", "# 讨论通话时间安排\n只确认了接通。\n- 暂无其他安排。",
+            #"{"title":"讨论通话时间安排","overview":"已接通。","key_points":["暂无其他安排。"]}"#
+        ])
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults),
+                               sharedSettings: settings, auxiliaryTextProvider: aux)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        vm.conversationStore = store
+        vm.reloadFromStore()
+        _ = vm.appendRealtimeVoiceTranscriptMessage(role: .user, text: "喂", voiceCallId: "retry")
+        let marker = try XCTUnwrap(vm.appendVoiceCallSummaryMarker(durationSeconds: 2, turnCount: 1,
+                                                                  voiceCallId: "retry", digestAvailable: true))
+        _ = await marker.persistence.value
+        func card() -> VoiceCallSummaryCardModel? { vm.messages.last.flatMap(ChatVoiceCallMetadata.summaryCard) }
+        XCTAssertEqual(card()?.minutes.digestStatus, .idle)
+        for (index, status) in [VoiceDigestStatus.failed, .ready, .ready].enumerated() {
+            vm.retryVoiceMinutes(marker.callId)
+            vm.retryVoiceMinutes(marker.callId)
+            try await waitUntil { aux.prompts.count == index + 1 && card()?.minutes.digestStatus == status }
+            XCTAssertEqual(card()?.summaryPoints, index == 0 ? [] : ["暂无其他安排。"])
+            XCTAssertEqual(vm.messages.last.map { ChatMessageProjector.messageId(for: $0) }, marker.messageId)
+        }
+        XCTAssertEqual(aux.prompts.count, 3)
+        let before = try XCTUnwrap(card()?.minutes)
+        vm.retryVoiceMinutes(marker.callId)
+        try await waitUntil { aux.prompts.count == 4 && card()?.minutes.digestError != nil }
+        XCTAssertEqual(card()?.minutes.digestStatus, .ready)
+        XCTAssertEqual(card()?.minutes.markdown, before.markdown)
+        XCTAssertEqual(card()?.summaryPoints, before.keyPoints)
+    }
+
+    func testInterruptedMinutesKeepOriginalAndReleaseAttempt() throws {
+        let previous = VoiceCallMinutes(digestStatus: .ready, title: "确认下一次会议时间", overview: "定在周五。",
+                                        keyPoints: ["周五开会。"], actionItems: ["发邀请"])
+        let attempt = try XCTUnwrap(VoiceMinutesAttempt("interrupted"))
+        XCTAssertNil(VoiceMinutesAttempt("interrupted"))
+        let pending = previous.generating(attempt.id)
+        let encoded = try XCTUnwrap(pending.encoded)
+        XCTAssertEqual(VoiceCallMinutes.read(encoded, legacy: []), pending)
+        attempt.finish()
+        let restored = VoiceCallMinutes.read(encoded, legacy: [])
+        XCTAssertEqual(restored.digestStatus, .ready)
+        XCTAssertNil(restored.generationOwner)
+        XCTAssertNotNil(restored.digestError)
+        XCTAssertEqual(restored.markdown, previous.markdown)
+        let fresh = VoiceCallMinutes(digestStatus: .idle).generating(attempt.id)
+        XCTAssertEqual(VoiceCallMinutes.read(fresh.encoded, legacy: []).digestStatus, .failed)
+        XCTAssertEqual(VoiceCallMinutes.read(fresh.encoded, legacy: ["旧要点"]).keyPoints, ["旧要点"])
+        let retry = try XCTUnwrap(VoiceMinutesAttempt("interrupted"))
+        defer { retry.finish() }
+        XCTAssertNotEqual(retry.id, attempt.id)
+        XCTAssertEqual(VoiceCallMinutes.read(encoded, legacy: []), restored)
+    }
+
+    func testVoiceMinutesEarlyExitAndEmptyTranscript() async throws {
+        let empty = VoiceCallSummaryCardModel(callId: "empty", durationSeconds: 0, turnCount: 0, previewLines: [])
+        XCTAssertFalse(empty.canGenerateMinutes)
+        let legacy = VoiceCallSummaryCardModel(callId: "old", durationSeconds: 12, turnCount: 1, previewLines: [],
+            minutes: .init(digestStatus: .ready, overview: "保留原纪要。"), extractedTodos: ["跟进"])
+        XCTAssertTrue(legacy.canGenerateMinutes)
+        XCTAssertEqual(legacy.displayMinutes.actionItems, ["跟进"])
+        let settings = makeVoiceAuxSettings()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let owner = vm.currentRun.state
+        _ = vm.appendRealtimeVoiceTranscriptMessage(role: .user, text: "讨论下周五的具体会议安排", voiceCallId: "abort")
+        let attempt = try XCTUnwrap(VoiceMinutesAttempt("abort"))
+        let marker = try XCTUnwrap(vm.appendVoiceCallSummaryMarker(durationSeconds: 12, turnCount: 1, voiceCallId: "abort",
+            digestAvailable: true, attemptID: attempt.id))
+        _ = await marker.persistence.value
+        XCTAssertEqual(owner.messages.last.flatMap(ChatVoiceCallMetadata.summaryCard)?.minutes.digestStatus, .generating)
+        vm.finishVoiceMinutes(attempt, in: owner)
+        XCTAssertEqual(owner.messages.last.flatMap(ChatVoiceCallMetadata.summaryCard)?.minutes.digestStatus, .failed)
+        let next = try XCTUnwrap(VoiceMinutesAttempt("abort"))
+        next.finish()
+        _ = vm.appendVoiceCallSummaryMarker(durationSeconds: 12, turnCount: 1, voiceCallId: "abort", digestEnabled: false)
+        XCTAssertEqual(owner.messages.last.flatMap(ChatVoiceCallMetadata.summaryCard)?.minutes.digestStatus, .idle)
+    }
+
+    func testMarkdownMinutesProtectNumbersHeadingsAndInlineJSON() throws {
+        let response = try XCTUnwrap(VoiceCallPostCallExtractor.parseAuxResponse("""
+        # 通话纪要
+        **气温** 降至 {低温}，请关注预警。
+        ## 核心要点
+        -5度
+        1.5倍速
+        *注意*
+        1. 调整计划
+        ## 待办
+        - 通知同事
+        **记忆**
+        - 偏好午后开会
+        """))
+        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse("""
+        {
+          "title": "没有总览或要点"
+        }
+        """))
+        XCTAssertNotEqual(response.minutes.title, "通话纪要")
+        XCTAssertEqual(response.minutes.overview, "**气温** 降至 {低温}，请关注预警。")
+        XCTAssertEqual(response.minutes.keyPoints, ["-5度", "1.5倍速", "*注意*", "调整计划"])
+        XCTAssertEqual(response.minutes.actionItems, ["通知同事"])
+        XCTAssertEqual(response.memories, ["偏好午后开会"])
+        let sentence = "今天讨论了下个月部门例会上需要明确的各项具体安排。"
+        let pure = try XCTUnwrap(VoiceCallPostCallExtractor.parseAuxResponse(sentence))
+        XCTAssertEqual(pure.minutes.overview, sentence)
+        XCTAssertEqual(pure.minutes.title, String(sentence.prefix(18)))
+        XCTAssertEqual(VoiceCallPostCallExtractor.parseAuxResponse("**语音通话**\n核对 {} 后决定发布。")?.minutes.overview,
+                       "核对 {} 后决定发布。")
+        let fenced = "{\"overview\":\"忽略\"}\n```json\n{\"overview\":\"已确认时间。\"}\n```"
+        XCTAssertEqual(VoiceCallPostCallExtractor.parseAuxResponse(fenced)?.minutes.overview, "已确认时间。")
+    }
+
+    func testStructuredMinutesAndMarkdownOnlyParseModelOutput() async throws {
+        let result = try XCTUnwrap(VoiceCallPostCallExtractor.parseAuxResponse(
+            #"前言 {"topic":"评审语音纪要上线方案","summary":"确认下周上线。","keyPoints":["结论：周五验收。","周五验收。",""],"actionItems":["准备测试"],"facts":["偏好中文","密码：654321"]} 完毕"#))
+        XCTAssertEqual(result.minutes.title, "评审语音纪要上线方案")
+        XCTAssertEqual(result.minutes.overview, "确认下周上线。")
+        XCTAssertEqual(result.minutes.keyPoints, ["周五验收。"])
+        XCTAssertEqual(result.minutes.actionItems, ["准备测试"])
+        XCTAssertEqual(result.memories, ["偏好中文"])
+        let long = String(repeating: "保留整句", count: 20) + "。"
+        let md = try XCTUnwrap(VoiceCallPostCallExtractor.parseAuxResponse(
+            "# 评审语音纪要上线方案\n确认下周上线。\n## 核心要点\n- \(long)\n## 待办与后续\n* 准备测试"))
+        XCTAssertEqual(md.minutes.keyPoints, [long])
+        XCTAssertEqual(md.minutes.overview, result.minutes.overview)
+        XCTAssertEqual(md.minutes.actionItems, result.minutes.actionItems)
+        XCTAssertTrue(md.minutes.markdown.contains(long))
+        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse("解析失败"))
+        XCTAssertNil(VoiceCallPostCallExtractor.parseAuxResponse(#"{"title":"语音通话"}"#))
+        XCTAssertEqual(VoiceCallMinutes.read(nil, legacy: []).digestStatus, .idle)
+        XCTAssertEqual(VoiceCallMinutes.read(nil, legacy: [long]).heading, "通话纪要")
+        let short = VoiceCallTranscriptEntry(id: "1", isUser: true, text: "喂", timestampLabel: nil)
+        XCTAssertEqual(VoiceCallMinutes.initial([short], available: true).digestStatus, .idle)
+        let entries = [VoiceCallTranscriptEntry(id: "2", isUser: true, text: long, timestampLabel: nil)]
+        XCTAssertEqual(VoiceCallMinutes.initial(entries, available: false).digestStatus, .failed)
+        let timedOut = await VoiceCallPostCallExtractor.summarizeWithAuxModel(entries: entries, timeout: .milliseconds(5)) { _ in
+            try? await Task.sleep(for: .seconds(5))
+            return #"{"key_points":["不应显示"]}"#
+        }
+        XCTAssertNil(timedOut)
+    }
+
+    func testVoiceCallSessionPostCallDigestUpdatesSummaryCardAndPersistsDeduplicatedTodo() async throws {
+        let settings = makeVoiceAuxSettings()
         var voicePrefs = settings.voiceSettings
         voicePrefs.callEngineMode = .codexRealtime
         settings.voiceSettings = voicePrefs
-        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let aux = ScriptedCompanionAuxProvider(responses: [
+            #"{"title":"安排物业报修与饮品偏好","overview":"确认报修安排。","key_points":["稍后联系物业。"],"action_items":["联系物业"],"memories":[]}"#
+        ])
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults),
+                                      sharedSettings: settings, auxiliaryTextProvider: aux)
 
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("voice-session-digest-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2377,7 +2534,11 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
 
         let summaryMsg = try XCTUnwrap(viewModel.messages.last(where: ChatMessageProjector.isVoiceCallSummaryCard))
         let card = try XCTUnwrap(ChatVoiceCallMetadata.summaryCard(for: summaryMsg))
-        XCTAssertFalse(card.summaryPoints.isEmpty)
+        XCTAssertEqual(card.summaryPoints, ["稍后联系物业。"])
+        XCTAssertEqual(card.minutes.digestStatus, .ready)
+        XCTAssertEqual(card.minutes.title, "安排物业报修与饮品偏好")
+        XCTAssertEqual(card.minutes.actionItems, ["联系物业"])
+        XCTAssertEqual(aux.maxTokensHistory, [1600])
         XCTAssertTrue(card.extractedTodos.contains { $0.contains("物业") })
         XCTAssertTrue(card.extractedMemories.isEmpty)
         XCTAssertEqual(todoStore.list().count, 1)
