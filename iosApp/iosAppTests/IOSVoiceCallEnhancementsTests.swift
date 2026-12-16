@@ -201,6 +201,18 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
             XCTAssertFalse(formatted.spokenSummary.contains("对话里"))
         }
 
+        let casual = VoiceDualTrackFormatter.format("好呀~~~" + longPlain)
+        XCTAssertFalse(casual.hasRichScreenContent)
+        XCTAssertTrue(casual.spokenSummary.hasSuffix("回头到了地方再跟我说一声。"))
+
+        let background = VoiceCallWork.summary(host: "Mac", text: longPlain)
+        XCTAssertFalse(background.contains("回头到了地方再跟我说一声"))
+        XCTAssertTrue(background.contains("对话里"))
+        XCTAssertFalse(VoiceDualTrackFormatter.format(longPlain, speakFullProse: false).hasRichScreenContent)
+        for markdown in ["继续说。\n  ## 结论", "+ 甲\n+ 乙\n+ 丙"] {
+            XCTAssertTrue(VoiceDualTrackFormatter.format(markdown).hasRichScreenContent)
+        }
+
         let table = VoiceDualTrackFormatter.format("车型 | 价格\n--- | ---:\n甲 | 280\n首选甲。")
         XCTAssertTrue(table.hasRichScreenContent)
         XCTAssertEqual(table.spokenSummary, "首选甲。完整内容我发在对话里了。")

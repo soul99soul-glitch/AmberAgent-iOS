@@ -374,8 +374,8 @@ final class DesktopVoiceCallSession {
     @ObservationIgnored private var didAgentFinishStreamingText = false
     @ObservationIgnored private var isTTSStillPlaying = false
     @ObservationIgnored private var speechLanguageCode = "zh-CN"
-    @ObservationIgnored private var detectedBargeIn = false
     @ObservationIgnored private var isSpeakingASRActive = false
+    @ObservationIgnored private var didBeginUserUtterance = false
     @ObservationIgnored private var didStartCascadedAudioPipeline = false
     @ObservationIgnored private var registeredRuntimeCall = false
     @ObservationIgnored private var pendingUserBuffer = ""
@@ -384,10 +384,8 @@ final class DesktopVoiceCallSession {
     @ObservationIgnored private var provisionalUserMessageID: UUID?
     @ObservationIgnored private var isDelegationInFlight = false
     @ObservationIgnored private let uptimeProvider: @MainActor () -> TimeInterval
-    @ObservationIgnored private var currentAgentTurnStartedAtUptime: TimeInterval?
-    @ObservationIgnored private var currentAgentSpeechStartedAtUptime: TimeInterval?
-    @ObservationIgnored private var consecutiveRapidBargeInCount = 0
-    @ObservationIgnored private(set) var activeEndpointSilenceFloorSeconds: TimeInterval = 0
+    @ObservationIgnored private var patience = VoiceBargeInPatience()
+    var activeEndpointSilenceFloorSeconds: TimeInterval { patience.floorSeconds }
     private(set) var activeCallID: String?
     private struct ResumableCallContext {
         let callID: String
@@ -767,6 +765,8 @@ final class DesktopVoiceCallSession {
         }
         audioPipeline.setMuted(isMuted)
         if isMuted {
+            resetPostBargeInPatience()
+            didBeginUserUtterance = false
             asrRestartTask?.cancel()
             isSpeakingASRActive = false
             asrService?.stopListening()
@@ -786,6 +786,10 @@ final class DesktopVoiceCallSession {
             var updated = settings.voiceSettings
             updated.callInterruptMode = mode
             settings.voiceSettings = updated
+        }
+        if mode == .pushToTalk {
+            resetPostBargeInPatience()
+            didBeginUserUtterance = false
         }
         asrService?.setPushToTalkMode(mode == .pushToTalk)
         updatePipelineSpeakingGate()
@@ -819,7 +823,6 @@ final class DesktopVoiceCallSession {
 
     func interruptAndListen(startASRNatively: Bool = true) {
         guard phase == .speaking || phase == .thinking || phase == .acting else { return }
-        let previousPhase = phase
         thinkingCueTask?.cancel()
         thinkingCueTask = nil
         interruptedSettleTask?.cancel()
@@ -842,10 +845,10 @@ final class DesktopVoiceCallSession {
         }
 
         if interruptMode != .pushToTalk {
-            updatePostBargeInPatience(interruptedFrom: previousPhase)
+            patience.confirm(at: uptimeProvider())
+            asrService?.setEndpointSilenceFloor(activeEndpointSilenceFloorSeconds)
         } else {
-            currentAgentTurnStartedAtUptime = nil
-            currentAgentSpeechStartedAtUptime = nil
+            resetPostBargeInPatience()
         }
         phase = .interrupted
         isTTSStillPlaying = false
@@ -877,6 +880,7 @@ final class DesktopVoiceCallSession {
     /// Handles a committed user transcript with backchannel guard ("嗯/好的") and explicit stop-command ("停/别说了") handling.
     func handleCommittedUserTranscript(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        defer { didBeginUserUtterance = false }
         guard isActive, !trimmed.isEmpty else { return }
 
         if VoiceBargeInPolicy.isExplicitStopCommand(trimmed) {
@@ -887,8 +891,6 @@ final class DesktopVoiceCallSession {
             speechPlayer?.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
             submitTurnTask?.cancel()
             transport?.cancelCurrentTurn()
-            currentAgentTurnStartedAtUptime = nil
-            currentAgentSpeechStartedAtUptime = nil
             resetPostBargeInPatience()
             liveUserTranscript = trimmed
             liveAgentCaption = ""
@@ -898,6 +900,11 @@ final class DesktopVoiceCallSession {
         }
 
         if VoiceBargeInPolicy.isLightweightBackchannel(trimmed) {
+            if patience.detected && phase != .speaking {
+                resetPostBargeInPatience()
+                enterListeningState()
+                return
+            }
             if phase == .interrupted || phase == .thinking || phase == .acting || phase == .speaking {
                 liveUserTranscript = ""
                 if phase == .interrupted {
@@ -910,11 +917,14 @@ final class DesktopVoiceCallSession {
         }
 
         if phase == .speaking {
-            guard detectedBargeIn else {
+            guard patience.detected else {
                 if isSpeakingASRActive { startASR() }
                 return
             }
             interruptAndListen(startASRNatively: false)
+        } else if patience.detected {
+            // Playback ended between VAD onset and ASR final.
+            patience.confirm(at: uptimeProvider())
         }
         interruptedSettleTask?.cancel()
         interruptedSettleTask = nil
@@ -926,8 +936,7 @@ final class DesktopVoiceCallSession {
         asrRestartTask?.cancel()
         asrService?.stopListening()
         phase = .thinking
-        currentAgentTurnStartedAtUptime = uptimeProvider()
-        currentAgentSpeechStartedAtUptime = nil
+        patience.playbackStartedAt = nil
         hasReceivedTextInCurrentTurn = false
         didAgentFinishStreamingText = false
         isTTSStillPlaying = false
@@ -938,6 +947,10 @@ final class DesktopVoiceCallSession {
             let apiKey = settings.resolvedTtsApiKey(for: profile)
             let baseUrl = settings.resolvedTtsBaseUrl(for: profile)
             player.beginStreamingSession(
+                onPlaybackStarted: { [weak self] in
+                    guard let self else { return }
+                    self.patience.playbackStartedAt = self.uptimeProvider()
+                },
                 profile: profile,
                 apiKey: apiKey,
                 baseUrl: baseUrl
@@ -988,6 +1001,7 @@ final class DesktopVoiceCallSession {
         phase = .listening
         isPushToTalkActive = false
         isSpeakingASRActive = false
+        didBeginUserUtterance = false
         liveUserTranscript = ""
         updatePipelineSpeakingGate()
         if autoStartASR && !isMuted && interruptMode != .pushToTalk {
@@ -997,44 +1011,15 @@ final class DesktopVoiceCallSession {
 
     private func startASR() {
         asrRestartTask?.cancel()
-        detectedBargeIn = false
+        patience.discardDetection()
+        didBeginUserUtterance = false
         asrService?.setPushToTalkMode(interruptMode == .pushToTalk || isPushToTalkActive)
         asrService?.setEndpointSilenceFloor(activeEndpointSilenceFloorSeconds)
         asrService?.startListening(languageCode: speechLanguageCode)
     }
 
-    private func updatePostBargeInPatience(interruptedFrom previousPhase: VoiceCallPhase) {
-        let now = uptimeProvider()
-        let isRapidBargeIn: Bool
-        switch previousPhase {
-        case .thinking, .acting:
-            isRapidBargeIn = true
-        case .speaking:
-            if let speechStarted = currentAgentSpeechStartedAtUptime {
-                let elapsed = max(0, now - speechStarted)
-                isRapidBargeIn = elapsed <= VoiceSemanticEndpointingPolicy.rapidBargeInSpeakingWindowSeconds
-            } else {
-                isRapidBargeIn = true
-            }
-        default:
-            isRapidBargeIn = false
-        }
-        currentAgentTurnStartedAtUptime = nil
-        currentAgentSpeechStartedAtUptime = nil
-        if isRapidBargeIn {
-            consecutiveRapidBargeInCount = min(consecutiveRapidBargeInCount + 1, 2)
-            activeEndpointSilenceFloorSeconds = VoiceSemanticEndpointingPolicy.postBargeInPatienceFloor(
-                consecutiveRapidInterruptions: consecutiveRapidBargeInCount
-            )
-            asrService?.setEndpointSilenceFloor(activeEndpointSilenceFloorSeconds)
-        } else {
-            resetPostBargeInPatience()
-        }
-    }
-
     private func resetPostBargeInPatience() {
-        consecutiveRapidBargeInCount = 0
-        activeEndpointSilenceFloorSeconds = 0
+        patience.resetCount()
         asrService?.setEndpointSilenceFloor(0)
     }
 
@@ -1044,6 +1029,7 @@ final class DesktopVoiceCallSession {
         guard shouldListen != isSpeakingASRActive else { return }
         isSpeakingASRActive = shouldListen
         if shouldListen {
+            liveUserTranscript = ""
             startASR()
         } else {
             asrService?.stopListening()
@@ -1209,7 +1195,7 @@ final class DesktopVoiceCallSession {
             thinkingCueTask?.cancel()
             thinkingCueTask = nil
             phase = .speaking
-            currentAgentSpeechStartedAtUptime = uptimeProvider()
+            patience.playbackStartedAt = nil
             isTTSStillPlaying = true
             updatePipelineSpeakingGate()
             updateSpeakingASR()
@@ -1272,8 +1258,7 @@ final class DesktopVoiceCallSession {
         }
         thinkingCueTask?.cancel()
         thinkingCueTask = nil
-        currentAgentTurnStartedAtUptime = nil
-        currentAgentSpeechStartedAtUptime = nil
+        resetPostBargeInPatience()
         speechPlayer?.interrupt(fadeOutMs: 0)
         errorMessage = message
         activeStatusLine = nil
@@ -1306,11 +1291,15 @@ final class DesktopVoiceCallSession {
     private func handleTTSPlaybackFinishedAll() {
         isTTSStillPlaying = false
         guard isActive, didAgentFinishStreamingText else { return }
-        currentAgentTurnStartedAtUptime = nil
-        currentAgentSpeechStartedAtUptime = nil
-        resetPostBargeInPatience()
         gracefulHangup.finish(after: hasReceivedTextInCurrentTurn ? .zero : .milliseconds(800))
         fallbackNotice = speechPlayer?.fallbackNotice
+        if isSpeakingASRActive, patience.detected, didBeginUserUtterance {
+            isSpeakingASRActive = false
+            phase = .hearing
+            updatePipelineSpeakingGate()
+            return
+        }
+        resetPostBargeInPatience()
         enterListeningState(autoStartASR: !isSpeakingASRActive)
     }
 
@@ -1369,19 +1358,22 @@ final class DesktopVoiceCallSession {
                   self.phase.acceptsUserSpeech || self.isSpeakingASRActive,
                   self.interruptMode != .pushToTalk || self.isPushToTalkActive else { return }
             if isSpeaking {
+                self.didBeginUserUtterance = true
                 self.interruptedSettleTask?.cancel()
                 self.interruptedSettleTask = nil
                 if self.phase == .listening || self.phase == .interrupted {
                     self.phase = .hearing
                 }
-            } else if self.phase == .hearing && self.liveUserTranscript.isEmpty {
-                self.phase = .listening
+            } else if self.liveUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if self.phase == .hearing { self.phase = .listening }
+                self.didBeginUserUtterance = false
             }
             self.asrService?.notifySpeechActivity(isSpeaking)
         }
         audioPipeline.onBargeInDetected = { [weak self] in
             guard let self, self.isSpeakingASRActive else { return }
-            self.detectedBargeIn = true
+            self.patience.detect(at: self.uptimeProvider())
+            self.asrService?.setEndpointSilenceFloor(self.activeEndpointSilenceFloorSeconds)
             if self.asrService?.usesPreRollBargeIn == true {
                 self.asrService?.notifyBargeInDetected()
                 self.interruptAndListen(startASRNatively: false)
@@ -1416,9 +1408,12 @@ final class DesktopVoiceCallSession {
     private func wireASRCallbacks() {
         let generation = callGeneration
         asrService?.onPartialTranscript = { [weak self] partial in
-            guard let self, self.callGeneration == generation, self.phase.acceptsUserSpeech else { return }
-            self.liveUserTranscript = partial
-            if !partial.isEmpty && (self.phase == .listening || self.phase == .interrupted) {
+            guard let self, self.callGeneration == generation,
+                  self.phase.acceptsUserSpeech || (self.isSpeakingASRActive && self.patience.detected) else { return }
+            let hasVisibleText = !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasVisibleText { self.didBeginUserUtterance = true }
+            self.liveUserTranscript = hasVisibleText ? partial : ""
+            if hasVisibleText && (self.phase == .listening || self.phase == .interrupted) {
                 self.interruptedSettleTask?.cancel()
                 self.interruptedSettleTask = nil
                 self.phase = .hearing
@@ -1430,6 +1425,7 @@ final class DesktopVoiceCallSession {
         }
         asrService?.onError = { [weak self] message in
             guard let self, self.callGeneration == generation, self.isActive else { return }
+            self.didBeginUserUtterance = false
             self.errorMessage = message
             if self.interruptMode == .pushToTalk {
                 self.enterListeningState(autoStartASR: false)
@@ -1519,6 +1515,7 @@ final class DesktopVoiceCallSession {
         submitTurnTask?.cancel()
         submitTurnTask = nil
         isSpeakingASRActive = false
+        didBeginUserUtterance = false
         durationTimerTask?.cancel()
         durationTimerTask = nil
         thinkingCueTask?.cancel()
@@ -1533,8 +1530,7 @@ final class DesktopVoiceCallSession {
         isDelegationInFlight = false
         isPushToTalkActive = false
         callStartedAt = nil
-        currentAgentTurnStartedAtUptime = nil
-        currentAgentSpeechStartedAtUptime = nil
+        patience.playbackStartedAt = nil
         resetPostBargeInPatience()
         asrService?.teardown()
         asrService = nil

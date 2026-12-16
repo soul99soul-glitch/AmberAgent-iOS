@@ -125,7 +125,10 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
 
     func setPushToTalkMode(_ enabled: Bool) {
         isPushToTalk = enabled
-        if enabled { endpointTimer?.cancel() }
+        if enabled {
+            endpointTimer?.cancel()
+            endpointTimer = nil
+        }
     }
 
     func setEndpointSilenceFloor(_ seconds: TimeInterval) {
@@ -207,7 +210,7 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
             latestPartialText = transcript
             onPartialTranscript?(combinedText)
             if !isFinal && !isPushToTalk && !isSpeechActive && !didRequestCommit {
-                scheduleEndpointTimer(for: combinedText, token: sessionToken)
+                scheduleEndpointTimer(for: combinedText)
             }
         }
         guard isFinal else { return }
@@ -221,8 +224,8 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
             } else {
                 accumulatedFinal = combinedText
                 endSegment()
-                if !isSpeechActive {
-                    scheduleEndpointTimer(for: accumulatedFinal, token: sessionToken)
+                if !isSpeechActive && endpointTimer == nil {
+                    scheduleEndpointTimer(for: accumulatedFinal)
                 }
             }
         } else if transcript.isEmpty && accumulatedFinal.isEmpty {
@@ -245,7 +248,7 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
             endpointTimer?.cancel()
             endpointTimer = nil
         } else if !isPushToTalk && !combinedText.isEmpty {
-            scheduleEndpointTimer(for: combinedText, token: sessionToken)
+            scheduleEndpointTimer(for: combinedText)
         }
     }
 
@@ -267,13 +270,13 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
         isSpeechActive = false
         didRequestCommit = false
         accumulatedFinal = ""
+        endpointTimer?.cancel()
+        endpointTimer = nil
         endSegment()
     }
 
     private func endSegment() {
         sessionToken &+= 1
-        endpointTimer?.cancel()
-        endpointTimer = nil
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask?.cancel()
@@ -295,7 +298,9 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
         }
     }
 
-    private func scheduleEndpointTimer(for transcript: String, token: Int) {
+    // Silence belongs to the utterance. The next microphone buffer can open a new
+    // recognition segment even if the user never resumes speaking.
+    private func scheduleEndpointTimer(for transcript: String) {
         endpointTimer?.cancel()
         let silenceSeconds = VoiceSemanticEndpointingPolicy.recommendedSilenceDuration(
             forPartialTranscript: transcript,
@@ -303,7 +308,9 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
         )
         endpointTimer = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(Int((silenceSeconds * 1000).rounded())))
-            guard let self, !Task.isCancelled, self.isListening, self.sessionToken == token else { return }
+            guard let self, !Task.isCancelled else { return }
+            self.endpointTimer = nil
+            guard self.isListening, !self.isPushToTalk, !self.didRequestCommit else { return }
             let final = self.combinedText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !final.isEmpty else { return }
             self.finalizeTranscript(final)
@@ -349,7 +356,10 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
 
     func setPushToTalkMode(_ enabled: Bool) {
         isPushToTalk = enabled
-        if enabled { silenceTimer?.cancel() }
+        if enabled {
+            silenceTimer?.cancel()
+            silenceTimer = nil
+        }
     }
 
     func setEndpointSilenceFloor(_ seconds: TimeInterval) {

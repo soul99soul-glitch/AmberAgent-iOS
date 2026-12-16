@@ -107,6 +107,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
     @ObservationIgnored private var streamingSystemQueue: [String] = []
     @ObservationIgnored private var streamingSystemSpeaking = false
     @ObservationIgnored private var streamingStreamFinished = false
+    @ObservationIgnored private var onPlaybackStarted: (() -> Void)?
     @ObservationIgnored private var streamingCompletion: (() -> Void)?
     @ObservationIgnored private var activeStreamingProfile: TtsEngineProfile?
 
@@ -181,6 +182,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
 
     /// Starts a live streaming TTS session for Phase 2 voice calls (consumes LLM deltas as they arrive).
     func beginStreamingSession(
+        onPlaybackStarted: (() -> Void)? = nil,
         profile: TtsEngineProfile,
         apiKey: String?,
         baseUrl: String,
@@ -199,6 +201,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
         streamingSystemQueue.removeAll()
         streamingSystemSpeaking = false
         streamingStreamFinished = false
+        self.onPlaybackStarted = onPlaybackStarted
         streamingCompletion = onDidFinishAll
         activeStreamingProfile = profile
         error = nil
@@ -262,7 +265,14 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
 
     // MARK: - Internal Helpers
 
+    private func reportPlaybackStarted() {
+        let callback = onPlaybackStarted
+        onPlaybackStarted = nil
+        callback?()
+    }
+
     private func wireCloudPlayer() {
+        cloudPlayer.onChunkStarted = { [weak self] in self?.reportPlaybackStarted() }
         cloudPlayer.onOutputLevelChanged = { [weak self] level in
             self?.levelMeter.outputLevel = level
         }
@@ -286,6 +296,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
                 ) { _, _ in
                     done()
                 }
+                self.reportPlaybackStarted()
             } catch {
                 done()
             }
@@ -296,6 +307,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
             self.streamingUsesCloud = false
             self.levelMeter.outputLevel = 0
             let cb = self.streamingCompletion
+            self.onPlaybackStarted = nil
             self.streamingCompletion = nil
             cb?()
         }
@@ -371,6 +383,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
                 self.streamingSystemSpeaking = false
                 self.pumpSystemStreamingQueue()
             }
+            reportPlaybackStarted()
         } catch {
             streamingSystemSpeaking = false
             self.error = "系统语音朗读失败，请检查声音设置。"
@@ -384,6 +397,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
         isStreamingActive = false
         levelMeter.outputLevel = 0
         let cb = streamingCompletion
+        onPlaybackStarted = nil
         streamingCompletion = nil
         cb?()
     }
@@ -396,6 +410,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
         streamingStreamFinished = false
         streamingUsesCloud = false
         isStreamingActive = false
+        onPlaybackStarted = nil
         streamingCompletion = nil
         activeStreamingProfile = nil
         cloudPlayer.stop(fadeOutMs: fadeOutMs)

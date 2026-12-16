@@ -520,12 +520,15 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(session.phase, .speaking)
         XCTAssertEqual(transport.cancelCount, 0)
 
+        XCTAssertEqual(asr.lastSilenceFloor, 0)
+
         // Manual interruption still fades audio immediately.
         session.interruptAndListen()
         XCTAssertEqual(session.phase, .interrupted)
         XCTAssertEqual(session.interruptedHapticToken, 1)
         XCTAssertEqual(transport.cancelCount, 1)
         XCTAssertEqual(audioBackend.lastInterruptFadeOutMs, 50)
+        XCTAssertEqual(asr.lastSilenceFloor, 2.4)
         XCTAssertEqual(asr.startCount, 4)
 
         // Lightweight backchannel right after interruption settles back to listening without spawning a redundant turn
@@ -538,6 +541,7 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(session.phase, .listening)
         XCTAssertEqual(session.turnCount, 1)
         XCTAssertEqual(transport.cancelCount, 2)
+        XCTAssertEqual(asr.lastSilenceFloor, 0)
 
         // 7. Hang up -> revokes prompt, stops pipeline, appends lightweight call summary to main timeline
         session.elapsedSeconds = 198 // 03:18
@@ -1135,6 +1139,7 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(session.phase, .speaking)
         pipeline.onSpeechActivityChanged?(true)
         pipeline.onBargeInDetected?()
+        XCTAssertEqual(asr.lastSilenceFloor, 2.4)
         asr.onPartialTranscript?("先等等")
         audioBackend.finishCurrent()
         for _ in 0..<50 where session.phase == .speaking {
@@ -1142,7 +1147,9 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         }
         XCTAssertEqual(session.phase, .hearing)
         XCTAssertEqual(session.liveUserTranscript, "先等等")
+        XCTAssertEqual(asr.lastSilenceFloor, 2.4)
         asr.onFinalTranscript?("先等等，我有个问题")
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 2.4)
         XCTAssertEqual(session.phase, .thinking)
         XCTAssertEqual(session.turnCount, 3)
     }
@@ -1200,13 +1207,26 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         clock.now += 0.3
         transport.callbacks?.onAssistantTextDelta("好的我来帮你看看。")
         XCTAssertEqual(session.phase, .speaking)
-        clock.now += 2.0 // <= 5.0s
-        session.interruptAndListen()
+        // Time spent waiting for the first synthesized chunk is not speaking time.
+        clock.now += 6
+        for _ in 0..<50 where audioBackend.playedCount < 1 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(audioBackend.playedCount, 1)
+        clock.now += 5
+        pipeline.onSpeechActivityChanged?(true)
+        pipeline.onBargeInDetected?()
+        XCTAssertEqual(asr.lastSilenceFloor, 3.2)
+        XCTAssertEqual(session.phase, .speaking)
+        clock.now += 4
+        pipeline.onBargeInDetected?()
+        asr.onFinalTranscript?("前面还有个细节")
         XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 3.20, accuracy: 0.001)
         XCTAssertEqual(asr.lastSilenceFloor ?? -1, 3.20, accuracy: 0.001)
 
         // 3. A third consecutive rapid interrupt stays capped at 3.2s.
-        asr.onFinalTranscript?("还有一点")
+        transport.callbacks?.onStatusChanged("处理中", true)
+        XCTAssertEqual(session.phase, .acting)
         clock.now += 0.2
         session.interruptAndListen()
         XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 3.20, accuracy: 0.001)
@@ -1217,7 +1237,7 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         clock.now += 0.5
         transport.callbacks?.onAssistantTextDelta("收到，已经记下来了。")
         transport.callbacks?.onAssistantTurnCompleted()
-        for _ in 0..<50 where audioBackend.playedCount < 1 {
+        for _ in 0..<50 where audioBackend.playedCount < 2 {
             try await Task.sleep(for: .milliseconds(10))
         }
         audioBackend.finishCurrent()
@@ -1232,8 +1252,33 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         clock.now += 0.5
         transport.callbacks?.onAssistantTextDelta("从前有一座海边灯塔，守塔人每天晚上都会点亮温暖的灯光。")
         XCTAssertEqual(session.phase, .speaking)
+        for _ in 0..<50 where audioBackend.playedCount < 3 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(audioBackend.playedCount, 3)
         clock.now += 7.5 // > 5.0s
         session.interruptAndListen()
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 0, accuracy: 0.001)
+        XCTAssertEqual(asr.lastSilenceFloor ?? -1, 0, accuracy: 0.001)
+
+        // 6. Brief noise triggering barge-in VAD with no transcript must not deadlock `.hearing` or leak patience when TTS finishes.
+        asr.onFinalTranscript?("继续说")
+        clock.now += 0.5
+        transport.callbacks?.onAssistantTextDelta("好的，接下来是第二段。")
+        transport.callbacks?.onAssistantTurnCompleted()
+        for _ in 0..<50 where audioBackend.playedCount < 4 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.phase, .speaking)
+        clock.now += 1.0
+        pipeline.onSpeechActivityChanged?(true)
+        pipeline.onBargeInDetected?()
+        pipeline.onSpeechActivityChanged?(false)
+        audioBackend.finishCurrent()
+        for _ in 0..<50 where session.phase == .speaking {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.phase, .listening)
         XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 0, accuracy: 0.001)
         XCTAssertEqual(asr.lastSilenceFloor ?? -1, 0, accuracy: 0.001)
     }

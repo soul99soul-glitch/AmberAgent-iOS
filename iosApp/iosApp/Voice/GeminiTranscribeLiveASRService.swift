@@ -1037,6 +1037,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
     private func handleInterimTranscription(_ rawText: String) {
         guard isListening, !isSpeakingGated else { return }
         let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
         interimText = cleaned
         mergeWindowTask?.cancel()
         mergeWindowTask = nil
@@ -1069,7 +1070,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         }
         guard !isPushToTalk else { return }
 
-        // Hands-free Path 1: server finalized first -> 250ms merge window before committing.
+        // Hands-free Path 1: server finalized first, leave time for a continuation.
         silenceTimerTask?.cancel()
         silenceTimerTask = nil
         if !isSpeechActive {

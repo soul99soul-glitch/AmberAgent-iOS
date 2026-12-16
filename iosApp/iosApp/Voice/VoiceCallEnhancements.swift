@@ -485,19 +485,18 @@ enum VoiceDualTrackFormatter {
             return VoiceDualTrackResult(spokenSummary: "已完成处理。", hasRichScreenContent: false)
         }
 
-        let hasCodeBlock = trimmed.contains("```") || trimmed.contains("~~~")
+        let lines = trimmed.components(separatedBy: .newlines)
+        var fence = ChatStreamingMarkdownFenceState()
+        let hasCodeBlock = lines.contains { fence.consumesCodeLine($0) }
         let hasURL = trimmed.range(of: bareURLPattern, options: .regularExpression) != nil
         let hasMarkdownLink = trimmed.range(of: #"\[[^\]]+\]\([^)]+\)"#, options: .regularExpression) != nil
         let hasMarkdownTable = trimmed.contains("|") && ChatStreamingMarkdownBlockParser.containsTable(in: trimmed)
-        let hasHeading = trimmed.range(of: #"(?m)^#{1,6}\s+"#, options: .regularExpression) != nil
-        let listLineCount = trimmed
-            .components(separatedBy: .newlines)
-            .filter { line in
-                let t = line.trimmingCharacters(in: .whitespaces)
-                return t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("• ")
-                    || t.range(of: #"^\d+[\.\)、]\s+"#, options: .regularExpression) != nil
-            }
-            .count
+        let hasHeading = trimmed.range(of: #"(?m)^ {0,3}#{1,6}\s+"#, options: .regularExpression) != nil
+        let listLineCount = lines.filter { line in
+            let t = line.trimmingCharacters(in: .whitespaces)
+            return t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("+ ") || t.hasPrefix("• ")
+                || t.range(of: #"^\d+[\.\)、]\s+"#, options: .regularExpression) != nil
+        }.count
         let hasLongList = listLineCount >= 3
 
         let stripped = stripFormatting(trimmed)
@@ -541,7 +540,7 @@ enum VoiceDualTrackFormatter {
 
         return VoiceDualTrackResult(
             spokenSummary: spoken,
-            hasRichScreenContent: needsSummary
+            hasRichScreenContent: hasRichContent
         )
     }
 
@@ -588,7 +587,7 @@ enum VoiceDualTrackFormatter {
             // Strip heading markers (#), blockquotes (>), and list bullets
             var cleaned = trimmed.replacingOccurrences(of: #"^#{1,6}\s*"#, with: "", options: .regularExpression)
             cleaned = cleaned.replacingOccurrences(of: #"^>\s*"#, with: "", options: .regularExpression)
-            cleaned = cleaned.replacingOccurrences(of: #"^[-*•]\s+"#, with: "", options: .regularExpression)
+            cleaned = cleaned.replacingOccurrences(of: #"^[-*+•]\s+"#, with: "", options: .regularExpression)
             cleaned = cleaned.replacingOccurrences(of: #"^\d+[\.\)、]\s+"#, with: "", options: .regularExpression)
             // Strip inline emphasis & code ticks
             cleaned = cleaned.replacingOccurrences(of: #"[`*_~]"#, with: "", options: .regularExpression)

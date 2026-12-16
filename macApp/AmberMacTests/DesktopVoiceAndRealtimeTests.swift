@@ -1630,6 +1630,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
 
         let speechBackend = StubSpeechBackend()
         let speech = DesktopSpeechPlayer(settings: settings, backend: speechBackend)
+        let pipeline = StubAudioPipeline()
         let asr = PatienceSpyASR()
         let transport = StubCascadedTransport()
         @MainActor final class FakeUptimeClock { var now: TimeInterval = 200.0 }
@@ -1637,7 +1638,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
 
         let session = DesktopVoiceCallSession(
             permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
-            audioPipeline: StubAudioPipeline(),
+            audioPipeline: pipeline,
             speechPlayer: speech,
             asrFactory: { _ in asr },
             transportFactory: { transport },
@@ -1661,15 +1662,26 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         // 2. Consecutive rapid interrupt within 5s of `.speaking` -> 3.2s floor.
         asr.onFinalTranscript?("再补一句")
         clock.now += 0.3
-        transport.callbacks?.onAssistantTextDelta("好的，我记下了。")
+        transport.callbacks?.onAssistantTextDelta("好的")
+        clock.now += 6 // no complete sentence to play yet
+        transport.callbacks?.onAssistantTextDelta("，我记下了。")
         XCTAssertEqual(session.phase, .speaking)
         clock.now += 1.5
-        session.interruptAndListen()
+        pipeline.onSpeechActivityChanged?(true)
+        pipeline.onBargeInDetected?()
+        XCTAssertEqual(asr.lastFloor, 3.2)
+        transport.callbacks?.onAssistantTurnCompleted()
+        for _ in 0..<50 where session.phase == .speaking {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(asr.lastFloor, 3.2)
+        clock.now += 5
+        asr.onFinalTranscript?("前面还有个细节")
+        XCTAssertEqual(session.phase, .thinking)
         XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 3.20, accuracy: 0.001)
         XCTAssertEqual(asr.lastFloor ?? -1, 3.20, accuracy: 0.001)
 
         // 3. Clean completion resets floor to 0.
-        asr.onFinalTranscript?("好我说完了")
         clock.now += 0.3
         transport.callbacks?.onAssistantTextDelta("明白。")
         transport.callbacks?.onAssistantTurnCompleted()
@@ -1686,6 +1698,23 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         XCTAssertEqual(session.phase, .speaking)
         clock.now += 8.0
         session.interruptAndListen()
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 0, accuracy: 0.001)
+        XCTAssertEqual(asr.lastFloor ?? -1, 0, accuracy: 0.001)
+
+        // 5. Brief noise during speaking without transcript returns cleanly to `.listening` and resets patience.
+        asr.onFinalTranscript?("继续说")
+        clock.now += 0.3
+        transport.callbacks?.onAssistantTextDelta("好的，接下来是第二段。")
+        XCTAssertEqual(session.phase, .speaking)
+        clock.now += 1.0
+        pipeline.onSpeechActivityChanged?(true)
+        pipeline.onBargeInDetected?()
+        pipeline.onSpeechActivityChanged?(false)
+        transport.callbacks?.onAssistantTurnCompleted()
+        for _ in 0..<50 where session.phase == .speaking {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.phase, .listening)
         XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 0, accuracy: 0.001)
         XCTAssertEqual(asr.lastFloor ?? -1, 0, accuracy: 0.001)
     }

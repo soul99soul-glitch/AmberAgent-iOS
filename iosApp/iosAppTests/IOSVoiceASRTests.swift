@@ -139,6 +139,51 @@ final class IOSVoiceASRTests: XCTestCase {
         XCTAssertEqual(finals, ["其实我刚才还想补一句"])
     }
 
+    func testAppleEarlyFinalSurvivesSilentAudioAndCommitsOnlyOnce() async throws {
+        let service = AppleStreamingASRService()
+        var segments: [(String, Bool) -> Void] = []
+        service.recognizeForTesting = { segments.append($0) }
+        var finals: [String] = []
+        service.onFinalTranscript = { finals.append($0) }
+        service.setEndpointSilenceFloor(1.2)
+        service.startListening(languageCode: "zh-CN")
+        let first = try XCTUnwrap(segments.first)
+        service.notifySpeechActivity(true)
+        first("到这里", false)
+        first("到这里就好了", true)
+        service.notifySpeechActivity(false)
+        let silence = try audio(frames: 1_600)
+        silence.floatChannelData?[0].update(repeating: 0, count: Int(silence.frameLength))
+        service.appendAudioBuffer(silence)
+        first("迟到的旧结果", true)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(finals.isEmpty)
+        try await Task.sleep(for: .milliseconds(850))
+        segments.last?("迟到的新结果", true)
+        XCTAssertEqual(finals, ["到这里就好了"])
+    }
+
+    func testAppleEarlyFinalReschedulesTimerAfterPushToTalkToggle() async throws {
+        let service = AppleStreamingASRService()
+        var segments: [(String, Bool) -> Void] = []
+        service.recognizeForTesting = { segments.append($0) }
+        var finals: [String] = []
+        service.onFinalTranscript = { finals.append($0) }
+        service.setEndpointSilenceFloor(0.15)
+        service.startListening(languageCode: "zh-CN")
+        let first = try XCTUnwrap(segments.first)
+        service.notifySpeechActivity(true)
+        first("先听我说", false)
+        service.notifySpeechActivity(false)
+        service.setPushToTalkMode(true)
+        service.setPushToTalkMode(false)
+        first("先听我说完", true)
+        for _ in 0..<80 where finals.isEmpty {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(finals, ["先听我说完"])
+    }
+
     func testCloudWhisperASRRespectsEndpointSilenceFloor() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [WhisperTestProtocol.self]

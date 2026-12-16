@@ -470,6 +470,26 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         XCTAssertEqual(finals, ["还在讲话"])
     }
 
+    func testEmptyInterimDoesNotErasePendingSpeechDuringPatienceWindow() async throws {
+        let socket = MockTranscribeWebSocket()
+        let service = makeService(timing: makeFastTiming(silenceSeconds: 0.02)) { socket }
+        defer { service.teardown() }
+        var finals: [String] = []
+        service.onFinalTranscript = { finals.append($0) }
+        service.setEndpointSilenceFloor(0.15)
+        service.startListening(languageCode: "zh-CN")
+        try await Task.sleep(for: .milliseconds(20))
+        socket.emitJSON(["setupComplete": [:]])
+        service.notifySpeechActivity(true)
+        socket.emitJSON(["serverContent": ["interimInputTranscription": ["text": "还有一句"]]])
+        service.notifySpeechActivity(false)
+        socket.emitJSON(["serverContent": ["interimInputTranscription": [:], "inputTranscription": [:]]])
+        for _ in 0..<30 where finals.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(finals, ["还有一句"])
+    }
+
     func testGoAwayInSameFrameDoesNotDiscardFinalOrAnExistingHandle() async throws {
         let first = MockTranscribeWebSocket()
         let next = MockTranscribeWebSocket()

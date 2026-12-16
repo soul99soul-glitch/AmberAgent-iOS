@@ -187,6 +187,44 @@ enum VoiceSemanticEndpointingPolicy {
     }
 }
 
+/// Apply the wait to the utterance being recognized. Only count it once the
+/// transcript is accepted as an interruption, since it may be a backchannel.
+struct VoiceBargeInPatience {
+    var playbackStartedAt: TimeInterval?
+    private var consecutiveCount = 0
+    private var pendingCount: Int?
+
+    var detected: Bool { pendingCount != nil }
+    var floorSeconds: TimeInterval {
+        VoiceSemanticEndpointingPolicy.postBargeInPatienceFloor(
+            consecutiveRapidInterruptions: pendingCount ?? consecutiveCount
+        )
+    }
+
+    mutating func detect(at now: TimeInterval) {
+        guard !detected else { return }
+        let elapsed = now - (playbackStartedAt ?? now)
+        pendingCount = elapsed <= VoiceSemanticEndpointingPolicy.rapidBargeInSpeakingWindowSeconds
+            ? min(2, consecutiveCount + 1) : 0
+    }
+
+    mutating func confirm(at now: TimeInterval) {
+        detect(at: now)
+        consecutiveCount = pendingCount ?? 0
+        pendingCount = nil
+        playbackStartedAt = nil
+    }
+
+    mutating func discardDetection() {
+        pendingCount = nil
+    }
+
+    mutating func resetCount() {
+        pendingCount = nil
+        consecutiveCount = 0
+    }
+}
+
 /// Barge-in & backchannel guard policy governing automatic TTS interruption,
 /// explicit stop commands, and lightweight acknowledgement filtering.
 enum VoiceBargeInPolicy {

@@ -778,7 +778,6 @@ final class VoiceCallSession {
     @ObservationIgnored private var didAgentFinishStreamingText = false
     @ObservationIgnored private var isTTSStillPlaying = false
     @ObservationIgnored private var speechLanguageCode = "zh-CN"
-    @ObservationIgnored private var detectedBargeIn = false
     @ObservationIgnored private var isSpeakingASRActive = false
     @ObservationIgnored private var didStartCascadedAudioPipeline = false
     @ObservationIgnored private var pendingUserTranscript = ""
@@ -797,10 +796,8 @@ final class VoiceCallSession {
     @ObservationIgnored private var isSpeakingInteractionPrompt = false
     @ObservationIgnored private var reconnectingTransport: (any RealtimeReconnectableVoiceTransport)?
     @ObservationIgnored private let uptimeProvider: @MainActor () -> TimeInterval
-    @ObservationIgnored private var currentAgentTurnStartedAtUptime: TimeInterval?
-    @ObservationIgnored private var currentAgentSpeechStartedAtUptime: TimeInterval?
-    @ObservationIgnored private var consecutiveRapidBargeInCount = 0
-    @ObservationIgnored private(set) var activeEndpointSilenceFloorSeconds: TimeInterval = 0
+    @ObservationIgnored private var patience = VoiceBargeInPatience()
+    var activeEndpointSilenceFloorSeconds: TimeInterval { patience.floorSeconds }
 
     var isActive: Bool { phase.isActive }
     var keepsCallSurfaceVisible: Bool { phase.keepsCallSurfaceVisible }
@@ -1228,6 +1225,7 @@ final class VoiceCallSession {
         }
         audioPipeline.setMuted(cascadedInputMuted)
         if isMuted {
+            resetPostBargeInPatience()
             asrRestartTask?.cancel()
             isSpeakingASRActive = false
             isPushToTalkActive = false
@@ -1267,6 +1265,9 @@ final class VoiceCallSession {
             var updated = store.voiceSettings
             updated.callInterruptMode = mode
             store.voiceSettings = updated
+        }
+        if mode == .pushToTalk {
+            resetPostBargeInPatience()
         }
         asrService?.setPushToTalkMode(mode == .pushToTalk)
         updatePipelineSpeakingGate()
@@ -1320,7 +1321,6 @@ final class VoiceCallSession {
     /// `.interrupted` cue while immediately re-opening ASR to hear the user.
     func interruptAndListen(startASRNatively: Bool = true) {
         guard phase == .speaking || phase == .thinking || phase == .acting else { return }
-        let previousPhase = phase
         thinkingCueTask?.cancel()
         thinkingCueTask = nil
         interruptedSettleTask?.cancel()
@@ -1346,10 +1346,10 @@ final class VoiceCallSession {
         }
 
         if interruptMode != .pushToTalk {
-            updatePostBargeInPatience(interruptedFrom: previousPhase)
+            patience.confirm(at: uptimeProvider())
+            asrService?.setEndpointSilenceFloor(activeEndpointSilenceFloorSeconds)
         } else {
-            currentAgentTurnStartedAtUptime = nil
-            currentAgentSpeechStartedAtUptime = nil
+            resetPostBargeInPatience()
         }
         phase = .interrupted
         interruptedHapticToken &+= 1
@@ -1419,6 +1419,7 @@ final class VoiceCallSession {
                 ttsPlayer.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
                 submitTurnTask?.cancel()
                 transport?.cancelCurrentTurn()
+                resetPostBargeInPatience()
                 liveUserTranscript = trimmed
                 liveAgentCaption = ""
                 activeStatusLine = "已停止"
@@ -1456,8 +1457,6 @@ final class VoiceCallSession {
             ttsPlayer.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
             submitTurnTask?.cancel()
             transport?.cancelCurrentTurn()
-            currentAgentTurnStartedAtUptime = nil
-            currentAgentSpeechStartedAtUptime = nil
             resetPostBargeInPatience()
             liveUserTranscript = trimmed
             liveAgentCaption = ""
@@ -1470,6 +1469,11 @@ final class VoiceCallSession {
         // Lightweight backchannel ("嗯" / "好的" / "ok") right after an interruption or while already busy:
         // avoid triggering an unnecessary turn or killing useful work.
         if VoiceBargeInPolicy.isLightweightBackchannel(trimmed) {
+            if patience.detected && phase != .speaking {
+                resetPostBargeInPatience()
+                enterListeningState()
+                return
+            }
             if phase == .interrupted || phase == .thinking || phase == .acting || phase == .speaking {
                 liveUserTranscript = ""
                 if phase == .interrupted {
@@ -1482,11 +1486,14 @@ final class VoiceCallSession {
         }
 
         if phase == .speaking {
-            guard detectedBargeIn else {
+            guard patience.detected else {
                 if isSpeakingASRActive { startASR() }
                 return
             }
             interruptAndListen(startASRNatively: false)
+        } else if patience.detected {
+            // Playback ended between VAD onset and ASR final.
+            patience.confirm(at: uptimeProvider())
         }
         interruptedSettleTask?.cancel()
         interruptedSettleTask = nil
@@ -1498,8 +1505,7 @@ final class VoiceCallSession {
         asrRestartTask?.cancel()
         asrService?.stopListening()
         phase = .thinking
-        currentAgentTurnStartedAtUptime = uptimeProvider()
-        currentAgentSpeechStartedAtUptime = nil
+        patience.playbackStartedAt = nil
         hasReceivedTextInCurrentTurn = false
         didAgentFinishStreamingText = false
         isTTSStillPlaying = false
@@ -1540,6 +1546,10 @@ final class VoiceCallSession {
         let baseUrl = store.resolvedTtsBaseUrl(for: profile)
 
         ttsPlayer.beginStreamingSession(
+            onPlaybackStarted: { [weak self] in
+                guard let self, self.callGeneration == generation else { return }
+                self.patience.playbackStartedAt = self.uptimeProvider()
+            },
             profile: profile,
             apiKey: apiKey,
             baseUrl: baseUrl,
@@ -1586,45 +1596,15 @@ final class VoiceCallSession {
     private func startASR() {
         guard !cascadedInputMuted, !isAudioSessionInterrupted, !isSpeakingInteractionPrompt else { return }
         asrRestartTask?.cancel()
-        detectedBargeIn = false
+        patience.discardDetection()
         resetUserUtterance()
         asrService?.setPushToTalkMode(interruptMode == .pushToTalk || isPushToTalkActive)
         asrService?.setEndpointSilenceFloor(activeEndpointSilenceFloorSeconds)
         asrService?.startListening(languageCode: speechLanguageCode)
     }
 
-    private func updatePostBargeInPatience(interruptedFrom previousPhase: VoiceCallPhase) {
-        let now = uptimeProvider()
-        let isRapidBargeIn: Bool
-        switch previousPhase {
-        case .thinking, .acting:
-            isRapidBargeIn = true
-        case .speaking:
-            if let speechStarted = currentAgentSpeechStartedAtUptime {
-                let elapsed = max(0, now - speechStarted)
-                isRapidBargeIn = elapsed <= VoiceSemanticEndpointingPolicy.rapidBargeInSpeakingWindowSeconds
-            } else {
-                isRapidBargeIn = true
-            }
-        default:
-            isRapidBargeIn = false
-        }
-        currentAgentTurnStartedAtUptime = nil
-        currentAgentSpeechStartedAtUptime = nil
-        if isRapidBargeIn {
-            consecutiveRapidBargeInCount = min(consecutiveRapidBargeInCount + 1, 2)
-            activeEndpointSilenceFloorSeconds = VoiceSemanticEndpointingPolicy.postBargeInPatienceFloor(
-                consecutiveRapidInterruptions: consecutiveRapidBargeInCount
-            )
-            asrService?.setEndpointSilenceFloor(activeEndpointSilenceFloorSeconds)
-        } else {
-            resetPostBargeInPatience()
-        }
-    }
-
     private func resetPostBargeInPatience() {
-        consecutiveRapidBargeInCount = 0
-        activeEndpointSilenceFloorSeconds = 0
+        patience.resetCount()
         asrService?.setEndpointSilenceFloor(0)
     }
 
@@ -2696,7 +2676,7 @@ final class VoiceCallSession {
             thinkingCueTask?.cancel()
             thinkingCueTask = nil
             phase = .speaking
-            currentAgentSpeechStartedAtUptime = uptimeProvider()
+            patience.playbackStartedAt = nil
             isTTSStillPlaying = true
             if !isAudioSessionInterrupted {
                 isSpeakingInteractionPrompt = false
@@ -2772,8 +2752,7 @@ final class VoiceCallSession {
         }
         thinkingCueTask?.cancel()
         thinkingCueTask = nil
-        currentAgentTurnStartedAtUptime = nil
-        currentAgentSpeechStartedAtUptime = nil
+        resetPostBargeInPatience()
         isSpeakingInteractionPrompt = false
         ttsPlayer.interrupt(fadeOutMs: 0)
         errorMessage = message
@@ -2812,14 +2791,12 @@ final class VoiceCallSession {
         gracefulHangup.finish(after: hasReceivedTextInCurrentTurn ? .zero : .milliseconds(800))
         fallbackNotice = ttsPlayer.fallbackNotice
         // Keep the live ASR segment and its interaction binding across the last audio chunk.
-        if isSpeakingASRActive, detectedBargeIn, didBeginUserUtterance {
+        if isSpeakingASRActive, patience.detected, didBeginUserUtterance {
             isSpeakingASRActive = false
             phase = .hearing
             updatePipelineSpeakingGate()
             return
         }
-        currentAgentTurnStartedAtUptime = nil
-        currentAgentSpeechStartedAtUptime = nil
         resetPostBargeInPatience()
         enterListeningState(autoStartASR: !isSpeakingASRActive)
     }
@@ -2890,7 +2867,8 @@ final class VoiceCallSession {
         }
         audioPipeline.onBargeInDetected = { [weak self] in
             guard let self, self.isSpeakingASRActive else { return }
-            self.detectedBargeIn = true
+            self.patience.detect(at: self.uptimeProvider())
+            self.asrService?.setEndpointSilenceFloor(self.activeEndpointSilenceFloorSeconds)
             if self.asrService?.usesPreRollBargeIn == true {
                 self.asrService?.notifyBargeInDetected()
                 self.interruptAndListen(startASRNatively: false)
@@ -3396,8 +3374,7 @@ final class VoiceCallSession {
         realtimeAcknowledgementBuffer = ""
         isPushToTalkActive = false
         callStartedAt = nil
-        currentAgentTurnStartedAtUptime = nil
-        currentAgentSpeechStartedAtUptime = nil
+        patience.playbackStartedAt = nil
         resetPostBargeInPatience()
         asrService?.teardown()
         asrService = nil

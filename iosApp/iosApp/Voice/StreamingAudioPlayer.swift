@@ -167,6 +167,7 @@ final class StreamingAudioPlayer {
 
     var onOutputLevelChanged: ((Float) -> Void)?
     var onFallbackToSystem: ((_ sentence: String, _ reason: String, _ completion: @escaping @MainActor () -> Void) -> Void)?
+    var onChunkStarted: (() -> Void)?
     var onDidFinishAll: (() -> Void)?
 
     var isPlayingOrPending: Bool {
@@ -301,6 +302,7 @@ final class StreamingAudioPlayer {
             do {
                 isPlayingCurrent = true
                 try backend.play(audioData: data)
+                onChunkStarted?()
             } catch {
                 isPlayingCurrent = false
                 triggerFallback(sentence: head.text, reason: error.localizedDescription)
