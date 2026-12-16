@@ -176,7 +176,10 @@ struct AmberAgentActivityWidget: Widget {
                 // 窄岛（iPhone 18 Pro 三活动并排、横屏）给紧凑态的宽度约 60pt，装不下"状态文字 + 52pt 计时"，
                 // 两头会被裁掉；此时换成两枚图标：左边标志表明是 Amber，右边状态指示表明在做什么、到哪了。
                 AgentActivityWidthLimitReader { isLimited in
-                    if isLimited {
+                    if phase == .running, context.state.presentation.phoneCountdown != nil {
+                        Text(AgentActivityCopy.text("agent.activity.phone.countdown", languageCode: context.state.languageCode))
+                            .font(.caption2).minimumScaleFactor(0.7).lineLimit(1)
+                    } else if isLimited {
                         AgentActivityMark(size: 22, faded: phase == .stale)
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(AgentActivityMinimalMark.accessibilityLabel(state: context.state, phase: phase))
@@ -186,7 +189,10 @@ struct AmberAgentActivityWidget: Widget {
                 }
             } compactTrailing: {
                 AgentActivityWidthLimitReader { isLimited in
-                    if isLimited {
+                    if phase == .running, let countdown = context.state.presentation.phoneCountdown {
+                        Text(timerInterval: countdown.deadline.addingTimeInterval(-3)...countdown.deadline,
+                             countsDown: true, showsHours: false).monospacedDigit().font(.caption).frame(width: 34)
+                    } else if isLimited {
                         AgentActivityNarrowIndicator(state: context.state, phase: phase)
                     } else {
                         AgentActivityCompactTimer(

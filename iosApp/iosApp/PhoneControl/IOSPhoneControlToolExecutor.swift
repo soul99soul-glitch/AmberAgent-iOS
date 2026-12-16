@@ -21,6 +21,8 @@ enum IOSPhoneControlReturnPreference {
 /// Authorization and launcher ownership stay outside the model's arguments.
 @MainActor
 final class IOSPhoneControlToolExecutor: IOSToolExecutor {
+    private let approvalBox: ChatToolRuntime.IOSForegroundApprovalPromptBox?
+    private let approvalID: String?
     private let runID: String
     private let controller: IOSPhoneControlController
     private let ensureClaimedOnFirstUse: (@MainActor () -> Bool)?
@@ -88,10 +90,14 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     }
 
     init(runID: String, controller: IOSPhoneControlController = .shared,
+         approvalBox: ChatToolRuntime.IOSForegroundApprovalPromptBox? = nil,
+         approvalID: String? = nil,
          jev: IOSJevPhoneControlService = .shared,
          clipboard: ClipboardAccess = .system,
          reportActivity: (@MainActor (AgentPhoneControlActivityPhase) async -> Void)? = nil,
          ensureClaimedOnFirstUse: (@MainActor () -> Bool)? = nil) {
+        self.approvalBox = approvalBox
+        self.approvalID = approvalID
         self.runID = runID
         self.controller = controller
         self.jev = jev
@@ -103,6 +109,35 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             BackgroundGenerationKeepAlive.shared.updateProgress(runID, completed: 0)
             await AgentLiveActivityController.shared.updatePhoneControl(runID: runID, phase: phase)
         }
+    }
+
+    func execute(tool: UIMessagePart.Tool, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
+        if tool.toolName == "phone_act", approvalID == nil,
+           let request = try? Self.request(name: tool.toolName, arguments: tool.input),
+           let runner = try? controller.runner(runID: runID), let screen = await runner.latestObservation {
+            switch request {
+            case .act(let action), .verifiedAct(let action, _):
+                if case .confirm(let label) = IOSPhoneActionRisk.assess(action, on: screen) {
+                    let target = screen.bundleID + "/" + label
+                    if controller.wasCommitCancelled(runID: runID, target: target) {
+                        return .denied(Self.json([
+                            "outcome": "not_sent", "retry_safe": false, "code": "action_cancelled",
+                            "message": "用户已取消这项提交操作，本轮禁止再次发起。"
+                        ]))
+                    }
+                    guard let approvalBox, let id = controller.reserveApproval(runID: runID, action: action,
+                        observationID: screen.observationID, target: target) else { break }
+                    let prompt = ChatToolApprovalPrompt.mcp(McpToolApprovalRequest(
+                        id: id, serverName: "iPhone", toolName: tool.toolName,
+                        argumentsPreview: "\(screen.bundleID) · \(label.prefix(60))",
+                        reason: "请核对手机上的对象和金额。允许后请切回目标应用，3 秒内可取消。"))
+                    approvalBox.put(tool.toolCallId, prompt)
+                    return .needsApproval(prompt.toolTitle)
+                }
+            default: break
+            }
+        }
+        return await execute(name: tool.toolName, arguments: tool.input, isUserInitiated: isUserInitiated)
     }
 
     func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
@@ -227,15 +262,53 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     private func dispatch(_ action: PhoneAction, pageAnchorRef: String? = nil,
                           pageAnchorRegion: PhoneElementRect? = nil, requireUnchangedObservation: Bool = false,
                           runner: PhoneRunnerClient) async -> PhoneActionResult {
-        guard !Task.isCancelled, controller.canDispatchAction(runID: runID) else {
+        guard !Task.isCancelled, let lease = controller.dispatchLease(runID: runID) else {
             return .unsent(.init(.stopped, "自动操作已暂停或停止；本次动作未发送。"))
         }
+        let screen = await runner.latestObservation
+        let risk = IOSPhoneActionRisk.assess(action, on: screen)
+        let approved = approvalID
+        defer {
+            if let approved {
+                controller.clearCountdown(runID: runID, id: approved)
+                AgentLiveActivityController.shared.clearPhoneCountdown(runID: runID, id: approved)
+            }
+        }
+        switch risk {
+        case .observeAgain:
+            return .unsent(.init(.staleObservation, "请重新观察手机界面。"))
+        case .confirm:
+            guard let approved, let screen, !screen.truncated,
+                  controller.beginCountdown(lease, approvalID: approved, action: action, observationID: screen.observationID)
+            else { return .unsent(.init(.stopped, "请核对目标后在前台用 phone_act 单独请求授权。")) }
+            let deadline = ContinuousClock.now + .seconds(3)
+            await AgentLiveActivityController.shared.showPhoneCountdown(runID: runID, id: approved)
+            do { try await controller.waitForCountdown(lease, id: approved, until: deadline) }
+            catch { return .unsent(.init(.cancelled, "操作已取消。")) }
+        case .reuse:
+            guard approved == nil else { return .unsent(.init(.staleObservation, "获批操作已变化。")) }
+        }
+        guard controller.permits(lease, actionID: approved), !Task.isCancelled else {
+            return .unsent(.init(.stopped, "操作已取消。"))
+        }
+        let permit: @MainActor @Sendable () -> Bool = { [controller] in
+            guard controller.permits(lease, actionID: approved) else { return false }
+            // Once sent, only the runner receipt can determine the outcome.
+            if let approved {
+                controller.clearCountdown(runID: lease.runID, id: approved)
+                AgentLiveActivityController.shared.clearPhoneCountdown(runID: lease.runID, id: approved)
+            }
+            return true
+        }
         let result = await runner.act(action, pageAnchorRef: pageAnchorRef, pageAnchorRegion: pageAnchorRegion,
-                                requireUnchangedObservation: requireUnchangedObservation)
+                                requireUnchangedObservation: requireUnchangedObservation,
+                                approvedObservationID: approved == nil ? nil : screen?.observationID, permit: permit)
         // 文字已落盘：立刻收键盘，后续定位发送控件时不会被键盘/候选栏遮住。
         if case .type = action, result == .completed,
            !Task.isCancelled, controller.canDispatchAction(runID: runID) {
-            _ = await runner.act(.dismissKeyboard)
+            _ = await runner.act(.dismissKeyboard, permit: { [controller] in
+                controller.permits(lease, actionID: nil)
+            })
         }
         return result
     }

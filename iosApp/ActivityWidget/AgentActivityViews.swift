@@ -267,6 +267,10 @@ struct AgentActivityHeadline: View {
         let presentation = state.presentation
         switch phase {
         case .running:
+            if let countdown = presentation.phoneCountdown {
+                return Text(copy("phone.countdown", state) + " ") + Text(timerInterval: countdown.deadline.addingTimeInterval(-3)...countdown.deadline,
+                                            countsDown: true, showsHours: false)
+            }
             if let phoneControlPhase = presentation.phoneControlPhase {
                 return tinted(phoneControlPhase.localizedTitle(languageCode: state.languageCode),
                               phoneControlPhase.color, then: nil)
@@ -503,6 +507,11 @@ private struct AgentActivityButtons: View {
                         label(copy("control.approveOnce", state), background: AgentIslandPalette.accent,
                               foreground: .black, fills: true)
                     }
+                }
+            }
+            if let countdown = state.presentation.phoneCountdown, controls.contains(.humanTakeover) {
+                Button(intent: IOSCancelPhoneActionIntent(runId: attributes.runId, actionId: countdown.id)) {
+                    label(copy("control.cancelAction", state), background: AgentIslandPalette.danger, foreground: .white, fills: true)
                 }
             }
             if controls.contains(.humanTakeover) {

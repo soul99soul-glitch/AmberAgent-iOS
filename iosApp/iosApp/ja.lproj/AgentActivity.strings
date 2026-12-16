@@ -158,5 +158,7 @@
 "agent.activity.phone.compact.paused" = "手動操作";
 "agent.activity.phone.resuming" = "画面を読み取り再開中";
 "agent.activity.phone.compact.resuming" = "再開中";
+"agent.activity.phone.countdown" = "実行まで";
+"agent.activity.control.cancelAction" = "操作を取消";
 "agent.activity.control.humanTakeover" = "自分で操作";
 "agent.activity.control.resumeAutomation" = "続ける";

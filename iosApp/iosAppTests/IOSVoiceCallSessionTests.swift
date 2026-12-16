@@ -8,6 +8,70 @@ import XCTest
 
 @MainActor
 final class IOSVoiceCallSessionTests: XCTestCase {
+    func testPhoneBindingTracksRunWithoutStartingRunnerOrMarkingMinutes() {
+        let slot = ChatAsyncTaskSlot(conversationId: nil, inputDigest: "phone", anchorUserMessageId: nil,
+            phoneControlUserInitiated: true, providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
+            params: IOSChatForegroundFixtures.makeParams(toolNames: []), toolExposureBridge: nil,
+            recipeCatalogSnapshot: nil, baselineMessages: [])
+        let before = IOSPhoneControlController.shared.ownerRunID
+        let binding = VoicePhoneBinding(callID: "call", callGeneration: 1, conversationID: "chat",
+            delegationItemID: "item", slotID: slot.slotId, slot: slot)
+        slot.runId = "real"
+        XCTAssertNil(binding.runID(call: "call", generation: 1, conversation: "chat", owner: slot.slotId))
+        XCTAssertNil(binding.runID(call: "call", generation: 2, conversation: "chat", owner: "real"))
+        XCTAssertEqual(binding.runID(call: "call", generation: 1, conversation: "chat", owner: "real"), "real")
+        XCTAssertEqual(binding.runID(call: "call", generation: 1, conversation: "ChAt", owner: "real"), "real")
+        XCTAssertNil(binding.runID(call: "call", generation: 1, conversation: "other", owner: "real"))
+        XCTAssertNil(slot.voiceCallId)
+        XCTAssertEqual(before, IOSPhoneControlController.shared.ownerRunID)
+    }
+
+    func testExplicitPhoneDelegationOverridesOnlyThisTurn() {
+        let paired = VoiceHostAvailability(hasMac: true, hasCloud: true)
+        let decision = VoiceHostIntentRouter.resolve(utterance: "操作当前 iPhone，打开地图",
+            defaultTarget: .mac, defaultCloudMainDialogue: true, availability: paired)
+        XCTAssertEqual(decision.target, .local)
+        XCTAssertFalse(decision.useCloudMainDialogue)
+        XCTAssertEqual(VoiceHostIntentRouter.resolve(utterance: "查一下明天的日程",
+            defaultTarget: .mac, defaultCloudMainDialogue: false, availability: paired).target, .mac)
+    }
+
+    func testCascadedCancelStopsDelegationAndReturnsToListening() async {
+        let settings = makeIsolatedSettingsStore()
+        let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let transport = StubVoiceCallTransport()
+        let asr = StubVoiceASRService()
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(), ttsPlayer: IOSTTSPlayer(),
+            asrFactory: { _ in asr }, transportFactory: { transport })
+        await session.startCall(viewModel: model, sharedSettings: settings)
+        defer { session.endCall() }
+        asr.onFinalTranscript?("帮我查一下")
+        transport.hasActiveDelegation = true
+        transport.callbacks?.onStatusChanged("正在查看", true)
+        XCTAssertEqual(session.phase, .acting)
+        let before = transport.cancelCount
+        asr.onFinalTranscript?("取消任务")
+        XCTAssertEqual(transport.cancelCount, before + 1)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertTrue(session.isActive)
+    }
+
+    func testPhoneCommandsNeverResumeOrSteerFromPartialText() {
+        for word in ["停", "别点了", "先别动", "等等", "等一下"] {
+            XCTAssertEqual(VoicePhoneCommand.parse(word, final: false), .pause)
+        }
+        for word in ["继续", "我来", "算了", "换成热的", "不要加糖"] {
+            XCTAssertNil(VoicePhoneCommand.parse(word, final: false))
+            XCTAssertNotNil(VoicePhoneCommand.parse(word, final: true))
+        }
+        XCTAssertEqual(VoiceActiveDelegationRouter.route(utterance: "帮我改成热的"), .steer(instruction: "帮我改成热的"))
+        XCTAssertNil(VoicePhoneCommand.parse("帮我改成热的", final: false))
+        XCTAssertEqual(VoicePhoneCommand.parse("算了", final: true), .cancel)
+        for word in ["嗯", "好的", "你继续说", "继续？"] { XCTAssertNil(VoicePhoneCommand.parse(word, final: true)) }
+    }
+
     func testPermissionWaitDoesNotConsumeLocationDeadline() async throws {
         final class Manager: CLLocationManager {
             var status: CLAuthorizationStatus = .notDetermined
@@ -1586,6 +1650,7 @@ private final class StubVoiceASRService: VoiceASRServiceProtocol {
 
 @MainActor
 private final class StubVoiceCallTransport: VoiceCallTransport {
+    var hasActiveDelegation = false
     let transportName = "stub"
     var handlesFullDuplexAudio = false
     var beforeInjection: (() async -> Void)?

@@ -787,6 +787,11 @@ final class BackgroundGenerationKeepAlive {
             Task { @MainActor in self?.handleSystemExpiration(leaseId, task: expiredTask) }
         }
         leases[leaseId]?.systemTask = task
+        let phone = IOSPhoneControlController.shared
+        if self === Self.shared, let run = phone.ownerRunID, IOSPhoneControlController.ownsLease(leaseId, runID: run,
+            map: IOSChatBackgroundGenerationCoordinator.shared.taskMap()) {
+            phone.requestIslandCollapseIfEligible(runID: run, trigger: "adopted")
+        }
         leases[leaseId]?.lastSystemTaskTitle = nil
         leases[leaseId]?.lastSystemTaskSubtitle = nil
         if var lease = leases[leaseId] {
@@ -1019,6 +1024,9 @@ final class BackgroundGenerationKeepAlive {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    if self === BackgroundGenerationKeepAlive.shared {
+                        IOSPhoneControlController.shared.resetIslandCycle()
+                    }
                     self?.syncAudioKeepAlive(enteringForeground: true)
                     self?.resubmitSystemTasksAfterForeground()
                 }
@@ -1032,6 +1040,10 @@ final class BackgroundGenerationKeepAlive {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.syncAudioKeepAlive()
+                let phone = IOSPhoneControlController.shared
+                if self === BackgroundGenerationKeepAlive.shared, let run = phone.ownerRunID {
+                    phone.requestIslandCollapseIfEligible(runID: run, trigger: "background")
+                }
             }
         }
         notificationObservers.append(bgToken)

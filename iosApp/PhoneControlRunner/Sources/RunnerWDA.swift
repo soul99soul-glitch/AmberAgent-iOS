@@ -196,46 +196,60 @@ extension RunnerTests {
 
   /// A top-edge action can arrive after the last observation, while the banner has reopened.
   func clearIsland(over point: CGPoint) throws {
-    guard point.y < 120 else { return }
-    let pid = foreground().pid
-    guard pid > 0 else { return }
-    _ = try collapseExpandedIsland(foregroundPID: pid, over: point)
+    guard point.y < 160 else { return }
+    let result = collapseExpandedIsland(foregroundPID: foreground().pid, over: point)
+    guard ExpandedIsland.allowsTap(after: result) else {
+      throw RunnerError.intercepted("Top target obscured or unverifiable. Observe again.")
+    }
   }
 
-  func collapseExpandedIsland(foregroundPID: Int32, over point: CGPoint? = nil) throws -> Bool {
-    guard let springBoard = IPURBridge.systemApplicationElement() else { return false }
-    let pid = IPURBridge.pid(forAXElement: springBoard)
+  func collapseExpandedIsland(foregroundPID: Int32, over point: CGPoint? = nil,
+                              diagnostic: ((String) -> Void)? = nil) -> String {
+    guard foregroundPID > 0, let board = IPURBridge.systemApplicationElement() else { return "probe_unavailable" }
+    let pid = IPURBridge.pid(forAXElement: board)
     let screen = windowSizePoints()
-    guard pid > 0, foregroundPID != pid, screen.width > 0, screen.height > screen.width,
-          let probe = IPURBridge.accessibilityElement(at: point ?? CGPoint(x: screen.width / 2, y: 57)),
-          IPURBridge.pid(forAXElement: probe) == pid else { return false }
-    let tree = IPURBridge.wdaTree(
-      forAXElement: springBoard, maxDepth: Self.defaultMaxDepth, maxNodes: Self.defaultMaxNodes,
-      extensionCallLimit: 0, rememberKey: nil, includeElements: false)
-    guard let root = tree[IPURTreeRootKey] as? [String: Any],
-          let swipe = ExpandedIsland.collapseSwipe(
-            springBoard: UINode(raw: root, parent: nil, pid: pid),
-            title: ExpandedIsland.defaultTitle, screen: screen, over: point) else { return false }
-
-    // The card can disappear while AX is building the tree. Recheck its actual drag origin.
+    guard pid > 0, screen.width > 0 else { return "probe_unavailable" }
+    if foregroundPID == pid { return "not_present" }
+    func snapshot() -> UINode? {
+      let tree = IPURBridge.wdaTree(forAXElement: board, maxDepth: Self.defaultMaxDepth,
+        maxNodes: Self.defaultMaxNodes, extensionCallLimit: 0, rememberKey: nil, includeElements: false)
+      guard let raw = tree[IPURTreeRootKey] as? [String: Any] else { return nil }
+      return UINode(raw: raw, parent: nil, pid: pid)
+    }
+    if let diagnostic {
+      guard let tree = snapshot() else { return "snapshot_failed" }
+      diagnostic(ExpandedIsland.summary(tree))
+      return "diagnostic"
+    }
+    guard let probe = IPURBridge.accessibilityElement(at: point ?? CGPoint(x: screen.width / 2, y: 57))
+    else { return "probe_unavailable" }
+    let probePID = IPURBridge.pid(forAXElement: probe)
+    guard probePID > 0 else { return "probe_unavailable" }
+    guard probePID == pid else { return "not_present" }
+    guard let tree = snapshot() else { return "snapshot_failed" }
+    let title = ExpandedIsland.defaultTitle
+    guard ExpandedIsland.ownedPill(springBoard: tree, title: title, screen: screen, over: point) != nil
+    else { return "not_owned" }
+    guard let swipe = ExpandedIsland.collapseSwipe(springBoard: tree, title: title, screen: screen,
+      over: point, allowFallback: true) else { return "unsafe_target" }
     IPURBridge.invalidateRequestCache()
     guard foreground().pid == foregroundPID, windowSizePoints() == screen,
           let hit = IPURBridge.accessibilityElement(at: swipe.from),
-          IPURBridge.pid(forAXElement: hit) == pid, beginIslandSwipe(foregroundPID: foregroundPID),
-          IPURBridge.synthesizeDrag(from: swipe.from, to: swipe.to, duration: 0.15, pid: 0) == nil
-    else {
-      if point != nil { throw RunnerError.failed("Amber banner still covers the target") }
-      return false
-    }
+          IPURBridge.pid(forAXElement: hit) == pid else { return "unsafe_target" }
+    guard beginIslandSwipe(foregroundPID: foregroundPID) else { return "throttled" }
+    guard IPURBridge.synthesizeDrag(from: swipe.from, to: swipe.to, duration: 0.15, pid: 0) == nil
+    else { return "gesture_failed" }
     Thread.sleep(forTimeInterval: 0.35)
     IPURBridge.invalidateRequestCache()
     guard foreground().pid == foregroundPID, windowSizePoints() == screen,
-          let target = IPURBridge.accessibilityElement(at: point ?? swipe.from),
-          IPURBridge.pid(forAXElement: target) != pid else {
-      if point != nil { throw RunnerError.failed("Target unavailable after collapsing Amber banner") }
-      return false
+          let after = snapshot() else { return "snapshot_failed" }
+    guard ExpandedIsland.ownedPill(springBoard: after, title: title, screen: screen) == nil
+    else { return "still_expanded" }
+    if let point {
+      guard let hit = IPURBridge.accessibilityElement(at: point),
+            IPURBridge.pid(forAXElement: hit) == foregroundPID else { return "unsafe_target" }
     }
-    return true
+    return "collapsed"
   }
 
   /// SpringBoard's tree when SpringBoard is active but not the chosen foreground app (a banner,

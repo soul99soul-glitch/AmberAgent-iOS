@@ -6,6 +6,39 @@ import XCTest
 
 @MainActor
 final class IOSPhoneControlToolExecutorTests: XCTestCase {
+    func testCommitGateUsesTheObservedControlAcrossActionRoutes() throws {
+        let rect = PhoneElementRect(x: 0, y: 0, width: 100, height: 100)
+        let button = PhoneObservationNode(ref: "pay", depth: 1, type: "XCUIElementTypeButton",
+            identifier: nil, label: "支付", value: nil, rect: rect, enabled: true, focused: false)
+        let screen = PhoneObservation(observationID: "id", bundleID: "app", processID: 1, backend: "ax",
+            truncated: false, nodes: [button], screenBounds: rect)
+        XCTAssertEqual(IOSPhoneActionRisk.assess(.tap(ref: "pay"), on: screen), .confirm("支付"))
+        XCTAssertEqual(IOSPhoneActionRisk.assess(.tapPoint(observationID: "id", x: 0.5, y: 0.5), on: screen), .confirm("支付"))
+        XCTAssertEqual(IOSPhoneActionRisk.assess(.tapPoint(observationID: "old", x: 0.5, y: 0.5), on: screen), .observeAgain)
+        let truncated = PhoneObservation(observationID: "id", bundleID: "app", processID: 1, backend: "ax",
+            truncated: true, nodes: [button], screenBounds: rect)
+        for action in [PhoneAction.longPress(ref: "pay", durationMs: 300),
+                       .longPressPoint(observationID: "id", x: 0.5, y: 0.5, durationMs: 300)] {
+            XCTAssertEqual(IOSPhoneActionRisk.assess(action, on: screen), .confirm("支付"))
+            XCTAssertEqual(IOSPhoneActionRisk.assess(action, on: truncated), .observeAgain)
+        }
+        XCTAssertEqual(IOSPhoneActionRisk.assess(.tap(ref: "pay"), on: truncated), .observeAgain)
+        XCTAssertEqual(IOSPhoneActionRisk.assess(.tapPoint(observationID: "id", x: 0.5, y: 0.5), on: truncated), .observeAgain)
+        let alert = PhoneObservation(observationID: "id", bundleID: "app", processID: 1, backend: "ax",
+            truncated: false, nodes: [button], alerts: [.init(ref: "alert", text: "删除？", processID: 1,
+                buttons: [.init(ref: "ok", name: "确认")])])
+        XCTAssertEqual(IOSPhoneActionRisk.assess(.tapAlert(ref: "ok"), on: alert), .confirm("确认"))
+        XCTAssertEqual(IOSPhoneActionRisk.assess(.tap(ref: "pay"), on: alert), .observeAgain)
+        let request = try IOSPhoneControlToolExecutor.request(name: "phone_act",
+            arguments: #"{"action":"type","text":"hello","ref":"input","submit":true}"#)
+        guard case .act(let action) = request else { return XCTFail("expected type") }
+        XCTAssertEqual(IOSPhoneActionRisk.assess(action, on: screen), .confirm("输入并发送"))
+        XCTAssertEqual(IOSPhoneActionRisk.assess(action, on: truncated), .observeAgain)
+        let prompt = ChatToolApprovalPrompt.mcp(.init(id: "one", serverName: "iPhone",
+            toolName: "phone_act", argumentsPreview: "", reason: ""))
+        XCTAssertFalse(ChatRunApprovalSession.allowsRemoteApproval(prompt))
+    }
+
     func testPresentationAndSystemToolsHaveReachableRequests() throws {
         XCTAssertNoThrow(try IOSPhoneControlToolExecutor.request(name: "phone_return_to_amber", arguments: "{}"))
         XCTAssertNoThrow(try IOSPhoneControlToolExecutor.request(name: "phone_clipboard", arguments: "{}"))

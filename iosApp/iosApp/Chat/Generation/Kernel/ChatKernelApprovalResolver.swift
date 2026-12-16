@@ -98,18 +98,40 @@ final class ChatKernelApprovalResolver {
             // Finished(not_executed_permission_claim_failed) 并诚实收口
             // (CG-C :4310-4325——Host 侧已呈现「无法恢复待确认任务」)。
             guard await resumeApprovalExecution(pending: pending) else { return .failed }
-            let messages = await finishBoolApproval(
-                prompt: prompt,
-                allow: allow,
-                pending: pending,
-                candidates: candidates
-            )
-            if case .webMount = prompt,
-               allow,
-               runtime.isWebMountOutcomeUnknown(
-                   in: messages,
-                   toolCallId: pending.toolCall.toolCallId
-               ) {
+            let messages: [UIMessage]
+            let unknown: Bool
+            var terminal = allow ? "completed" : "denied"
+            if case .mcp(let approval) = prompt, pending.toolCall.toolName == "phone_act" {
+                let controller = pending.phoneControl ?? .shared
+                let outcome: IOSAgentToolOutcome
+                if allow {
+                    let executor = IOSPhoneControlToolExecutor(runID: pending.runId,
+                        controller: controller, approvalID: approval.id)
+                    outcome = await executor.execute(tool: pending.toolCall, isUserInitiated: true)
+                } else {
+                    controller.clearApproval(runID: pending.runId, id: approval.id)
+                    outcome = .denied("用户拒绝了手机操作。")
+                }
+                let parts: [UIMessagePart]
+                switch outcome {
+                case .filledParts(let output), .replanRequired(let output), .outcomeUnknown(let output):
+                    parts = output
+                case .filled(let text), .failed(let text), .denied(let text):
+                    parts = [UIMessagePart.Text(text: text, metadata: nil)]
+                case .durabilityFailure, .needsApproval: return .failed
+                }
+                messages = runtime.messagesByFinishingToolCall(pending.toolCall, outputParts: parts, in: pending.baseMessages)
+                if case .outcomeUnknown = outcome { unknown = true } else { unknown = false }
+                if case .failed = outcome { terminal = "failed" }
+                if case .denied = outcome { terminal = "denied" }
+                if case .replanRequired = outcome { terminal = "replan_required" }
+            } else {
+                messages = await finishBoolApproval(prompt: prompt, allow: allow, pending: pending, candidates: candidates)
+                if case .webMount = prompt, allow {
+                    unknown = runtime.isWebMountOutcomeUnknown(in: messages, toolCallId: pending.toolCall.toolCallId)
+                } else { unknown = false }
+            }
+            if unknown {
                 guard await ledger.recordToolCallRecoveryTransition(
                     runId: pending.runId,
                     toolCallId: pending.toolCall.toolCallId,
@@ -125,7 +147,7 @@ final class ChatKernelApprovalResolver {
             guard await recordToolTerminal(
                 runId: pending.runId,
                 toolCallId: pending.toolCall.toolCallId,
-                outcome: allow ? "completed" : "denied",
+                outcome: terminal,
                 messages: messages
             ) else { return .failed }
             return .resumed(messages)

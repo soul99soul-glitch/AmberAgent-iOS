@@ -157,7 +157,7 @@ enum VoicePendingInteraction: Equatable, Sendable {
                 title: mcp.title,
                 summary: detail,
                 isHighRisk: highRisk,
-                allowsVerbalApprove: true,
+                allowsVerbalApprove: mcp.toolName != "phone_act",
                 requestRunId: nil
             ))
         }
@@ -817,6 +817,8 @@ enum VoiceHostIntentRouter {
 
     private static let localPatterns: [String] = [
         "在本机", "用本机", "让本机", "本机帮我", "本机跑", "本地跑", "在本地",
+        "操作当前iphone", "操作当前 iphone", "操作我的iphone", "操作我的 iphone", "操作手机", "操作这台手机",
+        "在这台iphone", "在这台 iphone", "用这台手机", "用当前iphone", "用当前 iphone", "在我的手机上",
         "用手机", "在手机上", "在iphone上", "在 iphone 上", "手机帮我",
         "locally", "on this phone", "on iphone", "on local"
     ]

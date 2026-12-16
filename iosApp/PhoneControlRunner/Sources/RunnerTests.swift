@@ -235,7 +235,8 @@ final class RunnerTests: XCTestCase {
     let synthesis = IPURBridge.eventSynthesisAvailable()
     var value: [String: Any] = [
       "ready": axClient,
-      "capabilities": ["axClient": axClient, "eventSynthesis": synthesis],
+      "capabilities": ["axClient": axClient, "eventSynthesis": synthesis,
+                       "collapseIsland": axClient && synthesis, "islandAXSummary": axClient],
       "message": axClient
         ? "iphone-use native runner is ready to accept commands"
         : "iphone-use native runner is up but cannot read the screen (accessibility client unavailable)",
@@ -331,7 +332,18 @@ final class RunnerTests: XCTestCase {
       guard let pid = try request.jsonObject()["pid"] as? Int32, pid > 0 else {
         throw RunnerError.invalidArgument("Expected the foreground process ID")
       }
-      return .value(try timed("Island") { try collapseExpandedIsland(foregroundPID: pid) })
+      if try request.jsonObject()["diagnostic"] as? Bool == true {
+        var summary = ""
+        let reason = timed("Island") { collapseExpandedIsland(foregroundPID: pid) { summary = $0 } }
+        var response = HTTPResponse.value(false)
+        response.headers["X-IPU-Island-Reason"] = reason
+        response.headers["X-IPU-Island-AX"] = summary
+        return response
+      }
+      let reason = timed("Island") { collapseExpandedIsland(foregroundPID: pid) }
+      var response = HTTPResponse.value(reason == "collapsed")
+      response.headers["X-IPU-Island-Reason"] = reason
+      return response
     case ("POST", "/shutdown"):
       DispatchQueue.main.async { [weak self] in self?.serveExpectation?.fulfill() }
       return .value(["shutdown": true])

@@ -95,6 +95,7 @@ final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
         isCloudMainDialogueActive: Bool,
         work: VoiceCallWork = VoiceCallWork(),
         hostAvailabilityProvider: (@MainActor () -> VoiceHostAvailability)? = nil,
+        bindPhoneSlot: (@MainActor (ChatAsyncTaskSlot, String?) -> Void)? = nil,
         localHangupForRemoteHost: (() -> String)? = nil,
         onHostNotice: (@MainActor (String) -> Void)? = nil
     ) {
@@ -105,6 +106,7 @@ final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
             executionTarget: executionTarget,
             isCloudMainDialogueActive: isCloudMainDialogueActive,
             work: work,
+            bindPhoneSlot: bindPhoneSlot,
             hostAvailabilityProvider: hostAvailabilityProvider
         )
     }

@@ -27,6 +27,87 @@ extension PhoneRunnerClientTests {
         XCTAssertEqual(fixture.requests.map(\.path), ["/wda/activeAppInfo", "/wda/keyboard/dismiss"])
     }
 
+    func testApprovedTargetMustStillMatchScreenAndGeometry() async throws {
+        for changed in [Fixture.anchoredTree.replacingOccurrences(of: "Q1", with: "Q2"),
+                        Fixture.anchoredTree.replacingOccurrences(of: #""y":100"#, with: #""y":120"#)] {
+            let fixture = Fixture(Fixture.anchoredObservation + [
+                Fixture.active, .json("POST", "/elements", Fixture.oneElement), Fixture.active,
+                .json("GET", "/source", changed, headers: [
+                    "X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0"
+                ])
+            ])
+            let client = try makeClient(fixture)
+            let screen = try await client.observe()
+            let result = await client.act(.tap(ref: try XCTUnwrap(screen.nodes[1].ref)),
+                                          approvedObservationID: screen.observationID, permit: { true })
+            assertUnsent(result, kind: .staleObservation)
+            XCTAssertFalse(fixture.requests.contains { $0.path.hasSuffix("/click") })
+        }
+    }
+
+    func testActionWaitsForStandaloneIslandProbe() async throws {
+        let gate = ReplyGate()
+        let fixture = Fixture([Fixture.active,
+            .json("POST", "/amber/collapse-island", #"{"value":false}"#, gate: gate),
+            .json("POST", "/wda/apps/activate", #"{"value":null}"#)])
+        let client = try makeClient(fixture)
+        await client.prepareIslandCollapse { _ in true }
+        await client.requestIslandCollapse()
+        await fulfillment(of: [gate.started], timeout: 2)
+        let action = Task { await client.act(.launch(bundleID: "app.test")) }
+        await Task.yield()
+        XCTAssertEqual(fixture.requests.count, 2)
+        gate.release()
+        let result = await action.value
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(fixture.requests.map(\.path), ["/wda/activeAppInfo", "/amber/collapse-island", "/wda/apps/activate"])
+    }
+
+    func testCollapseEventsDuringLaunchCoalesceWithoutChangingReceipt() async throws {
+        let gate = ReplyGate()
+        let fixture = Fixture([
+            .json("POST", "/wda/apps/activate", #"{"value":null}"#, gate: gate), Fixture.active,
+            .json("POST", "/amber/collapse-island", #"{"value":false}"#,
+                  headers: ["X-IPU-Island-Reason": "still_expanded", "X-IPU-Island-Ms": "210"])
+        ])
+        let client = try makeClient(fixture)
+        let logged = expectation(description: "structured result")
+        await client.prepareIslandCollapse(log: { detail in
+            if detail.contains("result=still_expanded") && detail.contains("axMs=210") { logged.fulfill() }
+        }) { $0 == "app.test" }
+        let launch = Task { await client.act(.launch(bundleID: "app.test")) }
+        await fulfillment(of: [gate.started], timeout: 2)
+        for _ in 0..<3 { await client.requestIslandCollapse() }
+        XCTAssertEqual(fixture.requests.count, 1)
+        gate.release()
+        let receipt = await launch.value
+        XCTAssertEqual(receipt, .completed)
+        await fulfillment(of: [logged], timeout: 2)
+        XCTAssertEqual(fixture.requests.map(\.path), ["/wda/apps/activate", "/wda/activeAppInfo", "/amber/collapse-island"])
+    }
+
+    func testFinalPermitRefusesAfterLookup() async throws {
+        let fixture = Fixture(Fixture.observation + [Fixture.active, .json("POST", "/elements", Fixture.oneElement), Fixture.active])
+        let client = try makeClient(fixture)
+        let observation = try await client.observe()
+        assertUnsent(await client.act(.tap(ref: try XCTUnwrap(observation.nodes[1].ref)), permit: { false }), kind: .stopped)
+        XCTAssertEqual(fixture.requests.last?.path, "/wda/activeAppInfo")
+        XCTAssertTrue(fixture.requests.contains { $0.path == "/elements" })
+        XCTAssertFalse(fixture.requests.contains { $0.path.hasSuffix("/click") })
+    }
+
+    func testIslandFailureDoesNotFailObservation() async throws {
+        var replies = Fixture.observation
+        replies.insert(.json("POST", "/amber/collapse-island", #"{"value":false}"#, status: 503), at: 1)
+        let fixture = Fixture(replies)
+        let client = try makeClient(fixture)
+        let logged = expectation(description: "failure classified")
+        await client.prepareIslandCollapse(log: { if $0.contains("http=503") { logged.fulfill() } }) { _ in true }
+        let observation = try await client.observe()
+        XCTAssertEqual(observation.processID, 42)
+        await fulfillment(of: [logged], timeout: 1)
+    }
+
     func testNewObservationInvalidatesPreviousRefs() async throws {
         let fixture = Fixture(Fixture.observation + Fixture.observation)
         let client = try makeClient(fixture)

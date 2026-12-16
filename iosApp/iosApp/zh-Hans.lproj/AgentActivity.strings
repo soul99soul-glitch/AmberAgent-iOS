@@ -158,5 +158,7 @@
 "agent.activity.phone.compact.paused" = "你来操作";
 "agent.activity.phone.resuming" = "重新读取界面后继续";
 "agent.activity.phone.compact.resuming" = "恢复中";
+"agent.activity.phone.countdown" = "即将执行";
+"agent.activity.control.cancelAction" = "取消操作";
 "agent.activity.control.humanTakeover" = "我来操作";
 "agent.activity.control.resumeAutomation" = "继续";

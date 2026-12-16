@@ -988,13 +988,21 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         vm.conversationStore = store
         vm.kernelTextProviderOverrideForTesting = scripted
         vm.reloadFromStore()
-        let transport = CascadedVoiceCallTransport(viewModel: vm, executionTarget: .local, isCloudMainDialogueActive: false)
+        let owner = IOSPhoneControlController.shared.ownerRunID
+        var boundItem: String?
+        let transport = CascadedVoiceCallTransport(viewModel: vm, executionTarget: .local, isCloudMainDialogueActive: false,
+            bindPhoneSlot: { slot, item in
+                boundItem = item
+                XCTAssertNil(slot.voiceCallId)
+            })
         defer { transport.stop() }
         var text = ""
         var completed = false
         transport.attach(callbacks: .init(onAssistantTextDelta: { text += $0 }, onAssistantTurnCompleted: { completed = true },
                                           onAssistantTurnFailed: { XCTFail($0) }, onStatusChanged: { _, _ in }))
         try await transport.submitDelegationUtterance("当前任务", delegationItemId: "d1")
+        XCTAssertEqual(boundItem, "d1")
+        XCTAssertEqual(IOSPhoneControlController.shared.ownerRunID, owner)
         XCTAssertFalse(vm.handoffGenerationToBackgroundIfNeeded(honorKeepAliveLease: true))
         vm.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: "另一条语音回复")
         vm.bumpMessageRevision(reason: .generationCompleted)
@@ -1635,8 +1643,12 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
             reconnectBackoffSeconds: [0.01, 0.01]
         )
 
+        let initialOwner = IOSPhoneControlController.shared.ownerRunID
+        let initialPhase = IOSPhoneControlController.shared.phase
         await session.startCall(viewModel: vm, sharedSettings: sharedSettings)
         XCTAssertEqual(session.phase, .listening)
+        XCTAssertEqual(IOSPhoneControlController.shared.ownerRunID, initialOwner)
+        XCTAssertEqual(IOSPhoneControlController.shared.phase, initialPhase)
         let firstTransport = try XCTUnwrap(transports.first)
 
         // Turn 1: user speaks in per-character chunks with distinct IDs + assistant speaks long reply (> 48 chars to verify preview truncation).

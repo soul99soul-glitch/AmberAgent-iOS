@@ -158,5 +158,7 @@
 "agent.activity.phone.compact.paused" = "직접 조작";
 "agent.activity.phone.resuming" = "화면을 읽고 계속하는 중";
 "agent.activity.phone.compact.resuming" = "재개 중";
+"agent.activity.phone.countdown" = "실행 예정";
+"agent.activity.control.cancelAction" = "작업 취소";
 "agent.activity.control.humanTakeover" = "직접 조작";
 "agent.activity.control.resumeAutomation" = "계속";

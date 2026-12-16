@@ -141,6 +141,27 @@ struct IOSResolveAgentApprovalIntent: LiveActivityIntent {
 }
 
 /// These controls act only on a live phone owner and never open or reclaim a run.
+struct IOSCancelPhoneActionIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "取消操作"
+    static let supportedModes: IntentModes = .background
+    @Parameter(title: "运行 ID") var runId: String
+    @Parameter(title: "操作 ID") var actionId: String
+
+    init() { runId = ""; actionId = "" }
+    init(runId: String, actionId: String) { self.runId = runId; self.actionId = actionId }
+
+    func perform() async throws -> some IntentResult {
+        #if !ACTIVITY_WIDGET_EXTENSION
+        try await MainActor.run {
+            try IOSPhoneControlController.shared.cancelPendingAction(runID: runId, id: actionId)
+        }
+        #else
+        if ProcessInfo.processInfo.processIdentifier >= 0 { throw AgentActivityControlIntentError.unavailable }
+        #endif
+        return .result()
+    }
+}
+
 struct IOSRequestPhoneHumanTakeoverIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "我来操作"
     static let description = IntentDescription("暂停当前手机任务的自动操作。")

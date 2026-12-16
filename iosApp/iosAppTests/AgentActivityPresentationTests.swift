@@ -4,6 +4,16 @@ import AppIntents
 @testable import iosApp
 
 final class AgentActivityPresentationTests: XCTestCase {
+    func testCountdownCopyUsesSelectedLanguage() {
+        for lang in ["en", "zh-Hans", "zh-Hant", "ja", "ko", "ru"] {
+            for key in ["agent.activity.phone.countdown", "agent.activity.control.cancelAction"] {
+                XCTAssertNotEqual(AgentActivityCopy.text(key, languageCode: lang), key)
+            }
+        }
+        XCTAssertEqual(AgentActivityCopy.text("agent.activity.control.cancelAction", languageCode: "zh-Hans"), "取消操作")
+        XCTAssertEqual(AgentActivityCopy.text("agent.activity.phone.countdown", languageCode: "en"), "Starting")
+    }
+
     func testPhonePresentationDecodesLegacyStateAndRoundTripsFiniteStages() throws {
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
@@ -135,10 +145,15 @@ final class AgentActivityPresentationTests: XCTestCase {
 
     @MainActor
     func testPhoneHandoffIntentsStayInBackgroundAndRejectMissingRunWithoutClaiming() async {
+        XCTAssertEqual(IOSCancelPhoneActionIntent.supportedModes, .background)
         XCTAssertEqual(IOSRequestPhoneHumanTakeoverIntent.supportedModes, .background)
         XCTAssertEqual(IOSResumePhoneAutomationIntent.supportedModes, .background)
         let originalOwner = IOSPhoneControlController.shared.ownerRunID
         let staleRunID = "missing-\(UUID().uuidString)"
+        do {
+            _ = try await IOSCancelPhoneActionIntent(runId: staleRunID, actionId: "old").perform()
+            XCTFail("A stale cancel must not affect another action")
+        } catch { }
         do {
             _ = try await IOSRequestPhoneHumanTakeoverIntent(runId: staleRunID).perform()
             XCTFail("A missing or old run must not take over the current phone owner")

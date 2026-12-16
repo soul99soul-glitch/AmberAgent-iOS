@@ -348,14 +348,37 @@ final class AgentLiveActivityController {
     }
 
     /// 执行器只更新这轮已有的卡片；迟到的回执不能新建活动或覆盖已提交的终态。
-    func updatePhoneControl(runID: String, phase: AgentPhoneControlActivityPhase) async {
-        if let pending = pendingStarts[runID] {
-            guard pending.revocation == nil, pending.presentation.phase == .running else { return }
-        } else {
-            guard let owned = activitiesByRunId[runID],
-                  owned.runId == runID,
-                  owned.lastPresentation.phase == .running else { return }
+    private var phoneCountdowns: [String: AgentActivityPresentation.PhoneCountdown] = [:]
+
+    func showPhoneCountdown(runID: String, id: String) async {
+        guard runningPhonePresentation(runID) != nil else { return }
+        phoneCountdowns[runID] = .init(id: id, deadline: Date().addingTimeInterval(3))
+        await update(runId: runID, presentation: .phoneControl(.verifying), force: true)
+    }
+
+    func clearPhoneCountdown(runID: String, id: String) {
+        guard phoneCountdowns[runID]?.id == id else { return }
+        phoneCountdowns[runID] = nil
+        // A receipt, takeover, or newer countdown can land before this refresh.
+        Task { @MainActor [weak self] in
+            guard let self, self.phoneCountdowns[runID] == nil,
+                  self.runningPhonePresentation(runID)?.phoneCountdown?.id == id else { return }
+            await self.updatePhoneControl(runID: runID, phase: .verifying)
         }
+    }
+
+    private func runningPhonePresentation(_ runID: String) -> AgentActivityPresentation? {
+        if let pending = pendingStarts[runID] {
+            guard pending.revocation == nil, pending.presentation.phase == .running else { return nil }
+            return pending.presentation
+        }
+        guard let owned = activitiesByRunId[runID], owned.runId == runID,
+              !endingActivityIDs.contains(owned.card.id), owned.lastPresentation.phase == .running else { return nil }
+        return owned.lastPresentation
+    }
+
+    func updatePhoneControl(runID: String, phase: AgentPhoneControlActivityPhase) async {
+        guard runningPhonePresentation(runID) != nil else { return }
         await update(runId: runID, presentation: .phoneControl(phase), force: true)
     }
 
@@ -427,7 +450,15 @@ final class AgentLiveActivityController {
         case .pausing?: phase = .pausing
         case .paused?: phase = .paused
         case .resuming?: phase = .resuming
-        case .automated?, nil: return incoming
+        case .automated?, nil:
+            guard let countdown = phoneCountdowns[runId] else {
+                var progress = incoming
+                progress.phoneCountdown = nil
+                return progress
+            }
+            var waiting = AgentActivityPresentation.phoneControl(.verifying)
+            waiting.phoneCountdown = countdown
+            return waiting
         }
         return .phoneControl(phase)
     }
@@ -518,6 +549,7 @@ final class AgentLiveActivityController {
         presentation: AgentActivityPresentation,
         dismissalDelay: TimeInterval? = nil
     ) async {
+        phoneCountdowns[runId] = nil
         // 请求在途：系统请求可能仍未返回，这里不阻塞等待，只记录撤销终态；
         // `resolvePendingStart` 落地后会立即用这份终态结束刚创建/复用的卡片。
         if let pending = pendingStarts[runId] {

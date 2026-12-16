@@ -111,6 +111,8 @@ public actor PhoneRunnerClient {
     /// The run owner separately stops the on-device launcher to release its test session.
     public func stop() {
         stopped = true
+        islandTask?.cancel()
+        islandPending = false
         shouldCollapseIsland = nil
         snapshot = nil
         justLaunchedBundleID = nil
@@ -119,16 +121,49 @@ public actor PhoneRunnerClient {
 
     /// The run owner opts in at startup. Check its live state after settling, before either
     /// capture lane starts, so the screenshot and tree describe the same screen.
-    public func prepareIslandCollapse(when eligible: @escaping @MainActor @Sendable (String) -> Bool) {
+    public func prepareIslandCollapse(log: @escaping @Sendable (String) -> Void = { _ in },
+                                      when eligible: @escaping @MainActor @Sendable (String) -> Bool) {
+        islandLog = log
         shouldCollapseIsland = eligible
+    }
+
+    private var islandLog: @Sendable (String) -> Void = { _ in }
+    private var islandPending = false
+    private var islandTask: Task<Void, Never>?
+
+    public func requestIslandCollapse() {
+        guard islandTask == nil, shouldCollapseIsland != nil, !outcomeUnknown else { return }
+        if operationInFlight { islandPending = true; return }
+        islandTask = Task {
+            defer { islandTask = nil }
+            do {
+                try checkCanContinue()
+                let app = try await activeApp()
+                try checkScope(app)
+                try await collapseIslandIfNeeded(over: app)
+            } catch { islandLog("probe_unavailable error=\(Self.problem(error).kind.rawValue)") }
+        }
     }
 
     private func collapseIslandIfNeeded(over app: ActiveApp) async throws {
         guard let shouldCollapseIsland, !outcomeUnknown, await shouldCollapseIsland(app.bundleID) else { return }
         try checkCanContinue()
-        // The banner may appear late or expand again. Let the runner throttle actual swipes.
-        _ = try? await http.request(method: "POST", path: "/amber/collapse-island",
-                                    body: .object(["pid": .number(Double(app.pid))]), timeoutInterval: 2)
+        islandPending = false
+        let start = ProcessInfo.processInfo.systemUptime
+        func elapsed() -> Int { Int((ProcessInfo.processInfo.systemUptime - start) * 1000) }
+        do {
+            let result = try await http.request(method: "POST", path: "/amber/collapse-island",
+                body: .object(["pid": .number(Double(app.pid))]), timeoutInterval: 2)
+            let reasons = ["collapsed", "not_present", "not_owned", "unsafe_target", "probe_unavailable",
+                           "snapshot_failed", "throttled", "gesture_failed", "still_expanded"]
+            let reason = result.header("X-IPU-Island-Reason").flatMap { reasons.contains($0) ? $0 : nil }
+                ?? (result.value == .bool(true) ? "collapsed" : "legacy_false")
+            let ms = Double(result.header("X-IPU-Island-Ms") ?? "") ?? -1
+            islandLog("http=\(result.response.statusCode) ms=\(elapsed()) axMs=\(ms) result=\(reason)")
+        } catch {
+            let error = Self.problem(error)
+            islandLog("http=\(error.statusCode ?? 0) ms=\(elapsed()) error=\(error.kind.rawValue)")
+        }
         try checkCanContinue()
     }
 
@@ -166,7 +201,7 @@ public actor PhoneRunnerClient {
 
     /// Reads the device's lock state without attempting to wake or unlock it.
     public func screenLockState() async throws -> Bool {
-        try beginOperation(.observe)
+        try await beginOperation(.observe)
         defer { finishOperation() }
         return try await readScreenLockState()
     }
@@ -191,7 +226,7 @@ public actor PhoneRunnerClient {
     /// Waits for the current screen to settle on the device. The previous observation is consumed;
     /// call observe() afterwards before using any element reference or trusting the new screen.
     public func waitForStability() async throws -> PhoneScreenStability {
-        try beginOperation(.observe)
+        try await beginOperation(.observe)
         defer { finishOperation() }
         snapshot = nil
 
@@ -215,7 +250,7 @@ public actor PhoneRunnerClient {
 
     public func observe(maxNodes: Int = 500, includeScreenSize: Bool = false,
                         settleBudgetMs: Int? = nil) async throws -> PhoneObservation {
-        try beginOperation(.observe)
+        try await beginOperation(.observe)
         defer { finishOperation() }
         if let settleBudgetMs, !(50...15_000).contains(settleBudgetMs) {
             snapshot = nil
@@ -305,7 +340,7 @@ public actor PhoneRunnerClient {
         maxNodes: Int = 500,
         settleBudgetMs: Int? = nil
     ) async throws -> (observation: PhoneObservation, screenshot: PhoneScreenshot) {
-        try beginOperation(.observe)
+        try await beginOperation(.observe)
         defer { finishOperation() }
         snapshot = nil
         lastSettledChangedObservation = nil
@@ -462,7 +497,7 @@ public actor PhoneRunnerClient {
     /// Standalone, read-only compatibility API. Use screenshotObservation() for visual actions.
     /// Screenshots are never requested by observe() or act().
     public func screenshot() async throws -> Data {
-        try beginOperation(.screenshot)
+        try await beginOperation(.screenshot)
         defer { finishOperation() }
         var observed = snapshot
         snapshot = nil
@@ -482,7 +517,7 @@ public actor PhoneRunnerClient {
     /// Attaches a screenshot and its full-screen geometry to the latest tree observation.
     /// Taking another screenshot invalidates the old evidence, including when capture fails.
     public func screenshotObservation() async throws -> PhoneScreenshot {
-        try beginOperation(.screenshot)
+        try await beginOperation(.screenshot)
         defer { finishOperation() }
         let observed = snapshot
         snapshot = nil
@@ -520,9 +555,11 @@ public actor PhoneRunnerClient {
     /// An optional page anchor must still uniquely match before an element action is sent.
     public func act(_ action: PhoneAction, pageAnchorRef: String? = nil,
                     pageAnchorRegion: PhoneElementRect? = nil,
-                    requireUnchangedObservation: Bool = false) async -> PhoneActionResult {
+                    requireUnchangedObservation: Bool = false,
+                    approvedObservationID: String? = nil,
+                    permit: (@MainActor @Sendable () -> Bool)? = nil) async -> PhoneActionResult {
         do {
-            try beginOperation(.action)
+            try await beginOperation(.action)
         } catch {
             return .unsent(Self.problem(error))
         }
@@ -734,6 +771,17 @@ public actor PhoneRunnerClient {
                 }
             }
             try checkCanContinue()
+            if let approvedObservationID {
+                guard let observed, observed.id == approvedObservationID else {
+                    throw PhoneControlProblem(.staleObservation, "Approved screen has expired.")
+                }
+                try await verifyUnchangedObservation(observed, includingGeometry: true)
+                try checkSameApp(observed.app, try await activeApp())
+            }
+            if let permit, !(await permit()) {
+                throw PhoneControlProblem(.stopped, "自动操作已暂停或停止，请重新观察。")
+            }
+            try checkCanContinue()
             dispatched = true
             let response = try await request(stage: .action, method: "POST", path: path, body: .object(body))
             if case .longPressPoint = resolvedAction, response.header("X-IPU-Gesture") == "xcui-coordinate" {
@@ -756,7 +804,7 @@ public actor PhoneRunnerClient {
         }
     }
 
-    private func verifyUnchangedObservation(_ observed: Snapshot?) async throws {
+    private func verifyUnchangedObservation(_ observed: Snapshot?, includingGeometry: Bool = false) async throws {
         guard let observed else {
             throw PhoneControlProblem(.staleObservation, "Observe the foreground application before checking the screen state.")
         }
@@ -774,7 +822,7 @@ public actor PhoneRunnerClient {
             throw PhoneControlProblem(.staleObservation, "The screen provenance changed before the action. Observe again.")
         }
         let tree = try SourceNode(response.value)
-        guard observed.tree.semanticallyEquals(tree) else {
+        guard observed.tree.semanticallyEquals(tree, includingGeometry: includingGeometry) else {
             throw PhoneControlProblem(.staleObservation, "The screen changed before the action. Observe again.")
         }
     }
@@ -839,7 +887,8 @@ public actor PhoneRunnerClient {
         return size
     }
 
-    private func beginOperation(_ operation: PhoneOperationDiagnostics.Operation) throws {
+    private func beginOperation(_ operation: PhoneOperationDiagnostics.Operation) async throws {
+        while let islandTask { await islandTask.value }
         // A refused start must not expose the previous operation's timings as its own.
         if !operationInFlight { latestOperationDiagnostics = nil }
         try checkCanContinue()
@@ -854,6 +903,10 @@ public actor PhoneRunnerClient {
         latestOperationDiagnostics = currentDiagnostics()
         measurement = nil
         operationInFlight = false
+        if islandPending {
+            islandPending = false
+            requestIslandCollapse()
+        }
     }
 
     private func currentDiagnostics() -> PhoneOperationDiagnostics? {
@@ -1137,13 +1190,14 @@ private struct SourceNode: Sendable {
         return terms.joined(separator: " AND ")
     }
 
-    func semanticallyEquals(_ other: SourceNode) -> Bool {
+    func semanticallyEquals(_ other: SourceNode, includingGeometry: Bool = false) -> Bool {
+        if includingGeometry && (rect != other.rect || covered != other.covered) { return false }
         let leftValue = isSecure ? nil : value
         let rightValue = other.isSecure ? nil : other.value
         return type == other.type && identifier == other.identifier && label == other.label
             && leftValue == rightValue && enabled == other.enabled
             && children.count == other.children.count
-            && zip(children, other.children).allSatisfy { $0.semanticallyEquals($1) }
+            && zip(children, other.children).allSatisfy { $0.semanticallyEquals($1, includingGeometry: includingGeometry) }
     }
 
     private static func literal(_ value: String) -> String {

@@ -579,6 +579,9 @@ final class IOSPhoneControlController {
     func requestHumanTakeover(runID: String) throws {
         var context = try handoffOwner(runID: runID)
         guard context.handoffState != .pausing, context.handoffState != .paused else { return }
+        context.approval = nil
+        context.countdownWait?.cancel()
+        context.countdown = nil
         context.takeoverGeneration += 1
         context.needsFreshObservation = true
         context.handoffState = context.activeTool == nil ? .paused : .pausing
@@ -640,6 +643,107 @@ final class IOSPhoneControlController {
         if paused { context.handoffState = .paused }
         owner = context
         if paused { onHandoffChange(lease.runID, .paused) }
+    }
+
+    func cancelPhoneRun(runID: String) {
+        guard owner?.runID == runID else { return }
+        endCurrentTask()
+    }
+
+    func dispatchLease(runID: String) -> IOSPhoneControlToolLease? {
+        guard canDispatchAction(runID: runID), let lease = owner?.activeTool,
+              owner?.takeoverGeneration == lease.takeoverGeneration else { return nil }
+        return lease
+    }
+
+    func clearApproval(runID: String, id: String) {
+        guard owner?.runID == runID, owner?.approval?.id == id else { return }
+        owner?.approval = nil
+    }
+
+    func wasCommitCancelled(runID: String, target: String) -> Bool {
+        owner?.runID == runID && owner?.cancelledCommit == target
+    }
+
+    func reserveApproval(runID: String, action: PhoneAction, observationID: String, target: String) -> String? {
+        guard canDispatchAction(runID: runID), owner?.activeTool == nil, owner?.cancelledCommit != target else { return nil }
+        let id = UUID().uuidString
+        owner?.approval = (id, action, observationID, target)
+        return id
+    }
+
+    func beginCountdown(_ lease: IOSPhoneControlToolLease, approvalID: String,
+                        action: PhoneAction, observationID: String) -> Bool {
+        guard dispatchLease(runID: lease.runID) == lease, let approval = owner?.approval,
+              approval.id == approvalID, approval.action == action, approval.observationID == observationID else { return false }
+        owner?.approval = nil
+        owner?.countdown = approvalID
+        owner?.countdownTarget = approval.target
+        return true
+    }
+
+    func permits(_ lease: IOSPhoneControlToolLease, actionID: String?) -> Bool {
+        dispatchLease(runID: lease.runID) == lease && owner?.countdown == actionID
+    }
+
+    func waitForCountdown(_ lease: IOSPhoneControlToolLease, id: String, until deadline: ContinuousClock.Instant) async throws {
+        guard permits(lease, actionID: id) else { throw CancellationError() }
+        let wait = Task { try await Task.sleep(until: deadline, clock: .continuous) }
+        owner?.countdownWait = wait
+        defer { if owner?.sessionID == lease.sessionID { owner?.countdownWait = nil } }
+        try await withTaskCancellationHandler { try await wait.value } onCancel: { wait.cancel() }
+    }
+
+    func cancelPendingAction(runID: String, id: String) throws {
+        guard owner?.runID == runID, owner?.countdown == id,
+              let target = owner?.countdownTarget else { throw IOSPhoneControlError.unauthorized }
+        try requestHumanTakeover(runID: runID)
+        owner?.cancelledCommit = target
+    }
+
+    func clearCountdown(runID: String, id: String) {
+        if owner?.runID == runID && owner?.countdown == id { owner?.countdown = nil }
+    }
+
+    struct IslandCycle {
+        private var scheduledSession: UUID?
+
+        mutating func schedule(session: UUID, eligible: Bool) -> Bool {
+            guard eligible, scheduledSession != session else { return false }
+            scheduledSession = session
+            return true
+        }
+    }
+
+    @ObservationIgnored private var islandCycle = IslandCycle()
+
+    func resetIslandCycle() { islandCycle = IslandCycle() }
+
+    static func ownsLease(_ lease: String, runID: String, map: [String: String]) -> Bool {
+        lease == runID || (lease.hasPrefix("chat-bg-") && map[String(lease.dropFirst(8))] == runID)
+    }
+
+    private func islandEligible(_ runID: String, session: UUID, bundle: String? = nil) -> Bool {
+        guard owner?.sessionID == session, owner?.countdown == nil, UIApplication.shared.applicationState == .background,
+              canDispatchAction(runID: runID) else { return false }
+        if let bundle, bundle == hostBundleID || owner?.scope.contains(bundle) != true { return false }
+        let keepAlive = BackgroundGenerationKeepAlive.shared
+        if keepAlive.executionAssertion(for: runID) == .adopted { return true }
+        let coordinator = IOSChatBackgroundGenerationCoordinator.shared
+        return coordinator.taskMap().contains { request, run in
+            run == runID && keepAlive.executionAssertion(for: coordinator.chatBackgroundAudioLeaseId(for: request)) == .adopted
+        }
+    }
+
+    func requestIslandCollapseIfEligible(runID: String, trigger: String) {
+        guard let session = owner?.sessionID, runnerClient != nil else { return }
+        let eligible = islandEligible(runID, session: session)
+        guard islandCycle.schedule(session: session, eligible: eligible) else { return }
+        Task { [weak self] in
+            guard let self, self.islandEligible(runID, session: session) else { return }
+            IOSBackgroundLifecycleLog.record("islandCheck", detail: trigger)
+            await self.runnerClient?.requestIslandCollapse()
+        }
     }
 
     func canDispatchAction(runID: String) -> Bool {
@@ -844,10 +948,10 @@ final class IOSPhoneControlController {
                 _ = try activeOwner(runID: runID, sessionID: context.sessionID)
                 let client = try await session.runner(runID: context.sessionID)
                 if readinessRunID != runID {
-                    await client.prepareIslandCollapse { [weak self, sessionID = context.sessionID] foregroundBundle in
-                        guard let self, self.owner?.sessionID == sessionID, foregroundBundle != self.hostBundleID,
-                              self.canDispatchAction(runID: runID) else { return false }
-                        return BackgroundGenerationKeepAlive.shared.executionAssertion(for: runID) == .adopted
+                    await client.prepareIslandCollapse(log: { detail in
+                        Task { @MainActor in IOSBackgroundLifecycleLog.record("islandResult", detail: detail) }
+                    }) { [weak self, sessionID = context.sessionID] foregroundBundle in
+                        self?.islandEligible(runID, session: sessionID, bundle: foregroundBundle) == true
                     }
                 }
                 return StartedSession(status: status, client: client)
@@ -865,6 +969,7 @@ final class IOSPhoneControlController {
             runnerClient = started.client
             runnerStatus = started.status
             phase = .ready
+            requestIslandCollapseIfEligible(runID: runID, trigger: "ready")
             statusMessage = "本次启动已连接，实际可用性以新的界面观察为准；截图由任务单独请求"
             return started.status
         } catch {
@@ -1142,7 +1247,11 @@ final class IOSPhoneControlController {
             try await client.allowApplication(hostBundleID)
             try Task.checkCancellation()
             try validateReturnOwner(context, lease: lease, duringCleanup: duringCleanup, returning: true)
-            switch await client.act(.launch(bundleID: hostBundleID)) {
+            let permit: @MainActor @Sendable () -> Bool = { [weak self] in
+                guard let self else { return false }
+                return (try? self.validateReturnOwner(context, lease: lease, duringCleanup: duringCleanup, returning: true)) != nil
+            }
+            switch await client.act(.launch(bundleID: hostBundleID), permit: permit) {
             case .unsent(let problem):
                 return returnReceipt(outcome: outcome, message: "未发送返回 Amber 的操作：\(problem.localizedDescription)")
             case .unknown(let problem):
@@ -1171,6 +1280,7 @@ final class IOSPhoneControlController {
         let returnClient = returnToAmber && IOSPhoneControlReturnPreference.enabled(defaults)
             && !owner.preserveLockedScreen && phase == .ready && (try? validateReturnOwner(owner, lease: nil, duringCleanup: false)) != nil
             ? runnerClient : nil
+        owner.countdownWait?.cancel()
         owner.active = false
         let resumeWaiter = owner.resumeWaiter
         owner.resumeWaiter = nil
@@ -1274,6 +1384,11 @@ final class IOSPhoneControlController {
         var handoffFailure: String?
         var takeoverGeneration = 0
         var needsFreshObservation = false
+        var approval: (id: String, action: PhoneAction, observationID: String, target: String)?
+        var countdownTarget: String?
+        var countdown: String?
+        var countdownWait: Task<Void, Error>?
+        var cancelledCommit: String?
         var activeTool: IOSPhoneControlToolLease?
         var resumeWaiter: ResumeWaiter?
         var outcomeUnknown = false

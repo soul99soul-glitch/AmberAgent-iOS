@@ -104,6 +104,20 @@ final class RunnerBehaviorTests: XCTestCase {
       node("XCUIElementTypeButton", "取消", x: 178, y: 35, width: 46, height: 46),
     ])])
     XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: coveredCenter, title: "Amber", screen: screen))
+    let fallback = try XCTUnwrap(ExpandedIsland.collapseSwipe(springBoard: coveredCenter, title: "Amber", screen: screen, allowFallback: true))
+    XCTAssertFalse(CGRect(x: 178, y: 35, width: 46, height: 46).contains(fallback.from))
+    XCTAssertFalse(ExpandedIsland.summary(coveredCenter).contains("取消"))
+    XCTAssertNotNil(ExpandedIsland.ownedPill(springBoard: coveredCenter, title: "Amber", screen: screen))
+    XCTAssertNil(ExpandedIsland.ownedPill(springBoard: compact, title: "Amber", screen: screen))
+    let blocked = springBoard([node("XCUIElementTypeOther", "Amber", x: 12, y: 12, width: 378, height: 91, [
+      node("XCUIElementTypeButton", "secret", x: 12, y: 12, width: 378, height: 91)
+    ])])
+    XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: blocked, title: "Amber", screen: screen, allowFallback: true))
+    for reason in ["still_expanded", "not_owned", "unsafe_target", "probe_unavailable", "snapshot_failed", "gesture_failed", "throttled"] {
+      XCTAssertFalse(ExpandedIsland.allowsTap(after: reason))
+    }
+    XCTAssertTrue(ExpandedIsland.allowsTap(after: "collapsed"))
+    XCTAssertTrue(ExpandedIsland.allowsTap(after: "not_present"))
     let offscreen = springBoard([node("XCUIElementTypeOther", "Amber", x: 12, y: -45, width: 378, height: 91)])
     XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: offscreen, title: "Amber", screen: screen))
   }

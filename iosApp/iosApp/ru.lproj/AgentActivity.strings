@@ -158,5 +158,7 @@
 "agent.activity.phone.compact.paused" = "Ваш ход";
 "agent.activity.phone.resuming" = "Читаем экран для продолжения";
 "agent.activity.phone.compact.resuming" = "Дальше";
+"agent.activity.phone.countdown" = "Старт";
+"agent.activity.control.cancelAction" = "Отменить";
 "agent.activity.control.humanTakeover" = "Я управляю";
 "agent.activity.control.resumeAutomation" = "Продолжить";

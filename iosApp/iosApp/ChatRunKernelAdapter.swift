@@ -831,6 +831,7 @@ final class ChatRunKernelAdapter {
                     executors[name] = IOSPhoneControlToolExecutor(
                         runID: request.runId,
                         controller: controller,
+                        approvalBox: promptBox,
                         ensureClaimedOnFirstUse: ensureClaimed
                     )
                 } else if let underlying = executors[name] {

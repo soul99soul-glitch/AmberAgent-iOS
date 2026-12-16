@@ -5,6 +5,55 @@ import XCTest
 @testable import iosApp
 
 final class IOSPhoneControlControllerTests: XCTestCase {
+    @MainActor
+    func testIslandTriggersCoalesceOnlyOnceEligible() {
+        for last in 0...2 {
+            let session = UUID()
+            var cycle = IOSPhoneControlController.IslandCycle()
+            for event in 0...2 {
+                XCTAssertEqual(cycle.schedule(session: session, eligible: event >= last), event == last)
+            }
+            XCTAssertTrue(cycle.schedule(session: UUID(), eligible: true))
+        }
+    }
+
+    @MainActor
+    func testIslandLeaseAndCommitCancellation() async throws {
+        let map = ["request": "run"]
+        XCTAssertTrue(IOSPhoneControlController.ownsLease("chat-bg-request", runID: "run", map: map))
+        XCTAssertFalse(IOSPhoneControlController.ownsLease("chat-bg-request", runID: "other", map: map))
+        XCTAssertTrue(IOSPhoneControlController.ownsLease("run", runID: "run", map: [:]))
+        let http = ReadinessHTTPFixture(bundleID: try XCTUnwrap(Bundle.main.bundleIdentifier))
+        defer { http.unregister() }
+        let fixture = try HandoffControllerFixture(pairing: pairingData(), session: ReadinessSessionStub(fixture: http))
+        defer { fixture.clear() }
+        let controller = fixture.controller
+        XCTAssertTrue(controller.claim(runID: "run", onStop: {}))
+        try await controller.start(runID: "run")
+        let action = PhoneAction.type(ref: "text", text: "hello\u{E007}")
+        XCTAssertEqual(IOSPhoneActionRisk.assess(action, on: nil), .confirm("输入并发送"))
+        let id = try XCTUnwrap(controller.reserveApproval(runID: "run", action: action, observationID: "one", target: "send"))
+        let tool = try controller.beginPhoneTool(runID: "run")
+        XCTAssertFalse(controller.beginCountdown(tool, approvalID: id, action: action, observationID: "two"))
+        XCTAssertTrue(controller.beginCountdown(tool, approvalID: id, action: action, observationID: "one"))
+        XCTAssertFalse(controller.permits(tool, actionID: nil))
+        XCTAssertThrowsError(try controller.cancelPendingAction(runID: "run", id: "old"))
+        XCTAssertTrue(controller.permits(tool, actionID: id))
+        let wait = Task { try await controller.waitForCountdown(tool, id: id, until: .now + .seconds(3)) }
+        await Task.yield()
+        try controller.cancelPendingAction(runID: "run", id: id)
+        do { try await wait.value; XCTFail("Cancellation must interrupt the countdown") }
+        catch is CancellationError {}
+        XCTAssertFalse(controller.permits(tool, actionID: id))
+        controller.endPhoneTool(tool)
+        try controller.resumeAutomation(runID: "run")
+        let generation = try await controller.waitForAutomationResume(tool)
+        XCTAssertTrue(try controller.consumeFreshObservation(tool, generation: generation))
+        XCTAssertNil(controller.reserveApproval(runID: "run", action: action, observationID: "new", target: "send"))
+        XCTAssertNotNil(controller.reserveApproval(runID: "run", action: action, observationID: "new", target: "different"))
+        await controller.stop(runID: "run")
+    }
+
     func testLaunchDiagnosticDecodesTransportStageAndOlderStatus() throws {
         let data = Data(#"{"phase":"failed","code":"pairing_handshake_failed","message":"握手失败","native_error_code":1,"native_error_subcode":0,"native_io_kind":"UnexpectedEof","native_transport_stage":"read_magic","pair_verify_error":{"native_error_code":1,"native_error_subcode":0,"native_transport_stage":"read_body"}}"#.utf8)
         let status = try JSONDecoder().decode(PhoneControlLaunchStatus.self, from: data)

@@ -439,10 +439,14 @@ enum ViewService {
 enum ExpandedIsland {
   static let defaultTitle = "Amber"
 
-  /// The collapsing swipe, or nil when SpringBoard shows no expanded island titled `title`.
+  static func allowsTap(after reason: String) -> Bool {
+    reason == "not_present" || reason == "collapsed"
+  }
+
+  /// The owned pill, or nil when SpringBoard shows no expanded island titled `title`.
   /// The title node must sit inside a full-width pill hugging the top of the screen: the compact
   /// island, a notification banner and home-screen icons (or their labels) never qualify.
-  static func collapseSwipe(springBoard: UINode, title: String, screen: CGSize, over point: CGPoint? = nil) -> (from: CGPoint, to: CGPoint)? {
+  static func ownedPill(springBoard: UINode, title: String, screen: CGSize, over point: CGPoint? = nil) -> UINode? {
     guard screen.width > 0, screen.height > screen.width, !title.isEmpty else { return nil }
     let band = min(160, screen.height * 0.2)
     for node in springBoard.descendants() {
@@ -462,13 +466,33 @@ enum ExpandedIsland {
       let contents = pill.descendants()
       guard exactTitle || pill.type == "XCUIElementTypeButton"
         || contents.contains(where: { $0.type == "XCUIElementTypeButton" }) else { continue }
-      let start = CGPoint(x: pill.rect.midX, y: pill.rect.midY)
-      guard !contents.contains(where: {
-        ($0.type == "XCUIElementTypeButton" || $0.type == "XCUIElementTypeIcon") && $0.rect.contains(start)
-      }) else { return nil }
-      return (start, CGPoint(x: start.x, y: 4))
+      return pill
     }
     return nil
+  }
+
+  static func collapseSwipe(springBoard: UINode, title: String, screen: CGSize,
+                            over point: CGPoint? = nil, allowFallback: Bool = false) -> (from: CGPoint, to: CGPoint)? {
+    guard let pill = ownedPill(springBoard: springBoard, title: title, screen: screen, over: point) else { return nil }
+    let controls = pill.descendants().filter {
+      $0.type == "XCUIElementTypeButton" || $0.type == "XCUIElementTypeIcon"
+    }
+    for fraction: CGFloat in allowFallback ? [0.5, 0.3, 0.7, 0.2, 0.8] : [0.5] {
+      let start = CGPoint(x: pill.rect.minX + fraction * pill.rect.width, y: pill.rect.midY)
+      if !controls.contains(where: { $0.rect.insetBy(dx: -6, dy: -6).contains(start) }) {
+        return (start, CGPoint(x: start.x, y: 4))
+      }
+    }
+    return nil
+  }
+
+  static func summary(_ root: UINode) -> String {
+    root.descendants().filter { $0.rect.minY >= 0 && $0.rect.maxY <= 160 }.prefix(24).map {
+      let rect = $0.rect
+      let kind = RunnerElementTypes.indexByName[$0.type] == nil ? "other" : $0.type
+      let match = $0.identifier == defaultTitle || $0.label == defaultTitle
+      return "\(kind):\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height)),\(match ? 1 : 0),\($0.type == "XCUIElementTypeButton" ? 1 : 0)"
+    }.joined(separator: "|")
   }
 
   private static func isExpandedPill(_ rect: CGRect, screen: CGSize, band: CGFloat) -> Bool {

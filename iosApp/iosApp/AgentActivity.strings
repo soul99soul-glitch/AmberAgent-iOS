@@ -158,5 +158,7 @@
 "agent.activity.phone.compact.paused" = "Your turn";
 "agent.activity.phone.resuming" = "Reading the screen to continue";
 "agent.activity.phone.compact.resuming" = "Resuming";
+"agent.activity.phone.countdown" = "Starting";
+"agent.activity.control.cancelAction" = "Cancel action";
 "agent.activity.control.humanTakeover" = "I’ll take over";
 "agent.activity.control.resumeAutomation" = "Continue";

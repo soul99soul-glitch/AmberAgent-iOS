@@ -281,6 +281,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
             }
         } else if serverName == "iPhone" {
             switch toolName {
+            case "phone_act": "确认手机操作"
             case "phone_add_app": "确认扩展可控应用"
             case IOSShortcutRunnerToolCatalog.toolName: "确认运行快捷指令"
             case let name where name.hasPrefix("calendar_"): "确认日历操作"
@@ -334,7 +335,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
     /// 与 `IOSSSHProfileToolCatalog.highRiskToolNames` 及破坏性 Apple 动作同源，
     /// 但用纯字符串集合表达，避免审批模型反向依赖工具目录类型。
     var isHighRiskLocalMutation: Bool {
-        toolName == "phone_add_app"
+        toolName == "phone_add_app" || toolName == "phone_act"
             || toolName == IOSShortcutRunnerToolCatalog.toolName
             || (!isAppleCapability && IOSSecretArgumentRedaction.carriesCredential(toolName))
     }

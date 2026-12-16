@@ -924,7 +924,8 @@ extension ChatToolRuntime {
                         executionPolicy: executionPolicy
                     )
                 } else {
-                    executors[name] = IOSPhoneControlToolExecutor(runID: runId, controller: resolvedController)
+                    executors[name] = IOSPhoneControlToolExecutor(runID: runId, controller: resolvedController,
+                                                                  approvalBox: approvalPromptBox)
                 }
                 continue
             }

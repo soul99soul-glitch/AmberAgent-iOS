@@ -123,6 +123,52 @@ final class AgentLiveActivityControllerPendingStartTests: XCTestCase {
         }
     }
 
+    func testCountdownClearRefreshesOnlyMatchingRunningCard() async {
+        let gate = PendingGate()
+        let recorder = CardRecorder()
+        let controller = makeController(gate: gate, recorder: recorder)
+        controller.start(runId: "run", conversationId: "conv", presentation: .waitingForUser())
+        await gate.waitUntilEntered()
+        await controller.showPhoneCountdown(runID: "run", id: "waiting")
+        await gate.release()
+        await waitUntil { !recorder.deliveredPresentations.isEmpty }
+        XCTAssertEqual(recorder.deliveredPresentations.last?.phase, .waitingForUser)
+        await controller.showPhoneCountdown(runID: "run", id: "still-waiting")
+        await controller.update(runId: "run", presentation: .phoneControl(.typing), force: true)
+        XCTAssertNil(recorder.deliveredPresentations.last?.phoneCountdown)
+        await controller.showPhoneCountdown(runID: "run", id: "new")
+        controller.clearPhoneCountdown(runID: "run", id: "old")
+        await controller.updatePhoneControl(runID: "run", phase: .observing)
+        XCTAssertEqual(recorder.deliveredPresentations.last?.phoneCountdown?.id, "new")
+        controller.clearPhoneCountdown(runID: "run", id: "new")
+        await waitUntil { recorder.deliveredPresentations.last?.phoneCountdown == nil }
+        XCTAssertNil(recorder.deliveredPresentations.last?.phoneCountdown)
+        XCTAssertEqual(recorder.deliveredPresentations.last?.phase, .running)
+        await controller.end(runId: "run", presentation: .cancelled())
+    }
+
+    func testPhoneCountdownSurvivesProgressUntilTakeover() async {
+        let gate = PendingGate()
+        let recorder = CardRecorder()
+        var state = IOSPhoneControlHandoffState.automated
+        let controller = makeController(gate: gate, recorder: recorder, phoneHandoffState: { _ in state })
+        controller.start(runId: "run", conversationId: "conv", presentation: .phoneControl(.typing))
+        await gate.waitUntilEntered()
+        let start = Date()
+        await controller.showPhoneCountdown(runID: "run", id: "action")
+        await controller.update(runId: "run", presentation: .response(stage: .generating), force: true)
+        await gate.release()
+        await waitUntil { recorder.deliveredPresentations.last?.phoneCountdown != nil }
+        let timer = recorder.deliveredPresentations.last?.phoneCountdown
+        XCTAssertEqual(timer?.id, "action")
+        XCTAssertEqual(timer?.deadline.timeIntervalSince(start) ?? 0, 3, accuracy: 0.2)
+        state = .paused
+        await controller.updatePhoneControl(runID: "run", phase: .typing)
+        XCTAssertNil(recorder.deliveredPresentations.last?.phoneCountdown)
+        XCTAssertEqual(recorder.deliveredPresentations.last?.phoneControlPhase, .paused)
+        await controller.end(runId: "run", presentation: .cancelled())
+    }
+
     func testPhoneUpdatesRequireExistingOwnershipAndKeepLatestPendingStage() async {
         let gate = PendingGate()
         let recorder = CardRecorder()

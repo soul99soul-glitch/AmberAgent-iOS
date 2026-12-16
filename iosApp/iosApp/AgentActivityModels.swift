@@ -37,6 +37,11 @@ struct AgentActivityPresentation: Codable, Hashable, Sendable {
     var approval: AgentActivityApproval?
     /// 手机控制只展示动作类别，不携带目标应用、联系人或输入内容；旧活动可缺省此字段。
     var phoneControlPhase: AgentPhoneControlActivityPhase?
+    struct PhoneCountdown: Codable, Hashable, Sendable {
+        let id: String
+        let deadline: Date
+    }
+    var phoneCountdown: PhoneCountdown?
 
     init(
         kind: AgentActivityKind,

@@ -9,6 +9,79 @@ import XCTest
 
 @MainActor
 final class IOSPhoneAgentReviewRegressionTests: XCTestCase {
+    func testForegroundLongPressApprovalAndCancelledRetryWithoutLazyClaim() async throws {
+        let suite = "PhoneCommit.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let http = ReadinessHTTPFixture(bundleID: "com.example.shop", sourceBody:
+            #"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":393,"height":852},"children":[{"type":"XCUIElementTypeButton","label":"支付","rect":{"x":0,"y":20,"width":60,"height":44},"children":[]}]}}"#)
+        defer { http.unregister() }
+        let controller = IOSPhoneControlController(defaults: defaults,
+            credentials: MemoryPairingStore(data: try Self.makePairingData()),
+            session: ReadinessSessionStub(fixture: http), localTunnel: PhoneControlTunnelStub())
+        controller.enabled = true
+        controller.selectedBundleIDs = [http.bundleID]
+        let run = "phone-commit"
+        XCTAssertTrue(controller.claim(runID: run, onStop: {}))
+        try await controller.start(runID: run)
+        let runner = try controller.runner(runID: run)
+        let screen = try await runner.observe()
+        let ref = try XCTUnwrap(screen.nodes.last?.ref)
+        let tool = UIMessagePart.Tool(toolCallId: "long", toolName: "phone_act",
+            input: #"{"action":"long_press","ref":"\#(ref)","duration_ms":300}"#, output: [],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        let runtime = ChatToolRuntime(settingsStore: SettingsStore(userDefaults: defaults),
+            sharedSettings: IOSSharedSettingsStore(userDefaults: defaults), localToolExecutor: nil,
+            searchTransport: UnreachableSearchTransport(), mcpManager: IOSMcpManager(serverProvider: { [] }))
+        let box = ChatToolRuntime.IOSForegroundApprovalPromptBox()
+        let provider = IOSChatForegroundFixtures.makeProviderSetting()
+        let params = IOSChatForegroundFixtures.makeParams(toolNames: [], tools: IOSPhoneControlToolCatalog.declarations)
+        let executors = runtime.foregroundToolExecutors(providerSetting: provider, params: params,
+            runId: run, startedAt: 1, inputDigest: "commit", conversationId: nil,
+            toolExposureBridge: IosToolExposureBridge(tools: IOSPhoneControlToolCatalog.declarations),
+            baseMessagesProvider: { [] }, approvalPromptBox: box, phoneControl: controller)
+        let executor = try XCTUnwrap(executors["phone_act"])
+        let action = PhoneAction.longPress(ref: ref, durationMs: 300)
+        for denied in [true, false] {
+            guard case .needsApproval = await Self.executeOffMainActor(.init(executor: executor, tool: tool)),
+                  case .mcp(let card) = box.take(tool.toolCallId) else { return XCTFail("Missing foreground card") }
+            controller.clearApproval(runID: "other", id: card.id)
+            controller.clearApproval(runID: run, id: "stale")
+            if denied {
+                let messages = [IOSChatForegroundFixtures.assistantMessage(parts: [tool])]
+                let resolver = ChatKernelApprovalResolver(runtime: runtime, ledger: IOSAgentToolEngineTests.RecordingLedger(),
+                    onRunResumed: { true }, onDurabilityFailure: { XCTFail("Approval ledger failed") })
+                let request = ChatRunRequestFactory(bindings: Self.makeBindings(messages: messages),
+                    maxToolResumeCount: 8, executionPolicy: nil, phoneAutomaticReasoning: false,
+                    phoneControl: controller, prepareUploadMessages: { $0 }, approvalDecider: { _ in nil }
+                ).make(adapterProvider: IdleProvider(), providerSetting: provider, params: params, runId: run,
+                    startedAt: 1, inputDigest: "commit", conversationId: nil, initialMessages: messages,
+                    toolExposureBridge: IosToolExposureBridge(tools: IOSPhoneControlToolCatalog.declarations),
+                    recipeCatalogSnapshot: nil, citationTracker: IOSMemoryCitationTracker(enforceCitationAllowlist: false))
+                let pending = ChatPendingToolApproval(toolCall: tool, providerSetting: provider, params: params, runId: run,
+                    startedAt: 1, inputDigest: "commit", conversationId: nil, baseMessages: messages, executionPolicy: nil)
+                guard case .resumed = await resolver.resolveApproval(prompt: .mcp(card), decision: .deny,
+                    pending: pending, candidates: .init(), request: request) else { return XCTFail("Failed to deny") }
+            }
+            let lease = try controller.beginPhoneTool(runID: run)
+            let began = controller.beginCountdown(lease, approvalID: card.id, action: action, observationID: screen.observationID)
+            XCTAssertEqual(began, !denied)
+            if began { try controller.cancelPendingAction(runID: run, id: card.id) }
+            controller.endPhoneTool(lease)
+            if began {
+                try controller.resumeAutomation(runID: run)
+                let generation = try await controller.waitForAutomationResume(lease)
+                XCTAssertTrue(try controller.consumeFreshObservation(lease, generation: generation))
+            }
+        }
+        guard case .denied(let result) = await Self.executeOffMainActor(.init(executor: executor, tool: tool))
+        else { return XCTFail("A cancelled submission cannot prompt again") }
+        XCTAssertTrue(result.contains("action_cancelled"))
+        XCTAssertNil(box.take(tool.toolCallId))
+        XCTAssertTrue(http.onlySignedGETRequests)
+        await controller.stop(runID: run)
+    }
+
     // MARK: - Item 1: phone_add_app reachable foreground approval & background gate
 
     func testPhoneAddAppForegroundRequiresApprovalAndBackgroundDeniesUnapprovedExpansion() async throws {
