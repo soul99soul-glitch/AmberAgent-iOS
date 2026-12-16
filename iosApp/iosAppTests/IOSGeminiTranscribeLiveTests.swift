@@ -841,6 +841,71 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         XCTAssertEqual(netNotices, [GeminiTranscribeWireProtocol.networkFallbackNotice])
         netService.teardown()
     }
+
+    func testServerFinalMergeWindowDefaultAndEndpointSilenceFloor() async throws {
+        XCTAssertEqual(GeminiTranscribeLiveASRService.TimingConfig().serverFinalMergeWindowSeconds, 0.55, accuracy: 0.001)
+
+        var sockets: [MockTranscribeWebSocket] = []
+        let service = makeService(timing: makeFastTiming(mergeWindowSeconds: 0.04, silenceSeconds: 0.05)) {
+            let s = MockTranscribeWebSocket()
+            sockets.append(s)
+            return s
+        }
+        var finals: [String] = []
+        service.onFinalTranscript = { finals.append($0) }
+        service.onError = { XCTFail("Unexpected error: \($0)") }
+
+        service.setEndpointSilenceFloor(0.35)
+        service.startListening(languageCode: "zh-CN")
+        try await Task.sleep(for: .milliseconds(20))
+        let socket = try XCTUnwrap(sockets.first)
+        socket.emitJSON(["setupComplete": [:]])
+
+        // 1. Server final merge window respects endpointSilenceFloorSeconds and merges continuation.
+        socket.emitJSON(["serverContent": ["inputTranscription": ["text": "我想说"]]])
+        try await Task.sleep(for: .milliseconds(140))
+        XCTAssertTrue(finals.isEmpty, "Must hold server final past 40ms merge window while 350ms patience floor is active")
+
+        service.notifySpeechActivity(true)
+        socket.emitJSON(["serverContent": ["inputTranscription": ["text": "后面那句"]]])
+        service.notifySpeechActivity(false)
+        try await Task.sleep(for: .milliseconds(140))
+        XCTAssertTrue(finals.isEmpty)
+
+        for _ in 0..<25 where finals.isEmpty {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(finals, ["我想说后面那句"])
+
+        // 2. Client silence timer (interim path) also respects endpointSilenceFloorSeconds.
+        socket.resetSentLog()
+        service.startListening(languageCode: "zh-CN")
+        service.notifySpeechActivity(true)
+        socket.emitJSON(["serverContent": ["interimInputTranscription": ["text": "先等等"]]])
+        service.notifySpeechActivity(false)
+        try await Task.sleep(for: .milliseconds(140))
+        XCTAssertFalse(socket.didSendAudioStreamEnd, "Interim silence timer must wait for 350ms patience floor")
+
+        for _ in 0..<25 where !socket.didSendAudioStreamEnd {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertTrue(socket.didSendAudioStreamEnd)
+        socket.emitJSON(["serverContent": ["inputTranscription": ["text": "先等等再说"]]])
+        for _ in 0..<20 where finals.count < 2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(finals, ["我想说后面那句", "先等等再说"])
+
+        // 3. Resetting floor to 0 restores fast 40ms merge window.
+        service.setEndpointSilenceFloor(0)
+        service.startListening(languageCode: "zh-CN")
+        socket.emitJSON(["serverContent": ["inputTranscription": ["text": "恢复节奏"]]])
+        for _ in 0..<15 where finals.count < 3 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(finals, ["我想说后面那句", "先等等再说", "恢复节奏"])
+        service.teardown()
+    }
 }
 
 // MARK: - Test Doubles

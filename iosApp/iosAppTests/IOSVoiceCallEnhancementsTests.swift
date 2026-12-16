@@ -192,9 +192,23 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertFalse(shortPlain.hasRichScreenContent)
         XCTAssertEqual(shortPlain.spokenSummary, "明天上海多云，18到24度。")
 
+        let longPlain = "你刚才说的那个安排挺合理的。我顺着你的节奏再补几句细节，" + String(repeating: "明天出门前记得带件薄外套，路上风会稍微有点凉。", count: 8) + "回头到了地方再跟我说一声。"
+        XCTAssertGreaterThan(longPlain.count, VoiceDualTrackFormatter.defaultMaxSpokenChars)
+        for visible in [false, true] {
+            let formatted = VoiceDualTrackFormatter.format(longPlain, producedVisibleTimelineReply: visible)
+            XCTAssertFalse(formatted.hasRichScreenContent)
+            XCTAssertTrue(formatted.spokenSummary.contains("回头到了地方再跟我说一声"))
+            XCTAssertFalse(formatted.spokenSummary.contains("对话里"))
+        }
+
         let table = VoiceDualTrackFormatter.format("车型 | 价格\n--- | ---:\n甲 | 280\n首选甲。")
         XCTAssertTrue(table.hasRichScreenContent)
         XCTAssertEqual(table.spokenSummary, "首选甲。完整内容我发在对话里了。")
+
+        let longList = "给你挑了三个方案：\n- 方案一离地铁近\n- 方案二更安静\n- 方案三性价比高"
+        let listResult = VoiceDualTrackFormatter.format(longList, producedVisibleTimelineReply: true)
+        XCTAssertTrue(listResult.hasRichScreenContent)
+        XCTAssertTrue(listResult.spokenSummary.contains("完整内容我发在对话里了"))
     }
 
     // MARK: - 3. Active Delegation 3-State Router & Milestone Throttle
@@ -701,11 +715,35 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         provider.finishRound()
         try await waitUntil(timeoutMs: 5000) { !tts.spokenTexts.isEmpty && session.phase == .listening }
         XCTAssertTrue(tts.spokenTexts.joined().contains("终于看到了灯塔"))
-        XCTAssertFalse(VoiceDualTrackFormatter.format(story, producedVisibleTimelineReply: false).spokenSummary.contains("灯塔"))
+        // Ordinary voice calls also speak pure prose (>130 chars) in full without silent truncation.
+        let ordinaryProse = VoiceDualTrackFormatter.format(story, producedVisibleTimelineReply: false)
+        XCTAssertFalse(ordinaryProse.hasRichScreenContent)
+        XCTAssertTrue(ordinaryProse.spokenSummary.contains("终于看到了灯塔"))
         let codeReply = "给你写好示例了。\n```swift\nprint(\"hello\")\n```"
         let codeSpeech = VoiceDualTrackFormatter.format(codeReply, producedVisibleTimelineReply: true, speakFullProse: true)
         XCTAssertTrue(codeSpeech.hasRichScreenContent)
         XCTAssertTrue(codeSpeech.spokenSummary.contains("完整代码我发在对话里了"))
+
+        // End-to-end ordinary (non-companion) user-reply turn speaks long pure prose completely.
+        _ = await VoiceCallSession.executeSetCompanionTool(
+            #"{"enabled":false}"#, conversationID: id, expectedEpoch: epoch, session: session
+        )
+        XCTAssertFalse(session.isCompanionModeActive)
+        let priorCount = tts.spokenTexts.count
+        let ordinaryLongReply = "我刚听懂你的意思了。先把核心背景讲清楚，" + String(repeating: "这部分逻辑其实环环相扣，得把前后两步连起来看才不会误解。", count: 6) + "最后这一步就是整个问题的关键收尾。"
+        XCTAssertGreaterThan(ordinaryLongReply.count, VoiceDualTrackFormatter.defaultMaxSpokenChars)
+        session.handleCommittedUserTranscript("你把刚才那段完整跟我讲讲")
+        try await waitUntil(timeoutMs: 5000) { provider.callCount == 2 }
+        provider.emit(IOSChatForegroundFixtures.streamChunk(delta: IOSChatForegroundFixtures.assistantText(ordinaryLongReply)))
+        provider.finishRound()
+        try await waitUntil(timeoutMs: 5000) { tts.spokenTexts.count > priorCount && session.phase == .listening }
+        let ordinarySpoken = tts.spokenTexts.dropFirst(priorCount).joined()
+        XCTAssertTrue(ordinarySpoken.contains("最后这一步就是整个问题的关键收尾"))
+        XCTAssertFalse(ordinarySpoken.contains("对话里"))
+        _ = await VoiceCallSession.executeSetCompanionTool(
+            #"{"enabled":true,"durationMinutes":20,"contextHint":"灯塔"}"#,
+            conversationID: id, expectedEpoch: epoch, session: session
+        )
         let setStep = ChatToolStepModel(tool: UIMessagePart.Tool(
             toolCallId: "c1", toolName: VoiceCompanionRequest.name,
             input: #"{"enabled":true,"durationMinutes":20}"#, output: [],

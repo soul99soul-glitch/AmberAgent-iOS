@@ -477,7 +477,7 @@ enum VoiceDualTrackFormatter {
     static func format(
         _ rawText: String,
         producedVisibleTimelineReply: Bool = true,
-        speakFullProse: Bool = false,
+        speakFullProse: Bool = true,
         maxSpokenChars: Int = defaultMaxSpokenChars
     ) -> VoiceDualTrackResult {
         let trimmed = SpeechTextNormalizer.assistantReply(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -501,12 +501,13 @@ enum VoiceDualTrackFormatter {
         let hasLongList = listLineCount >= 3
 
         let stripped = stripFormatting(trimmed)
-        let isLongProse = !speakFullProse && producedVisibleTimelineReply && stripped.count > maxSpokenChars
-        let hasRichContent = hasCodeBlock || hasURL || hasMarkdownLink || hasMarkdownTable || hasHeading || hasLongList || isLongProse
+        let hasRichContent = hasCodeBlock || hasURL || hasMarkdownLink || hasMarkdownTable || hasHeading || hasLongList
+        let shouldCondenseLongProse = !speakFullProse && producedVisibleTimelineReply && stripped.count > maxSpokenChars
+        let needsSummary = hasRichContent || shouldCondenseLongProse
 
-        var spoken = speakFullProse && !hasRichContent
-            ? stripped
-            : extractConciseSentences(from: stripped, maxChars: maxSpokenChars, isRichContent: hasRichContent)
+        var spoken = needsSummary
+            ? extractConciseSentences(from: stripped, maxChars: maxSpokenChars, isRichContent: true)
+            : stripped
         if spoken.isEmpty {
             if hasCodeBlock {
                 spoken = "代码已经整理好了。"
@@ -519,7 +520,7 @@ enum VoiceDualTrackFormatter {
             }
         }
 
-        if hasRichContent && producedVisibleTimelineReply {
+        if needsSummary && producedVisibleTimelineReply {
             let alreadyMentionsScreen = spoken.contains("对话里")
                 || spoken.contains("文字记录")
                 || spoken.contains("发在屏幕")
@@ -540,7 +541,7 @@ enum VoiceDualTrackFormatter {
 
         return VoiceDualTrackResult(
             spokenSummary: spoken,
-            hasRichScreenContent: hasRichContent
+            hasRichScreenContent: needsSummary
         )
     }
 

@@ -2,8 +2,18 @@ import Foundation
 
 /// macOS-only companion request type mirrored from Track V-1 (`VoiceCallProactivity.swift`)
 /// so shared `VoiceCallState.swift` compiles cleanly on macOS without importing iOS-only types.
+enum VoiceCompanionDelegationCommand: Equatable, Sendable {
+    case set(VoiceCompanionRequest)
+    case invalidSet
+    case status
+    case none
+}
+
 struct VoiceCompanionRequest: Codable, Equatable, Sendable {
     static let name = "set_voice_companion_mode"
+    static let statusToolName = "get_voice_companion_status"
+    static let setToolDescription = "你的主动陪伴开关：打开后，通话安静停顿时系统会把话筒交回给你，让你可以自然主动开口陪聊。"
+    static let statusToolDescription = "查询当前语音通话的真实状态，包括是否在通话中、是否已开启主动陪伴模式、陪伴剩余分钟数和当前场景线索。"
     let enabled: Bool
     var durationMinutes: Int?
     var contextHint: String?
@@ -16,6 +26,18 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
     static func decode(from arguments: [String: Any]) -> Self? {
         guard let data = try? JSONSerialization.data(withJSONObject: arguments) else { return nil }
         return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    static func parseDelegationCommand(_ prompt: String) -> VoiceCompanionDelegationCommand {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == statusToolName || trimmed.hasPrefix(statusToolName) {
+            return .status
+        }
+        let parsed = parseDelegationPrompt(trimmed)
+        if parsed.matched {
+            return parsed.request.map(VoiceCompanionDelegationCommand.set) ?? .invalidSet
+        }
+        return .none
     }
 
     static func parseDelegationPrompt(_ prompt: String) -> (matched: Bool, request: Self?) {

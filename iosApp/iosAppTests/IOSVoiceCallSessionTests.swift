@@ -36,6 +36,8 @@ final class IOSVoiceCallSessionTests: XCTestCase {
     // MARK: - Semantic Endpointing, Backchannel Guard & Barge-in Policies
 
     func testSemanticEndpointingDistinguishesCompleteVsIncompleteClauses() {
+        XCTAssertEqual(VoiceSemanticEndpointingPolicy.regularSilenceSeconds, 1.05, accuracy: 0.001)
+        XCTAssertEqual(VoiceSemanticEndpointingPolicy.incompleteClauseSilenceSeconds, 1.75, accuracy: 0.001)
         XCTAssertEqual(
             VoiceSemanticEndpointingPolicy.recommendedSilenceDuration(forPartialTranscript: "帮我查一下明天的天气"),
             VoiceSemanticEndpointingPolicy.regularSilenceSeconds,
@@ -56,6 +58,18 @@ final class IOSVoiceCallSessionTests: XCTestCase {
             VoiceSemanticEndpointingPolicy.incompleteClauseSilenceSeconds,
             accuracy: 0.001
         )
+        XCTAssertEqual(
+            VoiceSemanticEndpointingPolicy.recommendedSilenceDuration(
+                forPartialTranscript: "帮我查一下明天的天气",
+                patienceFloorSeconds: VoiceSemanticEndpointingPolicy.postBargeInPatienceFirstFloorSeconds
+            ),
+            2.40,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(VoiceSemanticEndpointingPolicy.postBargeInPatienceFloor(consecutiveRapidInterruptions: 0), 0, accuracy: 0.001)
+        XCTAssertEqual(VoiceSemanticEndpointingPolicy.postBargeInPatienceFloor(consecutiveRapidInterruptions: 1), 2.40, accuracy: 0.001)
+        XCTAssertEqual(VoiceSemanticEndpointingPolicy.postBargeInPatienceFloor(consecutiveRapidInterruptions: 2), 3.20, accuracy: 0.001)
+        XCTAssertEqual(VoiceSemanticEndpointingPolicy.postBargeInPatienceFloor(consecutiveRapidInterruptions: 4), 3.20, accuracy: 0.001)
     }
 
     func testBargeInPolicyMatchesModeRouteBackchannelsAndExplicitStopCommands() {
@@ -1133,6 +1147,97 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(session.turnCount, 3)
     }
 
+    func testRapidBargeInEscalatesPatienceFloorAndResetsAfterCleanReplyOrLateInterrupt() async throws {
+        let sharedSettings = makeIsolatedSettingsStore()
+        var prefs = sharedSettings.voiceSettings
+        prefs.callEngineMode = .cascaded
+        sharedSettings.voiceSettings = prefs
+        let cloudProfile = TtsEngineProfile(
+            id: "patience-cloud-tts", name: "Patience Cloud TTS", provider: .openaiCompatible,
+            baseUrl: "https://example.test/v1", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
+            model: "gpt-4o-mini-tts", voiceId: "coral", speed: 1.0, instructions: "", streaming: true
+        )
+        sharedSettings.upsertTtsProfile(cloudProfile, apiKey: "sk-patience-test", activate: true)
+
+        let viewModel = ChatViewModel(
+            settingsStore: SettingsStore(userDefaults: sharedSettings.defaults),
+            sharedSettings: sharedSettings,
+            autoGenerateResponses: false
+        )
+        let pipeline = StubVoiceAudioPipeline()
+        let asr = StubVoiceASRService()
+        let transport = StubVoiceCallTransport()
+        let audioBackend = StubCallAudioBackend()
+        let ttsPlayer = IOSTTSPlayer(cloudSynthesizer: StubCallCloudTTS(), playbackBackend: audioBackend)
+        @MainActor final class FakeUptimeClock { var now: TimeInterval = 100.0 }
+        let clock = FakeUptimeClock()
+
+        let session = VoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline,
+            ttsPlayer: ttsPlayer,
+            asrFactory: { _ in asr },
+            transportFactory: { transport },
+            postCallDigestEnabled: false,
+            uptimeProvider: { clock.now }
+        )
+
+        await session.startCall(viewModel: viewModel, sharedSettings: sharedSettings)
+        defer { session.endCall() }
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 0, accuracy: 0.001)
+        XCTAssertEqual(asr.lastSilenceFloor ?? -1, 0, accuracy: 0.001)
+
+        // 1. Interrupt during `.thinking` -> first rapid barge-in raises floor to 2.4s.
+        asr.onFinalTranscript?("我想说一件事")
+        XCTAssertEqual(session.phase, .thinking)
+        clock.now += 0.4
+        session.interruptAndListen()
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 2.40, accuracy: 0.001)
+        XCTAssertEqual(asr.lastSilenceFloor ?? -1, 2.40, accuracy: 0.001)
+
+        // 2. Consecutive rapid interrupt within 5s of `.speaking` onset -> escalates to 3.2s.
+        asr.onFinalTranscript?("等等还没说完")
+        clock.now += 0.3
+        transport.callbacks?.onAssistantTextDelta("好的我来帮你看看。")
+        XCTAssertEqual(session.phase, .speaking)
+        clock.now += 2.0 // <= 5.0s
+        session.interruptAndListen()
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 3.20, accuracy: 0.001)
+        XCTAssertEqual(asr.lastSilenceFloor ?? -1, 3.20, accuracy: 0.001)
+
+        // 3. A third consecutive rapid interrupt stays capped at 3.2s.
+        asr.onFinalTranscript?("还有一点")
+        clock.now += 0.2
+        session.interruptAndListen()
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 3.20, accuracy: 0.001)
+        XCTAssertEqual(asr.lastSilenceFloor ?? -1, 3.20, accuracy: 0.001)
+
+        // 4. Completing a full turn cleanly resets patience floor back to 0.
+        asr.onFinalTranscript?("好我说完了")
+        clock.now += 0.5
+        transport.callbacks?.onAssistantTextDelta("收到，已经记下来了。")
+        transport.callbacks?.onAssistantTurnCompleted()
+        for _ in 0..<50 where audioBackend.playedCount < 1 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        audioBackend.finishCurrent()
+        for _ in 0..<50 where session.phase != .listening {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 0, accuracy: 0.001)
+        XCTAssertEqual(asr.lastSilenceFloor ?? -1, 0, accuracy: 0.001)
+
+        // 5. Late interruption (> 5.0s into a long spoken reply) does NOT trigger rapid-barge-in patience.
+        asr.onFinalTranscript?("给我讲个长一点的故事")
+        clock.now += 0.5
+        transport.callbacks?.onAssistantTextDelta("从前有一座海边灯塔，守塔人每天晚上都会点亮温暖的灯光。")
+        XCTAssertEqual(session.phase, .speaking)
+        clock.now += 7.5 // > 5.0s
+        session.interruptAndListen()
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 0, accuracy: 0.001)
+        XCTAssertEqual(asr.lastSilenceFloor ?? -1, 0, accuracy: 0.001)
+    }
+
     // MARK: - Helpers
 
     private func makeIsolatedSettingsStore() -> IOSSharedSettingsStore {
@@ -1241,12 +1346,15 @@ private final class StubVoiceASRService: VoiceASRServiceProtocol {
     var onError: ((String) -> Void)?
     var startCount = 0
     var stopCount = 0
+    var recordedSilenceFloors: [TimeInterval] = []
+    var lastSilenceFloor: TimeInterval? { recordedSilenceFloors.last }
 
     func startListening(languageCode: String) { startCount += 1 }
     func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {}
     func notifySpeechActivity(_ isSpeaking: Bool) {}
     func commitNow() {}
     func stopListening() { stopCount += 1 }
+    func setEndpointSilenceFloor(_ seconds: TimeInterval) { recordedSilenceFloors.append(seconds) }
 }
 
 @MainActor

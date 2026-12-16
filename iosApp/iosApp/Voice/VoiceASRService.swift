@@ -58,6 +58,7 @@ protocol VoiceASRServiceProtocol: AnyObject {
     func setPushToTalkMode(_ enabled: Bool)
     func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool)
     func notifyBargeInDetected()
+    func setEndpointSilenceFloor(_ seconds: TimeInterval)
 }
 
 extension VoiceASRServiceProtocol {
@@ -77,6 +78,8 @@ extension VoiceASRServiceProtocol {
     func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool) {}
 
     func notifyBargeInDetected() {}
+
+    func setEndpointSilenceFloor(_ seconds: TimeInterval) {}
 
     static func joinTranscript(_ lhs: String, _ rhs: String) -> String {
         let left = lhs.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,6 +117,7 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
     private var isSpeechActive = false
     private var didRequestCommit = false
     private var sessionToken = 0
+    private var endpointSilenceFloorSeconds: TimeInterval = 0
 
     #if DEBUG
     var recognizeForTesting: ((@escaping (String, Bool) -> Void) -> Void)?
@@ -122,6 +126,15 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
     func setPushToTalkMode(_ enabled: Bool) {
         isPushToTalk = enabled
         if enabled { endpointTimer?.cancel() }
+    }
+
+    func setEndpointSilenceFloor(_ seconds: TimeInterval) {
+        endpointSilenceFloorSeconds = max(0, seconds)
+    }
+
+    func teardown() {
+        endpointSilenceFloorSeconds = 0
+        stopListening()
     }
 
     func startListening(languageCode: String) {
@@ -194,7 +207,7 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
             latestPartialText = transcript
             onPartialTranscript?(combinedText)
             if !isFinal && !isPushToTalk && !isSpeechActive && !didRequestCommit {
-                scheduleEndpointTimer(for: transcript, token: sessionToken)
+                scheduleEndpointTimer(for: combinedText, token: sessionToken)
             }
         }
         guard isFinal else { return }
@@ -202,6 +215,16 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
             // A system segment can end while the user is still holding the turn.
             accumulatedFinal = combinedText
             endSegment()
+        } else if endpointSilenceFloorSeconds > 0 && !didRequestCommit {
+            if combinedText.isEmpty {
+                handleNoSpeech(languageCode: languageCode)
+            } else {
+                accumulatedFinal = combinedText
+                endSegment()
+                if !isSpeechActive {
+                    scheduleEndpointTimer(for: accumulatedFinal, token: sessionToken)
+                }
+            }
         } else if transcript.isEmpty && accumulatedFinal.isEmpty {
             handleNoSpeech(languageCode: languageCode)
         } else {
@@ -221,8 +244,8 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
         if isSpeaking {
             endpointTimer?.cancel()
             endpointTimer = nil
-        } else if !isPushToTalk && !latestPartialText.isEmpty {
-            scheduleEndpointTimer(for: latestPartialText, token: sessionToken)
+        } else if !isPushToTalk && !combinedText.isEmpty {
+            scheduleEndpointTimer(for: combinedText, token: sessionToken)
         }
     }
 
@@ -274,11 +297,14 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
 
     private func scheduleEndpointTimer(for transcript: String, token: Int) {
         endpointTimer?.cancel()
-        let silenceSeconds = VoiceSemanticEndpointingPolicy.recommendedSilenceDuration(forPartialTranscript: transcript)
+        let silenceSeconds = VoiceSemanticEndpointingPolicy.recommendedSilenceDuration(
+            forPartialTranscript: transcript,
+            patienceFloorSeconds: endpointSilenceFloorSeconds
+        )
         endpointTimer = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(Int(silenceSeconds * 1000)))
+            try? await Task.sleep(for: .milliseconds(Int((silenceSeconds * 1000).rounded())))
             guard let self, !Task.isCancelled, self.isListening, self.sessionToken == token else { return }
-            let final = self.latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let final = self.combinedText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !final.isEmpty else { return }
             self.finalizeTranscript(final)
         }
@@ -311,6 +337,7 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
     private var silenceTimer: Task<Void, Never>?
     private var uploadTask: Task<Void, Never>?
     private var sessionToken = 0
+    private var endpointSilenceFloorSeconds: TimeInterval = 0
 
     init(
         configProvider: @escaping @MainActor () -> (baseUrl: String, apiKey: String?, model: String),
@@ -323,6 +350,15 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
     func setPushToTalkMode(_ enabled: Bool) {
         isPushToTalk = enabled
         if enabled { silenceTimer?.cancel() }
+    }
+
+    func setEndpointSilenceFloor(_ seconds: TimeInterval) {
+        endpointSilenceFloorSeconds = max(0, seconds)
+    }
+
+    func teardown() {
+        endpointSilenceFloorSeconds = 0
+        stopListening()
     }
 
     func startListening(languageCode: String) {
@@ -369,9 +405,13 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
             onPartialTranscript?("正在聆听…")
         } else if hasDetectedSpeech && !isPushToTalk {
             let token = sessionToken
+            let silenceSeconds = VoiceSemanticEndpointingPolicy.effectiveSilenceDuration(
+                baseSeconds: VoiceSemanticEndpointingPolicy.regularSilenceSeconds,
+                patienceFloorSeconds: endpointSilenceFloorSeconds
+            )
             silenceTimer?.cancel()
             silenceTimer = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(Int(VoiceSemanticEndpointingPolicy.regularSilenceSeconds * 1000)))
+                try? await Task.sleep(for: .milliseconds(Int((silenceSeconds * 1000).rounded())))
                 guard let self, !Task.isCancelled, self.isListening, self.sessionToken == token else { return }
                 self.commitNow()
             }

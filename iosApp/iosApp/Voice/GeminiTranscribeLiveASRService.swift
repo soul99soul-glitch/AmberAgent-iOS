@@ -526,7 +526,7 @@ struct PCM16kRingBuffer: Sendable {
 final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
     struct TimingConfig: Sendable {
         var setupTimeoutSeconds: TimeInterval = 10.0
-        var serverFinalMergeWindowSeconds: TimeInterval = 0.25
+        var serverFinalMergeWindowSeconds: TimeInterval = 0.55
         var audioStreamEndFallbackSeconds: TimeInterval = 0.60
         var maxSessionAgeSeconds: TimeInterval = 560.0 // 9m 20s
         var reconnectBackoffSeconds: [TimeInterval] = [1.0, 2.5, 5.0]
@@ -586,6 +586,7 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
     private var utteranceToken = 0
     private var accumulatedFinal = ""
     private var interimText = ""
+    private var endpointSilenceFloorSeconds: TimeInterval = 0
 
     // Timers
     private var setupTimeoutTask: Task<Void, Never>?
@@ -765,6 +766,11 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
         bargeInPreRoll.clear()
         latestResumptionHandle = nil
         rolloverPending = false
+        endpointSilenceFloorSeconds = 0
+    }
+
+    func setEndpointSilenceFloor(_ seconds: TimeInterval) {
+        endpointSilenceFloorSeconds = max(0, seconds)
     }
 
     func setPushToTalkMode(_ enabled: Bool) {
@@ -1086,7 +1092,10 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
 
     private func scheduleSilenceTimer(for transcript: String, token: Int) {
         silenceTimerTask?.cancel()
-        let silenceSeconds = timing.silenceDurationProvider(transcript)
+        let silenceSeconds = VoiceSemanticEndpointingPolicy.effectiveSilenceDuration(
+            baseSeconds: timing.silenceDurationProvider(transcript),
+            patienceFloorSeconds: endpointSilenceFloorSeconds
+        )
         let delayMs = max(5, Int((silenceSeconds * 1_000).rounded()))
         silenceTimerTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
@@ -1113,7 +1122,11 @@ final class GeminiTranscribeLiveASRService: VoiceASRServiceProtocol {
 
     private func scheduleServerFinalMergeWindow(token: Int) {
         mergeWindowTask?.cancel()
-        let delayMs = max(5, Int((timing.serverFinalMergeWindowSeconds * 1_000).rounded()))
+        let mergeWindowSeconds = VoiceSemanticEndpointingPolicy.effectiveSilenceDuration(
+            baseSeconds: timing.serverFinalMergeWindowSeconds,
+            patienceFloorSeconds: endpointSilenceFloorSeconds
+        )
+        let delayMs = max(5, Int((mergeWindowSeconds * 1_000).rounded()))
         mergeWindowTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard let self, !Task.isCancelled,

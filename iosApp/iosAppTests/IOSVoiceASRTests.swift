@@ -100,6 +100,73 @@ final class IOSVoiceASRTests: XCTestCase {
         await fulfillment(of: [automatic], timeout: 3)
         XCTAssertEqual(uploads, 2)
     }
+
+    func testAppleStreamingASRRespectsEndpointSilenceFloorAcrossPartialAndEarlySystemFinal() async throws {
+        let service = AppleStreamingASRService()
+        var segments: [(String, Bool) -> Void] = []
+        service.recognizeForTesting = { segments.append($0) }
+        var finals: [String] = []
+        service.onFinalTranscript = { finals.append($0) }
+
+        service.setEndpointSilenceFloor(1.8)
+        service.startListening(languageCode: "zh-CN")
+        let first = try XCTUnwrap(segments.first)
+        service.notifySpeechActivity(true)
+        first("其实我刚才", false)
+        service.notifySpeechActivity(false)
+
+        // Wait past default regularSilenceSeconds (1.05s): must NOT commit yet under 1.8s patience floor.
+        try await Task.sleep(for: .milliseconds(1_250))
+        XCTAssertTrue(finals.isEmpty)
+
+        // Early system final also waits for patience floor and merges subsequent continuation segment.
+        first("其实我刚才", true)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(finals.isEmpty)
+
+        service.notifySpeechActivity(true)
+        service.appendAudioBuffer(try audio(frames: 1_600))
+        let second = try XCTUnwrap(segments.last)
+        second("还想补一句", false)
+        service.notifySpeechActivity(false)
+
+        try await Task.sleep(for: .milliseconds(1_200))
+        XCTAssertTrue(finals.isEmpty)
+
+        for _ in 0..<40 where finals.isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(finals, ["其实我刚才还想补一句"])
+    }
+
+    func testCloudWhisperASRRespectsEndpointSilenceFloor() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [WhisperTestProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        var uploads = 0
+        let service = CloudWhisperASRService(configProvider: {
+            uploads += 1
+            return ("https://whisper.example/v1", "test-key", "whisper-1")
+        }, urlSession: session)
+        let committed = expectation(description: "patience floor whisper commit")
+        service.onFinalTranscript = { _ in committed.fulfill() }
+        service.onError = { XCTFail($0) }
+
+        let segment = try audio(frames: 16_000)
+        service.setEndpointSilenceFloor(1.8)
+        service.startListening(languageCode: "zh-CN")
+        service.notifySpeechActivity(true)
+        service.appendAudioBuffer(segment)
+        service.notifySpeechActivity(false)
+
+        // Past default 1.05s silence window: must still wait for 1.8s patience floor.
+        try await Task.sleep(for: .milliseconds(1_250))
+        XCTAssertEqual(uploads, 0)
+
+        await fulfillment(of: [committed], timeout: 3)
+        XCTAssertEqual(uploads, 1)
+    }
 }
 
 private final class WhisperTestProtocol: URLProtocol, @unchecked Sendable {

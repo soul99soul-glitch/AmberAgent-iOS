@@ -107,12 +107,17 @@ enum VoiceAudioRoute: String, Equatable, Sendable {
 }
 
 /// Semantic Endpointing policy:
-/// - Regular complete clauses commit after ~800ms of silence.
-/// - Incomplete clauses (trailing comma, ellipsis, or unfinished connector words) wait ~1400ms
+/// - Regular complete clauses commit after ~1050ms of silence.
+/// - Incomplete clauses (trailing comma, ellipsis, or unfinished connector words) wait ~1750ms
 ///   so the agent does not cut the user off mid-thought.
+/// - Rapid barge-in (interrupting while thinking/acting or within 5s of speech onset) widens
+///   the silence floor to 2.4s (escalating to 3.2s on consecutive rapid barge-ins).
 enum VoiceSemanticEndpointingPolicy {
-    static let regularSilenceSeconds: TimeInterval = 0.80
-    static let incompleteClauseSilenceSeconds: TimeInterval = 1.40
+    static let regularSilenceSeconds: TimeInterval = 1.05
+    static let incompleteClauseSilenceSeconds: TimeInterval = 1.75
+    static let rapidBargeInSpeakingWindowSeconds: TimeInterval = 5.0
+    static let postBargeInPatienceFirstFloorSeconds: TimeInterval = 2.40
+    static let postBargeInPatienceEscalatedFloorSeconds: TimeInterval = 3.20
 
     private static let incompleteTrailingPunctuation: [String] = [
         "，", ",", "、", "：", ":", "…", "...", "—", "-", "；", ";"
@@ -125,13 +130,39 @@ enum VoiceSemanticEndpointingPolicy {
         "and", "but", "so", "because", "if", "well", "um", "uh", "like"
     ]
 
-    static func recommendedSilenceDuration(forPartialTranscript text: String) -> TimeInterval {
+    static func effectiveSilenceDuration(
+        baseSeconds: TimeInterval,
+        patienceFloorSeconds: TimeInterval
+    ) -> TimeInterval {
+        max(baseSeconds, max(0, patienceFloorSeconds))
+    }
+
+    static func postBargeInPatienceFloor(consecutiveRapidInterruptions: Int) -> TimeInterval {
+        switch consecutiveRapidInterruptions {
+        case ..<1:
+            return 0
+        case 1:
+            return postBargeInPatienceFirstFloorSeconds
+        default:
+            return postBargeInPatienceEscalatedFloorSeconds
+        }
+    }
+
+    static func recommendedSilenceDuration(
+        forPartialTranscript text: String,
+        patienceFloorSeconds: TimeInterval = 0
+    ) -> TimeInterval {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return regularSilenceSeconds }
+        guard !trimmed.isEmpty else {
+            return effectiveSilenceDuration(baseSeconds: regularSilenceSeconds, patienceFloorSeconds: patienceFloorSeconds)
+        }
 
         for suffix in incompleteTrailingPunctuation {
             if trimmed.hasSuffix(suffix) {
-                return incompleteClauseSilenceSeconds
+                return effectiveSilenceDuration(
+                    baseSeconds: incompleteClauseSilenceSeconds,
+                    patienceFloorSeconds: patienceFloorSeconds
+                )
             }
         }
 
@@ -139,14 +170,20 @@ enum VoiceSemanticEndpointingPolicy {
         for connector in incompleteTrailingConnectors {
             if connector.allSatisfy(\.isASCII) {
                 if lowered == connector || lowered.hasSuffix(" \(connector)") {
-                    return incompleteClauseSilenceSeconds
+                    return effectiveSilenceDuration(
+                        baseSeconds: incompleteClauseSilenceSeconds,
+                        patienceFloorSeconds: patienceFloorSeconds
+                    )
                 }
             } else if lowered.hasSuffix(connector) {
-                return incompleteClauseSilenceSeconds
+                return effectiveSilenceDuration(
+                    baseSeconds: incompleteClauseSilenceSeconds,
+                    patienceFloorSeconds: patienceFloorSeconds
+                )
             }
         }
 
-        return regularSilenceSeconds
+        return effectiveSilenceDuration(baseSeconds: regularSilenceSeconds, patienceFloorSeconds: patienceFloorSeconds)
     }
 }
 

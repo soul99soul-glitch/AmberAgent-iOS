@@ -1600,6 +1600,96 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         validSession.endCall()
     }
 
+    func testDesktopRapidBargeInEscalatesPatienceFloorAndResetsAfterCleanReplyOrLateInterrupt() async throws {
+        @MainActor
+        final class PatienceSpyASR: VoiceASRServiceProtocol {
+            var onPartialTranscript: ((String) -> Void)?
+            var onFinalTranscript: ((String) -> Void)?
+            var onError: ((String) -> Void)?
+            var recordedFloors: [TimeInterval] = []
+            var lastFloor: TimeInterval? { recordedFloors.last }
+            func startListening(languageCode: String) {}
+            func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {}
+            func notifySpeechActivity(_ isSpeaking: Bool) {}
+            func commitNow() {}
+            func stopListening() {}
+            func setEndpointSilenceFloor(_ seconds: TimeInterval) { recordedFloors.append(seconds) }
+        }
+
+        let settings = makeSettings()
+        var voicePrefs = settings.voiceSettings
+        voicePrefs.callEngineMode = .cascaded
+        settings.voiceSettings = voicePrefs
+        let conversation = DesktopConversation(title: "打断耐心测试")
+        let workspace = DesktopWorkspace(
+            settings: settings,
+            storage: DesktopMemoryConversationStorage([conversation]),
+            provider: StubTextProvider(),
+            initialConversations: [conversation]
+        )
+
+        let speechBackend = StubSpeechBackend()
+        let speech = DesktopSpeechPlayer(settings: settings, backend: speechBackend)
+        let asr = PatienceSpyASR()
+        let transport = StubCascadedTransport()
+        @MainActor final class FakeUptimeClock { var now: TimeInterval = 200.0 }
+        let clock = FakeUptimeClock()
+
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(),
+            speechPlayer: speech,
+            asrFactory: { _ in asr },
+            transportFactory: { transport },
+            sleepPreventer: DesktopNoopSleepPreventer(),
+            uptimeProvider: { clock.now }
+        )
+
+        await session.startCall(workspace: workspace)
+        defer { session.endCall() }
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 0, accuracy: 0.001)
+        XCTAssertEqual(asr.lastFloor ?? -1, 0, accuracy: 0.001)
+
+        // 1. Rapid interrupt during `.thinking` -> 2.4s floor.
+        asr.onFinalTranscript?("我还没说完")
+        XCTAssertEqual(session.phase, .thinking)
+        clock.now += 0.4
+        session.interruptAndListen()
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 2.40, accuracy: 0.001)
+        XCTAssertEqual(asr.lastFloor ?? -1, 2.40, accuracy: 0.001)
+
+        // 2. Consecutive rapid interrupt within 5s of `.speaking` -> 3.2s floor.
+        asr.onFinalTranscript?("再补一句")
+        clock.now += 0.3
+        transport.callbacks?.onAssistantTextDelta("好的，我记下了。")
+        XCTAssertEqual(session.phase, .speaking)
+        clock.now += 1.5
+        session.interruptAndListen()
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 3.20, accuracy: 0.001)
+        XCTAssertEqual(asr.lastFloor ?? -1, 3.20, accuracy: 0.001)
+
+        // 3. Clean completion resets floor to 0.
+        asr.onFinalTranscript?("好我说完了")
+        clock.now += 0.3
+        transport.callbacks?.onAssistantTextDelta("明白。")
+        transport.callbacks?.onAssistantTurnCompleted()
+        for _ in 0..<50 where session.phase != .listening {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 0, accuracy: 0.001)
+        XCTAssertEqual(asr.lastFloor ?? -1, 0, accuracy: 0.001)
+
+        // 4. Late interruption (> 5.0s into speaking) does NOT trigger patience floor.
+        asr.onFinalTranscript?("讲个长故事")
+        clock.now += 0.3
+        transport.callbacks?.onAssistantTextDelta("很久以前有一座海边灯塔。")
+        XCTAssertEqual(session.phase, .speaking)
+        clock.now += 8.0
+        session.interruptAndListen()
+        XCTAssertEqual(session.activeEndpointSilenceFloorSeconds, 0, accuracy: 0.001)
+        XCTAssertEqual(asr.lastFloor ?? -1, 0, accuracy: 0.001)
+    }
+
 }
 
 private final class DesktopNoopSleepPreventer: DesktopVoiceCallSleepPreventing, @unchecked Sendable {
