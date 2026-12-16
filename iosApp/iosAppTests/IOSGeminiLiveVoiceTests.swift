@@ -68,7 +68,16 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
 
         let tools = try XCTUnwrap(setup["tools"] as? [[String: Any]])
         let decls = try XCTUnwrap(tools.first?["functionDeclarations"] as? [[String: Any]])
-        XCTAssertTrue(decls.contains { $0["name"] as? String == VoiceCompanionRequest.name })
+        let companionTool = try XCTUnwrap(decls.first { $0["name"] as? String == VoiceCompanionRequest.name })
+        let companionDesc = try XCTUnwrap(companionTool["description"] as? String)
+        XCTAssertTrue(companionDesc.contains("主动陪伴开关"))
+        XCTAssertTrue(companionDesc.contains("话筒"))
+        XCTAssertFalse(companionDesc.contains("必须"))
+        XCTAssertFalse(companionDesc.contains("严禁"))
+        let companionParams = try XCTUnwrap((companionTool["parameters"] as? [String: Any])?["properties"] as? [String: [String: Any]])
+        XCTAssertNotNil(companionParams["enabled"]?["description"] as? String)
+        XCTAssertNotNil(companionParams["durationMinutes"]?["description"] as? String)
+        XCTAssertNotNil(companionParams["contextHint"]?["description"] as? String)
         let delegateTool = try XCTUnwrap(decls.first)
         XCTAssertEqual(delegateTool["name"] as? String, "delegate_to_main_brain")
         XCTAssertEqual(delegateTool["behavior"] as? String, "NON_BLOCKING")
@@ -257,6 +266,13 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
     func testCompanionFunctionKeepsControlInThisCallAndPulsesAfterSilence() async throws {
         let (session, vm, socket, _, executor) = try await startLiveCall()
         defer { session.endCall() }
+
+        // Casual spoken request alone must not force companion mode on before the model calls the tool.
+        socket.emitJSON(["serverContent": ["inputTranscription": ["text": "陪我聊 45 分钟吧", "finished": true]]])
+        socket.emitJSON(["serverContent": ["outputTranscription": ["text": "好呀，我陪你聊。", "finished": true], "turnComplete": true]])
+        XCTAssertFalse(session.isCompanionModeActive)
+        XCTAssertNil(session.companionEndDate)
+
         let call: [String: Any] = [
             "name": VoiceCompanionRequest.name, "id": "companion-1",
             "args": ["enabled": true, "durationMinutes": 45, "contextHint": "外面冷，想听故事"]
@@ -268,6 +284,8 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         let reply = try XCTUnwrap(socket.responses.first?["response"] as? [String: Any])
         let result = try XCTUnwrap(reply["result"] as? String)
         XCTAssertTrue(result.contains("45 分钟"))
+        XCTAssertTrue(session.isCompanionModeActive)
+        let endAfterStart = try XCTUnwrap(session.companionEndDate)
         socket.emitJSON(["serverContent": ["inputTranscription": ["text": "   "]]])
         XCTAssertEqual(session.phase, .listening)
         XCTAssertTrue(result.contains("距上次互动"))
@@ -282,6 +300,23 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         XCTAssertTrue(text.contains("陪伴还剩约 45 分钟"))
         XCTAssertTrue(text.contains("外面冷，想听故事"))
         XCTAssertFalse(vm.messages.contains { $0.toText().contains("陪伴参考资料") })
+
+        // Model extends and later exits companion mode cleanly while keeping the call active.
+        socket.emitJSON(["toolCall": ["functionCalls": [[
+            "name": VoiceCompanionRequest.name, "id": "companion-2",
+            "args": ["enabled": true, "durationMinutes": 15]
+        ]]]])
+        for _ in 0..<50 where socket.responses.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(try XCTUnwrap(session.companionEndDate).timeIntervalSince(endAfterStart), 900, accuracy: 2)
+
+        socket.emitJSON(["toolCall": ["functionCalls": [[
+            "name": VoiceCompanionRequest.name, "id": "companion-3",
+            "args": ["enabled": false]
+        ]]]])
+        for _ in 0..<50 where socket.responses.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(session.isCompanionModeActive)
+        XCTAssertNil(session.companionEndDate)
+        XCTAssertTrue(session.isActive)
     }
 
     func testManualInterruptSilencesOnlyCurrentGeminiTurnAndPreservesDelegation() async throws {

@@ -217,7 +217,7 @@ enum VoiceCallPromptPolicy {
     @MainActor static var spokenStylePrompt: String {
         let time = VoiceCallRuntimeRegistry.shared.clockContext?() ?? ""
         return baseStyle + "\n" + time + "\n" + VoiceCompanionRequest.guidance
-            + "\n通过 voice_call 的 set_voice_companion_mode 动作设置 enabled、durationMinutes 和 contextHint。"
+            + "\n本通话里通过 voice_call 工具的 action=\"set_voice_companion_mode\" 来开关或续时陪伴（传 enabled，可选 durationMinutes 与 contextHint）。"
     }
 
     static let baseStyle = """
@@ -236,8 +236,8 @@ enum VoiceCallTool {
     static let invitationIdentifierPrefix = "amber.voice-call-invitation."
     static let invitationTitle = "Amber 邀请你语音通话"
     static let invitationBody = "点按接通语音。"
-    static let description = "发起、结束或查询 Amber 语音通话。仅当用户明确要求语音通话或明确同意语音联系时调用 start。用户要求挂断时调用 end，默认等当前回复播完再挂断。在标准语音中，调用 end 后用一句自然的告别语作为最终回复。通话时用 set_voice_companion_mode 开启、延长或退出陪伴，需传 enabled。"
-    static let schema = #"{"type":"object","properties":{"action":{"type":"string","enum":["start","end","status","set_voice_companion_mode"]},"enabled":{"type":"boolean"},"durationMinutes":{"type":"integer","minimum":1},"contextHint":{"type":"string"},"reason":{"type":"string"},"immediate":{"type":"boolean","default":false,"description":"仅用于 end，立即挂断并跳过告别播报"}},"required":["action"],"additionalProperties":false}"#
+    static let description = "发起、结束、查询 Amber 语音通话，或在通话中开关主动陪伴模式。仅当用户明确要求语音通话或明确同意语音联系时调用 start。用户要求挂断时调用 end，默认等当前回复播完再挂断；在标准语音中，调用 end 后用一句自然的告别语作为最终回复。通话中用 action=\"set_voice_companion_mode\" 作为你的主动陪伴开关：打开后系统会在安静停顿时把话筒交回给你，方便你自然主动开口陪聊。"
+    static let schema = #"{"type":"object","properties":{"action":{"type":"string","enum":["start","end","status","set_voice_companion_mode"]},"enabled":{"type":"boolean","description":"用于 set_voice_companion_mode：true 开启或续时主动陪伴，false 退出陪伴并回到普通通话"},"durationMinutes":{"type":"integer","minimum":1,"description":"用于 set_voice_companion_mode：开启或新增延长的分钟数，不传默认 30"},"contextHint":{"type":"string","description":"用于 set_voice_companion_mode：可选，记下此刻的场景、氛围或话题线索"},"reason":{"type":"string"},"immediate":{"type":"boolean","default":false,"description":"仅用于 end，立即挂断并跳过告别播报"}},"required":["action"],"additionalProperties":false}"#
 
     enum Action: String, Decodable {
         case start, end, status

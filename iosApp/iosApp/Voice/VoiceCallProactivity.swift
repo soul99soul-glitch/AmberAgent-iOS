@@ -28,11 +28,17 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
     }
 
     /// Parses realtime client-delegation prompts targeting companion mode, tolerating
-    /// JSON, parenthesized JSON, and key=value call forms.
+    /// JSON, parenthesized JSON, bare voice_call JSON, and key=value call forms.
     static func parseDelegationPrompt(_ raw: String) -> (matched: Bool, request: Self?) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix(name) {
             var body = String(trimmed.dropFirst(name.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.hasPrefix(":") {
+                body = String(body.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             if body.hasPrefix("("), body.hasSuffix(")") {
                 body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
             }
@@ -41,6 +47,9 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
         }
         if trimmed.hasPrefix(VoiceCallTool.name) {
             var body = String(trimmed.dropFirst(VoiceCallTool.name.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.hasPrefix(":") {
+                body = String(body.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             if body.hasPrefix("("), body.hasSuffix(")") {
                 body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
             }
@@ -49,109 +58,10 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
                 return (true, parseKeyValueBody(body))
             }
         }
+        if trimmed.hasPrefix("{"), VoiceCallTool.Request.parse(trimmed)?.action == .companion {
+            return (true, decode(trimmed))
+        }
         return (false, nil)
-    }
-
-    /// Lightweight deterministic fallback for explicit spoken companion requests so verbal-only
-    /// model confirmations (or remote/specialist hosts lacking the local tool) still activate
-    /// and deactivate the proactive companion loop reliably.
-    static func inferFromUserUtterance(_ raw: String, currentlyActive: Bool) -> Self? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 160 else { return nil }
-        let lowered = trimmed.lowercased()
-
-        // Never trigger on retrospective mentions or meta questions about companion mode.
-        let nonDirectiveMarkers = [
-            "帮我查", "查一下", "搜索", "什么是", "介绍一下", "解释一下",
-            "昨天", "上次", "以前", "刚才你陪", "陪我聊得", "陪我聊完",
-            "陪我聊过", "陪聊过", "陪聊了", "谢谢你陪", "陪聊软件", "陪聊服务"
-        ]
-        if nonDirectiveMarkers.contains(where: { lowered.contains($0) }) {
-            return nil
-        }
-
-        // A negated mode change ("不要退出陪伴模式") is not a command to exit.
-        if lowered.range(of: #"(?:不想|不要|别|不用|不需要)再?(?:开启|进入|打开|启动|退出|关闭|结束|停止|取消)陪伴"#,
-                         options: .regularExpression) != nil { return nil }
-
-        let exitPhrases = [
-            "退出陪伴", "关闭陪伴", "结束陪伴", "停止陪伴", "取消陪伴",
-            "不用陪聊", "不用陪我", "不用再陪", "别陪聊", "别陪我", "不要陪聊", "不要陪我",
-            "不要再陪", "别再陪", "先别主动聊", "不用主动聊", "不需要陪伴",
-            "exit companion", "stop companion", "turn off companion", "disable companion"
-        ]
-        if exitPhrases.contains(where: { lowered.contains($0) }) {
-            return currentlyActive ? Self(enabled: false, durationMinutes: nil, contextHint: nil) : nil
-        }
-
-        let negationGuards = [
-            "陪我聊了", "不用陪", "别陪", "不要陪", "不需要陪", "不想让你陪", "不想陪", "不想你陪", "不想再陪",
-            "不想多听少说", "不想再聊", "不用再聊", "不要再聊",
-            "don't keep me company", "do not keep me company", "don't enable companion", "don't start companion"
-        ]
-        if negationGuards.contains(where: { lowered.contains($0) }) {
-            return nil
-        }
-
-        let parsedDuration = parseDurationMinutes(from: lowered)
-        let explicitStartPhrases = [
-            "开启陪伴", "进入陪伴", "打开陪伴", "启动陪伴", "想多听少说",
-            "陪我聊", "陪聊", "陪我一会", "陪我待一会", "陪我呆一会", "陪我走一会",
-            "陪我散步", "陪我半小时", "陪我半个小时", "陪我一小时", "陪我一个小时", "陪我一刻钟",
-            "enable companion mode", "start companion mode", "keep me company", "talk with me for", "chat with me for"
-        ]
-        let hasCompanionVerbWithDuration = parsedDuration != nil && (
-            lowered.contains("陪我") || lowered.contains("多聊") || lowered.contains("再聊")
-                || lowered.contains("talk to me") || lowered.contains("chat with me")
-        )
-        let isExtensionWhileActive = currentlyActive && (
-            (parsedDuration != nil && (lowered.contains("再陪") || lowered.contains("多陪")
-                || lowered.hasPrefix("续") || lowered.contains("续时") || lowered.contains("延长陪伴") || lowered.hasPrefix("延长")
-                || lowered.hasPrefix("extend")))
-                || ["再陪我一会", "再陪我一会儿", "再聊一会", "再聊一会儿", "多陪我一会", "多陪我一会儿", "续一会儿", "延长一下"]
-                    .contains(where: { lowered.contains($0) })
-        )
-
-        guard lowered == "陪伴模式" || lowered == "companion mode"
-                || explicitStartPhrases.contains(where: { lowered.contains($0) })
-                || hasCompanionVerbWithDuration
-                || isExtensionWhileActive else {
-            return nil
-        }
-        return Self(enabled: true, durationMinutes: parsedDuration, contextHint: String(trimmed.prefix(120)))
-    }
-
-    static func parseDurationMinutes(from text: String) -> Int? {
-        let normalized = text.lowercased()
-        if normalized.contains("一个半小时") || normalized.contains("1个半小时") || normalized.contains("1.5小时") || normalized.contains("1.5个小时") {
-            return 90
-        }
-        if normalized.contains("两个半小时") || normalized.contains("2个半小时") || normalized.contains("2.5小时") || normalized.contains("2.5个小时") {
-            return 150
-        }
-        if normalized.contains("半小时") || normalized.contains("半个小时") || normalized.contains("半钟头") || normalized.contains("half an hour") || normalized.contains("half hour") {
-            return 30
-        }
-        if normalized.contains("三刻钟") { return 45 }
-        if normalized.contains("一刻钟") { return 15 }
-
-        if let hours = firstMatchedInt(in: normalized, pattern: #"(\d+)\s*(?:个)?(?:小时|钟头|hours?|hrs?|h\b)"#),
-           hours > 0 {
-            return min(3, hours) * 60
-        }
-        if let cnHours = firstMatchedString(in: normalized, pattern: #"([一二两三四])\s*(?:个)?(?:小时|钟头)"#),
-           let hours = parseChineseNumber(cnHours), hours > 0 {
-            return min(180, hours * 60)
-        }
-        if let minutes = firstMatchedInt(in: normalized, pattern: #"(\d+)\s*(?:分钟|分|minutes?|mins?)"#),
-           minutes > 0 {
-            return min(180, minutes)
-        }
-        if let cnMinutes = firstMatchedString(in: normalized, pattern: #"([一二两三四五六七八九十]+)\s*(?:分钟|分)"#),
-           let minutes = parseChineseNumber(cnMinutes), minutes > 0 {
-            return min(180, minutes)
-        }
-        return nil
     }
 
     private static func parseKeyValueBody(_ body: String) -> Self? {
@@ -199,38 +109,11 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
         firstMatchedString(in: text, pattern: pattern).flatMap(Int.init)
     }
 
-    private static func parseChineseNumber(_ text: String) -> Int? {
-        let digits: [Character: Int] = [
-            "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
-            "五": 5, "六": 6, "七": 7, "八": 8, "九": 9
-        ]
-        if let single = digits[text.first ?? " "], text.count == 1 { return single }
-        if text == "十" { return 10 }
-        guard let tenIdx = text.firstIndex(of: "十") else { return nil }
-        let prefix = text[..<tenIdx]
-        let suffix = text[text.index(after: tenIdx)...]
-        let tens: Int
-        if prefix.isEmpty {
-            tens = 1
-        } else if prefix.count == 1, let value = digits[prefix.first!] {
-            tens = value
-        } else {
-            return nil
-        }
-        let ones: Int
-        if suffix.isEmpty {
-            ones = 0
-        } else if suffix.count == 1, let value = digits[suffix.first!] {
-            ones = value
-        } else {
-            return nil
-        }
-        return tens * 10 + ones
-    }
-
     static let guidance = """
-    当用户请你陪聊、陪一会、想多听少说、续时或退出陪伴时，必须调用陪伴模式工具（仅口头答应不会启动陪伴计时与主动开口）。默认半小时，续时只填新增分钟数，退出陪伴不挂断电话。
-    陪伴时用户想多听少说。严格沿用当前化身的口吻，从记忆、喜好和刚聊的事情自然接话，也可以换个轻松话题，适时关心。每段约 20–40 秒、3–5 句，说完停下来留白，不要播音腔、报幕或每段都提问。不要念出时钟、工具名、进度占位或内部提示，不要杜撰记忆或天气。
+    【主动陪伴】
+    `set_voice_companion_mode` 是你的主动陪伴开关：打开后，当通话安静停顿片刻，系统会把话筒交回给你，让你可以主动开口接着聊（不打开则默认等待用户先说话）。
+    只要你感受到对方想找人陪着聊、边忙手头事边听声音、倾诉放松，或希望你多带些话题，都可以顺手打开陪伴模式，不必等固定口令；默认陪伴 30 分钟，续时填新增分钟数，关闭则回到普通对话且不挂断。
+    进入陪伴后，按你当下的人设、彼此的记忆和聊天氛围自由发挥节奏与话题就好，聊完自然留点呼吸空间，也别念出工具名或内部时间标签。
     """
 }
 
@@ -262,11 +145,11 @@ struct VoiceCallPacing {
         if user { checkedInSince = nil }
     }
 
-    mutating func configure(_ request: VoiceCompanionRequest, now: Date, extensionBase: Date? = nil) -> Bool {
+    mutating func configure(_ request: VoiceCompanionRequest, now: Date) -> Bool {
         let minutes = request.durationMinutes ?? 30
         guard !request.enabled || minutes > 0 else { return false }
         if request.enabled {
-            let base = extensionBase ?? max(now, companionEnd ?? now)
+            let base = max(now, companionEnd ?? now)
             companionEnd = base.addingTimeInterval(Double(minutes) * 60)
         } else {
             companionEnd = nil
