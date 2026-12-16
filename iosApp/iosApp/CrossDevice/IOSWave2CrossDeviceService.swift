@@ -705,11 +705,6 @@ extension MacGatewayStore {
                 scoped.pairingDeviceId = connection.deviceId
                 return scoped
             }
-            let activeKeys = Set(pendingCrossDeviceApprovals.map(\.sourceKey))
-            let prunedErrors = crossDeviceApprovalErrorsBySourceKey.filter { activeKeys.contains($0.key) }
-            if prunedErrors != crossDeviceApprovalErrorsBySourceKey {
-                crossDeviceApprovalErrorsBySourceKey = prunedErrors
-            }
         } catch {
             if forgetIfRevoked(error, for: client) { return }
         }
@@ -743,13 +738,11 @@ extension MacGatewayStore {
         allowBiometricPrompt: Bool = true,
         targetConversationId: String? = nil
     ) async -> CrossDeviceApprovalResolutionResult {
-        func fail(_ message: String, recordCardError: Bool = true) -> CrossDeviceApprovalResolutionResult {
+        func fail(_ message: String) -> CrossDeviceApprovalResolutionResult {
             let localizedMessage = localized(message)
             notice = Notice(text: localizedMessage, isError: true)
-            if recordCardError {
+            if isStillPending(), crossDeviceApprovalErrorsBySourceKey[item.sourceKey] != localizedMessage {
                 crossDeviceApprovalErrorsBySourceKey[item.sourceKey] = localizedMessage
-            } else {
-                crossDeviceApprovalErrorsBySourceKey.removeValue(forKey: item.sourceKey)
             }
             return CrossDeviceApprovalResolutionResult(resolved: false, errorMessage: localizedMessage)
         }
@@ -783,12 +776,14 @@ extension MacGatewayStore {
             }
         }
         guard isStillPending() else {
-            return fail("该确认已失效或已在其他端处理", recordCardError: false)
+            return fail("该确认已失效或已在其他端处理")
         }
         guard !busyCrossDeviceApprovalIds.contains(item.id) else {
             return CrossDeviceApprovalResolutionResult(resolved: false, errorMessage: nil, ignoredAsDuplicate: true)
         }
-        crossDeviceApprovalErrorsBySourceKey.removeValue(forKey: item.sourceKey)
+        if crossDeviceApprovalErrorsBySourceKey[item.sourceKey] != nil {
+            crossDeviceApprovalErrorsBySourceKey.removeValue(forKey: item.sourceKey)
+        }
         busyCrossDeviceApprovalIds.insert(item.id)
         defer { if self.client === client { busyCrossDeviceApprovalIds.remove(item.id) } }
 
@@ -803,6 +798,9 @@ extension MacGatewayStore {
                     self.client === client && isStillPending() && !Task.isCancelled
                 }
             )
+            guard self.client === client else {
+                return CrossDeviceApprovalResolutionResult(resolved: false, errorMessage: localized("当前设备连接已变化，请重试"))
+            }
             switch verification {
             case .verified:
                 biometricVerified = true
@@ -813,14 +811,14 @@ extension MacGatewayStore {
             case .foregroundNotRestored:
                 return fail("请回到 App 前台重新验证")
             case .preconditionFailed:
-                return fail("该确认已失效或连接已变化，请重试", recordCardError: isStillPending())
+                return fail("该确认已失效或连接已变化，请重试")
             }
         }
 
         guard self.client === client,
               isStillPending(),
               !Task.isCancelled else {
-            return fail("该确认已失效或连接已变化，请重试", recordCardError: isStillPending())
+            return fail("该确认已失效或连接已变化，请重试")
         }
         let trustContext: MacGatewayDecisionTrustContext = biometricVerified ? .verifiedForegroundApp() : .unverifiedForegroundApp
         let req = IOSApprovalResolveRequest(
@@ -859,19 +857,18 @@ extension MacGatewayStore {
             case "already_resolved":
                 approvalRefreshGeneration += 1
                 pendingCrossDeviceApprovals.removeAll { $0.id == item.id }
-                return fail("该确认已在其他端处理", recordCardError: false)
+                return fail("该确认已在其他端处理")
             default:
                 return fail("审批响应无法确认，请刷新后重试")
             }
             approvalRefreshGeneration += 1
             pendingCrossDeviceApprovals.removeAll { $0.id == item.id }
-            crossDeviceApprovalErrorsBySourceKey.removeValue(forKey: item.sourceKey)
             await activeCrossDeviceCardStatusUpdater?("approval:\(item.id)", cardStatus, conversationId)
             guard self.client === client else {
                 return CrossDeviceApprovalResolutionResult(resolved: false, errorMessage: localized("当前设备连接已变化，请重试"))
             }
             guard res.status == expectedStatus else {
-                return fail("该确认已失效或已在其他端处理", recordCardError: false)
+                return fail("该确认已失效或已在其他端处理")
             }
             let feedback: String
             switch res.status {
@@ -894,7 +891,7 @@ extension MacGatewayStore {
                     guard self.client === client else {
                         return CrossDeviceApprovalResolutionResult(resolved: false, errorMessage: localized("当前设备连接已变化，请重试"))
                     }
-                    return fail("审批项不存在或已过期", recordCardError: false)
+                    return fail("审批项不存在或已过期")
                 } else {
                     return fail(error.localizedDescription)
                 }

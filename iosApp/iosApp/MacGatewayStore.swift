@@ -1,6 +1,7 @@
 import Foundation
 #if canImport(LocalAuthentication)
 import LocalAuthentication
+import Synchronization
 #endif
 import Observation
 import UIKit
@@ -17,46 +18,59 @@ protocol MacGatewayBiometricAuthenticating: Sendable {
 @MainActor
 final class MacGatewayBiometricApprovalGate {
     private var isLocked = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
     var isActive: Bool { isLocked }
 
-    func withExclusiveAccess<T>(_ operation: @MainActor () async -> T) async -> T {
+    @discardableResult
+    func withExclusiveAccess<T>(_ operation: @MainActor () async -> T) async -> T? {
+        guard !Task.isCancelled else { return nil }
         if isLocked {
-            await withCheckedContinuation { continuation in
-                waiters.append(continuation)
+            let id = UUID()
+            let acquired = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    waiters.append((id, continuation))
+                }
+            } onCancel: {
+                Task { @MainActor in
+                    guard let index = self.waiters.firstIndex(where: { $0.id == id }) else { return }
+                    self.waiters.remove(at: index).continuation.resume(returning: false)
+                }
             }
+            guard acquired else { return nil }
         } else {
             isLocked = true
         }
         defer {
             if !waiters.isEmpty {
-                let next = waiters.removeFirst()
-                next.resume()
+                waiters.removeFirst().continuation.resume(returning: true)
             } else {
                 isLocked = false
             }
         }
+        guard !Task.isCancelled else { return nil }
         return await operation()
     }
 }
 
 struct MacGatewayLocalBiometricAuthenticator: MacGatewayBiometricAuthenticating {
-    @MainActor private static let sharedGate = MacGatewayBiometricApprovalGate()
-
     func verifyForegroundApproval(reason: String) async -> Bool {
         #if canImport(LocalAuthentication)
-        return await Self.sharedGate.withExclusiveAccess {
-            let context = LAContext()
-            var error: NSError?
-            guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
-                return false
+        let context = Mutex(LAContext())
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                context.withLock { auth in
+                    guard !Task.isCancelled, auth.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    auth.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, _ in
+                        continuation.resume(returning: success)
+                    }
+                }
             }
-            do {
-                return try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
-            } catch {
-                return false
-            }
+        } onCancel: {
+            context.withLock { $0.invalidate() }
         }
         #else
         return false
@@ -416,7 +430,18 @@ final class MacGatewayStore {
     @ObservationIgnored lazy var peerScreenPreviewController = PeerScreenPreviewController()
     @ObservationIgnored private var peerDirectWired = false
     /// Wave 2 Approve Anywhere, Live Presence, Unified Sync, Remote Screen Peek & Handoff state.
-    var pendingCrossDeviceApprovals: [IOSPendingApprovalItem] = []
+    var pendingCrossDeviceApprovals: [IOSPendingApprovalItem] = [] {
+        didSet {
+            // Refresh, event streams and local decisions all remove pending items here.
+            guard !crossDeviceApprovalErrorsBySourceKey.isEmpty else { return }
+            let now = Int64(Date().timeIntervalSince1970 * 1_000)
+            let keys = Set(pendingCrossDeviceApprovals.lazy.filter { ($0.expiresAtMs ?? .max) > now }.map(\.sourceKey))
+            let remaining = crossDeviceApprovalErrorsBySourceKey.filter { keys.contains($0.key) }
+            if remaining != crossDeviceApprovalErrorsBySourceKey {
+                crossDeviceApprovalErrorsBySourceKey = remaining
+            }
+        }
+    }
     var busyCrossDeviceApprovalIds: Set<String> = []
     var crossDeviceApprovalErrorsBySourceKey: [String: String] = [:]
     @ObservationIgnored var approvalRefreshGeneration = 0
@@ -513,9 +538,6 @@ final class MacGatewayStore {
             lastUploadedPushToken = nil
             pendingCrossDeviceApprovals = []
             busyCrossDeviceApprovalIds = []
-            if !crossDeviceApprovalErrorsBySourceKey.isEmpty {
-                crossDeviceApprovalErrorsBySourceKey = [:]
-            }
             incomingHandoffs = []
             autoAcceptingHandoffIds.removeAll()
             pendingReturnResultHandoffsByConversation.removeAll()
@@ -2411,53 +2433,25 @@ final class MacGatewayStore {
 
     @MainActor
     private final class BiometricForegroundWaiter {
-        private var continuation: CheckedContinuation<Void, Never>?
-        private var pendingWake = false
-        private var step: UInt64 = 0
+        private var delay: Task<Void, Error>?
+        private(set) var interrupted = false
 
-        func signal() {
-            if let continuation {
-                self.continuation = nil
-                continuation.resume()
-            } else {
-                pendingWake = true
-            }
+        func signal(interrupted: Bool) {
+            // Keep a real background transition even if the app returns before this task resumes.
+            if interrupted { self.interrupted = true }
+            delay?.cancel()
         }
 
         func wait(nanoseconds: UInt64) async {
-            if pendingWake || Task.isCancelled {
-                pendingWake = false
-                return
-            }
-            step &+= 1
-            let currentStep = step
-            var sleepTask: Task<Void, Never>?
+            let sleep = Task { try await Task.sleep(nanoseconds: nanoseconds) }
+            delay = sleep
             await withTaskCancellationHandler {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    if pendingWake || Task.isCancelled {
-                        pendingWake = false
-                        cont.resume()
-                        return
-                    }
-                    continuation = cont
-                    sleepTask = Task { @MainActor [weak self] in
-                        try? await Task.sleep(nanoseconds: nanoseconds)
-                        guard let self, self.step == currentStep, let pending = self.continuation else { return }
-                        self.continuation = nil
-                        pending.resume()
-                    }
-                }
+                _ = await sleep.result
             } onCancel: {
-                Task { @MainActor in
-                    self.signal()
-                }
+                sleep.cancel()
             }
-            sleepTask?.cancel()
+            delay = nil
         }
-    }
-
-    func verifyBiometricForCrossDeviceApproval(reason: String) async -> Bool {
-        await biometricAuthenticator.verifyForegroundApproval(reason: reason)
     }
 
     /// 串行执行高危审批的生物识别 + 前台恢复校验，防止多张审批卡并发拉起 Face ID 互相把 App 留在 `.inactive`。
@@ -2473,18 +2467,36 @@ final class MacGatewayStore {
         if !queuedBehindPeer && !isApplicationForeground() {
             return .requiresForeground
         }
+        let waiter = BiometricForegroundWaiter()
+        let center = NotificationCenter.default
+        let names = [
+            UIApplication.didBecomeActiveNotification, UIScene.didActivateNotification,
+            UIApplication.didEnterBackgroundNotification, UIScene.didEnterBackgroundNotification,
+            UIApplication.protectedDataWillBecomeUnavailableNotification
+        ]
+        let tokens = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    // A single window can leave the foreground while another remains active.
+                    waiter.signal(interrupted: name == UIApplication.didEnterBackgroundNotification
+                        || name == UIApplication.protectedDataWillBecomeUnavailableNotification
+                        || self.isApplicationInBackground())
+                }
+            }
+        }
+        defer { tokens.forEach(center.removeObserver) }
         return await biometricApprovalGate.withExclusiveAccess {
             guard !Task.isCancelled, beforePrompt?() ?? true else {
                 return .preconditionFailed
             }
-            guard !isApplicationInBackground() else {
+            guard !waiter.interrupted, !isApplicationInBackground() else {
                 return .requiresForeground
             }
             if !isApplicationForeground() {
                 guard queuedBehindPeer else {
                     return .requiresForeground
                 }
-                let restored = await waitForApplicationForegroundAfterBiometric()
+                let restored = await waitForApplicationForegroundAfterBiometric(waiter)
                 guard restored else {
                     return .requiresForeground
                 }
@@ -2492,57 +2504,34 @@ final class MacGatewayStore {
                     return .preconditionFailed
                 }
             }
-            let verified = await verifyBiometricForCrossDeviceApproval(reason: reason)
+            let verified = await biometricAuthenticator.verifyForegroundApproval(reason: reason)
             guard verified else {
                 return .biometricFailed
             }
-            let foregroundRestored = await waitForApplicationForegroundAfterBiometric()
+            let foregroundRestored = await waitForApplicationForegroundAfterBiometric(waiter)
             guard foregroundRestored else {
                 return .foregroundNotRestored
             }
             return .verified
-        }
+        } ?? .preconditionFailed
     }
 
     /// Face ID / Touch ID 弹窗收起瞬间，`UIApplication.applicationState` 会短暂处于 `.inactive`
     /// （尚未触发 `didBecomeActive`）。在窗口内同时监听系统前台/后台通知与轮询等待恢复 `.active`，
     /// 一旦检测到真正进入 `.background` 立即拒绝，既修复真机验证通过被误拦，又不放松后台安全边界。
-    func waitForApplicationForegroundAfterBiometric(
+    private func waitForApplicationForegroundAfterBiometric(
+        _ waiter: BiometricForegroundWaiter,
         maxWaitNanoseconds: UInt64 = 4_000_000_000,
         pollIntervalNanoseconds: UInt64 = 25_000_000
     ) async -> Bool {
-        if isApplicationInBackground() { return false }
-        if isApplicationForeground() { return true }
         let deadline = DispatchTime.now().uptimeNanoseconds &+ maxWaitNanoseconds
-        let waiter = BiometricForegroundWaiter()
-        let center = NotificationCenter.default
-        let observedNames: [Notification.Name] = [
-            UIApplication.didBecomeActiveNotification,
-            UIScene.didActivateNotification,
-            UIApplication.didEnterBackgroundNotification,
-            UIScene.didEnterBackgroundNotification,
-        ]
-        let tokens = observedNames.map { name in
-            center.addObserver(forName: name, object: nil, queue: .main) { _ in
-                Task { @MainActor in
-                    waiter.signal()
-                }
-            }
-        }
-        defer {
-            for token in tokens {
-                center.removeObserver(token)
-            }
-        }
-        while !Task.isCancelled {
-            if isApplicationInBackground() { return false }
+        while !Task.isCancelled && !waiter.interrupted && !isApplicationInBackground() {
             if isApplicationForeground() { return true }
             let now = DispatchTime.now().uptimeNanoseconds
-            if now >= deadline { break }
-            let sleepNs = min(pollIntervalNanoseconds, deadline &- now)
-            await waiter.wait(nanoseconds: sleepNs)
+            guard now < deadline else { return false }
+            await waiter.wait(nanoseconds: min(pollIntervalNanoseconds, deadline - now))
         }
-        return !Task.isCancelled && !isApplicationInBackground() && isApplicationForeground()
+        return false
     }
 
     func localized(_ key: String) -> String {

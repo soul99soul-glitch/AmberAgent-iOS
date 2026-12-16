@@ -384,6 +384,11 @@ final class CrossDevicePhase2Tests: XCTestCase {
         streamHolder.continuation.yield(#"data: {"eventSeq":11,"eventId":"e11","type":"approval.created","occurredAtMs":1765000000000,"payload":{"id":"apr-sse-1","kind":"tool_approval","toolCallId":"tc-1","toolName":"shell","detail":"rm -rf tmp","highRisk":true,"riskLevel":"L3","requiresLocalApproval":true,"sourceDeviceId":"mac-1","sourcePlatform":"macos","createdAtMs":1765000000000,"expiresAtMs":9999999999000}}"#)
         streamHolder.continuation.yield("")
 
+        for _ in 0..<40 where store.pendingCrossDeviceApprovals.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let pending = try XCTUnwrap(store.pendingCrossDeviceApprovals.first)
+        store.crossDeviceApprovalErrorsBySourceKey[pending.sourceKey] = "请重试"
         streamHolder.continuation.yield("id: 12")
         streamHolder.continuation.yield("event: approval.resolved")
         streamHolder.continuation.yield(#"data: {"eventSeq":12,"eventId":"e12","type":"approval.resolved","occurredAtMs":1765000001000,"payload":{"id":"apr-sse-1","status":"approved"}}"#)
@@ -399,6 +404,7 @@ final class CrossDevicePhase2Tests: XCTestCase {
         }
         XCTAssertEqual(store.lastCrossDeviceEventSeq, 13)
         XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty, "approval.resolved must clear pending approval")
+        XCTAssertNil(store.crossDeviceApprovalError(for: pending))
         XCTAssertEqual(statusUpdates.last?.0, "approval:apr-sse-1")
         XCTAssertEqual(statusUpdates.last?.1, .done)
         XCTAssertTrue(insertedCards.contains { $0.kind == .orchestration && $0.cardId == "orch:1" })
@@ -1673,6 +1679,7 @@ final class CrossDevicePhase2Tests: XCTestCase {
 
         var isForeground = false
         var isBackground = true
+        var resumeImmediately = false
         var backgroundTransitionTask: Task<Void, Never>?
         defer { backgroundTransitionTask?.cancel() }
 
@@ -1693,6 +1700,11 @@ final class CrossDevicePhase2Tests: XCTestCase {
                     try? await Task.sleep(nanoseconds: 80_000_000)
                     isBackground = true
                     NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+                    if resumeImmediately {
+                        isBackground = false
+                        isForeground = true
+                        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+                    }
                 }
             },
             isApplicationForeground: { isForeground },
@@ -1728,6 +1740,40 @@ final class CrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(recorder.biometricCalls, 1)
         XCTAssertEqual(recorder.resolveCount, 0)
         XCTAssertLessThan(postBgElapsedMs, 1_000, "Must abort immediately on real background instead of waiting full timeout")
+
+        // A rapid return before the waiter resumes must not revalidate the previous prompt.
+        isForeground = true
+        isBackground = false
+        resumeImmediately = true
+        let bounced = await store.resolveCrossDeviceApprovalDetailed(item: item, decision: "approve")
+        XCTAssertFalse(bounced.resolved)
+        XCTAssertEqual(recorder.resolveCount, 0)
+    }
+
+    func testCancelledMacApprovalLeavesQueueWhileCloudPromptIsStillOpen() async throws {
+        let suite = "test.xdev2.biometric.cancel.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cloud = makeStore(defaults: defaults)
+        let mac = cloud.slot(for: .mac)
+        XCTAssertTrue(mac.biometricApprovalGate === cloud.biometricApprovalGate)
+        var cancelledResult: MacGatewayStore.BiometricForegroundVerificationOutcome?
+        await cloud.biometricApprovalGate.withExclusiveAccess {
+            let queued = Task { @MainActor in
+                cancelledResult = await mac.performSerializedBiometricForegroundVerification(
+                    reason: "Mac", allowBiometricPrompt: true
+                )
+            }
+            await Task.yield()
+            queued.cancel()
+            for _ in 0..<30 where cancelledResult == nil {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(cancelledResult, .preconditionFailed)
+        }
+        let next = await cloud.performSerializedBiometricForegroundVerification(reason: "Cloud", allowBiometricPrompt: true)
+        XCTAssertEqual(next, .verified)
+        XCTAssertFalse(cloud.biometricApprovalGate.isActive)
     }
 
     func testConcurrentHighRiskApprovalsSerializeBiometricAndDoNotFalseFailForeground() async throws {
@@ -1922,7 +1968,11 @@ final class CrossDevicePhase2Tests: XCTestCase {
         @MainActor
         final class ToggleBiometric: MacGatewayBiometricAuthenticating {
             var shouldApprove = false
-            func verifyForegroundApproval(reason: String) async -> Bool { shouldApprove }
+            var onPrompt: (() -> Void)?
+            func verifyForegroundApproval(reason: String) async -> Bool {
+                onPrompt?()
+                return shouldApprove
+            }
         }
         let bio = ToggleBiometric()
         let store = MacGatewayStore(
@@ -1968,6 +2018,14 @@ final class CrossDevicePhase2Tests: XCTestCase {
         let okA = await store.resolveCrossDeviceApprovalDetailed(item: itemA, decision: "approve")
         XCTAssertTrue(okA.resolved)
         XCTAssertNil(store.crossDeviceApprovalError(for: itemA))
+        XCTAssertTrue(store.crossDeviceApprovalErrorsBySourceKey.isEmpty)
+
+        // A late failure from a replaced connection must not recreate the old error.
+        store.pendingCrossDeviceApprovals = [itemA]
+        bio.shouldApprove = false
+        bio.onPrompt = { [weak store] in store?.client = nil }
+        let stale = await store.resolveCrossDeviceApprovalDetailed(item: itemA, decision: "approve")
+        XCTAssertFalse(stale.resolved)
         XCTAssertTrue(store.crossDeviceApprovalErrorsBySourceKey.isEmpty)
     }
 }
