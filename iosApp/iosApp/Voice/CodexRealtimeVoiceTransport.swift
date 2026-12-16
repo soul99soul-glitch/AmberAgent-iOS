@@ -1194,9 +1194,9 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         guard !trimmedPrompt.isEmpty, activeDelegationItemId != itemId,
               seenDelegationItemIds.insert(itemId).inserted else { return }
 
-        if trimmedPrompt.hasPrefix(VoiceCompanionRequest.name) {
-            let json = String(trimmedPrompt.dropFirst(VoiceCompanionRequest.name.count))
-            let result = VoiceCompanionRequest.decode(json).flatMap { callbacks?.setCompanion?($0) }
+        let companionAttempt = VoiceCompanionRequest.parseDelegationPrompt(trimmedPrompt)
+        if companionAttempt.matched {
+            let result = companionAttempt.request.flatMap { callbacks?.setCompanion?($0) }
             answerDelegation(itemId, result ?? "陪伴设置参数不完整，请重新确认。")
             return
         }

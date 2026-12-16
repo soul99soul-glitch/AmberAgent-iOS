@@ -1041,18 +1041,15 @@ actor CodexRealtimeSignalingClient {
         )
         for payload in payloads {
             try Task.checkCancellation()
+            guard isCurrentSocket(socket) else { throw CodexRealtimeError.sidebandNotConnected }
             try await socket.sendText(payload)
         }
     }
 
     func sendProactive(_ text: String) async throws {
-        guard let socket = activeSocket else { throw CodexRealtimeError.sidebandNotConnected }
-        let item = CodexRealtimeInitialItem(role: .user, text: text).jsonObject()
-        let payload = try JSONSerialization.data(withJSONObject: ["type": "conversation.item.create", "item": item])
-        try await socket.sendText(String(decoding: payload, as: UTF8.self))
-        try Task.checkCancellation()
-        guard isCurrentSocket(socket) else { throw CodexRealtimeError.sidebandNotConnected }
-        try await socket.sendText(#"{"type":"response.create"}"#)
+        // Frameless Bidi (`quicksilver=v2` on `/v1/live`) speaks injected prompts via
+        // chunked `session.context.append` on the `speakable` channel rather than `/v1/realtime` events.
+        try await sendSessionContextAppend(text: text, channel: .speakable)
     }
 
     func closeGracefully() async {

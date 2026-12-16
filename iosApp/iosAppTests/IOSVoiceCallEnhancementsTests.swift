@@ -266,10 +266,11 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         func tick(_ seconds: TimeInterval, busy: Bool = false) -> VoiceCallPacing.Pulse? {
             clock.pulse(now: start.addingTimeInterval(seconds), busy: busy, hasWork: false)
         }
-        XCTAssertNil(tick(19))
-        XCTAssertNil(tick(20, busy: true))
+        XCTAssertNil(tick(9))
+        XCTAssertNil(tick(10, busy: true))
+        XCTAssertEqual(tick(11), .companion(minutesLeft: 30))
+        XCTAssertNil(tick(20))
         XCTAssertEqual(tick(21), .companion(minutesLeft: 30))
-        XCTAssertNil(tick(40))
         XCTAssertEqual(tick(560), .companion(minutesLeft: 21))
         XCTAssertEqual(tick(1680), .offerExtension)
         XCTAssertEqual(tick(1700), .companion(minutesLeft: 2))
@@ -378,7 +379,7 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertTrue(executor.startedItemIds.isEmpty)
     }
 
-    func testCodexProactiveSpeechCreatesItemThenRequestsResponse() async throws {
+    func testCodexProactiveSpeechUsesSpeakableSessionContextAppend() async throws {
         let signaling = makeStubSignalingClient()
         let transport = CodexRealtimeVoiceTransport(
             signalingClient: signaling.client, peerEngine: MockPeerEngine(),
@@ -387,11 +388,220 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         try await transport.start()
         defer { transport.stop() }
         try await transport.sendProactive("刚才有结果了。")
-        let sent = try signaling.socket.sentTexts.suffix(2).map {
-            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        let last = try XCTUnwrap(signaling.socket.sentTexts.last)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any])
+        XCTAssertEqual(obj["type"] as? String, "session.context.append")
+        XCTAssertEqual(obj["channel"] as? String, "speakable")
+        let content = try XCTUnwrap(obj["content"] as? [[String: Any]])
+        XCTAssertEqual(content.first?["type"] as? String, "input_text")
+        XCTAssertEqual(content.first?["text"] as? String, "刚才有结果了。")
+    }
+
+    func testCompanionIntentParserAndDelegationPromptCoverNaturalUtterancesWithoutFalsePositives() throws {
+        // Explicit start requests with Arabic & Chinese numerals.
+        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪我聊 20 分钟", currentlyActive: false)?.durationMinutes, 20)
+        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪我聊二十分钟吧，外面好冷", currentlyActive: false)?.durationMinutes, 20)
+        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪我半小时", currentlyActive: false)?.durationMinutes, 30)
+        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪聊四十五分钟", currentlyActive: false)?.durationMinutes, 45)
+        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪我聊一个半小时", currentlyActive: false)?.durationMinutes, 90)
+        let defaultStart = try XCTUnwrap(VoiceCompanionRequest.inferFromUserUtterance("开启陪伴模式", currentlyActive: false))
+        XCTAssertTrue(defaultStart.enabled)
+        XCTAssertNil(defaultStart.durationMinutes)
+
+        // Extension and exit when active.
+        let ext = try XCTUnwrap(VoiceCompanionRequest.inferFromUserUtterance("再陪我 15 分钟", currentlyActive: true))
+        XCTAssertTrue(ext.enabled)
+        XCTAssertEqual(ext.durationMinutes, 15)
+        let exitReq = try XCTUnwrap(VoiceCompanionRequest.inferFromUserUtterance("退出陪伴模式", currentlyActive: true))
+        XCTAssertFalse(exitReq.enabled)
+
+        // Negations, past-tense mentions, and unrelated durations must NOT trigger.
+        for nonTrigger in [
+            "不用陪我聊",
+            "昨天陪我聊了20分钟",
+            "帮我查一下陪聊软件",
+            "提醒我20分钟后喝水",
+            "退出陪伴模式"
+        ] {
+            XCTAssertNil(VoiceCompanionRequest.inferFromUserUtterance(nonTrigger, currentlyActive: false), nonTrigger)
         }
-        XCTAssertEqual(sent.compactMap { $0["type"] as? String }, ["conversation.item.create", "response.create"])
-        XCTAssertTrue(signaling.socket.sentTexts.contains { $0.contains("刚才有结果了") })
+
+        // Resilient decoding & Codex delegation formats.
+        let paren = VoiceCompanionRequest.parseDelegationPrompt(#"set_voice_companion_mode({"enabled":true,"duration_minutes":"20","context_hint":"冬夜散步"})"#)
+        XCTAssertTrue(paren.matched)
+        XCTAssertEqual(paren.request, VoiceCompanionRequest(enabled: true, durationMinutes: 20, contextHint: "冬夜散步"))
+
+        let kv = VoiceCompanionRequest.parseDelegationPrompt(#"voice_call(action="set_voice_companion_mode", enabled=true, durationMinutes=25)"#)
+        XCTAssertTrue(kv.matched)
+        XCTAssertEqual(kv.request?.enabled, true)
+        XCTAssertEqual(kv.request?.durationMinutes, 25)
+    }
+
+    func testCascadedCompanionModeActivatesFromVerbalRequestPulsesAfterSilenceAndStopsOnExpiry() async throws {
+        let model = Model(
+            modelId: "companion-fixture", displayName: "Companion Fixture", id: KotlinUuid.companion.random(),
+            type: .chat, customHeaders: [], customBodies: [], inputModalities: [], outputModalities: [], abilities: [],
+            tools: Set<BuiltInTools>(), contextWindowTokens: nil, providerOverwrite: nil
+        )
+        let providerSetting = ProviderSetting.OpenAI(
+            id: KotlinUuid.companion.random(), enabled: true, name: "Fixture", models: [model],
+            balanceOption: BalanceOption(enabled: false, apiPath: "", resultPath: ""), builtIn: false,
+            descriptionText: nil, shortDescriptionText: nil, apiKey: "synthetic-key", baseUrl: "https://example.test/v1",
+            chatCompletionsPath: "/chat/completions", useResponseApi: false, authMode: .apiKey, brand: .generic
+        )
+        let settings = makeIsolatedSettingsStore()
+        _ = settings.addProvider(providerSetting)
+        settings.setCurrentChatModelId(model.id.description())
+        settings.setCurrentAssistantChatModelId(model.id.description())
+        var voicePrefs = settings.voiceSettings
+        voicePrefs.callEngineMode = .cascaded
+        settings.voiceSettings = voicePrefs
+        let cloudProfile = TtsEngineProfile(
+            id: "companion-test-tts", name: "Companion TTS", provider: .openaiCompatible,
+            baseUrl: "https://example.test/v1", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
+            model: "gpt-4o-mini-tts", voiceId: "coral", speed: 1.0, instructions: "", streaming: true
+        )
+        settings.upsertTtsProfile(cloudProfile, apiKey: "sk-companion-test", activate: true)
+
+        let ttsRecorder = RecordingCompanionTTS()
+        let audioBackend = ImmediateCompanionAudioBackend()
+        let ttsPlayer = IOSTTSPlayer(cloudSynthesizer: ttsRecorder, playbackBackend: audioBackend)
+
+        let auxProvider = ScriptedCompanionAuxProvider(responses: [
+            "<think>翻一下用户的爱好和记忆</think>外面风大吧，想起你喜欢冬夜散步配爵士乐，今天戴耳机了吗？",
+            "对了，上次你还提到想找部轻松的老电影周末看，有想好挑哪一部没？"
+        ])
+        let vm = ChatViewModel(
+            settingsStore: SettingsStore(userDefaults: settings.defaults),
+            sharedSettings: settings,
+            autoGenerateResponses: false,
+            auxiliaryTextProvider: auxProvider
+        )
+        let transport = MockCascadedVoiceTransport(replyText: "好的，外面冷，我陪你聊二十分钟。")
+        let hobbyRecord = MemoryRecord(
+            id: 1,
+            content: "喜欢冬夜散步和听爵士乐",
+            scope: .core,
+            kind: .user,
+            assistantId: "__global__",
+            sourceConversationId: nil,
+            sourceMessageIds: [],
+            supersedesIds: [],
+            expiresAt: nil,
+            confidence: 0.95,
+            pinned: true,
+            archived: false,
+            createdAt: 1,
+            updatedAt: 1,
+            lastUsedAt: nil,
+            topicTitle: nil,
+            memberIds: [],
+            lastReinforcedAt: nil
+        )
+        let session = VoiceCallSession(
+            permissionChecker: GrantedPermissionChecker(),
+            audioPipeline: NoopAudioPipeline(),
+            cuePlayer: NoopCuePlayer(),
+            ttsPlayer: ttsPlayer,
+            transportFactory: { transport },
+            postCallDigestEnabled: false,
+            memoryRecordsProvider: { [hobbyRecord] },
+            allowsGlobalMemoryProvider: { _ in true }
+        )
+
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertFalse(session.isCompanionModeActive)
+
+        // 1. User says "陪我聊 20 分钟"; transport only confirms verbally without calling any tool.
+        session.handleCommittedUserTranscript("陪我聊 20 分钟")
+        try await waitUntil { ttsRecorder.spokenTexts.contains { $0.contains("二十分钟") } && session.phase == .listening }
+        XCTAssertTrue(session.isCompanionModeActive)
+        let endAfterStart = try XCTUnwrap(session.companionEndDate)
+        XCTAssertGreaterThan(endAfterStart.timeIntervalSinceNow, 19 * 60)
+        XCTAssertLessThanOrEqual(endAfterStart.timeIntervalSinceNow, 20.5 * 60)
+
+        // 2. Before 10s silence: no proactive generation yet.
+        let t0 = Date()
+        session.pollProactiveVoice(now: t0.addingTimeInterval(8))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(auxProvider.prompts.count, 0)
+
+        // 3. After >= 10s user silence: automatically generates proactive topic with memory & strips <think>, then speaks via TTS.
+        session.pollProactiveVoice(now: t0.addingTimeInterval(11))
+        try await waitUntil {
+            auxProvider.prompts.count == 1
+                && ttsRecorder.spokenTexts.contains { $0.contains("冬夜散步") }
+                && session.phase == .listening
+        }
+        XCTAssertTrue(auxProvider.prompts[0].contains("喜欢冬夜散步和听爵士乐"))
+        XCTAssertTrue(auxProvider.prompts[0].contains("陪伴还剩约"))
+        XCTAssertFalse(ttsRecorder.spokenTexts.joined().contains("<think>"))
+        XCTAssertTrue(vm.messages.contains { $0.toText().contains("爵士乐") })
+
+        // 4. Continued silence triggers the next proactive turn and plays via TTS.
+        session.pollProactiveVoice(now: t0.addingTimeInterval(22))
+        try await waitUntil {
+            auxProvider.prompts.count == 2
+                && ttsRecorder.spokenTexts.contains { $0.contains("老电影") }
+                && session.phase == .listening
+        }
+
+        // 5. After 20 minutes expire: speaks farewell via TTS and ends call, stopping further proactive generation.
+        session.pollProactiveVoice(now: endAfterStart.addingTimeInterval(5))
+        try await waitUntil { !session.isActive && ttsRecorder.spokenTexts.contains { $0.contains("说好的时间到了") } }
+        XCTAssertFalse(session.isCompanionModeActive)
+        XCTAssertEqual(auxProvider.prompts.count, 2)
+    }
+
+    func testRealtimeCompanionDeduplicatesToolCallAndIgnoresOutdoorAmbientNoise() async throws {
+        let settings = makeIsolatedSettingsStore()
+        var preferences = settings.voiceSettings
+        preferences.callEngineMode = .codexRealtime
+        settings.voiceSettings = preferences
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let transport = MockRealtimeVoiceTransport()
+        let session = VoiceCallSession(
+            permissionChecker: GrantedPermissionChecker(),
+            audioPipeline: NoopAudioPipeline(),
+            cuePlayer: NoopCuePlayer(),
+            realtimeTransportFactory: { _ in transport },
+            postCallDigestEnabled: false
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+
+        // User asks for 20 min companion; both inferred fallback and explicit tool fire on the same turn -> must NOT double to 40m.
+        transport.emitUserTurn("陪我聊 20 分钟")
+        XCTAssertTrue(session.isCompanionModeActive)
+        let toolReply = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 20, contextHint: "外面很冷"))
+        XCTAssertTrue(toolReply?.contains("20 分钟") == true)
+        let endAfterDedup = try XCTUnwrap(session.companionEndDate)
+        XCTAssertLessThanOrEqual(endAfterDedup.timeIntervalSinceNow, 21 * 60)
+
+        transport.emitAssistantTurn("好的，我陪你聊二十分钟。")
+        XCTAssertEqual(session.phase, .listening)
+
+        // Low-level outdoor ambient wind (0.06) and whitespace-only transcript deltas must NOT block proactive companion speech.
+        transport.emitAudioLevels(input: 0.06, output: 0)
+        transport.emitUserDelta("   ")
+        XCTAssertEqual(session.phase, .listening)
+
+        session.pollProactiveVoice(now: Date().addingTimeInterval(11))
+        try await waitUntil { transport.injectedContexts.count == 1 }
+        XCTAssertTrue(transport.injectedContexts[0].text.contains("陪伴还剩约"))
+
+        // Explicit exit stops companion mode without hanging up the call.
+        transport.emitAssistantTurn("外面风大记得拉好衣领。")
+        transport.emitUserTurn("退出陪伴模式")
+        XCTAssertFalse(session.isCompanionModeActive)
+        XCTAssertNil(session.companionEndDate)
+        XCTAssertTrue(session.isActive)
+        transport.emitAssistantTurn("好的，那我先安静听你说。")
+        session.pollProactiveVoice(now: Date().addingTimeInterval(15))
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(transport.injectedContexts.count, 1)
     }
 
     func testRealtimeTransportUsesDualTrackAndThreeStateRoutingAndPreservesDelegationOnReconnect() async throws {
@@ -1426,6 +1636,12 @@ private final class MockRealtimeVoiceTransport: VoiceCallTransport {
     func emitUserSpeechStart() {
         callbacks?.onAudioLevelsChanged?(0.3, 0)
     }
+    func emitAudioLevels(input: Float, output: Float) {
+        callbacks?.onAudioLevelsChanged?(input, output)
+    }
+    func invokeSetCompanion(_ request: VoiceCompanionRequest) -> String? {
+        callbacks?.setCompanion?(request)
+    }
     func emitUserDelta(_ text: String) {
         callbacks?.onUserTranscriptDelta?(UUID().uuidString, text)
     }
@@ -1466,6 +1682,77 @@ private final class NoopAudioPipeline: VoiceAudioPipelineControlling {
     func toggleSpeakerOverride() {}
     func playReadyCue() {}
     func playSubtleThinkingCue() {}
+}
+
+@MainActor
+private final class MockCascadedVoiceTransport: VoiceCallTransport {
+    let transportName = "mock-cascaded"
+    let handlesFullDuplexAudio = false
+    private let replyText: String
+    private var callbacks: VoiceCallTransportCallbacks?
+
+    init(replyText: String) {
+        self.replyText = replyText
+    }
+
+    func attach(callbacks: VoiceCallTransportCallbacks) { self.callbacks = callbacks }
+    func submitUserUtterance(_ text: String) async throws {
+        callbacks?.onAssistantTextDelta(replyText)
+        callbacks?.onAssistantTurnCompleted()
+    }
+    func cancelCurrentTurn() {}
+    func stop() {}
+}
+
+private final class ScriptedCompanionAuxProvider: IOSAgentTextProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var queued: [String]
+    private var recordedPrompts: [String] = []
+
+    init(responses: [String]) {
+        self.queued = responses
+    }
+
+    var prompts: [String] {
+        lock.withLock { recordedPrompts }
+    }
+
+    func generateText(
+        providerSetting: ProviderSetting,
+        messages: [UIMessage],
+        params: TextGenerationParams
+    ) async throws -> MessageChunk {
+        let reply: String = lock.withLock {
+            recordedPrompts.append(messages.map { $0.toText() }.joined(separator: "\n"))
+            return queued.isEmpty ? "" : queued.removeFirst()
+        }
+        return IOSChatForegroundFixtures.chunk(with: IOSChatForegroundFixtures.assistantText(reply))
+    }
+}
+
+private final class RecordingCompanionTTS: CloudTTSSynthesizing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    var spokenTexts: [String] { lock.withLock { recorded } }
+
+    func synthesize(text: String, profile: TtsEngineProfile, apiKey: String?, resolvedBaseUrl: String) async throws -> CloudTTSAudioChunk {
+        lock.withLock { recorded.append(text) }
+        return CloudTTSAudioChunk(data: Data("audio:\(text)".utf8), formatHint: "mp3")
+    }
+}
+
+@MainActor
+private final class ImmediateCompanionAudioBackend: StreamingAudioPlaybackBackend {
+    var onFinishedChunk: (() -> Void)?
+    var onOutputLevelChanged: ((Float) -> Void)?
+
+    func play(audioData: Data) throws {
+        Task { @MainActor [weak self] in
+            self?.onFinishedChunk?()
+        }
+    }
+    func interrupt(fadeOutMs: Int) {}
+    func stopImmediately() {}
 }
 
 @MainActor
