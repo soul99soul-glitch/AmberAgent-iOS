@@ -256,6 +256,10 @@ struct AppShell: View {
                 targetConversationIdHex: conversationId
             )
         }
+        store.continueDeviceReply = { [chatViewModel] reply in
+            Task { await chatViewModel.enqueueDeviceReply(reply) }
+        }
+        store.macSlot?.continueDeviceReply = store.continueDeviceReply
         store.activeCrossDeviceAssistantMessageInserter = assistantInserter
         store.macSlot?.activeCrossDeviceAssistantMessageInserter = assistantInserter
         let autoAcceptor: @MainActor (IOSHandoffItem) async -> Bool = { [chatViewModel] handoff in

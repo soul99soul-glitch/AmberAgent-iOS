@@ -490,6 +490,7 @@ final class DesktopWorkspace {
     @ObservationIgnored var queuedRequestTasks: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored var inFlightHandoffAcceptIds: Set<String> = []
     @ObservationIgnored var inFlightAutoGreetKeys: Set<String> = []
+    @ObservationIgnored var pendingDeviceReplies: [UUID: [CrossDeviceReply]] = [:]
     @ObservationIgnored var pendingAutoGreetByConversation: [UUID: (continuityId: String, sourceDeviceName: String)] = [:]
     @ObservationIgnored var inFlightRoundtripReplyIds: Set<String> = []
     @ObservationIgnored var inFlightRoundtripReturnIds: Set<String> = []

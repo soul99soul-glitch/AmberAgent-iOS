@@ -577,6 +577,8 @@ import Foundation
                     attachments: uploadedAttachments.isEmpty ? nil : uploadedAttachments
                 ))
                 let roundtripId = "rt_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
+                PendingDeviceReply.track(.init(conversationId: conversationId, target: targetDevice.deviceId),
+                                         id: roundtripId, defaults: defaults)
                 let request = DesktopPhase2HandoffCreateRequest(
                     kind: .continue,
                     roundtripId: roundtripId,
@@ -593,15 +595,28 @@ import Foundation
                     continuity: continuity
                 )
                 guard let created = await createPhase2ConversationHandoff(request) else {
+                    _ = PendingDeviceReply.claim(id: roundtripId, conversationId: conversationId,
+                                                 source: targetDevice.deviceId, defaults: defaults)
                     return encodeResult(["ok": false, "error": "send_failed", "message": "暂时无法发给 \(targetDevice.deviceName)，请确认已连接 Amber 云端后重试。"])
+                }
+                let serverID = created.roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let resolvedRoundtripId = serverID.isEmpty ? roundtripId : serverID
+                if resolvedRoundtripId != roundtripId,
+                   PendingDeviceReply.claim(id: roundtripId, conversationId: conversationId,
+                                            source: targetDevice.deviceId, defaults: defaults) {
+                    PendingDeviceReply.track(.init(conversationId: conversationId, target: targetDevice.deviceId),
+                                             id: resolvedRoundtripId, defaults: defaults)
                 }
                 return encodeResult([
                     "ok": true,
-                    "roundtripId": roundtripId,
+                    "roundtripId": resolvedRoundtripId,
                     "handoffId": created.id,
                     "targetDeviceId": targetDevice.deviceId,
                     "targetDeviceName": targetDevice.deviceName,
-                    "awaitingReply": true
+                    "awaitingReply": true,
+                    "message": VoiceCallRuntimeRegistry.shared.isActive(forConversationId: conversationId)
+                        ? "对端正在执行，回执会自动推送到当前通话。"
+                        : "对端正在执行，回执会自动返回当前对话。"
                 ])
 
             case CrossDeviceToolNames.delegateTo:

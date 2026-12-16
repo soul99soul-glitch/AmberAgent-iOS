@@ -476,6 +476,7 @@ struct ChatToolStepModel: Identifiable {
         VoiceCallTool.name: "语音通话",
         VoiceCompanionRequest.name: "调整语音陪伴",
         VoiceCompanionRequest.statusToolName: "查看陪伴状态",
+        CurrentLocationTool.name: "获取当前位置",
         IOSCurrentTimeToolCatalog.toolName: "获取当前时间",
         IOSCurrentTimeToolCatalog.aliasToolName: "获取当前时间",
         PersonalTodoToolCatalog.addToolName: "记录待办",

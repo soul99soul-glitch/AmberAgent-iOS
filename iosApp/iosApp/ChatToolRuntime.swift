@@ -944,6 +944,7 @@ final class ChatToolRuntime {
         .union(BotCollaborationToolCatalog.toolNames)
         .union([IOSMessageReactionToolCatalog.toolName])
         .union(IOSCurrentTimeToolCatalog.supportedToolNames)
+        .union([CurrentLocationTool.name])
         .union(PersonalTodoToolCatalog.toolNames)
         .union([LeaveNoteToolCatalog.toolName])
         .union(IOSRelayToolCatalog.toolNames)
@@ -1222,6 +1223,8 @@ final class ChatToolRuntime {
         case let name where BotCollaborationToolCatalog.toolNames.contains(name):
             true
         case IOSMessageReactionToolCatalog.toolName:
+            true
+        case CurrentLocationTool.name:
             true
         case let name where IOSCurrentTimeToolCatalog.supportedToolNames.contains(name):
             true

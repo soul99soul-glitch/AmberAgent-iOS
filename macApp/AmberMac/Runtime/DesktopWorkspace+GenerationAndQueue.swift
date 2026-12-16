@@ -1853,7 +1853,25 @@ extension DesktopWorkspace {
         return true
     }
 
+    func receiveDeviceReply(_ reply: CrossDeviceReply, expected: Bool) {
+        guard !voiceCall.receiveDeviceReply(reply), expected,
+              let id = UUID(uuidString: reply.conversationId) else { return }
+        pendingDeviceReplies[id, default: []].append(reply)
+        dispatchDeviceReplyIfIdle(for: id)
+    }
+
+    private func dispatchDeviceReplyIfIdle(for id: UUID) {
+        guard let reply = pendingDeviceReplies[id]?.first,
+              !generatingConversationIDs.contains(id), !hasBackgroundWriter(id),
+              let request = try? requestConfiguration(conversationID: id, submission: []) else { return }
+        if startGeneration(conversationID: id, configuration: request.0, apiKey: request.1,
+                           taskTitle: "跨端回执", transientUserPrompt: reply.prompt, disableTools: true) {
+            pendingDeviceReplies[id]?.removeFirst()
+        }
+    }
+
     func dispatchPendingHandoffAutoGreetIfIdle(for conversationID: UUID) {
+        dispatchDeviceReplyIfIdle(for: conversationID)
         guard !generatingConversationIDs.contains(conversationID), !hasBackgroundWriter(conversationID),
               let pending = pendingAutoGreetByConversation.removeValue(forKey: conversationID) else { return }
         triggerHandoffAutoGreet(
@@ -2541,12 +2559,20 @@ extension DesktopWorkspace {
         }
 
         let returnKey = "handoff:return:\(handoff.roundtripKey)"
+        func deliver(_ body: String) {
+            let expected = PendingDeviceReply.claim(id: handoff.roundtripKey, conversationId: targetHex,
+                                                    source: handoff.sourceDeviceId, defaults: cloudSelf?.defaults ?? .standard)
+            receiveDeviceReply(.init(key: returnKey, conversationId: targetHex, source: sourceName, body: body), expected: expected)
+        }
         if let existing = conversations.first(where: { $0.id == targetUUID }),
            let message = existing.messages.first(where: { $0.remoteResultID == returnKey }) {
-            return await persistRemoteAssistantReply(
+            let retryingWrite = unsavedConversationIDs.contains(targetUUID)
+            guard await persistRemoteAssistantReply(
                 resultID: returnKey, sourceLabel: sourceName, text: message.text,
                 images: message.images, conversationIdHex: targetHex
-            )
+            ) else { return false }
+            if retryingWrite { deliver(message.text) }
+            return true
         }
 
         var images: [DesktopMessageImage] = []
@@ -2598,13 +2624,15 @@ extension DesktopWorkspace {
             body = images.isEmpty ? "已在 \(sourceName) 完成处理。" : "已在 \(sourceName) 完成处理，附带截图如下。"
         }
 
-        return await persistRemoteAssistantReply(
+        guard await persistRemoteAssistantReply(
             resultID: returnKey,
             sourceLabel: sourceName,
             text: body,
             images: images,
             conversationIdHex: targetHex
-        )
+        ) else { return false }
+        deliver(body)
+        return true
     }
 
     // MARK: - Unified Cross-Device Chat Roundtrip (2026-12-06 Spec §3–§4)

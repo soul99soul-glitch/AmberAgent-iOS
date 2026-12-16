@@ -1023,11 +1023,11 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
         ))
     }
 
-    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async {
+    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isStopped, !isSilentHandoffInProgress, isSetupComplete, let webSocket else { return }
+        guard !trimmed.isEmpty, !isStopped, !isSilentHandoffInProgress, isSetupComplete, let webSocket else { throw GeminiLiveError.connectionClosed("语音连接暂不可用", recoverable: true) }
         let content = channel == .commentary ? "【系统背景提示，请勿直接复述】\(trimmed)" : trimmed
-        try? await webSocket.send(jsonObject: GeminiLiveWireProtocol.buildRealtimeTextMessage(content))
+        try await webSocket.send(jsonObject: GeminiLiveWireProtocol.buildRealtimeTextMessage(content))
     }
 
     func steerActiveDelegation(_ instruction: String) -> Bool {

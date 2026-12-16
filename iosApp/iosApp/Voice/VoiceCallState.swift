@@ -290,6 +290,8 @@ enum VoiceBargeInPolicy {
 /// Spoken-style system prompt dynamically injected ONLY while a voice call is active
 /// for the current conversation, and immediately revoked upon hang-up.
 enum VoiceCallPromptPolicy {
+    static let peerDelegation = "查询在线设备、查看最新跨端回执，或让 iPhone、小米、OPPO、鸿蒙、Mac 执行任务时，统一调用 delegate_to_main_brain。异步回执会自动推送到当前通话，收到后简短告知用户，勿重复派发。查询当前位置、附近地点或导航打车时，先调用 delegate_to_main_brain 通过 get_current_location 获取定位，再配合地图或出行工具。"
+
     static let sectionName = "voiceCall"
     static let realtimeHangupCommand = #"voice_call(action="end")"#
     static let realtimeHangupInstruction = """
@@ -679,7 +681,7 @@ protocol VoiceCallTransport: AnyObject {
     func attach(callbacks: VoiceCallTransportCallbacks)
     func start() async throws
     func submitUserUtterance(_ text: String) async throws
-    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async
+    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async throws
     func sendProactive(_ text: String) async throws
     func steerActiveDelegation(_ instruction: String) -> Bool
     func setInputMuted(_ muted: Bool)
@@ -697,9 +699,9 @@ extension VoiceCallTransport {
     var hasActiveDelegation: Bool { false }
     var canCancelActiveDelegation: Bool { true }
     func start() async throws {}
-    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async {}
+    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async throws {}
     func sendProactive(_ text: String) async throws {
-        await injectRealtimeContext(text, channel: .speakable)
+        try await injectRealtimeContext(text, channel: .speakable)
     }
     func steerActiveDelegation(_ instruction: String) -> Bool { false }
     func setInputMuted(_ muted: Bool) {}
@@ -720,5 +722,46 @@ enum VoiceCallSummaryFormatter {
 
     static func timelineSummaryText(durationSeconds: Int) -> String {
         "📞 语音通话 · \(formatDuration(seconds: durationSeconds))"
+    }
+}
+
+@MainActor
+final class VoiceDeviceReplies {
+    private var seen = Set<String>()
+    private var waiting: [CrossDeviceReply] = []
+    private var sendingOn: ObjectIdentifier?
+
+    func accept(_ reply: CrossDeviceReply, activeConversation: String?) -> Bool {
+        guard !reply.conversationId.isEmpty, reply.conversationId == activeConversation?.lowercased() else { return false }
+        if seen.insert(reply.key).inserted { waiting.append(reply) }
+        return true
+    }
+
+    /// Called only at a listening boundary. Keep the head until the transport accepts it.
+    @discardableResult
+    func deliver(to transport: any VoiceCallTransport, realtime: Bool, speak: (String) -> Void) -> Bool {
+        guard let reply = waiting.first else { return false }
+        if !realtime {
+            sendingOn = nil
+            waiting.removeFirst()
+            speak(reply.spoken)
+        } else {
+            let channel = ObjectIdentifier(transport)
+            guard sendingOn != channel else { return true }
+            sendingOn = channel
+            Task { @MainActor [weak self, weak transport] in
+                guard let self, self.sendingOn == channel else { return }
+                defer { if self.sendingOn == channel { self.sendingOn = nil } }
+                guard let transport else { return }
+                do {
+                    try await transport.injectRealtimeContext(reply.prompt, channel: .speakable)
+                    guard self.sendingOn == channel, self.waiting.first?.key == reply.key else { return }
+                    self.waiting.removeFirst()
+                } catch {
+                    // The existing call timer retries after reconnect.
+                }
+            }
+        }
+        return true
     }
 }

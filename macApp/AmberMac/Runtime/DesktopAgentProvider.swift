@@ -182,7 +182,7 @@ import CryptoKit
         if context.toolsEnabled {
             let isRoundtripTurn = context.roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             var residentTools = ["agent_soul_get", DesktopMessageReactionTool.toolName,
-                                 DesktopCurrentTime.toolName,
+                                 DesktopCurrentTime.toolName, CurrentLocationTool.name,
                                  DesktopPersonalTodoTools.addToolName,
                                  DesktopPersonalTodoTools.completeToolName,
                                  DesktopPersonalTodoTools.listToolName,
@@ -729,7 +729,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     private static let approvalFreeResidentTools: Set<String> = [
         "agent_soul_update",
         DesktopMessageReactionTool.toolName,
-        DesktopCurrentTime.toolName,
+        DesktopCurrentTime.toolName, CurrentLocationTool.name,
         DesktopPersonalTodoTools.addToolName,
         DesktopPersonalTodoTools.completeToolName,
         DesktopPersonalTodoTools.listToolName,
@@ -1117,6 +1117,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     return .failed("专职 Bot 协作工具在当前执行环境中不可用。")
                 }
                 output = await executeBotTool(tool.toolName, tool.input, owner, relayHop)
+            case CurrentLocationTool.name:
+                output = await CurrentLocationTool.execute(tool.input)
             case DesktopCurrentTime.toolName:
                 output = try DesktopCurrentTime.toolOutputJSON()
             case DesktopPersonalTodoTools.addToolName,

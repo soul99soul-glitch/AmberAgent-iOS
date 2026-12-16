@@ -2613,7 +2613,7 @@ final class VoiceCallSession {
         let generation = transportGeneration
         Task { @MainActor [weak self] in
             guard let self, self.transportGeneration == generation else { return }
-            await transport.injectRealtimeContext(text, channel: channel)
+            try? await transport.injectRealtimeContext(text, channel: channel)
         }
     }
 
@@ -3306,8 +3306,23 @@ final class VoiceCallSession {
             && (awaitingSpeechUntil ?? .distantPast) <= Date()
     }
 
+    @ObservationIgnored private var deviceReplies = VoiceDeviceReplies()
+
+    func receiveDeviceReply(_ reply: CrossDeviceReply) -> Bool {
+        guard isActive, deviceReplies.accept(reply, activeConversation: resolvedActiveConversationId) else { return false }
+        pollProactiveVoice()
+        return true
+    }
+
     func pollProactiveVoice(now: Date = .now) {
         guard proactiveTask == nil, canSpeakProactively() else { return }
+        if let transport, deviceReplies.deliver(to: transport, realtime: isRealtimeFullDuplex, speak: { text in
+            hasReceivedTextInCurrentTurn = false
+            didAgentFinishStreamingText = false
+            liveAgentCaption = ""
+            handleAssistantTextDelta(text)
+            handleAssistantTurnCompleted()
+        }) { return }
         if let result = work.results.first {
             deliverProactiveVoiceEvent(result, kind: .result)
             return
@@ -3452,6 +3467,7 @@ final class VoiceCallSession {
         pacing = VoiceCallPacing(start: .now)
         isCompanionModeActive = false
         companionContextHint = nil
+        deviceReplies = VoiceDeviceReplies()
         work.stop()
         briefTask?.cancel()
         briefTask = nil

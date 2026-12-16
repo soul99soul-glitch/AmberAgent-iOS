@@ -675,6 +675,9 @@ struct DesktopWorkspaceView: View {
         store.activeOrchestrationCardInserter = { [weak workspace] card, conversationId in
             await workspace?.persistOrchestrationCard(card, conversationIdHex: conversationId) ?? false
         }
+        store.onDeviceCallReply = { [weak workspace] reply, expected in
+            workspace?.receiveDeviceReply(reply, expected: expected)
+        }
         store.activeReturnResultHandoffHandler = { [weak workspace] handoff in
             await workspace?.applyReturnResultHandoff(handoff) ?? false
         }

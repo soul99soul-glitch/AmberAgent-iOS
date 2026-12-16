@@ -938,6 +938,28 @@ extension ChatViewModel {
         }.map(ChatMessageProjector.messageId(for:))
     }
 
+    func enqueueDeviceReply(_ reply: CrossDeviceReply) async {
+        guard autoGenerateResponses, let id = KotlinUuid.companion.parseOrNull(uuidString: reply.conversationId) else { return }
+        if runRegistry.run(for: id) == nil {
+            guard let saved = try? await conversationStore?.loadConversationForOrchestration(id) else { return }
+            if runRegistry.run(for: id) == nil {
+                runRegistry.current(for: id).state.messages = saved.currentMessages
+            }
+        }
+        pendingDeviceReplies[id.toHexDashString().lowercased(), default: []].append(reply)
+        dispatchDeviceReplyIfIdle(for: id)
+    }
+
+    private func dispatchDeviceReplyIfIdle(for id: KotlinUuid) {
+        let key = id.toHexDashString().lowercased()
+        guard let reply = pendingDeviceReplies[key]?.first,
+              !runRegistry.current(for: id).hasActiveOrQueuedTask,
+              !IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: id) else { return }
+        pendingDeviceReplies[key]?.removeFirst()
+        generateResponse(inputDigest: chatInputDigest(for: reply.key), conversationId: id,
+                         transientInternalUserPrompt: reply.prompt, suppressTools: true)
+    }
+
     /// Triggers a single tool-free, persona-aligned auto-greet assistant turn for a newly continued handoff,
     /// without inserting any persisted user message. Queues if the conversation is currently generating.
     func triggerHandoffAutoGreet(
@@ -1008,6 +1030,7 @@ extension ChatViewModel {
     }
 
     func dispatchPendingHandoffAutoGreetIfIdle(for conversationId: KotlinUuid) {
+        dispatchDeviceReplyIfIdle(for: conversationId)
         let convIdHex = conversationId.toHexDashString().lowercased()
         guard let pending = pendingHandoffAutoGreetByConversation[convIdHex] else { return }
         let targetRun = runRegistry.current(for: conversationId)

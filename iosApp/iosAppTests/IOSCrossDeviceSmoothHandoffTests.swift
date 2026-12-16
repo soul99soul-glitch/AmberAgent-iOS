@@ -812,6 +812,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(obj1["targetDeviceId"] as? String, "mi-15")
         XCTAssertEqual(obj1["targetDeviceName"] as? String, "小米 15")
         XCTAssertEqual(obj1["awaitingReply"] as? Bool, true)
+        XCTAssertTrue(PendingDeviceReply.claim(id: "rt_srv_1", conversationId: "conv-a-1", source: "mi-15", defaults: defaults))
         XCTAssertEqual(contextReadCount, 0, "Default send_to_device must NOT pack history")
 
         let firstBodyData = try XCTUnwrap(capturedBodies.withLock { $0.first })
@@ -855,6 +856,20 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(secondMsgs.count, 3)
         XCTAssertEqual(secondMsgs.last?["text"] as? String, "接着刚才的继续")
         XCTAssertNotNil(secondBody["continuity"])
+
+        let prior = try XCTUnwrap(defaults.data(forKey: "crossDevice.expectedReplies"))
+        let failureClient = MacGatewayClient(addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "tok",
+                                             transport: { _, _ in throw URLError(.notConnectedToInternet) })
+        let grant = try XCTUnwrap(CrossDeviceEgressAuthorization(
+            name: CrossDeviceToolNames.sendToDevice, arguments: args1,
+            conversationId: "conv-a-1", target: "mi-15", pairingDeviceId: "ios-self"))
+        let failed = await IOSRelayToolService.execute(name: CrossDeviceToolNames.sendToDevice, arguments: args1,
+            conversationId: "conv-a-1", store: store, clientProvider: { failureClient }, egressAuthorization: grant)
+        let failure = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(failed.utf8)) as? [String: Any])
+        XCTAssertEqual(failure["ok"] as? Bool, false)
+        let after = try XCTUnwrap(defaults.data(forKey: "crossDevice.expectedReplies"))
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: after) as? NSDictionary,
+                       try JSONSerialization.jsonObject(with: prior) as? NSDictionary)
 
         // 3. Multi-device ambiguity returns friendly error with paired devices list without guessing.
         store.pairedDevicesCapabilities.append(

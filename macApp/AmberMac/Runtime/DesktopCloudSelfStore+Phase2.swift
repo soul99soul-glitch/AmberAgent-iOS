@@ -408,6 +408,14 @@ extension DesktopCloudSelfStore {
     }
 
     func insertDeviceCallReceipt(_ receipt: CrossDeviceInboxCallReceipt, owner: CrossDevicePendingCall, now: Int64) async -> Bool {
+        guard receipt.status != "pending", writingCallIds.insert(receipt.callId).inserted else { return false }
+        defer { writingCallIds.remove(receipt.callId) }
+        guard await persistDeviceCallReceipt(receipt, owner: owner, now: now) else { return false }
+        onDeviceCallReply?(CrossDeviceReply(call: receipt, owner: owner), (owner.continuationExpires ?? .distantPast) > Date())
+        return true
+    }
+
+    private func persistDeviceCallReceipt(_ receipt: CrossDeviceInboxCallReceipt, owner: CrossDevicePendingCall, now: Int64) async -> Bool {
         if let card = activeOrchestrationsByConversation[owner.conversationId],
            let step = card.payload.steps.first(where: { $0.callId == receipt.callId && $0.status == .running }) {
             await finishLocalOrchestrationStep(

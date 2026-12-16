@@ -944,6 +944,10 @@ extension MacGatewayStore {
         var updatedHistory = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: nowMs)
         updatedHistory[returnKey] = max(item.expiresAtMs, nowMs + 86_400_000)
         CrossDeviceInboxCardHistory.save(updatedHistory, defaults: defaults, deviceId: connection.deviceId)
+        let expected = PendingDeviceReply.claim(id: item.resolvedRoundtripKey, conversationId: targetConvId,
+                                                source: item.sourceDeviceId, defaults: defaults)
+        let reply = CrossDeviceReply(key: returnKey, conversationId: targetConvId, source: sourceName, body: finalText)
+        if !VoiceCallSession.appSession.receiveDeviceReply(reply), expected { continueDeviceReply?(reply) }
         guard !Task.isCancelled, client === targetClient else { return false }
         _ = try? await targetClient.deleteHandoff(id: item.id)
         if client === targetClient { incomingHandoffs.removeAll { $0.id == item.id } }

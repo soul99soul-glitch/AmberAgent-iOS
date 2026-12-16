@@ -1639,6 +1639,10 @@ extension MacGatewayStore {
         var remaining = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
         remaining.removeValue(forKey: receipt.callId)
         CrossDevicePendingCall.save(remaining, to: defaults, deviceId: connection.deviceId)
+        let reply = CrossDeviceReply(call: receipt, owner: owner)
+        if !VoiceCallSession.appSession.receiveDeviceReply(reply), (owner.continuationExpires ?? .distantPast) > Date() {
+            continueDeviceReply?(reply)
+        }
         return true
     }
 

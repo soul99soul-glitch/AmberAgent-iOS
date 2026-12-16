@@ -939,6 +939,7 @@ enum IOSToolEffectClassMapping {
             || toolName == AgentSoulToolCatalog.getToolName
             || toolName == BotCollaborationToolCatalog.listToolName
             || IOSCurrentTimeToolCatalog.supportedToolNames.contains(toolName)
+            || toolName == CurrentLocationTool.name
             || toolName == PersonalTodoToolCatalog.listToolName
             || toolName == IOSRelayToolCatalog.deviceListToolName
             || toolName == IOSRelayToolCatalog.listToolName {

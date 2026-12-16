@@ -810,6 +810,7 @@ extension ChatToolRuntime {
         .union(BotCollaborationToolCatalog.toolNames)
         .union([IOSMessageReactionToolCatalog.toolName])
         .union(IOSCurrentTimeToolCatalog.supportedToolNames)
+        .union([CurrentLocationTool.name])
         .union(PersonalTodoToolCatalog.toolNames)
         .union([LeaveNoteToolCatalog.toolName])
         .union(IOSRelayToolCatalog.toolNames)

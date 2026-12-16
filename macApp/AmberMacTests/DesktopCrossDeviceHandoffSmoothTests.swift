@@ -656,7 +656,7 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
                 let reply: [String: Any] = [
                     "id": "hnd_\(postedBodies.count)",
                     "kind": obj["kind"] as? String ?? "continue",
-                    "roundtripId": obj["roundtripId"] as? String ?? "",
+                    "roundtripId": postedBodies.count == 2 ? "server-rt" : (obj["roundtripId"] as? String ?? ""),
                     "autoReturn": obj["autoReturn"] as? Bool ?? false,
                     "sourceDeviceId": "mac-self",
                     "sourceDeviceName": "Mac",
@@ -754,12 +754,30 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         XCTAssertEqual(continuityReads, 1)
         XCTAssertEqual(postedBodies.count, 2)
         let body2 = postedBodies[1]
+        let originalID = try XCTUnwrap(body2["roundtripId"] as? String)
+        XCTAssertEqual(obj2["roundtripId"] as? String, "server-rt")
+        XCTAssertFalse(PendingDeviceReply.claim(id: originalID, conversationId: convHex, source: "xiaomi-1", defaults: defaults))
+        XCTAssertTrue(PendingDeviceReply.claim(id: "server-rt", conversationId: convHex, source: "xiaomi-1", defaults: defaults))
+        XCTAssertFalse(PendingDeviceReply.claim(id: "server-rt", conversationId: convHex, source: "xiaomi-1", defaults: defaults))
         XCTAssertEqual(body2["autoReturn"] as? Bool, true)
         XCTAssertNotNil(body2["continuity"])
         let msgs2 = try XCTUnwrap(body2["messages"] as? [[String: Any]])
         XCTAssertEqual(msgs2.count, 3)
         XCTAssertEqual(msgs2.last?["role"] as? String, "user")
         XCTAssertEqual(msgs2.last?["text"] as? String, "把刚才这段讨论接着梳理")
+
+        let prior = try XCTUnwrap(defaults.data(forKey: "crossDevice.expectedReplies"))
+        RoundtripStubURLProtocol.setHandler { _, _ in (500, Data()) }
+        let grant = try XCTUnwrap(CrossDeviceEgressAuthorization(
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice, arguments: defaultArgs,
+            conversationId: convHex, target: "xiaomi-1", pairingDeviceId: "mac-self"))
+        let failed = await store.executeRelayAgentTool(
+            name: DesktopCrossDevicePhase2ToolNames.sendToDevice, argumentsJSON: defaultArgs,
+            conversationId: convHex, egressAuthorization: grant)
+        XCTAssertTrue(failed.contains("send_failed"))
+        let after = try XCTUnwrap(defaults.data(forKey: "crossDevice.expectedReplies"))
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: after) as? NSDictionary,
+                       try JSONSerialization.jsonObject(with: prior) as? NSDictionary)
     }
 
     // MARK: - 10. B-Side Roundtrip Ingestion, Tool Preservation + Isolation, Persist-Before-Ack, Auto-Return & Idempotency
@@ -1209,6 +1227,59 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
             createdAtMs: createdAtMs,
             expiresAtMs: createdAtMs + 900_000
         )
+    }
+
+    func testDeviceReplyRemainsQueuedWhenStartIsRefused() async throws {
+        let conversation = DesktopConversation(title: "原会话", messages: [])
+        let setup = try makeTimingGateSetup(conversations: [conversation])
+        defer {
+            RoundtripStubURLProtocol.setHandler(nil)
+            setup.defaults.removePersistentDomain(forName: setup.suite)
+        }
+        let id = conversation.id
+        setup.workspace.isTerminating = true
+        setup.workspace.receiveDeviceReply(.init(key: "test", conversationId: id.uuidString, source: "手机", body: "结果"), expected: true)
+        XCTAssertEqual(setup.workspace.pendingDeviceReplies[id]?.first?.key, "test")
+        setup.workspace.isTerminating = false
+        setup.workspace.dispatchPendingHandoffAutoGreetIfIdle(for: id)
+        XCTAssertEqual(setup.workspace.pendingDeviceReplies[id]?.count, 0)
+        XCTAssertEqual(setup.provider.calls.count, 1)
+        setup.provider.activeGenerations.last?.yield(.complete)
+    }
+
+    func testExpectedReplyContinuesOnceWithoutRelayAfterBusyTurn() async throws {
+        let conversation = DesktopConversation(title: "原会话", messages: [])
+        let setup = try makeTimingGateSetup(conversations: [conversation])
+        defer {
+            RoundtripStubURLProtocol.setHandler(nil)
+            setup.defaults.removePersistentDomain(forName: setup.suite)
+        }
+        setup.workspace.selectedID = conversation.id
+        setup.workspace.draft = "查询天气"
+        setup.workspace.send()
+        let generation = try XCTUnwrap(setup.provider.activeGenerations.first)
+        let reply = makeMacReturnResult(id: "one", roundtripId: "rt", targetConv: conversation.id,
+                                        text: "北京晴", createdAtMs: Int64(Date().timeIntervalSince1970 * 1_000))
+        PendingDeviceReply.track(.init(conversationId: conversation.id.uuidString, target: reply.sourceDeviceId),
+                                 id: "rt", defaults: setup.defaults)
+        let immediate = await setup.store.receiveReturnResultHandoff(reply)
+        XCTAssertFalse(immediate)
+        XCTAssertEqual(setup.provider.calls.count, 1)
+        generation.yield(.snapshot(text: "已发出", reasoning: ""))
+        generation.yield(.complete)
+        for _ in 0..<50 where setup.provider.calls.count < 2 { try await Task.sleep(for: .milliseconds(25)) }
+        var duplicate = reply
+        duplicate.id = "two"
+        let applied = await setup.workspace.applyReturnResultHandoff(duplicate)
+        XCTAssertTrue(applied)
+        XCTAssertEqual(setup.provider.calls.count, 2)
+        let turn = try XCTUnwrap(setup.provider.calls.last)
+        XCTAssertFalse(turn.toolsEnabled)
+        XCTAssertFalse(turn.hasRelayTool)
+        XCTAssertFalse(turn.subagentsEnabled)
+        XCTAssertNil(turn.roundtripId)
+        XCTAssertTrue(turn.messages.contains { $0.text.contains("北京晴") })
+        setup.provider.activeGenerations.last?.yield(.complete)
     }
 
     func testReturnResultTimingGateDefersWhileGeneratingDeduplicatesAndFlushesFIFOAndAcks() async throws {

@@ -129,6 +129,9 @@ import Foundation
             cloudStore.activeOrchestrationCardInserter = { [weak self] card, conversationId in
                 await self?.persistOrchestrationCard(card, conversationIdHex: conversationId) ?? false
             }
+            cloudStore.onDeviceCallReply = { [weak self] reply, expected in
+                self?.receiveDeviceReply(reply, expected: expected)
+            }
             cloudStore.activeReturnResultHandoffHandler = { [weak self] handoff in
                 await self?.applyReturnResultHandoff(handoff) ?? false
             }

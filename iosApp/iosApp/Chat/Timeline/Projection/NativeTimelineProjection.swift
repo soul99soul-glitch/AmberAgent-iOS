@@ -38,6 +38,8 @@ struct NativeTimelineMessageFacts {
     let botRelayCard: ChatBotRelayCardModel?
     var isVoiceCallSummaryCard: Bool { voiceCallCard != nil }
     let effectiveRole: MessageRole
+    // An empty label belongs to the local assistant. nil in the grouping pass means no prior heading.
+    let assistantSource: String
     let isGlobalStatusOnly: Bool
     let contentObservesGenerationState: Bool
     let contentHasVisibleBodyText: Bool
@@ -67,6 +69,7 @@ struct NativeTimelineMessageFacts {
         let parts = identity.cachedParts
         let rawRole = message.role
         self.rawRole = rawRole
+        self.assistantSource = rawRole == .assistant ? (ChatCrossDeviceAttributionMetadata.sourceLabel(for: message) ?? "") : ""
         let mailboxKind: String? = rawRole == MessageRole.user
             ? IosMailboxMessageBridge.shared.kind(message: message)
             : nil
@@ -497,7 +500,7 @@ enum NativeTimelineProjector {
         }
 
         var previousVisibleWasRawAssistant: Bool?
-        var hasVisibleAssistantInTurn: Bool?
+        var previousAssistantSource: String?
         var visibleMessageCount = 0
 
         for index in clampedStart ..< messages.count {
@@ -517,9 +520,7 @@ enum NativeTimelineProjector {
                     }
                 }
                 previousVisibleWasRawAssistant = foundPrevRawAssistant
-            }
-            if hasVisibleAssistantInTurn == nil {
-                hasVisibleAssistantInTurn = hasVisibleAssistantBefore(
+                previousAssistantSource = previousAssistantSourceBefore(
                     index: index,
                     in: messages,
                     factsAt: facts
@@ -558,14 +559,14 @@ enum NativeTimelineProjector {
             // The child card / voice call card owns its heading; the next main reply starts a new heading too.
             if messageFacts.isSubAgentResult || messageFacts.isVoiceCallSummaryCard {
                 chatEntry.isAssistantContinuation = false
-                hasVisibleAssistantInTurn = false
+                previousAssistantSource = nil
             } else if chatEntry.role == MessageRole.assistant {
-                chatEntry.isAssistantContinuation = hasVisibleAssistantInTurn == true
+                chatEntry.isAssistantContinuation = previousAssistantSource == messageFacts.assistantSource
                 if !messageFacts.isGlobalStatusOnly {
-                    hasVisibleAssistantInTurn = true
+                    previousAssistantSource = messageFacts.assistantSource
                 }
             } else {
-                hasVisibleAssistantInTurn = false
+                previousAssistantSource = nil
             }
 
             let resolvedVariant = resolvedVariantInfo(
@@ -885,7 +886,8 @@ enum NativeTimelineProjector {
             previousVisibleWasRawAssistant = messageFacts.rawRole == MessageRole.assistant
 
             if !unchangedMessageIDs.contains(id),
-               old.isGlobalStatusOnly != messageFacts.isGlobalStatusOnly {
+               old.isGlobalStatusOnly != messageFacts.isGlobalStatusOnly ||
+                (old.message.flatMap { ChatCrossDeviceAttributionMetadata.sourceLabel(for: $0) } ?? "") != messageFacts.assistantSource {
                 return nil
             }
             let isResult = messageFacts.isSubAgentResult
@@ -1067,7 +1069,7 @@ enum NativeTimelineProjector {
         // `splitMessageIndex` is guaranteed to be a visible raw `.user` (`!isSubAgentResult`)
         // message, so both continuation trackers deterministically reset at `splitMessageIndex`.
         var previousVisibleWasRawAssistant = false
-        var hasVisibleAssistantInTurn = false
+        var previousAssistantSource: String?
 
         for index in splitMessageIndex ..< messages.count {
             let messageFacts = resolvedFacts(at: index)
@@ -1088,15 +1090,15 @@ enum NativeTimelineProjector {
             let entryContinuation: Bool
             if messageFacts.isSubAgentResult || messageFacts.isVoiceCallSummaryCard {
                 entryContinuation = false
-                hasVisibleAssistantInTurn = false
+                previousAssistantSource = nil
             } else if messageFacts.effectiveRole == MessageRole.assistant {
-                entryContinuation = hasVisibleAssistantInTurn
+                entryContinuation = previousAssistantSource == messageFacts.assistantSource
                 if !messageFacts.isGlobalStatusOnly {
-                    hasVisibleAssistantInTurn = true
+                    previousAssistantSource = messageFacts.assistantSource
                 }
             } else {
                 entryContinuation = false
-                hasVisibleAssistantInTurn = false
+                previousAssistantSource = nil
             }
 
             if index < commonUnchangedPrefixCount,
@@ -1270,7 +1272,7 @@ enum NativeTimelineProjector {
         }
 
         var previousVisibleWasRawAssistant: Bool?
-        var hasVisibleAssistantInTurn: Bool?
+        var previousAssistantSource: String?
 
         for index in clampedStart ..< existingStartInNewMessages {
             let messageFacts = resolvedFacts(at: index)
@@ -1288,9 +1290,7 @@ enum NativeTimelineProjector {
                     }
                 }
                 previousVisibleWasRawAssistant = foundPrevRawAssistant
-            }
-            if hasVisibleAssistantInTurn == nil {
-                hasVisibleAssistantInTurn = hasVisibleAssistantBefore(
+                previousAssistantSource = previousAssistantSourceBefore(
                     index: index,
                     in: messages,
                     factsAt: resolvedFacts
@@ -1307,15 +1307,15 @@ enum NativeTimelineProjector {
             let entryContinuation: Bool
             if messageFacts.isSubAgentResult || messageFacts.isVoiceCallSummaryCard {
                 entryContinuation = false
-                hasVisibleAssistantInTurn = false
+                previousAssistantSource = nil
             } else if messageFacts.effectiveRole == MessageRole.assistant {
-                entryContinuation = hasVisibleAssistantInTurn == true
+                entryContinuation = previousAssistantSource == messageFacts.assistantSource
                 if !messageFacts.isGlobalStatusOnly {
-                    hasVisibleAssistantInTurn = true
+                    previousAssistantSource = messageFacts.assistantSource
                 }
             } else {
                 entryContinuation = false
-                hasVisibleAssistantInTurn = false
+                previousAssistantSource = nil
             }
 
             let plannerRow = ChatMessageRowModel(
@@ -1372,7 +1372,7 @@ enum NativeTimelineProjector {
         }
 
         let existingInsertStart = entries.count
-        var seamContinuationActive = hasVisibleAssistantInTurn == true
+        var seamContinuationActive = previousAssistantSource != nil
         var seamPrevWasRawAssistant = previousVisibleWasRawAssistant == true
 
         for old in existingTailSlice {
@@ -1390,7 +1390,7 @@ enum NativeTimelineProjector {
                     expectedContinuation = false
                     seamContinuationActive = false
                 } else if messageFacts.effectiveRole == MessageRole.assistant {
-                    expectedContinuation = true
+                    expectedContinuation = previousAssistantSource == messageFacts.assistantSource
                     if !messageFacts.isGlobalStatusOnly {
                         seamContinuationActive = false
                     }
@@ -1741,26 +1741,18 @@ enum NativeTimelineProjector {
         }
     }
 
-    static func hasVisibleAssistantBefore(
+    private static func previousAssistantSourceBefore(
         index: Int,
         in messages: [UIMessage],
-        factsAt: ((Int) -> NativeTimelineMessageFacts)? = nil
-    ) -> Bool {
-        guard index > 0 else { return false }
-        if let factsAt {
-            for prevIndex in (0 ..< index).reversed() {
-                let prev = factsAt(prevIndex)
-                guard prev.isVisibleInTimeline else { continue }
-                guard prev.rawRole == MessageRole.assistant, !prev.isVoiceCallSummaryCard else { return false }
-                if !prev.isGlobalStatusOnly { return true }
-            }
-            return false
+        factsAt: (Int) -> NativeTimelineMessageFacts
+    ) -> String? {
+        for prevIndex in messages.indices.prefix(upTo: index).reversed() {
+            let prev = factsAt(prevIndex)
+            guard prev.isVisibleInTimeline else { continue }
+            guard prev.rawRole == .assistant, !prev.isVoiceCallSummaryCard else { return nil }
+            if !prev.isGlobalStatusOnly { return prev.assistantSource }
         }
-        for previous in messages[..<index].reversed() where ChatMessageProjector.isVisibleInTimeline(previous) {
-            guard previous.role == MessageRole.assistant, !ChatMessageProjector.isVoiceCallSummaryCard(previous) else { return false }
-            if !isGlobalStatusOnly(previous) { return true }
-        }
-        return false
+        return nil
     }
 
     static func isGlobalStatusOnly(_ message: UIMessage) -> Bool {

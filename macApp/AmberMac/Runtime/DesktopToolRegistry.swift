@@ -10,7 +10,7 @@ struct DesktopSkillToolScope: Sendable {
     func permits(_ name: String) -> Bool {
         if ["tool_search", "tools_list", "use_skill", "agent_soul_get", "agent_soul_update",
             "react_to_message", "bot_create", "bot_list", "bot_send_message", VoiceCallTool.name,
-            DesktopCurrentTime.toolName,
+            DesktopCurrentTime.toolName, CurrentLocationTool.name,
             DesktopPersonalTodoTools.addToolName,
             DesktopPersonalTodoTools.completeToolName,
             DesktopPersonalTodoTools.listToolName,
@@ -91,6 +91,8 @@ enum DesktopToolRegistry {
         botListDeclaration,
         botSendMessageDeclaration,
         DesktopCurrentTime.toolDeclaration,
+        DesktopToolDeclaration(name: CurrentLocationTool.name, description: CurrentLocationTool.description,
+                               parametersJSON: CurrentLocationTool.schema, needsApproval: false),
         DesktopPersonalTodoTools.addDeclaration,
         DesktopPersonalTodoTools.completeDeclaration,
         DesktopPersonalTodoTools.listDeclaration,
@@ -499,7 +501,7 @@ enum DesktopToolRegistry {
         switch name {
         case "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
-             "plugin_list", "agent_soul_get", "bot_list", "get_time_info", "todo_list",
+             "plugin_list", "agent_soul_get", "bot_list", "get_time_info", CurrentLocationTool.name, "todo_list",
              GenUINativeSurface.renderNativeToolName,
              GenUINativeSurface.renderLiveToolName: return .pure
         case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message",

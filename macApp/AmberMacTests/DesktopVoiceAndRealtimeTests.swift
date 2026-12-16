@@ -1,3 +1,4 @@
+import CoreLocation
 import AVFoundation
 import Foundation
 import XCTest
@@ -5,6 +6,48 @@ import XCTest
 
 @MainActor
 final class DesktopVoiceAndRealtimeTests: XCTestCase {
+    func testLocationOptionsAllowEmptyInputAndRejectMalformedJSON() throws {
+        XCTAssertNil(try XCTUnwrap(CurrentLocationTool.Options.parse("  ")).precision)
+        XCTAssertNil(CurrentLocationTool.Options.parse("{"))
+        XCTAssertNil(CurrentLocationTool.Options.parse(#"{"precision":"invalid"}"#))
+        XCTAssertEqual(CurrentLocationTool.Options.parse(#"{"refresh":true}"#)?.refresh, true)
+    }
+
+    func testApproximateLocationDoesNotDisclosePreciseCache() throws {
+        let location = CLLocation(latitude: 31.2304, longitude: 121.4737)
+        let fix = CurrentLocationTool.Fix(location: location, precise: true, address: ["street": "南京东路"])
+        let raw = fix.output(precise: false, includeAddress: true, cached: true)
+        let coarse = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+        XCTAssertEqual(coarse["precision"] as? String, "approximate")
+        XCTAssertEqual(coarse["longitude"] as? Double, 121.47)
+        XCTAssertNil(coarse["street"])
+        XCTAssertFalse(fix.usable(at: location.timestamp.addingTimeInterval(61), precise: false))
+    }
+
+    func testCurrentLocationIsReadOnlyAndResident() throws {
+        let tools = DesktopToolRegistry.agentDeclarations(toolsEnabled: true, subagentsEnabled: false)
+        let tool = try XCTUnwrap(tools.first { $0.name == "get_current_location" })
+        XCTAssertFalse(tool.needsApproval)
+        XCTAssertEqual(tool.parametersJSON, CurrentLocationTool.schema)
+        XCTAssertEqual(DesktopToolRegistry.effect(for: tool.name, arguments: "{}"), .pure)
+        XCTAssertTrue(DesktopSkillToolScope().permits(tool.name))
+    }
+
+    func testPeerVoiceInstructionsAndRemoteHeadersSurviveGrouping() {
+        let instructions = DesktopCodexRealtimePromptBuilder.buildInstructions(agentName: "Amber")
+        XCTAssertTrue(instructions.contains("delegate_to_main_brain"))
+        XCTAssertTrue(instructions.contains("异步回执会自动推送"))
+        XCTAssertTrue(instructions.contains("get_current_location"))
+        let messages: [DesktopMessage] = [
+            DesktopMessage(role: .assistant, text: "A"),
+            .remoteAssistantReply(resultID: "1", sourceLabel: "M261DB", text: "B"),
+            .remoteAssistantReply(resultID: "2", sourceLabel: "iPhone", text: "C")
+        ]
+        let rows = DesktopTranscriptTurnGrouping.projectRows(messages: messages, hidesToolCalls: true,
+                                                             activeOwnedGroups: [messages.map(\.id)])
+        XCTAssertEqual(rows.map { $0.element.remoteSourceLabel }, [nil, "M261DB", "iPhone"])
+    }
+
 
     override func tearDown() async throws {
         VoiceCallRuntimeRegistry.shared.resetForTesting()
@@ -175,7 +218,8 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         func setRemoteVolume(_ value: Double) {}
         func toggleSpeakerRoute() {}
         func currentAudioRoute() -> VoiceAudioRoute { .speaker }
-        func pollAudioLevels() async -> CodexRealtimeAudioLevels { CodexRealtimeAudioLevels(inputLevel: 0.1, outputLevel: 0.2) }
+        var outputLevel: Float = 0.2
+        func pollAudioLevels() async -> CodexRealtimeAudioLevels { CodexRealtimeAudioLevels(inputLevel: 0.1, outputLevel: outputLevel) }
         func close() { closeCount += 1 }
     }
 
@@ -1175,6 +1219,16 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         }
         XCTAssertEqual(session.phase, .listening)
 
+        peer.outputLevel = 0
+        for _ in 0..<50 where session.levelMeter.outputLevel != 0 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(session.levelMeter.outputLevel, 0)
+        let receipt = CrossDeviceReply(key: "buffer", conversationId: convID.uuidString, source: "手机", body: "buffer-test")
+        XCTAssertTrue(session.receiveDeviceReply(receipt))
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertFalse(ws.recordedSent().contains { $0.contains("buffer-test") })
+
         ws.pushIncoming(#"{"type":"output_transcript.added","item":{"id":"sum1","text":"看完了，没有报错。"}}"#)
         ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"ack2","role":"assistant","transcript":""}}"#)
         ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"sum1","role":"assistant","transcript":""}}"#)
@@ -1185,6 +1239,10 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
                        ["好，我这就去看一下", "稍等", "看完了，没有报错。"])
         let writtenRows = DesktopTranscriptTurnGrouping.projectRows(messages: afterSummary, hidesToolCalls: false)
         XCTAssertEqual(writtenRows.map(\.element.text), ["【主脑回复】没有异常错误。"])
+        for _ in 0..<100 where !ws.recordedSent().contains(where: { $0.contains("buffer-test") }) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(ws.recordedSent().filter { $0.contains("buffer-test") }.count, 1)
 
         // Ordinary chitchat turn persists normally
         ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"u2","role":"user","transcript":"太好了"}}"#)

@@ -768,6 +768,7 @@ extension ChatViewModel {
             }
             toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.baseBlock3Tools)
             if !state.isOrchestratedChild {
+                toolDeclarations.append(CurrentLocationTool.declaration)
                 toolDeclarations.append(ChatEpisodeRecallTool.declaration)
                 toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations.filter {
                     canCreateSpecialistBot || $0.name != BotCollaborationToolCatalog.createToolName
@@ -850,6 +851,7 @@ extension ChatViewModel {
         }
         if !state.isOrchestratedChild {
             var residentTools = [
+                CurrentLocationTool.name,
                 ChatEpisodeRecallTool.name,
                 "spawn_agent",
                 BotCollaborationToolCatalog.listToolName,

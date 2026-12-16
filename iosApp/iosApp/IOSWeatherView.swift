@@ -65,69 +65,6 @@ enum IOSWeatherError: LocalizedError, Equatable {
 }
 
 @MainActor
-final class IOSCurrentLocationProvider: NSObject, @preconcurrency CLLocationManagerDelegate {
-    private let manager: CLLocationManager
-    private var continuation: CheckedContinuation<CLLocation, Error>?
-
-    init(manager: CLLocationManager = CLLocationManager()) {
-        self.manager = manager
-        super.init()
-        manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyKilometer
-    }
-
-    func location() async throws -> CLLocation {
-        guard continuation == nil else { throw IOSWeatherError.locationRequestInProgress }
-        return try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            switch manager.authorizationStatus {
-            case .authorizedAlways, .authorizedWhenInUse:
-                manager.requestLocation()
-            case .notDetermined:
-                manager.requestWhenInUseAuthorization()
-            case .denied, .restricted:
-                finish(.failure(IOSWeatherError.locationPermissionDenied))
-            @unknown default:
-                finish(.failure(IOSWeatherError.locationUnavailable))
-            }
-        }
-    }
-
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        guard continuation != nil else { return }
-        switch manager.authorizationStatus {
-        case .authorizedAlways, .authorizedWhenInUse:
-            manager.requestLocation()
-        case .denied, .restricted:
-            finish(.failure(IOSWeatherError.locationPermissionDenied))
-        case .notDetermined:
-            break
-        @unknown default:
-            finish(.failure(IOSWeatherError.locationUnavailable))
-        }
-    }
-
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let location = locations.last else {
-            finish(.failure(IOSWeatherError.locationUnavailable))
-            return
-        }
-        finish(.success(location))
-    }
-
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        finish(.failure(error))
-    }
-
-    private func finish(_ result: Result<CLLocation, Error>) {
-        guard let continuation else { return }
-        self.continuation = nil
-        manager.stopUpdatingLocation()
-        continuation.resume(with: result)
-    }
-}
-
-@MainActor
 final class IOSWeatherService: IOSWeatherProviding {
     static let shared = IOSWeatherService()
 
@@ -164,7 +101,11 @@ final class IOSWeatherService: IOSWeatherProviding {
 
     func weatherAtCurrentLocation() async throws -> IOSWeatherSnapshot {
         try ensureConfigured()
-        let location = try await locationProvider.location()
+        let location: CLLocation
+        do { location = try await locationProvider.location() }
+        catch LocationError.locationPermissionDenied { throw IOSWeatherError.locationPermissionDenied }
+        catch LocationError.locationRequestInProgress { throw IOSWeatherError.locationRequestInProgress }
+        catch { throw IOSWeatherError.locationUnavailable }
         return try await snapshot(location: location, locationName: "当前位置")
     }
 

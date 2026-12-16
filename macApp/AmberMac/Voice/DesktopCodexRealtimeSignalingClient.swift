@@ -99,6 +99,7 @@ enum DesktopCodexRealtimePromptBuilder {
             【主脑委派规则】
             - 日常闲聊、快速问答、追问澄清请直接自然口语回答。
             \(VoiceCallPromptPolicy.realtimeHangupInstruction)
+            \(VoiceCallPromptPolicy.peerDelegation)
             - 当用户需要查询联网信息、查看或记录个人记忆、操作日程/待办/工作区文件、运行本地终端或调用 MCP 工具时，立即发起 client 委派（delegation），由 Amber macOS 主脑执行真实工具。
             - 委派执行期间最多用 1 句简短自然的话安抚对方；在收到主脑回传的核实结果前，绝对不要假装正在看屏幕、不要编造进度或臆测内容。
             - 收到主脑回传的结果后，立即用 1–3 句自然口语提炼重点播报；如果主脑提示权限未开启、需要确认或执行受阻/失败，必须第一时间如实口头告知用户，并提醒按文字记录中的步骤处理。

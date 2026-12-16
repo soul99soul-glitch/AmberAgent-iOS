@@ -551,6 +551,7 @@ enum ChatMessageProjector {
               !isVoiceCallSummaryCard(messages[index]) else { return false }
         for previous in messages[..<index].reversed() where isVisibleInTimeline(previous) {
             return previous.role == MessageRole.assistant && !isVoiceCallSummaryCard(previous)
+                && ChatCrossDeviceAttributionMetadata.sourceLabel(for: previous) == ChatCrossDeviceAttributionMetadata.sourceLabel(for: messages[index])
         }
         return false
     }

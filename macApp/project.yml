@@ -114,6 +114,7 @@ targets:
       - path: ../iosApp/iosApp/Chat/Message/AssistantBubbleSplit.swift
       - path: ../iosApp/iosApp/Chat/Tasks/IOSInlineStatusPacer.swift
       - path: ../iosApp/iosApp/CrossDevice/CrossDeviceUnifiedContractModels.swift
+      - path: ../iosApp/iosApp/Chat/Tools/CurrentLocationTool.swift
     settings:
       base:
         PRODUCT_NAME: Amber
@@ -269,6 +270,7 @@ targets:
       - path: ../iosApp/iosApp/Chat/Message/AssistantBubbleSplit.swift
       - path: ../iosApp/iosApp/Chat/Tasks/IOSInlineStatusPacer.swift
       - path: ../iosApp/iosApp/CrossDevice/CrossDeviceUnifiedContractModels.swift
+      - path: ../iosApp/iosApp/Chat/Tools/CurrentLocationTool.swift
     settings:
       base:
         PRODUCT_NAME: AmberPreview

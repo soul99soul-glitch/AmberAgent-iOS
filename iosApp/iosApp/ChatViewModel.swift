@@ -87,6 +87,7 @@ final class ChatViewModel {
     @ObservationIgnored var wakeTaskStartsInFlight: Set<String> = []
     @ObservationIgnored var pendingApprovalCardOwners: [String: KotlinUuid] = [:]
     @ObservationIgnored var acceptingHandoffIds = Set<String>()
+    @ObservationIgnored var pendingDeviceReplies: [String: [CrossDeviceReply]] = [:]
     @ObservationIgnored var pendingHandoffAutoGreetByConversation: [String: PendingHandoffAutoGreet] = [:]
     @ObservationIgnored var pendingRoundtripReplyIdsByConversation: [String: [String]] = [:]
     @ObservationIgnored var backgroundFastReplyCancelHandlers: [String: @Sendable () -> Void] = [:]

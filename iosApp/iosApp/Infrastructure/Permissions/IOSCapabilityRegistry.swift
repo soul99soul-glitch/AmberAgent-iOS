@@ -1419,6 +1419,7 @@ struct IOSCapabilityRegistry {
     /// L0：设备内纯只读，任何信任档都免批（显式 `.disabled` 仍硬拒）。
     static let l0ReadOnlyToolNames: Set<String> = Set<String>([
         IOSWeatherToolCatalog.toolName,
+        CurrentLocationTool.name,
         IOSAppleAgentToolCatalog.workoutPlanPreview,
         IOSAppleAgentToolCatalog.calendarEventsList,
         IOSAppleAgentToolCatalog.remindersList,

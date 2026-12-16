@@ -1,3 +1,4 @@
+import CoreLocation
 import AVFoundation
 import os
 import UIKit
@@ -7,6 +8,187 @@ import XCTest
 
 @MainActor
 final class IOSVoiceCallSessionTests: XCTestCase {
+    func testPermissionWaitDoesNotConsumeLocationDeadline() async throws {
+        final class Manager: CLLocationManager {
+            var status: CLAuthorizationStatus = .notDetermined
+            var requests = 0
+            override var authorizationStatus: CLAuthorizationStatus { status }
+            override func requestWhenInUseAuthorization() {}
+            override func requestLocation() { requests += 1 }
+        }
+        let manager = Manager()
+        let provider = IOSCurrentLocationProvider(manager: manager)
+        let result = Task { try await provider.location() }
+        try await Task.sleep(for: .milliseconds(8200))
+        XCTAssertEqual(manager.requests, 0)
+        manager.status = .authorizedWhenInUse
+        provider.locationManagerDidChangeAuthorization(manager)
+        provider.locationManagerDidChangeAuthorization(manager)
+        XCTAssertEqual(manager.requests, 1)
+        let fix = CLLocation(latitude: 31, longitude: 121)
+        provider.locationManager(manager, didUpdateLocations: [fix])
+        let resolved = try await result.value
+        XCTAssertEqual(resolved.timestamp, fix.timestamp)
+    }
+
+    func testLocationDuringAuthorizationAndCacheBoundaries() throws {
+        XCTAssertTrue(CurrentLocationTool.allowsLocation(in: .inactive))
+        XCTAssertTrue(CurrentLocationTool.allowsLocation(in: .active))
+        XCTAssertFalse(CurrentLocationTool.allowsLocation(in: .background))
+        let defaults = try XCTUnwrap(CurrentLocationTool.Options.parse(" \n\t"))
+        XCTAssertNil(defaults.include_address)
+        XCTAssertNil(defaults.refresh)
+        XCTAssertNil(CurrentLocationTool.Options.parse("no"))
+        let location = CLLocation(latitude: 31, longitude: 121)
+        let fix = CurrentLocationTool.Fix(location: location, precise: true)
+        XCTAssertTrue(fix.validPermission(.authorizedWhenInUse, accuracy: .fullAccuracy))
+        XCTAssertFalse(fix.validPermission(.notDetermined, accuracy: .fullAccuracy))
+        XCTAssertFalse(fix.validPermission(.authorizedWhenInUse, accuracy: .reducedAccuracy))
+        let now = location.timestamp.addingTimeInterval(300)
+        XCTAssertTrue(CurrentLocationTool.validSystemTimestamp(location.timestamp, now: now))
+        XCTAssertFalse(CurrentLocationTool.validSystemTimestamp(location.timestamp, now: now.addingTimeInterval(1)))
+        XCTAssertFalse(fix.usable(at: now, precise: false))
+    }
+
+    func testBusyConversationUsesCanonicalDeviceReplyKey() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: true)
+        let id = KotlinUuid.companion.random()
+        let canonical = id.toHexDashString().lowercased()
+        let slot = ChatAsyncTaskSlot(conversationId: id, inputDigest: "busy", anchorUserMessageId: nil,
+            phoneControlUserInitiated: false, providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
+            params: IOSChatForegroundFixtures.makeParams(toolNames: []), toolExposureBridge: nil,
+            recipeCatalogSnapshot: nil, baselineMessages: [])
+        slot.isQueuedForConcurrencySlot = true
+        model.runRegistry.current(for: id).registerSlot(slot)
+        let compact = canonical.replacingOccurrences(of: "-", with: "")
+        await model.enqueueDeviceReply(.init(key: "receipt", conversationId: compact, source: "Mac", body: "ok"))
+        XCTAssertEqual(model.pendingDeviceReplies[canonical]?.map(\.key), ["receipt"])
+        XCTAssertNil(model.pendingDeviceReplies[compact])
+    }
+
+    func testReplacedTransportCannotConsumeTheNextReceipt() async throws {
+        let queue = VoiceDeviceReplies()
+        let old = StubVoiceCallTransport()
+        let replacement = StubVoiceCallTransport()
+        var resume: CheckedContinuation<Void, Never>?
+        old.beforeInjection = { await withCheckedContinuation { resume = $0 } }
+        let first = CrossDeviceReply(key: "a", conversationId: "conv", source: "Mac", body: "第一条")
+        let second = CrossDeviceReply(key: "b", conversationId: "conv", source: "Mac", body: "第二条")
+        for reply in [first, second] { XCTAssertTrue(queue.accept(reply, activeConversation: "conv")) }
+        queue.deliver(to: old, realtime: true) { _ in XCTFail() }
+        for _ in 0..<50 where resume == nil { await Task.yield() }
+        let pending = try XCTUnwrap(resume)
+        queue.deliver(to: replacement, realtime: true) { _ in XCTFail() }
+        for _ in 0..<50 where replacement.contexts.isEmpty { await Task.yield() }
+        XCTAssertEqual(replacement.contexts, [first.prompt])
+        pending.resume()
+        for _ in 0..<50 where old.contexts.isEmpty { await Task.yield() }
+        XCTAssertEqual(old.contexts.count, 1)
+        XCTAssertTrue(queue.deliver(to: replacement, realtime: false) { XCTAssertEqual($0, second.spoken) })
+        XCTAssertFalse(queue.deliver(to: replacement, realtime: false) { _ in XCTFail() })
+    }
+
+    func testLocationCachePrecisionAndPermissionResults() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults))
+        let tools = model.makeTextGenerationParams().tools
+        let declaration = try XCTUnwrap(tools.first { $0.name == "get_current_location" })
+        XCTAssertFalse(declaration.needsApproval)
+        XCTAssertTrue(declaration.allowsAutoApproval)
+        XCTAssertEqual(IOSToolEffectClassMapping.forToolName(declaration.name, input: "{}"), .pure)
+        let location = CLLocation(coordinate: .init(latitude: 31.2304, longitude: 121.4737),
+                                  altitude: 0, horizontalAccuracy: 35, verticalAccuracy: 1, timestamp: Date())
+        let fix = CurrentLocationTool.Fix(location: location, precise: true, address: ["city": "上海市", "street": "南京东路"])
+        XCTAssertTrue(fix.usable(at: location.timestamp.addingTimeInterval(60), precise: true))
+        XCTAssertFalse(fix.usable(at: location.timestamp.addingTimeInterval(61), precise: false))
+        XCTAssertFalse(CurrentLocationTool.Fix(location: location, precise: false).usable(at: location.timestamp, precise: true))
+        func json(_ value: String) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any])
+        }
+        let coarse = try json(fix.output(precise: false, includeAddress: true, cached: true))
+        XCTAssertEqual(coarse["latitude"] as? Double, 31.23)
+        XCTAssertEqual(coarse["formattedAddress"] as? String, "上海市")
+        XCTAssertNil(coarse["street"])
+        XCTAssertEqual(coarse["cached"] as? Bool, true)
+        let exact = try json(fix.output(precise: true, includeAddress: false, cached: false))
+        XCTAssertEqual(exact["longitude"] as? Double, 121.4737)
+        XCTAssertNil(exact["formattedAddress"])
+        XCTAssertEqual(try json(CurrentLocationTool.permissionFailure(.denied))["errorCode"] as? String, "permission_denied")
+        XCTAssertEqual(try json(CurrentLocationTool.permissionFailure(.restricted))["permissionStatus"] as? String, "restricted")
+    }
+
+    func testAcceptedMacTaskIsNotAnnouncedAsFinished() {
+        let reply = CrossDeviceReply(call: .init(callId: "job", status: "completed", result: .object(["accepted": .bool(true)])),
+                                    owner: .init(conversationId: "a", deviceId: "mac", deviceName: "Mac", tool: "mac_run_task"))
+        XCTAssertTrue(reply.spoken.contains("已接手"))
+        XCTAssertFalse(reply.spoken.contains("已完成"))
+        XCTAssertFalse(reply.prompt.contains("completed"))
+    }
+
+    func testCommittedDeviceReplyIsScopedBoundedAndDeliveredOnce() async {
+        let queue = VoiceDeviceReplies()
+        let transport = StubVoiceCallTransport()
+        let reply = CrossDeviceReply(key: "device-call:1", conversationId: "A", source: "Mac",
+                                     succeeded: false, body: String(repeating: "甲", count: 900))
+        XCTAssertFalse(queue.accept(reply, activeConversation: "B"))
+        XCTAssertFalse(queue.deliver(to: transport, realtime: false) { _ in XCTFail() })
+        XCTAssertTrue(queue.accept(reply, activeConversation: "a"))
+        XCTAssertTrue(queue.accept(reply, activeConversation: "a"))
+        XCTAssertTrue(queue.deliver(to: transport, realtime: true) { _ in XCTFail() })
+        for _ in 0..<20 where transport.contexts.isEmpty { await Task.yield() }
+        XCTAssertEqual(transport.contexts, [reply.prompt])
+        XCTAssertEqual(transport.channels, [.speakable])
+        XCTAssertTrue(reply.prompt.contains("failed"))
+        XCTAssertTrue(reply.prompt.contains("Mac"))
+        XCTAssertTrue(reply.prompt.contains("完整内容"))
+        XCTAssertLessThan(reply.prompt.count, 800)
+        XCTAssertFalse(queue.deliver(to: transport, realtime: false) { _ in XCTFail() })
+        let newCall = VoiceDeviceReplies()
+        XCTAssertTrue(newCall.accept(reply, activeConversation: "a"))
+        var spoken = [String]()
+        newCall.deliver(to: transport, realtime: false) { spoken.append($0) }
+        XCTAssertEqual(spoken, [reply.spoken])
+    }
+
+    func testExpectedDeviceReplyRequiresMatchingOwnerAndExpires() {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        PendingDeviceReply.track(.init(conversationId: "A", target: "mac"), id: "rt", defaults: defaults)
+        XCTAssertFalse(PendingDeviceReply.claim(id: "rt", conversationId: "B", source: "mac", defaults: defaults))
+        XCTAssertFalse(PendingDeviceReply.claim(id: "rt", conversationId: "A", source: "phone", defaults: defaults))
+        XCTAssertTrue(PendingDeviceReply.claim(id: "rt", conversationId: "a", source: "mac", defaults: defaults))
+        XCTAssertFalse(PendingDeviceReply.claim(id: "rt", conversationId: "A", source: "mac", defaults: defaults))
+        PendingDeviceReply.track(.init(conversationId: "A", target: "mac", expires: .distantPast), id: "old", defaults: defaults)
+        XCTAssertFalse(PendingDeviceReply.claim(id: "old", conversationId: "A", source: "mac", defaults: defaults))
+    }
+
+    func testAssistantGroupingBreaksAtDeviceBoundary() {
+        let mac = ChatCrossDeviceAttributionMetadata.makeMessage(dedupeKey: "1", text: "A", sourceLabel: "Mac")
+        let phone = ChatCrossDeviceAttributionMetadata.makeMessage(dedupeKey: "2", text: "B", sourceLabel: "M261DB")
+        let local = UIMessage.companion.assistant(prompt: "本机")
+        XCTAssertFalse(ChatMessageProjector.isAssistantContinuation(at: 1, in: [local, phone]))
+        XCTAssertFalse(ChatMessageProjector.isAssistantContinuation(at: 1, in: [phone, local]))
+        XCTAssertFalse(ChatMessageProjector.isAssistantContinuation(at: 1, in: [mac, phone]))
+        XCTAssertTrue(ChatMessageProjector.isAssistantContinuation(at: 1, in: [mac, mac]))
+        let second = ChatCrossDeviceAttributionMetadata.makeMessage(dedupeKey: "3", text: "C", sourceLabel: "M261DB")
+        let projection = NativeTimelineProjector.build(messages: [local, mac, phone, second], event: .conversationLoaded)
+        XCTAssertEqual(projection.entries.filter { $0.kind == .message }.map(\.isAssistantContinuation),
+                       [false, false, false, true])
+    }
+
+    func testPeerVoiceInstructions() {
+        let instructions = CodexRealtimePromptBuilder.buildInstructions(agentName: "Amber")
+        XCTAssertTrue(instructions.contains("delegate_to_main_brain"))
+        XCTAssertTrue(instructions.contains("异步回执会自动推送"))
+        XCTAssertTrue(instructions.contains("get_current_location"))
+    }
+
 
     override func tearDown() {
         VoiceCallRuntimeRegistry.shared.resetForTesting()
@@ -1406,9 +1588,13 @@ private final class StubVoiceASRService: VoiceASRServiceProtocol {
 private final class StubVoiceCallTransport: VoiceCallTransport {
     let transportName = "stub"
     var handlesFullDuplexAudio = false
+    var beforeInjection: (() async -> Void)?
     var contexts: [String] = []
+    var channels: [CodexRealtimeContextAppendChannel?] = []
     func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async {
+        await beforeInjection?()
         contexts.append(text)
+        channels.append(channel)
     }
     var callbacks: VoiceCallTransportCallbacks?
     var submittedUtterances: [String] = []

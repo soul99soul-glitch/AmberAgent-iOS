@@ -1106,6 +1106,8 @@ enum IOSRelayToolService {
                 )
 
                 let roundtripId = "rt_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
+                PendingDeviceReply.track(.init(conversationId: sourceConversationId, target: resolvedDeviceId),
+                                         id: roundtripId, defaults: store.defaults)
                 let request = CrossDeviceHandoffBuilder.buildRequest(
                     kind: "continue",
                     roundtripId: roundtripId,
@@ -1121,6 +1123,15 @@ enum IOSRelayToolService {
                     continuity: continuityPacket
                 )
 
+                var sentID: String?
+                defer {
+                    if sentID != roundtripId,
+                       PendingDeviceReply.claim(id: roundtripId, conversationId: sourceConversationId,
+                                                source: resolvedDeviceId, defaults: store.defaults), let sentID {
+                        PendingDeviceReply.track(.init(conversationId: sourceConversationId, target: resolvedDeviceId),
+                                                 id: sentID, defaults: store.defaults)
+                    }
+                }
                 let created: IOSHandoffItem?
                 if let customClient = clientProvider?() {
                     created = try await customClient.createUnifiedHandoff(request)
@@ -1130,13 +1141,19 @@ enum IOSRelayToolService {
                 guard let created else {
                     return encodeJSON(["ok": false, "error": "send_failed", "message": "暂时无法发给 \(resolvedDeviceName)，请确认跨端连接后重试。"])
                 }
+                let serverID = created.roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let resolvedRoundtripId = serverID.isEmpty ? roundtripId : serverID
+                sentID = resolvedRoundtripId
                 return encodeJSON([
                     "ok": true,
-                    "roundtripId": created.roundtripId ?? roundtripId,
+                    "roundtripId": resolvedRoundtripId,
                     "handoffId": created.id,
                     "targetDeviceId": resolvedDeviceId,
                     "targetDeviceName": resolvedDeviceName,
-                    "awaitingReply": true
+                    "awaitingReply": true,
+                    "message": VoiceCallRuntimeRegistry.shared.isActive(forConversationId: sourceConversationId)
+                        ? "对端正在执行，回执会自动推送到当前通话。"
+                        : "对端正在执行，回执会自动返回当前对话。"
                 ])
 
             case IOSRelayToolCatalog.deviceListToolName:

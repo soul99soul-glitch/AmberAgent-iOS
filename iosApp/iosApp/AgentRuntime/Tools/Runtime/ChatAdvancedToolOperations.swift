@@ -643,6 +643,8 @@ extension ChatToolRuntime {
                 messages: baseMessages,
                 interactionStore: conversationStoreProvider?()?.interactionStore
             )
+        case CurrentLocationTool.name:
+            return await CurrentLocationTool.execute(toolCall.input)
         case let name where IOSCurrentTimeToolCatalog.supportedToolNames.contains(name):
             return IOSCurrentTimeToolService.execute(arguments: toolCall.input)
         case let name where PersonalTodoToolCatalog.toolNames.contains(name):

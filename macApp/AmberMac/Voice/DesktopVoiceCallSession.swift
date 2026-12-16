@@ -942,25 +942,7 @@ final class DesktopVoiceCallSession {
         isTTSStillPlaying = false
         updatePipelineSpeakingGate()
 
-        if let settings = boundWorkspace?.settings, let player = speechPlayer {
-            let profile = settings.activeTtsProfile()
-            let apiKey = settings.resolvedTtsApiKey(for: profile)
-            let baseUrl = settings.resolvedTtsBaseUrl(for: profile)
-            player.beginStreamingSession(
-                onPlaybackStarted: { [weak self] in
-                    guard let self else { return }
-                    self.patience.playbackStartedAt = self.uptimeProvider()
-                },
-                profile: profile,
-                apiKey: apiKey,
-                baseUrl: baseUrl
-            ) { [weak self] in
-                self?.handleTTSPlaybackFinishedAll()
-            }
-            if let notice = player.fallbackNotice {
-                fallbackNotice = notice
-            }
-        }
+        beginReplySpeech()
 
         thinkingCueTask?.cancel()
         thinkingCueTask = Task { @MainActor [weak self] in
@@ -1492,6 +1474,51 @@ final class DesktopVoiceCallSession {
         failInline(message: GeminiTranscribeWireProtocol.systemUnavailableNotice, requiresSettings: requiresSettings)
     }
 
+    private func beginReplySpeech() {
+        if let settings = boundWorkspace?.settings, let player = speechPlayer {
+            let profile = settings.activeTtsProfile()
+            let apiKey = settings.resolvedTtsApiKey(for: profile)
+            let baseUrl = settings.resolvedTtsBaseUrl(for: profile)
+            player.beginStreamingSession(
+                onPlaybackStarted: { [weak self] in
+                    guard let self else { return }
+                    self.patience.playbackStartedAt = self.uptimeProvider()
+                },
+                profile: profile,
+                apiKey: apiKey,
+                baseUrl: baseUrl
+            ) { [weak self] in
+                self?.handleTTSPlaybackFinishedAll()
+            }
+            if let notice = player.fallbackNotice {
+                fallbackNotice = notice
+            }
+        }
+    }
+
+    @ObservationIgnored private var deviceReplies = VoiceDeviceReplies()
+
+    func receiveDeviceReply(_ reply: CrossDeviceReply) -> Bool {
+        guard deviceReplies.accept(reply, activeConversation: callOwnerID?.uuidString) else { return false }
+        deliverDeviceReplyIfIdle()
+        return true
+    }
+
+    private func deliverDeviceReplyIfIdle() {
+        guard phase == .listening, !isDelegationInFlight, !isTTSStillPlaying,
+              !didBeginUserUtterance, pendingUserBuffer.isEmpty, levelMeter.outputLevel < 0.015,
+              realtimeAssistantBuffer.isEmpty, realtimeAcknowledgementBuffer.isEmpty,
+              let transport else { return }
+        deviceReplies.deliver(to: transport, realtime: isRealtimeFullDuplex) { text in
+            hasReceivedTextInCurrentTurn = false
+            didAgentFinishStreamingText = false
+            liveAgentCaption = ""
+            beginReplySpeech()
+            handleAssistantTextDelta(text)
+            handleAssistantTurnCompleted()
+        }
+    }
+
     private func startDurationTimer() {
         durationTimerTask?.cancel()
         durationTimerTask = Task { @MainActor [weak self] in
@@ -1499,6 +1526,7 @@ final class DesktopVoiceCallSession {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled, self.isActive else { return }
                 self.elapsedSeconds += 1
+                self.deliverDeviceReplyIfIdle()
             }
         }
     }
@@ -1534,6 +1562,7 @@ final class DesktopVoiceCallSession {
         resetPostBargeInPatience()
         asrService?.teardown()
         asrService = nil
+        deviceReplies = VoiceDeviceReplies()
         transport?.stop()
         transport = nil
         if didStartCascadedAudioPipeline {

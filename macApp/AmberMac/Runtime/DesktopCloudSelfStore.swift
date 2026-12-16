@@ -136,6 +136,8 @@ import Observation
     @ObservationIgnored var notifications: DesktopNotifications?
     @ObservationIgnored var activeScreenVideoCardInserter: (@MainActor (CrossDeviceCard, DesktopScreenCardVideoPayload, String?) async -> Bool)? = nil
     @ObservationIgnored var activeOrchestrationCardInserter: (@MainActor (DesktopOrchestrationCard, String?) async -> Bool)? = nil
+    @ObservationIgnored var onDeviceCallReply: (@MainActor (CrossDeviceReply, Bool) -> Void)?
+    @ObservationIgnored var writingCallIds = Set<String>()
     @ObservationIgnored var activeReturnResultHandoffHandler: (@MainActor (DesktopUnifiedHandoffItem) async -> Bool)? = nil
     @ObservationIgnored var activeReturnResultConversationBusy: (@MainActor (String) -> Bool)? = nil
     @ObservationIgnored var pendingReturnResultHandoffsByConversation: [String: [DesktopUnifiedHandoffItem]] = [:]

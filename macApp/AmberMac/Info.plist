@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+<key>NSLocationWhenInUseUsageDescription</key><string>查询当前位置或附近地点时，Amber 会读取一次 Mac 的位置。</string>
+<key>NSLocationUsageDescription</key><string>查询当前位置或附近地点时，Amber 会读取一次 Mac 的位置。</string>
 <key>CFBundleDisplayName</key><string>Amber</string>
 <key>CFBundleName</key><string>Amber</string>
 <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>

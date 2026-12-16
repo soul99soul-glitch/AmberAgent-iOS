@@ -59,6 +59,8 @@ final class ChatMacRelayReceiptTests: XCTestCase {
             callId: "call-36", status: failed ? "failed" : "completed",
             errorMessage: failed ? expected : nil, result: failed ? nil : .object(["text": .string(expected)])
         )
+        var continuations: [CrossDeviceReply] = []
+        gateway.continueDeviceReply = { continuations.append($0) }
         if receiptFirst { gateway.recentCallReceipts = [receipt] }
         let response = try await gateway.invokeRemoteDeviceCall(
             deviceId: "mac", tool: "mac_run_task", conversationId: owner
@@ -86,6 +88,10 @@ final class ChatMacRelayReceiptTests: XCTestCase {
         XCTAssertTrue(late)
         let replayed = await gateway.writeBackCrossDeviceCall(receipt, now: 102)
         XCTAssertTrue(replayed)
+        XCTAssertEqual(continuations.map(\.key), ["device-call:call-36"])
+        XCTAssertEqual(continuations.first?.conversationId, owner.lowercased())
+        XCTAssertEqual(continuations.first?.succeeded, !failed)
+        XCTAssertEqual(continuations.first?.summary, expected)
         if failed {
             XCTAssertTrue(model.messages.isEmpty)
         } else {

@@ -952,10 +952,10 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         try await signalingClient.sendProactive(text)
     }
 
-    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel? = nil) async {
+    func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel? = nil) async throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !isStopped, !isReconnecting, !trimmed.isEmpty else { return }
-        try? await signalingClient.sendSessionContextAppend(text: trimmed, channel: channel)
+        guard !isStopped, !isReconnecting, !trimmed.isEmpty else { throw CodexRealtimeError.sidebandNotConnected }
+        try await signalingClient.sendSessionContextAppend(text: trimmed, channel: channel)
     }
 
     func steerActiveDelegation(_ instruction: String) -> Bool {
