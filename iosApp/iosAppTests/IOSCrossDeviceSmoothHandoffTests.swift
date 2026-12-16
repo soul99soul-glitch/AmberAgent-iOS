@@ -1455,4 +1455,221 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         let loadedC = try await convStore.loadConversationForOrchestration(convC)
         XCTAssertEqual(loadedC?.currentMessages.last?.toText(), "切会话后照常落盘 C")
     }
+
+    func testVoiceCallAndWaitingCommentaryTurnsDoNotDeadlockReturnResultTimingGate() async throws {
+        let harness = try await makeTimingGateHarness()
+        defer {
+            harness.defaults.removePersistentDomain(forName: harness.suiteName)
+            try? FileManager.default.removeItem(at: harness.convDir)
+        }
+        let viewModel = harness.viewModel
+        let store = harness.store
+        let convId = try XCTUnwrap(viewModel.currentConversationId)
+        let convHex = convId.toHexDashString()
+        let feedback = viewModel.runRegistry.current(for: convId).state.completionFeedback
+        feedback.setForegroundVisible(true)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+
+        // 1. Voice-call transcript assistant message is hidden from timeline: must NEVER pin hasActiveOrDrainingRun.
+        let baseVoiceAssistant = UIMessage.companion.assistant(prompt: "好嘞，我让 Mac mini 去查。")
+        let voiceTextPart = IosToolOutputJsonBridge.shared.mergeTextMetadata(
+            part: UIMessagePart.Text(text: "好嘞，我让 Mac mini 去查。", metadata: nil),
+            updates: [
+                ChatVoiceCallMetadata.kindKey: ChatVoiceCallMetadata.transcriptKind,
+                ChatVoiceCallMetadata.callIdKey: "voice-call-1"
+            ]
+        )
+        let voiceAssistant = UIMessage(
+            id: baseVoiceAssistant.id,
+            role: .assistant,
+            parts: [voiceTextPart],
+            annotations: [],
+            createdAt: baseVoiceAssistant.createdAt,
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        feedback.begin(runID: "voice-run-1")
+        viewModel.finishCompletionFeedback(
+            state: viewModel.currentRun.state,
+            runID: "voice-run-1",
+            succeeded: true,
+            messages: [voiceAssistant],
+            isVoiceCall: true
+        )
+        XCTAssertFalse(feedback.hasActiveOrDrainingRun, "语音通话隐藏转写不得挂起前台排空门控")
+        XCTAssertFalse(viewModel.isConversationBusyForReturnResult(conversationIdHex: convHex))
+
+        // 2. Ordinary chat tool turn with a leading waiting-commentary text part (projected to "" by displayTexts)
+        //    + final visible text part must only wait on the visible part, then flush Mac mini's return_result.
+        let baseCommentary = UIMessage.companion.assistant(prompt: "已经交给 Mac mini 去查了。")
+        let commentaryMsgId = baseCommentary.id
+        let commentaryAssistant = UIMessage(
+            id: commentaryMsgId,
+            role: .assistant,
+            parts: [
+                UIMessagePart.Text(text: ChatAsyncTaskSlot.keepaliveDefaultText, metadata: nil),
+                UIMessagePart.Text(text: "已经交给 Mac mini 去查了。", metadata: nil)
+            ],
+            annotations: [],
+            createdAt: baseCommentary.createdAt,
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        feedback.begin(runID: "tool-turn-1")
+        viewModel.finishCompletionFeedback(
+            state: viewModel.currentRun.state,
+            runID: "tool-turn-1",
+            succeeded: true,
+            messages: [commentaryAssistant]
+        )
+        XCTAssertTrue(feedback.hasActiveOrDrainingRun, "最终可见尾段尚未排空前仍应保持门控")
+
+        let macReturn = makeReturnResultHandoff(
+            id: "hnd_mac_yysls",
+            roundtripId: "rt_mac_yysls",
+            targetConvHex: convHex,
+            text: "《燕云十六声》二周年「破界」版 12 月 25 日上线。",
+            createdAtMs: nowMs + 20
+        )
+        let appliedWhileDraining = await store.receiveReturnResultHandoff(macReturn)
+        XCTAssertFalse(appliedWhileDraining)
+
+        // Only the visible part (index 1) ever mounts in MessageBubbleView and calls didDrain; part 0 was projected to "".
+        feedback.didDrain(
+            runID: "tool-turn-1",
+            messageID: commentaryMsgId.toHexDashString(),
+            partIndex: 1,
+            text: "已经交给 Mac mini 去查了。"
+        )
+        for _ in 0..<40 where !harness.deletedIds.snapshot().contains("hnd_mac_yysls") {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(feedback.hasActiveOrDrainingRun, "隐藏等待旁白不得阻塞排空完成")
+        XCTAssertFalse(store.hasPendingReturnResultHandoffs(for: convHex))
+        XCTAssertEqual(harness.deletedIds.snapshot(), ["hnd_mac_yysls"])
+        XCTAssertEqual(viewModel.messages.last?.toText(), "《燕云十六声》二周年「破界」版 12 月 25 日上线。")
+    }
+
+    func testAndroidHighRiskApprovalWithForeignConversationIdProjectsAndUpdatesInCurrentConversation() async throws {
+        let suiteName = "test.android.approval.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let convDir = FileManager.default.temporaryDirectory.appendingPathComponent("android-approval-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: convDir) }
+        let convStore = IOSConversationStore(baseDirectory: convDir)
+        await convStore.bootstrap()
+
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        viewModel.conversationStore = convStore
+        viewModel.reloadFromStore()
+        XCTAssertNotNil(viewModel.currentConversationId)
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let androidDeviceId = "b8131813-8d6e-4cb5-b9ae-0922df2dacd0"
+        let foreignAndroidConvId = UUID().uuidString.lowercased()
+        let inboxResponse = """
+        {
+          "now": \(nowMs + 100),
+          "approvals": [{
+            "id": "android_apr_inbox_2",
+            "kind": "tool_approval",
+            "conversationId": "\(foreignAndroidConvId)",
+            "toolCallId": "tc-inbox-2",
+            "toolName": "android_virtual_screen_run",
+            "detail": "在 OPPO Find X8 上执行高风险转账确认",
+            "highRisk": true,
+            "riskLevel": "L3",
+            "requiresLocalApproval": false,
+            "sourceDeviceId": "\(androidDeviceId)",
+            "sourcePlatform": "android",
+            "createdAtMs": \(nowMs + 50)
+          }],
+          "handoffs": [],
+          "relayItems": [],
+          "callReceipts": []
+        }
+        """
+        let client = MacGatewayClient(addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", token: "test-token",
+            transport: { request, _ in
+                if request.url?.path == "/v2/cross-device/inbox" {
+                    return (Data(inboxResponse.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+                return (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+            })
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-self-1"),
+            client: client
+        )
+        store.pairedDevicesCapabilities = [
+            IOSPairedDeviceCapabilitiesSnapshot(
+                deviceId: androidDeviceId,
+                deviceName: "OPPO Find X8 Ultra",
+                platform: "android",
+                protocol: "device-tool/1",
+                appVersion: "1.0.0",
+                tools: [],
+                consent: [:],
+                live: true,
+                updatedAtMs: nowMs
+            )
+        ]
+        store.activeCrossDeviceCardInserter = { card, targetConv in
+            await viewModel.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: targetConv)
+        }
+        store.activeCrossDeviceCardStatusUpdater = { cardId, status, targetConv in
+            await viewModel.updateCrossDeviceCardStatus(cardId: cardId, status: status, targetConversationIdHex: targetConv)
+        }
+
+        // 1. SSE approval.created from Android with foreign conversationId falls back to iPhone's current conversation
+        let sseApprovalJSON = """
+        {
+          "id": "android_apr_sse_1",
+          "kind": "tool_approval",
+          "conversationId": "\(foreignAndroidConvId)",
+          "toolCallId": "tc-sse-1",
+          "toolName": "terminal_exec",
+          "detail": "rm -rf /tmp/test",
+          "highRisk": true,
+          "riskLevel": "L3",
+          "requiresLocalApproval": false,
+          "sourceDeviceId": "\(androidDeviceId)",
+          "sourcePlatform": "android",
+          "createdAtMs": \(nowMs)
+        }
+        """
+        await store.handleCrossDeviceStreamEvent(CrossDeviceEventEnvelope(
+            eventSeq: 10, eventId: "apr-10", type: "approval.created", occurredAtMs: nowMs,
+            conversationId: foreignAndroidConvId, payloadData: Data(sseApprovalJSON.utf8)
+        ))
+        XCTAssertEqual(store.pendingCrossDeviceApprovals.map(\.id), ["android_apr_sse_1"])
+        let sseCard = viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).first { $0.cardId == "approval:android_apr_sse_1" }
+        XCTAssertNotNil(sseCard, "Android 外源 conversationId 审批卡必须回落到 iPhone 当前对话展示")
+        XCTAssertEqual(sseCard?.sourceDeviceName, "OPPO Find X8 Ultra")
+        XCTAssertEqual(sseCard?.status, .pending)
+
+        // 2. approval.status_synced with foreign conversationId clears pending list AND updates inline card status
+        let syncedJSON = """
+        {"id":"android_apr_sse_1","status":"approved","actorDeviceId":"\(androidDeviceId)","conversationId":"\(foreignAndroidConvId)"}
+        """
+        await store.handleCrossDeviceStreamEvent(CrossDeviceEventEnvelope(
+            eventSeq: 11, eventId: "apr-11", type: "approval.status_synced", occurredAtMs: nowMs + 10,
+            conversationId: foreignAndroidConvId, payloadData: Data(syncedJSON.utf8)
+        ))
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty, "approval.status_synced 必须清除顶部横幅中的待审批项")
+        let updatedCard = viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).first { $0.cardId == "approval:android_apr_sse_1" }
+        XCTAssertEqual(updatedCard?.status, .done, "外源 conversationId 的审批解决事件必须同步更新当前会话内联卡状态")
+
+        // 3. Inbox poll with foreign conversationId also succeeds and advances inbox cursor
+        let polled = await store.pollCrossDeviceInboxOnce()
+        XCTAssertTrue(polled, "外源 conversationId 审批在 inbox 轮询中回落当前对话后必须推进游标")
+        let inboxCard = viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).first { $0.cardId == "approval:android_apr_inbox_2" }
+        XCTAssertEqual(inboxCard?.sourceDeviceName, "OPPO Find X8 Ultra")
+    }
 }

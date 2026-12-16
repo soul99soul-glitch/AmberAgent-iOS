@@ -1448,6 +1448,77 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(store.notice, .init(text: "已拒绝操作", isError: false))
         XCTAssertEqual(counter.snapshot().denies, 1)
     }
+
+    func testAndroidApprovalWithForeignConversationIdFallsBackToCurrentConversation() async throws {
+        let suite = "amber.phase2.android-approval.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let store = DesktopCloudSelfStore(
+            settings: settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults),
+            defaults: defaults,
+            tokens: MemoryCloudTokens()
+        )
+        let androidId = "b8131813-8d6e-4cb5-b9ae-0922df2dacd0"
+        let foreignConvId = UUID().uuidString.lowercased()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        store.pairedDevicesCapabilities = [
+            DesktopCloudClient.PairedDeviceCapabilitiesSnapshot(
+                deviceId: androidId,
+                deviceName: "OPPO Find X8 Ultra",
+                platform: "android",
+                protocol: "device-tool/1",
+                appVersion: "1.0.0",
+                tools: [],
+                consent: [:],
+                live: true,
+                updatedAtMs: nowMs
+            )
+        ]
+
+        var attemptedTargets: [String?] = []
+        var insertedCards: [CrossDeviceCard] = []
+        store.activeCrossDeviceCardInserter = { card, targetConv in
+            attemptedTargets.append(targetConv)
+            if targetConv == foreignConvId {
+                return false
+            }
+            insertedCards.append(card)
+            return true
+        }
+
+        let envelope = """
+        {
+          "eventSeq": 50,
+          "eventId": "evt_android_apr_1",
+          "type": "approval.created",
+          "occurredAtMs": \(nowMs),
+          "conversationId": "\(foreignConvId)",
+          "payload": {
+            "id": "android_apr_mac_1",
+            "kind": "tool_approval",
+            "conversationId": "\(foreignConvId)",
+            "toolCallId": "tc-android-1",
+            "toolName": "android_virtual_screen_run",
+            "detail": "高风险支付确认",
+            "highRisk": true,
+            "riskLevel": "L3",
+            "requiresLocalApproval": false,
+            "sourceDeviceId": "\(androidId)",
+            "sourcePlatform": "android",
+            "createdAtMs": \(nowMs)
+          }
+        }
+        """
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "50", event: "approval.created", data: envelope))
+
+        XCTAssertEqual(attemptedTargets, [foreignConvId, nil])
+        XCTAssertEqual(insertedCards.count, 1)
+        XCTAssertEqual(insertedCards.first?.sourceDeviceName, "OPPO Find X8 Ultra")
+        XCTAssertEqual(store.pendingCrossDeviceApprovals.map(\.id), ["android_apr_mac_1"])
+    }
 }
 
 private final class ApprovalHTTPStubCounter: @unchecked Sendable {

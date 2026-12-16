@@ -3682,4 +3682,126 @@ class CrossDeviceProtocolE2ERegressionTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `android high-risk approval reaches iPhone over SSE pending and inbox and resolves back to android alongside mac return_result`() = testApplication {
+        val dir = tempDir("amber-android-approval-e2e")
+        val state = CloudGatewayState(dir)
+        application { configureCloudGateway(state) }
+        try {
+
+            val android = pairViaHttp(client, state, "android", "OPPO Find X8 Ultra")
+            val iphone = pairViaHttp(client, state, "ios", "iPhone")
+            val mac = pairViaHttp(client, state, "macos", "Arquiel的Mac mini")
+
+            coroutineScope {
+                val androidSse = openSse(client, state, android)
+                val iosSse = openSse(client, state, iphone)
+                try {
+                    // 1. Android reports a high-risk L3 approval via /v2/devices/self/approvals
+                    val reportResp = client.post("/v2/devices/self/approvals") {
+                        bearerAuth(android.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                DeviceApprovalReportRequest(
+                                    id = "android_l3_oppo_1",
+                                    kind = "tool_approval",
+                                    conversationId = "android-local-conv-99",
+                                    toolCallId = "call_oppo_1",
+                                    toolName = "android_virtual_screen_run",
+                                    detail = "确认在 OPPO Find X8 执行高风险操作",
+                                    riskLevel = "L3",
+                                    highRisk = true,
+                                    requiresLocalApproval = false,
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Created, reportResp.status)
+
+                    // iPhone receives approval.created on SSE with Android metadata
+                    val createdEvt = iosSse.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_CREATED, timeoutMs = 1_500L)
+                    assertEquals("android_l3_oppo_1", createdEvt.payload.jsonObject["id"]?.jsonPrimitive?.content)
+                    assertEquals("android", createdEvt.payload.jsonObject["sourcePlatform"]?.jsonPrimitive?.content)
+                    assertEquals(android.deviceId, createdEvt.payload.jsonObject["sourceDeviceId"]?.jsonPrimitive?.content)
+
+                    // iPhone sees the Android approval in /v2/approvals/pending and /v2/cross-device/inbox
+                    val pendingResp = client.get("/v2/approvals/pending") { bearerAuth(iphone.token) }
+                    assertEquals(HttpStatusCode.OK, pendingResp.status)
+                    assertTrue(pendingResp.bodyAsText().contains("android_l3_oppo_1"))
+
+                    val inboxResp = json.decodeFromString<CrossDeviceInboxResponse>(
+                        client.get("/v2/cross-device/inbox?since=0") { bearerAuth(iphone.token) }.bodyAsText(),
+                    )
+                    assertTrue(inboxResp.approvals.any { it.id == "android_l3_oppo_1" && it.sourcePlatform == "android" })
+
+                    // iPhone approves with trusted foreground + biometric proof -> Android receives executable approval.resolved
+                    val resolveResp = client.post("/v2/approvals/android_l3_oppo_1/resolve") {
+                        bearerAuth(iphone.token)
+                        header("X-Amber-Surface", "app")
+                        header("X-Amber-Trusted-Foreground", "true")
+                        header("X-Amber-Biometric-Verified", "true")
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                ApprovalResolveRequest(
+                                    decision = "approve",
+                                    actorDeviceId = iphone.deviceId,
+                                    actorPlatform = "ios",
+                                    trustedForeground = true,
+                                    biometricVerified = true,
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.OK, resolveResp.status)
+                    val resolved = json.decodeFromString<ApprovalResolveResponse>(resolveResp.bodyAsText())
+                    assertEquals("approved", resolved.status)
+
+                    val androidResolvedEvt = androidSse.nextEvent(CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED, timeoutMs = 1_500L)
+                    assertEquals("android_l3_oppo_1", androidResolvedEvt.payload.jsonObject["id"]?.jsonPrimitive?.content)
+                    assertEquals("approved", androidResolvedEvt.payload.jsonObject["status"]?.jsonPrimitive?.content)
+                    assertEquals("false", androidResolvedEvt.payload.jsonObject["statusOnly"]?.jsonPrimitive?.content)
+
+                    // 2. Mac mini posts return_result handoff targeting iPhone -> iPhone receives full HandoffItem on SSE
+                    val handoffResp = client.post("/v2/handoff") {
+                        bearerAuth(mac.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                HandoffCreateRequest(
+                                    kind = "return_result",
+                                    roundtripId = "rt_mac_to_ios_1",
+                                    autoReturn = false,
+                                    host = "local",
+                                    targetDeviceId = iphone.deviceId,
+                                    targetConversationId = "7d243d6f-a404-4427-9dc2-e969f3f069ed",
+                                    sourceDeviceName = "Arquiel的Mac mini",
+                                    sourceConversationId = "f4a5b69e-d5c0-419f-b4b2-90b0f23da2bf",
+                                    title = "来自 Arquiel的Mac mini 的回复",
+                                    summary = "《燕云十六声》二周年版本 12 月 25 日上线",
+                                    messages = listOf(
+                                        HandoffRecentMessage(role = "assistant", text = "《燕云十六声》二周年版本 12 月 25 日上线"),
+                                    ),
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Created, handoffResp.status)
+                    val handoffEvt = iosSse.nextEvent(CrossDeviceEventBus.EVENT_HANDOFF_CREATED, timeoutMs = 1_500L)
+                    val decodedHandoff = json.decodeFromString<HandoffItem>(handoffEvt.payload.toString())
+                    assertEquals("return_result", decodedHandoff.kind)
+                    assertEquals("7d243d6f-a404-4427-9dc2-e969f3f069ed", decodedHandoff.targetConversationId)
+                    assertEquals("rt_mac_to_ios_1", decodedHandoff.roundtripId)
+                    assertTrue(decodedHandoff.expiresAtMs > 0L)
+                } finally {
+                    androidSse.close()
+                    iosSse.close()
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

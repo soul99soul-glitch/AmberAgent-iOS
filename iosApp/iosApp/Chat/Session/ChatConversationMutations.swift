@@ -553,6 +553,7 @@ extension ChatViewModel {
     /// Updates an existing `crossDeviceCard` status in place (e.g. approval resolved or handoff continued).
     func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status, targetConversationIdHex: String? = nil) async {
         let target = targetConversationIdHex.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) }
+        var effectiveTargetHex = targetConversationIdHex
         let messages: [UIMessage]
         if target == nil || target == currentConversationId {
             messages = currentRun.state.messages
@@ -561,12 +562,21 @@ extension ChatViewModel {
         } else if let target, let saved = try? await conversationStore?.loadConversationForOrchestration(target) {
             messages = saved.currentMessages
         } else {
-            return
+            // Foreign conversation ID (e.g. an approval originated on Android/Mac whose card was
+            // projected into the active local conversation): fall back to the current conversation.
+            effectiveTargetHex = nil
+            messages = currentRun.state.messages
         }
-        guard var card = messages.reversed().lazy.compactMap(ChatCrossDeviceCardMetadata.card(for:))
-            .first(where: { $0.cardId == cardId }), card.status != status else { return }
+        var foundCard = messages.reversed().lazy.compactMap(ChatCrossDeviceCardMetadata.card(for:))
+            .first(where: { $0.cardId == cardId })
+        if foundCard == nil, effectiveTargetHex != nil {
+            effectiveTargetHex = nil
+            foundCard = currentRun.state.messages.reversed().lazy.compactMap(ChatCrossDeviceCardMetadata.card(for:))
+                .first(where: { $0.cardId == cardId })
+        }
+        guard var card = foundCard, card.status != status else { return }
         card.status = status
-        _ = await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: targetConversationIdHex)
+        _ = await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: effectiveTargetHex)
     }
 
     /// Unified single entry: continues an explicit handoff directly inside the current conversation stream.

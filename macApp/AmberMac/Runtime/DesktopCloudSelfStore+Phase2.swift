@@ -179,11 +179,16 @@ extension DesktopCloudSelfStore {
                 orderBy: { $0.createdAtMs > $1.createdAtMs }
             )
             if !item.isAskUser {
+                let resolvedDeviceName = item.sourceDeviceId.flatMap { id in
+                    pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
                 let card = CrossDeviceCard(
                     kind: .approval,
                     cardId: "approval:\(item.id)",
                     sourceDeviceId: item.sourceDeviceId ?? "",
-                    sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "其他设备",
+                    sourceDeviceName: (resolvedDeviceName?.isEmpty == false ? resolvedDeviceName! : nil)
+                        ?? item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName)
+                        ?? "其他设备",
                     title: "待你确认",
                     status: .pending,
                     createdAt: item.createdAtMs,
@@ -198,7 +203,10 @@ extension DesktopCloudSelfStore {
                         requiresLocalApproval: item.requiresLocalApproval
                     )
                 )
-                _ = await activeCrossDeviceCardInserter?(card, conversationId)
+                let inserted = await activeCrossDeviceCardInserter?(card, conversationId) ?? false
+                if !inserted, conversationId != nil {
+                    _ = await activeCrossDeviceCardInserter?(card, nil)
+                }
             }
             if NSApp?.isActive != true {
                 _ = await notifications?.notifyCrossDeviceApproval(

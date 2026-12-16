@@ -281,6 +281,26 @@ final class ChatCompletionFeedbackTests: XCTestCase {
         )
     }
 
+    func testDrainWatchdogUnblocksStuckPendingAndFiresIdleCallbackWithoutHaptic() async throws {
+        var hapticCount = 0
+        var idleCallbacks = 0
+        let owner = ChatCompletionFeedback(
+            trigger: { hapticCount += 1 },
+            drainTimeoutSeconds: 0.08
+        )
+        owner.onDidBecomeIdle = { idleCallbacks += 1 }
+        owner.setForegroundVisible(true)
+
+        owner.begin(runID: "stuck-run")
+        owner.complete(runID: "stuck-run", messageID: "msg-offscreen", textParts: [0: "永远不会挂载排空的文本"])
+        XCTAssertTrue(owner.hasActiveOrDrainingRun)
+
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertFalse(owner.hasActiveOrDrainingRun, "排空看门狗超时后必须释放 hasActiveOrDrainingRun，禁止永久阻塞 return_result")
+        XCTAssertEqual(idleCallbacks, 1, "释放卡住的 pending 时必须触发 onDidBecomeIdle 冲刷等待中的跨端回报")
+        XCTAssertEqual(hapticCount, 0, "超时兜底释放不得误触发完成触感")
+    }
+
     private final class Events {
         var values: [AmberHapticEvent] = []
     }

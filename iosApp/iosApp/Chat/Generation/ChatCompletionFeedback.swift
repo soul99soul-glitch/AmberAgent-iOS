@@ -12,6 +12,8 @@ final class ChatCompletionFeedback: Equatable {
     @ObservationIgnored private(set) var isForegroundVisible = false
     @ObservationIgnored private var runs: [String: RunState] = [:]
     @ObservationIgnored private var messageRunIDs: [String: String] = [:]
+    @ObservationIgnored private var drainWatchdogTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private let drainTimeoutSeconds: TimeInterval
     @ObservationIgnored private let trigger: () -> Void
     @ObservationIgnored var onDidBecomeIdle: (() -> Void)?
 
@@ -31,8 +33,18 @@ final class ChatCompletionFeedback: Equatable {
         var drainedParts: [Part: String] = [:]
     }
 
-    init(trigger: @escaping () -> Void = { AmberHaptics.triggerCompletion(.rigidImpact) }) {
+    init(
+        trigger: @escaping () -> Void = { AmberHaptics.triggerCompletion(.rigidImpact) },
+        drainTimeoutSeconds: TimeInterval = 15.0
+    ) {
         self.trigger = trigger
+        self.drainTimeoutSeconds = drainTimeoutSeconds
+    }
+
+    deinit {
+        for task in drainWatchdogTasks.values {
+            task.cancel()
+        }
     }
 
     private func syncActiveOrDrainingState() {
@@ -75,6 +87,10 @@ final class ChatCompletionFeedback: Equatable {
     func setForegroundVisible(_ visible: Bool) {
         isForegroundVisible = visible
         if !visible {
+            for task in drainWatchdogTasks.values {
+                task.cancel()
+            }
+            drainWatchdogTasks.removeAll()
             for key in runs.keys {
                 runs[key]?.pending = nil
             }
@@ -88,16 +104,21 @@ final class ChatCompletionFeedback: Equatable {
         messageRunIDs[messageID] = runID
         guard isForegroundVisible, !textParts.isEmpty else {
             runs[runID] = state
+            cancelDrainWatchdog(for: runID)
             syncActiveOrDrainingState()
             return
         }
         state.pending = Pending(messageID: messageID, textParts: textParts)
         runs[runID] = state
         deliverIfDrained(for: runID)
+        if runs[runID]?.pending != nil {
+            scheduleDrainWatchdog(for: runID)
+        }
         syncActiveOrDrainingState()
     }
 
     func finishWithoutFeedback(runID: String) {
+        cancelDrainWatchdog(for: runID)
         guard var state = runs[runID] else { return }
         state.terminalReceived = true
         state.pending = nil
@@ -122,9 +143,29 @@ final class ChatCompletionFeedback: Equatable {
               }) else { return }
         state.pending = nil
         runs[runID] = state
+        cancelDrainWatchdog(for: runID)
         syncActiveOrDrainingState()
         // Read the preference at delivery, including changes made while the tail drained.
         trigger()
+    }
+
+    private func scheduleDrainWatchdog(for runID: String) {
+        cancelDrainWatchdog(for: runID)
+        guard drainTimeoutSeconds > 0 else { return }
+        let timeoutNanos = UInt64(max(0.01, drainTimeoutSeconds) * 1_000_000_000)
+        drainWatchdogTasks[runID] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNanos)
+            guard !Task.isCancelled, let self else { return }
+            self.drainWatchdogTasks.removeValue(forKey: runID)
+            guard var state = self.runs[runID], state.pending != nil else { return }
+            state.pending = nil
+            self.runs[runID] = state
+            self.syncActiveOrDrainingState()
+        }
+    }
+
+    private func cancelDrainWatchdog(for runID: String) {
+        drainWatchdogTasks.removeValue(forKey: runID)?.cancel()
     }
 }
 

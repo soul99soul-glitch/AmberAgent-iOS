@@ -1984,7 +1984,12 @@ extension MacGatewayStore {
                 for item in scopedApprovals where resetVisibleApprovals && !item.isAskUser {
                     let cardId = "approval:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
-                    if await inserter(Self.makeApprovalCard(for: item, cardId: cardId), item.conversationId) {
+                    let card = makeApprovalCard(for: item, cardId: cardId)
+                    var inserted = await inserter(card, item.conversationId)
+                    if !inserted, item.conversationId != nil, self.client === client, !Task.isCancelled {
+                        inserted = await inserter(card, nil)
+                    }
+                    if inserted {
                         guard self.client === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs ?? (response.now + 900_000)
                     } else {
@@ -2071,12 +2076,37 @@ extension MacGatewayStore {
         crossDeviceInboxPollingTask = nil
     }
 
-    static func makeApprovalCard(for item: IOSPendingApprovalItem, cardId: String) -> CrossDeviceCard {
-        CrossDeviceCard(
+    func resolvedSourceDeviceName(for item: IOSPendingApprovalItem) -> String {
+        if let deviceId = item.sourceDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !deviceId.isEmpty,
+           let matched = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId })?.deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
+           !matched.isEmpty {
+            return matched
+        }
+        return item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "其他设备"
+    }
+
+    func makeApprovalCard(for item: IOSPendingApprovalItem, cardId: String) -> CrossDeviceCard {
+        Self.makeApprovalCard(
+            for: item,
+            cardId: cardId,
+            sourceDeviceNameOverride: resolvedSourceDeviceName(for: item)
+        )
+    }
+
+    static func makeApprovalCard(
+        for item: IOSPendingApprovalItem,
+        cardId: String,
+        sourceDeviceNameOverride: String? = nil
+    ) -> CrossDeviceCard {
+        let resolvedName = sourceDeviceNameOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CrossDeviceCard(
             kind: .approval,
             cardId: cardId,
             sourceDeviceId: item.sourceDeviceId ?? "",
-            sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "其他设备",
+            sourceDeviceName: (resolvedName?.isEmpty == false ? resolvedName! : nil)
+                ?? item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName)
+                ?? "其他设备",
             title: "待你确认",
             status: .pending,
             createdAt: item.createdAtMs,
@@ -2230,10 +2260,11 @@ struct IOSCrossDeviceApprovalsBanner: View {
                     .foregroundStyle(AmberTheme.foreground)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if let platform = item.sourcePlatform {
-                    Text(platform.uppercased())
+                if item.sourceDeviceId != nil || item.sourcePlatform != nil {
+                    Text(store.resolvedSourceDeviceName(for: item))
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(AmberTheme.muted)
+                        .lineLimit(1)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(AmberTheme.surfaceElevated, in: Capsule())

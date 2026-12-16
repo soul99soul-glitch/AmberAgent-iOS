@@ -78,18 +78,31 @@ extension ChatViewModel {
     }
 
     func finishCompletionFeedback(
-        state: ChatConversationRunState, runID: String, succeeded: Bool, messages: [UIMessage]
+        state: ChatConversationRunState,
+        runID: String,
+        succeeded: Bool,
+        messages: [UIMessage],
+        isVoiceCall: Bool = false
     ) {
-        guard succeeded, isCurrentConversation(state.conversationId),
+        guard succeeded, !isVoiceCall, isCurrentConversation(state.conversationId),
               !state.isOrchestratedChild, state.waitingForChildRunId == nil,
-              let last = messages.last, last.role == MessageRole.assistant else {
+              let last = messages.last, last.role == MessageRole.assistant,
+              ChatMessageProjector.isVisibleInTimeline(last) else {
             state.completionFeedback.finishWithoutFeedback(runID: runID)
             return
         }
+        let projectedDisplayTexts = IOSSubAgentOutputProjection.displayTexts(in: last)
+        let genUIEnabled = sharedSettings.snapshot.agentRuntime.generativeUi.enabled
         let textParts: [Int: String] = Dictionary(uniqueKeysWithValues: last.parts.enumerated().compactMap { index, part in
-            guard let text = part as? UIMessagePart.Text,
-                  !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return (index, text.text)
+            guard let text = part as? UIMessagePart.Text else { return nil }
+            if genUIEnabled,
+               let rawSurface = IOSGenUIWave2Runtime.textSurfaceJSON(in: text),
+               GenUINativeSurface.decodeValidated(from: rawSurface) != nil {
+                return nil
+            }
+            let displayed = projectedDisplayTexts[index] ?? text.text
+            guard !displayed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return (index, displayed)
         })
         state.completionFeedback.complete(
             runID: runID, messageID: last.id.toHexDashString(), textParts: textParts

@@ -495,14 +495,20 @@ extension MacGatewayStore {
             if !item.isAskUser, let inserter = activeCrossDeviceCardInserter {
                 let cardId = "approval:\(item.id)"
                 var history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
-                if history[cardId] == nil,
-                   await inserter(Self.makeApprovalCard(for: item, cardId: cardId), item.conversationId) {
-                    history[cardId] = item.expiresAtMs ?? (envelope.occurredAtMs + 900_000)
-                    CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
+                if history[cardId] == nil {
+                    let card = makeApprovalCard(for: item, cardId: cardId)
+                    var inserted = await inserter(card, item.conversationId)
+                    if !inserted, item.conversationId != nil, self.client === streamClient, !Task.isCancelled {
+                        inserted = await inserter(card, nil)
+                    }
+                    if inserted {
+                        history[cardId] = item.expiresAtMs ?? (envelope.occurredAtMs + 900_000)
+                        CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
+                    }
                 }
             }
 
-        case "approval.resolved":
+        case "approval.resolved", "approval.status_synced":
             guard let resolved = try? decoder.decode(CrossDeviceApprovalResolvedPayload.self, from: envelope.payloadData) else { return }
             approvalRefreshGeneration += 1
             pendingCrossDeviceApprovals.removeAll { $0.id == resolved.id }

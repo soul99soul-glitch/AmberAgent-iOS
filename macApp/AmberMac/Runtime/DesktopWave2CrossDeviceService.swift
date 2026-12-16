@@ -1273,11 +1273,16 @@ extension DesktopCloudSelfStore {
                 for item in response.approvals where resetVisibleApprovals && !item.isAskUser {
                     let cardId = "approval:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
+                    let resolvedDeviceName = item.sourceDeviceId.flatMap { id in
+                        pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
                     let card = CrossDeviceCard(
                         kind: .approval,
                         cardId: cardId,
                         sourceDeviceId: item.sourceDeviceId ?? "",
-                        sourceDeviceName: item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName) ?? "其他设备",
+                        sourceDeviceName: (resolvedDeviceName?.isEmpty == false ? resolvedDeviceName! : nil)
+                            ?? item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName)
+                            ?? "其他设备",
                         title: "待你确认",
                         status: .pending,
                         createdAt: item.createdAtMs,
