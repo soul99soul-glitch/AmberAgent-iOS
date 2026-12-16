@@ -80,6 +80,18 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         XCTAssertNotNil(companionParams["contextHint"]?["description"] as? String)
         let statusTool = try XCTUnwrap(decls.first { $0["name"] as? String == VoiceCompanionRequest.statusToolName })
         XCTAssertNotNil(statusTool["description"] as? String)
+        let sendToChatTool = try XCTUnwrap(decls.first { $0["name"] as? String == VoiceSendToChatRequest.name })
+        XCTAssertNotNil(sendToChatTool["description"] as? String)
+        let sendToChatParams = try XCTUnwrap(sendToChatTool["parameters"] as? [String: Any])
+        let sendToChatProps = try XCTUnwrap(sendToChatParams["properties"] as? [String: [String: Any]])
+        XCTAssertNotNil(sendToChatProps["content"]?["description"] as? String)
+        XCTAssertNotNil(sendToChatProps["title"]?["description"] as? String)
+        XCTAssertEqual(sendToChatParams["required"] as? [String], ["content"])
+        let remote = GeminiLiveWireProtocol.buildSetupMessage(instructions: "", supportsSendToChat: false)
+        let remoteSetup = try XCTUnwrap(remote["setup"] as? [String: Any])
+        let remoteTools = try XCTUnwrap(remoteSetup["tools"] as? [[String: Any]])
+        let remoteDecls = try XCTUnwrap(remoteTools.first?["functionDeclarations"] as? [[String: Any]])
+        XCTAssertFalse(remoteDecls.contains { $0["name"] as? String == VoiceSendToChatRequest.name })
         let delegateTool = try XCTUnwrap(decls.first)
         XCTAssertEqual(delegateTool["name"] as? String, "delegate_to_main_brain")
         XCTAssertEqual(delegateTool["behavior"] as? String, "NON_BLOCKING")
@@ -559,6 +571,100 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
             (value as? String)?.contains("new-key") == true
                 || (value as? Data).flatMap { String(data: $0, encoding: .utf8) }?.contains("new-key") == true
         })
+    }
+
+    func testGeminiLiveExecutesSendToChatToolAndReturnsVisibleToolResponse() async throws {
+        var createdSockets: [MockGeminiLiveSocket] = []
+        let audioEngine = MockGeminiLiveAudioEngine()
+        let delegationExecutor = MockGeminiDelegationExecutor()
+        let settings = makeIsolatedSettingsStore()
+        try settings.saveGeminiLiveConfiguration(apiKey: "test-key", baseUrl: "https://example.test/gemini")
+
+        let transport = GeminiLiveVoiceTransport(
+            configurationProvider: { settings.resolvedGeminiLiveConfiguration() },
+            delegationExecutor: delegationExecutor,
+            voice: .kore,
+            model: .standard,
+            instructions: "测试提示词",
+            initialItems: [],
+            webSocketFactory: {
+                let s = MockGeminiLiveSocket()
+                s.acknowledgeSetupImmediately = true
+                createdSockets.append(s)
+                return s
+            },
+            audioEngine: audioEngine
+        )
+        var receivedRequests: [VoiceSendToChatRequest] = []
+        transport.attach(callbacks: VoiceCallTransportCallbacks(
+            onAssistantTextDelta: { _ in },
+            onAssistantTurnCompleted: {},
+            onAssistantTurnFailed: { _ in },
+            onStatusChanged: { _, _ in },
+            sendToChat: { request in
+                receivedRequests.append(request)
+                return VoiceCallTool.result("sent_to_chat", fields: ["visible": true, "message_id": "msg-42"])
+            }
+        ))
+
+        try await transport.start()
+        defer { transport.stop() }
+        let socket = try XCTUnwrap(createdSockets.first)
+
+        // Valid send_to_chat call
+        socket.emitJSON([
+            "toolCall": [
+                "functionCalls": [
+                    [
+                        "id": "call-send-1",
+                        "name": VoiceSendToChatRequest.name,
+                        "args": [
+                            "title": "查到的链接",
+                            "content": "[Amber](https://amber.example.com)"
+                        ]
+                    ],
+                    [
+                        "id": "call-send-empty",
+                        "name": VoiceSendToChatRequest.name,
+                        "args": [
+                            "content": "   "
+                        ]
+                    ]
+                ]
+            ]
+        ])
+
+        try await waitUntil { socket.responses.count == 2 }
+        XCTAssertEqual(receivedRequests, [
+            VoiceSendToChatRequest(content: "[Amber](https://amber.example.com)", title: "查到的链接")
+        ])
+        XCTAssertTrue(delegationExecutor.executedPrompts.isEmpty)
+
+        let okResponse = try XCTUnwrap(socket.responses.first { $0["id"] as? String == "call-send-1" })
+        XCTAssertEqual(okResponse["name"] as? String, VoiceSendToChatRequest.name)
+        XCTAssertNil(okResponse["scheduling"])
+        let okPayload = try XCTUnwrap(okResponse["response"] as? [String: Any])
+        XCTAssertEqual(okPayload["status"] as? String, "completed")
+        XCTAssertTrue((okPayload["result"] as? String)?.contains("sent_to_chat") == true)
+
+        let invalidResponse = try XCTUnwrap(socket.responses.first { $0["id"] as? String == "call-send-empty" })
+        let invalidPayload = try XCTUnwrap(invalidResponse["response"] as? [String: Any])
+        XCTAssertEqual(invalidPayload["status"] as? String, "error")
+        XCTAssertTrue((invalidPayload["result"] as? String)?.contains("invalid_send_to_chat_request") == true)
+    }
+
+    private func waitUntil(
+        timeoutSeconds: TimeInterval = 2.0,
+        condition: @escaping @MainActor () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !condition() {
+            if Date() > deadline {
+                XCTFail("Timed out waiting for Gemini Live condition")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
     }
 }
 

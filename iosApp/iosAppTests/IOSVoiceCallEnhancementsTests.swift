@@ -882,6 +882,392 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         let afterEndToolNames = Set(vm.currentToolDeclarationNames())
         XCTAssertFalse(afterEndToolNames.contains(VoiceCompanionRequest.name))
         XCTAssertFalse(afterEndToolNames.contains(VoiceCompanionRequest.statusToolName))
+        XCTAssertFalse(afterEndToolNames.contains(VoiceSendToChatRequest.name))
+    }
+
+    func testSendToChatToolExposedOnlyInCallWritesVisibleMessageRejectsStaleEpochAndHidesCapsuleJson() async throws {
+        let settings = makeIsolatedSettingsStore()
+        var voicePrefs = settings.voiceSettings
+        voicePrefs.callEngineMode = .cascaded
+        settings.voiceSettings = voicePrefs
+        let vm = ChatViewModel(
+            settingsStore: SettingsStore(userDefaults: settings.defaults),
+            sharedSettings: settings,
+            autoGenerateResponses: false
+        )
+        let conversationId = vm.currentConversationId?.toHexDashString()
+
+        XCTAssertFalse(Set(vm.currentToolDeclarationNames()).contains(VoiceSendToChatRequest.name))
+        let idleRaw = await VoiceCallSession.executeSendToChatTool(
+            #"{"content":"https://swift.org"}"#,
+            conversationID: conversationId,
+            expectedEpoch: 1,
+            session: VoiceCallSession(
+                permissionChecker: GrantedPermissionChecker(),
+                audioPipeline: NoopAudioPipeline(),
+                cuePlayer: NoopCuePlayer(),
+                transportFactory: { MockCascadedVoiceTransport(replyText: "好。") },
+                postCallDigestEnabled: false
+            )
+        )
+        XCTAssertTrue(idleRaw.contains(#""ok":false"#))
+        XCTAssertTrue(idleRaw.contains(#""status":"not_in_call""#))
+
+        let session = VoiceCallSession(
+            permissionChecker: GrantedPermissionChecker(),
+            audioPipeline: NoopAudioPipeline(),
+            cuePlayer: NoopCuePlayer(),
+            transportFactory: { MockCascadedVoiceTransport(replyText: "已经发在对话里了。") },
+            postCallDigestEnabled: false
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+
+        XCTAssertTrue(Set(vm.currentToolDeclarationNames()).contains(VoiceSendToChatRequest.name))
+        let restored = IOSChatBackgroundGenerationCoordinator.rehydratedVisibleTools(
+            names: [VoiceSendToChatRequest.name], legacyTools: [], additionalDeclarations: []
+        )
+        XCTAssertEqual(restored.map(\.name), [VoiceSendToChatRequest.name])
+        let bridge = IOSChatBackgroundGenerationCoordinator.makeBackgroundToolExposureBridge(
+            fullToolNames: [VoiceSendToChatRequest.name], handoffVisibleTools: restored
+        )
+        XCTAssertTrue(Set(bridge.visibleTools().map(\.name)).contains(VoiceSendToChatRequest.name))
+
+        let epoch = try XCTUnwrap(session.toolEpoch(for: conversationId))
+        let revisionBefore = vm.messageRevision
+        let sendRaw = await VoiceCallSession.executeSendToChatTool(
+            #"{"title":"Swift 6 文档","content":"官方文档见 [Swift.org](https://swift.org/documentation/)"}"#,
+            conversationID: conversationId,
+            expectedEpoch: epoch,
+            session: session
+        )
+        let sendObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(sendRaw.utf8)) as? [String: Any])
+        XCTAssertEqual(sendObj["ok"] as? Bool, true)
+        XCTAssertEqual(sendObj["status"] as? String, "sent_to_chat")
+        XCTAssertEqual(sendObj["visible"] as? Bool, true)
+        let messageId = try XCTUnwrap(sendObj["message_id"] as? String)
+        XCTAssertGreaterThan(vm.messageRevision, revisionBefore)
+
+        let appended = try XCTUnwrap(vm.messages.first { ChatMessageProjector.messageId(for: $0) == messageId })
+        XCTAssertEqual(appended.role, MessageRole.assistant)
+        XCTAssertTrue(ChatMessageProjector.isVisibleInTimeline(appended))
+        XCTAssertFalse(ChatMessageProjector.isVoiceCallTranscript(appended))
+        let textPart = try XCTUnwrap(appended.parts.first as? UIMessagePart.Text)
+        XCTAssertEqual(
+            IosToolOutputJsonBridge.shared.metadataString(part: textPart, key: ChatVoiceCallMetadata.kindKey),
+            ChatVoiceCallMetadata.visibleResultKind
+        )
+        XCTAssertTrue(textPart.text.contains("Swift 6 文档"))
+        XCTAssertTrue(textPart.text.contains("https://swift.org/documentation/"))
+
+        // Reject stale epoch, unrelated conversation, nil epoch, and empty content without appending.
+        let countAfterSuccess = vm.messages.count
+        for (caller, token, payload) in [
+            (conversationId, epoch - 1, #"{"content":"stale"}"#),
+            ("other-conversation", epoch, #"{"content":"wrong conv"}"#),
+            (conversationId, nil, #"{"content":"nil epoch"}"#),
+            (conversationId, epoch, #"{"content":"   "}"#),
+        ] as [(String?, Int?, String)] {
+            let denied = await VoiceCallSession.executeSendToChatTool(
+                payload, conversationID: caller, expectedEpoch: token, session: session
+            )
+            XCTAssertTrue(denied.contains(#""ok":false"#), "Expected failure for \(payload)")
+        }
+        XCTAssertEqual(vm.messages.count, countAfterSuccess)
+
+        // Capsule UI hides raw JSON and shows concise Chinese status.
+        let pendingStep = ChatToolStepModel(tool: UIMessagePart.Tool(
+            toolCallId: "stc-1",
+            toolName: VoiceSendToChatRequest.name,
+            input: #"{"title":"资料","content":"https://example.com"}"#,
+            output: [],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        ))
+        XCTAssertEqual(pendingStep.title, "发送内容到对话")
+        XCTAssertNil(pendingStep.detail)
+
+        let doneStep = ChatToolStepModel(tool: UIMessagePart.Tool(
+            toolCallId: "stc-2",
+            toolName: VoiceSendToChatRequest.name,
+            input: #"{"title":"资料","content":"https://example.com"}"#,
+            output: [UIMessagePart.Text(text: sendRaw, metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        ))
+        let failed = ChatToolStepModel(tool: UIMessagePart.Tool(
+            toolCallId: "stc-denied", toolName: VoiceSendToChatRequest.name, input: "{}",
+            output: [UIMessagePart.Text(text: VoiceCallTool.result("stale_call", ok: false), metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        ))
+        XCTAssertEqual(failed.state, .failed)
+        XCTAssertEqual(failed.title, "未能发到对话")
+        XCTAssertEqual(doneStep.title, "已发到对话")
+        XCTAssertNil(doneStep.detail)
+        XCTAssertEqual(IOSToolEffectClassMapping.forToolName(VoiceSendToChatRequest.name, input: "{}"), .sideEffect)
+
+        session.endCall()
+        XCTAssertFalse(Set(vm.currentToolDeclarationNames()).contains(VoiceSendToChatRequest.name))
+    }
+
+    func testSendToChatCommitsLongContentOnlyToBoundConversationAndRejectsFailedSave() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults),
+                               sharedSettings: settings, autoGenerateResponses: false)
+        vm.conversationStore = store
+        vm.reloadFromStore()
+        let owner = vm.currentRun.state
+        let id = try XCTUnwrap(owner.conversationId)
+        _ = await store.newConversation()
+        vm.reloadFromStore()
+        XCTAssertNotEqual(vm.currentConversationId, id)
+
+        let content = String(repeating: "很长的资料", count: 4096) + " https://example.test/end"
+        let sent = await vm.appendVisibleVoiceCallMessage(
+            content: content, title: "  资料  ", voiceCallId: "call", in: owner
+        )
+        XCTAssertNotNil(sent)
+        XCTAssertTrue(vm.messages.isEmpty)
+        await store.selectConversation(id: id)
+        vm.reloadFromStore()
+        let visible = vm.messages.filter(ChatMessageProjector.isVisibleInTimeline)
+        XCTAssertEqual(visible.map(ChatMessageProjector.messageId(for:)), [try XCTUnwrap(sent)])
+        XCTAssertEqual((visible.first?.parts.first as? UIMessagePart.Text)?.text, "**资料**\n\n" + content)
+
+        // Remove the isolated test conversation to force a rejected write on the old owner.
+        let deleted = await store.deleteConversation(id: id)
+        XCTAssertTrue(deleted)
+        let rejected = await vm.appendVisibleVoiceCallMessage(content: "不能发出", voiceCallId: "call", in: owner)
+        XCTAssertNil(rejected)
+        XCTAssertFalse(owner.messages.contains { $0.toText() == "不能发出" })
+    }
+
+    func testCloudMainVoiceDoesNotClaimLocalSendAsCloudDelivery() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults),
+                               sharedSettings: settings, autoGenerateResponses: false)
+        let session = VoiceCallSession(
+            permissionChecker: GrantedPermissionChecker(), audioPipeline: NoopAudioPipeline(),
+            cuePlayer: NoopCuePlayer(), transportFactory: { MockCascadedVoiceTransport(replyText: "好。") },
+            postCallDigestEnabled: false
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings, isCloudMainDialogueActive: true)
+        defer { session.endCall() }
+        let owner = vm.currentConversationId?.toHexDashString()
+        let epoch = try XCTUnwrap(session.toolEpoch(for: owner))
+        let result = await VoiceCallSession.executeSendToChatTool(
+            #"{"content":"仅限云端会话"}"#, conversationID: owner, expectedEpoch: epoch, session: session
+        )
+        XCTAssertTrue(result.contains(#""visible":false"#))
+        XCTAssertTrue(vm.messages.filter(ChatMessageProjector.isVisibleInTimeline).isEmpty)
+    }
+
+    func testRemoteVoiceReplyShowsRichContentVisiblyAndNeverFalselyClaimsChatForPlainSpeech() throws {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(
+            settingsStore: SettingsStore(userDefaults: settings.defaults),
+            sharedSettings: settings,
+            autoGenerateResponses: false
+        )
+        let callId = "remote-call-1"
+
+        // The gateway's own result must remain the sole visible copy.
+        let text = "查到了 Swift 6 迁移指南，详见 [迁移指南](https://swift.org/migration/)。"
+        let gatewayMessage = ChatCrossDeviceAttributionMetadata.makeMessage(
+            dedupeKey: "result:cloud:voice-request", text: text, sourceLabel: "云端"
+        )
+        vm.currentRun.state.messages.append(gatewayMessage)
+        let richSpoken = CascadedVoiceCallTransport.recordRemoteVoiceReply(
+            text: text, producedVisibleTimelineReply: true,
+            host: "云端", voiceCallId: callId, viewModel: vm, conversation: vm.currentRun.state
+        )
+        XCTAssertEqual(vm.messages.filter(ChatMessageProjector.isVisibleInTimeline).map(\.id), [gatewayMessage.id])
+        XCTAssertEqual(ChatVoiceCallMetadata.transcriptEntries(forCallId: callId, in: vm.messages).map(\.text), [text])
+        XCTAssertTrue(richSpoken.contains("对话里"))
+
+        // Plain spoken remote reply stays hidden in transcript and NEVER falsely claims it was sent to chat.
+        let plainSpoken = CascadedVoiceCallTransport.recordRemoteVoiceReply(
+            text: "明天北京天气晴朗，最高气温二十二度，适合出门散步。",
+            producedVisibleTimelineReply: true,
+            host: "Mac",
+            voiceCallId: callId,
+            viewModel: vm,
+            conversation: vm.currentRun.state
+        )
+        let plainMessage = try XCTUnwrap(vm.messages.last)
+        XCTAssertFalse(ChatMessageProjector.isVisibleInTimeline(plainMessage))
+        XCTAssertTrue(ChatMessageProjector.isVoiceCallTranscript(plainMessage))
+        XCTAssertFalse(plainSpoken.contains("对话里"))
+        XCTAssertFalse(plainSpoken.contains("发在屏幕"))
+
+        // A rich reply without a matching timeline row must not generate a delivery claim.
+        let fallbackSpoken = CascadedVoiceCallTransport.recordRemoteVoiceReply(
+            text: "链接在这里：https://example.com/report",
+            producedVisibleTimelineReply: false,
+            host: "云端",
+            voiceCallId: nil,
+            viewModel: nil,
+            conversation: vm.currentRun.state
+        )
+        XCTAssertFalse(fallbackSpoken.contains("对话里"))
+    }
+
+    func testVoiceCallPromptsResolveDualTrackContradictionAndGuideSendToChat() {
+        let spokenPrompt = VoiceCallPromptPolicy.spokenStylePrompt
+        XCTAssertFalse(spokenPrompt.contains("禁止念出或输出 Markdown"))
+        XCTAssertTrue(spokenPrompt.contains(VoiceSendToChatRequest.name))
+        XCTAssertTrue(spokenPrompt.contains("严禁未实际发送就口头声称"))
+
+        let geminiPrompt = CodexRealtimePromptBuilder.buildInstructions(
+            persona: CodexRealtimePersonaContext(displayName: "Amber"), directSendToChat: true
+        )
+        XCTAssertTrue(geminiPrompt.contains("直接调用 `send_to_chat`"))
+        XCTAssertFalse(geminiPrompt.contains("必须发起 client 委派"))
+        let codexPrompt = CodexRealtimePromptBuilder.buildInstructions(agentName: "Amber")
+        XCTAssertTrue(codexPrompt.contains(VoiceSendToChatRequest.name))
+        XCTAssertTrue(codexPrompt.contains("必须发起 client 委派"))
+        XCTAssertTrue(codexPrompt.contains("严禁没有发起主脑委派并收到回传确认就口头声称"))
+    }
+
+    func testLocalVoiceRichReplyFlipsTranscriptToVisibleOnFinishAndPreservesSendToChatMessage() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(
+            settingsStore: SettingsStore(userDefaults: settings.defaults),
+            sharedSettings: settings,
+            autoGenerateResponses: false
+        )
+        let callId = "local-call-flip"
+        let model = Model(
+            modelId: "test-model", displayName: "Test", id: KotlinUuid.companion.random(),
+            type: .chat, customHeaders: [], customBodies: [], inputModalities: [], outputModalities: [], abilities: [],
+            tools: Set<BuiltInTools>(), contextWindowTokens: nil, providerOverwrite: nil
+        )
+        let provider = ProviderSetting.OpenAI(
+            id: KotlinUuid.companion.random(), enabled: true, name: "Test", models: [model],
+            balanceOption: BalanceOption(enabled: false, apiPath: "", resultPath: ""), builtIn: false,
+            descriptionText: nil, shortDescriptionText: nil, apiKey: "k", baseUrl: "https://example.test/v1",
+            chatCompletionsPath: "/chat/completions", useResponseApi: false, authMode: .apiKey, brand: .generic
+        )
+        let params = TextGenerationParams(
+            model: model, temperature: nil, topP: nil, maxTokens: nil,
+            tools: [], reasoningLevel: .off, customHeaders: [], customBody: []
+        )
+        let anchor = try XCTUnwrap(vm.appendRealtimeVoiceTranscriptMessage(
+            role: .user, text: "发给我", voiceCallId: callId, in: vm.currentRun.state
+        ))
+        let slot = ChatAsyncTaskSlot(
+            slotId: "slot-1", conversationId: vm.currentConversationId,
+            inputDigest: "d", anchorUserMessageId: anchor, phoneControlUserInitiated: false,
+            providerSetting: provider, params: params, toolExposureBridge: nil,
+            recipeCatalogSnapshot: nil, baselineMessages: vm.messages
+        )
+        slot.voiceCallId = callId
+
+        let messageId = KotlinUuid.companion.random()
+        let richText = "查到了详细文档：[Swift 文档](https://swift.org/documentation/)"
+        let streamingMsg = UIMessage(
+            id: messageId, role: .assistant, parts: [UIMessagePart.Text(text: richText, metadata: nil)],
+            annotations: [], createdAt: chatNowLocalDateTime(), finishedAt: nil,
+            modelId: nil, usage: nil, translation: nil
+        )
+        let streamingDecorated = slot.conversationMessage(for: streamingMsg)
+        XCTAssertFalse(ChatMessageProjector.isVisibleInTimeline(streamingDecorated))
+
+        let cache = NativeTimelineProjectionCache()
+        let renderStore = ChatRenderStateStore()
+        let streamingProjection = cache.projection(
+            messages: [streamingDecorated], event: .assistantStreamDelta,
+            sourceRevision: 1, startIndex: 0,
+            configurationIssue: nil, isGenerationActive: true, isLoading: true,
+            isRecognizingImages: false, contextCompactState: .idle, contextCompactBoundaries: [],
+            viewportState: ChatViewportState(), displaySettingSignature: 0,
+            generativeUiSettingSignature: 0, renderStateRevision: 0,
+            reasoningLevelLabel: nil, streamedMessageIDs: [], liveTaskTailIDs: [],
+            renderStateStore: renderStore, variantInfoProvider: { _ in nil },
+            contentHashProvider: { _, _ in 0 }
+        )
+        XCTAssertEqual(streamingProjection.entries.filter { $0.kind == .message }.count, 0)
+
+        let finishedMsg = UIMessage(
+            id: messageId, role: .assistant, parts: [UIMessagePart.Text(text: richText, metadata: nil)],
+            annotations: [], createdAt: streamingMsg.createdAt, finishedAt: chatNowLocalDateTime(),
+            modelId: nil, usage: nil, translation: nil
+        )
+        let finishedDecorated = slot.conversationMessage(for: finishedMsg)
+        XCTAssertTrue(ChatMessageProjector.isVisibleInTimeline(finishedDecorated))
+        let finishedProjection = cache.projection(
+            messages: [finishedDecorated], event: .toolResultAppended,
+            sourceRevision: 2, startIndex: 0,
+            configurationIssue: nil, isGenerationActive: false, isLoading: false,
+            isRecognizingImages: false, contextCompactState: .idle, contextCompactBoundaries: [],
+            viewportState: ChatViewportState(), displaySettingSignature: 0,
+            generativeUiSettingSignature: 0, renderStateRevision: 0,
+            reasoningLevelLabel: nil, streamedMessageIDs: [], liveTaskTailIDs: [],
+            renderStateStore: renderStore, variantInfoProvider: { _ in nil },
+            contentHashProvider: { _, _ in 0 }
+        )
+        XCTAssertEqual(finishedProjection.entries.filter { $0.kind == .message }.count, 1)
+
+        // When send_to_chat appended a visible message mid-turn, splicing the short spoken reply preserves it
+        // and leaves the spoken confirmation intact without truncation or duplication.
+        let appendedID = await vm.appendVisibleVoiceCallMessage(
+            content: "完整链接：https://swift.org",
+            title: "参考链接",
+            voiceCallId: callId,
+            in: vm.currentRun.state
+        )
+        let visibleId = try XCTUnwrap(appendedID)
+        let shortSpoken = UIMessage(
+            id: KotlinUuid.companion.random(), role: .assistant,
+            parts: [UIMessagePart.Text(text: "好的，我已经把完整链接放到对话里了。", metadata: nil)],
+            annotations: [], createdAt: chatNowLocalDateTime(), finishedAt: chatNowLocalDateTime(),
+            modelId: nil, usage: nil, translation: nil
+        )
+        let receipt = VoiceCallTool.result("sent_to_chat", fields: ["visible": true, "message_id": visibleId])
+        let tool = UIMessagePart.Tool(
+            toolCallId: "deliver", toolName: VoiceSendToChatRequest.name,
+            input: #"{"title":"参考链接","content":"完整链接：https://swift.org"}"#,
+            output: [UIMessagePart.Text(text: receipt, metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        let step = UIMessage(
+            id: KotlinUuid.companion.random(), role: .assistant, parts: [tool],
+            annotations: [], createdAt: chatNowLocalDateTime(), finishedAt: chatNowLocalDateTime(),
+            modelId: nil, usage: nil, translation: nil
+        )
+        for _ in 0..<2 {
+            vm.spliceTaskTranscript(slot.baselineMessages + [step, shortSpoken], for: slot, into: vm.currentRun.state)
+        }
+        let transcript = ChatVoiceCallMetadata.transcriptEntries(forCallId: callId, in: vm.messages)
+        XCTAssertEqual(transcript.map(\.id), [anchor, visibleId, ChatMessageProjector.messageId(for: shortSpoken)])
+        XCTAssertFalse(slot.generatedMessageIds.contains(visibleId))
+        XCTAssertTrue(vm.messages.contains {
+            ChatMessageProjector.messageId(for: $0) == visibleId && ChatMessageProjector.isVisibleInTimeline($0)
+        })
+        let spokenStored = try XCTUnwrap(vm.messages.first { $0.id == shortSpoken.id })
+        XCTAssertTrue(ChatMessageProjector.isVoiceCallTranscript(spokenStored))
+        let formatted = VoiceDualTrackFormatter.format("好的，我已经把完整链接放到对话里了。", producedVisibleTimelineReply: false)
+        XCTAssertEqual(formatted.spokenSummary, "好的，我已经把完整链接放到对话里了。")
+
+        let echo = UIMessage(
+            id: shortSpoken.id, role: .assistant,
+            parts: [UIMessagePart.Text(text: "完整链接：https://swift.org", metadata: nil)],
+            annotations: [], createdAt: shortSpoken.createdAt, finishedAt: shortSpoken.finishedAt,
+            modelId: nil, usage: nil, translation: nil
+        )
+        vm.spliceTaskTranscript(slot.baselineMessages + [step, echo], for: slot, into: vm.currentRun.state)
+        XCTAssertEqual(slot.echoedVoiceResultID, visibleId)
+        XCTAssertEqual(ChatVoiceCallMetadata.transcriptEntries(forCallId: callId, in: vm.messages).map(\.id),
+                       [anchor, visibleId])
+        vm.spliceTaskTranscript(slot.baselineMessages + [step, finishedMsg], for: slot, into: vm.currentRun.state)
+        XCTAssertNil(slot.echoedVoiceResultID)
+        XCTAssertTrue(vm.messages.contains { $0.id == finishedMsg.id && ChatMessageProjector.isVisibleInTimeline($0) })
     }
 
     func testSpokenStylePromptInjectsRealCompanionStatusAndRelaxesSentenceClamp() async throws {

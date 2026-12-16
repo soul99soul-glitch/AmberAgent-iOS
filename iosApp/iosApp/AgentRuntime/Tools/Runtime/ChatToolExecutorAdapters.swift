@@ -52,6 +52,9 @@ extension ChatToolRuntime {
         if availableToolNames.contains(VoiceCallTool.name) {
             executors[VoiceCallTool.name] = voiceCallToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
         }
+        if availableToolNames.contains(VoiceSendToChatRequest.name) {
+            executors[VoiceSendToChatRequest.name] = voiceSendToChatToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
+        }
         if availableToolNames.contains(VoiceCompanionRequest.name) {
             executors[VoiceCompanionRequest.name] = voiceCompanionSetToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
         }
@@ -863,6 +866,10 @@ extension ChatToolRuntime {
                 executors[name] = voiceCallToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
                 continue
             }
+            if name == VoiceSendToChatRequest.name {
+                executors[name] = voiceSendToChatToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
+                continue
+            }
             if name == VoiceCompanionRequest.name {
                 executors[name] = voiceCompanionSetToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
                 continue
@@ -948,6 +955,13 @@ extension ChatToolRuntime {
         let id = conversationId?.toHexDashString()
         return IOSClosureToolExecutor { _, arguments, _ in
             .filled(await VoiceCallSession.executeTool(arguments, conversationID: id, expectedEpoch: epoch))
+        }
+    }
+
+    private func voiceSendToChatToolExecutor(conversationId: KotlinUuid?, epoch: Int?) -> any IOSToolExecutor {
+        let id = conversationId?.toHexDashString()
+        return IOSClosureToolExecutor { _, arguments, _ in
+            .filled(await VoiceCallSession.executeSendToChatTool(arguments, conversationID: id, expectedEpoch: epoch))
         }
     }
 

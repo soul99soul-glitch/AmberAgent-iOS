@@ -834,16 +834,16 @@ extension ChatViewModel {
             VoiceCallRuntimeRegistry.shared.isActive(forConversationId: activeConversationHex)
             || VoiceCallSession.appSession.toolEpoch(for: activeConversationHex) != nil
         )
-        let extraVoiceCompanionTools: [Tool] = inActiveVoiceCall
-            ? VoiceCallSession.companionToolDeclarations.filter { !excludedToolNames.contains($0.name) }
+        let extraVoiceCallTools: [Tool] = inActiveVoiceCall
+            ? VoiceCallSession.activeCallToolDeclarations.filter { !excludedToolNames.contains($0.name) }
             : []
         let exposureBridge = IosToolExposureBridge(
-            tools: cachedCatalog.toolDeclarations + extraGenUiTools + extraVoiceCompanionTools,
+            tools: cachedCatalog.toolDeclarations + extraGenUiTools + extraVoiceCallTools,
             recipeSearchInfo: cachedCatalog.recipeSearchInfo
         )
         exposureBridge.exposeToolNames(names: IOSCurrentTimeToolCatalog.supportedToolNames.sorted())
-        if !extraVoiceCompanionTools.isEmpty {
-            exposureBridge.exposeToolNames(names: extraVoiceCompanionTools.map(\.name))
+        if !extraVoiceCallTools.isEmpty {
+            exposureBridge.exposeToolNames(names: extraVoiceCallTools.map(\.name))
         }
         if !isSpecialistBot {
             exposureBridge.exposeToolNames(names: Array(AgentSoulToolCatalog.toolNames).sorted())

@@ -1130,7 +1130,7 @@ final class IOSChatBackgroundGenerationCoordinator {
                 + [LeaveNoteToolCatalog.declaration]
                 + IOSRelayToolCatalog.declarations
                 + [VoiceCallSession.toolDeclaration]
-                + VoiceCallSession.companionToolDeclarations
+                + VoiceCallSession.activeCallToolDeclarations
             rebuilt += extra.filter { fullToolNames.contains($0.name) }
             let rebuiltNames = Set(rebuilt.map(\.name))
             // P0-b: dynamic `mcp__*` declarations cannot be rebuilt from a

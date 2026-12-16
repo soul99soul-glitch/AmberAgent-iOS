@@ -264,6 +264,54 @@ extension ChatViewModel {
         return messageId
     }
 
+    /// Publish the visible result only after the conversation owner accepts the write.
+    /// The tool ledger can replay this receipt without running the tool again.
+    @discardableResult
+    func appendVisibleVoiceCallMessage(
+        content: String,
+        title: String? = nil,
+        voiceCallId: String? = nil,
+        in conversation: ChatConversationRunState? = nil
+    ) async -> String? {
+        let owner = conversation ?? currentRun.state
+        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedContent.isEmpty,
+              !rejectMessageMutationIfNeeded(in: owner),
+              conversationStore?.isImportingConversationDocuments != true else {
+            return nil
+        }
+        let fullText = VoiceSendToChatRequest(content: trimmedContent, title: title).formattedMessageText
+        let now = chatNowLocalDateTime()
+        let normalizedCallId = voiceCallId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let textPart: UIMessagePart.Text
+        if let normalizedCallId, !normalizedCallId.isEmpty {
+            textPart = IosToolOutputJsonBridge.shared.textPart(
+                text: fullText,
+                metadata: ChatVoiceCallMetadata.makeVisibleResultMetadata(callId: normalizedCallId)
+            )
+        } else {
+            textPart = UIMessagePart.Text(text: fullText, metadata: nil)
+        }
+        let message = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.assistant,
+            parts: [textPart],
+            annotations: [],
+            createdAt: now,
+            finishedAt: now,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        if conversationStore != nil {
+            guard owner.conversationId != nil, await persistMessages(state: owner, appending: [message]) else { return nil }
+        } else {
+            owner.messages.append(message)
+            if isCurrentConversation(owner.conversationId) { bumpMessageRevision(reason: .toolResultAppended) }
+        }
+        return ChatMessageProjector.messageId(for: message)
+    }
+
     /// Updates a previously flushed realtime voice transcript in-place (e.g. when partial user
     /// speech was flushed on delegation start and final transcript arrives at `turn.done`).
     func updateRealtimeVoiceTranscriptMessage(

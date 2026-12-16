@@ -53,6 +53,7 @@ final class IOSAgentToolEngineStreamingTests: IOSAgentToolEngineTestCase {
         XCTAssertEqual(stages.snapshot, [.thinking, .generating])
         provider.finish()
         let result = await task.value
+        XCTAssertNotNil(result.messages.last?.finishedAt)
         XCTAssertEqual(result.messages.last?.toText().trimmingCharacters(in: .whitespacesAndNewlines), "答案")
     }
 

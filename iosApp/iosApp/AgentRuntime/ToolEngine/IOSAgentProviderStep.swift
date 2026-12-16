@@ -546,7 +546,26 @@ struct IOSAgentProviderStep: Sendable {
 
     private static func makeTerminalChunk(state: StreamStepState, model: String) -> MessageChunk {
         let last = state.assistantSnapshot()
-        let finalMessage: UIMessage = (last?.role == MessageRole.assistant) ? last! : emptyAssistant()
+        let finalMessage: UIMessage
+        if let last, last.role == MessageRole.assistant {
+            if last.finishedAt == nil {
+                finalMessage = UIMessage(
+                    id: last.id,
+                    role: last.role,
+                    parts: last.parts,
+                    annotations: last.annotations,
+                    createdAt: last.createdAt,
+                    finishedAt: IOSAgentToolEngine.nowLocalDateTime(),
+                    modelId: last.modelId,
+                    usage: last.usage,
+                    translation: last.translation
+                )
+            } else {
+                finalMessage = last
+            }
+        } else {
+            finalMessage = emptyAssistant()
+        }
         return MessageChunk(
             id: "",
             model: model,

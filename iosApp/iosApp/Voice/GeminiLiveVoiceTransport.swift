@@ -46,6 +46,7 @@ struct GeminiLiveFunctionCall: Equatable, Sendable {
     let task: String
     let reason: String?
     var companion: VoiceCompanionRequest? = nil
+    var sendToChat: VoiceSendToChatRequest? = nil
 }
 
 enum GeminiLiveServerEvent: Equatable, Sendable {
@@ -130,7 +131,8 @@ enum GeminiLiveWireProtocol {
         voice: GeminiLiveVoice = .defaultVoice,
         instructions: String,
         resumptionHandle: String? = nil,
-        hasInitialHistory: Bool = false
+        hasInitialHistory: Bool = false,
+        supportsSendToChat: Bool = true
     ) -> [String: Any] {
         let normalizedModel = model.hasPrefix("models/") ? model : "models/\(model)"
         var setup: [String: Any] = [
@@ -150,7 +152,7 @@ enum GeminiLiveWireProtocol {
             "contextWindowCompression": ["slidingWindow": [:]],
             "tools": [
                 [
-                    "functionDeclarations": [
+                    "functionDeclarations": ([
                         [
                             "name": delegationToolName,
                             "behavior": "NON_BLOCKING",
@@ -168,6 +170,24 @@ enum GeminiLiveWireProtocol {
                                     ]
                                 ],
                                 "required": ["task"]
+                            ]
+                        ],
+                        [
+                            "name": VoiceSendToChatRequest.name,
+                            "description": VoiceSendToChatRequest.description,
+                            "parameters": [
+                                "type": "OBJECT",
+                                "properties": [
+                                    "content": [
+                                        "type": "STRING",
+                                        "description": "要发送到主对话流的完整内容（支持 Markdown、链接、代码、表格、清单等）。"
+                                    ],
+                                    "title": [
+                                        "type": "STRING",
+                                        "description": "可选，简短标题，用于在对话消息顶部标注主题。"
+                                    ]
+                                ],
+                                "required": ["content"]
                             ]
                         ],
                         [
@@ -200,7 +220,7 @@ enum GeminiLiveWireProtocol {
                                 "properties": [:]
                             ]
                         ]
-                    ]
+                    ] as [[String: Any]]).filter { supportsSendToChat || $0["name"] as? String != VoiceSendToChatRequest.name }
                 ]
             ]
         ]
@@ -386,7 +406,9 @@ enum GeminiLiveWireProtocol {
                     task: task.trimmingCharacters(in: .whitespacesAndNewlines),
                     reason: reason?.trimmingCharacters(in: .whitespacesAndNewlines),
                     companion: name == VoiceCompanionRequest.name
-                        ? VoiceCompanionRequest.decode(from: args) : nil
+                        ? VoiceCompanionRequest.decode(from: args) : nil,
+                    sendToChat: name == VoiceSendToChatRequest.name
+                        ? VoiceSendToChatRequest.decode(from: args) : nil
                 )
             }
             if !parsedCalls.isEmpty {
@@ -1122,7 +1144,8 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             : []
         try await socket.send(jsonObject: GeminiLiveWireProtocol.buildSetupMessage(
             model: model.rawValue, voice: voice, instructions: instructions,
-            resumptionHandle: resumptionHandle, hasInitialHistory: !turns.isEmpty
+            resumptionHandle: resumptionHandle, hasInitialHistory: !turns.isEmpty,
+            supportsSendToChat: callbacks?.sendToChat != nil
         ))
         var iterator = events.makeAsyncIterator()
         guard try await iterator.next() != nil, handshakingSocket === socket else { throw CancellationError() }
@@ -1403,6 +1426,25 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
 
     private func handleFunctionCall(_ call: GeminiLiveFunctionCall) {
         guard seenFunctionCallIDs.insert(call.id).inserted else { return }
+        if call.name == VoiceSendToChatRequest.name {
+            let send = callbacks?.sendToChat
+            Task { @MainActor [weak self, weak socket = webSocket] in
+                guard let self, let socket, socket === self.webSocket, !self.isStopped else { return }
+                let reply: String
+                if let request = call.sendToChat {
+                    reply = await send?(request) ?? VoiceCallTool.result("not_in_call", ok: false, fields: ["visible": false])
+                } else {
+                    reply = VoiceCallTool.result("invalid_send_to_chat_request", ok: false, fields: ["visible": false])
+                }
+                guard socket === self.webSocket, !self.isStopped else { return }
+                let result = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
+                await self.sendToolResponse(GeminiLiveWireProtocol.buildToolResponseMessage(
+                    callId: call.id, name: call.name, resultText: reply,
+                    ok: result?["ok"] as? Bool == true, model: self.model, scheduling: nil
+                ))
+            }
+            return
+        }
         if call.name == VoiceCompanionRequest.name || call.name == VoiceCompanionRequest.statusToolName {
             let reply: String
             if call.name == VoiceCompanionRequest.statusToolName {
@@ -1424,7 +1466,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             let unsupported = GeminiLiveWireProtocol.buildToolResponseMessage(
                 callId: call.id,
                 name: call.name,
-                resultText: "当前语音通道仅支持 delegate_to_main_brain、set_voice_companion_mode 与 get_voice_companion_status 工具。",
+                resultText: "当前语音通道仅支持 delegate_to_main_brain、send_to_chat、set_voice_companion_mode 与 get_voice_companion_status 工具。",
                 ok: false, model: model
             )
             Task { @MainActor [weak self] in

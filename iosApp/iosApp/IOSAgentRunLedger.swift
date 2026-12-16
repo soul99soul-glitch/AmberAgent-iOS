@@ -886,7 +886,7 @@ enum IOSToolEffectClassMapping {
             return VoiceCallTool.Request.parse(input)?.action == .status ? .pure : .sideEffect
         }
         if toolName == VoiceCompanionRequest.statusToolName { return .pure }
-        if toolName == VoiceCompanionRequest.name { return .sideEffect }
+        if toolName == VoiceCompanionRequest.name || toolName == VoiceSendToChatRequest.name { return .sideEffect }
         if toolName == IOSWakeToolCatalog.list { return .pure }
         if IOSShortcutAuthoringToolCatalog.toolNames.contains(toolName) { return .pure }
         if IOSShortcutRunnerToolCatalog.toolNames.contains(toolName) { return .sideEffect }

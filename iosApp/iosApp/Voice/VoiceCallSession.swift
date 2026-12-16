@@ -80,7 +80,7 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
     private var submittingRequestId: String?
     private var localSlot: ChatAsyncTaskSlot?
     private(set) var finalLocalReply: String?
-    private var finalReplyIsVisible = false
+    private(set) var finalReplyIsVisible = false
     private var deliveredAssistantCharCount = 0
     private var lastObservedStatusLine: String?
     private var lastObservedActing = false
@@ -213,7 +213,9 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
     private func consumeLocalTimelineUpdate(reason: ChatMessageUpdateReason, viewModel: ChatViewModel) {
         guard let slot = localSlot else { return }
         let candidate = conversation.messages.last {
-            $0.role == .assistant && slot.generatedMessageIds.contains(ChatMessageProjector.messageId(for: $0))
+            let id = ChatMessageProjector.messageId(for: $0)
+            if let echo = slot.echoedVoiceResultID { return id == echo }
+            return $0.role == .assistant && slot.generatedMessageIds.contains(id)
         }
 
         if let assistant = candidate {
@@ -227,7 +229,7 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
             }.joined(separator: "\n"))
             let fullText = SpeechTextNormalizer.assistantReply(rawText, streaming: reason != .generationCompleted)
             finalLocalReply = fullText
-            finalReplyIsVisible = !ChatMessageProjector.isVoiceCallTranscript(assistant)
+            finalReplyIsVisible = ChatMessageProjector.isVisibleInTimeline(assistant) && !fullText.isEmpty
             if voiceCallId == nil, fullText.count > deliveredAssistantCharCount {
                 let startIdx = fullText.index(fullText.startIndex, offsetBy: deliveredAssistantCharCount)
                 let delta = String(fullText[startIdx...])
@@ -359,19 +361,53 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
             if let outcome = event.outcome, outcome != .completed {
                 return "\(targetTitle)刚才的任务\(outcome.displayTitle)。"
             }
-            let text = stripAssistantBubbleSplitMarkers(text: event.text)
-            if let voiceCallId {
-                viewModel?.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: text, voiceCallId: voiceCallId, in: conversation)
+            // The gateway already projects this event into its owning conversation. A second
+            // local UUID would duplicate the result and bypass the gateway's redaction.
+            let visible: Bool
+            if useCloudMainDialogue {
+                visible = store.cloudDialogueVisibleEvents.contains { $0.timelineOrigin == event.timelineOrigin }
+            } else {
+                visible = store.unifiedMacDelegatedRuns(for: conversation.conversationId?.toHexDashString()).contains {
+                    $0.requestId == receipt.requestId && $0.workItemId == event.workItemId && $0.resultText == event.text
+                }
             }
-            return VoiceCallWork.summary(host: targetTitle, text: text)
+            return Self.recordRemoteVoiceReply(
+                text: event.text,
+                producedVisibleTimelineReply: visible,
+                host: targetTitle,
+                voiceCallId: voiceCallId,
+                viewModel: viewModel,
+                conversation: conversation
+            )
         }
         finishSubmission("已经交给\(targetTitle)了，有结果我会告诉你。")
+    }
+
+    @discardableResult
+    static func recordRemoteVoiceReply(
+        text: String,
+        producedVisibleTimelineReply: Bool,
+        host: String,
+        voiceCallId: String?,
+        viewModel: ChatViewModel?,
+        conversation: ChatConversationRunState
+    ) -> String {
+        let cleaned = IOSCredentialRedactor.redactCredentials(stripAssistantBubbleSplitMarkers(text: text))
+        if let voiceCallId {
+            viewModel?.appendRealtimeVoiceTranscriptMessage(
+                role: .assistant, text: cleaned, voiceCallId: voiceCallId, in: conversation
+            )
+        }
+        return VoiceCallWork.summary(
+            host: host, text: cleaned, producedVisibleTimelineReply: producedVisibleTimelineReply
+        )
     }
 
     private func finishSubmission(_ message: String) {
         isTurnActive = false
         submittingRequestId = nil
         finalLocalReply = message
+        finalReplyIsVisible = false
         callbacks?.onStatusChanged(nil, false)
         callbacks?.onAssistantTextDelta(message)
         callbacks?.onAssistantTurnCompleted()
@@ -548,8 +584,54 @@ final class VoiceCallSession {
         )
     }
 
+    nonisolated static var sendToChatToolDeclaration: Tool {
+        let base = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+            toolId: VoiceSendToChatRequest.name, version: "1", description: VoiceSendToChatRequest.description,
+            inputsJson: VoiceSendToChatRequest.schema, effectClass: "sideEffect"
+        )
+        return Tool(
+            name: base.name, description: base.description_, parameters: base.parameters,
+            systemPrompt: base.systemPrompt, needsApproval: false, allowsAutoApproval: true,
+            mandatoryApproval: false, execute: base.execute
+        )
+    }
+
     nonisolated static var companionToolDeclarations: [Tool] {
         [setCompanionToolDeclaration, getCompanionStatusToolDeclaration]
+    }
+
+    nonisolated static var activeCallToolDeclarations: [Tool] {
+        [sendToChatToolDeclaration] + companionToolDeclarations
+    }
+
+    static func executeSendToChatTool(
+        _ input: String,
+        conversationID: String?,
+        expectedEpoch: Int? = nil,
+        session: VoiceCallSession = appSession
+    ) async -> String {
+        guard !Task.isCancelled else {
+            return VoiceCallTool.result("cancelled", ok: false)
+        }
+        guard let currentEpoch = session.toolEpoch(for: conversationID) else {
+            return VoiceCallTool.result(session.isActive ? "busy_in_other_conversation" : "not_in_call", ok: false, fields: [
+                "in_call": false,
+                "visible": false,
+            ])
+        }
+        guard expectedEpoch == currentEpoch else {
+            return VoiceCallTool.result("stale_call", ok: false, fields: [
+                "in_call": false,
+                "visible": false,
+            ])
+        }
+        guard let request = VoiceSendToChatRequest.decode(input) else {
+            return VoiceCallTool.result("invalid_send_to_chat_request", ok: false, fields: [
+                "in_call": true,
+                "visible": false,
+            ])
+        }
+        return await session.sendToChat(request)
     }
 
     static func executeSetCompanionTool(
@@ -2053,12 +2135,13 @@ final class VoiceCallSession {
         var instructions = CodexRealtimePromptBuilder.buildInstructions(
             persona: persona,
             memoryContext: memoryContext,
+            directSendToChat: sharedSettings.voiceSettings.callEngineMode == .geminiLive && !lastIsCloudMainDialogueActive,
             isReconnectContinuation: isReconnect,
             reconnectPendingState: reconnectPendingState
         )
         instructions += "\n" + pacing.anchor() + "\n" + currentCompanionPromptStatusLine() + "\n" + VoiceCompanionRequest.guidance
         if sharedSettings.voiceSettings.callEngineMode == .geminiLive {
-            instructions += "\n本通道直接调用工具 set_voice_companion_mode 或 get_voice_companion_status 即可，不用委派给主脑。"
+            instructions += "\n本通道可直接调用 set_voice_companion_mode 或 get_voice_companion_status；主脑委派使用 delegate_to_main_brain。"
         } else {
             instructions += #"""
 
@@ -2168,7 +2251,7 @@ final class VoiceCallSession {
         let boundTransportGen = transportGeneration
         transport = targetTransport
         teardownHandle?.transport = targetTransport
-        targetTransport.attach(callbacks: VoiceCallTransportCallbacks(
+        var callbacks = VoiceCallTransportCallbacks(
             onAssistantTextDelta: { [weak self] delta in
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
                 self.handleAssistantTextDelta(delta)
@@ -2263,6 +2346,16 @@ final class VoiceCallSession {
                 }
                 return self.companionStatusJSON()
             },
+            sendToChat: { [weak self] request in
+                guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen,
+                      self.isActive else {
+                    return VoiceCallTool.result("stale_call", ok: false, fields: [
+                        "in_call": false,
+                        "visible": false,
+                    ])
+                }
+                return await self.sendToChat(request)
+            },
             shouldSuppressDelegation: { [weak self] in
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return true }
                 return self.suppressRealtimeDelegationForUserTurn
@@ -2270,7 +2363,9 @@ final class VoiceCallSession {
                     || (self.didBeginUserUtterance && self.transport?.hasActiveDelegation == true)
                     || self.callConversation.flatMap { VoicePendingInteraction.extract(from: $0) } != nil
             }
-        ))
+        )
+        if lastIsCloudMainDialogueActive { callbacks.sendToChat = nil }
+        targetTransport.attach(callbacks: callbacks)
     }
 
     // MARK: - 1. Pending Tool Approval & ask_user Verbal Loop
@@ -3102,6 +3197,38 @@ final class VoiceCallSession {
             "remaining_minutes": minutesLeft as Any? ?? NSNull(),
             "context_hint": hint as Any? ?? NSNull(),
             "message": message,
+        ])
+    }
+
+    private func sendToChat(_ request: VoiceSendToChatRequest) async -> String {
+        guard isActive, let viewModel = boundViewModel, let callConversation, let activeCallId else {
+            return VoiceCallTool.result("not_in_call", ok: false, fields: [
+                "in_call": isActive,
+                "visible": false,
+            ])
+        }
+        guard !lastIsCloudMainDialogueActive else {
+            return VoiceCallTool.result("cloud_dialogue_requires_delegation", ok: false, fields: [
+                "visible": false, "message": "当前是独立云端对话，请委派云端回复，不能向本机对话发送。"
+            ])
+        }
+        guard let messageId = await viewModel.appendVisibleVoiceCallMessage(
+            content: request.content,
+            title: request.title,
+            voiceCallId: activeCallId,
+            in: callConversation
+        ) else {
+            return VoiceCallTool.result("send_failed", ok: false, fields: [
+                "in_call": true,
+                "visible": false,
+                "message": "暂时未能写入主对话流，请如实告知用户稍后再试。",
+            ])
+        }
+        return VoiceCallTool.result("sent_to_chat", fields: [
+            "in_call": true,
+            "visible": true,
+            "message_id": messageId,
+            "message": "已将完整内容发送到主对话流，用户现在可以在屏幕上直接看到。",
         ])
     }
 

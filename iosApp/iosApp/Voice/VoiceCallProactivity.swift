@@ -297,11 +297,11 @@ final class VoiceCallWork {
         }
     }
 
-    static func summary(host: String, text: String) -> String {
+    static func summary(host: String, text: String, producedVisibleTimelineReply: Bool = true) -> String {
         let clean = SpeechTextNormalizer.assistantReply(stripAssistantBubbleSplitMarkers(text: text))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !VoiceMilestoneThrottle.isInternal(clean) else { return "\(host)那边已经处理好了。" }
-        return "\(host)有结果了。\(VoiceDualTrackFormatter.format(clean, speakFullProse: false).spokenSummary)"
+        return "\(host)有结果了。\(VoiceDualTrackFormatter.format(clean, producedVisibleTimelineReply: producedVisibleTimelineReply, speakFullProse: false).spokenSummary)"
     }
 
     func enqueue(_ text: String) { results.append(text) }

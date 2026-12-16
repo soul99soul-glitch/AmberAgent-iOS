@@ -306,6 +306,22 @@ enum ChatVoiceCallMetadata {
         ]
     }
 
+    static func sentMessageID(for tool: UIMessagePart.Tool) -> String? {
+        guard tool.toolName == VoiceSendToChatRequest.name,
+              let receipt = ChatToolOutputFormatter.analysis(for: tool).firstJSONObject,
+              receipt["ok"] as? Bool == true, receipt["visible"] as? Bool == true,
+              receipt["status"] as? String == "sent_to_chat" else { return nil }
+        return receipt["message_id"] as? String
+    }
+
+    static func makeVisibleResultMetadata(callId: String) -> [String: Kotlinx_serialization_jsonJsonElement] {
+        let normalized = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [
+            callIdKey: jsonStringElement(normalized),
+            kindKey: jsonStringElement(visibleResultKind)
+        ]
+    }
+
     static func makeSummaryCardMetadata(
         callId: String,
         durationSeconds: Int,

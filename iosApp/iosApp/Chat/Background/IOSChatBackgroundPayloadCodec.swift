@@ -363,7 +363,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             + ([LeaveNoteToolCatalog.declaration].filter { names.contains($0.name) })
             + IOSRelayToolCatalog.declarations.filter { names.contains($0.name) }
             + ([VoiceCallSession.toolDeclaration].filter { names.contains($0.name) })
-            + VoiceCallSession.companionToolDeclarations.filter { names.contains($0.name) }
+            + VoiceCallSession.activeCallToolDeclarations.filter { names.contains($0.name) }
             + additionalDeclarations
         let byName = Dictionary(declarations.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         return names.compactMap { byName[$0] }

@@ -62,6 +62,7 @@ final class ChatAsyncTaskSlot {
 
     var onVoiceUpdate: ((ChatMessageUpdateReason) -> Void)?
     var voiceCallId: String?
+    var echoedVoiceResultID: String?
 
     /// Decorate the conversation copy only. Keep provider snapshots and rich task results intact.
     func conversationMessage(for message: UIMessage) -> UIMessage {
@@ -536,6 +537,32 @@ extension ChatViewModel {
                       let reply = state.messages.first(where: { $0.id.toHexDashString() == id }) else { continue }
                 displayed.insert(reply, at: index + 1)
                 replyIDs.insert(id)
+            }
+        }
+        // The tool persists a separate message. Keep it beside its receipt when the next
+        // model round is spliced at the user anchor, without feeding it back into the slot.
+        if slot.voiceCallId != nil || slot.onVoiceUpdate != nil {
+            slot.echoedVoiceResultID = nil
+            let tail = displayed.last
+            for index in displayed.indices.reversed() {
+                for tool in displayed[index].getTools().reversed() {
+                    guard let id = ChatVoiceCallMetadata.sentMessageID(for: tool),
+                          let sent = state.messages.last(where: { ChatMessageProjector.messageId(for: $0) == id }),
+                          replyIDs.insert(id).inserted else { continue }
+                    displayed.insert(sent, at: index + 1)
+                    // If the model repeats exactly what the tool just sent, speak from
+                    // the delivered row. Keep distinct follow-up content and all rich parts.
+                    if let tail, tail.role == .assistant, tail.finishedAt != nil, tail.annotations.isEmpty,
+                       tail.parts.count == 1, let text = tail.parts.first as? UIMessagePart.Text,
+                       let delivered = sent.parts.first as? UIMessagePart.Text,
+                       slot.echoedVoiceResultID == nil {
+                        let body = text.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if body == delivered.text || body == VoiceSendToChatRequest.decode(tool.input)?.content {
+                            slot.echoedVoiceResultID = id
+                            displayed.removeLast()
+                        }
+                    }
+                }
             }
         }
         let previousOwnedIds = slot.allOwnedMessageIds.union(replyIDs).union(newGenerated.map { ChatMessageProjector.messageId(for: $0) })

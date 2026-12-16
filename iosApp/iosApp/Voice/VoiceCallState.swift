@@ -301,11 +301,16 @@ enum VoiceCallPromptPolicy {
         let time = registry.clockContext?() ?? ""
         let companionActive = registry.isCompanionModeActive?() ?? false
         let companionStatus = registry.companionStatusSummary?() ?? "当前陪伴状态：未开启。"
+        #if os(iOS)
+        let sendInstruction = "本通话里需要文字交付时必须先调用 `send_to_chat` 把完整资料与链接发到主对话流，收到 visible=true 后才能告知已发送。"
+        #else
+        let sendInstruction = ""
+        #endif
         return baseStyle(companionActive: companionActive)
             + "\n" + time
             + "\n" + companionStatus
             + "\n" + VoiceCompanionRequest.guidance
-            + "\n本通话里可直接调用 `set_voice_companion_mode` 开关或续时陪伴（传 enabled，可选 durationMinutes 与 contextHint），调用 `get_voice_companion_status` 查询当前真实陪伴状态与剩余时长（也兼容 voice_call 工具）。"
+            + "\n" + sendInstruction + "调用 `set_voice_companion_mode` 开关或续时陪伴（传 enabled，可选 durationMinutes 与 contextHint），调用 `get_voice_companion_status` 查询当前真实陪伴状态与剩余时长（也兼容 voice_call 工具）。"
     }
 
     static let baseStyle = baseStyle(companionActive: false)
@@ -317,12 +322,47 @@ enum VoiceCallPromptPolicy {
         return """
         【语音通话模式（仅本通电话生效）】
         你正在与用户进行实时语音通话。请遵守以下口语交流规则：
-        1. 像真人打电话一样自然简洁地说话，禁止念出或输出 Markdown 排版符号（如 #、**、列表编号、代码块标记、表格线、裸网址）。
+        1. 口播部分像真人打电话一样自然简洁地说话，口语回复里不要念出 Markdown 排版符号（如 #、**、列表编号、代码块标记、表格线、裸网址）。
         \(pacingRule)
-        3. 双轨交付：完整的代码、链接、图文、表格或长清单留在文字对话记录里，口头只提炼 1–2 句核心结论，并自然补一句“完整内容我发在对话里了”。
+        3. 双轨交付：口头只提炼 1–2 句核心结论，不念裸网址和排版符号；但凡需要把查到的资料、链接、代码、图文、表格或长清单留给用户在屏幕上查看，或用户明确要求“放到对话里”时，必须按当前通道的交付规则把完整内容与链接真实写入主对话流，确认成功后再简短口播告知用户。严禁未实际发送就口头声称“已经放到对话里了”。
         4. 区分停顿指令与轻附和：若用户明确说“停”“先别发了”“先取消”，立即中止当前回复或任务并简短确认；若仅是极短附和（如“嗯”“好的”），保持自然节奏，不要把它当成打断或新需求反复追问。
         5. 看图互动：当用户说要给你看照片、截图或随手拍东西时，自然提示对方直接点通话条里的拍照或选图按钮，发进来后你会立刻看图并口播结论。
         """
+    }
+}
+
+struct VoiceSendToChatRequest: Codable, Equatable, Sendable {
+    static let name = "send_to_chat"
+    static let description = "在语音通话期间，将查到的资料、链接、代码、表格、清单或任何需要用户在屏幕上查看/保存的完整内容真实发送到主对话流中，立即可见。只有收到 visible=true 的成功回执后才告知用户已发到对话里，失败时如实说明，不要口头念出裸网址或 Markdown 符号。"
+    static let schema = #"{"type":"object","properties":{"content":{"type":"string","description":"要发送到主对话流的完整内容（支持 Markdown、链接、代码、表格、清单等）"},"title":{"type":"string","description":"可选，简短标题，用于在对话消息顶部标注主题"}},"required":["content"],"additionalProperties":false}"#
+
+    let content: String
+    var title: String?
+
+    static func decode(_ json: String) -> Self? {
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let object = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any] else {
+            return nil
+        }
+        return decode(from: object)
+    }
+
+    static func decode(from dictionary: [String: Any]) -> Self? {
+        guard let rawContent = dictionary["content"] as? String else { return nil }
+        let content = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return nil }
+        let rawTitle = (dictionary["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (rawTitle?.isEmpty == false) ? rawTitle : nil
+        return Self(content: content, title: title)
+    }
+
+    var formattedMessageText: String {
+        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+            return trimmedContent
+        }
+        return "**\(title)**\n\n\(trimmedContent)"
     }
 }
 
@@ -619,6 +659,7 @@ struct VoiceCallTransportCallbacks {
     var clockTag: (() -> String)? = nil
     var setCompanion: ((VoiceCompanionRequest) -> String)? = nil
     var getCompanionStatus: (() -> String)? = nil
+    var sendToChat: (@MainActor (VoiceSendToChatRequest) async -> String)? = nil
     /// The local voice session is already handling this user utterance or a pending decision.
     var shouldSuppressDelegation: (() -> Bool)? = nil
 }

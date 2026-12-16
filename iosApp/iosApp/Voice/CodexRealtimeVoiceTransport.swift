@@ -152,7 +152,7 @@ final class AmberMainBrainDelegationExecutor: CodexRealtimeDelegationExecuting {
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         let outcome = CodexRealtimeDelegationOutcome(
                             text: final.isEmpty ? "已完成处理。" : final,
-                            producedVisibleTimelineReply: !final.isEmpty
+                            producedVisibleTimelineReply: self.cascadedTransport.finalReplyIsVisible
                         )
                         cont.resume(returning: outcome)
                     },

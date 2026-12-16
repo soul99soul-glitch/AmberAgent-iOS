@@ -354,6 +354,13 @@ struct ChatToolStepModel: Identifiable {
 
         let executed = !tool.output.isEmpty
         let failureReason = outputAnalysis.failureReason
+        if tool.toolName == VoiceSendToChatRequest.name {
+            let sent = ChatVoiceCallMetadata.sentMessageID(for: tool) != nil
+            self.init(id: stableID, visualKind: kind,
+                      title: Self.localized(!executed ? "发送内容到对话" : sent ? "已发到对话" : "未能发到对话"),
+                      detail: failureReason, state: !executed ? .active : sent ? .done : .failed)
+            return
+        }
         let detailInput: String?
         if IOSProviderConfigToolCatalog.toolNames.contains(tool.toolName) {
             // Never surface raw api_key material on the tool capsule.
@@ -554,6 +561,9 @@ struct ChatToolStepModel: Identifiable {
 
     /// 未单独映射的工具:给一个友好中文标签,不显示裸工具名。状态由胶囊上的对勾/转圈表示,不再加文字。
     static func friendlyToolTitle(_ name: String, executed: Bool) -> String {
+        if name == VoiceSendToChatRequest.name {
+            return Self.localized("发送内容到对话")
+        }
         if let key = knownToolTitleKeys[name] {
             return Self.localized(key)
         }
@@ -589,6 +599,8 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在贴表情回应")
         case VoiceCallTool.name:
             return Self.localized("正在" + VoiceCallTool.title(for: input))
+        case VoiceSendToChatRequest.name:
+            return Self.localized("正在发送内容到对话")
         case VoiceCompanionRequest.name:
             return Self.localized("正在调整语音陪伴")
         case VoiceCompanionRequest.statusToolName:
