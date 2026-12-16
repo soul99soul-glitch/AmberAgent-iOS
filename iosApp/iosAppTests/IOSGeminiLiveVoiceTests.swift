@@ -78,6 +78,8 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         XCTAssertNotNil(companionParams["enabled"]?["description"] as? String)
         XCTAssertNotNil(companionParams["durationMinutes"]?["description"] as? String)
         XCTAssertNotNil(companionParams["contextHint"]?["description"] as? String)
+        let statusTool = try XCTUnwrap(decls.first { $0["name"] as? String == VoiceCompanionRequest.statusToolName })
+        XCTAssertNotNil(statusTool["description"] as? String)
         let delegateTool = try XCTUnwrap(decls.first)
         XCTAssertEqual(delegateTool["name"] as? String, "delegate_to_main_brain")
         XCTAssertEqual(delegateTool["behavior"] as? String, "NON_BLOCKING")
@@ -301,19 +303,28 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         XCTAssertTrue(text.contains("外面冷，想听故事"))
         XCTAssertFalse(vm.messages.contains { $0.toText().contains("陪伴参考资料") })
 
+        socket.emitJSON(["toolCall": ["functionCalls": [[
+            "name": VoiceCompanionRequest.statusToolName, "id": "companion-status-1",
+            "args": [:]
+        ]]]])
+        for _ in 0..<50 where socket.responses.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let statusReply = try XCTUnwrap((socket.responses[1]["response"] as? [String: Any])?["result"] as? String)
+        XCTAssertTrue(statusReply.contains(#""companion_active":true"#))
+        XCTAssertTrue(statusReply.contains(#""remaining_minutes":45"#))
+
         // Model extends and later exits companion mode cleanly while keeping the call active.
         socket.emitJSON(["toolCall": ["functionCalls": [[
             "name": VoiceCompanionRequest.name, "id": "companion-2",
             "args": ["enabled": true, "durationMinutes": 15]
         ]]]])
-        for _ in 0..<50 where socket.responses.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<50 where socket.responses.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(try XCTUnwrap(session.companionEndDate).timeIntervalSince(endAfterStart), 900, accuracy: 2)
 
         socket.emitJSON(["toolCall": ["functionCalls": [[
             "name": VoiceCompanionRequest.name, "id": "companion-3",
             "args": ["enabled": false]
         ]]]])
-        for _ in 0..<50 where socket.responses.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<50 where socket.responses.count < 4 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(session.isCompanionModeActive)
         XCTAssertNil(session.companionEndDate)
         XCTAssertTrue(session.isActive)

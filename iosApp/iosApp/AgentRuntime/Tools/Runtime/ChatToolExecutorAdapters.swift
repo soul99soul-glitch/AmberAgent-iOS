@@ -52,6 +52,12 @@ extension ChatToolRuntime {
         if availableToolNames.contains(VoiceCallTool.name) {
             executors[VoiceCallTool.name] = voiceCallToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
         }
+        if availableToolNames.contains(VoiceCompanionRequest.name) {
+            executors[VoiceCompanionRequest.name] = voiceCompanionSetToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
+        }
+        if availableToolNames.contains(VoiceCompanionRequest.statusToolName) {
+            executors[VoiceCompanionRequest.statusToolName] = voiceCompanionStatusToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
+        }
         for name in IOSShortcutAuthoringToolCatalog.toolNames where availableToolNames.contains(name) {
             executors[name] = IOSClosureToolExecutor { _, arguments, _ in
                 .filled(await IOSShortcutAuthoringToolExecutor.execute(input: arguments))
@@ -857,6 +863,14 @@ extension ChatToolRuntime {
                 executors[name] = voiceCallToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
                 continue
             }
+            if name == VoiceCompanionRequest.name {
+                executors[name] = voiceCompanionSetToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
+                continue
+            }
+            if name == VoiceCompanionRequest.statusToolName {
+                executors[name] = voiceCompanionStatusToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
+                continue
+            }
             if name == GenUINativeSurface.renderNativeToolName {
                 executors[name] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] call in
                     guard let self else { return .failed("Chat runtime is unavailable.") }
@@ -934,6 +948,20 @@ extension ChatToolRuntime {
         let id = conversationId?.toHexDashString()
         return IOSClosureToolExecutor { _, arguments, _ in
             .filled(await VoiceCallSession.executeTool(arguments, conversationID: id, expectedEpoch: epoch))
+        }
+    }
+
+    private func voiceCompanionSetToolExecutor(conversationId: KotlinUuid?, epoch: Int?) -> any IOSToolExecutor {
+        let id = conversationId?.toHexDashString()
+        return IOSClosureToolExecutor { _, arguments, _ in
+            .filled(await VoiceCallSession.executeSetCompanionTool(arguments, conversationID: id, expectedEpoch: epoch))
+        }
+    }
+
+    private func voiceCompanionStatusToolExecutor(conversationId: KotlinUuid?, epoch: Int?) -> any IOSToolExecutor {
+        let id = conversationId?.toHexDashString()
+        return IOSClosureToolExecutor { _, _, _ in
+            .filled(VoiceCallSession.executeGetCompanionStatusTool(conversationID: id, expectedEpoch: epoch))
         }
     }
 

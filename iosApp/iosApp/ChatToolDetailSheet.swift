@@ -801,6 +801,8 @@ struct ChatToolDetailSheet: View {
 
     private var friendlyName: String {
         if tool.toolName == VoiceCallTool.name { return VoiceCallTool.title(for: tool.input) }
+        if tool.toolName == VoiceCompanionRequest.name { return "调整语音陪伴" }
+        if tool.toolName == VoiceCompanionRequest.statusToolName { return "查看陪伴状态" }
         if IOSPhoneControlToolCatalog.isPhoneTool(name: tool.toolName)
             || tool.toolName == IOSPhoneControlToolCatalog.preflightToolName {
             return ChatToolStepModel.friendlyToolTitle(tool.toolName, executed: executed)

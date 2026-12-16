@@ -1,5 +1,81 @@
 import SwiftUI
 
+enum VoiceCallBarPresentation {
+    static let companionCycleSymbol = "arrow.triangle.2.circlepath"
+
+    static func statusText(
+        phase: VoiceCallPhase,
+        isMuted: Bool,
+        isCompanionModeActive: Bool,
+        verboseMute: Bool = false
+    ) -> String {
+        if phase == .reconnecting { return phase.title }
+        if isMuted { return verboseMute ? "麦克风已静音" : "已静音" }
+        return phase.displayTitle(isCompanionModeActive: isCompanionModeActive)
+    }
+
+    static func showsCompanionCycleIcon(
+        phase: VoiceCallPhase,
+        isMuted: Bool,
+        isCompanionModeActive: Bool
+    ) -> Bool {
+        isCompanionModeActive
+            && !isMuted
+            && phase != .reconnecting
+            && phase != .failed
+            && phase != .idle
+            && phase != .ended
+    }
+
+    static func brandSymbol(
+        phase: VoiceCallPhase,
+        isMuted: Bool,
+        isCompanionModeActive: Bool
+    ) -> String {
+        if showsCompanionCycleIcon(phase: phase, isMuted: isMuted, isCompanionModeActive: isCompanionModeActive) {
+            return companionCycleSymbol
+        }
+        if phase == .reconnecting { return "arrow.triangle.2.circlepath" }
+        if isMuted { return "mic.slash.fill" }
+        switch phase {
+        case .listening, .hearing: return "waveform"
+        case .thinking: return "sparkles"
+        case .acting: return "wrench.and.screwdriver.fill"
+        case .speaking: return "waveform.circle.fill"
+        case .interrupted: return "hand.raised.fill"
+        case .reconnecting: return "arrow.triangle.2.circlepath"
+        case .connecting, .failed, .idle, .ended: return "phone.fill"
+        }
+    }
+}
+
+private struct VoiceCompanionCycleGlyphView: View {
+    let size: CGFloat
+    let opacity: Double
+    let reduceMotion: Bool
+
+    private static let cyclePeriodSeconds: TimeInterval = 3.6
+
+    var body: some View {
+        if reduceMotion {
+            glyph(degrees: 0)
+        } else {
+            TimelineView(.animation) { timeline in
+                let elapsed = timeline.date.timeIntervalSinceReferenceDate
+                let progress = elapsed.truncatingRemainder(dividingBy: Self.cyclePeriodSeconds) / Self.cyclePeriodSeconds
+                glyph(degrees: progress * 360)
+            }
+        }
+    }
+
+    private func glyph(degrees: Double) -> some View {
+        Image(systemName: VoiceCallBarPresentation.companionCycleSymbol)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(.white.opacity(opacity))
+            .rotationEffect(.degrees(degrees))
+    }
+}
+
 // MARK: - Default In-Place Composer TalkBar (Poki PR #250 Inspired)
 
 /// Replaces the chat input bar in-place while calling so the user stays directly inside
@@ -83,9 +159,13 @@ struct VoiceCallTalkBarView: View {
                         }
                         .shadow(color: phaseAccentColor.opacity(0.28), radius: 8, y: 3)
 
-                    Image(systemName: brandSymbol)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.white)
+                    if showsCompanionCycleIcon {
+                        VoiceCompanionCycleGlyphView(size: 18, opacity: 1.0, reduceMotion: reduceMotion)
+                    } else {
+                        Image(systemName: brandSymbol)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
                 }
             }
             .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.92, haptic: .selection))
@@ -103,7 +183,7 @@ struct VoiceCallTalkBarView: View {
                         reduceMotion: reduceMotion
                     )
 
-                    Text(session.phase == .reconnecting ? session.phase.title : (session.isMuted ? "已静音" : session.phase.title))
+                    Text(statusTitle)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(AmberTheme.foreground)
                         .lineLimit(1)
@@ -328,18 +408,28 @@ struct VoiceCallTalkBarView: View {
         }
     }
 
+    private var statusTitle: String {
+        VoiceCallBarPresentation.statusText(
+            phase: session.phase,
+            isMuted: session.isMuted,
+            isCompanionModeActive: session.isCompanionModeActive
+        )
+    }
+
+    private var showsCompanionCycleIcon: Bool {
+        VoiceCallBarPresentation.showsCompanionCycleIcon(
+            phase: session.phase,
+            isMuted: session.isMuted,
+            isCompanionModeActive: session.isCompanionModeActive
+        )
+    }
+
     private var brandSymbol: String {
-        if session.phase == .reconnecting { return "arrow.triangle.2.circlepath" }
-        if session.isMuted { return "mic.slash.fill" }
-        switch session.phase {
-        case .listening, .hearing: return "waveform"
-        case .thinking: return "sparkles"
-        case .acting: return "wrench.and.screwdriver.fill"
-        case .speaking: return "waveform.circle.fill"
-        case .interrupted: return "hand.raised.fill"
-        case .reconnecting: return "arrow.triangle.2.circlepath"
-        case .connecting, .failed, .idle, .ended: return "phone.fill"
-        }
+        VoiceCallBarPresentation.brandSymbol(
+            phase: session.phase,
+            isMuted: session.isMuted,
+            isCompanionModeActive: session.isCompanionModeActive
+        )
     }
 }
 
@@ -476,6 +566,7 @@ struct VoiceCallImmersiveOverlayView: View {
                 AmberVoiceOrbView(
                     phase: session.phase,
                     isMuted: session.isMuted,
+                    isCompanionModeActive: session.isCompanionModeActive,
                     inputMeter: session.levelMeter,
                     outputMeter: ttsLevelMeter,
                     reduceMotion: reduceMotion
@@ -603,7 +694,12 @@ struct VoiceCallImmersiveOverlayView: View {
                 Circle()
                     .fill(phaseIndicatorColor)
                     .frame(width: 7, height: 7)
-                Text(session.phase == .reconnecting ? session.phase.title : (session.isMuted ? "麦克风已静音" : session.phase.title))
+                Text(VoiceCallBarPresentation.statusText(
+                    phase: session.phase,
+                    isMuted: session.isMuted,
+                    isCompanionModeActive: session.isCompanionModeActive,
+                    verboseMute: true
+                ))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(AmberTheme.foreground2)
             }
@@ -822,6 +918,7 @@ struct VoiceCallImmersiveOverlayView: View {
 private struct AmberVoiceOrbView: View {
     let phase: VoiceCallPhase
     let isMuted: Bool
+    let isCompanionModeActive: Bool
     let inputMeter: VoiceAudioLevelMeter
     let outputMeter: VoiceAudioLevelMeter
     let reduceMotion: Bool
@@ -880,30 +977,32 @@ private struct AmberVoiceOrbView: View {
                     }
                     .shadow(color: AmberTheme.accent.opacity(isMuted ? 0.12 : 0.36), radius: 26, y: 10)
 
-                Image(systemName: centerSymbol)
-                    .font(.system(size: 34, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.95))
+                if VoiceCallBarPresentation.showsCompanionCycleIcon(
+                    phase: phase,
+                    isMuted: isMuted,
+                    isCompanionModeActive: isCompanionModeActive
+                ) {
+                    VoiceCompanionCycleGlyphView(size: 34, opacity: 0.95, reduceMotion: reduceMotion)
+                } else {
+                    Image(systemName: centerSymbol)
+                        .font(.system(size: 34, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.95))
+                }
             }
             .frame(width: 240, height: 240)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .animation(reduceMotion ? nil : .interactiveSpring(response: 0.18, dampingFraction: 0.72), value: activeLevel)
-        .accessibilityLabel("Amber 语音声波球，当前\(phase.title)")
+        .accessibilityLabel("Amber 语音声波球，当前\(phase.displayTitle(isCompanionModeActive: isCompanionModeActive))")
     }
 
     private var centerSymbol: String {
-        if phase == .reconnecting { return "arrow.triangle.2.circlepath" }
-        if isMuted { return "mic.slash.fill" }
-        switch phase {
-        case .listening, .hearing: return "waveform"
-        case .thinking: return "sparkles"
-        case .acting: return "wrench.and.screwdriver.fill"
-        case .speaking: return "waveform.circle.fill"
-        case .interrupted: return "hand.raised.fill"
-        case .reconnecting: return "arrow.triangle.2.circlepath"
-        case .connecting, .failed, .idle, .ended: return "phone.fill"
-        }
+        VoiceCallBarPresentation.brandSymbol(
+            phase: phase,
+            isMuted: isMuted,
+            isCompanionModeActive: isCompanionModeActive
+        )
     }
 }
 

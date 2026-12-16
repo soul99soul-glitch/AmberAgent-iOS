@@ -521,6 +521,84 @@ final class VoiceCallSession {
         )
     }
 
+    nonisolated static var setCompanionToolDeclaration: Tool {
+        let base = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+            toolId: VoiceCompanionRequest.name, version: "1", description: VoiceCompanionRequest.setToolDescription,
+            inputsJson: VoiceCompanionRequest.setToolSchema, effectClass: "sideEffect"
+        )
+        return Tool(
+            name: base.name, description: base.description_, parameters: base.parameters,
+            systemPrompt: base.systemPrompt, needsApproval: false, allowsAutoApproval: true,
+            mandatoryApproval: false, execute: base.execute
+        )
+    }
+
+    nonisolated static var getCompanionStatusToolDeclaration: Tool {
+        let base = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+            toolId: VoiceCompanionRequest.statusToolName, version: "1", description: VoiceCompanionRequest.statusToolDescription,
+            inputsJson: VoiceCompanionRequest.statusToolSchema, effectClass: "pure"
+        )
+        return Tool(
+            name: base.name, description: base.description_, parameters: base.parameters,
+            systemPrompt: base.systemPrompt, needsApproval: false, allowsAutoApproval: true,
+            mandatoryApproval: false, execute: base.execute
+        )
+    }
+
+    nonisolated static var companionToolDeclarations: [Tool] {
+        [setCompanionToolDeclaration, getCompanionStatusToolDeclaration]
+    }
+
+    static func executeSetCompanionTool(
+        _ input: String,
+        conversationID: String?,
+        expectedEpoch: Int? = nil,
+        session: VoiceCallSession = appSession
+    ) async -> String {
+        guard !Task.isCancelled else {
+            return VoiceCallTool.result("cancelled", ok: false)
+        }
+        guard let currentEpoch = session.toolEpoch(for: conversationID) else {
+            return VoiceCallTool.result(session.isActive ? "busy_in_other_conversation" : "not_in_call", ok: false, fields: [
+                "in_call": false,
+                "companion_active": false,
+            ])
+        }
+        if let expectedEpoch, expectedEpoch != currentEpoch {
+            return VoiceCallTool.result("stale_call", ok: false, fields: [
+                "in_call": false,
+                "companion_active": false,
+            ])
+        }
+        guard let command = VoiceCompanionRequest.decode(input) else {
+            return VoiceCallTool.result("invalid_companion_request", ok: false, fields: [
+                "in_call": true,
+                "companion_active": session.isCompanionModeActive,
+            ])
+        }
+        return session.setCompanion(command)
+    }
+
+    static func executeGetCompanionStatusTool(
+        conversationID: String?,
+        expectedEpoch: Int? = nil,
+        session: VoiceCallSession = appSession
+    ) -> String {
+        guard let currentEpoch = session.toolEpoch(for: conversationID),
+              expectedEpoch == nil || expectedEpoch == currentEpoch else {
+            return VoiceCallTool.result("ok", fields: [
+                "in_call": false,
+                "mode": session.callEngineMode.isRealtime ? "realtime" : "standard",
+                "phase": session.phase.rawValue,
+                "companion_active": false,
+                "remaining_minutes": NSNull(),
+                "context_hint": NSNull(),
+                "message": "当前未在此会话的语音通话中。",
+            ])
+        }
+        return session.companionStatusJSON()
+    }
+
     static func executeTool(
         _ input: String,
         conversationID: String?,
@@ -540,11 +618,15 @@ final class VoiceCallSession {
             return session.setCompanion(command)
         case .status:
             let mode = session.isActive ? session.callEngineMode : IOSSharedSettingsStore.readVoiceSettings().callEngineMode
+            let activeForConversation = session.isActive && (conversationID == nil || session.matchesConversation(conversationID))
             return VoiceCallTool.status(
                 phase: session.phase,
                 realtime: mode.isRealtime,
-                conversationID: session.isActive ? session.activeConversationId : nil,
-                appActive: appActive, microphone: microphonePermission
+                conversationID: session.isActive ? session.resolvedActiveConversationId : nil,
+                appActive: appActive, microphone: microphonePermission,
+                companionActive: activeForConversation && session.isCompanionModeActive,
+                companionRemainingMinutes: activeForConversation ? session.companionRemainingMinutes : nil,
+                companionContextHint: activeForConversation ? session.companionContextHint : nil
             )
         case .end:
             return session.endFromTool(
@@ -621,7 +703,9 @@ final class VoiceCallSession {
     /// Active pending tool approval or `ask_user` gate observed during the call.
     var activePendingInteraction: VoicePendingInteraction?
     private(set) var isCompanionModeActive = false
+    private(set) var companionContextHint: String?
     var companionEndDate: Date? { pacing.companionEnd }
+    var companionRemainingMinutes: Int? { pacing.remainingCompanionMinutes() }
 
     var isRealtimeFullDuplex: Bool {
         activeCallUsesFullDuplexAudio || transport?.handlesFullDuplexAudio == true
@@ -885,6 +969,7 @@ final class VoiceCallSession {
 
         pacing = VoiceCallPacing(start: .now)
         isCompanionModeActive = false
+        companionContextHint = nil
         work = VoiceCallWork()
         let resolvedTransport = customTransport ?? makeTransport(
             viewModel: viewModel,
@@ -906,6 +991,12 @@ final class VoiceCallSession {
         VoiceCallRuntimeRegistry.shared.clockContext = { [weak self] in
             guard let self else { return "" }
             return self.pacing.anchor() + " " + self.pacing.tag()
+        }
+        VoiceCallRuntimeRegistry.shared.isCompanionModeActive = { [weak self] in
+            self?.isCompanionModeActive ?? false
+        }
+        VoiceCallRuntimeRegistry.shared.companionStatusSummary = { [weak self] in
+            self?.currentCompanionPromptStatusLine() ?? "当前陪伴状态：未开启。"
         }
 
         let handle = VoiceCallTeardownHandle()
@@ -1023,13 +1114,54 @@ final class VoiceCallSession {
         phase = .idle
     }
 
+    private var resolvedActiveConversationId: String? {
+        callConversation?.conversationId?.toHexDashString() ?? activeConversationId
+    }
+
+    private func normalizedConversationId(_ id: String?) -> String? {
+        guard let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed.lowercased()
+    }
+
+    private func matchesConversation(_ conversationID: String?) -> Bool {
+        normalizedConversationId(resolvedActiveConversationId) == normalizedConversationId(conversationID)
+    }
+
+    private func syncActiveConversationIdIfNeeded() {
+        guard isActive,
+              let liveId = callConversation?.conversationId?.toHexDashString(),
+              normalizedConversationId(activeConversationId) != normalizedConversationId(liveId) else {
+            return
+        }
+        if keepAliveOwner != nil {
+            VoiceCallRuntimeRegistry.shared.deactivate(conversationId: activeConversationId)
+            VoiceCallRuntimeRegistry.shared.activate(conversationId: liveId)
+            VoiceCallRuntimeRegistry.shared.clockContext = { [weak self] in
+                guard let self else { return "" }
+                return self.pacing.anchor() + " " + self.pacing.tag()
+            }
+            VoiceCallRuntimeRegistry.shared.isCompanionModeActive = { [weak self] in
+                self?.isCompanionModeActive ?? false
+            }
+            VoiceCallRuntimeRegistry.shared.companionStatusSummary = { [weak self] in
+                self?.currentCompanionPromptStatusLine() ?? "当前陪伴状态：未开启。"
+            }
+        }
+        activeConversationId = liveId
+        teardownHandle?.conversationId = liveId
+    }
+
     func toolEpoch(for conversationID: String?) -> Int? {
-        isActive && activeConversationId == conversationID ? callGeneration : nil
+        syncActiveConversationIdIfNeeded()
+        return isActive && matchesConversation(conversationID) ? callGeneration : nil
     }
 
     func endFromTool(conversationID: String?, expectedEpoch: Int?, immediate: Bool) -> String {
         guard isActive else { return VoiceCallTool.result("not_in_call") }
-        guard let conversationID, activeConversationId == conversationID else {
+        syncActiveConversationIdIfNeeded()
+        guard let conversationID, matchesConversation(conversationID) else {
             return VoiceCallTool.result("busy_in_other_conversation", ok: false)
         }
         guard expectedEpoch == nil || expectedEpoch == callGeneration else {
@@ -1417,6 +1549,8 @@ final class VoiceCallSession {
         if interruptMode == .pushToTalk { audioPipeline.setMuted(true) }
         isSpeakingASRActive = false
         liveUserTranscript = ""
+        if !isRealtimeFullDuplex { pendingUserTranscript = "" }
+        resetUserUtterance()
         updatePipelineSpeakingGate()
         if autoStartASR && !isMuted && interruptMode != .pushToTalk {
             startASR()
@@ -1879,17 +2013,17 @@ final class VoiceCallSession {
             isReconnectContinuation: isReconnect,
             reconnectPendingState: reconnectPendingState
         )
-        instructions += "\n" + pacing.anchor() + "\n" + VoiceCompanionRequest.guidance
+        instructions += "\n" + pacing.anchor() + "\n" + currentCompanionPromptStatusLine() + "\n" + VoiceCompanionRequest.guidance
         if sharedSettings.voiceSettings.callEngineMode == .geminiLive {
-            instructions += "\n本通道直接调用工具 set_voice_companion_mode 即可，不用委派给主脑。"
+            instructions += "\n本通道直接调用工具 set_voice_companion_mode 或 get_voice_companion_status 即可，不用委派给主脑。"
         } else {
             instructions += #"""
 
-            本通道调用方式：发起一次 client 委派，prompt 写 set_voice_companion_mode{"enabled":true,"durationMinutes":30,"contextHint":"可选场景或话题"}（durationMinutes 可省，默认 30；续时填新增分钟数）；退出陪伴写 set_voice_companion_mode{"enabled":false}。
+            本通道调用方式：发起一次 client 委派，开启/续时陪伴写 set_voice_companion_mode{"enabled":true,"durationMinutes":30,"contextHint":"可选场景或话题"}（durationMinutes 可省，默认 30；续时填新增分钟数）；退出陪伴写 set_voice_companion_mode{"enabled":false}；查询当前陪伴状态写 get_voice_companion_status。
             """#
         }
-        if let end = pacing.companionEnd {
-            instructions += "\n陪伴仍在进行，剩余约 \(max(0, Int(ceil(end.timeIntervalSinceNow / 60)))) 分钟。\n" + companionBrief
+        if pacing.isCompanionActive, !companionBrief.isEmpty {
+            instructions += "\n" + companionBrief
         }
         let initialItems = CodexRealtimePromptBuilder.buildInitialItems(from: viewModel.messages)
         return RealtimeVoiceTransportBuildContext(
@@ -2072,6 +2206,19 @@ final class VoiceCallSession {
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen,
                       self.isActive else { return VoiceCallTool.result("stale_call", ok: false) }
                 return self.setCompanion(command)
+            },
+            getCompanionStatus: { [weak self] in
+                guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen,
+                      self.isActive else {
+                    return VoiceCallTool.result("ok", fields: [
+                        "in_call": false,
+                        "companion_active": false,
+                        "remaining_minutes": NSNull(),
+                        "context_hint": NSNull(),
+                        "message": "当前未在语音通话中。",
+                    ])
+                }
+                return self.companionStatusJSON()
             },
             shouldSuppressDelegation: { [weak self] in
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return true }
@@ -2662,6 +2809,8 @@ final class VoiceCallSession {
             } else if self.phase == .hearing && self.liveUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 self.phase = .listening
                 self.resetUserUtterance()
+            } else if self.phase != .hearing && !self.detectedBargeIn && self.liveUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.resetUserUtterance()
             }
             self.asrService?.notifySpeechActivity(isSpeaking)
         }
@@ -2770,9 +2919,10 @@ final class VoiceCallSession {
         asrService?.onPartialTranscript = { [weak self] partial in
             guard let self, self.callGeneration == generation, !self.isAudioSessionInterrupted,
                   !self.isSpeakingInteractionPrompt, self.acceptsCascadedSpeech else { return }
-            if !partial.isEmpty { self.captureInteractionAtSpeechStart() }
-            self.liveUserTranscript = partial
-            if !partial.isEmpty && (self.phase == .listening || self.phase == .interrupted) {
+            let hasVisibleText = !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasVisibleText { self.captureInteractionAtSpeechStart() }
+            self.liveUserTranscript = hasVisibleText ? partial : ""
+            if hasVisibleText && (self.phase == .listening || self.phase == .interrupted) {
                 self.interruptedSettleTask?.cancel()
                 self.interruptedSettleTask = nil
                 self.phase = .hearing
@@ -2863,17 +3013,70 @@ final class VoiceCallSession {
         localPulseTask = nil
     }
 
+    private func currentCompanionPromptStatusLine(now: Date = .now) -> String {
+        guard isCompanionModeActive, let minutesLeft = pacing.remainingCompanionMinutes(at: now) else {
+            return "当前陪伴状态：未开启。"
+        }
+        if let hint = companionContextHint, !hint.isEmpty {
+            return "当前陪伴状态：已开启，剩余约 \(minutesLeft) 分钟（场景线索：\(hint)）。"
+        }
+        return "当前陪伴状态：已开启，剩余约 \(minutesLeft) 分钟。"
+    }
+
+    private func companionStatusJSON(now: Date = .now) -> String {
+        let minutesLeft = isCompanionModeActive ? pacing.remainingCompanionMinutes(at: now) : nil
+        let hint = isCompanionModeActive ? companionContextHint : nil
+        let message: String
+        if !isActive {
+            message = "当前未在语音通话中。"
+        } else if let minutesLeft {
+            if let hint, !hint.isEmpty {
+                message = "当前处于陪伴模式，还剩约 \(minutesLeft) 分钟（场景线索：\(hint)）。"
+            } else {
+                message = "当前处于陪伴模式，还剩约 \(minutesLeft) 分钟。"
+            }
+        } else {
+            message = "当前在通话中，尚未开启陪伴模式。"
+        }
+        return VoiceCallTool.result("ok", fields: [
+            "in_call": isActive,
+            "mode": callEngineMode.isRealtime ? "realtime" : "standard",
+            "phase": phase.rawValue,
+            "companion_active": isActive && isCompanionModeActive,
+            "remaining_minutes": minutesLeft as Any? ?? NSNull(),
+            "context_hint": hint as Any? ?? NSNull(),
+            "message": message,
+        ])
+    }
+
     private func setCompanion(_ request: VoiceCompanionRequest) -> String {
         guard isActive, pacing.configure(request, now: .now) else {
-            return VoiceCallTool.result("invalid_duration", ok: false)
+            return VoiceCallTool.result("invalid_duration", ok: false, fields: [
+                "in_call": isActive,
+                "companion_active": isCompanionModeActive,
+                "remaining_minutes": companionRemainingMinutes as Any? ?? NSNull(),
+            ])
         }
         isCompanionModeActive = pacing.isCompanionActive
         briefTask?.cancel()
         localPulseTask?.cancel()
         localPulseTask = nil
         companionBrief = ""
-        guard let end = pacing.companionEnd else { return "\(pacing.tag()) 已退出陪伴，继续普通通话。" }
-        let hint = String((request.contextHint ?? "").prefix(120))
+        guard let end = pacing.companionEnd else {
+            companionContextHint = nil
+            return VoiceCallTool.result("companion_disabled", fields: [
+                "in_call": true,
+                "companion_active": false,
+                "remaining_minutes": NSNull(),
+                "context_hint": NSNull(),
+                "message": "\(pacing.tag()) 已退出陪伴，继续普通通话。",
+            ])
+        }
+        let trimmedHint = (request.contextHint ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedHint.isEmpty {
+            companionContextHint = String(trimmedHint.prefix(120))
+        }
+        let hint = companionContextHint ?? ""
         if let vm = boundViewModel, let settings = boundSettingsStore,
            vm.currentRun.state === callConversation {
             let (persona, memory) = voiceContext(viewModel: vm, sharedSettings: settings)
@@ -2898,7 +3101,14 @@ final class VoiceCallSession {
                   !Task.isCancelled, self.pacing.isCompanionActive else { return }
             self.companionBrief += "\n\(weather.condition)，体感约 \(Int(weather.apparentTemperatureCelsius.rounded())) 度。"
         }
-        return "\(pacing.tag()) 陪伴已开启，还剩约 \(Int(ceil(end.timeIntervalSinceNow / 60))) 分钟。现在可以顺着气氛自然接着聊，之后安静停顿时系统也会把话筒交回给你。"
+        let minutesLeft = max(1, Int(ceil(end.timeIntervalSinceNow / 60)))
+        return VoiceCallTool.result("companion_enabled", fields: [
+            "in_call": true,
+            "companion_active": true,
+            "remaining_minutes": minutesLeft,
+            "context_hint": companionContextHint as Any? ?? NSNull(),
+            "message": "\(pacing.tag()) 陪伴已开启，还剩约 \(minutesLeft) 分钟。现在可以顺着气氛自然接着聊，之后安静停顿时系统也会把话筒交回给你。",
+        ])
     }
 
     private func canSpeakProactively(approval: Bool = false) -> Bool {
@@ -2952,12 +3162,16 @@ final class VoiceCallSession {
               let model = settings.snapshot.getCurrentChatModel() ?? vm.resolveAuxModel(settings.snapshot.suggestionModelId),
               let callConversation, let activeCallId else { return }
         let history = ChatVoiceCallMetadata.transcriptEntries(forCallId: activeCallId, in: callConversation.messages)
-            .suffix(6).map { "\($0.isUser ? "对方" : "你")：\($0.text.prefix(240))" }.joined(separator: "\n")
-        let style = optional ? "若不必打扰，请只输出 SILENT。" : VoiceCompanionRequest.guidance
+            .suffix(8).map { "\($0.isUser ? "对方" : "你")：\($0.text.prefix(500))" }.joined(separator: "\n")
+        let style = optional
+            ? "若不必打扰，请只输出 SILENT。"
+            : VoiceCompanionRequest.guidance + "\n正在讲故事或聊话题时，可以自然展开把这一段讲完整、讲生动，不必强行压缩成一两句。"
         let input = "\(style)\n\(pacing.tag())\n\(prompt)\n刚才的对话：\n\(history)\n只输出要说的话。"
         localPulseTask = Task { @MainActor [weak self] in
+            // Omit a tiny maxTokens cap: reasoning models (e.g. gemini-4-hydrogen) count thinking tokens
+            // toward maxOutputTokens and can otherwise exhaust 600 tokens before emitting spoken text.
             let reply = await vm.runAuxModel(model: model, prompt: input, conversationId: callConversation.conversationId,
-                                             maxTokens: KotlinInt(value: 600))
+                                             maxTokens: nil)
             guard !Task.isCancelled, let self else { return }
             self.localPulseTask = nil
             guard self.proactiveTask == nil, self.canSpeakProactively(), self.work.results.isEmpty,
@@ -3054,6 +3268,7 @@ final class VoiceCallSession {
         activeCallUsesFullDuplexAudio = false
         pacing = VoiceCallPacing(start: .now)
         isCompanionModeActive = false
+        companionContextHint = nil
         work.stop()
         briefTask?.cancel()
         briefTask = nil

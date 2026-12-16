@@ -172,7 +172,7 @@ enum GeminiLiveWireProtocol {
                         ],
                         [
                             "name": VoiceCompanionRequest.name,
-                            "description": "你的主动陪伴开关：打开后，通话安静停顿时系统会把话筒交回给你，让你可以自然主动开口陪聊。感受到用户想找人陪着聊、边做事边听声音、倾诉或希望你多带话题时，可顺手开启；续时或回归普通通话时也可随时调用。",
+                            "description": VoiceCompanionRequest.setToolDescription,
                             "parameters": [
                                 "type": "OBJECT",
                                 "properties": [
@@ -190,6 +190,14 @@ enum GeminiLiveWireProtocol {
                                     ]
                                 ],
                                 "required": ["enabled"]
+                            ]
+                        ],
+                        [
+                            "name": VoiceCompanionRequest.statusToolName,
+                            "description": VoiceCompanionRequest.statusToolDescription,
+                            "parameters": [
+                                "type": "OBJECT",
+                                "properties": [:]
                             ]
                         ]
                     ]
@@ -1404,11 +1412,20 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             Task { @MainActor [weak self] in await self?.sendToolResponse(response) }
             return
         }
+        if call.name == VoiceCompanionRequest.statusToolName {
+            let reply = callbacks?.getCompanionStatus?() ?? VoiceCallTool.result("not_in_call", ok: false)
+            let response = GeminiLiveWireProtocol.buildToolResponseMessage(
+                callId: call.id, name: call.name, resultText: reply,
+                ok: true, model: model, scheduling: nil
+            )
+            Task { @MainActor [weak self] in await self?.sendToolResponse(response) }
+            return
+        }
         guard call.name == GeminiLiveWireProtocol.delegationToolName else {
             let unsupported = GeminiLiveWireProtocol.buildToolResponseMessage(
                 callId: call.id,
                 name: call.name,
-                resultText: "当前语音通道仅支持 delegate_to_main_brain 与 set_voice_companion_mode 工具。",
+                resultText: "当前语音通道仅支持 delegate_to_main_brain、set_voice_companion_mode 与 get_voice_companion_status 工具。",
                 ok: false, model: model
             )
             Task { @MainActor [weak self] in

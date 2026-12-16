@@ -1194,11 +1194,20 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
         guard !trimmedPrompt.isEmpty, activeDelegationItemId != itemId,
               seenDelegationItemIds.insert(itemId).inserted else { return }
 
-        let companionAttempt = VoiceCompanionRequest.parseDelegationPrompt(trimmedPrompt)
-        if companionAttempt.matched {
-            let result = companionAttempt.request.flatMap { callbacks?.setCompanion?($0) }
-            answerDelegation(itemId, result ?? "陪伴设置参数不完整，请重新确认。")
+        switch VoiceCompanionRequest.parseDelegationCommand(trimmedPrompt) {
+        case .set(let request):
+            let result = callbacks?.setCompanion?(request)
+            answerDelegation(itemId, result ?? "陪伴设置失败，当前不在通话中。")
             return
+        case .invalidSet:
+            answerDelegation(itemId, "陪伴设置参数不完整，请重新确认。")
+            return
+        case .status:
+            let result = callbacks?.getCompanionStatus?() ?? VoiceCallTool.result("not_in_call", ok: false)
+            answerDelegation(itemId, result)
+            return
+        case .none:
+            break
         }
         if trimmedPrompt != VoiceCallPromptPolicy.realtimeHangupCommand {
             if callbacks?.shouldSuppressDelegation?() == true {

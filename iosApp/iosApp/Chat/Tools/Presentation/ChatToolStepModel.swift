@@ -464,6 +464,8 @@ struct ChatToolStepModel: Identifiable {
         BotCollaborationToolCatalog.sendMessageToolName: "Bot 协作传话",
         IOSMessageReactionToolCatalog.toolName: "贴表情回应",
         VoiceCallTool.name: "语音通话",
+        VoiceCompanionRequest.name: "调整语音陪伴",
+        VoiceCompanionRequest.statusToolName: "查看陪伴状态",
         IOSCurrentTimeToolCatalog.toolName: "获取当前时间",
         IOSCurrentTimeToolCatalog.aliasToolName: "获取当前时间",
         PersonalTodoToolCatalog.addToolName: "记录待办",
@@ -584,6 +586,10 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在贴表情回应")
         case VoiceCallTool.name:
             return Self.localized("正在" + VoiceCallTool.title(for: input))
+        case VoiceCompanionRequest.name:
+            return Self.localized("正在调整语音陪伴")
+        case VoiceCompanionRequest.statusToolName:
+            return Self.localized("正在查看陪伴状态")
         case IOSCurrentTimeToolCatalog.toolName, IOSCurrentTimeToolCatalog.aliasToolName:
             return Self.localized("正在获取当前时间")
         case PersonalTodoToolCatalog.addToolName:

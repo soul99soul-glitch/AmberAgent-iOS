@@ -1,8 +1,23 @@
 import Foundation
 @preconcurrency import Shared
 
+enum VoiceCompanionDelegationCommand: Equatable, Sendable {
+    case set(VoiceCompanionRequest)
+    case invalidSet
+    case status
+    case none
+}
+
 struct VoiceCompanionRequest: Codable, Equatable, Sendable {
     static let name = "set_voice_companion_mode"
+    static let statusToolName = "get_voice_companion_status"
+
+    static let setToolDescription = "你的主动陪伴开关：打开后，通话安静停顿时系统会把话筒交回给你，让你可以自然主动开口陪聊。感受到用户想找人陪着聊、边做事边听声音、倾诉或希望你多带话题时，可顺手开启；续时或回归普通通话时也可随时调用。"
+    static let setToolSchema = #"{"type":"object","properties":{"enabled":{"type":"boolean","description":"true 开启或续时主动陪伴，false 退出陪伴并回到普通通话（不会挂断）"},"durationMinutes":{"type":"integer","minimum":1,"description":"本次开启或新增延长的分钟数，不传默认 30 分钟"},"contextHint":{"type":"string","description":"可选，一句话记下此刻的场景、氛围或想聊的话题线索"}},"required":["enabled"],"additionalProperties":false}"#
+
+    static let statusToolDescription = "查询当前语音通话的真实状态，包括是否在通话中、是否已开启主动陪伴模式、陪伴剩余分钟数和当前场景线索。不确定自己是否已开启陪伴或还剩多久时，直接调用本工具确认。"
+    static let statusToolSchema = #"{"type":"object","properties":{},"additionalProperties":false}"#
+
     let enabled: Bool
     var durationMinutes: Int?
     var contextHint: String?
@@ -25,6 +40,30 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
         }
         let hint = (dictionary["contextHint"] as? String) ?? (dictionary["context_hint"] as? String)
         return Self(enabled: enabled, durationMinutes: durationMinutes, contextHint: hint)
+    }
+
+    /// Parses realtime client-delegation prompts targeting companion toggle or status query.
+    static func parseDelegationCommand(_ raw: String) -> VoiceCompanionDelegationCommand {
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == statusToolName || trimmed.hasPrefix(statusToolName) {
+            let suffix = String(trimmed.dropFirst(statusToolName.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if suffix.isEmpty || suffix == "()" || suffix == "{}" || suffix == ": {}" || suffix == "({})" {
+                return .status
+            }
+        }
+        if trimmed.hasPrefix("{"),
+           let object = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any],
+           (object["action"] as? String) == statusToolName {
+            return .status
+        }
+        let toggle = parseDelegationPrompt(raw)
+        if toggle.matched {
+            return toggle.request.map(VoiceCompanionDelegationCommand.set) ?? .invalidSet
+        }
+        return .none
     }
 
     /// Parses realtime client-delegation prompts targeting companion mode, tolerating
@@ -115,8 +154,9 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
     static let guidance = """
     【主动陪伴】
     `set_voice_companion_mode` 是你的主动陪伴开关：打开后，当通话安静停顿片刻，系统会把话筒交回给你，让你可以主动开口接着聊（不打开则默认等待用户先说话）。
+    `get_voice_companion_status` 可以随时查看当前是否已开启陪伴模式以及剩余时长；状态以系统实时状态和工具返回为准，打开后才算真正进入陪伴模式。
     只要你感受到对方想找人陪着聊、边忙手头事边听声音、倾诉放松，或希望你多带些话题，都可以顺手打开陪伴模式，不必等固定口令；默认陪伴 30 分钟，续时填新增分钟数，关闭则回到普通对话且不挂断。
-    进入陪伴后，按你当下的人设、彼此的记忆和聊天氛围自由发挥节奏与话题就好，聊完自然留点呼吸空间，也别念出工具名或内部时间标签。
+    进入陪伴后，按你当下的人设、彼此的记忆和聊天氛围自由发挥节奏与话题就好，想讲故事或展开聊天时可以自然讲完整，聊完再留点呼吸空间，也别念出工具名或内部时间标签。
     """
 }
 
@@ -137,6 +177,11 @@ struct VoiceCallPacing {
     private var checkedInSince: Date?
 
     var isCompanionActive: Bool { companionEnd != nil }
+
+    func remainingCompanionMinutes(at now: Date = .now) -> Int? {
+        guard let end = companionEnd else { return nil }
+        return max(0, Int(ceil(end.timeIntervalSince(now) / 60)))
+    }
 
     init(start: Date) {
         self.start = start

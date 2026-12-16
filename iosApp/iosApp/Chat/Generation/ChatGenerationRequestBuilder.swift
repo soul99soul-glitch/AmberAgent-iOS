@@ -829,11 +829,22 @@ extension ChatViewModel {
         var extraGenUiTools: [Tool] = []
         if declaresNativeUI { extraGenUiTools.append(GenUiCatalog.shared.renderNativeUiToolDeclaration()) }
         if declaresLiveWidget { extraGenUiTools.append(GenUiCatalog.shared.renderLiveWidgetToolDeclaration()) }
+        let activeConversationHex = state.conversationId?.toHexDashString()
+        let inActiveVoiceCall = !state.isOrchestratedChild && (
+            VoiceCallRuntimeRegistry.shared.isActive(forConversationId: activeConversationHex)
+            || VoiceCallSession.appSession.toolEpoch(for: activeConversationHex) != nil
+        )
+        let extraVoiceCompanionTools: [Tool] = inActiveVoiceCall
+            ? VoiceCallSession.companionToolDeclarations.filter { !excludedToolNames.contains($0.name) }
+            : []
         let exposureBridge = IosToolExposureBridge(
-            tools: cachedCatalog.toolDeclarations + extraGenUiTools,
+            tools: cachedCatalog.toolDeclarations + extraGenUiTools + extraVoiceCompanionTools,
             recipeSearchInfo: cachedCatalog.recipeSearchInfo
         )
         exposureBridge.exposeToolNames(names: IOSCurrentTimeToolCatalog.supportedToolNames.sorted())
+        if !extraVoiceCompanionTools.isEmpty {
+            exposureBridge.exposeToolNames(names: extraVoiceCompanionTools.map(\.name))
+        }
         if !isSpecialistBot {
             exposureBridge.exposeToolNames(names: Array(AgentSoulToolCatalog.toolNames).sorted())
         }
