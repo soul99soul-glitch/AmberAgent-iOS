@@ -8,11 +8,223 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
     var contextHint: String?
 
     static func decode(_ json: String) -> Self? {
-        try? JSONDecoder().decode(Self.self, from: Data(json.utf8))
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let object = (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) as? [String: Any] else {
+            return nil
+        }
+        return decode(from: object)
+    }
+
+    static func decode(from dictionary: [String: Any]) -> Self? {
+        guard let enabled = parseBool(dictionary["enabled"]) else { return nil }
+        let rawMinutes = dictionary["durationMinutes"] ?? dictionary["duration_minutes"]
+        let durationMinutes = parseMinutes(rawMinutes)
+        if rawMinutes != nil && !(rawMinutes is NSNull) && durationMinutes == nil {
+            return nil
+        }
+        let hint = (dictionary["contextHint"] as? String) ?? (dictionary["context_hint"] as? String)
+        return Self(enabled: enabled, durationMinutes: durationMinutes, contextHint: hint)
+    }
+
+    /// Parses realtime client-delegation prompts targeting companion mode, tolerating
+    /// JSON, parenthesized JSON, and key=value call forms.
+    static func parseDelegationPrompt(_ raw: String) -> (matched: Bool, request: Self?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(name) {
+            var body = String(trimmed.dropFirst(name.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.hasPrefix("("), body.hasSuffix(")") {
+                body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let decoded = decode(body) { return (true, decoded) }
+            return (true, parseKeyValueBody(body))
+        }
+        if trimmed.hasPrefix(VoiceCallTool.name) {
+            var body = String(trimmed.dropFirst(VoiceCallTool.name.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.hasPrefix("("), body.hasSuffix(")") {
+                body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if body.contains(name) {
+                if let decoded = decode(body) { return (true, decoded) }
+                return (true, parseKeyValueBody(body))
+            }
+        }
+        return (false, nil)
+    }
+
+    /// Lightweight deterministic fallback for explicit spoken companion requests so verbal-only
+    /// model confirmations (or remote/specialist hosts lacking the local tool) still activate
+    /// and deactivate the proactive companion loop reliably.
+    static func inferFromUserUtterance(_ raw: String, currentlyActive: Bool) -> Self? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 160 else { return nil }
+        let lowered = trimmed.lowercased()
+
+        // Never trigger on retrospective mentions or meta questions about companion mode.
+        let nonDirectiveMarkers = [
+            "帮我查", "查一下", "搜索", "什么是", "介绍一下", "解释一下",
+            "昨天", "上次", "以前", "刚才你陪", "陪我聊得", "陪我聊了", "陪我聊完"
+        ]
+        if nonDirectiveMarkers.contains(where: { lowered.contains($0) }) {
+            return nil
+        }
+
+        let exitPhrases = [
+            "退出陪伴", "关闭陪伴", "结束陪伴", "停止陪伴", "取消陪伴",
+            "不用陪聊", "不用陪我聊", "不用再陪", "别陪聊", "别陪我聊", "不要陪聊",
+            "先别主动聊", "不用主动聊", "不需要陪伴",
+            "exit companion", "stop companion", "turn off companion", "disable companion"
+        ]
+        if exitPhrases.contains(where: { lowered.contains($0) }) {
+            return currentlyActive ? Self(enabled: false, durationMinutes: nil, contextHint: nil) : nil
+        }
+
+        let negationGuards = [
+            "不用陪", "别陪", "不要陪", "不需要陪", "不想让你陪",
+            "don't keep me company", "do not keep me company"
+        ]
+        if negationGuards.contains(where: { lowered.contains($0) }) {
+            return nil
+        }
+
+        let parsedDuration = parseDurationMinutes(from: lowered)
+        let explicitStartPhrases = [
+            "开启陪伴", "进入陪伴", "打开陪伴", "启动陪伴", "陪伴模式",
+            "陪我聊", "陪聊", "陪我一会", "陪我待一会", "陪我呆一会", "陪我走一会",
+            "陪我散步", "陪我半小时", "陪我半个小时", "陪我一小时", "陪我一个小时", "陪我一刻钟",
+            "companion mode", "keep me company", "talk with me for", "chat with me for"
+        ]
+        let hasCompanionVerbWithDuration = parsedDuration != nil && (
+            lowered.contains("陪我") || lowered.contains("多聊") || lowered.contains("再聊")
+                || lowered.contains("talk to me") || lowered.contains("chat with me")
+        )
+        let isExtensionWhileActive = currentlyActive && (
+            (parsedDuration != nil && (lowered.contains("再陪") || lowered.contains("多陪")
+                || lowered.contains("续") || lowered.contains("延长") || lowered.contains("extend")))
+                || ["再陪我一会", "再陪我一会儿", "再聊一会", "再聊一会儿", "多陪我一会", "多陪我一会儿", "续一会儿", "延长一下"]
+                    .contains(where: { lowered.contains($0) })
+        )
+
+        guard explicitStartPhrases.contains(where: { lowered.contains($0) })
+                || hasCompanionVerbWithDuration
+                || isExtensionWhileActive else {
+            return nil
+        }
+        return Self(enabled: true, durationMinutes: parsedDuration, contextHint: String(trimmed.prefix(120)))
+    }
+
+    static func parseDurationMinutes(from text: String) -> Int? {
+        let normalized = text.lowercased()
+        if normalized.contains("一个半小时") || normalized.contains("1个半小时") || normalized.contains("1.5小时") || normalized.contains("1.5个小时") {
+            return 90
+        }
+        if normalized.contains("两个半小时") || normalized.contains("2个半小时") || normalized.contains("2.5小时") || normalized.contains("2.5个小时") {
+            return 150
+        }
+        if normalized.contains("半小时") || normalized.contains("半个小时") || normalized.contains("半钟头") || normalized.contains("half an hour") || normalized.contains("half hour") {
+            return 30
+        }
+        if normalized.contains("三刻钟") { return 45 }
+        if normalized.contains("一刻钟") { return 15 }
+
+        if let hours = firstMatchedInt(in: normalized, pattern: #"(\d+)\s*(?:个)?(?:小时|钟头|hours?|hrs?|h\b)"#),
+           hours > 0 {
+            return min(180, hours * 60)
+        }
+        if let cnHours = firstMatchedString(in: normalized, pattern: #"([一二两三四])\s*(?:个)?(?:小时|钟头)"#),
+           let hours = parseChineseNumber(cnHours), hours > 0 {
+            return min(180, hours * 60)
+        }
+        if let minutes = firstMatchedInt(in: normalized, pattern: #"(\d+)\s*(?:分钟|分|minutes?|mins?)"#),
+           minutes > 0 {
+            return min(180, minutes)
+        }
+        if let cnMinutes = firstMatchedString(in: normalized, pattern: #"([一二两三四五六七八九十]+)\s*(?:分钟|分)"#),
+           let minutes = parseChineseNumber(cnMinutes), minutes > 0 {
+            return min(180, minutes)
+        }
+        return nil
+    }
+
+    private static func parseKeyValueBody(_ body: String) -> Self? {
+        guard let enabledMatch = firstMatchedString(in: body, pattern: #"(?i)\benabled\s*[:=]\s*(true|false)\b"#) else {
+            return nil
+        }
+        let enabled = enabledMatch.lowercased() == "true"
+        let durationMinutes = firstMatchedInt(in: body, pattern: #"(?i)\b(?:durationMinutes|duration_minutes)\s*[:=]\s*"?(\d+)"?"#)
+        let hint = firstMatchedString(in: body, pattern: #"(?i)\b(?:contextHint|context_hint)\s*[:=]\s*["']([^"']+)["']"#)
+        return Self(enabled: enabled, durationMinutes: durationMinutes, contextHint: hint)
+    }
+
+    private static func parseBool(_ raw: Any?) -> Bool? {
+        if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return number.boolValue
+        }
+        if let value = raw as? Bool { return value }
+        if let str = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if str == "true" { return true }
+            if str == "false" { return false }
+        }
+        return nil
+    }
+
+    private static func parseMinutes(_ raw: Any?) -> Int? {
+        if let number = raw as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            let doubleValue = number.doubleValue
+            guard doubleValue.isFinite, doubleValue.rounded() == doubleValue else { return nil }
+            return Int(doubleValue)
+        }
+        if let str = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let value = Int(str) {
+            return value
+        }
+        return nil
+    }
+
+    private static func firstMatchedString(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges >= 2,
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range])
+    }
+
+    private static func firstMatchedInt(in text: String, pattern: String) -> Int? {
+        firstMatchedString(in: text, pattern: pattern).flatMap(Int.init)
+    }
+
+    private static func parseChineseNumber(_ text: String) -> Int? {
+        let digits: [Character: Int] = [
+            "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+            "五": 5, "六": 6, "七": 7, "八": 8, "九": 9
+        ]
+        if let single = digits[text.first ?? " "], text.count == 1 { return single }
+        if text == "十" { return 10 }
+        guard let tenIdx = text.firstIndex(of: "十") else { return nil }
+        let prefix = text[..<tenIdx]
+        let suffix = text[text.index(after: tenIdx)...]
+        let tens: Int
+        if prefix.isEmpty {
+            tens = 1
+        } else if prefix.count == 1, let value = digits[prefix.first!] {
+            tens = value
+        } else {
+            return nil
+        }
+        let ones: Int
+        if suffix.isEmpty {
+            ones = 0
+        } else if suffix.count == 1, let value = digits[suffix.first!] {
+            ones = value
+        } else {
+            return nil
+        }
+        return tens * 10 + ones
     }
 
     static let guidance = """
-    只在用户请你陪一会、想多听少说、续时或退出陪伴时调整陪伴模式。默认半小时，续时只填新增分钟数。退出陪伴不挂断电话。
+    当用户请你陪聊、陪一会、想多听少说、续时或退出陪伴时，必须调用陪伴模式工具（仅口头答应不会启动陪伴计时与主动开口）。默认半小时，续时只填新增分钟数，退出陪伴不挂断电话。
     陪伴时用户想多听少说。严格沿用当前化身的口吻，从记忆、喜好和刚聊的事情自然接话，也可以换个轻松话题，适时关心。每段约 20–40 秒、3–5 句，说完停下来留白，不要播音腔、报幕或每段都提问。不要念出时钟、工具名、进度占位或内部提示，不要杜撰记忆或天气。
     """
 }
@@ -20,6 +232,8 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
 /// One call owns the clock, including across transport reconnects. A quiet check-in
 /// does not count as a user response and must not keep an abandoned call alive.
 struct VoiceCallPacing {
+    static let companionSilenceSeconds: TimeInterval = 10
+
     enum Pulse: Equatable {
         case companion(minutesLeft: Int), offerExtension, checkIn, goodbye
     }
@@ -31,6 +245,8 @@ struct VoiceCallPacing {
     private var offeredExtension = false
     private var checkedInSince: Date?
 
+    var isCompanionActive: Bool { companionEnd != nil }
+
     init(start: Date) {
         self.start = start
         lastInteraction = start
@@ -41,11 +257,15 @@ struct VoiceCallPacing {
         if user { checkedInSince = nil }
     }
 
-    mutating func configure(_ request: VoiceCompanionRequest, now: Date) -> Bool {
+    mutating func configure(_ request: VoiceCompanionRequest, now: Date, replaceExisting: Bool = false) -> Bool {
         let minutes = request.durationMinutes ?? 30
         guard !request.enabled || minutes > 0 else { return false }
-        companionEnd = request.enabled
-            ? max(now, companionEnd ?? now).addingTimeInterval(Double(minutes) * 60) : nil
+        if request.enabled {
+            let base = replaceExisting ? now : max(now, companionEnd ?? now)
+            companionEnd = base.addingTimeInterval(Double(minutes) * 60)
+        } else {
+            companionEnd = nil
+        }
         lastPulse = nil
         offeredExtension = false
         interacted(at: now, user: true)
@@ -58,7 +278,7 @@ struct VoiceCallPacing {
         if let end = companionEnd {
             let remaining = end.timeIntervalSince(now)
             if remaining <= 0 { return .goodbye }
-            guard silence >= 20 else { return nil }
+            guard silence >= Self.companionSilenceSeconds else { return nil }
             lastPulse = now
             if remaining <= 120, !offeredExtension {
                 offeredExtension = true

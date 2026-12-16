@@ -259,7 +259,7 @@ enum GeminiLiveWireProtocol {
         resultText: String,
         ok: Bool = true,
         model: GeminiLiveModel = .standard,
-        scheduling: String = "WHEN_IDLE"
+        scheduling: String? = "WHEN_IDLE"
     ) -> [String: Any] {
         var responsePayload: [String: Any] = [
             "status": ok ? "completed" : "error",
@@ -269,7 +269,7 @@ enum GeminiLiveWireProtocol {
             responsePayload["error"] = resultText
         }
         var response: [String: Any] = ["id": callId, "name": name, "response": responsePayload]
-        if model != .extendedThinking { response["scheduling"] = scheduling }
+        if let scheduling, model != .extendedThinking { response["scheduling"] = scheduling }
         return ["toolResponse": ["functionResponses": [response]]]
     }
 
@@ -369,7 +369,7 @@ enum GeminiLiveWireProtocol {
                     task: task.trimmingCharacters(in: .whitespacesAndNewlines),
                     reason: reason?.trimmingCharacters(in: .whitespacesAndNewlines),
                     companion: name == VoiceCompanionRequest.name
-                        ? (try? JSONDecoder().decode(VoiceCompanionRequest.self, from: JSONSerialization.data(withJSONObject: args))) : nil
+                        ? VoiceCompanionRequest.decode(from: args) : nil
                 )
             }
             if !parsedCalls.isEmpty {
@@ -1366,9 +1366,15 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
     }
 
     private func finalizePendingUserTranscriptIfNeeded() {
-        let trimmed = currentUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let raw = currentUserTranscript
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         currentUserTranscript = ""
+        guard !trimmed.isEmpty else {
+            if !raw.isEmpty, !isAssistantSpeaking {
+                callbacks?.onRealtimePhaseChanged?(hasActiveDelegation ? .acting : .listening)
+            }
+            return
+        }
         callbacks?.onUserTurnCompleted?(nil, trimmed)
     }
 
@@ -1389,7 +1395,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             let reply = call.companion.flatMap { callbacks?.setCompanion?($0) }
             let response = GeminiLiveWireProtocol.buildToolResponseMessage(
                 callId: call.id, name: call.name, resultText: reply ?? "陪伴设置参数不完整。",
-                ok: reply != nil, model: model
+                ok: reply != nil, model: model, scheduling: nil
             )
             Task { @MainActor [weak self] in await self?.sendToolResponse(response) }
             return

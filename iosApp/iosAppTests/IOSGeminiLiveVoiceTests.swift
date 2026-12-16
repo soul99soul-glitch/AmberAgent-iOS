@@ -264,6 +264,7 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         socket.emitJSON(["toolCall": ["functionCalls": [call, call]]])
         for _ in 0..<50 where socket.responses.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(socket.responses.count, 1)
+        XCTAssertNil(socket.responses.first?["scheduling"])
         let reply = try XCTUnwrap(socket.responses.first?["response"] as? [String: Any])
         let result = try XCTUnwrap(reply["result"] as? String)
         XCTAssertTrue(result.contains("45 分钟"))
