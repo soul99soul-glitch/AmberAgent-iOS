@@ -13,6 +13,7 @@ struct DesktopPendingApprovalItem: Codable, Equatable, Sendable, Identifiable {
     var id: String
     var kind: String
     var sessionId: String? = nil
+    var conversationId: String? = nil
     var workItemId: String? = nil
     var toolCallId: String
     var toolName: String
@@ -531,6 +532,33 @@ extension DesktopCloudSelfStore {
         }
     }
 
+    func makeApprovalCard(_ item: DesktopPendingApprovalItem) -> CrossDeviceCard {
+        let resolvedDeviceName = item.sourceDeviceId.flatMap { id in
+            pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return CrossDeviceCard(
+            kind: .approval,
+            cardId: "approval:\(item.id)",
+            sourceDeviceId: item.sourceDeviceId ?? "",
+            sourceDeviceName: (resolvedDeviceName?.isEmpty == false ? resolvedDeviceName! : nil)
+                ?? item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName)
+                ?? "其他设备",
+            title: "待你确认",
+            status: .pending,
+            createdAt: item.createdAtMs,
+            payload: CrossDeviceCardPayload(
+                requestId: item.id,
+                actionSummary: DesktopToolHumanDetailFormatter.sanitizeApprovalText(
+                    item.question ?? item.detail,
+                    fallbackTitle: DesktopToolHumanDetailFormatter.humanTitle(for: item.toolName, arguments: "{}")
+                ),
+                riskLevel: item.riskLevel,
+                expiresAt: item.expiresAtMs,
+                requiresLocalApproval: item.requiresLocalApproval
+            )
+        )
+    }
+
     func refreshPendingCrossDeviceApprovals() async {
         guard let client = activeCloudClient else { return }
         approvalRefreshGeneration += 1
@@ -596,6 +624,16 @@ extension DesktopCloudSelfStore {
             guard activeCloudClient === client, res.resolved, res.id == item.id else { return false }
             approvalRefreshGeneration += 1
             pendingCrossDeviceApprovals.removeAll { $0.id == item.id }
+            let status: CrossDeviceCard.Status? = switch res.status {
+            case "approved", "answered": .done
+            case "denied": .failed
+            case "expired": .expired
+            default: nil
+            }
+            if let status {
+                await activeCrossDeviceCardStatusUpdater?("approval:\(item.id)", status)
+                guard activeCloudClient === client else { return false }
+            }
             let msg: String
             switch res.status {
             case "approved": msg = "已批准操作"
@@ -1273,31 +1311,8 @@ extension DesktopCloudSelfStore {
                 for item in response.approvals where resetVisibleApprovals && !item.isAskUser {
                     let cardId = "approval:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
-                    let resolvedDeviceName = item.sourceDeviceId.flatMap { id in
-                        pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                    let card = CrossDeviceCard(
-                        kind: .approval,
-                        cardId: cardId,
-                        sourceDeviceId: item.sourceDeviceId ?? "",
-                        sourceDeviceName: (resolvedDeviceName?.isEmpty == false ? resolvedDeviceName! : nil)
-                            ?? item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName)
-                            ?? "其他设备",
-                        title: "待你确认",
-                        status: .pending,
-                        createdAt: item.createdAtMs,
-                        payload: CrossDeviceCardPayload(
-                            requestId: item.id,
-                            actionSummary: DesktopToolHumanDetailFormatter.sanitizeApprovalText(
-                                item.question ?? item.detail,
-                                fallbackTitle: DesktopToolHumanDetailFormatter.humanTitle(for: item.toolName, arguments: "{}")
-                            ),
-                            riskLevel: item.riskLevel,
-                            expiresAt: item.expiresAtMs,
-                            requiresLocalApproval: item.requiresLocalApproval
-                        )
-                    )
-                    if await inserter(card, nil) {
+                    guard approvalRefreshGeneration == approvalGeneration, (item.expiresAtMs ?? .max) > response.now else { continue }
+                    if await inserter(makeApprovalCard(item), item.conversationId) {
                         guard activeCloudClient === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs ?? (response.now + 900_000)
                     } else {

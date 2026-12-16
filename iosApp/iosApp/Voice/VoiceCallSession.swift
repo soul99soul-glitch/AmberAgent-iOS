@@ -654,7 +654,9 @@ final class VoiceCallSession {
     @ObservationIgnored private var pacing = VoiceCallPacing(start: .now)
     @ObservationIgnored private(set) var work = VoiceCallWork()
     @ObservationIgnored private var companionBrief = ""
-    @ObservationIgnored private var autoConfiguredCompanionInCurrentTurn = false
+    // Same-turn tool confirmations replace only the inferred increment, preserving time already owed.
+    @ObservationIgnored private var inferredCompanionBase: Date?
+    @ObservationIgnored private var companionToolBeforeFinalTranscript = false
     @ObservationIgnored private var briefTask: Task<Void, Never>?
     @ObservationIgnored private var localPulseTask: Task<Void, Never>?
     @ObservationIgnored private var proactiveTask: Task<Void, Never>?
@@ -882,7 +884,7 @@ final class VoiceCallSession {
 
         pacing = VoiceCallPacing(start: .now)
         isCompanionModeActive = false
-        autoConfiguredCompanionInCurrentTurn = false
+        resetCompanionTurn()
         work = VoiceCallWork()
         let resolvedTransport = customTransport ?? makeTransport(
             viewModel: viewModel,
@@ -1172,6 +1174,7 @@ final class VoiceCallSession {
     /// `.interrupted` cue while immediately re-opening ASR to hear the user.
     func interruptAndListen(startASRNatively: Bool = true) {
         guard phase == .speaking || phase == .thinking || phase == .acting else { return }
+        resetCompanionTurn()
         thinkingCueTask?.cancel()
         thinkingCueTask = nil
         interruptedSettleTask?.cancel()
@@ -1506,6 +1509,7 @@ final class VoiceCallSession {
         gracefulHangup.realtimeTurnBegan()
         clearFallbackNotice()
         let buffered = pendingUserTranscript
+        let alreadyConfigured = companionToolBeforeFinalTranscript
         pendingUserTranscript = ""
         liveUserTranscript = ""
         let existingUserMsgId = provisionalUserMessageId
@@ -1514,6 +1518,10 @@ final class VoiceCallSession {
         resetUserUtterance()
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedText = trimmed.isEmpty ? buffered.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+        guard !resolvedText.isEmpty else {
+            if phase == .hearing { phase = isDelegationInFlight ? .acting : .listening }
+            return
+        }
         if phase != .reconnecting {
             if isDelegationInFlight {
                 phase = .acting
@@ -1522,7 +1530,6 @@ final class VoiceCallSession {
             }
         }
 
-        guard !resolvedText.isEmpty else { return }
         noteUserInteraction()
         if existingUserMsgId == nil { turnCount += 1 }
         if let viewModel = boundViewModel, let callConversation {
@@ -1569,12 +1576,12 @@ final class VoiceCallSession {
                 }
             case .sideChat:
                 // Leave background delegation running undisturbed while voice model chats naturally.
-                applyInferredCompanionIfNeeded(from: resolvedText)
+                if !alreadyConfigured { applyInferredCompanionIfNeeded(from: resolvedText) }
             }
             return
         }
 
-        applyInferredCompanionIfNeeded(from: resolvedText)
+        if !alreadyConfigured { applyInferredCompanionIfNeeded(from: resolvedText) }
     }
 
     private func handleRealtimeDelegationStarted(itemId _: String) {
@@ -1620,6 +1627,7 @@ final class VoiceCallSession {
 
     private func handleRealtimeConnectionClosed(_ reason: String, isRecoverable: Bool) {
         guard isActive else { return }
+        resetCompanionTurn()
         if gracefulHangup.isPending {
             endCall()
             return
@@ -2530,6 +2538,7 @@ final class VoiceCallSession {
             } else {
                 pendingUserTranscript = ""
                 realtimeAssistantBuffer = ""
+                resetCompanionTurn()
             }
             gracefulHangup.realtimeTurnFinished()
             liveAgentCaption = ""
@@ -2547,6 +2556,7 @@ final class VoiceCallSession {
 
     private func handleAssistantTurnFailed(_ message: String) {
         guard isActive else { return }
+        resetCompanionTurn()
         if isRealtimeFullDuplex {
             guard phase != .reconnecting else { return }
             activeStatusLine = nil
@@ -2854,9 +2864,14 @@ final class VoiceCallSession {
 
     // MARK: - In-call companionship and proactive speech
 
+    private func resetCompanionTurn() {
+        inferredCompanionBase = nil
+        companionToolBeforeFinalTranscript = false
+    }
+
     private func noteUserInteraction() {
         pacing.interacted(at: .now, user: true)
-        autoConfiguredCompanionInCurrentTurn = false
+        resetCompanionTurn()
         awaitingSpeechUntil = nil
         localPulseTask?.cancel()
         localPulseTask = nil
@@ -2871,11 +2886,15 @@ final class VoiceCallSession {
     }
 
     private func setCompanion(_ request: VoiceCompanionRequest, inferredFromTurn: Bool = false) -> String {
-        let replaceExisting = !inferredFromTurn && autoConfiguredCompanionInCurrentTurn && request.enabled
-        guard isActive, pacing.configure(request, now: .now, replaceExisting: replaceExisting) else {
+        let now = Date()
+        let base = max(now, pacing.companionEnd ?? now)
+        let beforeFinal = !inferredFromTurn && (!pendingUserTranscript.isEmpty || didBeginUserUtterance)
+        let confirmationBase = inferredFromTurn || beforeFinal ? nil : inferredCompanionBase
+        guard isActive, pacing.configure(request, now: now, extensionBase: confirmationBase) else {
             return VoiceCallTool.result("invalid_duration", ok: false)
         }
-        autoConfiguredCompanionInCurrentTurn = inferredFromTurn && request.enabled
+        inferredCompanionBase = inferredFromTurn && request.enabled ? base : nil
+        companionToolBeforeFinalTranscript = beforeFinal
         isCompanionModeActive = pacing.isCompanionActive
         briefTask?.cancel()
         localPulseTask?.cancel()
@@ -2970,9 +2989,12 @@ final class VoiceCallSession {
             guard !Task.isCancelled, let self else { return }
             self.localPulseTask = nil
             guard self.proactiveTask == nil, self.canSpeakProactively(), self.work.results.isEmpty,
-                  optional || self.pacing.isCompanionActive,
+                  optional || (self.pacing.companionEnd ?? .distantPast) > .now,
                   let reply else { return }
-            let spoken = VoiceDualTrackFormatter.stripFormatting(reply)
+            let answer = SpeechTextNormalizer.assistantReply(reply)
+            // Strip reasoning before checking tool identifiers. Markdown cleanup removes underscores.
+            guard !VoiceMilestoneThrottle.isInternal(answer) else { return }
+            let spoken = VoiceDualTrackFormatter.stripFormatting(answer)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !spoken.isEmpty, spoken != "SILENT", !VoiceMilestoneThrottle.isInternal(spoken) else { return }
             self.deliverProactiveVoiceEvent(spoken)
@@ -3057,7 +3079,7 @@ final class VoiceCallSession {
         activeCallUsesFullDuplexAudio = false
         pacing = VoiceCallPacing(start: .now)
         isCompanionModeActive = false
-        autoConfiguredCompanionInCurrentTurn = false
+        resetCompanionTurn()
         work.stop()
         briefTask?.cancel()
         briefTask = nil

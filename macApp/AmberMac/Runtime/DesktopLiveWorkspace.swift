@@ -163,7 +163,7 @@ import Foundation
                 ) ?? false
             }
             cloudStore.activeCrossDeviceCardStatusUpdater = { [weak self] cardId, status in
-                self?.updateCrossDeviceCardStatus(cardId: cardId, status: status)
+                await self?.persistCrossDeviceCardStatus(cardId: cardId, status: status)
             }
         }
         if let cloudStore = cloudSelf {

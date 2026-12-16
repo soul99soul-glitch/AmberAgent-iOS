@@ -63,16 +63,21 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
         // Never trigger on retrospective mentions or meta questions about companion mode.
         let nonDirectiveMarkers = [
             "帮我查", "查一下", "搜索", "什么是", "介绍一下", "解释一下",
-            "昨天", "上次", "以前", "刚才你陪", "陪我聊得", "陪我聊了", "陪我聊完"
+            "昨天", "上次", "以前", "刚才你陪", "陪我聊得", "陪我聊完",
+            "陪我聊过", "陪聊过", "陪聊了", "谢谢你陪", "陪聊软件", "陪聊服务"
         ]
         if nonDirectiveMarkers.contains(where: { lowered.contains($0) }) {
             return nil
         }
 
+        // A negated mode change ("不要退出陪伴模式") is not a command to exit.
+        if lowered.range(of: #"(?:不想|不要|别|不用|不需要)再?(?:开启|进入|打开|启动|退出|关闭|结束|停止|取消)陪伴"#,
+                         options: .regularExpression) != nil { return nil }
+
         let exitPhrases = [
             "退出陪伴", "关闭陪伴", "结束陪伴", "停止陪伴", "取消陪伴",
-            "不用陪聊", "不用陪我聊", "不用再陪", "别陪聊", "别陪我聊", "不要陪聊",
-            "先别主动聊", "不用主动聊", "不需要陪伴",
+            "不用陪聊", "不用陪我", "不用再陪", "别陪聊", "别陪我", "不要陪聊", "不要陪我",
+            "不要再陪", "别再陪", "先别主动聊", "不用主动聊", "不需要陪伴",
             "exit companion", "stop companion", "turn off companion", "disable companion"
         ]
         if exitPhrases.contains(where: { lowered.contains($0) }) {
@@ -80,8 +85,9 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
         }
 
         let negationGuards = [
-            "不用陪", "别陪", "不要陪", "不需要陪", "不想让你陪",
-            "don't keep me company", "do not keep me company"
+            "陪我聊了", "不用陪", "别陪", "不要陪", "不需要陪", "不想让你陪", "不想陪", "不想你陪", "不想再陪",
+            "不想多听少说", "不想再聊", "不用再聊", "不要再聊",
+            "don't keep me company", "do not keep me company", "don't enable companion", "don't start companion"
         ]
         if negationGuards.contains(where: { lowered.contains($0) }) {
             return nil
@@ -89,10 +95,10 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
 
         let parsedDuration = parseDurationMinutes(from: lowered)
         let explicitStartPhrases = [
-            "开启陪伴", "进入陪伴", "打开陪伴", "启动陪伴", "陪伴模式",
+            "开启陪伴", "进入陪伴", "打开陪伴", "启动陪伴", "想多听少说",
             "陪我聊", "陪聊", "陪我一会", "陪我待一会", "陪我呆一会", "陪我走一会",
             "陪我散步", "陪我半小时", "陪我半个小时", "陪我一小时", "陪我一个小时", "陪我一刻钟",
-            "companion mode", "keep me company", "talk with me for", "chat with me for"
+            "enable companion mode", "start companion mode", "keep me company", "talk with me for", "chat with me for"
         ]
         let hasCompanionVerbWithDuration = parsedDuration != nil && (
             lowered.contains("陪我") || lowered.contains("多聊") || lowered.contains("再聊")
@@ -100,12 +106,14 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
         )
         let isExtensionWhileActive = currentlyActive && (
             (parsedDuration != nil && (lowered.contains("再陪") || lowered.contains("多陪")
-                || lowered.contains("续") || lowered.contains("延长") || lowered.contains("extend")))
+                || lowered.hasPrefix("续") || lowered.contains("续时") || lowered.contains("延长陪伴") || lowered.hasPrefix("延长")
+                || lowered.hasPrefix("extend")))
                 || ["再陪我一会", "再陪我一会儿", "再聊一会", "再聊一会儿", "多陪我一会", "多陪我一会儿", "续一会儿", "延长一下"]
                     .contains(where: { lowered.contains($0) })
         )
 
-        guard explicitStartPhrases.contains(where: { lowered.contains($0) })
+        guard lowered == "陪伴模式" || lowered == "companion mode"
+                || explicitStartPhrases.contains(where: { lowered.contains($0) })
                 || hasCompanionVerbWithDuration
                 || isExtensionWhileActive else {
             return nil
@@ -129,7 +137,7 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
 
         if let hours = firstMatchedInt(in: normalized, pattern: #"(\d+)\s*(?:个)?(?:小时|钟头|hours?|hrs?|h\b)"#),
            hours > 0 {
-            return min(180, hours * 60)
+            return min(3, hours) * 60
         }
         if let cnHours = firstMatchedString(in: normalized, pattern: #"([一二两三四])\s*(?:个)?(?:小时|钟头)"#),
            let hours = parseChineseNumber(cnHours), hours > 0 {
@@ -157,10 +165,9 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
     }
 
     private static func parseBool(_ raw: Any?) -> Bool? {
-        if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
-            return number.boolValue
+        if let number = raw as? NSNumber {
+            return CFGetTypeID(number) == CFBooleanGetTypeID() ? number.boolValue : nil
         }
-        if let value = raw as? Bool { return value }
         if let str = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             if str == "true" { return true }
             if str == "false" { return false }
@@ -171,9 +178,7 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
     private static func parseMinutes(_ raw: Any?) -> Int? {
         if let number = raw as? NSNumber {
             guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
-            let doubleValue = number.doubleValue
-            guard doubleValue.isFinite, doubleValue.rounded() == doubleValue else { return nil }
-            return Int(doubleValue)
+            return Int(exactly: number.doubleValue)
         }
         if let str = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            let value = Int(str) {
@@ -257,11 +262,11 @@ struct VoiceCallPacing {
         if user { checkedInSince = nil }
     }
 
-    mutating func configure(_ request: VoiceCompanionRequest, now: Date, replaceExisting: Bool = false) -> Bool {
+    mutating func configure(_ request: VoiceCompanionRequest, now: Date, extensionBase: Date? = nil) -> Bool {
         let minutes = request.durationMinutes ?? 30
         guard !request.enabled || minutes > 0 else { return false }
         if request.enabled {
-            let base = replaceExisting ? now : max(now, companionEnd ?? now)
+            let base = extensionBase ?? max(now, companionEnd ?? now)
             companionEnd = base.addingTimeInterval(Double(minutes) * 60)
         } else {
             companionEnd = nil

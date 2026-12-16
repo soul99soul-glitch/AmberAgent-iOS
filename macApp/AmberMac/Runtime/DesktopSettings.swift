@@ -230,7 +230,7 @@ final class DesktopSettings {
     private(set) var auxiliaryModelIDs: [String: UUID]
     private(set) var settingsRecoveryMessage: String?
     private(set) var hasSettingsRecoveryCopy: Bool
-    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let credentials: any DesktopCredentialStore
     @ObservationIgnored let voiceSecrets: any DesktopVoiceSecretStore
     @ObservationIgnored let loadCodexTokens: (String) -> IOSCodexAuthTokens?

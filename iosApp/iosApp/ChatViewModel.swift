@@ -85,6 +85,7 @@ final class ChatViewModel {
 
     @ObservationIgnored var deferredGenerationStart: DeferredGenerationStart?
     @ObservationIgnored var wakeTaskStartsInFlight: Set<String> = []
+    @ObservationIgnored var pendingApprovalCardOwners: [String: KotlinUuid] = [:]
     @ObservationIgnored var acceptingHandoffIds = Set<String>()
     @ObservationIgnored var pendingHandoffAutoGreetByConversation: [String: PendingHandoffAutoGreet] = [:]
     @ObservationIgnored var pendingRoundtripReplyIdsByConversation: [String: [String]] = [:]

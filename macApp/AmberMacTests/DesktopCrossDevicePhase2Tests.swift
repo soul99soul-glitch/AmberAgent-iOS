@@ -1478,15 +1478,20 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             )
         ]
 
+        let original = DesktopConversation(title: "原会话", messages: [])
+        let other = DesktopConversation(title: "另一会话", messages: [])
+        let conversations = [original, other]
+        let storage = DesktopMemoryConversationStorage(conversations)
+        let workspace = DesktopWorkspace(settings: settings, storage: storage,
+                                         provider: DesktopKMPProvider(), initialConversations: conversations)
+        workspace.selectedID = original.id
         var attemptedTargets: [String?] = []
-        var insertedCards: [CrossDeviceCard] = []
         store.activeCrossDeviceCardInserter = { card, targetConv in
             attemptedTargets.append(targetConv)
-            if targetConv == foreignConvId {
-                return false
-            }
-            insertedCards.append(card)
-            return true
+            return await workspace.persistCrossDeviceCard(card, conversationIdHex: targetConv)
+        }
+        store.activeCrossDeviceCardStatusUpdater = { cardId, status in
+            await workspace.persistCrossDeviceCardStatus(cardId: cardId, status: status)
         }
 
         let envelope = """
@@ -1514,10 +1519,63 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         """
         await store.handleSSEFrame(DesktopCloudSSEFrame(id: "50", event: "approval.created", data: envelope))
 
-        XCTAssertEqual(attemptedTargets, [foreignConvId, nil])
+        XCTAssertEqual(attemptedTargets, [foreignConvId])
+        let insertedCards = workspace.conversations.first { $0.id == original.id }?.messages.compactMap(\.crossDeviceCard) ?? []
         XCTAssertEqual(insertedCards.count, 1)
         XCTAssertEqual(insertedCards.first?.sourceDeviceName, "OPPO Find X8 Ultra")
         XCTAssertEqual(store.pendingCrossDeviceApprovals.map(\.id), ["android_apr_mac_1"])
+        workspace.selectedID = other.id
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "50", event: "approval.created", data: envelope))
+        let resolved = #"{"type":"approval.status_synced","payload":{"id":"android_apr_mac_1","status":"approved"}}"#
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "51", event: "approval.status_synced", data: resolved))
+        XCTAssertEqual(workspace.conversations.first { $0.id == original.id }?.messages.compactMap { $0.crossDeviceCard?.status }, [.done])
+        XCTAssertTrue(workspace.conversations.first { $0.id == other.id }?.messages.isEmpty == true)
+
+        // Cold-start / evicted-conversation recovery: approval persisted in `original`, then a restarted
+        // workspace has only `other` loaded in memory while `original` lives in `storage`.
+        workspace.selectedID = original.id
+        let coldStartEnvelope = """
+        {
+          "eventSeq": 52,
+          "eventId": "evt_android_apr_cold",
+          "type": "approval.created",
+          "occurredAtMs": \(nowMs + 20),
+          "conversationId": "\(foreignConvId)",
+          "payload": {
+            "id": "android_apr_mac_cold",
+            "kind": "tool_approval",
+            "conversationId": "\(foreignConvId)",
+            "toolCallId": "tc-android-cold",
+            "toolName": "android_virtual_screen_run",
+            "detail": "高风险转账确认",
+            "highRisk": true,
+            "riskLevel": "L3",
+            "requiresLocalApproval": false,
+            "sourceDeviceId": "\(androidId)",
+            "sourcePlatform": "android",
+            "createdAtMs": \(nowMs + 20)
+          }
+        }
+        """
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "52", event: "approval.created", data: coldStartEnvelope))
+        let restartedWorkspace = DesktopWorkspace(
+            settings: settings,
+            storage: storage,
+            provider: DesktopKMPProvider(),
+            initialConversations: [other]
+        )
+        restartedWorkspace.selectedID = other.id
+        store.activeCrossDeviceCardStatusUpdater = { cardId, status in
+            await restartedWorkspace.persistCrossDeviceCardStatus(cardId: cardId, status: status)
+        }
+        let coldResolved = #"{"type":"approval.status_synced","payload":{"id":"android_apr_mac_cold","status":"denied"}}"#
+        await store.handleSSEFrame(DesktopCloudSSEFrame(id: "53", event: "approval.status_synced", data: coldResolved))
+        let reloadedOriginal = try await storage.load(original.id)
+        let coldStatuses = reloadedOriginal?.messages.compactMap(\.crossDeviceCard)
+            .filter { $0.cardId == "approval:android_apr_mac_cold" }.map(\.status)
+        XCTAssertEqual(coldStatuses, [.failed])
+        XCTAssertTrue(restartedWorkspace.conversations.first { $0.id == other.id }?.messages.isEmpty == true)
+        XCTAssertNil(CrossDeviceInboxCardHistory.approvalCardOwner("approval:android_apr_mac_cold", defaults: defaults))
     }
 }
 

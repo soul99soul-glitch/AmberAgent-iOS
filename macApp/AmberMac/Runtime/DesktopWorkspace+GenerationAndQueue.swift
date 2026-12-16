@@ -1661,15 +1661,46 @@ extension DesktopWorkspace {
     }
 
     func persistCrossDeviceCard(_ card: CrossDeviceCard, conversationIdHex: String?) async -> Bool {
-        let targetID = conversationIdHex == nil ? selectedID : conversationIdHex.flatMap(UUID.init(uuidString:))
-        guard let targetID else { return false }
-        if !conversations.contains(where: { $0.id == targetID }) {
-            guard let loaded = try? await storage.load(targetID) else { return false }
-            if !conversations.contains(where: { $0.id == targetID }) { insertLoadedConversation(loaded) }
+        await waitUntilLoaded()
+        let fallback = selectedID
+        let pendingApproval = card.kind == .approval && card.status == .pending
+        var target = conversationIdHex == nil ? fallback : conversationIdHex.flatMap(UUID.init(uuidString:))
+        if let id = target, !conversations.contains(where: { $0.id == id }) {
+            do {
+                if let loaded = try await storage.load(id) {
+                    if !conversations.contains(where: { $0.id == id }) { insertLoadedConversation(loaded) }
+                } else {
+                    target = nil
+                }
+            } catch { return false }
         }
+        // Only a missing foreign approval target may fall back. A failed write must stay with its owner.
+        if pendingApproval {
+            do {
+                if let existing = try await loadApprovalCardOwner(card.cardId) {
+                    await persistence?.value
+                    return !unsavedConversationIDs.contains(existing)
+                }
+            } catch { return false }
+            target = target ?? fallback
+        }
+        guard let targetID = target else { return false }
         guard appendOrUpdateCrossDeviceCard(card, conversationIdHex: targetID.uuidString) else { return false }
         await persistence?.value
-        return !unsavedConversationIDs.contains(targetID)
+        let saved = !unsavedConversationIDs.contains(targetID)
+        if saved, card.kind == .approval {
+            if card.status == .pending {
+                CrossDeviceInboxCardHistory.recordApprovalCardOwner(
+                    card.cardId,
+                    conversationId: targetID.uuidString.lowercased(),
+                    expiresAt: card.payload.expiresAt,
+                    defaults: settings.defaults
+                )
+            } else {
+                CrossDeviceInboxCardHistory.removeApprovalCardOwner(card.cardId, defaults: settings.defaults)
+            }
+        }
+        return saved
     }
 
     /// F-lite: Persists or updates a `crossDeviceCard(kind="screen")` carrying video payload (`videoRef`, `durationMs`, `posterRef`).
@@ -2001,9 +2032,60 @@ extension DesktopWorkspace {
         store.schedulePassiveSessionCheckpoint(request, debounceSeconds: debounceSeconds)
     }
 
+    private func approvalCardOwner(_ cardId: String) -> UUID? {
+        conversations.first { conversation in
+            conversation.messages.contains { $0.crossDeviceCard?.cardId == cardId }
+        }?.id
+    }
+
+    private func loadApprovalCardOwner(_ cardId: String) async throws -> UUID? {
+        if let loadedOwner = approvalCardOwner(cardId) { return loadedOwner }
+        guard let persistedHex = CrossDeviceInboxCardHistory.approvalCardOwner(cardId, defaults: settings.defaults),
+              let persistedID = UUID(uuidString: persistedHex) else {
+            return nil
+        }
+        if !conversations.contains(where: { $0.id == persistedID }) {
+            guard let loaded = try await storage.load(persistedID) else {
+                CrossDeviceInboxCardHistory.removeApprovalCardOwner(cardId, defaults: settings.defaults)
+                return nil
+            }
+            if !conversations.contains(where: { $0.id == persistedID }) {
+                insertLoadedConversation(loaded)
+            }
+        }
+        if let actual = approvalCardOwner(cardId) { return actual }
+        CrossDeviceInboxCardHistory.removeApprovalCardOwner(cardId, defaults: settings.defaults)
+        return nil
+    }
+
+    func persistCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status, conversationID: UUID? = nil) async {
+        await waitUntilLoaded()
+        guard !isStorageReadOnlyLegacyFallback else { return }
+        let isApproval = cardId.hasPrefix("approval:")
+        let owner: UUID?
+        if let conversationID {
+            owner = conversationID
+        } else if isApproval {
+            owner = try? await loadApprovalCardOwner(cardId)
+        } else {
+            owner = selectedID
+        }
+        guard let owner else { return }
+        if !conversations.contains(where: { $0.id == owner }) {
+            guard let loaded = try? await storage.load(owner) else { return }
+            if !conversations.contains(where: { $0.id == owner }) { insertLoadedConversation(loaded) }
+        }
+        updateCrossDeviceCardStatus(cardId: cardId, status: status, conversationID: owner)
+        await persistence?.value
+        if isApproval, status != .pending, !unsavedConversationIDs.contains(owner) {
+            CrossDeviceInboxCardHistory.removeApprovalCardOwner(cardId, defaults: settings.defaults)
+        }
+    }
+
     func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status, conversationID: UUID? = nil) {
         guard !isStorageReadOnlyLegacyFallback else { return }
-        guard let selectedID = conversationID ?? selectedID,
+        let owner = conversationID ?? (cardId.hasPrefix("approval:") ? approvalCardOwner(cardId) : selectedID)
+        guard let selectedID = owner,
               let index = conversations.firstIndex(where: { $0.id == selectedID }),
               let msgIndex = conversations[index].messages.lastIndex(where: { $0.crossDeviceCard?.cardId == cardId }),
               var card = conversations[index].messages[msgIndex].crossDeviceCard else {

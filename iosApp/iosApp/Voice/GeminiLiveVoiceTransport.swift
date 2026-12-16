@@ -1277,6 +1277,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
 
             case .inputTranscription(let text, let finished):
                 guard socket === webSocket else { continue }
+                guard !currentUserTranscript.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
                 currentUserTranscript += text
                 callbacks?.onUserTranscriptDelta?(nil, text)
                 if !isAssistantSpeaking {
@@ -1366,15 +1367,9 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
     }
 
     private func finalizePendingUserTranscriptIfNeeded() {
-        let raw = currentUserTranscript
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = currentUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         currentUserTranscript = ""
-        guard !trimmed.isEmpty else {
-            if !raw.isEmpty, !isAssistantSpeaking {
-                callbacks?.onRealtimePhaseChanged?(hasActiveDelegation ? .acting : .listening)
-            }
-            return
-        }
+        guard !trimmed.isEmpty else { return }
         callbacks?.onUserTurnCompleted?(nil, trimmed)
     }
 

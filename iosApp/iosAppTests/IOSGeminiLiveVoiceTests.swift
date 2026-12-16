@@ -268,6 +268,8 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         let reply = try XCTUnwrap(socket.responses.first?["response"] as? [String: Any])
         let result = try XCTUnwrap(reply["result"] as? String)
         XCTAssertTrue(result.contains("45 分钟"))
+        socket.emitJSON(["serverContent": ["inputTranscription": ["text": "   "]]])
+        XCTAssertEqual(session.phase, .listening)
         XCTAssertTrue(result.contains("距上次互动"))
         XCTAssertTrue(executor.executedPrompts.isEmpty)
         session.pollProactiveVoice(now: Date().addingTimeInterval(21))

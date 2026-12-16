@@ -709,7 +709,7 @@ struct DesktopWorkspaceView: View {
             ) ?? false
         }
         store.activeCrossDeviceCardStatusUpdater = { [weak workspace] cardId, status in
-            workspace?.updateCrossDeviceCardStatus(cardId: cardId, status: status)
+            await workspace?.persistCrossDeviceCardStatus(cardId: cardId, status: status)
         }
         store.activeConversationFullHandoffProvider = { [weak workspace, weak store] targetDeviceId, pendingTask, sourceId, kind in
             guard let workspace, let store, let client = store.activeCloudClient else { return nil }
@@ -850,7 +850,7 @@ struct DesktopWorkspaceView: View {
             if let item = store.pendingCrossDeviceApprovals.first(where: { $0.id == requestId }) {
                 let resolved = await store.resolveCrossDeviceApproval(item: item, decision: decision)
                 if resolved {
-                    workspace?.updateCrossDeviceCardStatus(cardId: card.cardId,
+                    await workspace?.persistCrossDeviceCardStatus(cardId: card.cardId,
                         status: decision == "approve" ? .done : .failed, conversationID: owner)
                 }
             }

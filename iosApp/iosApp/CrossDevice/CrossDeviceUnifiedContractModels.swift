@@ -619,6 +619,53 @@ enum CrossDeviceInboxCardHistory {
         history["file:in:\(relayId)"] = expiresAt
         save(history, defaults: defaults, deviceId: deviceId)
     }
+
+    private static let approvalCardOwnersKey = "crossDevice.approvalCardOwners"
+    private static let maxStoredApprovalOwners = 64
+    private static let approvalOwnerMinTTLMs: Int64 = 24 * 60 * 60 * 1_000
+
+    static func approvalCardOwner(
+        _ cardId: String,
+        defaults: UserDefaults = .standard,
+        now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) -> String? {
+        guard let map = defaults.dictionary(forKey: approvalCardOwnersKey) as? [String: [String: Any]],
+              let entry = map[cardId],
+              let conversationId = entry["conversationId"] as? String,
+              let expiresAt = (entry["expiresAt"] as? NSNumber)?.int64Value,
+              expiresAt > now else {
+            return nil
+        }
+        return conversationId
+    }
+
+    static func recordApprovalCardOwner(
+        _ cardId: String,
+        conversationId: String,
+        expiresAt: Int64? = nil,
+        defaults: UserDefaults = .standard,
+        now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)
+    ) {
+        var map = defaults.dictionary(forKey: approvalCardOwnersKey) as? [String: [String: Any]] ?? [:]
+        map = map.filter { (($0.value["expiresAt"] as? NSNumber)?.int64Value ?? 0) > now }
+        let deadline = max(expiresAt ?? 0, now + approvalOwnerMinTTLMs)
+        map[cardId] = ["conversationId": conversationId, "expiresAt": deadline]
+        if map.count > maxStoredApprovalOwners {
+            let oldest = map.sorted {
+                (($0.value["expiresAt"] as? NSNumber)?.int64Value ?? 0) < (($1.value["expiresAt"] as? NSNumber)?.int64Value ?? 0)
+            }
+            for (key, _) in oldest.prefix(map.count - maxStoredApprovalOwners) {
+                map.removeValue(forKey: key)
+            }
+        }
+        defaults.set(map, forKey: approvalCardOwnersKey)
+    }
+
+    static func removeApprovalCardOwner(_ cardId: String, defaults: UserDefaults = .standard) {
+        guard var map = defaults.dictionary(forKey: approvalCardOwnersKey) as? [String: [String: Any]],
+              map.removeValue(forKey: cardId) != nil else { return }
+        defaults.set(map, forKey: approvalCardOwnersKey)
+    }
 }
 
 enum CrossDeviceRoundtripAttachment {

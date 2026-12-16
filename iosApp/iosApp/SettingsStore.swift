@@ -144,7 +144,7 @@ final class SettingsStore {
 
     private static let storageKey = "app.amber.ios.settings"
     private static let apiKeyKeychainAccount = "app.amber.ios.apiKey"
-    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let storageKey: String
     @ObservationIgnored private let apiKeyStore: any SettingsAPIKeyStore
     @ObservationIgnored private var apiKeyWritePending = false

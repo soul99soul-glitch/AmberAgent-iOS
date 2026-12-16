@@ -408,16 +408,26 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertTrue(defaultStart.enabled)
         XCTAssertNil(defaultStart.durationMinutes)
 
+        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪聊 20 分钟", currentlyActive: false)?.durationMinutes, 20)
+        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪我一会儿", currentlyActive: false)?.enabled, true)
+        XCTAssertNil(VoiceCompanionRequest.decode(#"{"enabled":1}"#))
+        XCTAssertNil(VoiceCompanionRequest.decode(#"{"enabled":true,"durationMinutes":1e30}"#))
+
         // Extension and exit when active.
         let ext = try XCTUnwrap(VoiceCompanionRequest.inferFromUserUtterance("再陪我 15 分钟", currentlyActive: true))
         XCTAssertTrue(ext.enabled)
         XCTAssertEqual(ext.durationMinutes, 15)
         let exitReq = try XCTUnwrap(VoiceCompanionRequest.inferFromUserUtterance("退出陪伴模式", currentlyActive: true))
         XCTAssertFalse(exitReq.enabled)
+        XCTAssertNil(VoiceCompanionRequest.inferFromUserUtterance("不要退出陪伴模式", currentlyActive: true))
+        XCTAssertNil(VoiceCompanionRequest.inferFromUserUtterance("会议持续 20 分钟", currentlyActive: true))
+        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("别再陪我聊了", currentlyActive: true)?.enabled, false)
 
         // Negations, past-tense mentions, and unrelated durations must NOT trigger.
         for nonTrigger in [
-            "不用陪我聊",
+            "不用陪我聊", "我不想陪聊", "不想开启陪伴模式", "不要进入陪伴模式",
+            "你能介绍陪伴模式吗", "陪伴模式是什么", "陪聊软件怎么样", "他陪我聊过天",
+            "谢谢你陪我一会儿", "陪聊了二十分钟", "陪伴模式已经结束了",
             "昨天陪我聊了20分钟",
             "帮我查一下陪聊软件",
             "提醒我20分钟后喝水",
@@ -469,7 +479,8 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
 
         let auxProvider = ScriptedCompanionAuxProvider(responses: [
             "<think>翻一下用户的爱好和记忆</think>外面风大吧，想起你喜欢冬夜散步配爵士乐，今天戴耳机了吗？",
-            "对了，上次你还提到想找部轻松的老电影周末看，有想好挑哪一部没？"
+            "对了，上次你还提到想找部轻松的老电影周末看，有想好挑哪一部没？",
+            "<think>等一下</think>SILENT", "<think>省略</think>memory_recall"
         ])
         let vm = ChatViewModel(
             settingsStore: SettingsStore(userDefaults: settings.defaults),
@@ -548,11 +559,21 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
                 && session.phase == .listening
         }
 
+        let spokenBeforeSilence = ttsRecorder.spokenTexts
+        for count in 3...4 {
+            let tick = t0.addingTimeInterval(Double(count * 11))
+            session.pollProactiveVoice(now: tick)
+            session.pollProactiveVoice(now: tick)
+            try await waitUntil { auxProvider.prompts.count == count }
+            try await Task.sleep(for: .milliseconds(30))
+            XCTAssertEqual(ttsRecorder.spokenTexts, spokenBeforeSilence)
+        }
+
         // 5. After 20 minutes expire: speaks farewell via TTS and ends call, stopping further proactive generation.
         session.pollProactiveVoice(now: endAfterStart.addingTimeInterval(5))
         try await waitUntil { !session.isActive && ttsRecorder.spokenTexts.contains { $0.contains("说好的时间到了") } }
         XCTAssertFalse(session.isCompanionModeActive)
-        XCTAssertEqual(auxProvider.prompts.count, 2)
+        XCTAssertEqual(auxProvider.prompts.count, 4)
     }
 
     func testRealtimeCompanionDeduplicatesToolCallAndIgnoresOutdoorAmbientNoise() async throws {
@@ -586,11 +607,32 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         // Low-level outdoor ambient wind (0.06) and whitespace-only transcript deltas must NOT block proactive companion speech.
         transport.emitAudioLevels(input: 0.06, output: 0)
         transport.emitUserDelta("   ")
+        transport.emitUserTurn("   ")
         XCTAssertEqual(session.phase, .listening)
 
         session.pollProactiveVoice(now: Date().addingTimeInterval(11))
         try await waitUntil { transport.injectedContexts.count == 1 }
         XCTAssertTrue(transport.injectedContexts[0].text.contains("陪伴还剩约"))
+
+        // The tool confirms the increment, not a new deadline measured from now.
+        transport.emitAssistantTurn("好。")
+        transport.emitUserTurn("再陪我 15 分钟")
+        _ = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 15))
+        XCTAssertEqual(try XCTUnwrap(session.companionEndDate).timeIntervalSince(endAfterDedup), 900, accuracy: 1)
+
+        // A realtime function call can also arrive before the final transcript.
+        transport.emitAssistantTurn("再聊十五分钟。")
+        transport.emitUserDelta("再陪我 5 分钟")
+        _ = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 5))
+        transport.emitUserTurn("再陪我 5 分钟")
+        XCTAssertEqual(try XCTUnwrap(session.companionEndDate).timeIntervalSince(endAfterDedup), 1200, accuracy: 1)
+
+        // Or right after speech onset before any transcript delta arrives.
+        transport.emitAssistantTurn("再多陪五分钟。")
+        transport.emitAudioLevels(input: 0.2, output: 0)
+        _ = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 5))
+        transport.emitUserTurn("再陪我 5 分钟")
+        XCTAssertEqual(try XCTUnwrap(session.companionEndDate).timeIntervalSince(endAfterDedup), 1500, accuracy: 1)
 
         // Explicit exit stops companion mode without hanging up the call.
         transport.emitAssistantTurn("外面风大记得拉好衣领。")

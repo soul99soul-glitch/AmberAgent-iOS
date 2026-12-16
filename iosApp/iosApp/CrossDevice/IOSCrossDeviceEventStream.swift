@@ -483,6 +483,7 @@ extension MacGatewayStore {
             let now = Int64(Date().timeIntervalSince1970 * 1_000)
             guard var item = try? decoder.decode(IOSPendingApprovalItem.self, from: envelope.payloadData),
                   (item.expiresAtMs ?? .max) > now else { return }
+            approvalRefreshGeneration += 1
             item.endpointRole = endpointRole
             item.pairingDeviceId = connection.deviceId
             item.conversationId = item.conversationId ?? envelope.conversationId
@@ -497,11 +498,8 @@ extension MacGatewayStore {
                 var history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
                 if history[cardId] == nil {
                     let card = makeApprovalCard(for: item, cardId: cardId)
-                    var inserted = await inserter(card, item.conversationId)
-                    if !inserted, item.conversationId != nil, self.client === streamClient, !Task.isCancelled {
-                        inserted = await inserter(card, nil)
-                    }
-                    if inserted {
+                    if await inserter(card, item.conversationId), self.client === streamClient, !Task.isCancelled {
+                        history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
                         history[cardId] = item.expiresAtMs ?? (envelope.occurredAtMs + 900_000)
                         CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
                     }

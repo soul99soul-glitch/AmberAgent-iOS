@@ -949,6 +949,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         bridgeWithCrossDevice.exposeToolNames(names: ["send_to_device", "device_list", "search_web"])
         var capturedToolNames: Set<String> = []
         var capturedSystemText = ""
+        var capturedDynamicContext = ""
         let rtContext = ChatRoundtripReplyContext(
             roundtripId: "rt_e2e_001", sourceDeviceName: "小米 15",
             continuity: PendingCrossDeviceContinuityContext(
@@ -970,6 +971,9 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
             isCurrentRun: { true },
             onPreparedUpload: { _, effectiveParams, uploadMessages in
                 capturedToolNames = Set(effectiveParams.tools.map(\.name))
+                capturedDynamicContext = uploadMessages.last { $0.role == .user }?.parts
+                    .filter(ChatRuntimeContextBuilder.isDynamicEnvelopePart)
+                    .compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n") ?? ""
                 capturedSystemText = uploadMessages.filter { $0.role == .system }.map { $0.toText() }.joined(separator: "\n")
             }
         )
@@ -978,7 +982,8 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertTrue(capturedToolNames.contains("search_web"), "B-side roundtrip must retain normal local tools")
         XCTAssertTrue(capturedSystemText.contains("[internal:cross_device_roundtrip]"))
         XCTAssertTrue(capturedSystemText.contains("小米 15"))
-        XCTAssertTrue(capturedSystemText.contains("随本次来信附带的背景"))
+        let continuityText = IOSPromptRendererSettings.currentVersion() == .v2 ? capturedDynamicContext : capturedSystemText
+        XCTAssertTrue(continuityText.contains("随本次来信附带的背景"))
 
         // 3. Terminal callback extracts final assistant prose and dispatches return_result once.
         let returnedPayloads = Mutex<[(IOSPendingRoundtripReply, IOSPendingRoundtripReply.State)]>([])
@@ -1565,7 +1570,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         let convStore = IOSConversationStore(baseDirectory: convDir)
         await convStore.bootstrap()
 
-        let viewModel = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
         viewModel.conversationStore = convStore
         viewModel.reloadFromStore()
         XCTAssertNotNil(viewModel.currentConversationId)
@@ -1671,5 +1676,52 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertTrue(polled, "外源 conversationId 审批在 inbox 轮询中回落当前对话后必须推进游标")
         let inboxCard = viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).first { $0.cardId == "approval:android_apr_inbox_2" }
         XCTAssertEqual(inboxCard?.sourceDeviceName, "OPPO Find X8 Ultra")
+
+        let original = try XCTUnwrap(viewModel.currentConversationId)
+        let switched = await viewModel.startNewConversation(reuseEmpty: false)
+        XCTAssertTrue(switched)
+        viewModel.reloadFromStore()
+        XCTAssertNotEqual(original, viewModel.currentConversationId)
+        await viewModel.updateCrossDeviceCardStatus(cardId: "approval:android_apr_inbox_2", status: .done,
+                                                   targetConversationIdHex: foreignAndroidConvId)
+        let saved = try await convStore.loadConversationForOrchestration(original)
+        let cards = saved?.currentMessages.compactMap(ChatCrossDeviceCardMetadata.card(for:))
+        XCTAssertEqual(cards?.filter { $0.cardId == "approval:android_apr_inbox_2" }.map(\.status), [.done])
+        XCTAssertTrue(viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).isEmpty)
+
+        let opaqueID = "android-session-42"
+        var opaqueCard = try XCTUnwrap(inboxCard)
+        opaqueCard.cardId = "approval:android_apr_opaque"
+        let inserted = await viewModel.appendOrUpdateCrossDeviceCard(opaqueCard, targetConversationIdHex: opaqueID)
+        XCTAssertTrue(inserted)
+        await viewModel.updateCrossDeviceCardStatus(cardId: opaqueCard.cardId, status: .failed,
+                                                   targetConversationIdHex: opaqueID)
+        XCTAssertEqual(viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).last?.status, .failed)
+
+        // 4. Cold-start recovery: after recreating ChatViewModel on another conversation,
+        // a foreign approval.status_synced still resolves the persisted owner conversation on disk.
+        let coldStartCardOwner = try XCTUnwrap(viewModel.currentConversationId)
+        var coldStartCard = try XCTUnwrap(inboxCard)
+        coldStartCard.cardId = "approval:android_apr_cold_start"
+        coldStartCard.status = .pending
+        let coldInserted = await viewModel.appendOrUpdateCrossDeviceCard(coldStartCard, targetConversationIdHex: foreignAndroidConvId)
+        XCTAssertTrue(coldInserted)
+        let restartedViewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        restartedViewModel.conversationStore = convStore
+        restartedViewModel.reloadFromStore()
+        let restartedSwitched = await restartedViewModel.startNewConversation(reuseEmpty: false)
+        XCTAssertTrue(restartedSwitched)
+        restartedViewModel.reloadFromStore()
+        XCTAssertNotEqual(coldStartCardOwner, restartedViewModel.currentConversationId)
+        XCTAssertTrue(restartedViewModel.pendingApprovalCardOwners.isEmpty)
+        await restartedViewModel.updateCrossDeviceCardStatus(
+            cardId: coldStartCard.cardId,
+            status: .done,
+            targetConversationIdHex: foreignAndroidConvId
+        )
+        let savedColdStart = try await convStore.loadConversationForOrchestration(coldStartCardOwner)
+        let coldStartCards = savedColdStart?.currentMessages.compactMap(ChatCrossDeviceCardMetadata.card(for:))
+        XCTAssertEqual(coldStartCards?.filter { $0.cardId == coldStartCard.cardId }.map(\.status), [.done])
+        XCTAssertNil(CrossDeviceInboxCardHistory.approvalCardOwner(coldStartCard.cardId, defaults: defaults))
     }
 }

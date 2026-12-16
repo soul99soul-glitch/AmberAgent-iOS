@@ -171,48 +171,35 @@ extension DesktopCloudSelfStore {
 
         switch eventType {
         case "approval.created":
-            guard let item = try? decoder.decode(DesktopPendingApprovalItem.self, from: payloadData) else { return }
+            let now = Int64(Date().timeIntervalSince1970 * 1_000)
+            guard var item = try? decoder.decode(DesktopPendingApprovalItem.self, from: payloadData),
+                  (item.expiresAtMs ?? .max) > now else { return }
             approvalRefreshGeneration += 1
+            item.conversationId = item.conversationId ?? conversationId
             pendingCrossDeviceApprovals = CrossDeviceInboxDeduplicator.mergeByID(
                 incoming: [item],
                 existing: pendingCrossDeviceApprovals,
+                isRetained: { ($0.expiresAtMs ?? .max) > now },
                 orderBy: { $0.createdAtMs > $1.createdAtMs }
             )
             if !item.isAskUser {
-                let resolvedDeviceName = item.sourceDeviceId.flatMap { id in
-                    pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let card = makeApprovalCard(item)
+                let deviceId = connection?.deviceId
+                if let deviceId, CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: deviceId, now: now)[card.cardId] != nil {
+                    return
                 }
-                let card = CrossDeviceCard(
-                    kind: .approval,
-                    cardId: "approval:\(item.id)",
-                    sourceDeviceId: item.sourceDeviceId ?? "",
-                    sourceDeviceName: (resolvedDeviceName?.isEmpty == false ? resolvedDeviceName! : nil)
-                        ?? item.sourcePlatform.map(CrossDeviceCapabilityDisplay.platformName)
-                        ?? "其他设备",
-                    title: "待你确认",
-                    status: .pending,
-                    createdAt: item.createdAtMs,
-                    payload: CrossDeviceCardPayload(
-                        requestId: item.id,
-                        actionSummary: DesktopToolHumanDetailFormatter.sanitizeApprovalText(
-                            item.question ?? item.detail,
-                            fallbackTitle: DesktopToolHumanDetailFormatter.humanTitle(for: item.toolName, arguments: "{}")
-                        ),
-                        riskLevel: item.riskLevel,
-                        expiresAt: item.expiresAtMs,
-                        requiresLocalApproval: item.requiresLocalApproval
-                    )
-                )
-                let inserted = await activeCrossDeviceCardInserter?(card, conversationId) ?? false
-                if !inserted, conversationId != nil {
-                    _ = await activeCrossDeviceCardInserter?(card, nil)
+                if await activeCrossDeviceCardInserter?(card, item.conversationId) == true,
+                   let deviceId, connection?.deviceId == deviceId {
+                    var history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: deviceId, now: now)
+                    history[card.cardId] = item.expiresAtMs ?? (now + 900_000)
+                    CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: deviceId)
                 }
             }
             if NSApp?.isActive != true {
                 _ = await notifications?.notifyCrossDeviceApproval(
                     approvalId: item.id,
                     highRisk: item.isHighRiskOrL3 || item.requiresLocalApproval,
-                    conversationId: conversationId
+                    conversationId: item.conversationId
                 )
             }
 

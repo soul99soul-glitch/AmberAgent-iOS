@@ -1985,11 +1985,8 @@ extension MacGatewayStore {
                     let cardId = "approval:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
                     let card = makeApprovalCard(for: item, cardId: cardId)
-                    var inserted = await inserter(card, item.conversationId)
-                    if !inserted, item.conversationId != nil, self.client === client, !Task.isCancelled {
-                        inserted = await inserter(card, nil)
-                    }
-                    if inserted {
+                    guard approvalRefreshGeneration == approvalGeneration, (item.expiresAtMs ?? .max) > response.now else { continue }
+                    if await inserter(card, item.conversationId) {
                         guard self.client === client, !Task.isCancelled else { return false }
                         cardHistory[cardId] = item.expiresAtMs ?? (response.now + 900_000)
                     } else {

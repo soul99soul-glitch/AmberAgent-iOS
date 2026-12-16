@@ -433,14 +433,39 @@ extension ChatViewModel {
         _ card: CrossDeviceCard,
         targetConversationIdHex: String? = nil
     ) async -> Bool {
+        let pendingApproval = card.kind == .approval && card.status == .pending
+        let original = currentRun.state
         let normalizedTarget = targetConversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let currentHex = currentRun.state.conversationId?.toHexDashString().lowercased()
-
-        let targetUUID = normalizedTarget.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) }
-        let liveOwner = normalizedTarget == nil || normalizedTarget == currentHex
+        var targetUUID = normalizedTarget.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) }
+        if pendingApproval {
+            var existingOwner = pendingApprovalCardOwners[card.cardId]
+            if existingOwner == nil,
+               let persisted = CrossDeviceInboxCardHistory.approvalCardOwner(card.cardId, defaults: settingsStore.defaults),
+               let persistedUUID = KotlinUuid.companion.parseOrNull(uuidString: persisted) {
+                if persistedUUID == original.conversationId || runRegistry.run(for: persistedUUID) != nil {
+                    existingOwner = persistedUUID
+                } else {
+                    guard let exists = try? await conversationStore?.conversationExistsOrThrow(id: persistedUUID) else { return false }
+                    if exists {
+                        existingOwner = persistedUUID
+                    } else {
+                        CrossDeviceInboxCardHistory.removeApprovalCardOwner(card.cardId, defaults: settingsStore.defaults)
+                    }
+                }
+            }
+            // A foreign conversation can be absent locally. Never redirect a failed load or write.
+            if existingOwner == nil, let target = targetUUID, target != original.conversationId, runRegistry.run(for: target) == nil {
+                guard let exists = try? await conversationStore?.conversationExistsOrThrow(id: target) else { return false }
+                if !exists { targetUUID = nil }
+            }
+            guard !Task.isCancelled, let owner = existingOwner ?? targetUUID ?? original.conversationId else { return false }
+            pendingApprovalCardOwners[card.cardId] = owner
+            targetUUID = owner
+        }
+        let liveOwner = (!pendingApproval && normalizedTarget == nil) || (targetUUID != nil && targetUUID == currentConversationId)
             ? currentRun.state : targetUUID.flatMap { runRegistry.run(for: $0)?.state }
         if let owner = liveOwner {
-            guard owner.conversationId != nil else { return false }
+            guard let ownerId = owner.conversationId else { return false }
             if let existingIndex = Self.crossDeviceMessageIndex(in: owner.messages, key: card.cardId, isCard: true) {
                 if card.status == .running, ChatCrossDeviceCardMetadata.card(for: owner.messages[existingIndex])?.status != .running {
                     return true
@@ -450,10 +475,23 @@ extension ChatViewModel {
             } else {
                 owner.messages.append(ChatCrossDeviceCardMetadata.makeMessage(for: card))
             }
-            if isCurrentConversation(owner.conversationId) {
+            if isCurrentConversation(ownerId) {
                 bumpMessageRevision(reason: .assistantStreamClosed)
             }
-            return await persistMessages(state: owner)
+            let saved = await persistMessages(state: owner)
+            if saved, card.kind == .approval {
+                if card.status == .pending {
+                    CrossDeviceInboxCardHistory.recordApprovalCardOwner(
+                        card.cardId,
+                        conversationId: ownerId.toHexDashString(),
+                        expiresAt: card.payload.expiresAt,
+                        defaults: settingsStore.defaults
+                    )
+                } else {
+                    CrossDeviceInboxCardHistory.removeApprovalCardOwner(card.cardId, defaults: settingsStore.defaults)
+                }
+            }
+            return saved
         }
 
         guard let store = conversationStore,
@@ -472,7 +510,20 @@ extension ChatViewModel {
         } else {
             updatedMessages.append(ChatCrossDeviceCardMetadata.makeMessage(for: card))
         }
-        return await store.save(messages: updatedMessages, to: targetUUID, ifUnchangedSince: baseline)
+        let saved = await store.save(messages: updatedMessages, to: targetUUID, ifUnchangedSince: baseline)
+        if saved, card.kind == .approval {
+            if card.status == .pending {
+                CrossDeviceInboxCardHistory.recordApprovalCardOwner(
+                    card.cardId,
+                    conversationId: targetUUID.toHexDashString(),
+                    expiresAt: card.payload.expiresAt,
+                    defaults: settingsStore.defaults
+                )
+            } else {
+                CrossDeviceInboxCardHistory.removeApprovalCardOwner(card.cardId, defaults: settingsStore.defaults)
+            }
+        }
+        return saved
     }
 
     /// Inserts or updates a persisted ordinary assistant message with cross-device source attribution
@@ -552,31 +603,44 @@ extension ChatViewModel {
 
     /// Updates an existing `crossDeviceCard` status in place (e.g. approval resolved or handoff continued).
     func updateCrossDeviceCardStatus(cardId: String, status: CrossDeviceCard.Status, targetConversationIdHex: String? = nil) async {
-        let target = targetConversationIdHex.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) }
-        var effectiveTargetHex = targetConversationIdHex
+        let isApproval = cardId.hasPrefix("approval:")
+        // A previously persisted approval can live in the current conversation or another saved conversation after restart.
+        let visibleApproval = isApproval &&
+            Self.crossDeviceMessageIndex(in: currentRun.state.messages, key: cardId, isCard: true) != nil
+        let persistedApprovalOwner = isApproval
+            ? CrossDeviceInboxCardHistory.approvalCardOwner(cardId, defaults: settingsStore.defaults)
+                .flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) }
+            : nil
+        let target = pendingApprovalCardOwners[cardId]
+            ?? (visibleApproval ? currentConversationId : persistedApprovalOwner ?? targetConversationIdHex.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) })
+            ?? currentConversationId
+        guard let target else { return }
         let messages: [UIMessage]
-        if target == nil || target == currentConversationId {
+        if target == currentConversationId {
             messages = currentRun.state.messages
-        } else if let target, let owner = runRegistry.run(for: target)?.state {
+        } else if let owner = runRegistry.run(for: target)?.state {
             messages = owner.messages
-        } else if let target, let saved = try? await conversationStore?.loadConversationForOrchestration(target) {
+        } else if let saved = try? await conversationStore?.loadConversationForOrchestration(target) {
             messages = saved.currentMessages
         } else {
-            // Foreign conversation ID (e.g. an approval originated on Android/Mac whose card was
-            // projected into the active local conversation): fall back to the current conversation.
-            effectiveTargetHex = nil
-            messages = currentRun.state.messages
+            return
         }
-        var foundCard = messages.reversed().lazy.compactMap(ChatCrossDeviceCardMetadata.card(for:))
-            .first(where: { $0.cardId == cardId })
-        if foundCard == nil, effectiveTargetHex != nil {
-            effectiveTargetHex = nil
-            foundCard = currentRun.state.messages.reversed().lazy.compactMap(ChatCrossDeviceCardMetadata.card(for:))
-                .first(where: { $0.cardId == cardId })
+        guard var card = messages.reversed().lazy.compactMap(ChatCrossDeviceCardMetadata.card(for:))
+            .first(where: { $0.cardId == cardId }) else { return }
+        if card.status == status {
+            if isApproval && status != .pending {
+                pendingApprovalCardOwners.removeValue(forKey: cardId)
+                CrossDeviceInboxCardHistory.removeApprovalCardOwner(cardId, defaults: settingsStore.defaults)
+            }
+            return
         }
-        guard var card = foundCard, card.status != status else { return }
         card.status = status
-        _ = await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: effectiveTargetHex)
+        if await appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: target.toHexDashString()) {
+            pendingApprovalCardOwners.removeValue(forKey: cardId)
+            if isApproval && status != .pending {
+                CrossDeviceInboxCardHistory.removeApprovalCardOwner(cardId, defaults: settingsStore.defaults)
+            }
+        }
     }
 
     /// Unified single entry: continues an explicit handoff directly inside the current conversation stream.
