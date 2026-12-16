@@ -214,7 +214,9 @@ final class ChatRunKernelAdapter {
         // Host 可能在 run() 进入前已取消(preamble 期间):不发任何回调,
         // 直接以初始消息返回(Host 的终态序列走 cancel 分支)。
         if isStoppedByHost { return request.initialMessages }
-        let voiceCallEpoch = VoiceCallSession.appSession.toolEpoch(for: request.conversationId?.toHexDashString())
+        let voiceCallEpoch = VoiceCallSession.appSession.toolEpoch(
+            for: request.conversationId?.toHexDashString(), runStartedAt: request.startedAt
+        )
         sshArgumentsRunId = request.runId
         defer {
             runtime.dynamicToolLifecycle.sshArguments.discard(runId: request.runId)

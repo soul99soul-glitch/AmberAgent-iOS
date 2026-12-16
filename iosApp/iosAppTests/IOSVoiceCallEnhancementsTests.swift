@@ -629,6 +629,116 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertTrue(auxProvider.maxTokensHistory.allSatisfy { $0 == nil })
     }
 
+    func testBackgroundCompanionToolsSurviveCatalogRefreshWithoutAddingHiddenTools() {
+        let names = [VoiceCallTool.name, VoiceCompanionRequest.name, VoiceCompanionRequest.statusToolName]
+        let restored = IOSChatBackgroundGenerationCoordinator.rehydratedVisibleTools(
+            names: names, legacyTools: [], additionalDeclarations: []
+        )
+        XCTAssertEqual(restored.map(\.name), names)
+        let bridge = IOSChatBackgroundGenerationCoordinator.makeBackgroundToolExposureBridge(
+            fullToolNames: names, handoffVisibleTools: restored
+        )
+        XCTAssertEqual(Set(bridge.visibleTools().map(\.name)).subtracting(["tool_search"]), Set(names))
+        let limited = IOSChatBackgroundGenerationCoordinator.makeBackgroundToolExposureBridge(
+            fullToolNames: [VoiceCompanionRequest.statusToolName], handoffVisibleTools: restored
+        )
+        XCTAssertEqual(limited.fullToolDeclarations().map(\.name).filter { $0 != "tool_search" }, [VoiceCompanionRequest.statusToolName])
+    }
+
+    func testCompanionSpeechReachesStoryEndingAndStaysBoundToOriginalCall() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        let settings = makeIsolatedSettingsStore()
+        var prefs = settings.voiceSettings
+        prefs.callEngineMode = .cascaded
+        settings.voiceSettings = prefs
+        let configured = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Test", apiKey: "test", baseUrl: "https://example.test/v1", modelName: "Test", modelId: "test"
+        ))
+        settings.setCurrentChatModelId(try XCTUnwrap(configured.models.first).id.description())
+        let profile = TtsEngineProfile(
+            id: "story", name: "Story", provider: .openaiCompatible, baseUrl: "https://example.test/v1",
+            apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil, model: "tts", voiceId: "coral",
+            speed: 1, instructions: "", streaming: true
+        )
+        settings.upsertTtsProfile(profile, apiKey: "test", activate: true)
+        let provider = IOSChatProgressStreamingProvider()
+        let db = IosDatabaseFactory.shared.createDatabase(atFilePath: directory.appendingPathComponent("runs.db").path)
+        let vm = ChatViewModel(
+            settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings,
+            searchTransport: IOSForegroundNoopSearchTransport(),
+            auxiliaryTextProvider: IOSChatScriptedStreamingProvider(streams: []), agentRuntimeDao: db.agentRuntimeDao()
+        )
+        vm.conversationStore = store
+        vm.kernelTextProviderOverrideForTesting = provider
+        vm.reloadFromStore()
+        let tts = RecordingCompanionTTS()
+        let session = VoiceCallSession(
+            permissionChecker: GrantedPermissionChecker(), audioPipeline: NoopAudioPipeline(), cuePlayer: NoopCuePlayer(),
+            ttsPlayer: IOSTTSPlayer(cloudSynthesizer: tts, playbackBackend: ImmediateCompanionAudioBackend()),
+            postCallDigestEnabled: false
+        )
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        let id = try XCTUnwrap(vm.currentConversationId?.toHexDashString())
+        let epoch = try XCTUnwrap(session.toolEpoch(for: id))
+        let start = Int64(try XCTUnwrap(session.callStartedAt).timeIntervalSince1970 * 1000)
+        XCTAssertNil(session.toolEpoch(for: id, runStartedAt: start - 1))
+        XCTAssertEqual(session.toolEpoch(for: id, runStartedAt: start), epoch)
+        session.handleCommittedUserTranscript("陪我聊二十分钟，讲个故事吧")
+        try await waitUntil(timeoutMs: 5000) { provider.callCount == 1 }
+        let tools = try XCTUnwrap(provider.capturedParams.first).tools.map(\.name)
+        XCTAssertTrue(tools.contains(VoiceCompanionRequest.name))
+        XCTAssertTrue(tools.contains(VoiceCompanionRequest.statusToolName))
+        _ = await VoiceCallSession.executeSetCompanionTool(
+            #"{"enabled":true,"durationMinutes":20,"contextHint":"灯塔"}"#,
+            conversationID: id, expectedEpoch: epoch, session: session
+        )
+        let story = "海面上起了雾。船长点亮了灯。" + String(repeating: "白帆在海风中缓缓地前行。", count: 12) + "终于看到了灯塔。"
+        provider.emit(IOSChatForegroundFixtures.streamChunk(delta: IOSChatForegroundFixtures.assistantText(story)))
+        provider.finishRound()
+        try await waitUntil(timeoutMs: 5000) { !tts.spokenTexts.isEmpty && session.phase == .listening }
+        XCTAssertTrue(tts.spokenTexts.joined().contains("终于看到了灯塔"))
+        XCTAssertFalse(VoiceDualTrackFormatter.format(story, producedVisibleTimelineReply: false).spokenSummary.contains("灯塔"))
+        let codeReply = "给你写好示例了。\n```swift\nprint(\"hello\")\n```"
+        let codeSpeech = VoiceDualTrackFormatter.format(codeReply, producedVisibleTimelineReply: true, speakFullProse: true)
+        XCTAssertTrue(codeSpeech.hasRichScreenContent)
+        XCTAssertTrue(codeSpeech.spokenSummary.contains("完整代码我发在对话里了"))
+        let setStep = ChatToolStepModel(tool: UIMessagePart.Tool(
+            toolCallId: "c1", toolName: VoiceCompanionRequest.name,
+            input: #"{"enabled":true,"durationMinutes":20}"#, output: [],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        ))
+        XCTAssertEqual(setStep.title, "调整语音陪伴")
+        XCTAssertNil(setStep.detail)
+        let statusStep = ChatToolStepModel(tool: UIMessagePart.Tool(
+            toolCallId: "c2", toolName: VoiceCompanionRequest.statusToolName,
+            input: "{}", output: [],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        ))
+        XCTAssertEqual(statusStep.title, "查看陪伴状态")
+        XCTAssertNil(statusStep.detail)
+        XCTAssertEqual(session.toolEpoch(for: vm.currentConversationId?.toHexDashString()), epoch)
+
+        for (caller, token) in [(nil, epoch), (id, epoch - 1), ("unrelated", epoch), (id, nil)] as [(String?, Int?)] {
+            let status = await VoiceCallSession.executeTool(
+                #"{"action":"status"}"#, conversationID: caller, expectedEpoch: token, session: session
+            )
+            XCTAssertFalse(status.contains("灯塔"))
+            let direct = VoiceCallSession.executeGetCompanionStatusTool(
+                conversationID: caller, expectedEpoch: token, session: session
+            )
+            XCTAssertFalse(direct.contains("灯塔"))
+            let denied = await VoiceCallSession.executeSetCompanionTool(
+                #"{"enabled":false}"#, conversationID: caller, expectedEpoch: token, session: session
+            )
+            XCTAssertTrue(denied.contains(#""ok":false"#))
+            XCTAssertTrue(session.isCompanionModeActive)
+        }
+    }
+
     func testStandardVoiceExposesFirstClassCompanionToolsAndReportsRealStatus() async throws {
         let settings = makeIsolatedSettingsStore()
         var voicePrefs = settings.voiceSettings
@@ -941,6 +1051,8 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
 
         XCTAssertTrue(capturedInstructions.contains("主动陪伴开关"))
         XCTAssertTrue(capturedInstructions.contains("set_voice_companion_mode"))
+        XCTAssertTrue(capturedInstructions.contains("普通通话时"))
+        XCTAssertTrue(capturedInstructions.contains("以最新工具返回为准"))
         XCTAssertFalse(capturedInstructions.contains("必须调用"))
         XCTAssertFalse(capturedInstructions.contains("3–5 句"))
 

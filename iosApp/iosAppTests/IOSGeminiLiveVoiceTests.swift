@@ -265,6 +265,20 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         return (session, vm, socket, audio, executor)
     }
 
+    func testInvalidCompanionDurationIsAnErrorInGeminiToolResponse() async throws {
+        let (session, _, socket, _, _) = try await startLiveCall()
+        defer { session.endCall() }
+        socket.emitJSON(["toolCall": ["functionCalls": [[
+            "name": VoiceCompanionRequest.name, "id": "invalid-duration",
+            "args": ["enabled": true, "durationMinutes": 0]
+        ]]]])
+        for _ in 0..<50 where socket.responses.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let reply = try XCTUnwrap(socket.responses.first?["response"] as? [String: Any])
+        XCTAssertEqual(reply["status"] as? String, "error")
+        XCTAssertTrue((reply["error"] as? String)?.contains("invalid_duration") == true)
+        XCTAssertFalse(session.isCompanionModeActive)
+    }
+
     func testCompanionFunctionKeepsControlInThisCallAndPulsesAfterSilence() async throws {
         let (session, vm, socket, _, executor) = try await startLiveCall()
         defer { session.endCall() }

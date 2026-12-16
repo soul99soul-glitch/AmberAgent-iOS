@@ -1110,6 +1110,27 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         }
         XCTAssertEqual(session.phase, .listening)
         XCTAssertNil(session.activeStatusLine)
+
+        // A confirmed interruption can span the last TTS chunk while ASR is still transcribing.
+        asr.onFinalTranscript?("接着说")
+        transport.callbacks?.onAssistantTextDelta("接着说故事。")
+        transport.callbacks?.onAssistantTurnCompleted()
+        for _ in 0..<50 where audioBackend.playedCount < 3 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.phase, .speaking)
+        pipeline.onSpeechActivityChanged?(true)
+        pipeline.onBargeInDetected?()
+        asr.onPartialTranscript?("先等等")
+        audioBackend.finishCurrent()
+        for _ in 0..<50 where session.phase == .speaking {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.phase, .hearing)
+        XCTAssertEqual(session.liveUserTranscript, "先等等")
+        asr.onFinalTranscript?("先等等，我有个问题")
+        XCTAssertEqual(session.phase, .thinking)
+        XCTAssertEqual(session.turnCount, 3)
     }
 
     // MARK: - Helpers

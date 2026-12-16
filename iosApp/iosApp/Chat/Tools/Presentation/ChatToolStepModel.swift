@@ -381,13 +381,16 @@ struct ChatToolStepModel: Identifiable {
         } else {
             detailInput = tool.input.isEmpty ? nil : tool.input
         }
+        let hidesVoiceToolDetail = tool.toolName == VoiceCallTool.name
+            || tool.toolName == VoiceCompanionRequest.name
+            || tool.toolName == VoiceCompanionRequest.statusToolName
         self.init(
             id: stableID,
             visualKind: kind,
             title: tool.toolName == VoiceCallTool.name
                 ? Self.localized(VoiceCallTool.title(for: tool.input))
                 : Self.friendlyToolTitle(tool.toolName, executed: executed),
-            detail: failureReason ?? (tool.toolName == VoiceCallTool.name ? nil : detailInput),
+            detail: failureReason ?? (hidesVoiceToolDetail ? nil : detailInput),
             state: Self.state(executed: executed, failureReason: failureReason)
         )
     }

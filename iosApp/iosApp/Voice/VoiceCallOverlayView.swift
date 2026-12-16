@@ -994,7 +994,13 @@ private struct AmberVoiceOrbView: View {
         }
         .buttonStyle(.plain)
         .animation(reduceMotion ? nil : .interactiveSpring(response: 0.18, dampingFraction: 0.72), value: activeLevel)
-        .accessibilityLabel("Amber 语音声波球，当前\(phase.displayTitle(isCompanionModeActive: isCompanionModeActive))")
+        .accessibilityLabel("Amber 语音声波球，当前\(statusTitle)")
+    }
+
+    private var statusTitle: String {
+        VoiceCallBarPresentation.statusText(
+            phase: phase, isMuted: isMuted, isCompanionModeActive: isCompanionModeActive, verboseMute: true
+        )
     }
 
     private var centerSymbol: String {

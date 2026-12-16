@@ -1403,20 +1403,19 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
 
     private func handleFunctionCall(_ call: GeminiLiveFunctionCall) {
         guard seenFunctionCallIDs.insert(call.id).inserted else { return }
-        if call.name == VoiceCompanionRequest.name {
-            let reply = call.companion.flatMap { callbacks?.setCompanion?($0) }
-            let response = GeminiLiveWireProtocol.buildToolResponseMessage(
-                callId: call.id, name: call.name, resultText: reply ?? "陪伴设置参数不完整。",
-                ok: reply != nil, model: model, scheduling: nil
-            )
-            Task { @MainActor [weak self] in await self?.sendToolResponse(response) }
-            return
-        }
-        if call.name == VoiceCompanionRequest.statusToolName {
-            let reply = callbacks?.getCompanionStatus?() ?? VoiceCallTool.result("not_in_call", ok: false)
+        if call.name == VoiceCompanionRequest.name || call.name == VoiceCompanionRequest.statusToolName {
+            let reply: String
+            if call.name == VoiceCompanionRequest.statusToolName {
+                reply = callbacks?.getCompanionStatus?() ?? VoiceCallTool.result("not_in_call", ok: false)
+            } else if let request = call.companion {
+                reply = callbacks?.setCompanion?(request) ?? VoiceCallTool.result("not_in_call", ok: false)
+            } else {
+                reply = VoiceCallTool.result("invalid_companion_request", ok: false)
+            }
+            let result = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
             let response = GeminiLiveWireProtocol.buildToolResponseMessage(
                 callId: call.id, name: call.name, resultText: reply,
-                ok: true, model: model, scheduling: nil
+                ok: result?["ok"] as? Bool == true, model: model, scheduling: nil
             )
             Task { @MainActor [weak self] in await self?.sendToolResponse(response) }
             return

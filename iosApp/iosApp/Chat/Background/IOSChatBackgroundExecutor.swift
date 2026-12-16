@@ -212,7 +212,7 @@ extension IOSChatBackgroundGenerationCoordinator {
         let jobRunId = job.runId
         let requestId = backgroundTask.identifier
         let conversationHex = job.conversationId.toHexDashString()
-        let voiceCallEpoch = VoiceCallSession.appSession.toolEpoch(for: conversationHex)
+        let voiceCallEpoch = VoiceCallSession.appSession.toolEpoch(for: conversationHex, runStartedAt: job.startedAt)
         let ensureBackgroundPhoneClaimed: (@MainActor () -> Bool)? = job.canClaimPhoneControl ? { @MainActor [weak self] in
             let controller = IOSPhoneControlController.shared
             if controller.ownerRunID == jobRunId { return true }

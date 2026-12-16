@@ -477,6 +477,7 @@ enum VoiceDualTrackFormatter {
     static func format(
         _ rawText: String,
         producedVisibleTimelineReply: Bool = true,
+        speakFullProse: Bool = false,
         maxSpokenChars: Int = defaultMaxSpokenChars
     ) -> VoiceDualTrackResult {
         let trimmed = SpeechTextNormalizer.assistantReply(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -500,10 +501,12 @@ enum VoiceDualTrackFormatter {
         let hasLongList = listLineCount >= 3
 
         let stripped = stripFormatting(trimmed)
-        let isLongProse = producedVisibleTimelineReply && stripped.count > maxSpokenChars
+        let isLongProse = !speakFullProse && producedVisibleTimelineReply && stripped.count > maxSpokenChars
         let hasRichContent = hasCodeBlock || hasURL || hasMarkdownLink || hasMarkdownTable || hasHeading || hasLongList || isLongProse
 
-        var spoken = extractConciseSentences(from: stripped, maxChars: maxSpokenChars, isRichContent: hasRichContent)
+        var spoken = speakFullProse && !hasRichContent
+            ? stripped
+            : extractConciseSentences(from: stripped, maxChars: maxSpokenChars, isRichContent: hasRichContent)
         if spoken.isEmpty {
             if hasCodeBlock {
                 spoken = "代码已经整理好了。"

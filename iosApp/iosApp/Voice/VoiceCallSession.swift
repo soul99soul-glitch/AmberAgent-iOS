@@ -280,7 +280,11 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
         cleanupObservers()
         callbacks?.onStatusChanged(nil, false)
         if voiceCallId != nil, let finalLocalReply, !finalLocalReply.isEmpty {
-            let speech = VoiceDualTrackFormatter.format(finalLocalReply, producedVisibleTimelineReply: finalReplyIsVisible)
+            // A tool may have switched modes during the very turn we are about to speak.
+            let speech = VoiceDualTrackFormatter.format(
+                finalLocalReply, producedVisibleTimelineReply: finalReplyIsVisible,
+                speakFullProse: VoiceCallRuntimeRegistry.shared.isCompanionModeActive?() == true
+            )
             callbacks?.onAssistantTextDelta(speech.spokenSummary)
         }
         callbacks?.onAssistantTurnCompleted()
@@ -564,7 +568,7 @@ final class VoiceCallSession {
                 "companion_active": false,
             ])
         }
-        if let expectedEpoch, expectedEpoch != currentEpoch {
+        guard expectedEpoch == currentEpoch else {
             return VoiceCallTool.result("stale_call", ok: false, fields: [
                 "in_call": false,
                 "companion_active": false,
@@ -585,11 +589,11 @@ final class VoiceCallSession {
         session: VoiceCallSession = appSession
     ) -> String {
         guard let currentEpoch = session.toolEpoch(for: conversationID),
-              expectedEpoch == nil || expectedEpoch == currentEpoch else {
+              expectedEpoch == currentEpoch else {
             return VoiceCallTool.result("ok", fields: [
                 "in_call": false,
-                "mode": session.callEngineMode.isRealtime ? "realtime" : "standard",
-                "phase": session.phase.rawValue,
+                "mode": NSNull(),
+                "phase": VoiceCallPhase.idle.rawValue,
                 "companion_active": false,
                 "remaining_minutes": NSNull(),
                 "context_hint": NSNull(),
@@ -617,12 +621,12 @@ final class VoiceCallSession {
             }
             return session.setCompanion(command)
         case .status:
-            let mode = session.isActive ? session.callEngineMode : IOSSharedSettingsStore.readVoiceSettings().callEngineMode
-            let activeForConversation = session.isActive && (conversationID == nil || session.matchesConversation(conversationID))
+            let activeForConversation = expectedEpoch != nil && expectedEpoch == session.toolEpoch(for: conversationID)
+            let mode = activeForConversation ? session.callEngineMode : IOSSharedSettingsStore.readVoiceSettings().callEngineMode
             return VoiceCallTool.status(
-                phase: session.phase,
+                phase: activeForConversation || !session.isActive ? session.phase : .idle,
                 realtime: mode.isRealtime,
-                conversationID: session.isActive ? session.resolvedActiveConversationId : nil,
+                conversationID: activeForConversation ? session.resolvedActiveConversationId : nil,
                 appActive: appActive, microphone: microphonePermission,
                 companionActive: activeForConversation && session.isCompanionModeActive,
                 companionRemainingMinutes: activeForConversation ? session.companionRemainingMinutes : nil,
@@ -1153,7 +1157,11 @@ final class VoiceCallSession {
         teardownHandle?.conversationId = liveId
     }
 
-    func toolEpoch(for conversationID: String?) -> Int? {
+    func toolEpoch(for conversationID: String?, runStartedAt: Int64? = nil) -> Int? {
+        // A handoff can resume after a new call has begun in the same conversation.
+        if let runStartedAt {
+            guard let callStartedAt, runStartedAt >= Int64(callStartedAt.timeIntervalSince1970 * 1000) else { return nil }
+        }
         syncActiveConversationIdIfNeeded()
         return isActive && matchesConversation(conversationID) ? callGeneration : nil
     }
@@ -1164,7 +1172,7 @@ final class VoiceCallSession {
         guard let conversationID, matchesConversation(conversationID) else {
             return VoiceCallTool.result("busy_in_other_conversation", ok: false)
         }
-        guard expectedEpoch == nil || expectedEpoch == callGeneration else {
+        guard expectedEpoch == callGeneration else {
             return VoiceCallTool.result("stale_call", ok: false)
         }
         if immediate || phase == .reconnecting {
@@ -1589,6 +1597,7 @@ final class VoiceCallSession {
         guard shouldListen != isSpeakingASRActive else { return }
         isSpeakingASRActive = shouldListen
         if shouldListen {
+            liveUserTranscript = ""
             startASR()
         } else {
             asrService?.stopListening()
@@ -2745,6 +2754,13 @@ final class VoiceCallSession {
         pacing.interacted(at: .now, user: false)
         gracefulHangup.finish(after: hasReceivedTextInCurrentTurn ? .zero : .milliseconds(800))
         fallbackNotice = ttsPlayer.fallbackNotice
+        // Keep the live ASR segment and its interaction binding across the last audio chunk.
+        if isSpeakingASRActive, detectedBargeIn, didBeginUserUtterance {
+            isSpeakingASRActive = false
+            phase = .hearing
+            updatePipelineSpeakingGate()
+            return
+        }
         enterListeningState(autoStartASR: !isSpeakingASRActive)
     }
 
@@ -2806,10 +2822,8 @@ final class VoiceCallSession {
                 if self.phase == .listening || self.phase == .interrupted {
                     self.phase = .hearing
                 }
-            } else if self.phase == .hearing && self.liveUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                self.phase = .listening
-                self.resetUserUtterance()
-            } else if self.phase != .hearing && !self.detectedBargeIn && self.liveUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            } else if self.liveUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if self.phase == .hearing { self.phase = .listening }
                 self.resetUserUtterance()
             }
             self.asrService?.notifySpeechActivity(isSpeaking)
@@ -2935,6 +2949,10 @@ final class VoiceCallSession {
         asrService?.onError = { [weak self] message in
             guard let self, self.callGeneration == generation, self.isActive, !self.isSpeakingInteractionPrompt else { return }
             self.resetUserUtterance()
+            if self.phase == .hearing {
+                self.liveUserTranscript = ""
+                self.phase = .listening
+            }
             self.errorMessage = message
             self.errorHapticToken &+= 1
             self.showTransientFallbackNotice(message)
