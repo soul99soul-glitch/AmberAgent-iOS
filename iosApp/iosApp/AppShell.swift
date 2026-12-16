@@ -560,16 +560,14 @@ struct AppShell: View {
             guard let item = matches.first else {
                 return "未找到待确认事项，可能已处理。请检查跨端连接后重试"
             }
-            let resolved = await store.resolveCrossDeviceApproval(
+            let result = await store.resolveCrossDeviceApprovalDetailed(
                 item: item,
                 decision: decision,
                 targetConversationId: owner
             )
-            if resolved { return nil }
-            let slotNotice = store.slot(for: item.endpointRole).notice
-            return (slotNotice?.isError == true ? slotNotice?.text : nil)
-                ?? (store.notice?.isError == true ? store.notice?.text : nil)
-                ?? "审批提交失败，请重试"
+            if result.resolved { return nil }
+            if result.ignoredAsDuplicate { return "该确认正在处理中，请稍候" }
+            return result.errorMessage ?? "审批提交失败，请重试"
         }
         router.onContinueHandoff = { [chatViewModel, rootRouter] card in
             guard let id = card.payload.handoffId else { return }
