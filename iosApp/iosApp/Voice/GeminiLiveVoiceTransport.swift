@@ -172,13 +172,22 @@ enum GeminiLiveWireProtocol {
                         ],
                         [
                             "name": VoiceCompanionRequest.name,
-                            "description": "按用户意愿进入、延长或退出陪伴。时长为新增分钟，默认 30。",
+                            "description": "你的主动陪伴开关：打开后，通话安静停顿时系统会把话筒交回给你，让你可以自然主动开口陪聊。感受到用户想找人陪着聊、边做事边听声音、倾诉或希望你多带话题时，可顺手开启；续时或回归普通通话时也可随时调用。",
                             "parameters": [
                                 "type": "OBJECT",
                                 "properties": [
-                                    "enabled": ["type": "BOOLEAN"],
-                                    "durationMinutes": ["type": "INTEGER"],
-                                    "contextHint": ["type": "STRING"]
+                                    "enabled": [
+                                        "type": "BOOLEAN",
+                                        "description": "true 开启或续时主动陪伴，false 退出陪伴并回到普通通话（不会挂断）。"
+                                    ],
+                                    "durationMinutes": [
+                                        "type": "INTEGER",
+                                        "description": "本次开启或新增延长的分钟数，不传默认 30 分钟。"
+                                    ],
+                                    "contextHint": [
+                                        "type": "STRING",
+                                        "description": "可选，一句话记下此刻的场景、氛围或想聊的话题线索。"
+                                    ]
                                 ],
                                 "required": ["enabled"]
                             ]
@@ -1399,7 +1408,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             let unsupported = GeminiLiveWireProtocol.buildToolResponseMessage(
                 callId: call.id,
                 name: call.name,
-                resultText: "当前语音通道仅支持 delegate_to_main_brain 委派工具。",
+                resultText: "当前语音通道仅支持 delegate_to_main_brain 与 set_voice_companion_mode 工具。",
                 ok: false, model: model
             )
             Task { @MainActor [weak self] in

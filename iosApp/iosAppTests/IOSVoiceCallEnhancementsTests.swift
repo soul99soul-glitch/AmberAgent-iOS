@@ -397,57 +397,59 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertEqual(content.first?["text"] as? String, "刚才有结果了。")
     }
 
-    func testCompanionIntentParserAndDelegationPromptCoverNaturalUtterancesWithoutFalsePositives() throws {
-        // Explicit start requests with Arabic & Chinese numerals.
-        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪我聊 20 分钟", currentlyActive: false)?.durationMinutes, 20)
-        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪我聊二十分钟吧，外面好冷", currentlyActive: false)?.durationMinutes, 20)
-        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪我半小时", currentlyActive: false)?.durationMinutes, 30)
-        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪聊四十五分钟", currentlyActive: false)?.durationMinutes, 45)
-        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪我聊一个半小时", currentlyActive: false)?.durationMinutes, 90)
-        let defaultStart = try XCTUnwrap(VoiceCompanionRequest.inferFromUserUtterance("开启陪伴模式", currentlyActive: false))
-        XCTAssertTrue(defaultStart.enabled)
-        XCTAssertNil(defaultStart.durationMinutes)
-
-        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪聊 20 分钟", currentlyActive: false)?.durationMinutes, 20)
-        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("陪我一会儿", currentlyActive: false)?.enabled, true)
+    func testCompanionRequestDecodingDelegationParsingAndGuidanceStyle() throws {
+        // Tolerant JSON decoding for model tool arguments, rejecting malformed types.
+        XCTAssertEqual(
+            VoiceCompanionRequest.decode(#"{"enabled":"true","duration_minutes":"20","context_hint":"冬夜散步"}"#),
+            VoiceCompanionRequest(enabled: true, durationMinutes: 20, contextHint: "冬夜散步")
+        )
         XCTAssertNil(VoiceCompanionRequest.decode(#"{"enabled":1}"#))
         XCTAssertNil(VoiceCompanionRequest.decode(#"{"enabled":true,"durationMinutes":1e30}"#))
+        XCTAssertNil(VoiceCompanionRequest.decode(#"{"durationMinutes":20}"#))
 
-        // Extension and exit when active.
-        let ext = try XCTUnwrap(VoiceCompanionRequest.inferFromUserUtterance("再陪我 15 分钟", currentlyActive: true))
-        XCTAssertTrue(ext.enabled)
-        XCTAssertEqual(ext.durationMinutes, 15)
-        let exitReq = try XCTUnwrap(VoiceCompanionRequest.inferFromUserUtterance("退出陪伴模式", currentlyActive: true))
-        XCTAssertFalse(exitReq.enabled)
-        XCTAssertNil(VoiceCompanionRequest.inferFromUserUtterance("不要退出陪伴模式", currentlyActive: true))
-        XCTAssertNil(VoiceCompanionRequest.inferFromUserUtterance("会议持续 20 分钟", currentlyActive: true))
-        XCTAssertEqual(VoiceCompanionRequest.inferFromUserUtterance("别再陪我聊了", currentlyActive: true)?.enabled, false)
-
-        // Negations, past-tense mentions, and unrelated durations must NOT trigger.
-        for nonTrigger in [
-            "不用陪我聊", "我不想陪聊", "不想开启陪伴模式", "不要进入陪伴模式",
-            "你能介绍陪伴模式吗", "陪伴模式是什么", "陪聊软件怎么样", "他陪我聊过天",
-            "谢谢你陪我一会儿", "陪聊了二十分钟", "陪伴模式已经结束了",
-            "昨天陪我聊了20分钟",
-            "帮我查一下陪聊软件",
-            "提醒我20分钟后喝水",
-            "退出陪伴模式"
-        ] {
-            XCTAssertNil(VoiceCompanionRequest.inferFromUserUtterance(nonTrigger, currentlyActive: false), nonTrigger)
-        }
-
-        // Resilient decoding & Codex delegation formats.
+        // Resilient Codex client-delegation parsing across common model formats.
         let paren = VoiceCompanionRequest.parseDelegationPrompt(#"set_voice_companion_mode({"enabled":true,"duration_minutes":"20","context_hint":"冬夜散步"})"#)
         XCTAssertTrue(paren.matched)
         XCTAssertEqual(paren.request, VoiceCompanionRequest(enabled: true, durationMinutes: 20, contextHint: "冬夜散步"))
+
+        let colon = VoiceCompanionRequest.parseDelegationPrompt(#"`set_voice_companion_mode: {"enabled":true,"durationMinutes":15}`"#)
+        XCTAssertTrue(colon.matched)
+        XCTAssertEqual(colon.request, VoiceCompanionRequest(enabled: true, durationMinutes: 15, contextHint: nil))
+
+        let bareJson = VoiceCompanionRequest.parseDelegationPrompt(#"{"action":"set_voice_companion_mode","enabled":true,"durationMinutes":35,"contextHint":"夜里写代码"}"#)
+        XCTAssertTrue(bareJson.matched)
+        XCTAssertEqual(bareJson.request, VoiceCompanionRequest(enabled: true, durationMinutes: 35, contextHint: "夜里写代码"))
 
         let kv = VoiceCompanionRequest.parseDelegationPrompt(#"voice_call(action="set_voice_companion_mode", enabled=true, durationMinutes=25)"#)
         XCTAssertTrue(kv.matched)
         XCTAssertEqual(kv.request?.enabled, true)
         XCTAssertEqual(kv.request?.durationMinutes, 25)
+
+        let unrelated = VoiceCompanionRequest.parseDelegationPrompt("帮我查明天上海天气")
+        XCTAssertFalse(unrelated.matched)
+        XCTAssertNil(unrelated.request)
+
+        // Guidance and classic voice_call schema should empower the model clearly without rigid guardrails.
+        XCTAssertTrue(VoiceCompanionRequest.guidance.contains("set_voice_companion_mode"))
+        XCTAssertTrue(VoiceCompanionRequest.guidance.contains("主动陪伴开关"))
+        XCTAssertTrue(VoiceCompanionRequest.guidance.contains("话筒"))
+        for rigidPhrase in ["必须调用", "严禁", "严格沿用", "每段约 20–40 秒", "3–5 句"] {
+            XCTAssertFalse(VoiceCompanionRequest.guidance.contains(rigidPhrase), "Guidance should avoid rigid rule: \(rigidPhrase)")
+        }
+
+        XCTAssertTrue(VoiceCallPromptPolicy.spokenStylePrompt.contains(VoiceCompanionRequest.guidance))
+        XCTAssertTrue(VoiceCallPromptPolicy.spokenStylePrompt.contains("set_voice_companion_mode"))
+        XCTAssertTrue(VoiceCallTool.description.contains("set_voice_companion_mode"))
+        XCTAssertTrue(VoiceCallTool.description.contains("主动陪伴开关"))
+
+        let schemaObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(VoiceCallTool.schema.utf8)) as? [String: Any])
+        let props = try XCTUnwrap(schemaObj["properties"] as? [String: [String: Any]])
+        XCTAssertNotNil(props["enabled"]?["description"] as? String)
+        XCTAssertNotNil(props["durationMinutes"]?["description"] as? String)
+        XCTAssertNotNil(props["contextHint"]?["description"] as? String)
     }
 
-    func testCascadedCompanionModeActivatesFromVerbalRequestPulsesAfterSilenceAndStopsOnExpiry() async throws {
+    func testCascadedCompanionModeRequiresExplicitToolCallPulsesAfterSilenceAndStopsOnExpiry() async throws {
         let model = Model(
             modelId: "companion-fixture", displayName: "Companion Fixture", id: KotlinUuid.companion.random(),
             type: .chat, customHeaders: [], customBodies: [], inputModalities: [], outputModalities: [], abilities: [],
@@ -525,21 +527,37 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertEqual(session.phase, .listening)
         XCTAssertFalse(session.isCompanionModeActive)
 
-        // 1. User says "陪我聊 20 分钟"; transport only confirms verbally without calling any tool.
+        // 1. Ordinary spoken chat without calling set_voice_companion_mode must NOT secretly toggle companion mode via regex.
         session.handleCommittedUserTranscript("陪我聊 20 分钟")
         try await waitUntil { ttsRecorder.spokenTexts.contains { $0.contains("二十分钟") } && session.phase == .listening }
+        XCTAssertFalse(session.isCompanionModeActive)
+        XCTAssertNil(session.companionEndDate)
+        session.pollProactiveVoice(now: Date().addingTimeInterval(15))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(auxProvider.prompts.count, 0)
+
+        // 2. Agent autonomously activates companion mode through the classic voice_call tool.
+        let conversationId = vm.currentConversationId?.toHexDashString()
+        let epoch = try XCTUnwrap(session.toolEpoch(for: conversationId))
+        let enableReply = await VoiceCallSession.executeTool(
+            #"{"action":"set_voice_companion_mode","enabled":true,"durationMinutes":20,"contextHint":"冬夜散步"}"#,
+            conversationID: conversationId,
+            expectedEpoch: epoch,
+            session: session
+        )
+        XCTAssertTrue(enableReply.contains("20 分钟"))
         XCTAssertTrue(session.isCompanionModeActive)
         let endAfterStart = try XCTUnwrap(session.companionEndDate)
         XCTAssertGreaterThan(endAfterStart.timeIntervalSinceNow, 19 * 60)
         XCTAssertLessThanOrEqual(endAfterStart.timeIntervalSinceNow, 20.5 * 60)
 
-        // 2. Before 10s silence: no proactive generation yet.
+        // 3. Before 10s silence: no proactive generation yet.
         let t0 = Date()
         session.pollProactiveVoice(now: t0.addingTimeInterval(8))
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(auxProvider.prompts.count, 0)
 
-        // 3. After >= 10s user silence: automatically generates proactive topic with memory & strips <think>, then speaks via TTS.
+        // 4. After >= 10s user silence: automatically generates proactive topic with memory & strips <think>, then speaks via TTS.
         session.pollProactiveVoice(now: t0.addingTimeInterval(11))
         try await waitUntil {
             auxProvider.prompts.count == 1
@@ -551,7 +569,7 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertFalse(ttsRecorder.spokenTexts.joined().contains("<think>"))
         XCTAssertTrue(vm.messages.contains { $0.toText().contains("爵士乐") })
 
-        // 4. Continued silence triggers the next proactive turn and plays via TTS.
+        // 5. Continued silence triggers the next proactive turn and plays via TTS.
         session.pollProactiveVoice(now: t0.addingTimeInterval(22))
         try await waitUntil {
             auxProvider.prompts.count == 2
@@ -569,37 +587,84 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
             XCTAssertEqual(ttsRecorder.spokenTexts, spokenBeforeSilence)
         }
 
-        // 5. After 20 minutes expire: speaks farewell via TTS and ends call, stopping further proactive generation.
-        session.pollProactiveVoice(now: endAfterStart.addingTimeInterval(5))
+        // 6. Agent extends and then exits companion mode without hanging up.
+        let extendReply = await VoiceCallSession.executeTool(
+            #"{"action":"set_voice_companion_mode","enabled":true,"durationMinutes":10}"#,
+            conversationID: conversationId,
+            expectedEpoch: epoch,
+            session: session
+        )
+        XCTAssertTrue(extendReply.contains("陪伴已开启"))
+        let extendedEnd = try XCTUnwrap(session.companionEndDate)
+        XCTAssertEqual(extendedEnd.timeIntervalSince(endAfterStart), 600, accuracy: 2)
+
+        let exitReply = await VoiceCallSession.executeTool(
+            #"{"action":"set_voice_companion_mode","enabled":false}"#,
+            conversationID: conversationId,
+            expectedEpoch: epoch,
+            session: session
+        )
+        XCTAssertTrue(exitReply.contains("已退出陪伴"))
+        XCTAssertFalse(session.isCompanionModeActive)
+        XCTAssertNil(session.companionEndDate)
+        XCTAssertTrue(session.isActive)
+
+        // 7. Re-enable and expire: speaks farewell via TTS and ends call, stopping further proactive generation.
+        _ = await VoiceCallSession.executeTool(
+            #"{"action":"set_voice_companion_mode","enabled":true,"durationMinutes":15}"#,
+            conversationID: conversationId,
+            expectedEpoch: epoch,
+            session: session
+        )
+        let expiryEnd = try XCTUnwrap(session.companionEndDate)
+        session.pollProactiveVoice(now: expiryEnd.addingTimeInterval(5))
         try await waitUntil { !session.isActive && ttsRecorder.spokenTexts.contains { $0.contains("说好的时间到了") } }
         XCTAssertFalse(session.isCompanionModeActive)
         XCTAssertEqual(auxProvider.prompts.count, 4)
     }
 
-    func testRealtimeCompanionDeduplicatesToolCallAndIgnoresOutdoorAmbientNoise() async throws {
+    func testCodexRealtimeCompanionIsModelDrivenIgnoresAmbientNoiseAndSupportsExtendExit() async throws {
         let settings = makeIsolatedSettingsStore()
         var preferences = settings.voiceSettings
         preferences.callEngineMode = .codexRealtime
         settings.voiceSettings = preferences
         let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
         let transport = MockRealtimeVoiceTransport()
+        var capturedInstructions = ""
         let session = VoiceCallSession(
             permissionChecker: GrantedPermissionChecker(),
             audioPipeline: NoopAudioPipeline(),
             cuePlayer: NoopCuePlayer(),
-            realtimeTransportFactory: { _ in transport },
+            realtimeTransportFactory: { context in
+                capturedInstructions = context.instructions
+                return transport
+            },
             postCallDigestEnabled: false
         )
         await session.startCall(viewModel: vm, sharedSettings: settings)
         defer { session.endCall() }
 
-        // User asks for 20 min companion; both inferred fallback and explicit tool fire on the same turn -> must NOT double to 40m.
+        XCTAssertTrue(capturedInstructions.contains("主动陪伴开关"))
+        XCTAssertTrue(capturedInstructions.contains("set_voice_companion_mode"))
+        XCTAssertFalse(capturedInstructions.contains("必须调用"))
+        XCTAssertFalse(capturedInstructions.contains("3–5 句"))
+
+        // Ordinary user speech alone does NOT secretly activate companion mode.
         transport.emitUserTurn("陪我聊 20 分钟")
-        XCTAssertTrue(session.isCompanionModeActive)
+        XCTAssertFalse(session.isCompanionModeActive)
+        XCTAssertNil(session.companionEndDate)
+        transport.emitAssistantTurn("好呀，你想聊点什么？")
+        session.pollProactiveVoice(now: Date().addingTimeInterval(15))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(transport.injectedContexts.isEmpty)
+
+        // Model autonomously calls set_voice_companion_mode to activate companion mode.
         let toolReply = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 20, contextHint: "外面很冷"))
         XCTAssertTrue(toolReply?.contains("20 分钟") == true)
-        let endAfterDedup = try XCTUnwrap(session.companionEndDate)
-        XCTAssertLessThanOrEqual(endAfterDedup.timeIntervalSinceNow, 21 * 60)
+        XCTAssertTrue(session.isCompanionModeActive)
+        let endAfterStart = try XCTUnwrap(session.companionEndDate)
+        XCTAssertGreaterThan(endAfterStart.timeIntervalSinceNow, 19 * 60)
+        XCTAssertLessThanOrEqual(endAfterStart.timeIntervalSinceNow, 21 * 60)
 
         transport.emitAssistantTurn("好的，我陪你聊二十分钟。")
         XCTAssertEqual(session.phase, .listening)
@@ -614,29 +679,22 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         try await waitUntil { transport.injectedContexts.count == 1 }
         XCTAssertTrue(transport.injectedContexts[0].text.contains("陪伴还剩约"))
 
-        // The tool confirms the increment, not a new deadline measured from now.
+        // Model autonomously extends companion mode by 15 minutes.
         transport.emitAssistantTurn("好。")
-        transport.emitUserTurn("再陪我 15 分钟")
-        _ = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 15))
-        XCTAssertEqual(try XCTUnwrap(session.companionEndDate).timeIntervalSince(endAfterDedup), 900, accuracy: 1)
+        transport.emitUserTurn("再陪我一会吧")
+        let extendReply = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 15))
+        XCTAssertTrue(extendReply?.contains("陪伴已开启") == true)
+        XCTAssertEqual(try XCTUnwrap(session.companionEndDate).timeIntervalSince(endAfterStart), 900, accuracy: 2)
 
-        // A realtime function call can also arrive before the final transcript.
-        transport.emitAssistantTurn("再聊十五分钟。")
-        transport.emitUserDelta("再陪我 5 分钟")
-        _ = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 5))
-        transport.emitUserTurn("再陪我 5 分钟")
-        XCTAssertEqual(try XCTUnwrap(session.companionEndDate).timeIntervalSince(endAfterDedup), 1200, accuracy: 1)
-
-        // Or right after speech onset before any transcript delta arrives.
-        transport.emitAssistantTurn("再多陪五分钟。")
-        transport.emitAudioLevels(input: 0.2, output: 0)
-        _ = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 5))
-        transport.emitUserTurn("再陪我 5 分钟")
-        XCTAssertEqual(try XCTUnwrap(session.companionEndDate).timeIntervalSince(endAfterDedup), 1500, accuracy: 1)
-
-        // Explicit exit stops companion mode without hanging up the call.
-        transport.emitAssistantTurn("外面风大记得拉好衣领。")
+        // Saying exit-like words without a tool call must NOT override model autonomy behind its back.
+        transport.emitAssistantTurn("好，再陪你十五分钟。")
         transport.emitUserTurn("退出陪伴模式")
+        XCTAssertTrue(session.isCompanionModeActive)
+        XCTAssertNotNil(session.companionEndDate)
+
+        // Model autonomously calls set_voice_companion_mode(enabled: false) to exit without hanging up.
+        let exitReply = transport.invokeSetCompanion(.init(enabled: false))
+        XCTAssertTrue(exitReply?.contains("已退出陪伴") == true)
         XCTAssertFalse(session.isCompanionModeActive)
         XCTAssertNil(session.companionEndDate)
         XCTAssertTrue(session.isActive)
