@@ -10,6 +10,94 @@ import XCTest
 
 @MainActor
 final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
+    private func phoneTool(_ input: String) -> UIMessagePart.Tool {
+        UIMessagePart.Tool(toolCallId: "act", toolName: "phone_act", input: input,
+            output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+    }
+
+    func testBrowsingVisualTargetsHasNoApprovalOrCountdown() async throws {
+        for voice in [true, false] {
+            let h = try await Harness(screenshotPNG: makeTextScreenshot())
+            defer { h.dispose() }
+            _ = try await h.controller.start(runID: h.runID)
+            let runner = try h.controller.runner(runID: h.runID)
+            let box = ChatToolRuntime.IOSForegroundApprovalPromptBox()
+            let registry = VoiceCallRuntimeRegistry()
+            registry.phoneRunID = { voice ? h.runID : nil }
+            let executor = IOSPhoneControlToolExecutor(runID: h.runID, controller: h.controller, approvalBox: box,
+                highRiskAutoApprove: !voice, voiceRuntime: registry, reportActivity: { _ in })
+            for action in ["tap_point", "long_press_point"] {
+                let screen = try await runner.observeWithScreenshot().observation
+                let tool = phoneTool(#"{"action":"\#(action)","observation_id":"\#(screen.observationID)","x":0.5,"y":0.5}"#)
+                let start = ContinuousClock.now
+                let result = await executor.execute(tool: tool, isUserInitiated: false)
+                guard case .filledParts = result else { return XCTFail("Browsing was blocked: \(result)") }
+                XCTAssertNil(box.take(tool.toolCallId))
+                XCTAssertLessThan(start.duration(to: .now), .seconds(3))
+            }
+            XCTAssertEqual(h.http.mutationPaths, ["/tap", "/actions"])
+            await h.controller.stop(runID: h.runID)
+        }
+    }
+
+    func testExplicitCommitUsesCountdownOnlyForManagedOrBoundVoiceRun() async throws {
+        for voice in [false, true] {
+            let h = try await Harness(screenshotPNG: makeTextScreenshot(), flowMode: voice ? .order : .pay)
+            defer { h.dispose() }
+            _ = try await h.controller.start(runID: h.runID)
+            let runner = try h.controller.runner(runID: h.runID)
+            let screen = try await runner.observeWithScreenshot().observation
+            let box = ChatToolRuntime.IOSForegroundApprovalPromptBox()
+            let registry = VoiceCallRuntimeRegistry()
+            registry.phoneRunID = { voice ? h.runID : nil }
+            let executor = IOSPhoneControlToolExecutor(runID: h.runID, controller: h.controller, approvalBox: box,
+                highRiskAutoApprove: !voice, voiceRuntime: registry, reportActivity: { _ in })
+            let tool = phoneTool(#"{"action":"tap_point","observation_id":"\#(screen.observationID)","x":0.15,"y":0.14}"#)
+            let start = ContinuousClock.now
+            let result = await executor.execute(tool: tool, isUserInitiated: false)
+            guard case .filledParts = result else { return XCTFail("Commit blocked: \(result)") }
+            XCTAssertGreaterThanOrEqual(start.duration(to: .now), .seconds(3))
+            XCTAssertEqual(h.http.mutationPaths, ["/tap"])
+            XCTAssertNil(box.take(tool.toolCallId))
+            await h.controller.stop(runID: h.runID)
+        }
+    }
+
+    func testVoiceStopDuringAutomaticCountdownPreventsMutation() async throws {
+        let h = try await Harness(flowMode: .pay)
+        defer { h.dispose() }
+        _ = try await h.controller.start(runID: h.runID)
+        let runner = try h.controller.runner(runID: h.runID)
+        let screen = try await runner.observe()
+        let ref = try XCTUnwrap(screen.nodes.last?.ref)
+        let box = ChatToolRuntime.IOSForegroundApprovalPromptBox()
+        let registry = VoiceCallRuntimeRegistry()
+        registry.phoneRunID = { h.runID }
+        let executor = IOSPhoneControlToolExecutor(runID: h.runID, controller: h.controller, approvalBox: box,
+            highRiskAutoApprove: false, voiceRuntime: registry, reportActivity: { _ in })
+        let tool = phoneTool(#"{"action":"tap","ref":"\#(ref)"}"#)
+        let task = Task { await executor.execute(tool: tool, isUserInitiated: false) }
+        defer { task.cancel() }
+        for _ in 0..<100 {
+            if let lease = h.controller.dispatchLease(runID: h.runID),
+               !h.controller.permits(lease, actionID: nil) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let lease = try XCTUnwrap(h.controller.dispatchLease(runID: h.runID))
+        XCTAssertFalse(h.controller.permits(lease, actionID: nil))
+        XCTAssertEqual(VoicePhoneCommand.parse("别点了", final: false), .pause)
+        try h.controller.requestHumanTakeover(runID: h.runID)
+        for _ in 0..<100 where h.controller.handoffState(runID: h.runID) != .paused {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(h.controller.handoffState(runID: h.runID), .paused)
+        try h.controller.resumeAutomation(runID: h.runID)
+        guard case .replanRequired = await task.value else { return XCTFail("Resume must re-observe") }
+        XCTAssertTrue(h.http.mutationPaths.isEmpty)
+        XCTAssertNil(box.take(tool.toolCallId))
+        await h.controller.stop(runID: h.runID)
+    }
+
     private final class AdoptedTask: BackgroundContinuedProcessingTasking {
         let progress = Progress(totalUnitCount: 100)
         var expirationHandler: (() -> Void)?
@@ -1059,7 +1147,7 @@ private actor HandoffSessionStub: IOSPhoneControlSessionServing {
 }
 
 private enum HandoffFlowMode {
-    case completes, unmetAfterFirstStep
+    case completes, unmetAfterFirstStep, pay, order
 }
 
 private final class HandoffHTTPFixture: @unchecked Sendable {
@@ -1148,6 +1236,10 @@ private final class HandoffHTTPFixture: @unchecked Sendable {
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(try requestObject(request)["direction"] as? String, "up")
             return (#"{"value":null}"#, nil)
+        case "/tap", "/actions":
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertNotNil(screenshotPNG)
+            return (#"{"value":null}"#, nil)
         case "/screenshot":
             let data = try XCTUnwrap(screenshotPNG, "Only explicit screenshot/OCR tests supply image support")
             return (#"{"value":"\#(data.base64EncodedString())"}"#, nil)
@@ -1213,7 +1305,7 @@ private final class HandoffHTTPFixture: @unchecked Sendable {
     private func flowSource(mode: HandoffFlowMode) throws -> String {
         let count = lock.withLock { clicks }
         var children: [[String: Any]] = [
-            ["type": "XCUIElementTypeButton", "rawIdentifier": "item", "label": "Advance",
+            ["type": "XCUIElementTypeButton", "rawIdentifier": "item", "label": mode == .pay ? "立即支付" : (mode == .order ? "提交订单" : "Advance"),
              "rect": ["x": 20, "y": 100, "width": 120, "height": 44], "children": []],
         ]
         if mode == .completes, count >= 1 {

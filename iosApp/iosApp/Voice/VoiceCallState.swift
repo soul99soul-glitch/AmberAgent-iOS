@@ -524,6 +524,7 @@ final class VoiceCallRuntimeRegistry {
 
     private var activeConversationIds: Set<String> = []
     private var anonymousCallCount = 0
+    var phoneRunID: (() -> String?)?
     var clockContext: (() -> String)?
     var isCompanionModeActive: (() -> Bool)?
     var companionStatusSummary: (() -> String)?
@@ -546,6 +547,7 @@ final class VoiceCallRuntimeRegistry {
             anonymousCallCount = max(0, anonymousCallCount - 1)
         }
         if !hasActiveCall {
+            phoneRunID = nil
             clockContext = nil
             isCompanionModeActive = nil
             companionStatusSummary = nil
@@ -582,6 +584,7 @@ final class VoiceCallRuntimeRegistry {
     func resetForTesting() {
         activeConversationIds.removeAll()
         anonymousCallCount = 0
+        phoneRunID = nil
         clockContext = nil
         isCompanionModeActive = nil
         companionStatusSummary = nil

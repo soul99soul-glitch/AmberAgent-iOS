@@ -1273,11 +1273,13 @@ final class IOSChatBackgroundGenerationCoordinator {
         executors: [String: any IOSToolExecutor],
         runID: String,
         events: AsyncStream<AgentActivityPresentation>.Continuation,
+        highRiskAutoApprove: Bool? = nil,
         ensureClaimedOnFirstUse: (@MainActor () -> Bool)? = nil
     ) -> [String: any IOSToolExecutor] {
         var routed = executors
         let phoneExecutor = IOSPhoneControlToolExecutor(
             runID: runID,
+            highRiskAutoApprove: highRiskAutoApprove,
             reportActivity: { phase in
                 events.yield(.phoneControl(phase))
             },

@@ -71,7 +71,8 @@ extension ChatToolRuntime {
                 .failed(IOSShortcutRunnerToolExecutor.backgroundDeniedJSON())
             }
         }
-        let phoneExecutor = IOSPhoneControlToolExecutor(runID: runId)
+        let phoneExecutor = IOSPhoneControlToolExecutor(runID: runId,
+            highRiskAutoApprove: executionPolicy?.highRiskAutoApproveEnabled)
         for name in IOSPhoneControlToolCatalog.toolNames where availableToolNames.contains(name) {
             if name == "phone_add_app" {
                 executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] toolName, arguments, isUserInitiated in
@@ -924,8 +925,10 @@ extension ChatToolRuntime {
                         executionPolicy: executionPolicy
                     )
                 } else {
-                    executors[name] = IOSPhoneControlToolExecutor(runID: runId, controller: resolvedController,
-                                                                  approvalBox: approvalPromptBox)
+                    executors[name] = IOSPhoneControlToolExecutor(
+                        runID: runId, controller: resolvedController, approvalBox: approvalPromptBox,
+                        highRiskAutoApprove: executionPolicy?.highRiskAutoApproveEnabled
+                    )
                 }
                 continue
             }

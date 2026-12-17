@@ -682,6 +682,15 @@ final class IOSPhoneControlController {
         return true
     }
 
+    func beginAutomaticCountdown(_ lease: IOSPhoneControlToolLease, target: String) -> String? {
+        guard dispatchLease(runID: lease.runID) == lease, owner?.countdown == nil,
+              owner?.cancelledCommit != target else { return nil }
+        let id = UUID().uuidString
+        owner?.countdown = id
+        owner?.countdownTarget = target
+        return id
+    }
+
     func permits(_ lease: IOSPhoneControlToolLease, actionID: String?) -> Bool {
         dispatchLease(runID: lease.runID) == lease && owner?.countdown == actionID
     }

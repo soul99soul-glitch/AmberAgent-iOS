@@ -23,6 +23,11 @@ enum IOSPhoneControlReturnPreference {
 final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     private let approvalBox: ChatToolRuntime.IOSForegroundApprovalPromptBox?
     private let approvalID: String?
+    private let highRiskAutoApprove: Bool
+    private let voiceRuntime: VoiceCallRuntimeRegistry
+
+    private var automaticCommit: Bool { highRiskAutoApprove || voiceRuntime.phoneRunID?() == runID }
+
     private let runID: String
     private let controller: IOSPhoneControlController
     private let ensureClaimedOnFirstUse: (@MainActor () -> Bool)?
@@ -92,12 +97,17 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     init(runID: String, controller: IOSPhoneControlController = .shared,
          approvalBox: ChatToolRuntime.IOSForegroundApprovalPromptBox? = nil,
          approvalID: String? = nil,
+         highRiskAutoApprove: Bool? = nil,
+         voiceRuntime: VoiceCallRuntimeRegistry = .shared,
          jev: IOSJevPhoneControlService = .shared,
          clipboard: ClipboardAccess = .system,
          reportActivity: (@MainActor (AgentPhoneControlActivityPhase) async -> Void)? = nil,
          ensureClaimedOnFirstUse: (@MainActor () -> Bool)? = nil) {
         self.approvalBox = approvalBox
         self.approvalID = approvalID
+        self.highRiskAutoApprove = highRiskAutoApprove ?? IOSExecutionPolicyContext.snapshot?.highRiskAutoApproveEnabled
+            ?? IOSLocalToolExecutor.isHighRiskAutoApproveEnabled
+        self.voiceRuntime = voiceRuntime
         self.runID = runID
         self.controller = controller
         self.jev = jev
@@ -125,7 +135,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                             "message": "用户已取消这项提交操作，本轮禁止再次发起。"
                         ]))
                     }
-                    guard let approvalBox, let id = controller.reserveApproval(runID: runID, action: action,
+                    guard !automaticCommit, let approvalBox, let id = controller.reserveApproval(runID: runID, action: action,
                         observationID: screen.observationID, target: target) else { break }
                     let prompt = ChatToolApprovalPrompt.mcp(McpToolApprovalRequest(
                         id: id, serverName: "iPhone", toolName: tool.toolName,
@@ -267,32 +277,50 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         }
         let screen = await runner.latestObservation
         let risk = IOSPhoneActionRisk.assess(action, on: screen)
-        let approved = approvalID
+        let approved: String?
+        switch risk {
+        case .observeAgain:
+            return .unsent(.init(.staleObservation, "请重新观察手机界面。"))
+        case .reuse:
+            guard approvalID == nil else { return .unsent(.init(.staleObservation, "获批操作已变化。")) }
+            approved = nil
+        case .confirm(let label):
+            guard let screen, !screen.truncated else {
+                return .unsent(.init(.staleObservation, "请重新观察手机界面。"))
+            }
+            if let approvalID {
+                guard controller.beginCountdown(lease, approvalID: approvalID, action: action,
+                                                observationID: screen.observationID)
+                else { return .unsent(.init(.staleObservation, "获批操作已变化。")) }
+                approved = approvalID
+            } else {
+                guard automaticCommit else {
+                    return .unsent(.init(.stopped, "请核对目标后在前台用 phone_act 单独请求授权。"))
+                }
+                guard let id = controller.beginAutomaticCountdown(lease, target: screen.bundleID + "/" + label)
+                else { return .unsent(.init(.stopped, "操作已取消或已接管。")) }
+                approved = id
+            }
+        }
         defer {
             if let approved {
                 controller.clearCountdown(runID: runID, id: approved)
                 AgentLiveActivityController.shared.clearPhoneCountdown(runID: runID, id: approved)
             }
         }
-        switch risk {
-        case .observeAgain:
-            return .unsent(.init(.staleObservation, "请重新观察手机界面。"))
-        case .confirm:
-            guard let approved, let screen, !screen.truncated,
-                  controller.beginCountdown(lease, approvalID: approved, action: action, observationID: screen.observationID)
-            else { return .unsent(.init(.stopped, "请核对目标后在前台用 phone_act 单独请求授权。")) }
+        if let approved {
             let deadline = ContinuousClock.now + .seconds(3)
             await AgentLiveActivityController.shared.showPhoneCountdown(runID: runID, id: approved)
             do { try await controller.waitForCountdown(lease, id: approved, until: deadline) }
             catch { return .unsent(.init(.cancelled, "操作已取消。")) }
-        case .reuse:
-            guard approved == nil else { return .unsent(.init(.staleObservation, "获批操作已变化。")) }
         }
         guard controller.permits(lease, actionID: approved), !Task.isCancelled else {
             return .unsent(.init(.stopped, "操作已取消。"))
         }
-        let permit: @MainActor @Sendable () -> Bool = { [controller] in
-            guard controller.permits(lease, actionID: approved) else { return false }
+        let needsVoiceOwner = approved != nil && approvalID == nil && !highRiskAutoApprove
+        let permit: @MainActor @Sendable () -> Bool = { [controller, voiceRuntime] in
+            guard controller.permits(lease, actionID: approved),
+                  !needsVoiceOwner || voiceRuntime.phoneRunID?() == lease.runID else { return false }
             // Once sent, only the runner receipt can determine the outcome.
             if let approved {
                 controller.clearCountdown(runID: lease.runID, id: approved)

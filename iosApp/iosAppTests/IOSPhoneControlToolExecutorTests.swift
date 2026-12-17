@@ -6,6 +6,38 @@ import XCTest
 
 @MainActor
 final class IOSPhoneControlToolExecutorTests: XCTestCase {
+    func testTruncatedShopScreenshotDoesNotRequireApproval() {
+        let bounds = PhoneElementRect(x: 0, y: 0, width: 402, height: 874)
+        let cell = PhoneObservationNode(ref: "store", depth: 1, type: "XCUIElementTypeCell",
+            identifier: nil, label: "罗森便利店，满 30 元下单立减", value: nil, rect: bounds, enabled: true, focused: false)
+        let screen = PhoneObservation(observationID: "shop", bundleID: "com.meituan.itakeaway", processID: 42,
+            backend: "ax", truncated: true, nodes: [cell], screenBounds: bounds)
+        let field = PhoneObservationNode(ref: "search", depth: 1, type: "XCUIElementTypeSearchField",
+            identifier: nil, label: "搜索店铺", value: nil, rect: bounds, enabled: true, focused: true)
+        let search = PhoneObservation(observationID: "search", bundleID: screen.bundleID, processID: 42,
+            backend: "ax", truncated: false, nodes: [field], screenBounds: bounds)
+        XCTAssertEqual(IOSPhoneActionRisk.assess(.type(ref: "search", text: "罗森\u{E007}"), on: search), .reuse)
+        for action in [PhoneAction.tapPoint(observationID: "shop", x: 0.5, y: 0.5),
+                       .longPressPoint(observationID: "shop", x: 0.5, y: 0.5, durationMs: 300),
+                       .tap(ref: "store"), .type(ref: "input", text: "罗森\n便利店")] {
+            XCTAssertEqual(IOSPhoneActionRisk.assess(action, on: screen), .reuse)
+        }
+    }
+
+    func testCoordinateAndAlertReferenceUseSameCommitContext() {
+        let bounds = PhoneElementRect(x: 0, y: 0, width: 100, height: 100)
+        let button = PhoneObservationNode(ref: "ok", depth: 2, type: "XCUIElementTypeButton",
+            identifier: nil, label: "确认", value: nil, rect: bounds, enabled: true, focused: false)
+        for (prompt, expected) in [("确认转账？", IOSPhoneActionRisk.confirm("确认")), ("切换门店？", .reuse)] {
+            let screen = PhoneObservation(observationID: "id", bundleID: "app", processID: 1, backend: "ax",
+                truncated: false, nodes: [button], screenBounds: bounds, alerts: [
+                    .init(ref: "alert", text: prompt, processID: 1, buttons: [.init(ref: "ok", name: "确认")])
+                ])
+            XCTAssertEqual(IOSPhoneActionRisk.assess(.tapAlert(ref: "ok"), on: screen), expected)
+            XCTAssertEqual(IOSPhoneActionRisk.assess(.tapPoint(observationID: "id", x: 0.5, y: 0.5), on: screen), expected)
+        }
+    }
+
     func testCommitGateUsesTheObservedControlAcrossActionRoutes() throws {
         let rect = PhoneElementRect(x: 0, y: 0, width: 100, height: 100)
         let button = PhoneObservationNode(ref: "pay", depth: 1, type: "XCUIElementTypeButton",

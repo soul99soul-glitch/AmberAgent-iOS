@@ -253,6 +253,7 @@ extension IOSChatBackgroundGenerationCoordinator {
                 executors: executors,
                 runID: job.runId,
                 events: presentationEvents.continuation,
+                highRiskAutoApprove: job.executionPolicy?.highRiskAutoApproveEnabled,
                 ensureClaimedOnFirstUse: ensureBackgroundPhoneClaimed
             )
         }

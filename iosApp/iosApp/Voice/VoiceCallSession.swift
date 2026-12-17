@@ -1162,6 +1162,7 @@ final class VoiceCallSession {
 
         // Inject spoken telephone style prompt ONLY while this call is active.
         VoiceCallRuntimeRegistry.shared.activate(conversationId: activeConversationId)
+        VoiceCallRuntimeRegistry.shared.phoneRunID = { [weak self] in self?.activePhoneRun }
         VoiceCallRuntimeRegistry.shared.clockContext = { [weak self] in
             guard let self else { return "" }
             return self.pacing.anchor() + " " + self.pacing.tag()
@@ -1315,6 +1316,7 @@ final class VoiceCallSession {
         if keepAliveOwner != nil {
             VoiceCallRuntimeRegistry.shared.deactivate(conversationId: activeConversationId)
             VoiceCallRuntimeRegistry.shared.activate(conversationId: liveId)
+            VoiceCallRuntimeRegistry.shared.phoneRunID = { [weak self] in self?.activePhoneRun }
             VoiceCallRuntimeRegistry.shared.clockContext = { [weak self] in
                 guard let self else { return "" }
                 return self.pacing.anchor() + " " + self.pacing.tag()
