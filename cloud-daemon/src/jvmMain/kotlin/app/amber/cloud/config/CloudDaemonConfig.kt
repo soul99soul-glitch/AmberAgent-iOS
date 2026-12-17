@@ -105,7 +105,7 @@ data class CloudDaemonConfig(
     fun toHeartbeatConfig(): HeartbeatConfig {
         val interval = heartbeatIntervalMinutes.takeIf {
             it == 0 || it in HeartbeatConfig.MIN_ACTIVE_INTERVAL_MINUTES..HeartbeatConfig.MAX_INTERVAL_MINUTES
-        } ?: HeartbeatConfig.DEFAULT_INTERVAL_MINUTES
+        } ?: run { System.err.println("Invalid heartbeat interval, disabled"); 0 }
         val digs = heartbeatMaxDigsPerDay.coerceIn(0, HeartbeatConfig.MAX_DIGS_PER_DAY)
         val tokens = heartbeatMaxTokensPerDay.coerceIn(0, HeartbeatConfig.MAX_TOKENS_PER_DAY)
         val deliveries = heartbeatMaxDeliveriesPerDay.coerceIn(0, HeartbeatConfig.MAX_DELIVERIES_PER_DAY)
@@ -315,7 +315,12 @@ object CloudConfigLoader {
             quietHoursStart = resolveValue(KEY_PROACTIVE_QUIET_START, ENV_PROACTIVE_QUIET_START) ?: "23:00",
             quietHoursEnd = resolveValue(KEY_PROACTIVE_QUIET_END, ENV_PROACTIVE_QUIET_END) ?: "08:00",
             dailyMaxPushes = resolveValue(KEY_PROACTIVE_DAILY_MAX_PUSHES, ENV_PROACTIVE_DAILY_MAX_PUSHES)?.toIntOrNull() ?: 5,
-            heartbeatIntervalMinutes = resolveValue(KEY_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES, ENV_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES)?.toIntOrNull()
+            heartbeatIntervalMinutes = (env[ENV_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES]
+                ?: fileMap[KEY_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES] ?: fileMap[ENV_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES])
+                ?.let { raw ->
+                    raw.trim().toIntOrNull()?.takeIf { it == 0 || it in HeartbeatConfig.MIN_ACTIVE_INTERVAL_MINUTES..HeartbeatConfig.MAX_INTERVAL_MINUTES }
+                        ?: run { System.err.println("Invalid proactive.heartbeat_interval_minutes, disabled"); 0 }
+                }
                 ?: HeartbeatConfig.DEFAULT_INTERVAL_MINUTES,
             heartbeatMaxDigsPerDay = resolveValue(KEY_PROACTIVE_HEARTBEAT_MAX_DIGS_PER_DAY, ENV_PROACTIVE_HEARTBEAT_MAX_DIGS_PER_DAY)?.toIntOrNull()
                 ?: HeartbeatConfig.DEFAULT_MAX_DIGS_PER_DAY,
@@ -602,7 +607,10 @@ object CloudConfigLoader {
         val raw = configFile.readText().trim()
         if (raw.isEmpty()) return emptyMap()
         if (raw.startsWith("{")) {
-            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return emptyMap()
+            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrElse {
+                System.err.println("Invalid daemon configuration, heartbeat disabled")
+                return mapOf(KEY_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES to "0")
+            }
             val out = LinkedHashMap<String, String>()
             flattenJson("", root, out)
             return out
@@ -624,6 +632,10 @@ object CloudConfigLoader {
     private fun flattenJson(prefix: String, obj: JsonObject, dest: MutableMap<String, String>) {
         for ((k, v) in obj) {
             val fullKey = if (prefix.isEmpty()) k else "$prefix.$k"
+            if (fullKey == KEY_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES && v !is JsonPrimitive) {
+                dest[fullKey] = "invalid"
+                continue
+            }
             when (v) {
                 is JsonPrimitive -> dest[fullKey] = v.content
                 is JsonObject -> flattenJson(fullKey, v, dest)

@@ -214,6 +214,8 @@ sealed interface ProactiveTriggerSignal {
         val insightCategory: String, // "unclosed_followup" | "cross_source" | "external_delta" | "timely_care"
         val followupCandidateId: String? = null,
         val activeDelivery: Boolean = false,
+        val includesNotificationContext: Boolean = false,
+        val actionByMs: Long? = null,
         override val topicKey: String = "insight:$insightTopicHash",
         override val timestampEpochMs: Long = System.currentTimeMillis(),
     ) : ProactiveTriggerSignal {
@@ -238,6 +240,8 @@ interface TriggerSource {
      */
     suspend fun pollAll(nowEpochMs: Long = System.currentTimeMillis()): List<ProactiveTriggerSignal> =
         listOfNotNull(poll())
+
+    fun evidenceCurrent(signal: ProactiveTriggerSignal, nowMs: Long): Boolean = true
 
     /** A cancellable source can claim the item immediately before processing its poll snapshot. */
     suspend fun processIfCurrent(

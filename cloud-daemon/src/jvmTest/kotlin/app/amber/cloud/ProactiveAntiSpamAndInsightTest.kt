@@ -110,13 +110,15 @@ class ProactiveAntiSpamAndInsightTest {
                 """{"should_send":true,"category":"timely_care","topic_key":"慢洞察","title":"刚好想起你","body":"今天事情都办妥了，今晚早点休息。"}""",
             ))
             withTimeout(5_000) {
-                while (kernel.proactiveRunHistoryStore.recent().none {
-                    it.topicKey.startsWith("insight:") && it.outcome == "suppressed_quiet_hours"
+                while (kernel.orchestrationStore.dialogue.page(after = 0, limit = 100).items.none {
+                    it.proactive?.sourceLabel == "洞察留言"
                 }) delay(20)
             }
-            assertTrue(kernel.orchestrationStore.dialogue.page(after = 0, limit = 100).items.none {
+            val note = kernel.orchestrationStore.dialogue.page(after = 0, limit = 100).items.single {
                 it.proactive?.sourceLabel == "洞察留言"
-            })
+            }
+            assertEquals("digest", note.proactive?.urgency)
+            assertEquals(true, note.proactive?.silent)
         } finally {
             closeKernel(kernel)
             dir.deleteRecursively()
@@ -207,6 +209,83 @@ class ProactiveAntiSpamAndInsightTest {
             assertTrue(gate.statusSnapshot(t).heartbeatTokensUsedToday > 100)
             assertEquals(0, gate.statusSnapshot(t).heartbeatTokensReservedToday)
         } finally { closeKernel(kernel); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun insightRechecksOnlyRelevantNotificationAfterInference() = runBlocking {
+        val now = epochMsAt(2026, 12, 12, 13, 0)
+        val id = "a".repeat(64)
+        val otherId = "b".repeat(64)
+        for (evidence in listOf(id, null)) {
+            val dir = Files.createTempDirectory("notice-refresh").toFile()
+            val kernel = CloudAgentKernel(dir, insightModel { messages, _ ->
+                assertTrue(messages.last().toText().contains(otherId))
+                UIMessage.assistant("""{"should_send":true,"category":"cross_source","topic_key":"评审","title":"评审提前","body":"确认一下能不能参加。","impact":"schedule_change","evidence_id":"${evidence.orEmpty()}","action_by_ms":${now + 3_600_000}}""")
+            }, masterSecretOverride = "refresh-test", clockMs = { now })
+            try {
+                val state = kernel.gatewayState
+                val pair = state.pairDevice(state.issuePairingTicket(), "android", "phone") as CloudGatewayState.PairResult.Success
+                val device = state.findDeviceById(pair.deviceId)!!
+                val frame = """{"capturedAtEpochMs":$now,"platform":"android","foregroundState":"active","networkType":"wifi","notificationBatch":[
+                    {"id":"$id","packageName":"com.example.calendar","postedAtMs":${now + 2000},"title":"项目评审改期","text":"今天 15 点改至 14 点，请确认"},
+                    {"id":"$otherId","packageName":"com.example.other","postedAtMs":${now - 21_599_000},"title":"其他事项","text":""}]}"""
+                state.deviceContextStore.putRawJson(device, frame.toByteArray(), now)
+                val source = kernel.proactiveInsightCheckinSource
+                val signal = source.pollAll(now).single()
+                assertTrue(source.evidenceCurrent(signal, now + 5000))
+                val result = kernel.proactiveEngine.processSignal(signal, "", null, now + 5000)
+                assertEquals(evidence == null, assertIs<ProactiveRunResult.PushedAtL3>(result).restraintVerdict.silentDelivery)
+            } finally { closeKernel(kernel); dir.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun notificationInsightDeliveryUsesEvidenceAndLocalTime() = runBlocking {
+        for (mode in listOf("active", "passive", "quiet", "revoked")) {
+            val dir = Files.createTempDirectory("notice-insight").toFile()
+            val now = epochMsAt(2026, 12, 12, if (mode == "quiet") 23 else 13, 0)
+            val id = "a".repeat(64)
+            val by = if (mode == "active") now + 3_600_000L else null
+            val pushes = CopyOnWriteArrayList<PushMessagePayload>()
+            lateinit var revoke: () -> Unit
+            val kernel = CloudAgentKernel(dir, insightModel { messages, tools ->
+                assertTrue(tools.isEmpty())
+                assertTrue(messages.last().toText().contains("项目评审改期"))
+                if (mode == "revoked") revoke()
+                UIMessage.assistant("""{"should_send":true,"category":"cross_source","topic_key":"评审变更","title":"评审提前了","body":"评审提前一小时，记得确认能否参加。","impact":"schedule_change","evidence_id":"$id","action_by_ms":$by}""")
+            }, masterSecretOverride = "notice-test", clockMs = { now })
+            try {
+                val state = kernel.gatewayState
+                pairIosWithPush(kernel)
+                fun pair(platform: String) = state.pairDevice(state.issuePairingTicket(), platform, platform) as CloudGatewayState.PairResult.Success
+                val android = pair("android")
+                val harmony = pair("harmony")
+                assertEquals(200, state.registerPushToken(state.findDeviceById(harmony.deviceId)!!, "hms-test", "production", "hms").first)
+                state.pushSender = PushSender { pushes.add(it); Result.success(Unit) }
+                revoke = { state.deviceContextStore.delete(android.deviceId) }
+                val frame = """{"capturedAtEpochMs":$now,"platform":"android","foregroundState":"active","networkType":"wifi","notificationBatch":[{"id":"$id","packageName":"com.example.calendar","postedAtMs":$now,"title":"项目评审改期","text":"今天 15 点改至 14 点，请确认"}]}"""
+                val device = state.findDeviceById(android.deviceId)!!
+                repeat(2) { state.deviceContextStore.putRawJson(device, frame.toByteArray(), now) }
+                val results = kernel.runProactiveCycle(now)
+                assertTrue(kernel.runProactiveCycle(now + 1_800_000L).isEmpty())
+                val events = kernel.orchestrationStore.dialogue.page(after = 0, limit = 100).items.filter { it.proactive != null }
+                if (mode == "revoked") {
+                    assertTrue(events.isEmpty() && pushes.isEmpty())
+                    continue
+                }
+                val pushed = assertIs<ProactiveRunResult.PushedAtL3>(results.single())
+                assertTrue(pushed.l1Delta.includesNotificationContext)
+                assertEquals(mode == "quiet", pushed.restraintVerdict.silentNoteOnly)
+                assertEquals(mode != "active", events.single().proactive?.silent)
+                assertEquals(if (mode == "quiet") "digest" else "normal", events.single().proactive?.urgency)
+                assertEquals(when (mode) { "active" -> 2; "quiet" -> 0; else -> 1 }, pushes.size)
+                for (push in pushes) {
+                    assertEquals("Amber 主动提醒", push.title)
+                    assertEquals("点击查看提醒详情", push.body)
+                    assertEquals(mode, push.interruptionLevel)
+                }
+            } finally { closeKernel(kernel); dir.deleteRecursively() }
+        }
     }
 
     private fun pairIosWithPush(
@@ -615,10 +694,6 @@ class ProactiveAntiSpamAndInsightTest {
                     setBody("""{"pushHidePreview":false}""")
                 }.status.value)
             }
-
-            // 2. Quiet hours (23:30) -> 0 output, 0 model calls
-            assertTrue(kernel.proactiveInsightCheckinSource.pollAll(epochMsAt(2026, 12, 12, 23, 30)).isEmpty())
-            assertEquals(0, modelCalls.get())
 
             // 3. Banned template phrase ("我注意到...") -> dropped silently
             modelReply.set("""{"should_send":true,"category":"timely_care","topic_key":"模板测试","title":"温馨提醒","body":"我注意到您明天有体检，希望对你有帮助。"}""")

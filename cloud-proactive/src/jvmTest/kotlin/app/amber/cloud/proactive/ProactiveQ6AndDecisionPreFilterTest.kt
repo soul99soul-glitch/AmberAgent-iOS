@@ -36,6 +36,31 @@ class ProactiveQ6AndDecisionPreFilterTest {
             .toInstant()
             .toEpochMilli()
 
+    @Test
+    fun insightDefaultsAndSilentLimits() {
+        val dir = Files.createTempDirectory("gate-legacy").toFile()
+        try {
+            val state = File(dir, "gate.json")
+            for ((raw, expected) in listOf("{}" to 30, """{"heartbeatIntervalMinutes":0}""" to 0,
+                """{"heartbeatIntervalMinutes":"oops"}""" to 0,
+                """{"heartbeatIntervalMinutes":-1}""" to 0, """{"heartbeatIntervalMinutes":45}""" to 45)) {
+                state.writeText(raw)
+                assertEquals(expected, ProactiveRestraintGate(persistenceFile = state).heartbeatConfig.intervalMinutes)
+            }
+            val gate = ProactiveRestraintGate(budgetConfig = InterruptionBudgetConfig(dailyMaxPushes = 1, dailyMaxNotifications = 0))
+            val now = epochMsAt(2026, 12, 12, 12, 0)
+            fun evaluate(key: String, score: Int) = gate.evaluateAndConsume("insight:$key", "summary", score, true, now,
+                insight = true, allowMorningBuffer = false, preferActiveDelivery = true)
+            val passive = assertIs<RestraintVerdict.AllowedToPush>(evaluate("one", 12))
+            assertTrue(passive.silentDelivery && !passive.silentNoteOnly)
+            assertIs<RestraintVerdict.DroppedLowScore>(evaluate("two", 0))
+            assertTrue(assertIs<RestraintVerdict.AllowedToPush>(evaluate("three", 12)).silentNoteOnly)
+            assertEquals(1, gate.statusSnapshot(now).pushesToday)
+            assertEquals(0, gate.statusSnapshot(now).notificationsToday)
+            assertTrue(gate.drainBufferedPulseItems().isEmpty())
+        } finally { dir.deleteRecursively() }
+    }
+
     // -----------------------------------------------------------------
     // 1. Q6: 发现/静默便签 与 推送通知解耦
     // -----------------------------------------------------------------

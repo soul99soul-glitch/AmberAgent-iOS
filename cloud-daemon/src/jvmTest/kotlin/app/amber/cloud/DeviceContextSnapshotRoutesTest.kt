@@ -579,4 +579,70 @@ class DeviceContextSnapshotRoutesTest {
         }
     }
 
+
+    @Test
+    fun androidBatchIsPrivateAndBoundToFreshSnapshot() = testApplication {
+        val dir = Files.createTempDirectory("batch").toFile()
+        val kernel = CloudAgentKernel(dir, dummyModelClient(), masterSecretOverride = "batch-test")
+        val state = kernel.gatewayState
+        fun pair(platform: String) = state.pairDevice(state.issuePairingTicket(), platform, platform) as CloudGatewayState.PairResult.Success
+        val android = pair("android")
+        val ios = pair("ios")
+        application { configureCloudGateway(state, agentApi = AgentCentricApi(kernel)) }
+        val route = "/v2/device-context/snapshot"
+        suspend fun send(body: String, token: String = android.token) = client.put(route) {
+            bearerAuth(token)
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }
+        val now = System.currentTimeMillis()
+        val id = "a".repeat(64)
+        val item = """{"id":"$id","packageName":"com.example.calendar","postedAtMs":$now,"title":"private-title","text":"项目改期"}"""
+        fun frame(time: Long, items: String) =
+            """{"capturedAtEpochMs":$time,"platform":"android","foregroundState":"background","networkType":"wifi","notificationBatch":[$items]}"""
+        fun read(at: Long = now) = state.deviceContextStore.insightNotifications(android.deviceId, at)
+        try {
+            assertEquals(200, send(validSnapshotPayload(now - 1)).status.value)
+            assertEquals(403, send(frame(now, item), ios.token).status.value)
+            assertEquals(400, send(frame(now, item.replace(id, "abc"))).status.value)
+            assertEquals(413, send(frame(now, " ".repeat(32768))).status.value)
+            val sensitive = item.replace(id, "b".repeat(64)).replace("项目改期", "验证码 1234")
+            val future = item.replace(id, "c".repeat(64)).replace(now.toString(), (now + 600_000).toString())
+            val wide = item.replace(id, "d".repeat(64)).replace("项目改期", "ＯＴＰ")
+            val result = send(frame(now, "$item,$sensitive,$future,$wide"))
+            assertEquals(200, result.status.value)
+            assertTrue(result.bodyAsText().contains("notificationBatchSupported"))
+            val metadata = client.get(route) { bearerAuth(android.token) }.bodyAsText()
+            assertTrue("notificationBatchSupported" in metadata && "calendarUpcoming" in metadata)
+            assertFalse("private-title" in metadata)
+            assertFalse(state.deviceContextStore.dir.listFiles().orEmpty().any { it.readText().contains("private-title") })
+            assertEquals(200, send(frame(now - 1, "")).status.value)
+            assertEquals(listOf(id), read().map { it.id })
+            assertEquals(200, send(frame(now + 1, "")).status.value)
+            assertTrue(read().isEmpty())
+            assertEquals(200, send(frame(now + 2, item)).status.value)
+            assertTrue(read(now + 21_600_001).isEmpty())
+            assertEquals(200, send(frame(now + 3, item)).status.value)
+            assertEquals(200, client.delete(route) { bearerAuth(android.token) }.status.value)
+            assertEquals(200, send(validSnapshotPayload(now + 4)).status.value)
+            assertTrue(read().isEmpty())
+        } finally { closeKernel(kernel); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun equalTimestampEmptyBatchActuallyClearsNotifications() {
+        val dir = Files.createTempDirectory("batch-clear").toFile()
+        try {
+            val store = DeviceContextSnapshotStore(dir)
+            val device = app.amber.cloud.gateway.PairedDevice("phone", "test", "android", "hash", pairedAt = 0.0, lastSeenAt = 0.0)
+            val now = System.currentTimeMillis()
+            fun put(items: String) = store.putRawJson(device,
+                """{"capturedAtEpochMs":$now,"platform":"android","foregroundState":"active","networkType":"wifi","notificationBatch":[$items]}""".toByteArray(), now)
+            val item = """{"id":"${"a".repeat(64)}","packageName":"com.example","postedAtMs":$now,"title":"会议","text":""}"""
+            assertTrue(put(item) is DeviceContextSnapshotStore.PutResult.Stored)
+            assertEquals(1, store.insightNotifications(device.id, now).size)
+            assertTrue(put("") is DeviceContextSnapshotStore.PutResult.Stored)
+            assertTrue(store.insightNotifications(device.id, now).isEmpty())
+        } finally { dir.deleteRecursively() }
+    }
 }

@@ -1209,7 +1209,7 @@ class CloudAgentKernel(
         }
 
         // 1b. Publish real-time proactive.whisper event for paired devices on `/v2/devices/self/events`
-        runCatching {
+        if (!(delta.topicKey.startsWith("insight:") && pushed.restraintVerdict.silentNoteOnly)) runCatching {
             val summaryLine = card.markdownBody
                 .lineSequence()
                 .map { it.trim().removePrefix("**摘要**：").removePrefix("**摘要**:").trim() }
@@ -1246,7 +1246,7 @@ class CloudAgentKernel(
 
         // 3. Dispatch outbound card to IM connectors and push gateways ONLY when not silentNoteOnly (Q6 解耦)
         if (!pushed.restraintVerdict.silentNoteOnly) {
-            for ((kind, connector) in connectors) {
+            if (!delta.includesNotificationContext) for ((kind, connector) in connectors) {
                 val ownerChatId = ownerBinding.getOwnerDirectChatId(kind.wireName) ?: continue
                 val outbound = OutboundMessage(
                     channel = kind,
@@ -1269,11 +1269,13 @@ class CloudAgentKernel(
                 }
             }
 
-            val hidePreview = proactiveEngine.restraintGate.statusSnapshot(clockMs()).pushHidePreview
+            val hidePreview = delta.includesNotificationContext || proactiveEngine.restraintGate.statusSnapshot(clockMs()).pushHidePreview
             gatewayState.sendToPairedAppleDevices(
                 "proactive-push-failed",
                 urgent = pushed.restraintVerdict.urgency == ProactiveUrgency.URGENT,
             ) { device ->
+                if (delta.topicKey.startsWith("insight:") && pushed.restraintVerdict.silentDelivery &&
+                    device.resolvedPushProvider() == "hms") return@sendToPairedAppleDevices null
                 gatewayState.buildProactivePushPayload(
                     device = device,
                     signalId = signalId,

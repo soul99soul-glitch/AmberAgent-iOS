@@ -21,6 +21,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
+import java.text.Normalizer
 
 @Serializable
 data class CalendarUpcomingItem(
@@ -127,6 +128,72 @@ class DeviceContextSnapshotStore(
         data object Missing : ReadResult
     }
 
+    internal data class Notice(val id: String, val packageName: String, val postedAtMs: Long,
+                               val title: String, val text: String)
+    private val batches = mutableMapOf<String, List<Notice>>()
+
+    private fun pruneNotifications(now: Long) {
+        batches.replaceAll { _, batch -> batch.filter { it.postedAtMs in (now - 21_600_000L)..(now + 300_000L) } }
+        batches.values.removeAll { it.isEmpty() }
+    }
+
+    @Synchronized
+    internal fun insightNotifications(deviceId: String, now: Long): List<Notice> {
+        if (read(deviceId, now) !is ReadResult.Active) return emptyList()
+        return batches[deviceId].orEmpty().toList()
+    }
+
+    private val excludedPackages = Regex(
+        """bank|payment|wallet|alipay|unionpay|paypal|authenticat|authy|password|passwd|bitwarden|keepass|lastpass|passkey|passbolt|protonpass|duomobile|dashlane|agilebits|microsoft.msa.auth|(?:^|[.])(?:pay|gpay|otp|totp|mfa|2fa|aegis|andotp|icbc|ccb|boc|cmb|cmbchina|abchina|spdb|ecitic|tenpay|googleauth)(?:[.]|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val hidden = Regex(
+        """隐藏(?:了)?(?:通知|内容|消息|预览)|不显示(?:通知|内容|消息|预览)|敏感内容|隐私保护|隐私通知|私密通知|(?:内容|预览|通知|消息)(?:已|被)?隐藏|解锁(?:后)?(?:查看|显示)|新消息|新通知|(?:content|preview|notification|message) (?:is )?hidden|hidden (?:content|preview)|unlock to (?:view|see|read)|^(?:new message|new notification)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val sensitive = Regex(
+        """验证码|校验码|动态码|安全码|认证码|短信码|登录码|一次性|口令|密码|密钥|私钥|令牌|银行|支付|转账|汇款|收款|付款|余额|卡号|证件号|身份证|护照|证件号码|登录.{0,8}(?:确认|请求|验证|授权)|(?:确认|验证|授权|允许).{0,8}登录|(?<![a-z])[tm]?otp(?![a-z])|pass(?:code|word)|verification.?code|security.?code|one.?time|2fa|authenticat|log.?in|sign.?in|payment|transfer|balance|bank|card.?number|passport|identity.?number|id.?number|credit.?card|api.?key|private.?key|secret|token|bearer|\bpin\b|(?<!\p{Nd})\p{Nd}{4,8}(?!\p{Nd})|\p{Nd}{12,}|(?:\p{Nd}[ -]?){15,18}[xX]?""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val spaces = Regex("""[\p{Z}\p{Cc}\p{Cf}]+""")
+    private val phone = Regex("""\+?\p{Nd}(?:[ ()-]*\p{Nd}){8,}""")
+    private val email = Regex("""[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+""")
+    private val link = Regex("""((?:[a-zA-Z][\w+.-]*://|www\.|[\w.-]+\.[a-zA-Z]{2,})[^\s?#]*)[?#][^\s]*""")
+
+    private fun parseBatch(root: JsonObject): List<Notice> {
+        fun JsonObject.string(key: String, limit: Int): String {
+            val value = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+            require(value != null && value.codePointCount(0, value.length) <= limit)
+            return value
+        }
+        require((root["capturedAtEpochMs"] as? JsonPrimitive)?.isString == false)
+        require(root.string("platform", 7) == "android")
+        require(root.string("foregroundState", 10) in ALLOWED_FOREGROUND_STATES)
+        require(root.string("networkType", 8) in ALLOWED_NETWORK_TYPES)
+        val items = root["notificationBatch"] as? JsonArray
+        require(items != null && items.size <= 20)
+        return items.mapNotNull { item ->
+            require(item is JsonObject && item.size == 5)
+            val id = item.string("id", 64)
+            require(id.matches(Regex("[0-9a-f]{64}")))
+            val pkg = item.string("packageName", 150)
+            val posted = (item["postedAtMs"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+            require(pkg.isNotEmpty() && posted != null && posted >= 0)
+            val title = item.string("title", 48)
+            val text = item.string("text", 160)
+            require(title.isNotEmpty() || text.isNotEmpty())
+            val combined = Normalizer.normalize("$title $text", Normalizer.Form.NFKC).replace(spaces, " ").trim()
+            val compact = combined.replace(" ", "")
+            if (pkg == "app.amber.agent" || pkg.startsWith("app.amber.agent.") ||
+                pkg.isBlank() || pkg.any { it.isISOControl() } || excludedPackages.containsMatchIn(pkg) || combined.isBlank() ||
+                hidden.containsMatchIn(combined) || sensitive.containsMatchIn(combined) ||
+                hidden.containsMatchIn(compact) || sensitive.containsMatchIn(compact)) return@mapNotNull null
+            fun mask(value: String) = value.replace(spaces, " ").replace(link, "$1")
+                .replace(email, "[邮箱]").replace(phone, "[电话]").trim()
+            Notice(id, pkg, posted, mask(title), mask(text))
+        }
+    }
+
     @Synchronized
     fun putRawJson(
         device: PairedDevice,
@@ -146,8 +213,15 @@ class DeviceContextSnapshotStore(
         val obj = runCatching { Json.parseToJsonElement(bodyText).jsonObject }.getOrElse {
             return PutResult.Error(400, "需要合法 JSON 对象")
         }
+        val batch = if ("notificationBatch" in obj) {
+            if (devicePlatform != "android") return PutResult.Error(403, "Android only")
+            try { parseBatch(obj) } catch (_: IllegalArgumentException) {
+                return PutResult.Error(400, "invalid notificationBatch")
+            }
+        } else null
         val unknownRoot = obj.keys - ALLOWED_ROOT_KEYS
         if (unknownRoot.isNotEmpty()) {
+            if (batch != null) return PutResult.Error(400, "invalid snapshot fields")
             return PutResult.Error(400, "不允许未声明字段: ${unknownRoot.sorted().joinToString(",")}")
         }
         val bodyDeviceId = obj["deviceId"]?.let {
@@ -305,20 +379,31 @@ class DeviceContextSnapshotStore(
         )
         val target = fileForDevice(device.id)
         atomicWrite0600(target, snapshotJson.encodeToString(snapshot))
+        if (batch != null) {
+            val previous = batches[device.id].orEmpty().associateBy { it.id }
+            batches[device.id] = batch.filter { it.postedAtMs in (nowEpochMs - 21_600_000L)..(nowEpochMs + 300_000L) }.distinctBy { it.id }.map { previous[it.id] ?: it }
+        }
+        pruneNotifications(nowEpochMs)
         return PutResult.Stored(snapshot)
     }
 
     @Synchronized
     fun read(deviceId: String, nowEpochMs: Long = System.currentTimeMillis()): ReadResult {
         val file = fileForDevice(deviceId)
-        if (!file.exists()) return ReadResult.Missing
+        pruneNotifications(nowEpochMs)
+        if (!file.exists()) {
+            batches.remove(deviceId)
+            return ReadResult.Missing
+        }
         val snapshot = runCatching {
             snapshotJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
         }.getOrElse {
+            batches.remove(deviceId)
             file.delete()
             return ReadResult.Missing
         }
         if (nowEpochMs >= snapshot.expiresAtEpochMs) {
+            batches.remove(deviceId)
             file.delete()
             return ReadResult.Expired(snapshot.capturedAtEpochMs)
         }
@@ -327,6 +412,7 @@ class DeviceContextSnapshotStore(
 
     @Synchronized
     fun delete(deviceId: String): Boolean {
+        batches.remove(deviceId)
         val file = fileForDevice(deviceId)
         return file.exists() && file.delete()
     }
@@ -339,6 +425,7 @@ class DeviceContextSnapshotStore(
         nowEpochMs: Long = System.currentTimeMillis(),
         allowedDeviceIds: Set<String>? = null,
     ): List<StoredDeviceContextSnapshot> {
+        pruneNotifications(nowEpochMs)
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return emptyList()
         val active = mutableListOf<StoredDeviceContextSnapshot>()
         for (file in files) {
@@ -346,6 +433,7 @@ class DeviceContextSnapshotStore(
                 snapshotJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
             }.getOrNull()
             if (snapshot == null || nowEpochMs >= snapshot.expiresAtEpochMs) {
+                snapshot?.let { batches.remove(it.deviceId) }
                 file.delete()
                 continue
             }
@@ -359,6 +447,7 @@ class DeviceContextSnapshotStore(
 
     @Synchronized
     fun purgeExpired(nowEpochMs: Long = System.currentTimeMillis()): Int {
+        pruneNotifications(nowEpochMs)
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return 0
         var removed = 0
         for (file in files) {
@@ -366,6 +455,7 @@ class DeviceContextSnapshotStore(
                 snapshotJson.decodeFromString<StoredDeviceContextSnapshot>(file.readText())
             }.getOrNull()
             if (snapshot == null || nowEpochMs >= snapshot.expiresAtEpochMs) {
+                snapshot?.let { batches.remove(it.deviceId) }
                 if (file.delete()) removed++
             }
         }
@@ -749,6 +839,7 @@ class DeviceContextSnapshotStore(
         const val MAX_ARTIFACT_ITEMS = 10
 
         val ALLOWED_ROOT_KEYS = setOf(
+            "notificationBatch",
             "deviceId",
             "capturedAtEpochMs",
             "ttlSeconds",

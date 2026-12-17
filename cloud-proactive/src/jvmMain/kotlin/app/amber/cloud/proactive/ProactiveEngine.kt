@@ -122,8 +122,10 @@ class ProactiveEngine(
         evaluationClock: () -> Long = { nowMs },
         completeResult: suspend (ProactiveTriggerSignal, ProactiveRunResult) -> ProactiveRunResult,
     ): List<ProactiveRunResult> = source.pollAll(nowMs).mapNotNull { signal ->
+        val insightAt = if (signal is ProactiveTriggerSignal.ProactiveInsightSignal) evaluationClock() else null
+        if (insightAt != null && !source.evidenceCurrent(signal, insightAt)) return@mapNotNull null
         source.processIfCurrent(signal) {
-            val evaluatedAt = evaluationClock()
+            val evaluatedAt = insightAt ?: evaluationClock()
             val evaluated = processSignal(signal, targetChatId, channel, evaluatedAt)
             val completed = completeResult(signal, evaluated)
             if (completed is ProactiveRunResult.PushedAtL3 && completed.durablyRecorded == false) {
@@ -221,7 +223,9 @@ class ProactiveEngine(
                     userRequested = l1.userRequested,
                     signalId = l1.signalId,
                     allowMorningBuffer = l1.retryableDedupKey == null,
-                    preferActiveDelivery = l1.preferActiveDelivery,
+                    insight = signal is ProactiveTriggerSignal.ProactiveInsightSignal,
+                    preferActiveDelivery = l1.preferActiveDelivery && (signal !is ProactiveTriggerSignal.ProactiveInsightSignal ||
+                        signal.actionByMs?.let { it > evalTimeMs && it <= evalTimeMs + 7_200_000L } == true),
                     title = l1.title,
                 )
 
@@ -254,7 +258,7 @@ class ProactiveEngine(
                         )
                         l3Produced.incrementAndGet()
 
-                        val receipt = channel?.sendWithReceipt(
+                        val receipt = channel?.takeUnless { signal is ProactiveTriggerSignal.ProactiveInsightSignal }?.sendWithReceipt(
                             OutboundMessage(
                                 channel = channel.kind,
                                 chatId = targetChatId,

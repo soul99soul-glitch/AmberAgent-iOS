@@ -88,7 +88,7 @@ data class HeartbeatConfig(
     }
 
     companion object {
-        const val DEFAULT_INTERVAL_MINUTES = 0
+        const val DEFAULT_INTERVAL_MINUTES = 30
         const val RECOMMENDED_INTERVAL_MINUTES = 30
         const val MIN_ACTIVE_INTERVAL_MINUTES = 15
         const val MAX_INTERVAL_MINUTES = 1_440
@@ -146,6 +146,7 @@ sealed class RestraintVerdict {
         val urgency: ProactiveUrgency = ProactiveUrgency.NORMAL,
         /** true 表示仅静默落盘为动态便签/摘要，不外发 APNs/IM 强推送、不扣强推日额（Q6 解耦）。 */
         val silentNoteOnly: Boolean = false,
+        val insightNoteReason: String? = null,
     ) : RestraintVerdict()
 
     data class SuppressedQuietHours(
@@ -1158,9 +1159,10 @@ class ProactiveRestraintGate(
         allowMorningBuffer: Boolean = true,
         preferActiveDelivery: Boolean = false,
         title: String = "",
+        insight: Boolean = false,
     ): RestraintVerdict = evaluateAndConsumeLocked(
         topicKey, summary, score, noteworthy, nowEpochMs, isScheduledBriefing,
-        urgency, userRequested, signalId, allowMorningBuffer, preferActiveDelivery, title,
+        urgency, userRequested, signalId, allowMorningBuffer, preferActiveDelivery, title, insight,
     )
 
     private fun evaluateAndConsumeLocked(
@@ -1176,6 +1178,7 @@ class ProactiveRestraintGate(
         allowMorningBuffer: Boolean,
         preferActiveDelivery: Boolean = false,
         title: String = "",
+        insight: Boolean = false,
         onNormalPush: (silentDelivery: Boolean) -> Unit = {},
     ): RestraintVerdict {
         val cleanSignalId = signalId?.trim()?.takeIf { it.isNotEmpty() }
@@ -1295,7 +1298,7 @@ class ProactiveRestraintGate(
         }
 
         // 1. 静默时段抑制强推（默认 23:00–08:00 严禁外发强推送，同时保留静默发现便签与晨报缓冲）
-        if (quietHours.isInQuietHours(nowEpochMs)) {
+        if (!insight && quietHours.isInQuietHours(nowEpochMs)) {
             val buffered = allowMorningBuffer && noteworthy && summary.isNotBlank()
             var recorded = false
             if (buffered) {
@@ -1356,10 +1359,20 @@ class ProactiveRestraintGate(
             )
         }
 
+        fun silentInsight(reason: String): RestraintVerdict.AllowedToPush {
+            if (dirty) persistToDisk()
+            return RestraintVerdict.AllowedToPush(
+                budgetConfig.dailyMaxPushes - pushesToday, 1, true, ProactiveUrgency.DIGEST,
+                silentNoteOnly = true, insightNoteReason = reason,
+            )
+        }
+        if (insight && quietHours.isInQuietHours(nowEpochMs)) return silentInsight("quiet_hours")
+
         // Tier 1 (9 <= S < 14)：如果是低紧急度事项且非即时行动项，按分级规则也可配置进入 Pulse，
         // 这里对 >= effectiveMinScore 的事项继续检查冷却与日预算桶（冷却期仅抑制强推，不阻断静默便签记录）
         val lastTopicPush = lastPushByTopic[topicKey]
         if (lastTopicPush != null && nowEpochMs - lastTopicPush < budgetConfig.topicCooldownMs) {
+            if (insight) return silentInsight("topic_cooldown")
             val buffered = allowMorningBuffer && summary.isNotBlank()
             val recorded = if (buffered) {
                 bufferForMorning(summary)
@@ -1378,6 +1391,7 @@ class ProactiveRestraintGate(
             nowEpochMs - lastGlobalPushEpochMs < budgetConfig.globalCooldownMs &&
             score < 20
         ) {
+            if (insight) return silentInsight("global_cooldown")
             val buffered = allowMorningBuffer && summary.isNotBlank()
             val recorded = if (buffered) {
                 bufferForMorning(summary)
@@ -1393,6 +1407,7 @@ class ProactiveRestraintGate(
 
         val categoryKey = categoryKeyOf(topicKey)
         if (categoryKey != null && (categoryCountsToday[categoryKey] ?: 0) >= budgetConfig.maxPerCategoryPerDay) {
+            if (insight) return silentInsight("category_cap")
             val buffered = allowMorningBuffer && summary.isNotBlank()
             val recorded = if (buffered) {
                 bufferForMorning(summary)
@@ -1407,6 +1422,7 @@ class ProactiveRestraintGate(
         }
 
         if (pushesToday >= budgetConfig.dailyMaxPushes) {
+            if (insight) return silentInsight("daily_budget")
             val buffered = allowMorningBuffer && summary.isNotBlank()
             val recorded = if (buffered) {
                 bufferForMorning(summary)
@@ -1518,7 +1534,11 @@ class ProactiveRestraintGate(
         if (!file.isFile) return
         val state = runCatching {
             persistenceJson.decodeFromString<PersistedRestraintState>(file.readText())
-        }.getOrNull() ?: return
+        }.getOrElse {
+            System.err.println("Unreadable restraint state, heartbeat disabled")
+            heartbeatConfig = heartbeatSeed.copy(intervalMinutes = 0)
+            return
+        }
         restoreState(state)
     }
 
@@ -1576,8 +1596,9 @@ class ProactiveRestraintGate(
             }
         }
         // 旧文件缺字段时仅用 config/env 种子补齐，已持久化的用户选择在重启后绝不被种子覆盖
-        val loadedInterval = state.heartbeatIntervalMinutes?.takeIf {
-            it == 0 || it in HeartbeatConfig.MIN_ACTIVE_INTERVAL_MINUTES..HeartbeatConfig.MAX_INTERVAL_MINUTES
+        val loadedInterval = state.heartbeatIntervalMinutes?.let { value ->
+            if (value == 0 || value in HeartbeatConfig.MIN_ACTIVE_INTERVAL_MINUTES..HeartbeatConfig.MAX_INTERVAL_MINUTES) value
+            else { System.err.println("Invalid stored heartbeat interval, disabled"); 0 }
         } ?: heartbeatSeed.intervalMinutes
         val loadedMaxDigs = state.heartbeatMaxDigsPerDay?.takeIf {
             it in 0..HeartbeatConfig.MAX_DIGS_PER_DAY

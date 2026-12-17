@@ -80,6 +80,47 @@ class CloudQ6ProactiveDecoupleAndDecisionTest {
     private val shanghai = ZoneId.of("Asia/Shanghai")
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
+    @Test
+    fun heartbeatInsightNeverSendsBeforeAppendOrOnReplay() = runBlocking {
+        val dir = Files.createTempDirectory("insight-append").toFile()
+        val now = epochMsAt(2026, 12, 12, 13, 0)
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ -> UIMessage.assistant("{}") },
+            masterSecretOverride = "append-test", clockMs = { now })
+        try {
+            pairIosWithPush(kernel)
+            val pushes = CopyOnWriteArrayList<PushMessagePayload>()
+            kernel.gatewayState.pushSender = PushSender { pushes.add(it); Result.success(Unit) }
+            val signal = app.amber.cloud.proactive.ProactiveTriggerSignal.ProactiveInsightSignal(
+                "ins_proof", "proof", 0, "评审", "提前确认时间", "cross_source", timestampEpochMs = now)
+            val result = kernel.proactiveEngine.processSignal(signal, "", null, now)
+                as app.amber.cloud.proactive.ProactiveRunResult.PushedAtL3
+            assertEquals(true, kernel.deliverProactiveCardToOwner(result).durablyRecorded)
+            kernel.deliverProactiveCardToOwner(result)
+            assertEquals(1, pushes.size)
+            kernel.orchestrationStore.close()
+            val failed = kernel.deliverProactiveCardToOwner(result.copy(l1Delta = result.l1Delta.copy(signalId = "ins_failed")))
+            assertEquals(false, failed.durablyRecorded)
+            assertEquals(1, pushes.size)
+        } finally { closeKernel(kernel); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun heartbeatSeedDefaultsOnlyWhenMissing() {
+        val dir = Files.createTempDirectory("heartbeat-seed").toFile()
+        try {
+            val vault = app.amber.cloud.security.EnvelopeCredentialVault(File(dir, "vault"), masterSecretOverride = "seed-test")
+            val config = File(dir, "amberd.json")
+            fun interval(env: Map<String, String> = emptyMap()) =
+                CloudConfigLoader.loadAndIngest(config, env, vault).toHeartbeatConfig().intervalMinutes
+            assertEquals(30, interval())
+            config.writeText("""{"proactive":{"heartbeat_interval_minutes":0}}""")
+            assertEquals(0, interval())
+            for ((value, expected) in mapOf("37" to 37, "0" to 0, "invalid" to 0, "1" to 0)) {
+                assertEquals(expected, interval(mapOf(CloudConfigLoader.ENV_PROACTIVE_HEARTBEAT_INTERVAL_MINUTES to value)))
+            }
+        } finally { dir.deleteRecursively() }
+    }
+
     private fun epochMsAt(year: Int, month: Int, day: Int, hour: Int, minute: Int): Long =
         LocalDateTime.of(year, month, day, hour, minute)
             .atZone(shanghai)

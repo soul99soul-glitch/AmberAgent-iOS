@@ -127,6 +127,7 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
                     state.recordAudit("device-context-put", mapOf("device" to device.id))
                     val s = res.snapshot
                     val body = buildJsonObject {
+                        if (device.platform.trim().equals("android", true)) put("notificationBatchSupported", true)
                         put("status", "active")
                         put("deviceId", s.deviceId)
                         put("capturedAtEpochMs", s.capturedAtEpochMs)
@@ -153,6 +154,7 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
             when (val res = state.deviceContextStore.read(device.id)) {
                 is DeviceContextSnapshotStore.ReadResult.Missing -> {
                     val body = buildJsonObject {
+                        if (device.platform.trim().equals("android", true)) put("notificationBatchSupported", true)
                         put("status", "not_shared")
                         put("domains", kotlinx.serialization.json.JsonArray(emptyList()))
                     }
@@ -161,6 +163,7 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
                 is DeviceContextSnapshotStore.ReadResult.Expired -> {
                     state.recordAudit("device-context-get", mapOf("device" to device.id, "status" to "expired"))
                     val body = buildJsonObject {
+                        if (device.platform.trim().equals("android", true)) put("notificationBatchSupported", true)
                         put("status", "expired")
                         put("capturedAtEpochMs", res.capturedAtEpochMs)
                         put("domains", kotlinx.serialization.json.JsonArray(emptyList()))
@@ -171,6 +174,7 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
                     state.recordAudit("device-context-get", mapOf("device" to device.id, "status" to "active"))
                     val s = res.snapshot
                     val body = buildJsonObject {
+                        if (device.platform.trim().equals("android", true)) put("notificationBatchSupported", true)
                         put("status", "active")
                         put("deviceId", s.deviceId)
                         put("capturedAtEpochMs", s.capturedAtEpochMs)

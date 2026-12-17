@@ -64,6 +64,7 @@ sealed class L1Outcome {
         val checkPrompt: String? = null,
         val expiresAtEpochMs: Long? = null,
         val preferActiveDelivery: Boolean = false,
+        val includesNotificationContext: Boolean = false,
         val retryableDedupKey: String? = null,
     ) : L1Outcome() {
         val requiresPrivateConversation: Boolean
@@ -955,6 +956,7 @@ class L1DeterministicFilter(
             deltaSummary = safeBody,
             skipL2 = true,
             preferActiveDelivery = signal.activeDelivery,
+            includesNotificationContext = signal.includesNotificationContext,
             retryableDedupKey = dedupKey,
             expiresAtEpochMs = signal.timestampEpochMs + 72L * 3_600_000L,
         )
