@@ -1236,13 +1236,12 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             answerDelegation(itemId, "已中止刚才的任务，请简短告知用户。")
         case .steer(let instruction):
             if steerActiveDelegation(instruction) {
-                callbacks?.onStatusChanged("已补充要求，继续处理中…", true)
-                answerDelegation(itemId, "已将补充要求加入正在进行的任务，请简短告诉用户。")
+                answerDelegation(itemId, "已转达用户的调整「\(instruction)」。按当前角色简短接一句，回应过就不再说。")
             } else {
-                answerDelegation(itemId, "这项任务无法原位调整，会继续处理原请求。请如实告知用户。")
+                answerDelegation(itemId, "这次调整没传过去，请用自己的话简短说明。")
             }
         case .sideChat:
-            answerDelegation(itemId, "后台任务仍在继续，可以先陪用户聊这一句，请勿重新发起任务。")
+            answerDelegation(itemId, "顺着用户刚才的话自然聊，问进度只说已知情况。别重新委派或重复回应。")
         }
         #else
         startFreshDelegation(itemId: itemId, prompt: prompt)

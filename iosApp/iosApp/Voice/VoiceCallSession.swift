@@ -845,12 +845,85 @@ final class VoiceCallSession {
             conversation: resolvedActiveConversationId, owner: IOSPhoneControlController.shared.ownerRunID)
     }
 
-    private func steerActiveDelegation(_ instruction: String) -> Bool {
-        if let run = activePhoneRun {
-            do { try IOSPhoneControlController.shared.requestHumanTakeover(runID: run) }
-            catch { return false }
+    private var delegationProgress: String? {
+        if let run = activePhoneRun,
+           let phase = AgentLiveActivityController.shared.runningPhonePresentation(run)?.phoneControlPhase {
+            if speechLanguageCode.hasPrefix("zh") {
+                switch phase {
+                case .observing, .resuming: return "我在看现在这个页面。"
+                case .waitingForModel, .deciding: return "我在看下一步怎么走。"
+                case .verifying: return "我在确认刚才那步有没有成功。"
+                case .waitingForUI: return "还在等页面刷新。"
+                case .paused: return "刚才停下了，等你说下一步。"
+                default: break
+                }
+            }
+            return phase.localizedTitle(languageCode: speechLanguageCode)
         }
-        return transport?.steerActiveDelegation(instruction) == true
+        guard let line = activeStatusLine, !line.isEmpty, !VoiceMilestoneThrottle.isInternal(line) else { return nil }
+        return String(line.prefix(60))
+    }
+
+    private func respondToFollowup(_ text: String, correction: Bool, progress: String?) {
+        if !correction && VoiceBargeInPolicy.isLightweightBackchannel(text) {
+            if !isRealtimeFullDuplex { resumeCascadedCapture() }
+            return
+        }
+        if isRealtimeFullDuplex {
+            let context = correction ? "这次调整已交给原任务「\(text)」，还没确认结果。" : "用户刚说「\(text)」。"
+            sendRealtimeContext(context + "刚才的进展是\(progress ?? "暂无新回执")。按当前人设自然接一句，问进度只说已知情况。已经回应就别再说，不要重新委派。", channel: .commentary)
+            return
+        }
+
+        liveUserTranscript = text
+        let reply: String
+        if correction {
+            let action = text.trimmingCharacters(in: .punctuationCharacters)
+                .components(separatedBy: .punctuationCharacters).last?.trimmingCharacters(in: .whitespaces) ?? ""
+            if action.contains("错了") || action.hasPrefix("不是这") {
+                reply = "哦，找错了。我再看看。"
+            } else if ["点", "选", "返回", "往", "去搜", "换成", "改成"].contains(where: action.hasPrefix), action.count <= 14 {
+                reply = "好，我来\(action)。"
+            } else {
+                reply = activePhoneRun == nil ? "好，我按你刚说的改。" : "那我再看一眼屏幕。"
+            }
+        } else if VoiceActiveDelegationRouter.isProgressQuestion(text) {
+            reply = progress ?? "还没拿到结果，等我一下。"
+        } else {
+            resumeCascadedCapture()
+            return
+        }
+        if reply == liveAgentCaption {
+            resumeCascadedCapture()
+        } else {
+            speakTransientPrompt(reply, interruptible: true)
+        }
+    }
+
+    private func steerDelegation(_ instruction: String, phoneRun: String? = nil) {
+        let progress = delegationProgress
+        let added: Bool
+        if let run = phoneRun {
+            if let viewModel = boundViewModel, viewModel.currentRun.state === callConversation,
+               let slot = viewModel.currentRun.slot(forRunId: run), slot === phoneBinding?.slot, slot.isActiveOrQueued {
+                added = viewModel.enqueueSteerMessage(text: instruction, targetRunId: run,
+                    consumesComposer: false, interruptTools: true)
+            } else {
+                added = IOSChatBackgroundGenerationCoordinator.shared.steerActiveJob(
+                    runId: run, message: instruction, interruptTools: true)
+            }
+            if added {
+                do { try IOSPhoneControlController.shared.applyLiveCorrection(runID: run) }
+                catch { deliverInteractionFeedback(error.localizedDescription); return }
+            }
+        } else {
+            added = transport?.steerActiveDelegation(instruction) == true
+        }
+        guard added else {
+            deliverInteractionFeedback("刚才那句没传过去，能再说一遍吗？")
+            return
+        }
+        respondToFollowup(instruction, correction: true, progress: progress)
     }
 
     private func cancelCascadedTurn(_ trimmed: String) {
@@ -870,7 +943,7 @@ final class VoiceCallSession {
     }
 
     @discardableResult
-    private func phoneCommand(_ text: String, final: Bool) -> Bool {
+    private func phoneCommand(_ text: String, final: Bool, interaction: VoicePendingInteraction? = nil) -> Bool {
         guard isActive, !isMuted, !isAudioSessionInterrupted, phase != .reconnecting,
               let run = activePhoneRun, let command = VoicePhoneCommand.parse(text, final: final) else { return false }
         let controller = IOSPhoneControlController.shared
@@ -894,17 +967,12 @@ final class VoiceCallSession {
                 }
                 activeStatusLine = "已取消手机任务"
             case .change(let instruction):
-                try controller.requestHumanTakeover(runID: run)
-                let added: Bool
-                if let viewModel = boundViewModel, viewModel.currentRun.state === callConversation,
-                   let slot = viewModel.currentRun.slot(forRunId: run), slot === phoneBinding?.slot, slot.isActiveOrQueued {
-                    added = viewModel.enqueueSteerMessage(text: instruction, targetRunId: run, consumesComposer: false)
-                } else {
-                    added = IOSChatBackgroundGenerationCoordinator.shared.steerActiveJob(runId: run, message: instruction)
-                }
-                activeStatusLine = added ? "已补充要求，说继续后重新查看屏幕" : "已暂停，未能补充要求"
+                guard interaction == nil, currentObservedPendingInteraction() == nil else { return false }
+                steerDelegation(instruction, phoneRun: run)
+                return true
             }
         } catch { activeStatusLine = error.localizedDescription }
+        if final && !isRealtimeFullDuplex && command != .cancel { resumeCascadedCapture() }
         return true
     }
     @ObservationIgnored private var transportGeneration = 0
@@ -948,6 +1016,7 @@ final class VoiceCallSession {
     @ObservationIgnored private var isSpeakingASRActive = false
     @ObservationIgnored private var didStartCascadedAudioPipeline = false
     @ObservationIgnored private var pendingUserTranscript = ""
+    @ObservationIgnored private var pendingTurnStartedDelegation = false
     @ObservationIgnored private var provisionalUserMessageId: String?
     @ObservationIgnored private var activeCallId: String?
     @ObservationIgnored private var realtimeAssistantBuffer = ""
@@ -1565,10 +1634,19 @@ final class VoiceCallSession {
         noteUserInteraction()
         let interaction = interactionAtSpeechStart
         resetUserUtterance()
+        if phase == .speaking, transport?.hasActiveDelegation == true, !hasReceivedTextInCurrentTurn {
+            if VoiceBargeInPolicy.isLightweightBackchannel(trimmed),
+               activePhoneRun == nil || VoicePhoneCommand.parse(trimmed, final: true) != .resume {
+                if isSpeakingASRActive { startASR() }
+                return
+            }
+            interruptAndListen(startASRNatively: false)
+            phase = .acting
+        }
         if phase == .hearing, transport?.hasActiveDelegation == true {
             phase = .acting
         }
-        if phoneCommand(trimmed, final: true) {
+        if phoneCommand(trimmed, final: true, interaction: interaction) {
             if phase == .hearing { phase = .listening }
             return
         }
@@ -1591,23 +1669,10 @@ final class VoiceCallSession {
                 cancelCascadedTurn(trimmed)
                 return
             case .steer(let instruction):
-                if steerActiveDelegation(instruction) {
-                    liveUserTranscript = trimmed
-                    activeStatusLine = activePhoneRun == nil ? "已补充要求，继续处理中…" : "已补充要求，说继续后重新查看屏幕"
-                    showTransientFallbackNotice("已将你的补充要求加入正在执行的任务")
-                } else {
-                    speakTransientPrompt(activePhoneRun == nil ? "当前任务无法中途调整，会继续处理原请求。" : "未能补充要求，请检查手机任务。")
-                    return
-                }
-                resumeCascadedCapture()
+                steerDelegation(instruction)
                 return
             case .sideChat:
-                liveUserTranscript = trimmed
-                if VoiceBargeInPolicy.isLightweightBackchannel(trimmed) {
-                    resumeCascadedCapture()
-                } else {
-                    speakTransientPrompt("后台任务还在继续。")
-                }
+                respondToFollowup(trimmed, correction: false, progress: delegationProgress)
                 return
             }
         }
@@ -1838,9 +1903,12 @@ final class VoiceCallSession {
         if phase == .listening || phase == .interrupted || phase == .speaking {
             phase = .hearing
         }
-        if pendingUserTranscript.isEmpty { provisionalUserMessageId = nil }
+        if pendingUserTranscript.isEmpty {
+            provisionalUserMessageId = nil
+            pendingTurnStartedDelegation = false
+        }
         pendingUserTranscript.append(delta)
-        phoneCommand(pendingUserTranscript, final: false)
+        if !pendingTurnStartedDelegation { phoneCommand(pendingUserTranscript, final: false) }
         liveUserTranscript = String(pendingUserTranscript.suffix(120))
     }
 
@@ -1849,6 +1917,8 @@ final class VoiceCallSession {
         gracefulHangup.realtimeTurnBegan()
         clearFallbackNotice()
         let buffered = pendingUserTranscript
+        let alreadyDelegated = pendingTurnStartedDelegation && !buffered.isEmpty
+        pendingTurnStartedDelegation = false
         pendingUserTranscript = ""
         liveUserTranscript = ""
         let existingUserMsgId = provisionalUserMessageId
@@ -1884,9 +1954,12 @@ final class VoiceCallSession {
             }
         }
 
+        // A late transcript finalizes the original request, not a correction to itself.
+        if alreadyDelegated { return }
+
         // 1. Check if this spoken turn answers a pending tool approval or `ask_user` gate.
         guard !isMuted, !isAudioSessionInterrupted, phase != .reconnecting else { return }
-        suppressRealtimeDelegationForUserTurn = phoneCommand(resolvedText, final: true) ||
+        suppressRealtimeDelegationForUserTurn = phoneCommand(resolvedText, final: true, interaction: interaction) ||
             tryResolvePendingInteraction(withUtterance: resolvedText, boundTo: interaction)
         if suppressRealtimeDelegationForUserTurn {
             return
@@ -1908,15 +1981,9 @@ final class VoiceCallSession {
                 activeStatusLine = "已停止任务"
                 deliverInteractionFeedback("已停止任务。")
             case .steer(let instruction):
-                if steerActiveDelegation(instruction) {
-                    activeStatusLine = activePhoneRun == nil ? "已补充要求，继续处理中…" : "已补充要求，说继续后重新查看屏幕"
-                    sendRealtimeContext("用户的补充要求已加入正在执行的任务，请简短回应。", channel: .commentary)
-                } else {
-                    deliverInteractionFeedback(activePhoneRun == nil ? "当前任务无法中途调整，会继续处理原请求。" : "未能补充要求，请检查手机任务。")
-                }
+                steerDelegation(instruction)
             case .sideChat:
-                // Leave background delegation running undisturbed while voice model chats naturally.
-                break
+                respondToFollowup(resolvedText, correction: false, progress: delegationProgress)
             }
             return
         }
@@ -1926,6 +1993,7 @@ final class VoiceCallSession {
         guard isActive else { return }
         clearFallbackNotice()
         isDelegationInFlight = true
+        pendingTurnStartedDelegation = !pendingUserTranscript.isEmpty
         realtimeAcknowledgementBuffer += realtimeAssistantBuffer
         realtimeAssistantBuffer = ""
         persistProvisionalUserTranscript()
@@ -2706,7 +2774,7 @@ final class VoiceCallSession {
 
     /// Speaks a short system prompt (approval announcement, reprompt, or image summary)
     /// in cascaded mode without cancelling any underlying pending run, then returns to listening.
-    private func speakTransientPrompt(_ text: String) {
+    private func speakTransientPrompt(_ text: String, interruptible: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isActive, !isRealtimeFullDuplex, !trimmed.isEmpty, !isAudioSessionInterrupted else { return }
         let store = boundSettingsStore ?? IOSSharedSettingsStore()
@@ -2718,9 +2786,11 @@ final class VoiceCallSession {
         asrService?.stopListening()
         resetUserUtterance()
         isSpeakingASRActive = false
-        isSpeakingInteractionPrompt = true
+        isSpeakingInteractionPrompt = !interruptible
         isTTSStillPlaying = true
+        if interruptible { phase = .speaking }
         updatePipelineSpeakingGate()
+        if interruptible { updateSpeakingASR() }
         ttsPlayer.beginStreamingSession(
             profile: profile,
             apiKey: apiKey,
@@ -2729,10 +2799,16 @@ final class VoiceCallSession {
             manageAudioKeepAlive: false
         ) { [weak self] in
             guard let self, self.callGeneration == generation else { return }
+            if interruptible {
+                guard self.phase == .speaking, !self.hasReceivedTextInCurrentTurn else { return }
+                self.phase = self.transport?.hasActiveDelegation == true ? .acting : .listening
+                self.isSpeakingASRActive = false
+            }
             self.isSpeakingInteractionPrompt = false
             self.isTTSStillPlaying = false
             self.pacing.interacted(at: .now, user: false)
             self.updatePipelineSpeakingGate()
+            if interruptible && self.didBeginUserUtterance { return }
             if self.phase == .acting || self.phase == .thinking {
                 self.resumeCascadedCapture()
             } else {

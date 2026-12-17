@@ -669,6 +669,7 @@ enum VoiceActiveDelegationRouter {
     ]
 
     private static let steerPrefixes: [String] = [
+        "不是这个", "不是这家", "不对", "弄错了", "点错了", "返回一下", "去搜", "换一家", "选第", "重新找", "别选", "我要的是",
         "补充一下", "补充", "改成", "换用", "换成", "改为", "不要用",
         "别用", "只看", "只要", "加上", "再加", "帮我加", "其实我要", "其实不用",
         "顺带", "另外帮我", "还要", "记得", "注意", "限制在", "重点看", "优先看",
@@ -682,15 +683,21 @@ enum VoiceActiveDelegationRouter {
     ]
 
     private static let statusQuestions: [String] = [
-        "怎么样了", "好了吗", "还要多久", "进度怎么样", "进度如何", "做到哪了", "查到哪了",
+        "到哪一步", "到哪了", "现在在干嘛", "在做什么", "有进展吗", "进度呢", "进展如何",
+        "怎么样了", "好了吗", "还要多久", "进度怎么样", "进度如何", "弄好了没", "找到没", "找到了吗",
         "any progress", "how much longer", "how's it going"
     ]
+
+    static func isProgressQuestion(_ text: String) -> Bool {
+        let lowered = text.lowercased()
+        return statusQuestions.contains(where: lowered.contains)
+    }
 
     static func route(utterance rawUtterance: String) -> VoiceActiveDelegationRoute {
         let trimmed = rawUtterance.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .sideChat }
         let lowered = trimmed.lowercased()
-        if statusQuestions.contains(where: { lowered.contains($0) }) {
+        if isProgressQuestion(lowered) {
             return .sideChat
         }
 

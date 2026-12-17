@@ -69,7 +69,55 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(VoiceActiveDelegationRouter.route(utterance: "帮我改成热的"), .steer(instruction: "帮我改成热的"))
         XCTAssertNil(VoicePhoneCommand.parse("帮我改成热的", final: false))
         XCTAssertEqual(VoicePhoneCommand.parse("算了", final: true), .cancel)
-        for word in ["嗯", "好的", "你继续说", "继续？"] { XCTAssertNil(VoicePhoneCommand.parse(word, final: true)) }
+        for text in ["点错了，点下面那个", "返回一下", "不是这家店", "往左滑", "去搜罗森", "选第二个", "不是这个，点下面那个"] {
+            XCTAssertNil(VoicePhoneCommand.parse(text, final: false))
+            XCTAssertEqual(VoicePhoneCommand.parse(text, final: true), .change(text))
+        }
+        XCTAssertEqual(VoicePhoneCommand.parse("我来操作", final: true), .takeover)
+        XCTAssertEqual(VoicePhoneCommand.parse("接着来", final: true), .resume)
+        XCTAssertEqual(VoicePhoneCommand.parse("不用弄了", final: true), .cancel)
+        for word in ["嗯", "好的", "你继续说", "继续？", "做到哪一步了？", "OK"] { XCTAssertNil(VoicePhoneCommand.parse(word, final: true)) }
+    }
+
+    func testDelegationCorrectionsAndProgressOnBothVoicePaths() async throws {
+        for realtime in [false, true] {
+            for utterance in ["点错了，点下面那个", "做到哪了？"] {
+                let settings = makeIsolatedSettingsStore()
+                let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+                let transport = StubVoiceCallTransport()
+                transport.handlesFullDuplexAudio = realtime
+                let asr = StubVoiceASRService()
+                let session = VoiceCallSession(
+                    permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+                    audioPipeline: StubVoiceAudioPipeline(), ttsPlayer: IOSTTSPlayer(),
+                    asrFactory: { _ in asr }, transportFactory: { transport })
+                await session.startCall(viewModel: model, sharedSettings: settings)
+                defer { session.endCall() }
+                if !realtime { asr.onFinalTranscript?("帮我找家店") }
+                transport.hasActiveDelegation = true
+                if realtime {
+                    transport.callbacks?.onUserTranscriptDelta?("original", "去搜罗森")
+                    transport.callbacks?.onDelegationStarted?("run")
+                    transport.callbacks?.onUserTurnCompleted?("original", "去搜罗森")
+                    XCTAssertTrue(transport.steers.isEmpty)
+                }
+                transport.callbacks?.onStatusChanged("正在找罗森", true)
+                let before = transport.cancelCount
+                if realtime {
+                    transport.callbacks?.onUserTurnCompleted?("turn", utterance)
+                    for _ in 0..<50 where !transport.contexts.contains(where: { $0.contains(utterance) }) {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                    XCTAssertTrue(transport.contexts.contains { $0.contains(utterance) && $0.contains("正在找罗森") })
+                    XCTAssertEqual(transport.callbacks?.shouldSuppressDelegation?(), true)
+                } else {
+                    asr.onFinalTranscript?(utterance)
+                    XCTAssertTrue(session.liveAgentCaption.contains(utterance.hasPrefix("点") ? "点下面那个" : "正在找罗森"))
+                }
+                XCTAssertEqual(transport.steers, utterance.hasPrefix("点") ? [utterance] : [])
+                XCTAssertEqual(transport.cancelCount, before)
+            }
+        }
     }
 
     func testPermissionWaitDoesNotConsumeLocationDeadline() async throws {
@@ -1651,6 +1699,11 @@ private final class StubVoiceASRService: VoiceASRServiceProtocol {
 @MainActor
 private final class StubVoiceCallTransport: VoiceCallTransport {
     var hasActiveDelegation = false
+    var steers: [String] = []
+    func steerActiveDelegation(_ instruction: String) -> Bool {
+        steers.append(instruction)
+        return true
+    }
     let transportName = "stub"
     var handlesFullDuplexAudio = false
     var beforeInjection: (() async -> Void)?

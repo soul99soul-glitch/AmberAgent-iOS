@@ -1479,7 +1479,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             let suppressed = GeminiLiveWireProtocol.buildToolResponseMessage(
                 callId: call.id,
                 name: call.name,
-                resultText: "本地语音审批正在处理中，已跳过重复委派。",
+                resultText: "这句已由通话端处理，不要重复委派或播报。",
                 ok: true, model: model, scheduling: "SILENT"
             )
             Task { @MainActor [weak self] in

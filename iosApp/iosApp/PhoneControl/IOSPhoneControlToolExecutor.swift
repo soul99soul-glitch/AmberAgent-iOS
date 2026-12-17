@@ -219,6 +219,10 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         do {
             while true {
                 let generation = try await controller.waitForAutomationResume(lease)
+                if controller.isReplanningCorrection(runID: runID) {
+                    fields["reason_code"] = "user_correction"
+                    fields["message"] = "用户刚调整了要求。请结合最新指示和界面重新规划，不重放之前的步骤。"
+                }
                 try Task.checkCancellation()
                 let runner: PhoneRunnerClient
                 switch await prepareRunner() {

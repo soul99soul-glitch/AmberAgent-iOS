@@ -155,6 +155,10 @@ final class IOSChatBackgroundGenerationCoordinator {
     }
 
     func steerActiveJob(runId: String, message: String) -> Bool {
+        steerActiveJob(runId: runId, message: message, interruptTools: false)
+    }
+
+    func steerActiveJob(runId: String, message: String, interruptTools: Bool) -> Bool {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let job = activeJobs.values.first(where: { $0.runId == runId }),
@@ -171,7 +175,8 @@ final class IOSChatBackgroundGenerationCoordinator {
             status: .received
         )
         state.steerQueue.append(entry)
-        job.interjections.signalModelBoundaryOnly()
+        if interruptTools { job.interjections.signal() }
+        else { job.interjections.signalModelBoundaryOnly() }
         return true
     }
 

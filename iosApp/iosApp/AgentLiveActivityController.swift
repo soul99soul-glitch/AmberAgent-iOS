@@ -367,7 +367,7 @@ final class AgentLiveActivityController {
         }
     }
 
-    private func runningPhonePresentation(_ runID: String) -> AgentActivityPresentation? {
+    func runningPhonePresentation(_ runID: String) -> AgentActivityPresentation? {
         if let pending = pendingStarts[runID] {
             guard pending.revocation == nil, pending.presentation.phase == .running else { return nil }
             return pending.presentation

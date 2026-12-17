@@ -623,6 +623,73 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
         XCTAssertLessThanOrEqual(harness.http.sourceCount, 5, "Read-only postcondition checks must stay bounded")
     }
 
+    func testLiveCorrectionInvalidatesFlowAndGoalWithoutHumanPause() async throws {
+        let gate = HandoffReplyGate()
+        let h = try await Harness(postGate: gate, flowMode: .completes, onHandoff: { _, state in
+            XCTAssertFalse(state == .pausing || state == .paused)
+        })
+        defer { h.dispose(); gate.release() }
+        let signal = IOSLiveInterjectionSignal()
+        let flow = IOSChatForegroundFixtures.assistantMessage(parts: [UIMessagePart.Tool(
+            toolCallId: "flow", toolName: "phone_run_flow", input: flowArguments, output: [],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)])
+        let provider = PhonePlanningProvider(script: [flow, IOSChatForegroundFixtures.assistantText("replanned")])
+        let engine = phonePlanningEngine(harness: h, provider: provider)
+        let correction = "点错了，点下面那个"
+        let task = Task {
+            await engine.run(providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
+                messages: [IOSChatForegroundFixtures.userMessage("Advance")],
+                params: IOSPhoneAutomationRequestPolicyTests.params(),
+                drainSteer: { signal.revision > 0 ? [IOSChatForegroundFixtures.userMessage(correction)] : [] },
+                interjections: signal)
+        }
+        defer { task.cancel() }
+        await fulfillment(of: [gate.started], timeout: 2)
+        signal.signal()
+        try h.controller.applyLiveCorrection(runID: h.runID)
+        XCTAssertNil(h.controller.dispatchLease(runID: h.runID))
+        gate.release()
+        let result = await task.value
+        XCTAssertEqual(result.messages.last?.toText(), "replanned")
+        XCTAssertEqual(provider.uploads.count, 2)
+        let upload = try XCTUnwrap(provider.uploads.last)
+        XCTAssertTrue(upload.contains { $0.role == .user && $0.toText() == correction })
+        let receipt = IOSChatForegroundFixtures.toolOutputText(toolCallId: "flow", in: upload)
+        XCTAssertTrue(receipt.contains("user_correction"))
+        XCTAssertTrue(receipt.contains("prior_tool_receipt"))
+        XCTAssertTrue(receipt.contains("stage-1") || receipt.contains("First step complete"))
+        XCTAssertEqual(h.http.mutationPaths, ["/elements", "/element/FRESH/click"])
+        XCTAssertEqual(h.controller.handoffState(runID: h.runID), .automated)
+
+        // A goal emitted just before an idle correction cannot run against the old screen.
+        try h.controller.applyLiveCorrection(runID: h.runID)
+        let goal = #"{"goal":"Advance","bundle_id":"app.test","actions":[{"action":"tap","target":{"identifier":"item"}}],"completion":{"kind":"visible","target":{"identifier":"done"}}}"#
+        let outcome = await h.executor.execute(name: "phone_run_goal", arguments: goal, isUserInitiated: true)
+        guard case .replanRequired(let parts) = outcome else { return XCTFail("Stale goal must replan") }
+        let fields = try object(XCTUnwrap(parts.first as? UIMessagePart.Text).text)
+        XCTAssertEqual(fields["fresh_observation_available"] as? Bool, true)
+        XCTAssertEqual(fields["outcome"] as? String, "not_sent")
+        XCTAssertEqual(h.http.mutationPaths, ["/elements", "/element/FRESH/click"])
+        await h.controller.stop(runID: h.runID)
+    }
+
+    func testLiveCorrectionResumesPausedRead() async throws {
+        let h = try await Harness()
+        defer { h.dispose() }
+        try h.controller.requestHumanTakeover(runID: h.runID)
+        let execution = PendingExecution()
+        let task = execution.start(executor: h.executor, name: "phone_observe", arguments: "{}")
+        defer { task.cancel() }
+        await fulfillment(of: [execution.started], timeout: 2)
+        try h.controller.applyLiveCorrection(runID: h.runID)
+        await fulfillment(of: [execution.finished], timeout: 2)
+        guard case .replanRequired = execution.outcome else { return XCTFail() }
+        XCTAssertEqual(h.controller.handoffState(runID: h.runID), .automated)
+        XCTAssertEqual(h.http.sourceCount, 1)
+        XCTAssertTrue(h.http.mutationPaths.isEmpty)
+        await h.controller.stop(runID: h.runID)
+    }
+
     func testHumanTakeoverStopsOriginalFlowAndPreservesAcknowledgedStepReceipt() async throws {
         let gate = HandoffReplyGate()
         let paused = expectation(description: "Flow receipt acknowledges the requested pause")

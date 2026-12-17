@@ -1585,6 +1585,8 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertEqual(executor.cancelledCount, 0)
         XCTAssertTrue(transport.hasActiveDelegation)
 
+        XCTAssertFalse(signalingClient.socket.sentTexts.contains { $0.contains("后台任务仍在继续") })
+
         // 4. Steer arrives while del-1 is running -> steers in place without cancelling del-1.
         signalingClient.socket.enqueueIncoming("""
         {"type":"delegation.created","item":{"id":"del-steer","type":"delegation","target":"client","content":[{"type":"input_text","text":"对了，只看上午出发的航班"}]}}
@@ -1596,7 +1598,7 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         signalingClient.socket.enqueueIncoming("""
         {"type":"delegation.created","item":{"id":"del-no-steer","target":"client","text":"补充一下，只看直飞"}}
         """)
-        try await waitUntil { signalingClient.socket.sentTexts.contains { $0.contains("会继续处理原请求") } }
+        try await waitUntil { signalingClient.socket.sentTexts.contains { $0.contains("这次调整没传过去") } }
         XCTAssertEqual(executor.startedItemIds, ["del-1"])
 
         // 5. Complete del-1 with rich Markdown + code + URL -> outbound payload is dual-track formatted.

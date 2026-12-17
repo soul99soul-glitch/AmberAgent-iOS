@@ -7,7 +7,7 @@ import SwiftUI
 
 extension ChatViewModel {
 
-    func enqueueSteerMessage(text: String, targetRunId: String? = nil, consumesComposer: Bool = true, routing: Bool = false) -> Bool {
+    func enqueueSteerMessage(text: String, targetRunId: String? = nil, consumesComposer: Bool = true, routing: Bool = false, interruptTools: Bool = false) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = consumesComposer ? pendingImages : []
         let selectedFile = consumesComposer ? pendingSelectedFilePreview : nil
@@ -36,7 +36,7 @@ extension ChatViewModel {
             guard state.pendingAssistantRegeneration == nil else { return }
             _ = await self?.persistMessages(state: state)
         }
-        if !routing { signalSteer(for: entry, state: state) }
+        if !routing { signalSteer(for: entry, state: state, interruptTools: interruptTools) }
         if consumesComposer {
             inputText = ""
             invalidateSuggestionRequest()
@@ -49,9 +49,9 @@ extension ChatViewModel {
         return true
     }
 
-    func signalSteer(for entry: IOSSteerQueueEntry, state: ChatConversationRunState) {
+    func signalSteer(for entry: IOSSteerQueueEntry, state: ChatConversationRunState, interruptTools: Bool = false) {
         let hasAttachments = !entry.images.isEmpty || entry.selectedFile != nil
-        let immediateInterrupt = ChatInboundTurnTriage.requiresImmediateInterrupt(
+        let immediateInterrupt = interruptTools || ChatInboundTurnTriage.requiresImmediateInterrupt(
             text: entry.text,
             attachments: hasAttachments
         )

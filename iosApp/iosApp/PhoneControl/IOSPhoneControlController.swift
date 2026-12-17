@@ -579,23 +579,36 @@ final class IOSPhoneControlController {
     func requestHumanTakeover(runID: String) throws {
         var context = try handoffOwner(runID: runID)
         guard context.handoffState != .pausing, context.handoffState != .paused else { return }
-        context.approval = nil
-        context.countdownWait?.cancel()
-        context.countdown = nil
-        context.takeoverGeneration += 1
-        context.needsFreshObservation = true
+        context.invalidatePlan(forCorrection: false)
         context.handoffState = context.activeTool == nil ? .paused : .pausing
         owner = context
         onHandoffChange(runID, context.handoffState)
     }
 
     func resumeAutomation(runID: String) throws {
-        var context = try handoffOwner(runID: runID)
+        let context = try handoffOwner(runID: runID)
         if context.handoffState == .resuming { return }
         guard context.handoffState == .paused else {
             throw context.handoffState == .pausing
                 ? IOSPhoneControlHandoffError.operationInFlight : IOSPhoneControlHandoffError.notPaused
         }
+        beginReobservation(context)
+    }
+
+    // Supersede unsent gestures immediately. The active tool still owns its receipt.
+    func applyLiveCorrection(runID: String) throws {
+        var context = try handoffOwner(runID: runID)
+        context.invalidatePlan(forCorrection: true)
+        beginReobservation(context)
+    }
+
+    func isReplanningCorrection(runID: String) -> Bool {
+        owner?.runID == runID && owner?.liveCorrection == true
+    }
+
+    private func beginReobservation(_ current: Owner) {
+        var context = current
+        let runID = context.runID
         context.handoffState = .resuming
         context.handoffFailure = nil
         let waiter = context.resumeWaiter
@@ -804,6 +817,7 @@ final class IOSPhoneControlController {
         var context = try handoffOwner(runID: lease.runID, sessionID: lease.sessionID)
         guard context.takeoverGeneration == generation, context.handoffState == .resuming,
               context.needsFreshObservation else { return false }
+        context.liveCorrection = false
         context.needsFreshObservation = false
         context.handoffState = .automated
         owner = context
@@ -1393,6 +1407,16 @@ final class IOSPhoneControlController {
         var handoffFailure: String?
         var takeoverGeneration = 0
         var needsFreshObservation = false
+        var liveCorrection = false
+
+        mutating func invalidatePlan(forCorrection: Bool) {
+            approval = nil
+            countdownWait?.cancel()
+            countdown = nil
+            takeoverGeneration += 1
+            needsFreshObservation = true
+            liveCorrection = forCorrection
+        }
         var approval: (id: String, action: PhoneAction, observationID: String, target: String)?
         var countdownTarget: String?
         var countdown: String?
