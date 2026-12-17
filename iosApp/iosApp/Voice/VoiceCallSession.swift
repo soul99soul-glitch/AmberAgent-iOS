@@ -755,7 +755,7 @@ final class VoiceCallSession {
     }
 
     func startInChat(viewModel: ChatViewModel, sharedSettings: IOSSharedSettingsStore) async {
-        let bot = SpecialistBotStore.shared.findByConversationId(viewModel.currentConversationId?.toHexDashString())
+        let bot = specialistBotStore.findByConversationId(viewModel.currentConversationId?.toHexDashString())
         let gateway = MacGatewayStore.shared
         await startCall(
             viewModel: viewModel, sharedSettings: sharedSettings,

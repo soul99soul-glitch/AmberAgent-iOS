@@ -417,6 +417,7 @@ final class ChatRuntimeContextBuilderTests: XCTestCase {
         let botSys = try XCTUnwrap(botOut.first(where: { $0.role == MessageRole.system })?.toText())
         XCTAssertTrue(botSys.contains("<host-core-discipline authority=\"1\" immutable=\"true\">"))
         XCTAssertTrue(botSys.contains("代码评审"))
+        XCTAssertTrue(botSys.contains("【语音通话边界】"))
         XCTAssertFalse(botSys.contains("<operating-guide>"))
 
         var childBuilder = builderA
@@ -425,6 +426,7 @@ final class ChatRuntimeContextBuilderTests: XCTestCase {
         let childSys = try XCTUnwrap(childOut.first(where: { $0.role == MessageRole.system })?.toText())
         XCTAssertTrue(childSys.contains("<host-core-discipline authority=\"1\" immutable=\"true\">"))
         XCTAssertFalse(childSys.contains("<operating-guide>"))
+        XCTAssertFalse(childSys.contains("【语音通话边界】"))
         XCTAssertFalse(childSys.contains("Rule A"))
 
         for version in [PromptRendererVersion.v1, .v2] {

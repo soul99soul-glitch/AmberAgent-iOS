@@ -231,7 +231,7 @@ extension ChatViewModel {
         let visibleBridgeNames = Set(state.toolExposureBridge?.visibleTools().map(\.name) ?? [])
         let isMainSession = !state.isOrchestratedChild && !isSpecialistBot
         let hasDelegation = isMainSession && !isHandoffOpenTurn && (fullBridgeNames.contains("spawn_agent") || visibleBridgeNames.contains("spawn_agent"))
-        let hasVoiceBoundary = isMainSession && (fullBridgeNames.contains(VoiceCallTool.name) || visibleBridgeNames.contains(VoiceCallTool.name))
+        let hasVoiceBoundary = !state.isOrchestratedChild && (fullBridgeNames.contains(VoiceCallTool.name) || visibleBridgeNames.contains(VoiceCallTool.name))
         let hasShortcutActive = visibleBridgeNames.contains(where: { IOSShortcutAuthoringToolCatalog.toolNames.contains($0) })
         let hasWorkspaceActive = sharedSettings.isCapabilityGateEnabled(.workspace)
             && visibleBridgeNames.contains(where: { IOSWorkspaceToolCatalog.supportedToolNames.contains($0) })
@@ -777,7 +777,7 @@ extension ChatViewModel {
                 toolDeclarations.append(contentsOf: PersonalTodoToolCatalog.declarations)
                 toolDeclarations.append(LeaveNoteToolCatalog.declaration)
                 toolDeclarations.append(contentsOf: IOSRelayToolCatalog.declarations(onlineDevices: onlineDevices))
-                if !isSpecialistBot { toolDeclarations.append(VoiceCallSession.toolDeclaration) }
+                toolDeclarations.append(VoiceCallSession.toolDeclaration)
             }
             toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.baseBlock4Tools)
             // P3-a/P3-c: exec & wait tools (only declared when switch enabled).
@@ -795,6 +795,10 @@ extension ChatViewModel {
                !dynamicCatalog.recipeTools.isEmpty {
                 toolDeclarations.append(contentsOf: dynamicCatalog.recipeDeclarations())
                 recipeSearchInfo = dynamicCatalog.searchInfoByName
+            }
+            // The shared bridge automatically makes declared soul updates resident.
+            if isSpecialistBot {
+                toolDeclarations.removeAll { $0.name == AgentSoulToolCatalog.updateToolName }
             }
             if !excludedToolNames.isEmpty {
                 toolDeclarations.removeAll { excludedToolNames.contains($0.name) }
@@ -868,12 +872,10 @@ extension ChatViewModel {
                 IOSRelayToolCatalog.deviceScreenRecordToolName,
                 IOSRelayToolCatalog.deviceSendFileToolName,
                 IOSRelayToolCatalog.delegateToToolName,
+                VoiceCallTool.name,
             ]
             if canCreateSpecialistBot {
                 residentTools.append(BotCollaborationToolCatalog.createToolName)
-            }
-            if !isSpecialistBot {
-                residentTools.append(VoiceCallTool.name)
             }
             if declaresNativeUI {
                 residentTools.append(nativeTool)

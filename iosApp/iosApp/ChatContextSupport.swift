@@ -699,7 +699,7 @@ struct ChatRuntimeContextBuilder {
                 )
             )
         }
-        if isMainSession && includeVoiceBoundaryModule {
+        if includeVoiceBoundaryModule {
             staticSystemSections.append(
                 PromptTranscript.shared.sectionMessage(
                     name: "voiceBoundary",

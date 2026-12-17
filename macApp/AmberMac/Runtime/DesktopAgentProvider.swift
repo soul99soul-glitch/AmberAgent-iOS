@@ -164,7 +164,7 @@ import CryptoKit
             if DesktopCloudHealthTools.allToolNames.contains(declaration.name) {
                 return context.executeHealthTool != nil
             }
-            return !context.isSpecialistBot || declaration.name != "agent_soul_update"
+            return !context.isSpecialistBot || (declaration.name != "agent_soul_update" && declaration.name != "ask_user")
         }
         // §4.1: Hard-strip cross-device messaging tools during incoming roundtrip turns while preserving local tools.
         declarations = DesktopToolRegistry.filteredDeclarationsForRoundtrip(declarations, roundtripId: context.roundtripId)

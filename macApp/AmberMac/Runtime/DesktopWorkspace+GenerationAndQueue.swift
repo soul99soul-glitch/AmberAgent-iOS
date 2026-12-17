@@ -665,7 +665,7 @@ extension DesktopWorkspace {
         if !generationOrder.contains(conversationID) { generationOrder.append(conversationID) }
         do {
             let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
-            let executeVoiceCall = (disableTools || isSpecialistBotSession) ? nil : voiceCallExecutor(for: conversationID)
+            let executeVoiceCall = disableTools ? nil : voiceCallExecutor(for: conversationID)
             let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
             let executeHealthTool: (@MainActor @Sendable (String, String) async -> String)?
             let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?

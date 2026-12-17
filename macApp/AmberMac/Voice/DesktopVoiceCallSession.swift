@@ -690,10 +690,12 @@ final class DesktopVoiceCallSession {
         return VoiceCallTool.result(sameConversation ? "already_active" : "busy_in_other_conversation", ok: sameConversation)
     }
 
-    fileprivate func toolStatus(appActive: Bool, preferredRealtime: Bool) -> String {
-        VoiceCallTool.status(
-            phase: phase, realtime: isActive ? callEngineMode == .codexRealtime : preferredRealtime,
-            conversationID: isActive ? activeConversationID?.uuidString.lowercased() : nil,
+    fileprivate func toolStatus(for conversationID: UUID, appActive: Bool, preferredRealtime: Bool) -> String {
+        let ownsCall = callOwnerID == conversationID
+        return VoiceCallTool.status(
+            phase: ownsCall || !isActive ? phase : .idle,
+            realtime: ownsCall ? callEngineMode == .codexRealtime : preferredRealtime,
+            conversationID: ownsCall ? conversationID.uuidString.lowercased() : nil,
             appActive: appActive, microphone: Self.microphonePermission
         )
     }
@@ -1623,6 +1625,7 @@ extension DesktopWorkspace {
             switch request.action {
             case .status:
                 return self.voiceCall.toolStatus(
+                    for: conversationID,
                     appActive: NSApp?.isActive == true,
                     preferredRealtime: self.settings.voiceSettings.callEngineMode == .codexRealtime
                 )

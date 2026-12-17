@@ -17,6 +17,7 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         dir: URL,
         initialConversations: [DesktopConversation]? = nil,
         provider: (any DesktopTextProvider)? = nil,
+        voiceCall: DesktopVoiceCallSession? = nil,
         loadFromStorage: Bool = false,
         storageOverride: (any DesktopConversationStorage)? = nil
     ) throws -> DesktopWorkspace {
@@ -42,7 +43,8 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
             initialConversations: loadFromStorage ? nil : initial,
             knowledge: knowledge,
             agentSoul: soul,
-            specialistBots: botStore
+            specialistBots: botStore,
+            voiceCall: voiceCall
         )
     }
 
@@ -459,6 +461,44 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         XCTAssertEqual(provider.contexts.last?.conversationID, main.id)
         XCTAssertEqual(provider.contexts.last?.relayHop, 2)
         XCTAssertEqual(workspace.specialistBots.find(id: bot.id)?.unreadCount, 1)
+    }
+
+    func testSpecialistVoiceToolControlsOnlyItsOwnCall() async throws {
+        let provider = BotTestControlledProvider()
+        let main = DesktopConversation(title: "主对话")
+        let session = DesktopVoiceCallSession(
+            permissionChecker: DesktopVoiceAndRealtimeTests.StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: DesktopVoiceAndRealtimeTests.StubAudioPipeline(),
+            asrFactory: { _ in DesktopVoiceAndRealtimeTests.StubASRService() },
+            transportFactory: { DesktopVoiceAndRealtimeTests.StubCascadedTransport() }
+        )
+        let workspace = try makeWorkspace(dir: makeTempDirectory(), initialConversations: [main],
+                                          provider: provider, voiceCall: session)
+        let bot = try workspace.createSpecialistBot(name: "健康助手", rolePrompt: "负责健康")
+        let started = await workspace.startAgentVoiceCall(conversationID: bot.conversationID, acceptedInvitation: true)
+        defer { session.endCall() }
+        XCTAssertEqual(VoiceCallTool.resultStatus(started), "started")
+        XCTAssertNotNil(workspace.sendVoiceCallMessage("请挂断", in: bot.conversationID, voiceCallID: "call"))
+        let owner = try XCTUnwrap(provider.contexts.last?.executeVoiceCall)
+        let other = workspace.voiceCallExecutor(for: main.id)
+        let status = #"{"action":"status"}"#
+        let start = #"{"action":"start"}"#
+        let end = #"{"action":"end","immediate":true}"#
+        let owned = try parseJSON(await owner(status))
+        XCTAssertEqual(owned["conversation_id"] as? String, bot.conversationID.uuidString.lowercased())
+        let hidden = try parseJSON(await other(status))
+        XCTAssertEqual(hidden["in_call"] as? Bool, false)
+        XCTAssertTrue(hidden["conversation_id"] is NSNull)
+        for action in [start, end] {
+            let result = await other(action)
+            XCTAssertEqual(VoiceCallTool.resultStatus(result), "busy_in_other_conversation")
+        }
+        let duplicate = await owner(start)
+        XCTAssertEqual(VoiceCallTool.resultStatus(duplicate), "already_active")
+        let ended = await owner(end)
+        XCTAssertEqual(VoiceCallTool.resultStatus(ended), "ended")
+        XCTAssertFalse(session.isActive)
+        workspace.apply([.complete], for: bot.conversationID)
     }
 
     func testHiddenBotChatGetsUnreadAndClearsItOnReturn() throws {

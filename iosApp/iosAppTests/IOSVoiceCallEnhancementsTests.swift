@@ -775,6 +775,65 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         }
     }
 
+    func testSpecialistVoiceToolControlsOnlyItsOwnCall() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let bots = SpecialistBotStore(storageURL: nil, userDefaults: settings.defaults)
+        let bot = try bots.create(name: "健康助手", instructions: "负责健康")
+        let id = try XCTUnwrap(IOSOrchestrationLaunchPolicy.parseKotlinUuid(bot.conversationId))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        let main = try XCTUnwrap(store.currentConversationID?.toHexDashString())
+        await store.ensureAndSelectConversation(id: id)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults),
+                               sharedSettings: settings, autoGenerateResponses: false)
+        vm.conversationStore = store
+        vm.reloadFromStore()
+        let botState = vm.currentRun.state
+        let params = vm.makeTextGenerationParams(state: botState, specialistBotStore: bots)
+        XCTAssertTrue(params.tools.contains { $0.name == VoiceCallTool.name })
+        let catalog = try XCTUnwrap(botState.toolExposureBridge).fullToolDeclarations().map(\.name)
+        XCTAssertFalse(catalog.contains(AgentSoulToolCatalog.updateToolName))
+        XCTAssertFalse(catalog.contains(BotCollaborationToolCatalog.createToolName))
+        let child = vm.runRegistry.current(for: KotlinUuid.companion.random()).state
+        child.isOrchestratedChild = true
+        _ = vm.makeTextGenerationParams(state: child, specialistBotStore: bots)
+        XCTAssertFalse(try XCTUnwrap(child.toolExposureBridge).fullToolDeclarations().contains { $0.name == VoiceCallTool.name })
+        let session = VoiceCallSession(
+            permissionChecker: GrantedPermissionChecker(), audioPipeline: NoopAudioPipeline(), cuePlayer: NoopCuePlayer(),
+            transportFactory: { MockCascadedVoiceTransport(replyText: "") },
+            specialistBotStore: bots, postCallDigestEnabled: false
+        )
+        await session.startInChat(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        XCTAssertEqual(session.agentDisplayName, bot.name)
+        let epoch = try XCTUnwrap(session.toolEpoch(for: bot.conversationId))
+        func execute(_ input: String, as caller: String) async -> String {
+            await VoiceCallSession.executeTool(input, conversationID: caller, expectedEpoch: epoch, session: session)
+        }
+        let status = #"{"action":"status"}"#
+        let start = #"{"action":"start"}"#
+        let end = #"{"action":"end","immediate":true}"#
+        let owned = await execute(status, as: bot.conversationId)
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(owned)?["conversation_id"] as? String, bot.conversationId)
+        let hidden = await execute(status, as: main)
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(hidden)?["in_call"] as? Bool, false)
+        XCTAssertTrue(ChatToolCallParsing.jsonObject(hidden)?["conversation_id"] is NSNull)
+        for action in [start, end] {
+            let result = await execute(action, as: main)
+            XCTAssertEqual(VoiceCallTool.resultStatus(result), "busy_in_other_conversation")
+        }
+        let denied = await execute(#"{"action":"set_voice_companion_mode","enabled":true}"#, as: main)
+        XCTAssertEqual(VoiceCallTool.resultStatus(denied), "invalid_companion_request")
+        XCTAssertFalse(session.isCompanionModeActive)
+        let duplicate = await execute(start, as: bot.conversationId)
+        XCTAssertEqual(VoiceCallTool.resultStatus(duplicate), "already_active")
+        let ended = await execute(end, as: bot.conversationId)
+        XCTAssertEqual(VoiceCallTool.resultStatus(ended), "ended")
+        XCTAssertFalse(session.isActive)
+    }
+
     func testStandardVoiceExposesFirstClassCompanionToolsAndReportsRealStatus() async throws {
         let settings = makeIsolatedSettingsStore()
         var voicePrefs = settings.voiceSettings
