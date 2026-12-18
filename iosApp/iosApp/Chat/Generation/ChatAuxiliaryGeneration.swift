@@ -5,6 +5,22 @@ import OSLog
 import SwiftUI
 @preconcurrency import Shared
 
+/// Only explicitly addressed speech may enter the conversation. A free-form routing
+/// decision is never a reply, even when it arrives before the main model's text.
+enum IOSImmediateAckResponse {
+    static let contract = """
+    只输出单行 JSON，唯一字段 ack 只写要直接说给用户听的那句话，不写判断、理由或标签。
+    下文的“返回空字符串”指只输出 {"ack":""}。
+    \(SoulPromptV2Catalog.shared.IMMEDIATE_ACK_CONTRACT)
+    """
+
+    static func text(from raw: String?) -> String? {
+        guard let raw, let fields = try? JSONDecoder().decode([String: String].self, from: Data(raw.utf8)),
+              fields.count == 1, let text = fields["ack"], !text.isEmpty else { return nil }
+        return text
+    }
+}
+
 /// Suggestions have a single cancellable request for the visible composer.
 @MainActor
 final class ChatSuggestionRequestOwner {
@@ -313,7 +329,7 @@ extension ChatViewModel {
         let assistant = snapshot.getCurrentAssistant()
         let persona = [soul.tagline, soul.soulPrompt, assistant.systemPrompt].joined(separator: "\n")
         owner.refreshImmediateAck(
-            contract: SoulPromptV2Catalog.shared.IMMEDIATE_ACK_CONTRACT,
+            contract: IOSImmediateAckResponse.contract,
             assistant: soul.isDefault ? assistant.name : soul.displayName,
             persona: persona,
             recent: recent,
@@ -370,7 +386,7 @@ extension ChatViewModel {
         }
         return await withTaskCancellationHandler {
             for await value in stream {
-                return value
+                return IOSImmediateAckResponse.text(from: value)
             }
             return nil
         } onCancel: {

@@ -1209,6 +1209,15 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         XCTAssertEqual(result, "查GPT6.2")
     }
 
+    func testImmediateAckOnlyPublishesExplicitSpeech() {
+        XCTAssertNil(IOSImmediateAckResponse.text(from: "闲聊，无需旁路"))
+        XCTAssertNil(IOSImmediateAckResponse.text(from: #"{"ack":""}"#))
+        XCTAssertNil(IOSImmediateAckResponse.text(from: #"{"reason":"闲聊","ack":"无需旁路"}"#))
+        XCTAssertNil(IOSImmediateAckResponse.text(from: #"{"ack":"不完整"#))
+        let text = IOSImmediateAckResponse.text(from: #"{"ack":"我先看看日程。"}"#)
+        XCTAssertEqual(text, "我先看看日程。")
+    }
+
     func testImmediateAckFirstToArriveCancellationAndThinkingSummaryTakeover() async throws {
         // 1. Main body arrives before ack completes -> ack is cancelled and late response is never published.
         let owner = PersonaStatusOwner()

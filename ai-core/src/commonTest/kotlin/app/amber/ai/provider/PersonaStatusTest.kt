@@ -242,6 +242,7 @@ class PersonaStatusTest {
     fun cleanImmediateAckAllowsIntentAndDeterministicallyBlocksCompletionOrNumbers() {
         // Valid intent-only acks
         assertEquals("我先看看软路由现在的配置", cleanImmediateAck("我先看看软路由现在的配置"))
+        assertEquals("我先查一下空字符串的来源", cleanImmediateAck("我先查一下空字符串的来源"))
         assertEquals("这个得掰开讲，我先把两边成本算清楚", cleanImmediateAck("「这个得掰开讲，我先把两边成本算清楚」"))
         assertEquals("收到，改成只看不改", cleanImmediateAck("应承：收到，改成只看不改"))
         assertEquals("Let me check your router config first.", cleanImmediateAck("Let me check your router config first."))
@@ -255,6 +256,23 @@ class PersonaStatusTest {
             "NONE",
             "null",
             "无",
+            "空字符串",
+            "应承：「空字符串」",
+            "空字符串。",
+            "「空字符串。」",
+            "（空字符串）。",
+            "空字串",
+            "\"\"",
+            "Empty string",
+            "Empty string.",
+            "Empty   string.",
+            "EMPTY_STRING",
+            "empty-string",
+            "emptyString",
+            "None.",
+            "Skip.",
+            "无需应承。",
+            "不应承。",
             "已完成修改",
             "我已经帮你改好了配置文件",
             "已发送邮件给对方",

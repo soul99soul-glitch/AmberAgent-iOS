@@ -178,14 +178,31 @@ import Observation
     }
 
     #if AMBER_MAC_PREVIEW
+    private static let immediateAckEmptySentinels: Set<String> = [
+        "null", "none", "empty", "empty string", "empty_string", "empty-string", "emptystring", "n/a", "na", "skip",
+        "无", "空", "空字符串", "空字串", "无需应承", "不应承", "跳过",
+    ]
+
     private static func cleanImmediateAckFallback(_ raw: String?) -> String? {
         guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let lines = raw.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard lines.count == 1 else { return nil }
         let candidate = lines[0]
-        let lower = candidate.lowercased()
-        let sentinels: Set<String> = ["null", "none", "empty", "n/a", "na", "skip", "无", "空", "无需应承", "不应承", "跳过"]
-        if sentinels.contains(lower) || candidate.contains("```") || candidate.contains("<amber-") { return nil }
+        // Match KMP's empty markers without changing the published line.
+        let wrappers = "\"'`「」『』“”‘’《》（）()"
+        let labels = ["应承", "即时应承", "接话", "回复", "输出", "ack", "reply", "output"]
+        var key = candidate.lowercased()[...]
+        while true {
+            key = key.drop { $0.isWhitespace || wrappers.contains($0) || "-*•·".contains($0) }
+            guard let colon = key.firstIndex(where: { $0 == ":" || $0 == "：" }),
+                  labels.contains(key[..<colon].trimmingCharacters(in: .whitespaces)) else { break }
+            key = key[key.index(after: colon)...]
+        }
+        let endings = wrappers + "。.！!？?，,；;：:…~～"
+        while let last = key.last, last.isWhitespace || endings.contains(last) { key.removeLast() }
+        let sentinelKey = key.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if sentinelKey.isEmpty || immediateAckEmptySentinels.contains(sentinelKey) { return nil }
+        if candidate.contains("```") || candidate.contains("<amber-") { return nil }
         if candidate.range(of: #"\d+"#, options: .regularExpression) != nil { return nil }
         if candidate.range(of: #"[a-z]+_[a-z0-9_]+"#, options: .regularExpression) != nil { return nil }
         return candidate.count >= 3 && candidate.count <= 120 ? candidate : nil
