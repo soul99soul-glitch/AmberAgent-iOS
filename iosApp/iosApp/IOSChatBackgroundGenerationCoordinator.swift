@@ -1129,6 +1129,7 @@ final class IOSChatBackgroundGenerationCoordinator {
                 + IOSShortcutRunnerToolCatalog.declarations
                 + AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations()
                 + BotCollaborationToolCatalog.declarations
+                + IOSEditableTool.declarations
                 + [IOSMessageReactionToolCatalog.declaration]
                 + IOSCurrentTimeToolCatalog.declarations
                 + PersonalTodoToolCatalog.declarations

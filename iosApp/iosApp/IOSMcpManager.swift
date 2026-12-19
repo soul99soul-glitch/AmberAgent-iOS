@@ -218,6 +218,16 @@ final class IOSMcpManager {
         }
     }
 
+    func reconnectConfiguredServer(_ name: String) async {
+        await enqueueSync {
+            self.invalidateSessionRecovery(serverName: name, disconnectClient: true)
+            self.clientsByServer.removeValue(forKey: name)?.disconnect()
+            self.tools.removeAll { $0.serverName == name }
+            self.statusByServer[name] = nil
+            await self.performSync(serverName: name, enabledOverride: nil)
+        }
+    }
+
     private func performSync(serverName: String, enabledOverride: Bool?) async {
         guard enabledOverride ?? isEnabled() else {
             disconnectAll()

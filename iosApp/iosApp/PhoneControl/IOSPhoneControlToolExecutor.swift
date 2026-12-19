@@ -121,6 +121,44 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         }
     }
 
+    /// Consume the slot once, before any suspension. Never infer authorization from transcript metadata.
+    func takeVoicePlan(anchor: String, text: String) async -> VoicePhonePlan? {
+        guard let slot = controller.localVoiceSlot, slot.runId == runID,
+              slot.anchorUserMessageId == anchor, slot.phoneControlUserInitiated else { return nil }
+        controller.localVoiceSlot = nil
+        guard controller.enabled, controller.hasPreparedPairing, controller.isConnectionPrepared,
+              !controller.isOccupied || controller.ownerRunID == runID,
+              !controller.isUpdatingPairing, !controller.isPreparingConnection, !controller.isLoadingApplications,
+              !Task.isCancelled else { return nil }
+        var names = controller.applicationNames
+        for app in controller.installedApplications { names[app.bundleID] = app.name }
+        // Polite launch requests still use the planner. Only the verified tail can be local.
+        let summaryOnly = text.hasPrefix("请打开") || text.hasPrefix("帮我打开")
+        let phrase = summaryOnly ? String(text.dropFirst(text.hasPrefix("请") ? 1 : 2)) : text
+        guard let command = VoicePhonePlan.command(phrase, names: names, allowed: controller.selectedBundleIDs) else { return nil }
+        switch command {
+        case .launch(let id, let name):
+            return VoicePhonePlan(tool: "phone_launch_app", input: Self.json(["bundle_id": id]),
+                                  bundle: id, reply: "已打开\(name)。", summaryOnly: summaryOnly)
+        case .home:
+            return VoicePhonePlan(tool: "phone_system", input: Self.json(["action": "home"]),
+                                  bundle: "com.apple.springboard", reply: "已回到桌面。")
+        case .back:
+            // iOS has no universal Back key. Resolve exactly one navigation button on a fresh tree.
+            guard case .filledParts = await execute(name: "phone_observe", arguments: "{}", isUserInitiated: true),
+                  let runner = try? controller.runner(runID: runID), let screen = await runner.latestObservation,
+                  controller.selectedBundleIDs.contains(screen.bundleID), controller.canDispatchAction(runID: runID),
+                  let ref = VoicePhonePlan.backRef(on: screen) else { return nil }
+            return VoicePhonePlan(tool: "phone_act", input: Self.json(["action": "tap", "ref": ref]),
+                                  bundle: screen.bundleID, reply: "已点按返回按钮。")
+        }
+    }
+
+    func finishVoiceNavigation() async {
+        // The foreground destination is itself the goal. Normal terminal cleanup would undo it.
+        await controller.stop(runID: runID, returnToAmber: false)
+    }
+
     func execute(tool: UIMessagePart.Tool, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
         if tool.toolName == "phone_act", approvalID == nil,
            let request = try? Self.request(name: tool.toolName, arguments: tool.input),
@@ -401,7 +439,16 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     try await controller.allowSystemNavigation(runID: runID)
                     let operation: PhoneAction?
                     switch action {
-                    case "home": operation = .home
+                    case "home":
+                        let locked = try await runner.screenLockState()
+                        fields["locked"] = locked
+                        if locked {
+                            try controller.preserveExplicitLock(runID: runID, locked: true)
+                            fields["status"] = "locked"
+                            fields["message"] = "手机已锁屏，未执行回到桌面。请用户先解锁。"
+                            return .filled(Self.json(fields))
+                        }
+                        operation = .home
                     case "volume_up": operation = .pressButton(.volumeUp)
                     case "volume_down": operation = .pressButton(.volumeDown)
                     case "lock": operation = .lockScreen
@@ -1507,6 +1554,56 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
 
 // MARK: - Deterministic Single-Step Short-Circuit Policy
 
+struct VoicePhonePlan: Sendable {
+    enum Command: Equatable { case home, back, launch(String, String) }
+    let tool: String
+    let input: String
+    let bundle: String
+    let reply: String
+    var summaryOnly = false
+
+    static func command(_ raw: String, names: [String: String], allowed: Set<String>) -> Command? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.last == "。" { text.removeLast() }
+        if text == "回到桌面" { return .home }
+        if text == "返回" { return allowed.isEmpty ? nil : .back }
+        guard text.hasPrefix("打开") || text.hasPrefix("启动"),
+              case .openApp = IOSPhoneControlShortCircuitPolicy.parseDirectUserIntent(text) else { return nil }
+        let name = text.dropFirst(2).trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, name.count <= 18, !name.contains("?"), !name.contains("？"),
+              !name.hasSuffix("吗"), !name.hasSuffix("吧") else { return nil }
+        let matches = names.filter { $0.value.caseInsensitiveCompare(name) == .orderedSame }
+        guard matches.count == 1, let id = matches.keys.first, allowed.contains(id),
+              id.lowercased() != "com.apple.preferences" else { return nil }
+        return .launch(id, name)
+    }
+
+    @MainActor static func backRef(on screen: PhoneObservation) -> String? {
+        guard !screen.truncated, screen.alerts.isEmpty else { return nil }
+        var barDepth: Int?
+        var match: String?
+        for node in screen.nodes {
+            if let depth = barDepth, node.depth <= depth { barDepth = nil }
+            if node.type == "XCUIElementTypeNavigationBar", !node.covered { barDepth = node.depth }
+            guard barDepth != nil, node.type == "XCUIElementTypeButton", node.enabled, !node.covered,
+                  node.label == "返回" || node.label == "Back", let ref = node.ref else { continue }
+            guard match == nil, IOSPhoneActionRisk.assess(.tap(ref: ref), on: screen) == .reuse else { return nil }
+            match = ref
+        }
+        return match
+    }
+
+    func chunk() -> MessageChunk {
+        let call = UIMessagePart.Tool(toolCallId: UUID().uuidString, toolName: tool, input: input, output: [],
+                                      approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        let base = UIMessage.companion.assistant(prompt: "")
+        let message = UIMessage(id: base.id, role: .assistant, parts: [call], annotations: [],
+                                createdAt: base.createdAt, finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+        return MessageChunk(id: UUID().uuidString, model: "local-phone",
+                            choices: [UIMessageChoice(index: 0, delta: nil, message: message, finishReason: "tool_calls")], usage: nil)
+    }
+}
+
 /// Recognizes unambiguous single-step phone control commands (open App / home / back / single explicit swipe)
 /// so `IOSAgentToolEngine` can return a deterministic reply right after a completed tool receipt without
 /// spending an extra LLM summary round-trip.
@@ -1607,6 +1704,7 @@ enum IOSPhoneControlShortCircuitPolicy {
 
     static func directReplyIfEligible(
         messages: [UIMessage],
+        voicePlan: VoicePhonePlan? = nil,
         batchOutputs: [(tool: UIMessagePart.Tool, parts: [UIMessagePart])]
     ) -> String? {
         guard batchOutputs.count == 1, let single = batchOutputs.first else { return nil }
@@ -1637,6 +1735,18 @@ enum IOSPhoneControlShortCircuitPolicy {
         let verification = (output["verification"] as? [String: Any])?["status"] as? String
         guard output["verification"] == nil || verification == "satisfied" else { return nil }
 
+        // The lock screen also belongs to SpringBoard.
+        if foreground == "com.apple.springboard", output["locked"] as? Bool != false { return nil }
+        if let voicePlan {
+            let matchesInput = voicePlan.summaryOnly
+                ? inputObj["bundle_id"] as? String == voicePlan.bundle && inputObj.count == 1
+                : single.tool.input == voicePlan.input
+            guard single.tool.toolName == voicePlan.tool, matchesInput,
+                  foreground == voicePlan.bundle.lowercased(),
+                  output["status"] == nil || output["status"] as? String == "completed",
+                  output["error"] == nil, output["observation_error"] == nil else { return nil }
+            return voicePlan.reply
+        }
         switch intent {
         case .openApp(let targetName):
             let target = targetName.lowercased()

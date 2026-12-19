@@ -67,7 +67,8 @@ enum CodexRealtimeError: LocalizedError, Equatable, Sendable {
 /// Constants matching `openai/codex/main` (`realtime_conversation.rs`, `requests/headers.rs`, `methods_frameless_bidi.rs`).
 enum CodexRealtimeConstants {
     static let defaultCodexBaseURL = URL(string: "https://chatgpt.com/backend-api/codex")!
-    static let defaultModel = "gpt-live-1.1-codex"
+    static let defaultModel = "gpt-live-1.2-codex"
+    static let modelFallbackChain = [defaultModel, "gpt-live-1.2", "gpt-live-1.1-codex"]
     static let alphaHeaderName = "OpenAI-Alpha"
     static let alphaHeaderValue = "quicksilver=v2"
     #if os(macOS)
@@ -119,6 +120,7 @@ struct CodexRealtimeCallCreationResult: Equatable, Sendable {
     let answerSDP: String
     let sessionId: String
     let credentials: CodexRealtimeCredentials
+    var model: String = CodexRealtimeConstants.defaultModel
 }
 
 enum CodexRealtimeContextAppendChannel: String, Equatable, Sendable {
@@ -857,6 +859,24 @@ actor CodexRealtimeSignalingClient {
     private let retryDelaysMs: [Int]
     private let sleepFn: @Sendable (Int) async throws -> Void
 
+    actor ModelCache {
+        static let shared = ModelCache()
+        private struct Key: Hashable {
+            let endpoint: String
+            let account: String?
+        }
+        private var indices: [Key: Int] = [:]
+
+        func preferred(_ baseURL: URL, _ account: String?) -> Int {
+            indices[Key(endpoint: baseURL.absoluteString, account: account)] ?? 0
+        }
+
+        func remember(_ index: Int, for baseURL: URL, account: String?) {
+            indices[Key(endpoint: baseURL.absoluteString, account: account)] = index
+        }
+    }
+
+    private let modelCache: ModelCache
     private var activeSocket: (any CodexRealtimeWebSocketConnection)?
     private var receiveTask: Task<Void, Never>?
 
@@ -865,6 +885,7 @@ actor CodexRealtimeSignalingClient {
         credentialProvider: any CodexRealtimeCredentialProviding,
         httpTransport: any CodexRealtimeHTTPTransport = URLSessionCodexRealtimeHTTPTransport(),
         webSocketConnector: any CodexRealtimeWebSocketConnector = URLSessionCodexWebSocketConnector(),
+        modelCache: ModelCache = .shared,
         retryDelaysMs: [Int] = CodexRealtimeConstants.sideband404RetryDelaysMs,
         sleepFn: (@Sendable (Int) async throws -> Void)? = nil
     ) {
@@ -872,6 +893,7 @@ actor CodexRealtimeSignalingClient {
         self.credentialProvider = credentialProvider
         self.httpTransport = httpTransport
         self.webSocketConnector = webSocketConnector
+        self.modelCache = modelCache
         self.retryDelaysMs = retryDelaysMs
         self.sleepFn = sleepFn ?? { ms in
             try await Task.sleep(for: .milliseconds(ms))
@@ -888,63 +910,45 @@ actor CodexRealtimeSignalingClient {
         sessionId: String = UUID().uuidString.lowercased()
     ) async throws -> CodexRealtimeCallCreationResult {
         var credentials = try await credentialProvider.resolveCredentials(forceRefresh: false)
-        var (data, http) = try await executeCreateCall(
-            offerSDP: offerSDP,
-            voice: voice,
-            instructions: instructions,
-            initialItems: initialItems,
-            credentials: credentials,
-            sessionId: sessionId
-        )
-
-        if http.statusCode == 401 {
-            credentials = try await credentialProvider.resolveCredentials(forceRefresh: true)
-            (data, http) = try await executeCreateCall(
-                offerSDP: offerSDP,
-                voice: voice,
-                instructions: instructions,
-                initialItems: initialItems,
-                credentials: credentials,
-                sessionId: sessionId
+        let models = CodexRealtimeConstants.modelFallbackChain
+        var index = await modelCache.preferred(baseURL, credentials.accountId)
+        var refreshed = false
+        while true {
+            try Task.checkCancellation()
+            let model = models[index]
+            let request = try CodexRealtimeWireProtocol.makeCreateCallRequest(
+                baseURL: baseURL, offerSDP: offerSDP, voice: voice, instructions: instructions,
+                initialItems: initialItems, credentials: credentials, sessionId: sessionId, model: model
             )
+            let (data, http) = try await httpTransport.send(request)
+            if http.statusCode == 401, !refreshed {
+                let previousAccount = credentials.accountId
+                credentials = try await credentialProvider.resolveCredentials(forceRefresh: true)
+                if previousAccount != credentials.accountId {
+                    index = await modelCache.preferred(baseURL, credentials.accountId)
+                }
+                refreshed = true
+                continue
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                if index + 1 < models.count, http.statusCode == 400 || http.statusCode == 404 {
+                    let body = String(decoding: data, as: UTF8.self).lowercased()
+                    let rejection = ["model", "invalid value", "supported values", "not found",
+                                     "not_found", "unsupported"]
+                    if rejection.contains(where: { body.contains($0) }) {
+                        index += 1
+                        continue
+                    }
+                }
+                throw CodexRealtimeError.httpFailure(statusCode: http.statusCode, message: Self.extractSafeErrorMessage(from: data))
+            }
+            let answer = try CodexRealtimeWireProtocol.decodeAnswerSDP(from: data)
+            let callId = try CodexRealtimeWireProtocol.extractCallId(fromLocationHeader: http.value(forHTTPHeaderField: "Location"))
+            await modelCache.remember(index, for: baseURL, account: credentials.accountId)
+            NSLog("[CodexRealtime] model=%@", model)
+            return CodexRealtimeCallCreationResult(callId: callId, answerSDP: answer, sessionId: sessionId,
+                                                   credentials: credentials, model: model)
         }
-
-        guard (200..<300).contains(http.statusCode) else {
-            let safeSnippet = Self.extractSafeErrorMessage(from: data)
-            throw CodexRealtimeError.httpFailure(statusCode: http.statusCode, message: safeSnippet)
-        }
-
-        let answerSDP = try CodexRealtimeWireProtocol.decodeAnswerSDP(from: data)
-
-        let locationHeader = http.value(forHTTPHeaderField: "Location")
-        let callId = try CodexRealtimeWireProtocol.extractCallId(fromLocationHeader: locationHeader)
-
-        return CodexRealtimeCallCreationResult(
-            callId: callId,
-            answerSDP: answerSDP,
-            sessionId: sessionId,
-            credentials: credentials
-        )
-    }
-
-    private func executeCreateCall(
-        offerSDP: String,
-        voice: CodexRealtimeVoice,
-        instructions: String,
-        initialItems: [CodexRealtimeInitialItem],
-        credentials: CodexRealtimeCredentials,
-        sessionId: String
-    ) async throws -> (Data, HTTPURLResponse) {
-        let request = try CodexRealtimeWireProtocol.makeCreateCallRequest(
-            baseURL: baseURL,
-            offerSDP: offerSDP,
-            voice: voice,
-            instructions: instructions,
-            initialItems: initialItems,
-            credentials: credentials,
-            sessionId: sessionId
-        )
-        return try await httpTransport.send(request)
     }
 
     // MARK: Step 2 - Attach Sideband WebSocket with 404 Backoff Retry

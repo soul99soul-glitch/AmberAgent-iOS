@@ -366,6 +366,9 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
 
     static func displayName(for toolName: String) -> String {
         let names = [
+            "mcp_manage": "管理 MCP 配置",
+            "app_config": "应用设置与认证",
+            "composer_draft": "发送输入框草稿",
             "phone_add_app": "添加可控应用",
             IOSShortcutRunnerToolCatalog.toolName: "运行快捷指令",
             "calendar_events_list": "查看日历事件",

@@ -269,7 +269,8 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
         }
         func receipt(_ json: String) -> [UIMessagePart] { [UIMessagePart.Text(text: json, metadata: nil)] }
         let launchReceipt = receipt(#"{"outcome":"completed","fresh_observation_available":true,"bundle_id":"com.tencent.xin","alerts":[]}"#)
-        let homeReceipt = receipt(#"{"outcome":"completed","fresh_observation_available":true,"bundle_id":"com.apple.springboard","alerts":[]}"#)
+        let homeJSON = #"{"outcome":"completed","fresh_observation_available":true,"bundle_id":"com.apple.springboard","alerts":[],"locked":false}"#
+        let homeReceipt = receipt(homeJSON)
         let swipeReceipt = receipt(#"{"outcome":"completed","fresh_observation_available":true,"bundle_id":"com.tencent.xin","alerts":[],"verification":{"status":"satisfied"}}"#)
 
         // 1. Open App -> short-circuits cleanly
@@ -310,6 +311,12 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
             ),
             "已回到桌面。"
         )
+
+        for unverified in [homeJSON.replacingOccurrences(of: "false", with: "true"),
+                           homeJSON.replacingOccurrences(of: #","locked":false"#, with: "")] {
+            XCTAssertNil(IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
+                messages: [userMsg("回到桌面")], batchOutputs: [(homeTool, receipt(unverified))]))
+        }
 
         // 3. Single explicit swipe -> short-circuits cleanly
         let swipeTool = UIMessagePart.Tool(

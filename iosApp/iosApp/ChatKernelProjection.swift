@@ -19,6 +19,8 @@ final class ChatApprovalCards {
     }
 
     nonisolated init() {}
+    // Each run gets a fresh tool runtime, but approval cards share the live conversation.
+    let terminalSessionGrants = ChatToolRuntime.TerminalSessionGrants()
     private var cards: [Card] = []
 
     func visible(_ category: ChatRunApprovalSession.Category) -> Card? {

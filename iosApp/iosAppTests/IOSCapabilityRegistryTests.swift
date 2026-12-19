@@ -88,6 +88,7 @@ final class IOSCapabilityRegistryTests: XCTestCase {
             "mcp_call",
             "mcp_test",
             "mcp_import_from_skill",
+            "mcp_manage", "app_config", "composer_draft",
             "workspace_file_read",
             "workspace_file_list",
             "workspace_file_search",

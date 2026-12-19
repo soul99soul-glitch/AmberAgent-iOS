@@ -228,6 +228,10 @@ extension ChatViewModel {
             ? mcpManager.tools
             : []
         let fullBridgeNames = Set(state.toolExposureBridge?.fullToolDeclarations().map(\.name) ?? [])
+        if IOSEditableTool.names.isSubset(of: fullBridgeNames) {
+            uploadableWithGuidance.insert(PromptTranscript.shared.sectionMessage(name: "editable",
+                text: "可直接用 mcp_manage 修改并重连 MCP，用 app_config 查询和修改 Amber 设置，用 composer_draft 填写当前输入框。用户明确要求代发时才设 submit=true。"), at: 0)
+        }
         let visibleBridgeNames = Set(state.toolExposureBridge?.visibleTools().map(\.name) ?? [])
         let isMainSession = !state.isOrchestratedChild && !isSpecialistBot
         let hasDelegation = isMainSession && !isHandoffOpenTurn && (fullBridgeNames.contains("spawn_agent") || visibleBridgeNames.contains("spawn_agent"))
@@ -698,6 +702,9 @@ extension ChatViewModel {
         let dynamicCatalog = IOSDynamicToolRegistry.shared.currentSnapshot
         lastAssembledDynamicToolSnapshot = dynamicCatalog
 
+        let excludedToolNames = excludedToolNames.union(IOSEditableTool.names.filter {
+            !isCapabilityPolicyEnabled(IOSEditableTool.capability($0))
+        })
         let cacheKey = ChatStaticToolDeclarationCache.CatalogKey(
             searchEnabled: searchEnabled,
             memoryWikiEnabled: memoryWikiEnabled,
@@ -768,6 +775,7 @@ extension ChatViewModel {
             }
             toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.baseBlock3Tools)
             if !state.isOrchestratedChild {
+                toolDeclarations.append(contentsOf: IOSEditableTool.declarations)
                 toolDeclarations.append(CurrentLocationTool.declaration)
                 toolDeclarations.append(ChatEpisodeRecallTool.declaration)
                 toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations.filter {
@@ -942,6 +950,9 @@ extension ChatViewModel {
         let lower = rawPrompt.lowercased()
 
         let intentBuckets: [(keywords: [String], tools: [String])] = [
+            (["mcp", "url"], ["mcp_manage"]),
+            (["设置", "配置", "api key", "provider", "ssh", "云端", "语音", "权限"], ["app_config"]),
+            (["输入框", "草稿", "代发"], ["composer_draft"]),
             (["日程", "日历", "会议", "约会", "安排", "calendar", "schedule", "meeting", "event"],
              [IOSAppleAgentToolCatalog.calendarEventsList,
               IOSAppleAgentToolCatalog.calendarEventCreate,

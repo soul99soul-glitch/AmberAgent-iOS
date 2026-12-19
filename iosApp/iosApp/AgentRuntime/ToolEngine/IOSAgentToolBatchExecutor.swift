@@ -56,7 +56,6 @@ enum IOSTaintEgressGate {
         "search_web", "scrape_web",
         "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
         "mcp_call", "mcp_test", "mcp_call_tool", "mcp_describe_tool",
-        "device_call", "device_screen_snapshot",
         "phone_observe", "phone_act", "phone_run_goal", "phone_run_flow",
         "phone_scroll_until", "phone_collect_list", "phone_clipboard",
     ]

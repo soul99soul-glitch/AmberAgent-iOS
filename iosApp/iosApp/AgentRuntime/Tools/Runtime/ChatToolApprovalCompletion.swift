@@ -320,7 +320,9 @@ extension ChatToolRuntime {
             runId: pending.runId, toolCallId: pending.toolCall.toolCallId
         )
         let audit: (capabilityId: String, actionName: String)
-        if pending.toolCall.toolName == "mcp_call"
+        if IOSEditableTool.names.contains(pending.toolCall.toolName) {
+            audit = (IOSEditableTool.capability(pending.toolCall.toolName), "Amber 设置或输入框操作")
+        } else if pending.toolCall.toolName == "mcp_call"
             || ToolKt.isExpandedMcpToolName(name: pending.toolCall.toolName)
             || pending.toolCall.toolName == "mcp_test"
             || pending.toolCall.toolName == "mcp_import_from_skill" {
@@ -369,7 +371,13 @@ extension ChatToolRuntime {
 
         let resultText: String
         if allow {
-            if pending.toolCall.toolName == "skill_import" {
+            if IOSEditableTool.names.contains(pending.toolCall.toolName) {
+                if let rawSSHArguments {
+                    resultText = await executeEditable(pending, input: rawSSHArguments)
+                } else {
+                    resultText = IOSWorkspaceStore.json(["ok": false, "error": "审批已过期，请重新发起。"])
+                }
+            } else if pending.toolCall.toolName == "skill_import" {
                 if let preparedSkillImport {
                     do {
                         resultText = try skillMcpToolService.applyPreparedSkillImport(preparedSkillImport)

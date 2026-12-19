@@ -246,7 +246,11 @@ final class ChatRunKernelAdapter {
         let recipeCatalog = KernelRecipeCatalogSnapshotBox(request.recipeCatalogSnapshot)
         let bridgeBox = UncheckedToolExposureBridgeBox(request.toolExposureBridge)
         let refreshBox = UncheckedRecipeCatalogRefreshBox(request.recipeCatalogRefresh)
-        let refreshToolExposure: @MainActor @Sendable () async -> Void = {
+        let refreshToolExposure: @MainActor @Sendable () async -> Void = { [runtime] in
+            if !runtime.changedMcpServers.isEmpty {
+                runtime.refreshEditableMcpCatalog(bridgeBox.value, recipes: recipeCatalog.snapshot())
+                fullCatalogNames.replace(with: Set(bridgeBox.value.fullToolDeclarations().map(\.name)))
+            }
             guard let refresh = refreshBox.value,
                   let latest = await refresh(),
                   latest.contentHash != recipeCatalog.snapshot()?.contentHash else { return }
@@ -404,8 +408,16 @@ final class ChatRunKernelAdapter {
                     sortPendingToolCalls: { tools in
                         tools.sorted { Self.kindRank(of: $0.toolName) < Self.kindRank(of: $1.toolName) }
                     },
-                    preemptToolBatch: { tools in
-                        Self.preemptReason(
+                    preemptToolBatch: { [runId = request.runId] tools in
+                        // A paused batch resumes from redacted messages. Keep originals only in run memory.
+                        if tools.count > 1 {
+                            let inputs = tools.filter { IOSSecretArgumentRedaction.carriesCredential($0.toolName) }
+                                .map { ($0.toolCallId, $0.input) }
+                            if !inputs.isEmpty {
+                                await toolRuntime.dynamicToolLifecycle.sshArguments.stageBatch(runId: runId, inputs: inputs)
+                            }
+                        }
+                        return Self.preemptReason(
                             for: tools,
                             executorNames: executorNames.snapshot(),
                             fullCatalogNames: fullCatalogNames.snapshot(),

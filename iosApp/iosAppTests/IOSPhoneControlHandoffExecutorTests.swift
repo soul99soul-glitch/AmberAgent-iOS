@@ -105,6 +105,103 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
         func setTaskCompleted(success: Bool) {}
     }
 
+    func testVoicePlan() {
+        let apps = ["app.test": "计算器", "other": "微信"]
+        for phrase in ["打开计算器", "启动 计算器。"] {
+            XCTAssertEqual(VoicePhonePlan.command(phrase, names: apps, allowed: ["app.test"]), .launch("app.test", "计算器"))
+        }
+        XCTAssertEqual(VoicePhonePlan.command("回到桌面", names: apps, allowed: []), .home)
+        XCTAssertEqual(VoicePhonePlan.command("返回", names: apps, allowed: ["app.test"]), .back)
+        for phrase in ["别打开计算器", "不要打开微信", "先别", "能不能打开计算器", "打开计算器？", "打开计算器吧",
+                       "在 Mac 上打开计算器", "云端打开微信", "另一台手机打开计算器", "打开微信给张三发消息",
+                       "打开美团点外卖", "打开计算器然后删除", "打开微信", "打开未知", "支付", "返回？"] {
+            XCTAssertNil(VoicePhonePlan.command(phrase, names: apps, allowed: ["app.test"]), phrase)
+        }
+        XCTAssertNil(VoicePhonePlan.command("打开微信", names: ["a":"微信","b":"微信"], allowed: ["a","b"]))
+        let plan = VoicePhonePlan(tool: "phone_launch_app", input: #"{"bundle_id":"app.test"}"#,
+                                  bundle: "app.test", reply: "已打开计算器。")
+        let user = IOSChatForegroundFixtures.userMessage("打开计算器")
+        let tool = UIMessagePart.Tool(toolCallId: "t", toolName: plan.tool, input: plan.input, output: [],
+                                       approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        let ok = #"{"outcome":"completed","fresh_observation_available":true,"bundle_id":"app.test","alerts":[]}"#
+        for json in [ok, "{}", ok.replacingOccurrences(of: "completed", with: "unknown"),
+                     ok.replacingOccurrences(of: "true", with: "false"), ok.replacingOccurrences(of: "app.test", with: "other"),
+                     ok.replacingOccurrences(of: "{", with: #"{"status":"failed","#)] {
+            let output = (tool: tool, parts: [UIMessagePart.Text(text: json, metadata: nil)] as [UIMessagePart])
+            XCTAssertEqual(IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(messages: [user], voicePlan: plan,
+                batchOutputs: [output]), json == ok ? plan.reply : nil)
+            XCTAssertNil(IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(messages: [user], voicePlan: plan,
+                batchOutputs: [output, output]))
+        }
+    }
+
+    func testVoiceNavigation() async throws {
+        try await checkVoiceNavigation(locked: false)
+    }
+
+    func testLockedVoiceHomeDoesNotPressHomeOrReportSuccess() async throws {
+        try await checkVoiceNavigation(locked: true)
+    }
+
+    private func checkVoiceNavigation(locked: Bool) async throws {
+        let h = try await Harness(flowMode: .navigation, claim: false)
+        defer { h.dispose() }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        var memory: [String: String] = [:]
+        let settings = IOSSharedSettingsStore(userDefaults: h.defaults, loadCredential: { memory[$0] },
+            storeCredential: { memory[$0] = $1; return true }, deleteCredential: { memory.removeValue(forKey: $0); return true })
+        let provider = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Test", apiKey: "test", baseUrl: "https://example.test/v1", modelName: "Test", modelId: "test"))
+        settings.setCurrentChatModelId(try XCTUnwrap(provider.models.first).id.description())
+        let scripted = IOSChatScriptedStreamingProvider(streams: [])
+        let db = IosDatabaseFactory.shared.createDatabase(atFilePath: directory.appendingPathComponent("runs.db").path)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: h.defaults), sharedSettings: settings,
+            searchTransport: IOSForegroundNoopSearchTransport(), autoGenerateResponses: true,
+            auxiliaryTextProvider: IOSChatScriptedStreamingProvider(streams: []), agentRuntimeDao: db.agentRuntimeDao(), phoneControl: h.controller)
+        vm.conversationStore = store
+        vm.kernelTextProviderOverrideForTesting = scripted
+        vm.reloadFromStore()
+        let executor = AmberMainBrainDelegationExecutor(viewModel: vm, executionTarget: .local, isCloudMainDialogueActive: false)
+        if locked {
+            h.http.lockScreen()
+            let reply = try await executor.executeDelegation(prompt: "回到桌面", onStatus: { _ in })
+            XCTAssertTrue(h.http.mutationPaths.isEmpty, "Unexpected actions: \(h.http.mutationPaths)")
+            XCTAssertEqual(scripted.callCount, 1)
+            XCTAssertEqual(reply, "stop") // Scripted main-brain response.
+            XCTAssertFalse(vm.messages.contains { $0.role == .assistant && $0.toText().contains("已回到桌面。") })
+            return
+        }
+        vm.appendRealtimeVoiceTranscriptMessage(role: .user, text: "打开计算器")
+        XCTAssertTrue(h.http.paths.isEmpty)
+        for (phrase, expected) in [("打开计算器", "已打开计算器。"), ("返回", "已点按返回按钮。"), ("回到桌面", "已回到桌面。")] {
+            let result = try await executor.executeDelegationWithOutcome(itemId: UUID().uuidString, prompt: phrase, onStatus: { _ in })
+            XCTAssertEqual(result.text, expected)
+            XCTAssertTrue(result.producedVisibleTimelineReply)
+            XCTAssertEqual(vm.messages.filter { $0.role == .assistant && $0.toText().contains(expected) }.count, 1)
+            XCTAssertNil(h.controller.ownerRunID)
+        }
+        XCTAssertEqual(scripted.callCount, 0)
+        XCTAssertEqual(h.http.mutationPaths.filter { $0 != "/elements" }, ["/wda/apps/activate", "/element/FRESH/click", "/wda/homescreen"])
+        let planned = UIMessagePart.Tool(toolCallId: "provider-launch", toolName: "phone_launch_app",
+            input: #"{"bundle_id": "app.test"}"#, output: [], approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil, metadata: nil)
+        let planner = IOSChatScriptedStreamingProvider(streams: [.init(chunks: [
+            IOSChatForegroundFixtures.streamChunk(delta: IOSChatForegroundFixtures.assistantMessage(parts: [planned]),
+                                                  finishReason: "tool_calls")], intervalNanos: 0)])
+        vm.kernelTextProviderOverrideForTesting = planner
+        let receipt = try await executor.executeDelegation(prompt: "请打开计算器", onStatus: { _ in })
+        XCTAssertEqual(receipt, "已打开计算器。")
+        XCTAssertEqual(planner.callCount, 1)
+        vm.kernelTextProviderOverrideForTesting = scripted
+        let fallback = try await executor.executeDelegation(prompt: "打开计算器？", onStatus: { _ in })
+        XCTAssertEqual(fallback, "stop")
+        XCTAssertEqual(scripted.callCount, 1)
+    }
+
     func testLaunchRejectsMixedActionsThenOpensOnlyTheSelectedAppWithFreshObservation() async throws {
         let harness = try await Harness(selectedBundleIDs: ["com.meituan.itakeaway"])
         defer { harness.dispose() }
@@ -1149,6 +1246,7 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
              unknownMutation: Bool = false, firstSourceError: URLError.Code? = nil,
              listPages: Bool = false, screenshotPNG: Data? = nil, textInput: Bool = false,
              flowMode: HandoffFlowMode? = nil, selectedBundleIDs: Set<String> = ["app.test"],
+             claim: Bool = true,
              onHandoff: @escaping @MainActor (String, IOSPhoneControlHandoffState) -> Void = { _, _ in }) async throws {
             let runID = "handoff-\(UUID().uuidString)"
             let suite = "IOSPhoneControlHandoffExecutorTests.\(UUID().uuidString)"
@@ -1163,6 +1261,10 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
                 "public_key": key.publicKey.rawRepresentation, "private_key": key.rawRepresentation,
                 "identifier": UUID().uuidString,
             ], format: .binary, options: 0)
+            if !claim {
+                defaults.set(["app.test"], forKey: IOSPhoneControlController.selectedBundleIDsPreferenceKey)
+                defaults.set(["app.test": "计算器"], forKey: IOSPhoneControlController.applicationNamesPreferenceKey)
+            }
             let controller = IOSPhoneControlController(defaults: defaults, credentials: HandoffPairingStore(data: pairing),
                 session: session, localTunnel: PhoneControlTunnelStub(), onReturnToConversation: { _, _ in }, onHandoffChange: onHandoff)
             self.runID = runID
@@ -1175,7 +1277,7 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
             await controller.refreshPreparation()
             controller.enabled = true
             controller.selectedBundleIDs = selectedBundleIDs
-            XCTAssertTrue(controller.claim(runID: runID, onStop: {}))
+            if claim { XCTAssertTrue(controller.claim(runID: runID, onStop: {})) }
         }
 
         func dispose() {
@@ -1214,7 +1316,7 @@ private actor HandoffSessionStub: IOSPhoneControlSessionServing {
 }
 
 private enum HandoffFlowMode {
-    case completes, unmetAfterFirstStep, pay, order
+    case completes, unmetAfterFirstStep, pay, order, navigation
 }
 
 private final class HandoffHTTPFixture: @unchecked Sendable {
@@ -1233,6 +1335,7 @@ private final class HandoffHTTPFixture: @unchecked Sendable {
     private var clicks = 0
     private var activeBundleID = "app.test"
     private var locked = false
+    func lockScreen() { lock.withLock { locked = true; activeBundleID = "com.apple.springboard" } }
     var paths: [String] { lock.withLock { requests.map { $0.1 } } }
     var mutationPaths: [String] { lock.withLock { requests.filter { $0.0 == "POST" }.map { $0.1 } } }
     var sourceCount: Int { lock.withLock { sources } }
@@ -1375,6 +1478,11 @@ private final class HandoffHTTPFixture: @unchecked Sendable {
             ["type": "XCUIElementTypeButton", "rawIdentifier": "item", "label": mode == .pay ? "立即支付" : (mode == .order ? "提交订单" : "Advance"),
              "rect": ["x": 20, "y": 100, "width": 120, "height": 44], "children": []],
         ]
+        if mode == .navigation, count == 0 {
+            children[0]["label"] = "返回"
+            children = [["type": "XCUIElementTypeNavigationBar", "rect": ["x": 0, "y": 100, "width": 402, "height": 44],
+                         "children": children]]
+        }
         if mode == .completes, count >= 1 {
             children.append(["type": "XCUIElementTypeStaticText", "rawIdentifier": "stage-1", "label": "First step complete",
                              "rect": ["x": 20, "y": 180, "width": 300, "height": 44], "children": []])

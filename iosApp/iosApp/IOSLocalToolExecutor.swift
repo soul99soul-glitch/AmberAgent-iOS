@@ -152,7 +152,7 @@ struct IOSCapabilityStatusItem: Equatable, Identifiable {
 
 @MainActor
 final class IOSLocalToolExecutor {
-    private let permissionStore: IOSPermissionStore
+    let permissionStore: IOSPermissionStore
     private let documentStore: DocumentAccessStore
     private let systemPermissionCoordinator: IOSSystemPermissionCoordinator
     private let runtime: IOSToolRuntime

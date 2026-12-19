@@ -637,6 +637,25 @@ extension ChatToolRuntime {
             }
         }
 
+        for name in IOSEditableTool.names.intersection(availableToolNames) {
+            executors[name] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] tool in
+                guard let self else { return .failed("Chat runtime is unavailable.") }
+                let args = ChatToolCallParsing.jsonObject(tool.input) ?? [:]
+                guard name != "composer_draft", self.isAdvancedToolEnabled(name),
+                      self.effectiveHighRiskAutoApproveEnabled || !IOSEditableTool.needsApproval(name, args) else {
+                    return .denied("请回到 App 前台确认后再试")
+                }
+                let pending = ChatPendingToolApproval(toolCall: tool, providerSetting: providerSetting, params: params,
+                    runId: runId, startedAt: 0, inputDigest: "", conversationId: conversationId,
+                    baseMessages: messages, executionPolicy: executionPolicy)
+                let result = await self.executeEditable(pending, input: tool.input)
+                if !self.changedMcpServers.isEmpty, let toolExposureBridge {
+                    self.refreshEditableMcpCatalog(toolExposureBridge, recipes: dynamicToolSnapshot)
+                }
+                return .filled(result)
+            }
+        }
+
         // Provider/model 配置：后台仅 status（纯读）；写工具拒绝（审批卡只在前台）。
         for name in IOSProviderConfigToolCatalog.toolNames where availableToolNames.contains(name) {
             executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] toolName, arguments, _ in
@@ -820,6 +839,7 @@ extension ChatToolRuntime {
         .union(IOSShortcutRunnerToolCatalog.toolNames)
         .union(IOSSkillToolCatalog.toolNames)
         .union(IOSMcpManagementToolCatalog.toolNames)
+        .union(IOSEditableTool.names)
         .union(IOSProviderConfigToolCatalog.toolNames)
         .union(IOSThemePackToolCatalog.toolNames)
         .union(IOSSSHProfileToolCatalog.toolNames)

@@ -1,7 +1,28 @@
 import Foundation
 import Testing
+import XCTest
 @preconcurrency import Shared
 @testable import iosApp
+
+final class BotCollaborationSchemaTests: XCTestCase {
+    func testBotCollaborationParameters() throws {
+        let tools = BotCollaborationToolCatalog.declarations
+        func check(_ name: String, fields: Set<String>, required: [String]) throws {
+            let tool = try XCTUnwrap(tools.first { $0.name == name })
+            let schema = try XCTUnwrap(tool.parameters() as? InputSchema.Obj)
+            XCTAssertEqual(schema.required, required, name)
+            // Nested JsonObject values don't bridge to Swift JsonElement. Check the provider payload.
+            let json = try XCTUnwrap(tool.parametersJsonSchema())
+            let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            let properties = try XCTUnwrap(root["properties"] as? [String: Any])
+            XCTAssertEqual(Set(properties.keys), fields, name)
+        }
+        try check("bot_send_message", fields: ["target", "message", "reply_to_sender"], required: ["target", "message"])
+        try check("bot_create", fields: ["name", "instructions", "avatar_emoji", "tagline", "initial_message"],
+                  required: ["name", "instructions"])
+        try check("bot_list", fields: [], required: [])
+    }
+}
 
 @Suite("Specialist Bot, Collaboration, Local Reactions & Proactive Timestamps", .serialized)
 struct SpecialistBotAndReactionsTests {

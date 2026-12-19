@@ -63,6 +63,11 @@ extension ChatView {
 
     var inputBar: some View {
         ChatComposerContent { inputBarContent }
+            .onChange(of: viewModel.currentRun.state.agentFocusRequest) { _, focus in
+                guard let focus else { return }
+                composerState.isInputFocused = focus
+                viewModel.currentRun.state.agentFocusRequest = nil
+            }
     }
 
     private var inputBarContent: some View {

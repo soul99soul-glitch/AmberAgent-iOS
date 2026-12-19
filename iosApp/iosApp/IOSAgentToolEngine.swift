@@ -533,8 +533,25 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                     wasCancelled: true
                 )
             }
-            do {
+            #if os(iOS)
+            var voicePlan: VoicePhonePlan?
+            #endif
+            request: do {
                 #if os(iOS)
+                // Feed the existing ledger, approval, cancellation and timeline callbacks exactly once.
+                if steps == 0, !configuration.resumesWorker, !hasPendingTools,
+                   let user = working.last, user.role == .user, user.parts.count == 1,
+                   let text = user.parts.first as? UIMessagePart.Text,
+                   let phone = executors["phone_system"] as? IOSPhoneControlToolExecutor,
+                   let plan = await phone.takeVoicePlan(anchor: user.id.toHexDashString(), text: text.text),
+                   executors[plan.tool] is IOSPhoneControlToolExecutor, !Task.isCancelled,
+                   interjections.map({ $0.revision == revision }) != false {
+                    voicePlan = plan
+                    if !plan.summaryOnly {
+                        chunk = plan.chunk()
+                        break request
+                    }
+                }
                 let plannedMessages = IOSPhoneAutomationRequestPolicy.requestMessages(
                     working,
                     tools: effectiveParams.tools,
@@ -879,8 +896,12 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                interjections.map({ $0.revision == revision }) != false,
                let directReply = IOSPhoneControlShortCircuitPolicy.directReplyIfEligible(
                    messages: working,
+                   voicePlan: voicePlan,
                    batchOutputs: batchResult.outputs.map { ($0.tool, $0.parts) }
                ) {
+                if let voicePlan, let phone = executors[voicePlan.tool] as? IOSPhoneControlToolExecutor {
+                    await phone.finishVoiceNavigation()
+                }
                 let textPart = UIMessagePart.Text(text: directReply, metadata: nil)
                 if let last = working.last, last.role == MessageRole.assistant {
                     let updatedAssistant = UIMessage(

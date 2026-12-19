@@ -24,7 +24,9 @@ final class ChatToolRuntime {
     /// Registry over the same store root. Tests with an isolated root must not
     /// accidentally publish lifecycle changes into the app-global registry.
     let recipeRegistry: IOSDynamicToolRegistry
-    private let mcpConfigStore: IOSMcpConfigStore
+    var changedMcpServers: Set<String> = []
+    var editComposer: IOSEditableTool.Composer?
+    let mcpConfigStore: IOSMcpConfigStore
     /// P1-c: 线程编排工具执行体（spawn_agent/list_agents/interrupt_agent）。
     /// 可选：未注入时三工具返回结构化「不可用」错误而不是静默缺失。
     let orchestrationToolService: IOSThreadOrchestrationToolService?
@@ -39,7 +41,10 @@ final class ChatToolRuntime {
     let memoryPollutionMarker: ((KotlinUuid, String) -> Void)?
     /// 当前进程内的终端 session 授权按能力隔离，不落盘；global run scope
     /// 只用于桥接本轮已冻结的 execution-policy snapshot。
-    private var ishAutoApprovedConversationCapabilities: Set<String> = []
+    final class TerminalSessionGrants {
+        fileprivate var capabilities: Set<String> = []
+    }
+    private let terminalSessionGrants: TerminalSessionGrants
     private var ishAutoApprovedRunCapabilities: Set<String> = []
     private var ishAutoApprovedRunIds: Set<String> = []
     private var genUiTurnArbiters: [String: GenUiTurnArbiter] = [:]
@@ -190,13 +195,17 @@ final class ChatToolRuntime {
         )
     }
 
+    var enforcesTaintProtection: Bool {
+        !effectiveHighRiskAutoApproveEnabled || sharedSettings.jevSettings.effectiveMode(for: .autoApprovalGate) != .off
+    }
+
     func autoApproveIshForSession(
         runId: String,
         conversationId: KotlinUuid?,
         capabilityId: String
     ) {
         if let conversationId {
-            ishAutoApprovedConversationCapabilities.insert(
+            terminalSessionGrants.capabilities.insert(
                 ishApprovalKey(scopeId: conversationId.toHexDashString(), capabilityId: capabilityId)
             )
         } else {
@@ -216,7 +225,6 @@ final class ChatToolRuntime {
         runId: String,
         conversationId: KotlinUuid?
     ) -> Bool {
-        guard !IOSTaintEgressGate.requiresHumanApproval else { return false }
         if !IOSAgentTerminalToolCatalog.supportedToolNames.contains(toolName)
             || toolName == IOSAmberShellToolCatalog.executeToolName {
             return false
@@ -234,7 +242,7 @@ final class ChatToolRuntime {
             return true
         }
         guard let conversationId else { return false }
-        return ishAutoApprovedConversationCapabilities.contains(
+        return terminalSessionGrants.capabilities.contains(
             ishApprovalKey(scopeId: conversationId.toHexDashString(), capabilityId: capabilityId)
         )
     }
@@ -307,8 +315,12 @@ final class ChatToolRuntime {
         autoApprovalGate: IOSJevAutoApprovalGate? = nil,
         wakeScheduler: IOSWakeScheduler? = nil,
         agentSoulStore: AgentSoulStore? = nil,
-        phoneControl: IOSPhoneControlController? = nil
+        phoneControl: IOSPhoneControlController? = nil,
+        editComposer: IOSEditableTool.Composer? = nil,
+        terminalSessionGrants: TerminalSessionGrants = TerminalSessionGrants()
     ) {
+        self.editComposer = editComposer
+        self.terminalSessionGrants = terminalSessionGrants
         self.settingsStore = settingsStore
         self.sharedSettings = sharedSettings
         self.localToolExecutor = localToolExecutor
@@ -645,8 +657,12 @@ final class ChatToolRuntime {
         // SSH profile 写：高风险自动批准 = 直接放行（不送 Jev）；未开启 = 直接弹卡
         // （也不送 Jev，避免白白花一次外部复核）。只看开关，不看该能力自身的 policy。
         if IOSSecretArgumentRedaction.carriesCredential(toolCall.toolName) { return false }
-        // 确定性 taint 外发硬门：不依赖 Jev 开关，也不调用任何模型。
-        if IOSTaintEgressGate.requiresHumanApproval, hasAutoApprovalPolicy(for: toolCall) {
+        // 卡片授权只适用于匹配的终端能力或运行。禁用策略和主机信任仍由执行器检查。
+        let name = toolCall.toolName
+        if isIshAutoApproved(toolName: name, input: toolCall.input, runId: runId, conversationId: conversationId) {
+            return false
+        }
+        if IOSTaintEgressGate.requiresHumanApproval, enforcesTaintProtection, hasAutoApprovalPolicy(for: toolCall) {
             autoApprovalGate.recordEscalation(
                 [IOSTaintEgressGate.reasonLabel],
                 requestId: ChatToolCallParsing.requestId(for: toolCall)
@@ -655,15 +671,13 @@ final class ChatToolRuntime {
         }
         guard sharedSettings.jevSettings.effectiveMode(for: .autoApprovalGate) != .off,
               hasAutoApprovalPolicy(for: toolCall) else { return false }
-        let name = toolCall.toolName
         // 只读检索、编排/交互类工具（无审批分支，收紧快照还会传给子运行）、
         // 已获会话/运行级授权的终端调用不复核。
         guard !IOSToolApprovalPolicyResolver.l3HumanInteractionToolNames.contains(name),
               !IOSAppleAgentToolCatalog.pickerToolNames.contains(name),
               name != "memory_tool" || AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId?.toHexDashString()),
               !IOSJevContextSelectionService.isRereadableTool(name),
-              !Self.execNestedToolExclusions.contains(name),
-              !isIshAutoApproved(toolName: name, input: toolCall.input, runId: runId, conversationId: conversationId)
+              !Self.execNestedToolExclusions.contains(name)
         else { return false }
         // 送审的参数必须脱敏：API key / 密码 / 私钥不得发给外部判定模型。
         let redactedInput: String
@@ -953,6 +967,7 @@ final class ChatToolRuntime {
         .union(IOSShortcutRunnerToolCatalog.toolNames)
         .union(IOSSkillToolCatalog.toolNames)
         .union(IOSMcpManagementToolCatalog.toolNames)
+        .union(IOSEditableTool.names)
         .union(IOSProviderConfigToolCatalog.toolNames)
         .union(IOSThemePackToolCatalog.toolNames)
         // SSH profile & key CRUD（读写同一 SettingsStore：见 IOSSSHProfileTools / IOSSSHKeyTools）。
@@ -1200,6 +1215,7 @@ final class ChatToolRuntime {
 
     func isAdvancedToolEnabled(_ toolName: String) -> Bool {
         switch toolName {
+        case let name where IOSEditableTool.names.contains(name): isCapabilityPolicyEnabled(IOSEditableTool.capability(name))
         case "mcp_list", "mcp_describe_tool", "mcp_import_from_skill":
             true
         case "phone_add_app", IOSPhoneControlToolCatalog.preflightToolName:

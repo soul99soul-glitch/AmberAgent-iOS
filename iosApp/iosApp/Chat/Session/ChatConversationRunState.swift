@@ -121,8 +121,11 @@ final class ChatConversationRunState {
     var isOrchestratedChild = false
     var hasOrchestrationLinks = false
     var toolExposureBridge: IosToolExposureBridge?
+    var agentFocusRequest: Bool?
+    @ObservationIgnored var queuedDraft: (runID: String, text: String)?
     var inputText = "" {
         didSet {
+            if oldValue != inputText { queuedDraft = nil }
             let nextHasDraft = !inputText.isEmpty
             if nextHasDraft != hasDraftText {
                 hasDraftText = nextHasDraft

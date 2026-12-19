@@ -96,6 +96,10 @@ extension ChatViewModel {
                         state.isLoading = isLoading
                     }
                 },
+                editComposer: { [weak self] args, runID in
+                    guard let self, self.currentRun.state === state else { throw IOSEditableTool.Invalid("会话已切换") }
+                    return try self.editAgentDraft(args, runID: runID)
+                },
                 approvalCards: state.approvalCards,
                 setPendingMemoryApproval: { [weak self] request in
                     state.pendingMemoryApproval = request
@@ -374,6 +378,8 @@ extension ChatViewModel {
                             self.dequeueNextPendingTasksIfPossible()
                         }
                     }
+                    self.settleAgentDraft(state, runID: runId,
+                        completed: terminalStatus == .completed && state.waitingForChildRunId != runId)
                     self.notifyConversationMayBeIdleForReturnResult(conversationId ?? state.conversationId)
                     if let conversationId {
                         self.dispatchNextPendingRoundtripIfIdle(for: conversationId)

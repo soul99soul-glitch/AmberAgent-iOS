@@ -172,6 +172,10 @@ final class CascadedVoiceCallTransport: VoiceCallTransport {
             return
         }
         localSlot = slot
+        // Only committed local turns reach here. A realtime transcript never arms a tool.
+        if hostDecision.unavailableNotice == nil, slot.phoneControlUserInitiated {
+            viewModel.phoneControl.localVoiceSlot = slot
+        }
         bindPhoneSlot?(slot, delegationItemId)
         observeLocalTimeline(viewModel: viewModel)
     }

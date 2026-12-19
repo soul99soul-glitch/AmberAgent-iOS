@@ -3,10 +3,8 @@ import Foundation
 /// Q2: Deterministic taint-exfiltration hard gate for a single agent turn.
 ///
 /// Once untrusted external content enters the current turn (web search/scrape,
-/// external MCP output, cross-device remote reads, external network plugins, or
-/// incoming cross-device roundtrip payloads), any unapproved outbound or
-/// high-risk write tool MUST force explicit per-call user approval even under
-/// `dailyAuto` or `fullAutonomy`.
+/// external MCP output, network plugins or inbound roundtrip payloads),
+/// the provider checks the effective approval policy for protected sinks.
 enum DesktopTaintGuard {
     static let untrustedWebAndRemoteSources: Set<String> = [
         "search_web",
@@ -17,8 +15,6 @@ enum DesktopTaintGuard {
         "exa_find_similar",
         "mcp_call_tool",
         "mcp_describe_tool",
-        CrossDeviceToolNames.deviceCall,
-        CrossDeviceToolNames.deviceScreenSnapshot,
         "plugin__watchtower__snapshot",
     ]
 

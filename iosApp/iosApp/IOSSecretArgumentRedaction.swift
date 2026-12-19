@@ -20,7 +20,7 @@ enum IOSSecretArgumentRedaction {
 
     /// Tools whose arguments may carry a password, private key, passphrase,
     /// or perform high-risk local SSH key/profile mutations.
-    static let credentialToolNames: Set<String> = [
+    private static let sshTools: Set<String> = [
         "ssh_profile_create",
         "ssh_profile_update",
         "ssh_profile_delete",
@@ -29,7 +29,14 @@ enum IOSSecretArgumentRedaction {
         "ssh_key_delete",
     ]
 
-    static let secretArgumentKeys: Set<String> = ["password", "private_key", "passphrase"]
+    private static let sshKeys: Set<String> = ["password", "private_key", "passphrase"]
+    #if os(iOS)
+    static let credentialToolNames = sshTools.union(["app_config", "mcp_manage"])
+    static let secretArgumentKeys = sshKeys.union(["values", "headers", "token", "api_key", "url"])
+    #else
+    static let credentialToolNames = sshTools
+    static let secretArgumentKeys = sshKeys
+    #endif
 
     static let placeholderLiterals: Set<String> = [
         "[redacted]",
@@ -81,7 +88,7 @@ enum IOSSecretArgumentRedaction {
         }
         var changed = false
         for key in secretArgumentKeys where args.keys.contains(key) {
-            let raw = (args[key] as? String) ?? ""
+            let raw = (args[key] as? String) ?? (sshKeys.contains(key) ? "" : replacement)
             args[key] = raw.isEmpty ? "(empty)" : replacement
             changed = true
         }

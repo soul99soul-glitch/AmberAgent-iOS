@@ -358,14 +358,15 @@ final class IOSToolRuntimeTests: XCTestCase {
 
     // MARK: - 工具输出漏斗收口（真机 1MB Exa 全文 bug 的兜底层）
 
-    private func makeRuntime(workspaceStore: IOSWorkspaceStore? = nil) -> ChatToolRuntime {
+    private func makeRuntime(workspaceStore: IOSWorkspaceStore? = nil,
+                             grants: ChatToolRuntime.TerminalSessionGrants = .init()) -> ChatToolRuntime {
         ChatToolRuntime(
             settingsStore: SettingsStore(),
             sharedSettings: IOSSharedSettingsStore(userDefaults: isolatedDefaults()),
             localToolExecutor: nil,
             searchTransport: IOSURLSessionSearchHTTPTransport(),
             mcpManager: IOSMcpManager(serverProvider: { [] }),
-            workspaceStore: workspaceStore ?? IOSWorkspaceStore()
+            workspaceStore: workspaceStore ?? IOSWorkspaceStore(), terminalSessionGrants: grants
         )
     }
 
@@ -421,7 +422,53 @@ final class IOSToolRuntimeTests: XCTestCase {
         XCTAssertTrue(text.contains("/workspace/tool-outputs/"), "Oversized output must spill to a workspace temp artifact with path pointer")
     }
 
-    func testTaintedCallRequiresFreshApprovalForTerminalAndSubAgent() async throws {
+    func testTaintedSSHRespectsApprovalScopeAndReviewMode() async throws {
+        let cards = ChatApprovalCards()
+        let runtime = makeRuntime(grants: cards.terminalSessionGrants)
+        let ssh = makePendingToolCall(toolName: "terminal_execute", toolCallId: UUID().uuidString)
+        let conversation = KotlinUuid.companion.random()
+        let capability = try XCTUnwrap(IOSCapabilityRegistry.capability(forToolName: ssh.toolName))
+        let read = UIMessagePart.Tool(toolCallId: "web", toolName: "scrape_web", input: "{}",
+            output: [UIMessagePart.Text(text: "page", metadata: nil)], approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil, metadata: nil)
+        let tainted = IOSTaintEgressGate.currentTurnIsTainted([makeAssistantMessage(parts: [read])])
+        func tightened(_ managed: Bool, _ run: String, _ chat: KotlinUuid) async -> Bool {
+            let policy = IOSExecutionPolicySnapshot(capabilityPolicies: [:], globalAutoApproveEnabled: true,
+                highRiskAutoApproveEnabled: managed, execJavaScriptEnabled: false, webSearchEnabled: true)
+            return await runtime.withExecutionPolicy(policy) {
+                await IOSTaintEgressGate.$requiresHumanApproval.withValue(tainted) {
+                    await runtime.shouldTightenAutoApproval(toolCall: ssh, recentUserTexts: [], runId: run,
+                                                           conversationId: chat, toolExposureBridge: nil)
+                }
+            }
+        }
+        let managed = await tightened(true, "managed", conversation)
+        XCTAssertFalse(managed)
+        let daily = await tightened(false, "daily", conversation)
+        XCTAssertTrue(daily)
+        let reasons = try XCTUnwrap(runtime.autoApprovalGate.escalationReasons(requestId: ssh.toolCallId))
+        let message = JevAutoApprovalEscalationNote(reasons: reasons).message
+        XCTAssertTrue(message.contains("外发安全保护"))
+        XCTAssertFalse(message.contains("智能风控复核"))
+        XCTAssertTrue(JevAutoApprovalEscalationNote(reasons: ["破坏性"]).message.contains("智能风控复核"))
+        var settings = IOSJevSettings()
+        settings.setMode(.active, for: .autoApprovalGate)
+        runtime.sharedSettings.updateJevSettings(settings)
+        let reviewed = await tightened(true, "review", conversation)
+        XCTAssertTrue(reviewed)
+        let previous = makeRuntime(grants: cards.terminalSessionGrants)
+        previous.autoApproveIshForSession(runId: "daily", conversationId: conversation, capabilityId: capability.id)
+        let same = await tightened(false, "next", conversation)
+        XCTAssertFalse(same)
+        let other = KotlinUuid.companion.random()
+        let different = await tightened(false, "other", other)
+        XCTAssertTrue(different)
+        runtime.autoApproveIshForRun("other")
+        let granted = await tightened(false, "other", other)
+        XCTAssertFalse(granted)
+    }
+
+    func testTaintedTerminalGrantDoesNotAuthorizeSubAgent() async throws {
         let runtime = makeRuntime()
         runtime.autoApproveIshForRun("parent")
         func granted() -> Bool {
@@ -429,7 +476,7 @@ final class IOSToolRuntimeTests: XCTestCase {
         }
         XCTAssertTrue(granted())
         let result = await IOSTaintEgressGate.$requiresHumanApproval.withValue(true) {
-            XCTAssertFalse(granted())
+            XCTAssertTrue(granted())
             return await runtime.executeSubAgentParentTool(
                 name: "wm_type", arguments: "{}", runId: "parent", conversationId: "conversation"
             )

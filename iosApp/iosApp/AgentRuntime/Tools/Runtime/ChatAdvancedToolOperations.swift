@@ -817,7 +817,7 @@ extension ChatToolRuntime {
         }
 
         // This adapter dispatches directly, outside the foreground auto-approval review.
-        if !isApprovedByParent, IOSTaintEgressGate.requiresHumanApproval {
+        if !isApprovedByParent, IOSTaintEgressGate.requiresHumanApproval, enforcesTaintProtection {
             return .needsApproval(IOSTaintEgressGate.reasonLabel)
         }
 

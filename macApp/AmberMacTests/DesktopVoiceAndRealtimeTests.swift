@@ -372,6 +372,49 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
 
     // MARK: - 1. Step 1 Wire Protocol: URL, Headers, Body, Empty Account ID Rejection
 
+    func testCreateCallNegotiatesAndCachesOnlyOnModelRejection() async throws {
+        let credentials = CodexRealtimeCredentials(accessToken: "stub", accountId: "test", providerId: "test")
+        let provider = StubCredentialProvider { _ in credentials }
+        func response(_ code: Int, _ body: String) -> (Data, HTTPURLResponse) {
+            (Data(body.utf8), HTTPURLResponse(url: CodexRealtimeWireProtocol.makeCreateCallURL(), statusCode: code,
+                httpVersion: nil, headerFields: ["Location": "/realtime/calls/rtc_model"])!)
+        }
+        let ok = response(201, "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+        let http = StubHTTPTransport(responses: [response(400, "Invalid MODEL"), response(404, "NOT_FOUND"), ok, ok])
+        let cache = CodexRealtimeSignalingClient.ModelCache()
+        for _ in 0..<2 {
+            let client = CodexRealtimeSignalingClient(credentialProvider: provider, httpTransport: http, modelCache: cache)
+            let result = try await client.createCall(offerSDP: "v=0", instructions: "test")
+            XCTAssertEqual(result.model, "gpt-live-1.1-codex")
+        }
+        let requests = await http.requests
+        let models = try requests.map { request in
+            let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
+            let session = try XCTUnwrap(body?["session"] as? [String: Any])
+            XCTAssertNil(session["voice"])
+            XCTAssertNil(session["speech_eagerness"])
+            return try XCTUnwrap(session["model"] as? String)
+        }
+        XCTAssertEqual(models, ["gpt-live-1.2-codex", "gpt-live-1.2", "gpt-live-1.1-codex", "gpt-live-1.1-codex"])
+        let otherAccount = await cache.preferred(CodexRealtimeConstants.defaultCodexBaseURL, "other")
+        let otherEndpoint = await cache.preferred(URL(string: "https://other.invalid")!, credentials.accountId)
+        XCTAssertEqual(otherAccount, 0)
+        XCTAssertEqual(otherEndpoint, 0)
+        for code in [400, 404, 403, 429, 500] {
+            let failure = response(code, code == 400 || code == 404 ? "invalid_request: bad SDP" : "unsupported model")
+            let transport = StubHTTPTransport(responses: [failure, ok])
+            let denied = CodexRealtimeSignalingClient(credentialProvider: provider, httpTransport: transport, modelCache: .init())
+            do {
+                _ = try await denied.createCall(offerSDP: "v=0", instructions: "test")
+                XCTFail("Unexpected fallback on HTTP \(code)")
+            } catch CodexRealtimeError.httpFailure(let status, _) {
+                XCTAssertEqual(status, code)
+            }
+            let count = await transport.requests.count
+            XCTAssertEqual(count, 1)
+        }
+    }
+
     func testCreateCallRequestMatchesExactCodexRealtimeV3WireProtocol() throws {
         let creds = CodexRealtimeCredentials(
             accessToken: "secret-oauth-token",
@@ -413,7 +456,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: Any])
         XCTAssertEqual(body["sdp"] as? String, offerSDP)
         let session = try XCTUnwrap(body["session"] as? [String: Any])
-        XCTAssertEqual(session["model"] as? String, "gpt-live-1.1-codex")
+        XCTAssertEqual(session["model"] as? String, "gpt-live-1.2-codex")
         XCTAssertEqual(session["instructions"] as? String, "你是 Amber。")
         XCTAssertNil(session["audio"], "Must omit session.audio for quicksilver=v2")
         let delegation = try XCTUnwrap(session["delegation"] as? [String: Any])

@@ -296,8 +296,10 @@ final class ChatRecipeExecution {
                     context: context
                 )
                 if case .proceed = baseGate,
-                   recipeTainted,
-                   IOSTaintEgressGate.isEgress(toolName: step.tool, input: argsJSON) {
+                   recipeTainted, runtime.enforcesTaintProtection,
+                   IOSTaintEgressGate.isEgress(toolName: step.tool, input: argsJSON),
+                   !runtime.isIshAutoApproved(toolName: step.tool, input: argsJSON, runId: context.runId,
+                                              conversationId: context.conversationId) {
                     gateDecision = .approvalRequired(reason: IOSTaintEgressGate.reasonLabel)
                 } else {
                     gateDecision = baseGate
@@ -777,7 +779,9 @@ final class ChatRecipeExecution {
             }
             return recipePrimitiveResult(runtime.dispatchMemoryToolCall(toolCall, writePolicy: policy, conversationId: context.conversationId))
         case .ish:
-            let output = await runtime.ishToolExecutionOutput(toolCall, isUserInitiated: isUserInitiated)
+            let approved = isUserInitiated || runtime.isIshAutoApproved(
+                toolName: tool, input: argsJSON, runId: context.runId, conversationId: context.conversationId)
+            let output = await runtime.ishToolExecutionOutput(toolCall, isUserInitiated: approved)
             switch output {
             case .needsUserAction(let reason):
                 return .needsApproval(reason: reason)

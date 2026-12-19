@@ -61,6 +61,29 @@ final class ChatDynamicToolLifecycle {
             isOrchestratedChild = false
         }
 
+        let input: String
+        if IOSSecretArgumentRedaction.carriesCredential(toolName),
+           let original = sshArguments.take(runId: pending.runId, toolCallId: pending.toolCall.toolCallId),
+           IOSSecretArgumentRedaction.containsRedactedSecretArgument(pending.toolCall.input) {
+            input = original
+        } else {
+            input = pending.toolCall.input
+        }
+        if IOSEditableTool.names.contains(toolName) {
+            let call = pending.toolCall
+            let args = ChatToolCallParsing.jsonObject(input) ?? [:]
+            if !runtime.effectiveHighRiskAutoApproveEnabled, IOSEditableTool.needsApproval(toolName, args) {
+                sshArguments.stage(runId: pending.runId, toolCallId: call.toolCallId, arguments: input, retainForApproval: true)
+                let preview = IOSEditableTool.preview(toolName, args)
+                return .waitingForApproval(.mcp(McpToolApprovalRequest(
+                    id: ChatToolCallParsing.requestId(for: call), serverName: "Amber", toolName: toolName,
+                    argumentsPreview: preview, reason: IOSEditableTool.reason(toolName, args))))
+            }
+            let output = await runtime.executeEditable(pending, input: input)
+            return .completed(runtime.messagesByFinishingToolCall(call, outputText: output,
+                in: pending.baseMessages, conversationId: pending.conversationId))
+        }
+
         // H-01: Local chat model suggestions for `handoff_to_device` / `delegate_to` / `device_call(mac_run_task)`
         // always require host-issued scoped egress authorization before reading local history or emitting data.
         // In Full Autonomous mode inside a normal user turn targeting a paired device, the host issues and consumes
@@ -197,7 +220,7 @@ final class ChatDynamicToolLifecycle {
                 )
                 return .waitingForApproval(.mcp(approval))
             case .allowAutomatically(let request):
-                if IOSTaintEgressGate.requiresHumanApproval {
+                if IOSTaintEgressGate.requiresHumanApproval, runtime.enforcesTaintProtection {
                     let approval = ChatToolApprovalRequestBuilder.iosShortcutRun(
                         for: pending.toolCall,
                         request: request,
@@ -414,17 +437,17 @@ final class ChatDynamicToolLifecycle {
         if isSSHKeyWrite || IOSSSHProfileToolCatalog.highRiskToolNames.contains(toolName) {
             if runtime.effectiveHighRiskAutoApproveEnabled {
                 let resultText = isSSHKeyWrite
-                    ? IOSSSHKeyToolExecutor.execute(toolName: toolName, argumentsJSON: pending.toolCall.input, settingsStore: runtime.settingsStore)
-                    : IOSSSHProfileToolExecutor.execute(toolName: toolName, argumentsJSON: pending.toolCall.input, settingsStore: runtime.settingsStore)
+                    ? IOSSSHKeyToolExecutor.execute(toolName: toolName, argumentsJSON: input, settingsStore: runtime.settingsStore)
+                    : IOSSSHProfileToolExecutor.execute(toolName: toolName, argumentsJSON: input, settingsStore: runtime.settingsStore)
                 return .completed(runtime.messagesByFinishingToolCall(
                     pending.toolCall, outputText: resultText, in: pending.baseMessages,
                     conversationId: pending.conversationId
                 ))
             }
-            sshArguments.stage(runId: pending.runId, toolCallId: pending.toolCall.toolCallId, arguments: pending.toolCall.input)
+            sshArguments.stage(runId: pending.runId, toolCallId: pending.toolCall.toolCallId, arguments: input)
             let preview = isSSHKeyWrite
-                ? IOSSSHKeyToolCatalog.approvalPreview(toolName: toolName, argumentsJSON: pending.toolCall.input, store: runtime.settingsStore)
-                : IOSSSHProfileToolCatalog.approvalPreview(toolName: toolName, argumentsJSON: pending.toolCall.input, store: runtime.settingsStore)
+                ? IOSSSHKeyToolCatalog.approvalPreview(toolName: toolName, argumentsJSON: input, store: runtime.settingsStore)
+                : IOSSSHProfileToolCatalog.approvalPreview(toolName: toolName, argumentsJSON: input, store: runtime.settingsStore)
             let reason = isSSHKeyWrite
                 ? IOSSSHKeyToolCatalog.approvalReason(toolName: toolName)
                 : IOSSSHProfileToolCatalog.approvalReason(toolName: toolName)

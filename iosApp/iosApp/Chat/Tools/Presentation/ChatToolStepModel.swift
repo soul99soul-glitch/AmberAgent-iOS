@@ -544,6 +544,9 @@ struct ChatToolStepModel: Identifiable {
         "workout_schedule": "安排健身计划",
         "workouts_scheduled_list": "查看已安排训练",
         "workout_scheduled_remove": "移除健身计划",
+        "mcp_manage": "管理 MCP 配置",
+        "app_config": "调整应用设置",
+        "composer_draft": "填写输入框",
         "provider_config_status": "查看模型配置",
         "provider_config_apply": "应用提供商配置",
         "provider_refresh_models": "刷新模型列表",
@@ -586,6 +589,9 @@ struct ChatToolStepModel: Identifiable {
         let raw: String?
         let verb: String
         switch toolName {
+        case "mcp_manage": return "正在更新 MCP 配置"
+        case "app_config": return "正在调整应用设置"
+        case "composer_draft": return "正在填写输入框"
         case "agent_soul_get":
             return Self.localized("正在查看角色设定")
         case "agent_soul_update":

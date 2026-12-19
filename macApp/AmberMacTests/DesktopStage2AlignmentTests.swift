@@ -595,7 +595,7 @@ final class DesktopStage2AlignmentTests: XCTestCase {
         XCTAssertFalse(legacyTasks.autoApprove)
     }
 
-    func testQ2TaintHardGateForcesApprovalAfterUntrustedIngestionEvenInFullAutonomy() async throws {
+    func testQ2TaintRespectsFullAutonomyAndProtectsDailyAuto() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("amber-q2-taint-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -647,7 +647,13 @@ final class DesktopStage2AlignmentTests: XCTestCase {
         XCTAssertFalse(taint.requiresForcedApproval(for: "workspace_file_write"), "Reversible local workspace write stays allowed")
         XCTAssertFalse(taint.requiresForcedApproval(for: "health_summary_read"), "Read-only health query stays allowed")
 
-        // 3. After taint: terminal_exec MUST force approval even in fullAutonomy!
+        XCTAssertFalse(DesktopTaintGuard.isUntrustedSource(toolName: "device_call"))
+        XCTAssertFalse(DesktopTaintGuard.isUntrustedSource(toolName: "device_screen_snapshot"))
+        let managed = try await agentProvider.executeToolForTesting(
+            runID: runID, owner: convID, name: "terminal_exec", argumentsJSON: #"{"command":"echo managed"}"#,
+            callID: "managed-call", approvalPolicy: nil, taintState: taint)
+        XCTAssertTrue(managed.succeeded)
+        tasks.trustProfile = .dailyAuto
         let callID = "tainted-call-1"
         let gated = try await agentProvider.executeToolForTesting(
             runID: runID,

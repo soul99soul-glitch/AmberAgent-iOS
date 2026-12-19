@@ -63,9 +63,23 @@ struct IOSCapabilityRegistry {
             risk: .high,
             requestKind: .foregroundSession,
             requestEntryPoint: "Chat MCP approval",
-            modelToolNames: ["mcp_call", "mcp_test", "mcp_import_from_skill"],
+            modelToolNames: ["mcp_call", "mcp_test", "mcp_import_from_skill", "mcp_manage"],
             defaultEnabled: true,
             gate: freshHighRiskGate
+        ),
+        capability(
+            id: "ios.settings.app_config",
+            title: "应用设置", summary: "查看和调整本机设置与认证信息",
+            domain: .identityAndAuthentication, status: .supported, risk: .high,
+            requestKind: .foregroundSession, requestEntryPoint: "Chat settings approval",
+            modelToolNames: ["app_config"], defaultEnabled: true, gate: freshHighRiskGate
+        ),
+        capability(
+            id: "ios.chat.composer",
+            title: "聊天输入框", summary: "填写草稿或代发消息",
+            domain: .agentMemory, status: .supported, risk: .high,
+            requestKind: .foregroundSession, requestEntryPoint: "Chat composer approval",
+            modelToolNames: ["composer_draft"], defaultEnabled: true, gate: freshHighRiskGate
         ),
         capability(
             id: "ios.files.selected_read",

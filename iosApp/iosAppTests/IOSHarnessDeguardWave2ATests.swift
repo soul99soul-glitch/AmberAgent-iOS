@@ -37,6 +37,8 @@ final class IOSHarnessDeguardWave2ATests: XCTestCase {
     func testTaintSourceAndEgressClassification() {
         XCTAssertTrue(IOSTaintEgressGate.isUntrustedSource("scrape_web"))
         XCTAssertTrue(IOSTaintEgressGate.isUntrustedSource("wm_extract"))
+        XCTAssertFalse(IOSTaintEgressGate.isUntrustedSource("device_call"))
+        XCTAssertFalse(IOSTaintEgressGate.isUntrustedSource("device_screen_snapshot"))
         XCTAssertTrue(IOSTaintEgressGate.isUntrustedSource("phone_observe"))
         XCTAssertTrue(IOSTaintEgressGate.isUntrustedSource("mcp_call"))
         XCTAssertFalse(IOSTaintEgressGate.isUntrustedSource("workspace_file_read"))

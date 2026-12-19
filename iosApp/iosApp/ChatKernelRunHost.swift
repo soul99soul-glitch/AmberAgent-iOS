@@ -53,7 +53,9 @@ final class ChatKernelRunHost {
         memoryPollutionMarker: dependencies.memoryPollutionMarker,
         conversationStoreProvider: dependencies.conversationStoreProvider,
         ledger: toolLedger,
-        wakeScheduler: wakeScheduler, agentSoulStore: dependencies.agentSoulStore
+        wakeScheduler: wakeScheduler, agentSoulStore: dependencies.agentSoulStore,
+        editComposer: bindings.editComposer,
+        terminalSessionGrants: bindings.approvalCards.terminalSessionGrants
     )
 #if DEBUG
     var toolRuntimeForTesting: ChatToolRuntime { toolRuntime }

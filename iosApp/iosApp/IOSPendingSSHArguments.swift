@@ -5,9 +5,15 @@ import Foundation
 final class IOSPendingSSHArguments {
     private var runs: [String: [String: String]] = [:]
 
-    func stage(runId: String, toolCallId: String, arguments: String) {
+    func stageBatch(runId: String, inputs: [(String, String)]) {
+        for (id, input) in inputs {
+            stage(runId: runId, toolCallId: id, arguments: input)
+        }
+    }
+
+    func stage(runId: String, toolCallId: String, arguments: String, retainForApproval: Bool = false) {
         guard !IOSSecretArgumentRedaction.containsRedactedSecretArgument(arguments),
-              IOSSecretArgumentRedaction.redactedArgumentsJSON(arguments) != arguments else { return }
+              retainForApproval || IOSSecretArgumentRedaction.redactedArgumentsJSON(arguments) != arguments else { return }
         runs[runId, default: [:]][toolCallId] = arguments
     }
 

@@ -281,6 +281,7 @@ final class IOSPhoneControlController {
     let localTunnel: any IOSPhoneControlLocalTunneling
     private(set) var phase: IOSPhoneControlPhase = .idle
     private(set) var statusMessage = "尚未启动手机控制任务"
+    @ObservationIgnored weak var localVoiceSlot: ChatAsyncTaskSlot?
     private(set) var ownerRunID: String?
     private(set) var pairingStatus: PhoneControlLaunchStatus?
     private(set) var readinessReport: IOSPhoneControlReadinessReport?

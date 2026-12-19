@@ -4,9 +4,16 @@ import SwiftUI
 struct JevAutoApprovalEscalationNote: View {
     let reasons: [String]
 
+    var message: String {
+        if reasons.contains(IOSTaintEgressGate.reasonLabel) {
+            return "外发安全保护已暂停自动放行。本轮读取过外部内容，这次操作可能向外发送数据，请人工确认。"
+        }
+        return "智能风控复核已暂停自动放行：检测到疑似\(reasons.joined(separator: "、"))，请人工确认"
+    }
+
     var body: some View {
         Label {
-            Text("智能风控复核已暂停自动放行：检测到疑似\(reasons.joined(separator: "、"))，请人工确认")
+            Text(message)
                 .fixedSize(horizontal: false, vertical: true)
         } icon: {
             Image(systemName: "hand.raised")

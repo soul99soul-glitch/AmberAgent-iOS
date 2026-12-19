@@ -843,7 +843,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
         let isTurnTainted = taintState.isTainted || IOSTaintEgressGate.inheritedTaint
-        let taintForcedApproval = isTurnTainted && DesktopTaintGuard.isProtectedSink(
+        let autoApproveHighRiskEnabled = await MainActor.run { tasks.autoApproveHighRisk }
+        let enforceTaint = !autoApproveHighRiskEnabled || policy?.autoApproveHighRisk == false
+        let taintForcedApproval = isTurnTainted && enforceTaint && DesktopTaintGuard.isProtectedSink(
             toolName: tool.toolName,
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
@@ -852,7 +854,6 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         let egressApproval = DesktopCrossDevicePhase2ToolNames.isEgressTool(tool.toolName, arguments: tool.input)
         let approval = taintForcedApproval || singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
             && !Self.approvalFreeResidentTools.contains(tool.toolName))
-        let autoApproveHighRiskEnabled = await MainActor.run { tasks.autoApproveHighRisk }
         let isFullAutonomousInteractive = policy == nil && autoApproveHighRiskEnabled && !taintForcedApproval
         var resolvedEgressForAutoApprove: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)? = nil
         var allowCrossDeviceUnattended = false

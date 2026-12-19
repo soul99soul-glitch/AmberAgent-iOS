@@ -838,13 +838,16 @@ final class IOSRecipeApprovalCheckpointTests: IOSRecipeIntegrationTestCase {
         XCTAssertFalse(output.contains("42"), "JS code must not have been evaluated: \(output)")
     }
 
-    func testTaintedTurnForcesApprovalForRecipeEgressStepEvenUnderAutoApprove() async throws {
+    func testTaintedRecipeEgressStillRequiresApprovalWithReviewEnabled() async throws {
         let root = tempRoot()
         let store = makeStore(root: root)
         let registry = makeRegistry(store: store)
         let (_, dao) = makeDatabase(root: root)
         let ledger = IOSAgentRunLedger(dao: dao)
         let runtime = makeRuntime(root: root, ledger: ledger)
+        var settings = IOSJevSettings()
+        settings.setMode(.active, for: .autoApprovalGate)
+        runtime.sharedSettings.updateJevSettings(settings)
         let runId = "recipe-taint-egress-\(UUID().uuidString)"
         try await seedDurableRun(runId, dao: dao)
 

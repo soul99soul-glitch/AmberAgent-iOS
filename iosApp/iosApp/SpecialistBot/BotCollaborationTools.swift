@@ -75,7 +75,7 @@ enum BotCollaborationToolCatalog {
                   "properties": {
                     "target": {
                       "type": "string",
-                      "description": "Target bot_id, bot name, or \"main\" to message the main persona."
+                      "description": "Target bot_id, bot name, or 'main' to message the main persona."
                     },
                     "message": {
                       "type": "string",

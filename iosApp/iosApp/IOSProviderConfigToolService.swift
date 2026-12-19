@@ -551,7 +551,7 @@ final class IOSProviderConfigToolService {
 
     // MARK: - Helpers
 
-    private static func slotMap(snapshot: Settings) -> [String: [String: Any]] {
+    static func slotMap(snapshot: Settings) -> [String: [String: Any]] {
         func resolve(_ raw: String?, wantImage: Bool) -> [String: Any] {
             let id = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty else {
@@ -600,7 +600,7 @@ final class IOSProviderConfigToolService {
         IOSProviderConfigToolCatalog.containsRedactedPlaceholderValue(value)
     }
 
-    private static func apiKey(of provider: ProviderSetting) -> String {
+    static func apiKey(of provider: ProviderSetting) -> String {
         if let openAI = provider as? ProviderSetting.OpenAI {
             return openAI.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         }

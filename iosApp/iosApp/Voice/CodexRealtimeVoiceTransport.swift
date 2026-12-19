@@ -799,7 +799,7 @@ protocol RealtimeReconnectableVoiceTransport: VoiceCallTransport {
 #endif
 
 /// Scheme B full-duplex `VoiceCallTransport` connecting directly to ChatGPT subscription
-/// Codex Realtime v3 (`gpt-live-1-codex`) over WebRTC + Sideband WebSocket, with automatic
+/// Codex Realtime v3 (`gpt-live-1.2-codex`) over WebRTC + Sideband WebSocket, with automatic
 /// direct-mode retry bypassing VPN/loopback adapters and live Amber main-brain delegation.
 @MainActor
 final class CodexRealtimeVoiceTransport: VoiceCallTransport {
