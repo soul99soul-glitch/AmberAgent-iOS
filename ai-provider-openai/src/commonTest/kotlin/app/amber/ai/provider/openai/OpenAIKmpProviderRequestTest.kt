@@ -177,6 +177,68 @@ class OpenAIKmpProviderRequestTest {
     }
 
     @Test
+    fun responsesToolsSetStrictFalseForOptionalParametersAndPluginTools() {
+        val pluginImportTool = Tool(
+            name = "plugin_import",
+            description = "Import plugin",
+            parameters = {
+                InputSchema.Obj(
+                    properties = buildJsonObject {
+                        put("workspace_directory", buildJsonObject { put("type", "string") })
+                        put("workspace_path", buildJsonObject { put("type", "string") })
+                        put("expected_candidate_hash", buildJsonObject { put("type", "string") })
+                    },
+                    required = emptyList(),
+                )
+            },
+            execute = { emptyList() },
+        )
+        val optionalTool = Tool(
+            name = "custom_search",
+            description = "Search",
+            parameters = {
+                InputSchema.Obj(
+                    properties = buildJsonObject {
+                        put("query", buildJsonObject { put("type", "string") })
+                        put("limit", buildJsonObject { put("type", "integer") })
+                    },
+                    required = listOf("query"),
+                )
+            },
+            execute = { emptyList() },
+        )
+        val allRequiredTool = Tool(
+            name = "echo_strict",
+            description = "Echo",
+            parameters = {
+                InputSchema.Obj(
+                    properties = buildJsonObject {
+                        put("text", buildJsonObject { put("type", "string") })
+                    },
+                    required = listOf("text"),
+                )
+            },
+            execute = { emptyList() },
+        )
+        val body = provider.buildResponsesRequestBody(
+            providerSetting = setting,
+            messages = listOf(UIMessage.user("import plugin")),
+            params = TextGenerationParams(
+                model = toolModel(),
+                tools = listOf(pluginImportTool, optionalTool, allRequiredTool),
+            ),
+            stream = false,
+        )
+        val toolsByName = body.getValue("tools").jsonArray
+            .map { it.jsonObject }
+            .associateBy { it.getValue("name").jsonPrimitive.content }
+
+        assertEquals(false, toolsByName.getValue("plugin_import")["strict"]?.jsonPrimitive?.boolean)
+        assertEquals(false, toolsByName.getValue("custom_search")["strict"]?.jsonPrimitive?.boolean)
+        assertEquals(null, toolsByName.getValue("echo_strict")["strict"])
+    }
+
+    @Test
     fun responsesInstructionsPreserveAllSystemMessagesInOrder() {
         val body = provider.buildResponsesRequestBody(
             providerSetting = setting,

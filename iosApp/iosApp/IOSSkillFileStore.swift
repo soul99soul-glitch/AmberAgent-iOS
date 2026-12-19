@@ -534,7 +534,8 @@ struct IOSSkillFileStore {
         ) else {
             throw IOSSkillFileStoreError.invalidSkillPackagePath(directory.lastPathComponent)
         }
-        let rootPath = directory.standardizedFileURL.path
+        let rootPath = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         var files: [String: Data] = [:]
         while let item = enumerator.nextObject() as? URL {
             let values = try item.resourceValues(
@@ -544,11 +545,11 @@ struct IOSSkillFileStore {
                 throw IOSSkillFileStoreError.invalidSkillPackagePath(item.lastPathComponent)
             }
             guard values.isRegularFile == true else { continue }
-            let itemPath = item.standardizedFileURL.path
-            guard itemPath.hasPrefix(rootPath + "/") else {
+            let itemPath = item.resolvingSymlinksInPath().standardizedFileURL.path
+            guard itemPath.hasPrefix(rootPrefix) else {
                 throw IOSSkillFileStoreError.invalidSkillPackagePath(item.lastPathComponent)
             }
-            let relativePath = String(itemPath.dropFirst(rootPath.count + 1))
+            let relativePath = String(itemPath.dropFirst(rootPrefix.count))
             files[relativePath] = try Data(contentsOf: item)
         }
         if let enumerationError {
@@ -808,13 +809,14 @@ struct IOSSkillFileStore {
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]
         ) else { return }
-        let sourceRoot = source.standardizedFileURL.path
+        let sourceRoot = source.resolvingSymlinksInPath().standardizedFileURL.path
+        let sourcePrefix = sourceRoot.hasSuffix("/") ? sourceRoot : sourceRoot + "/"
         while let item = enumerator.nextObject() as? URL {
             let values = try item.resourceValues(forKeys: [.isRegularFileKey])
             guard values.isRegularFile == true else { continue }
-            let itemPath = item.standardizedFileURL.path
-            guard itemPath.hasPrefix(sourceRoot + "/") else { continue }
-            let relative = String(itemPath.dropFirst(sourceRoot.count + 1))
+            let itemPath = item.resolvingSymlinksInPath().standardizedFileURL.path
+            guard itemPath.hasPrefix(sourcePrefix) else { continue }
+            let relative = String(itemPath.dropFirst(sourcePrefix.count))
             guard !relative.isEmpty, !relative.contains("..") else { continue }
             let target = destination.appendingPathComponent(relative)
             guard !fileManager.fileExists(atPath: target.path) else { continue }

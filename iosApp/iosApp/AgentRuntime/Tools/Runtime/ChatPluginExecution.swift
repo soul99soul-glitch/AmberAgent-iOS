@@ -3,7 +3,17 @@ import Foundation
 
 @MainActor
 final class ChatPluginExecution {
+    static let maxPluginHTTPResponseBytes = 512 * 1024
+
+    typealias PluginHTTPTransport = @Sendable (
+        _ request: URLRequest,
+        _ timeoutSeconds: TimeInterval,
+        _ maxResponseBytes: Int,
+        _ allowedDomains: [String]
+    ) async throws -> (statusCode: Int, headers: [String: String], data: Data)
+
     unowned let runtime: ChatToolRuntime
+    var pluginHTTPTransport: PluginHTTPTransport?
     private var preparedImports: [String: IOSPreparedPluginImport] = [:]
     private var preparedInvocations: [String: IOSPreparedPluginInvocation] = [:]
 
@@ -265,35 +275,14 @@ final class ChatPluginExecution {
             switch outcome {
             case .succeeded(let outputs, let completedSteps):
                 let output = runtime.recipeExecution.recipeResultJSON(outputs: outputs, completedSteps: completedSteps)
-                _ = runtime.pluginHealthStore.recordSuccess(
-                    pluginId: descriptor.pluginId ?? descriptor.recipeName,
-                    packageHash: descriptor.manifestHash
-                )
                 return .filled(output)
-            case .failed(_, let error, _):
+            case .failed:
                 let output = runner.structuredErrorJSON(for: outcome)
                     ?? ChatToolOutputFormatter.toolFailureJSON(
                         toolName: descriptor.toolId,
                         reason: "后台 Recipe 插件执行失败。",
                         status: "failed"
                     )
-                let kind: IOSPluginDiagnosticKind?
-                switch error {
-                case .stepTimeout: kind = .timeout
-                case .outputResolution: kind = .schema
-                case .stepFailed: kind = .exception
-                case .planInvalid, .inputInvalid, .argumentBinding: kind = nil
-                }
-                if let pluginId = descriptor.pluginId, let kind {
-                    let transition = runtime.pluginHealthStore.recordFailure(
-                        pluginId: pluginId,
-                        packageHash: descriptor.manifestHash,
-                        toolId: descriptor.toolId,
-                        kind: kind,
-                        detail: output
-                    )
-                    if transition.didQuarantine { _ = await runtime.recipeRegistry.refresh() }
-                }
                 return .filled(output)
             }
         }
@@ -357,10 +346,10 @@ final class ChatPluginExecution {
             argumentsJSON: argumentsJSON,
             context: context,
             bridge: bridge,
-            isUserInitiated: isUserInitiated
+            isUserInitiated: isUserInitiated,
+            isCandidateTest: candidateTest != nil
         )
         if let candidateTest { return candidateTest.resultJSON(output) }
-        await recordPluginHealth(output: output, descriptor: descriptor)
         return output
     }
 
@@ -369,7 +358,8 @@ final class ChatPluginExecution {
         argumentsJSON: String,
         context: ChatPendingToolApproval,
         bridge: IosToolExposureBridge?,
-        isUserInitiated: Bool
+        isUserInitiated: Bool,
+        isCandidateTest: Bool
     ) async -> String {
         switch descriptor.implementation {
         case .recipe:
@@ -441,12 +431,36 @@ final class ChatPluginExecution {
               })(input);
             })()
             """
+            let kvStore = isCandidateTest
+                ? IOSPluginKVStore(ephemeral: true)
+                : IOSPluginKVStore(
+                    baseDirectory: runtime.pluginToolService.pluginStore.baseDirectory,
+                    pluginId: broker.pluginId
+                )
+            let allowedDomains = broker.capabilities.networkDomains
+            let scriptDeadline = Date(timeIntervalSinceNow: TimeInterval(descriptor.timeoutMs) / 1_000)
+            let customTransport = pluginHTTPTransport
+            let catalogJSON = Self.hostCatalogJSON(bridge: bridge, fallbackTools: context.params.tools)
+            let pluginBridge = IOSJsSandboxPluginBridge(
+                kvStore: kvStore,
+                httpFetch: { rawURL, optionsJSON in
+                    await Self.performPluginHTTPFetch(
+                        rawURL: rawURL,
+                        optionsJSON: optionsJSON,
+                        allowedDomains: allowedDomains,
+                        scriptDeadline: scriptDeadline,
+                        transport: customTransport
+                    )
+                },
+                catalogJSON: catalogJSON
+            )
             let result = await runtime.jsSandboxEngine.evaluate(
                 code: wrapped,
                 timeoutMs: descriptor.timeoutMs,
                 maxOutputChars: descriptor.maxOutputChars,
                 tools: tools,
                 store: nil,
+                pluginBridge: pluginBridge,
                 restrictedPluginMode: true
             )
             let hostState = hostCallState.snapshot()
@@ -520,46 +534,193 @@ final class ChatPluginExecution {
         }
     }
 
-    private func recordPluginHealth(
-        output: String,
-        descriptor: IOSDynamicRecipeToolDescriptor
-    ) async {
-        guard let pluginId = descriptor.pluginId,
-              let object = ChatToolCallParsing.jsonObject(output) else { return }
-        if object["ok"] as? Bool == true {
-            _ = runtime.pluginHealthStore.recordSuccess(pluginId: pluginId, packageHash: descriptor.manifestHash)
-            return
+    static func hostCatalogJSON(
+        bridge: IosToolExposureBridge?,
+        fallbackTools: [Tool]
+    ) -> String {
+        let bridgeTools = bridge?.fullToolDeclarations() ?? []
+        let sourceTools = bridgeTools.isEmpty ? fallbackTools : bridgeTools
+        var seen: Set<String> = []
+        var entries: [[String: Any]] = []
+        for tool in sourceTools.sorted(by: { $0.name < $1.name }) where seen.insert(tool.name).inserted {
+            var parametersValue: Any = NSNull()
+            var required: [String] = []
+            if let schemaText = tool.parametersJsonSchema(),
+               let data = schemaText.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                parametersValue = obj
+                if let req = obj["required"] as? [String] {
+                    required = req
+                }
+            }
+            let source: String
+            if ToolKt.isExpandedMcpToolName(name: tool.name) {
+                source = "mcp"
+            } else if IOSDynamicToolRegistry.isPluginToolName(tool.name) {
+                source = "plugin"
+            } else if IOSDynamicToolRegistry.isRecipeToolName(tool.name) {
+                source = "recipe"
+            } else {
+                source = "builtin"
+            }
+            entries.append([
+                "name": tool.name,
+                "description": tool.description_,
+                "parameters": parametersValue,
+                "required": required,
+                "needsApproval": tool.needsApproval,
+                "source": source,
+            ])
         }
-        let status = object["status"] as? String ?? ""
-        let errorCode = object["error_code"] as? String ?? ""
-        let reason = (object["reason"] as? String) ?? (object["error"] as? String) ?? "插件运行失败。"
-        let kind: IOSPluginDiagnosticKind?
-        if status == "timeout" || status == "timed_out" || errorCode == "step_timeout" || reason.localizedCaseInsensitiveContains("超时") {
-            kind = .timeout
-        } else if errorCode == "output_resolution" || reason.contains("输出不符合") || reason.contains("输出超过") {
-            kind = .schema
-        } else if reason.contains("插件脚本失败") {
-            kind = .exception
-        } else if reason.contains("远端插件") {
-            kind = .remote
-        } else if case .command = descriptor.implementation,
-                  status == "failed",
-                  object["runtime"] as? String != nil {
-            kind = .exception
-        } else {
-            kind = nil
+        guard let data = try? JSONSerialization.data(withJSONObject: entries, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "[]"
         }
-        guard let kind else { return }
-        let transition = runtime.pluginHealthStore.recordFailure(
-            pluginId: pluginId,
-            packageHash: descriptor.manifestHash,
-            toolId: descriptor.toolId,
-            kind: kind,
-            detail: reason
-        )
-        if transition.didQuarantine {
-            NSLog("[IOSPluginRuntime] quarantined plugin=\(pluginId) hash=\(descriptor.manifestHash)")
-            _ = await runtime.recipeRegistry.refresh()
+        return text
+    }
+
+    private static func performPluginHTTPFetch(
+        rawURL: String,
+        optionsJSON: String,
+        allowedDomains: [String],
+        scriptDeadline: Date,
+        transport: PluginHTTPTransport?,
+        resolveHost: @escaping @Sendable (String) throws -> [String] = IOSSearchExecutor.resolveIPAddresses
+    ) async -> String {
+        func errorJSON(_ message: String) -> String {
+            let payload: [String: Any] = ["__error": message]
+            guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+                  let text = String(data: data, encoding: .utf8) else {
+                return #"{"__error":"http.fetch failed"}"#
+            }
+            return text
+        }
+
+        let trimmedURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmedURL),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return errorJSON("http.fetch 仅支持合法的 HTTPS URL。")
+        }
+        guard allowedDomains.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) else {
+            return errorJSON("http.fetch 被拒绝：域名 \(host) 未在 capabilities.networkDomains 中声明。")
+        }
+
+        let options = (optionsJSON.data(using: .utf8)
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+        let method = ((options["method"] as? String) ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].contains(method) else {
+            return errorJSON("http.fetch 不支持的 HTTP method：\(method)")
+        }
+
+        let remainingSeconds = scriptDeadline.timeIntervalSinceNow
+        guard remainingSeconds > 0 else { return errorJSON("http.fetch 已超过脚本总超时。") }
+        let requestedTimeoutMs = (options["timeoutMs"] as? NSNumber)?.doubleValue ?? 10_000
+        let timeoutSeconds = min(max(requestedTimeoutMs / 1_000, 0.1), remainingSeconds)
+
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = timeoutSeconds
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+
+        if let headers = options["headers"] as? [String: Any] {
+            for (key, value) in headers {
+                let headerName = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !headerName.isEmpty else { continue }
+                request.setValue(String(describing: value), forHTTPHeaderField: headerName)
+            }
+        }
+        if let rawBody = options["body"], !(rawBody is NSNull) {
+            let bodyData: Data
+            if let text = rawBody as? String {
+                bodyData = Data(text.utf8)
+            } else if JSONSerialization.isValidJSONObject(rawBody),
+                      let encoded = try? JSONSerialization.data(withJSONObject: rawBody, options: [.sortedKeys]) {
+                bodyData = encoded
+                if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                }
+            } else {
+                return errorJSON("http.fetch body 必须是字符串或合法 JSON 对象。")
+            }
+            guard bodyData.count <= IOSPluginLimits.maxFileBytes else {
+                return errorJSON("http.fetch 请求体超过 \(IOSPluginLimits.maxFileBytes) 字节上限。")
+            }
+            request.httpBody = bodyData
+        }
+
+        do {
+            let statusCode: Int
+            let responseHeaders: [String: String]
+            let responseData: Data
+            if let transport {
+                let response = try await transport(request, timeoutSeconds, maxPluginHTTPResponseBytes, allowedDomains)
+                guard response.data.count <= maxPluginHTTPResponseBytes else {
+                    return errorJSON("http.fetch 响应超过 \(maxPluginHTTPResponseBytes) 字节上限。")
+                }
+                statusCode = response.statusCode
+                responseHeaders = response.headers
+                responseData = response.data
+            } else {
+                let validated = try IOSSearchExecutor.allowedPublicHTTPURL(from: url.absoluteString)
+                guard let validatedHost = validated.host else {
+                    return errorJSON("http.fetch URL 主机名无效。")
+                }
+                let deadline = Date(timeIntervalSinceNow: timeoutSeconds)
+                let addresses = try await IOSVerifiedHTTPScrapeAddressResolver.resolveSystemAddresses(
+                    validatedHost, resolveHost: resolveHost, deadline: deadline
+                )
+                try Task.checkCancellation()
+                guard !addresses.isEmpty, addresses.allSatisfy(IOSPublicURLPolicy.publicHostAllowed) else {
+                    return errorJSON("http.fetch 拒绝访问非公网地址。")
+                }
+                let left = deadline.timeIntervalSinceNow
+                guard left > 0 else { throw URLError(.timedOut) }
+                request.timeoutInterval = left
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.httpCookieStorage = nil
+                configuration.urlCache = nil
+                configuration.timeoutIntervalForRequest = left
+                configuration.timeoutIntervalForResource = left
+                let loader = IOSBoundedPublicURLSessionLoader(
+                    configuration: configuration,
+                    maximumResponseBytes: maxPluginHTTPResponseBytes,
+                    requiresHTTPS: true,
+                    resolveHost: resolveHost,
+                    allowedRedirectDomains: allowedDomains
+                )
+                let (http, data) = try await loader.load(request)
+                statusCode = http.statusCode
+                var normalizedHeaders: [String: String] = [:]
+                for (k, v) in http.allHeaderFields {
+                    normalizedHeaders[String(describing: k).lowercased()] = String(describing: v)
+                }
+                responseHeaders = normalizedHeaders
+                responseData = data
+            }
+
+            let text = String(data: responseData, encoding: .utf8) ?? ""
+            let jsonValue: Any
+            if !responseData.isEmpty,
+               let parsed = try? JSONSerialization.jsonObject(with: responseData, options: [.fragmentsAllowed]) {
+                jsonValue = parsed
+            } else {
+                jsonValue = NSNull()
+            }
+            let payload: [String: Any] = [
+                "ok": (200..<300).contains(statusCode),
+                "status": statusCode,
+                "headers": responseHeaders,
+                "text": text,
+                "json": jsonValue,
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+                  let encoded = String(data: data, encoding: .utf8) else {
+                return errorJSON("http.fetch 响应无法序列化。")
+            }
+            return encoded
+        } catch {
+            return errorJSON("http.fetch 失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
         }
     }
 

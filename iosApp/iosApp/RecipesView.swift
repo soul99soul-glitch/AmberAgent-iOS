@@ -688,6 +688,7 @@ struct PluginsView: View {
 
     private let store = IOSPluginFileStore(baseDirectory: recipeStoreBaseDirectory())
     @State private var plugins: [IOSInstalledPlugin] = []
+    @State private var unreadablePlugins: [IOSUnreadablePlugin] = []
     @State private var isImporting = false
     @State private var pendingImport: PluginImportCandidate?
     @State private var notice: PluginNotice?
@@ -699,7 +700,9 @@ struct PluginsView: View {
                 VStack(spacing: 0) {
                     header
                     installedSection
-                    publicIndexSection
+                    if !unreadablePlugins.isEmpty {
+                        unreadableSection
+                    }
                 }
                 .padding(.bottom, 36)
             }
@@ -772,7 +775,7 @@ struct PluginsView: View {
                         Text("暂无插件")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(AmberTheme.foreground)
-                        Text("点右上角导入 .amberplugin；Agent 也可从 Workspace 预览并申请导入。")
+                        Text("点右上角导入 .amberplugin，或在对话中让 Amber 开发并安装插件。")
                             .font(.caption)
                             .foregroundStyle(AmberTheme.muted)
                             .multilineTextAlignment(.center)
@@ -787,9 +790,7 @@ struct PluginsView: View {
                             router.navigate(to: .pluginDetail(id: plugin.package.manifest.id))
                         } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: plugin.health.isQuarantined
-                                    ? "exclamationmark.shield"
-                                    : "puzzlepiece.extension")
+                                Image(systemName: "puzzlepiece.extension")
                                     .font(.system(size: 16, weight: .medium))
                                     .foregroundStyle(pluginStatusColor(plugin))
                                     .frame(width: 32, height: 32)
@@ -804,13 +805,9 @@ struct PluginsView: View {
                                         .foregroundStyle(AmberTheme.foreground)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
-                                    Text("v\(plugin.package.manifest.version) · \(pluginStatusText(plugin))")
+                                    Text("v\(plugin.package.manifest.version) · \(pluginStatusText(plugin)) · \(plugin.package.tools.count) 个工具")
                                         .font(.caption)
                                         .foregroundStyle(pluginStatusColor(plugin))
-                                        .lineLimit(1)
-                                    Text("\(plugin.package.tools.count) 个工具 · \(pluginTrustText(plugin.trust))")
-                                        .font(.caption2)
-                                        .foregroundStyle(AmberTheme.muted2)
                                         .lineLimit(1)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -819,7 +816,7 @@ struct PluginsView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(AmberTheme.muted2)
                             }
-                            .frame(minHeight: 64)
+                            .frame(minHeight: 60)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 4)
                             .contentShape(Rectangle())
@@ -830,19 +827,50 @@ struct PluginsView: View {
                     }
                 }
             }
-            RecipeDetailFooter("自动隔离只影响后续调用；正在执行的工具继续使用其固定版本收口。")
         }
     }
 
-    private var publicIndexSection: some View {
+    private var unreadableSection: some View {
         VStack(spacing: 0) {
-            AmberSectionLabel(text: "公开索引")
+            AmberSectionLabel(text: "异常插件")
             AmberFormGroup {
-                RecipeDetailRow(title: "状态", value: "尚未配置服务端")
-                RecipeDetailDivider()
-                RecipeDetailRow(title: "本机接口", value: "元数据 · 屏蔽 · 举报 · 年龄")
+                ForEach(Array(unreadablePlugins.enumerated()), id: \.element.id) { index, item in
+                    HStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(AmberTheme.accentRed)
+                            .frame(width: 32, height: 32)
+                            .background(
+                                AmberTheme.accentRed.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            )
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.id)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(AmberTheme.foreground)
+                                .lineLimit(1)
+                            Text(item.reason)
+                                .font(.caption)
+                                .foregroundStyle(AmberTheme.muted)
+                                .lineLimit(2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Button("删除", role: .destructive) {
+                            deleteUnreadable(id: item.id)
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AmberTheme.accentRed)
+                        .buttonStyle(.plain)
+                    }
+                    .frame(minHeight: 60)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+
+                    if index < unreadablePlugins.count - 1 { RecipeDetailDivider() }
+                }
             }
-            RecipeDetailFooter("当前不会展示虚构市场；插件包可先携带索引元数据，待服务端接入后复用。")
         }
         .padding(.top, 20)
     }
@@ -866,18 +894,15 @@ struct PluginsView: View {
         do {
             let receipt = try store.applyPlugin(
                 files: candidate.files,
-                expectedBaseHash: candidate.preparation.base?.hash,
-                expectedCandidateHash: candidate.preparation.candidate.hash,
-                trust: candidate.preparation.candidateTrust
+                enable: true,
+                expectedCandidateHash: candidate.preparation.candidate.hash
             )
             pendingImport = nil
             Task { @MainActor in
                 await reload()
                 notice = PluginNotice(
-                    title: receipt.changed ? "插件已导入" : "插件未变化",
-                    message: receipt.enabled
-                        ? "已从下一模型轮生效。"
-                        : "插件保持停用；检查权限后可在详情页启用。"
+                    title: receipt.changed ? "插件已导入并启用" : "插件未变化",
+                    message: "从下一模型轮即可搜索和调用。"
                 )
             }
         } catch {
@@ -885,8 +910,19 @@ struct PluginsView: View {
         }
     }
 
+    private func deleteUnreadable(id: String) {
+        do {
+            _ = try store.deletePlugin(id: id)
+            Task { @MainActor in await reload() }
+        } catch {
+            notice = PluginNotice(title: "删除失败", message: error.localizedDescription)
+        }
+    }
+
     private func reload() async {
-        plugins = store.listInstalledPlugins()
+        let inventory = store.listPluginInventory()
+        plugins = inventory.installed
+        unreadablePlugins = inventory.unreadable
         _ = await IOSDynamicToolRegistry.shared.refresh()
     }
 }
@@ -919,19 +955,17 @@ private struct PluginImportPreviewSheet: View {
                     VStack(spacing: 0) {
                         RecipeDetailRow(title: "变更", value: candidate.preparation.base == nil ? "新增" : "更新")
                         RecipeDetailDivider()
-                        RecipeDetailRow(title: "信任", value: pluginTrustText(candidate.preparation.candidateTrust))
-                        RecipeDetailDivider()
                         RecipeDetailRow(
                             title: "权限",
                             value: IOSDynamicToolRegistry.permissionSummary(for: package.permissionEnvelope)
                         )
                         RecipeDetailDivider()
-                        RecipeDetailRow(title: "安装后", value: importStateText)
+                        RecipeDetailRow(title: "安装后", value: "直接启用")
                     }
                     .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("权限变化")
+                        Text("能力范围")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(AmberTheme.foreground)
                         ForEach(permissionDiffRows, id: \.self) { row in
@@ -974,12 +1008,6 @@ private struct PluginImportPreviewSheet: View {
         }
     }
 
-    private var importStateText: String {
-        candidate.preparation.base == nil || candidate.preparation.permissionExpanded
-            ? "保持停用"
-            : "沿用当前状态"
-    }
-
     private var permissionDiffRows: [String] {
         let new = Set(pluginScopeRows(package.manifest.capabilities))
         guard let base = candidate.preparation.base else {
@@ -994,20 +1022,15 @@ private struct PluginImportPreviewSheet: View {
 
 struct PluginDetailView: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
 
     let pluginId: String
     private let store = IOSPluginFileStore(baseDirectory: recipeStoreBaseDirectory())
-    private let directoryPolicy = IOSPluginDirectoryPolicyStore(baseDirectory: recipeStoreBaseDirectory())
 
     @State private var plugin: IOSInstalledPlugin?
+    @State private var existsOnDisk = false
     @State private var didLoad = false
-    @State private var isBlocked = false
-    @State private var canRollback = false
     @State private var notice: PluginNotice?
     @State private var deleteConfirmation = false
-    @State private var rollbackConfirmation = false
-    @State private var reportConfirmation = false
 
     var body: some View {
         ZStack {
@@ -1019,9 +1042,6 @@ struct PluginDetailView: View {
                     identitySection
                     toolsSection
                     permissionsSection
-                    backgroundSection
-                    healthSection
-                    directorySection
                     managementSection
                 }
                 .padding(.bottom, 36)
@@ -1038,19 +1058,7 @@ struct PluginDetailView: View {
             Button("确认删除", role: .destructive) { deletePlugin() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("会删除当前包、回退槽和诊断记录；在途调用仍按固定快照收口。")
-        }
-        .confirmationDialog("回退插件", isPresented: $rollbackConfirmation, titleVisibility: .visible) {
-            Button("确认回退", role: .destructive) { rollbackPlugin() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("恢复上一个已验证包；原权限和启用状态会按回退记录恢复。")
-        }
-        .confirmationDialog("记录本机举报", isPresented: $reportConfirmation, titleVisibility: .visible) {
-            Button("记录举报", role: .destructive) { reportPlugin() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("当前未配置服务端。此操作只在本机记录，不会伪称已提交到市场。")
+            Text("将删除插件文件及该插件保存的本地 KV 数据。")
         }
     }
 
@@ -1076,14 +1084,12 @@ struct PluginDetailView: View {
 
     private var hero: some View {
         VStack(spacing: 8) {
-            Image(systemName: plugin?.health.isQuarantined == true
-                ? "exclamationmark.shield"
-                : "puzzlepiece.extension")
+            Image(systemName: (plugin == nil && existsOnDisk) ? "exclamationmark.triangle" : "puzzlepiece.extension")
                 .font(.system(size: 27, weight: .medium))
-                .foregroundStyle(plugin.map(pluginStatusColor) ?? AmberTheme.muted2)
+                .foregroundStyle(heroColor)
                 .frame(width: 64, height: 64)
                 .background(
-                    (plugin.map(pluginStatusColor) ?? AmberTheme.muted2).opacity(0.13),
+                    heroColor.opacity(0.13),
                     in: RoundedRectangle(cornerRadius: 20, style: .continuous)
                 )
             Text(plugin?.package.manifest.name ?? pluginId)
@@ -1092,12 +1098,17 @@ struct PluginDetailView: View {
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
                 .truncationMode(.tail)
-            Text(plugin.map(pluginStatusText) ?? (didLoad ? "未找到" : "读取中"))
+            Text(plugin.map(pluginStatusText) ?? (existsOnDisk ? "文件异常" : (didLoad ? "未找到" : "读取中")))
                 .font(.caption)
-                .foregroundStyle(plugin.map(pluginStatusColor) ?? AmberTheme.muted)
+                .foregroundStyle(heroColor)
         }
         .frame(maxWidth: .infinity)
         .padding(.bottom, 22)
+    }
+
+    private var heroColor: Color {
+        if let plugin { return pluginStatusColor(plugin) }
+        return existsOnDisk ? AmberTheme.accentRed : AmberTheme.muted2
     }
 
     private var identitySection: some View {
@@ -1105,8 +1116,6 @@ struct PluginDetailView: View {
             RecipeDetailRow(title: "标识", value: pluginId, monospace: true)
             RecipeDetailDivider()
             RecipeDetailRow(title: "版本", value: plugin?.package.manifest.version ?? "—")
-            RecipeDetailDivider()
-            RecipeDetailRow(title: "信任", value: plugin.map { pluginTrustText($0.trust) } ?? "—")
             RecipeDetailDivider()
             RecipeDetailRow(title: "包哈希", value: plugin?.package.hash ?? "—", monospace: true)
         }
@@ -1146,118 +1155,12 @@ struct PluginDetailView: View {
         .padding(.top, 20)
     }
 
-    private var backgroundSection: some View {
-        pluginSection(title: "后台") {
-            RecipeDetailRow(
-                title: "插件声明",
-                value: plugin?.package.manifest.backgroundAllowed == true ? "允许" : "未允许"
-            )
-            RecipeDetailDivider()
-            RecipeDetailRow(title: "实际可用", value: backgroundEligibilityText)
-        }
-        .padding(.top, 20)
-    }
-
-    private var healthSection: some View {
-        VStack(spacing: 0) {
-            AmberSectionLabel(text: "运行健康")
-            AmberFormGroup {
-                RecipeDetailRow(
-                    title: "连续故障",
-                    value: "\(plugin?.health.consecutiveFailures ?? 0) / \(IOSPluginHealthSnapshot.quarantineThreshold)"
-                )
-                if let reason = plugin?.health.quarantineReason {
-                    RecipeDetailDivider()
-                    RecipeDetailRow(title: "隔离原因", value: reason)
-                }
-                let diagnostics = Array((plugin?.health.diagnostics ?? []).reversed())
-                ForEach(diagnostics.prefix(8)) { event in
-                    RecipeDetailDivider()
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("\(event.kind.rawValue) · \(event.toolId)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AmberTheme.accentRed)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(event.detail)
-                            .font(.caption)
-                            .foregroundStyle(AmberTheme.muted)
-                            .lineLimit(3)
-                            .truncationMode(.tail)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                }
-            }
-            RecipeDetailFooter("日志最多保留 50 条，每条 500 字；包版本变化不会继承旧版本故障。")
-        }
-        .padding(.top, 20)
-    }
-
-    private var directorySection: some View {
-        VStack(spacing: 0) {
-            AmberSectionLabel(text: "公开索引元数据")
-            AmberFormGroup {
-                if let metadata = plugin?.package.manifest.directory {
-                    RecipeDetailRow(title: "发布者", value: metadata.publisher)
-                    RecipeDetailDivider()
-                    RecipeDetailRow(title: "年龄", value: metadata.minimumAge.map { "\($0)+" } ?? "未声明")
-                    ForEach(directoryLinks(metadata)) { link in
-                        RecipeDetailDivider()
-                        Button { openURL(link.url) } label: {
-                            HStack(spacing: 12) {
-                                Text(link.title)
-                                    .foregroundStyle(AmberTheme.foreground)
-                                Spacer(minLength: 8)
-                                Text(link.url.host ?? link.url.absoluteString)
-                                    .font(.subheadline)
-                                    .foregroundStyle(AmberTheme.muted)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Image(systemName: "arrow.up.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(AmberTheme.muted2)
-                            }
-                            .frame(minHeight: 52)
-                            .padding(.horizontal, 14)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                } else {
-                    RecipeDetailRow(title: "状态", value: "未声明")
-                }
-                RecipeDetailDivider()
-                Toggle("屏蔽此索引条目", isOn: Binding(
-                    get: { isBlocked },
-                    set: { setBlocked($0) }
-                ))
-                .tint(AmberTheme.accent)
-                .frame(minHeight: 52)
-                .padding(.horizontal, 14)
-                RecipeDetailDivider()
-                Button(role: .destructive) { reportConfirmation = true } label: {
-                    Text("记录本机举报")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(AmberTheme.accentRed)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 52)
-                }
-                .buttonStyle(.plain)
-            }
-            RecipeDetailFooter("屏蔽和举报当前只保存为本机策略；尚未接入公开索引服务端。")
-        }
-        .padding(.top, 20)
-    }
-
     private var managementSection: some View {
         VStack(spacing: 0) {
             AmberSectionLabel(text: "管理")
             AmberFormGroup {
                 Toggle("启用状态", isOn: Binding(
-                    get: { plugin?.isConfiguredEnabled ?? false },
+                    get: { plugin?.isEnabled ?? false },
                     set: { setEnabled($0) }
                 ))
                 .tint(AmberTheme.accent)
@@ -1266,52 +1169,22 @@ struct PluginDetailView: View {
                 .disabled(plugin == nil)
 
                 RecipeDetailDivider()
-                Button("安全自检") { selfTest() }
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(plugin == nil ? AmberTheme.muted2 : AmberTheme.accent)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 52)
-                    .buttonStyle(.plain)
-                    .disabled(plugin == nil)
-
-                if plugin?.health.isQuarantined == true {
-                    RecipeDetailDivider()
-                    Button("解除自动隔离") { restorePlugin() }
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(AmberTheme.accentAmber)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 52)
-                        .buttonStyle(.plain)
-                }
-
-                RecipeDetailDivider()
-                Button("回退上一个版本") { rollbackConfirmation = true }
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(canRollback ? AmberTheme.accentAmber : AmberTheme.muted2)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 52)
-                    .buttonStyle(.plain)
-                    .disabled(!canRollback)
-
-                RecipeDetailDivider()
                 Button(role: .destructive) { deleteConfirmation = true } label: {
                     Text("删除插件")
                         .font(.body.weight(.medium))
-                        .foregroundStyle(plugin == nil ? AmberTheme.muted2 : AmberTheme.accentRed)
+                        .foregroundStyle(canDelete ? AmberTheme.accentRed : AmberTheme.muted2)
                         .frame(maxWidth: .infinity)
                         .frame(minHeight: 52)
                 }
                 .buttonStyle(.plain)
-                .disabled(plugin == nil)
+                .disabled(!canDelete)
             }
-            RecipeDetailFooter(
-                (didLoad && plugin == nil
-                    ? "插件不存在或已被删除。"
-                    : (canRollback ? "" : "当前没有可回退版本。"))
-                    + "安全自检只检查包、签名和声明；实际工具调用仍在聊天中按能力范围和审批策略执行。"
-            )
         }
         .padding(.top, 20)
+    }
+
+    private var canDelete: Bool {
+        plugin != nil || existsOnDisk
     }
 
     private func pluginSection<Content: View>(title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
@@ -1321,48 +1194,15 @@ struct PluginDetailView: View {
         }
     }
 
-    private var backgroundEligibilityText: String {
-        guard let plugin else { return "—" }
-        let eligible = plugin.package.tools.filter { tool in
-            guard plugin.package.manifest.backgroundAllowed,
-                  tool.effectClass == .pure || tool.effectClass == .networkRead else { return false }
-            switch tool.implementation {
-            case .recipe, .remote: return true
-            case .javascript, .command: return false
-            }
-        }
-        return eligible.isEmpty ? "无" : "\(eligible.count) 个只读工具"
-    }
-
-    private struct DirectoryLink: Identifiable {
-        let title: String
-        let url: URL
-
-        var id: String { title }
-    }
-
-    private func directoryLinks(_ metadata: IOSPluginDirectoryMetadata) -> [DirectoryLink] {
-        [
-            ("主页", metadata.homepageURL),
-            ("支持", metadata.supportURL),
-            ("隐私", metadata.privacyURL),
-        ].compactMap { title, raw in
-            guard let raw, let url = URL(string: raw) else { return nil }
-            return DirectoryLink(title: title, url: url)
-        }
-    }
-
     private func load() {
         plugin = store.listInstalledPlugins().first { $0.package.manifest.id == pluginId }
-        canRollback = store.canRollbackPlugin(id: pluginId)
-        isBlocked = directoryPolicy.snapshot().blockedPluginIds.contains(pluginId)
+        existsOnDisk = store.pluginExists(id: pluginId)
         didLoad = true
     }
 
     private func setEnabled(_ enabled: Bool) {
-        guard let current = plugin else { return }
         do {
-            _ = try store.setPluginEnabled(id: pluginId, enabled: enabled, expectedHash: current.package.hash)
+            _ = try store.setPluginEnabled(id: pluginId, enabled: enabled)
             Task { @MainActor in
                 _ = await IOSDynamicToolRegistry.shared.refresh()
                 load()
@@ -1373,47 +1213,9 @@ struct PluginDetailView: View {
         }
     }
 
-    private func restorePlugin() {
-        guard let current = plugin else { return }
-        do {
-            _ = try store.restorePlugin(id: pluginId, expectedHash: current.package.hash)
-            Task { @MainActor in
-                _ = await IOSDynamicToolRegistry.shared.refresh()
-                load()
-                notice = PluginNotice(title: "隔离已解除", message: "插件按当前启用状态从下一模型轮恢复。")
-            }
-        } catch {
-            notice = PluginNotice(title: "恢复失败", message: error.localizedDescription)
-        }
-    }
-
-    private func selfTest() {
-        do {
-            _ = try store.readLivePlugin(id: pluginId)
-            _ = try store.exportArchive(id: pluginId)
-            notice = PluginNotice(title: "自检通过", message: "包路径、schema、工具声明、内容哈希与信任记录均有效。")
-        } catch {
-            notice = PluginNotice(title: "自检失败", message: error.localizedDescription)
-        }
-    }
-
-    private func rollbackPlugin() {
-        guard let current = plugin else { return }
-        do {
-            _ = try store.rollbackPlugin(id: pluginId, expectedCurrentHash: current.package.hash)
-            Task { @MainActor in
-                _ = await IOSDynamicToolRegistry.shared.refresh()
-                load()
-            }
-        } catch {
-            notice = PluginNotice(title: "回退失败", message: error.localizedDescription)
-        }
-    }
-
     private func deletePlugin() {
-        guard let current = plugin else { return }
         do {
-            _ = try store.deletePlugin(id: pluginId, expectedHash: current.package.hash)
+            _ = try store.deletePlugin(id: pluginId)
             Task { @MainActor in
                 _ = await IOSDynamicToolRegistry.shared.refresh()
                 dismiss()
@@ -1422,50 +1224,14 @@ struct PluginDetailView: View {
             notice = PluginNotice(title: "删除失败", message: error.localizedDescription)
         }
     }
-
-    private func setBlocked(_ blocked: Bool) {
-        do {
-            try directoryPolicy.setBlocked(pluginId: pluginId, blocked: blocked)
-            isBlocked = blocked
-        } catch {
-            load()
-            notice = PluginNotice(title: "保存失败", message: error.localizedDescription)
-        }
-    }
-
-    private func reportPlugin() {
-        do {
-            try directoryPolicy.recordLocalReport(
-                pluginId: pluginId,
-                reason: "用户从插件详情页标记此索引条目"
-            )
-            notice = PluginNotice(title: "已在本机记录", message: "尚未配置服务端，因此没有声称已向市场提交。")
-        } catch {
-            notice = PluginNotice(title: "记录失败", message: error.localizedDescription)
-        }
-    }
 }
 
 private func pluginStatusText(_ plugin: IOSInstalledPlugin) -> String {
-    if plugin.health.isQuarantined { return "已隔离" }
-    if !plugin.isConfiguredEnabled { return "已停用" }
-    if !plugin.isEnabled { return "校验失败" }
-    return "已启用"
+    plugin.isEnabled ? "已启用" : "已停用"
 }
 
 private func pluginStatusColor(_ plugin: IOSInstalledPlugin) -> Color {
-    if plugin.health.isQuarantined || (plugin.isConfiguredEnabled && !plugin.isEnabled) {
-        return AmberTheme.accentRed
-    }
-    return plugin.isEnabled ? AmberTheme.accentGreen : AmberTheme.muted2
-}
-
-private func pluginTrustText(_ trust: IOSPluginTrustRecord) -> String {
-    switch trust.tier {
-    case .builtIn: return "内置"
-    case .signed: return "已签名 · \(trust.keyId ?? "未知签名者")"
-    case .localUnsigned: return "本地未签名"
-    }
+    plugin.isEnabled ? AmberTheme.accentGreen : AmberTheme.muted2
 }
 
 private func pluginHandlerText(_ implementation: IOSPluginToolImplementation) -> String {

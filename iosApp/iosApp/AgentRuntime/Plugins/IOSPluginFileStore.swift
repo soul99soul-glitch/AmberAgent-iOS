@@ -12,20 +12,26 @@ struct IOSPluginPackage: Equatable {
     let files: [String: Data]
 }
 
-
 struct IOSInstalledPlugin: Equatable {
     let package: IOSPluginPackage
-    /// Durable lifecycle marker, independent of runtime quarantine.
-    let isConfiguredEnabled: Bool
     let isEnabled: Bool
-    let trust: IOSPluginTrustRecord
-    let health: IOSPluginHealthSnapshot
+    let installedAtMs: Int64
+    let updatedAtMs: Int64
+}
+
+struct IOSUnreadablePlugin: Equatable, Sendable {
+    let id: String
+    let reason: String
+}
+
+struct IOSPluginInventory: Equatable {
+    let installed: [IOSInstalledPlugin]
+    let unreadable: [IOSUnreadablePlugin]
 }
 
 struct IOSPluginPackagePreparation: Equatable {
     let base: IOSPluginPackage?
     let candidate: IOSPluginPackage
-    let candidateTrust: IOSPluginTrustRecord
     let permissionExpanded: Bool
 }
 
@@ -35,7 +41,6 @@ struct IOSPluginApplyReceipt: Equatable {
     let changed: Bool
     let enabled: Bool
     let permissionExpanded: Bool
-    let trust: IOSPluginTrustRecord
 }
 
 struct IOSPluginLifecycleReceipt: Equatable {
@@ -44,10 +49,121 @@ struct IOSPluginLifecycleReceipt: Equatable {
     let changed: Bool
 }
 
+// MARK: - Single-file state (`Documents/plugins/state.json`)
+
+private struct IOSPluginStateEntry: Codable, Equatable {
+    var enabled: Bool
+    var installedAtMs: Int64
+    var updatedAtMs: Int64
+}
+
+private struct IOSPluginStateFile: Codable, Equatable {
+    var schema: String = "amber.plugin.state.v1"
+    var plugins: [String: IOSPluginStateEntry] = [:]
+}
+
+// MARK: - Plugin-scoped KV storage (`Documents/plugins/.data/<id>.json`)
+
+final class IOSPluginKVStore: @unchecked Sendable {
+    static let maxBytes = 1024 * 1024
+
+    private let lock = NSLock()
+    private let fileURL: URL?
+    private let fileManager: FileManager
+    private var memoryValues: [String: Any] = [:]
+
+    /// Disk-backed store for an installed plugin (`<base>/plugins/.data/<pluginId>.json`).
+    init(baseDirectory: URL, pluginId: String, fileManager: FileManager = .default) {
+        self.fileURL = baseDirectory
+            .appendingPathComponent("plugins", isDirectory: true)
+            .appendingPathComponent(".data", isDirectory: true)
+            .appendingPathComponent("\(pluginId).json", isDirectory: false)
+        self.fileManager = fileManager
+    }
+
+    /// Ephemeral in-memory store used during `plugin_test` so candidate tests never pollute disk.
+    init(ephemeral: Bool = true, fileManager: FileManager = .default) {
+        self.fileURL = nil
+        self.fileManager = fileManager
+    }
+
+    func get(key: String) -> String? {
+        lock.withLock {
+            let dict = loadLocked()
+            guard let value = dict[key] else { return nil }
+            guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]) else {
+                return nil
+            }
+            return String(data: data, encoding: .utf8)
+        }
+    }
+
+    func set(key: String, valueJSON: String) -> String? {
+        guard !key.isEmpty else { return "key 不能为空。" }
+        guard let valueData = valueJSON.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: valueData, options: [.fragmentsAllowed]) else {
+            return "value 不是合法 JSON。"
+        }
+        return lock.withLock {
+            var dict = loadLocked()
+            dict[key] = parsed
+            do {
+                try saveLocked(dict)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+    }
+
+    func delete(key: String) -> Bool {
+        lock.withLock {
+            var dict = loadLocked()
+            guard dict.removeValue(forKey: key) != nil else { return false }
+            try? saveLocked(dict)
+            return true
+        }
+    }
+
+    func keys() -> [String] {
+        lock.withLock {
+            loadLocked().keys.sorted()
+        }
+    }
+
+    private func loadLocked() -> [String: Any] {
+        guard let fileURL else { return memoryValues }
+        guard let data = try? Data(contentsOf: fileURL),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return object
+    }
+
+    private func saveLocked(_ dict: [String: Any]) throws {
+        let data = try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
+        guard data.count <= Self.maxBytes else {
+            throw NSError(
+                domain: "IOSPluginKVStore",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "插件存储超过 \(Self.maxBytes) 字节上限。"]
+            )
+        }
+        guard let fileURL else {
+            memoryValues = dict
+            return
+        }
+        try fileManager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: fileURL, options: [.atomic])
+    }
+}
+
+// MARK: - Plugin file store
+
 struct IOSPluginFileStore {
     private static let mutationLock = NSLock()
 
-    private let baseDirectory: URL
+    let baseDirectory: URL
     private let fileManager: FileManager
     private let catalog: IOSRecipeCatalogLookup
 
@@ -65,110 +181,90 @@ struct IOSPluginFileStore {
         baseDirectory.appendingPathComponent("plugins", isDirectory: true)
     }
 
-    private var disabledDirectory: URL {
+    var stateFileURL: URL {
+        pluginsDirectory.appendingPathComponent("state.json", isDirectory: false)
+    }
+
+    var dataDirectory: URL {
+        pluginsDirectory.appendingPathComponent(".data", isDirectory: true)
+    }
+
+    private var legacyDisabledDirectory: URL {
         pluginsDirectory.appendingPathComponent(".disabled", isDirectory: true)
     }
 
-    private var previousDirectory: URL {
-        pluginsDirectory.appendingPathComponent(".previous", isDirectory: true)
+    /// Validates a candidate package in isolation without reading any live plugin slot.
+    func validateCandidate(files: [String: Data]) throws -> IOSPluginPackage {
+        try makePackage(files: files)
     }
 
-    private var metadataDirectory: URL {
-        pluginsDirectory.appendingPathComponent(".metadata", isDirectory: true)
+    func validateArchive(data: Data) throws -> (package: IOSPluginPackage, files: [String: Data]) {
+        let files = try IOSPluginArchiveCodec.decode(data)
+        return (try makePackage(files: files), files)
     }
 
-    func preparePlugin(
-        files: [String: Data],
-        trust: IOSPluginTrustRecord = .localUnsigned
-    ) throws -> IOSPluginPackagePreparation {
+    func preparePlugin(files: [String: Data]) throws -> IOSPluginPackagePreparation {
         let candidate = try makePackage(files: files)
-        guard IOSPluginArchiveCodec.isTrustValid(trust, packageHash: candidate.hash) else {
-            throw IOSPluginFileStoreError.signatureInvalid
-        }
-        let base = try installedPackage(id: candidate.manifest.id)
-        let storedBaseTrust = base.flatMap { _ in storedTrustRecord(id: candidate.manifest.id) }
-        let riskyTrustChange = base.map { _ in
-            storedBaseTrust == nil
-                || Self.trustChangeRequiresDisable(from: storedBaseTrust ?? .localUnsigned, to: trust)
-        } ?? false
+        // Tolerate a corrupted live slot so re-importing can heal it without self-locking.
+        let base = try? installedPackage(id: candidate.manifest.id)
         return IOSPluginPackagePreparation(
             base: base,
             candidate: candidate,
-            candidateTrust: trust,
-            permissionExpanded: base.map { Self.permissionsExpanded(from: $0, to: candidate) || riskyTrustChange } ?? true
+            permissionExpanded: base.map { Self.permissionsExpanded(from: $0, to: candidate) } ?? true
         )
     }
 
     func prepareArchive(data: Data) throws -> (preparation: IOSPluginPackagePreparation, files: [String: Data]) {
-        let decoded = try IOSPluginArchiveCodec.decode(data) { files in
-            try makePackage(files: files).hash
-        }
-        return (try preparePlugin(files: decoded.files, trust: decoded.trust), decoded.files)
-    }
-
-    func exportArchive(id: String) throws -> Data {
-        let package = try readLivePlugin(id: id)
-        guard let trust = storedTrustRecord(id: id) else {
-            throw IOSPluginFileStoreError.signatureInvalid
-        }
-        guard IOSPluginArchiveCodec.isTrustValid(trust, packageHash: package.hash) else {
-            throw IOSPluginFileStoreError.signatureInvalid
-        }
-        return try IOSPluginArchiveCodec.encode(
-            files: package.files,
-            packageHash: package.hash,
-            preservedTrust: trust
-        )
+        let files = try IOSPluginArchiveCodec.decode(data)
+        return (try preparePlugin(files: files), files)
     }
 
     @discardableResult
     func applyPlugin(
         files: [String: Data],
-        expectedBaseHash: String?,
-        expectedCandidateHash: String,
-        trust: IOSPluginTrustRecord = .localUnsigned
+        enable: Bool = true,
+        expectedBaseHash: String? = nil,
+        expectedCandidateHash: String? = nil
     ) throws -> IOSPluginApplyReceipt {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
 
         let candidate = try makePackage(files: files)
-        guard candidate.hash == expectedCandidateHash else {
+        if let expected = expectedCandidateHash?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           candidate.hash != expected {
             throw IOSPluginFileStoreError.candidateChanged
         }
-        guard IOSPluginArchiveCodec.isTrustValid(trust, packageHash: candidate.hash) else {
-            throw IOSPluginFileStoreError.signatureInvalid
-        }
-        let base = try installedPackage(id: candidate.manifest.id)
-        guard base?.hash == expectedBaseHash else {
+        let base = try? installedPackage(id: candidate.manifest.id)
+        if let expectedBase = expectedBaseHash?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expectedBase.isEmpty,
+           base?.hash != expectedBase {
             throw IOSPluginFileStoreError.baseChanged
         }
-        let storedOldTrust = base.flatMap { _ in storedTrustRecord(id: candidate.manifest.id) }
-        let oldTrust = storedOldTrust ?? .localUnsigned
-        let riskyTrustChange = base.map { _ in
-            storedOldTrust == nil || Self.trustChangeRequiresDisable(from: oldTrust, to: trust)
-        } ?? false
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        var state = loadStateFile()
+        let wasEnabled = resolvedEnabled(id: candidate.manifest.id, state: state)
+        let expanded = base.map { Self.permissionsExpanded(from: $0, to: candidate) } ?? true
+
         if base?.hash == candidate.hash {
-            guard oldTrust != trust || storedOldTrust == nil else {
-                return IOSPluginApplyReceipt(
-                    id: candidate.manifest.id,
-                    hash: candidate.hash,
-                    changed: false,
-                    enabled: isPluginEnabled(id: candidate.manifest.id),
-                    permissionExpanded: false,
-                    trust: trust
+            let changed = wasEnabled != enable || state.plugins[candidate.manifest.id] == nil
+            if changed {
+                let installedAt = state.plugins[candidate.manifest.id]?.installedAtMs ?? nowMs
+                state.plugins[candidate.manifest.id] = IOSPluginStateEntry(
+                    enabled: enable,
+                    installedAtMs: installedAt,
+                    updatedAtMs: nowMs
                 )
+                try saveStateFile(state)
+                cleanupLegacyDisabledMarker(id: candidate.manifest.id)
             }
-            if riskyTrustChange {
-                try setDisabledMarker(id: candidate.manifest.id, disabled: true)
-            }
-            try setTrustRecord(id: candidate.manifest.id, trust: trust)
             return IOSPluginApplyReceipt(
                 id: candidate.manifest.id,
                 hash: candidate.hash,
-                changed: true,
-                enabled: isPluginEnabled(id: candidate.manifest.id),
-                permissionExpanded: riskyTrustChange,
-                trust: trust
+                changed: changed,
+                enabled: enable,
+                permissionExpanded: false
             )
         }
 
@@ -182,49 +278,33 @@ struct IOSPluginFileStore {
         defer { if removeStaging { try? fileManager.removeItem(at: staging) } }
 
         let live = pluginDirectory(id: candidate.manifest.id)
-        let wasEnabled = isPluginEnabled(id: candidate.manifest.id)
-        let expanded = base.map {
-            Self.permissionsExpanded(from: $0, to: candidate) || riskyTrustChange
-        } ?? true
-        if let base {
-            try replacePreviousSlot(package: base, wasEnabled: wasEnabled, trust: oldTrust)
-        } else {
-            try? fileManager.removeItem(at: previousSlot(id: candidate.manifest.id))
-        }
-
-        // Permission-expanding candidates must be disabled before they can
-        // become visible to the lock-free registry reader. Restore the prior
-        // marker if the atomic publish itself fails.
-        if expanded {
-            try setDisabledMarker(id: candidate.manifest.id, disabled: true)
-        }
-        do {
-            try setTrustRecord(id: candidate.manifest.id, trust: trust)
-            if fileManager.fileExists(atPath: live.path) {
-                _ = try fileManager.replaceItemAt(live, withItemAt: staging)
-            } else {
+        if itemExists(at: live) {
+            if isSymlink(at: live) {
+                try fileManager.removeItem(at: live)
                 try fileManager.moveItem(at: staging, to: live)
-            }
-        } catch {
-            if expanded {
-                try? setDisabledMarker(id: candidate.manifest.id, disabled: !wasEnabled)
-            }
-            if base != nil {
-                try? setTrustRecord(id: candidate.manifest.id, trust: oldTrust)
             } else {
-                try? fileManager.removeItem(at: trustURL(id: candidate.manifest.id))
+                _ = try fileManager.replaceItemAt(live, withItemAt: staging)
             }
-            throw error
+        } else {
+            try fileManager.moveItem(at: staging, to: live)
         }
         removeStaging = false
+
+        let installedAt = state.plugins[candidate.manifest.id]?.installedAtMs ?? nowMs
+        state.plugins[candidate.manifest.id] = IOSPluginStateEntry(
+            enabled: enable,
+            installedAtMs: installedAt,
+            updatedAtMs: nowMs
+        )
+        try saveStateFile(state)
+        cleanupLegacyDisabledMarker(id: candidate.manifest.id)
 
         return IOSPluginApplyReceipt(
             id: candidate.manifest.id,
             hash: candidate.hash,
             changed: true,
-            enabled: isPluginEnabled(id: candidate.manifest.id),
-            permissionExpanded: expanded,
-            trust: trust
+            enabled: enable,
+            permissionExpanded: expanded
         )
     }
 
@@ -235,140 +315,139 @@ struct IOSPluginFileStore {
         return try makePackage(files: readPackageFiles(at: pluginDirectory(id: id)))
     }
 
-    func listInstalledPlugins() -> [IOSInstalledPlugin] {
+    func listPluginInventory() -> IOSPluginInventory {
         guard let names = try? fileManager.contentsOfDirectory(atPath: pluginsDirectory.path) else {
-            return []
+            return IOSPluginInventory(installed: [], unreadable: [])
         }
-        return names.filter(IOSRecipeNames.isValidRecipeName).sorted().compactMap { id in
-            guard let package = try? readLivePlugin(id: id) else { return nil }
-            let storedTrust = storedTrustRecord(id: id)
-            let trust = storedTrust ?? .localUnsigned
-            let trustIsValid = storedTrust != nil
-                && IOSPluginArchiveCodec.isTrustValid(trust, packageHash: package.hash)
-            let configuredEnabled = isPluginEnabled(id: id)
-            let health = IOSPluginHealthStore(baseDirectory: baseDirectory, fileManager: fileManager)
-                .snapshot(pluginId: id, packageHash: package.hash)
-            return IOSInstalledPlugin(
-                package: package,
-                isConfiguredEnabled: configuredEnabled,
-                // Never publish a signed package whose installed bytes no
-                // longer match the signature retained at import time.
-                isEnabled: configuredEnabled && trustIsValid && !health.isQuarantined,
-                trust: trust,
-                health: health
-            )
+        let state = loadStateFile()
+        var installed: [IOSInstalledPlugin] = []
+        var unreadable: [IOSUnreadablePlugin] = []
+
+        for name in names.sorted() {
+            guard !name.hasPrefix("."), name != "state.json" else { continue }
+            let entryURL = pluginsDirectory.appendingPathComponent(name)
+            guard isDirectoryOrSymlink(at: entryURL) else { continue }
+            guard IOSRecipeNames.isValidRecipeName(name) else {
+                unreadable.append(IOSUnreadablePlugin(
+                    id: name,
+                    reason: IOSPluginFileStoreError.invalidPluginId.localizedDescription
+                ))
+                continue
+            }
+            do {
+                let package = try readLivePlugin(id: name)
+                let record = state.plugins[name]
+                let enabled = resolvedEnabled(id: name, state: state)
+                installed.append(IOSInstalledPlugin(
+                    package: package,
+                    isEnabled: enabled,
+                    installedAtMs: record?.installedAtMs ?? 0,
+                    updatedAtMs: record?.updatedAtMs ?? 0
+                ))
+            } catch {
+                unreadable.append(IOSUnreadablePlugin(
+                    id: name,
+                    reason: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                ))
+            }
         }
+        return IOSPluginInventory(installed: installed, unreadable: unreadable)
+    }
+
+    func listInstalledPlugins() -> [IOSInstalledPlugin] {
+        listPluginInventory().installed
+    }
+
+    func pluginExists(id: String) -> Bool {
+        guard IOSRecipeNames.isValidRecipeName(id) else { return false }
+        return itemExists(at: pluginDirectory(id: id))
     }
 
     func isPluginEnabled(id: String) -> Bool {
-        IOSRecipeNames.isValidRecipeName(id)
-            && !fileManager.fileExists(atPath: disabledMarker(id: id).path)
+        guard IOSRecipeNames.isValidRecipeName(id), itemExists(at: pluginDirectory(id: id)) else {
+            return false
+        }
+        return resolvedEnabled(id: id, state: loadStateFile())
     }
 
     @discardableResult
-    func setPluginEnabled(id: String, enabled: Bool, expectedHash: String) throws -> IOSPluginLifecycleReceipt {
+    func setPluginEnabled(
+        id: String,
+        enabled: Bool,
+        expectedHash: String? = nil
+    ) throws -> IOSPluginLifecycleReceipt {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
-        let package = try readLivePlugin(id: id)
-        guard package.hash == expectedHash else { throw IOSPluginFileStoreError.baseChanged }
-        if enabled {
-            guard let trust = storedTrustRecord(id: id),
-                  IOSPluginArchiveCodec.isTrustValid(trust, packageHash: package.hash) else {
-                throw IOSPluginFileStoreError.signatureInvalid
-            }
-        }
-        let wasEnabled = isPluginEnabled(id: id)
-        guard wasEnabled != enabled else {
-            return IOSPluginLifecycleReceipt(id: id, hash: package.hash, changed: false)
-        }
-        try setDisabledMarker(id: id, disabled: !enabled)
-        return IOSPluginLifecycleReceipt(id: id, hash: package.hash, changed: true)
-    }
 
-    @discardableResult
-    func deletePlugin(id: String, expectedHash: String) throws -> IOSPluginLifecycleReceipt {
-        Self.mutationLock.lock()
-        defer { Self.mutationLock.unlock() }
-        let package = try readLivePlugin(id: id)
-        guard package.hash == expectedHash else { throw IOSPluginFileStoreError.baseChanged }
-        try fileManager.removeItem(at: pluginDirectory(id: id))
-        try? fileManager.removeItem(at: disabledMarker(id: id))
-        try? fileManager.removeItem(at: previousSlot(id: id))
-        try? fileManager.removeItem(at: trustURL(id: id))
-        IOSPluginHealthStore(baseDirectory: baseDirectory, fileManager: fileManager).remove(pluginId: id)
-        return IOSPluginLifecycleReceipt(id: id, hash: package.hash, changed: true)
-    }
-
-    @discardableResult
-    func restorePlugin(id: String, expectedHash: String) throws -> IOSPluginLifecycleReceipt {
-        Self.mutationLock.lock()
-        defer { Self.mutationLock.unlock() }
-        let package = try readLivePlugin(id: id)
-        guard package.hash == expectedHash else { throw IOSPluginFileStoreError.baseChanged }
-        guard let trust = storedTrustRecord(id: id),
-              IOSPluginArchiveCodec.isTrustValid(trust, packageHash: package.hash) else {
-            throw IOSPluginFileStoreError.signatureInvalid
+        guard IOSRecipeNames.isValidRecipeName(id) else {
+            throw IOSPluginFileStoreError.invalidPluginId
         }
-        let healthStore = IOSPluginHealthStore(baseDirectory: baseDirectory, fileManager: fileManager)
-        let before = healthStore.snapshot(pluginId: id, packageHash: package.hash)
-        _ = healthStore.restore(pluginId: id, packageHash: package.hash)
-        return IOSPluginLifecycleReceipt(id: id, hash: package.hash, changed: before.isQuarantined)
-    }
+        let live = pluginDirectory(id: id)
+        guard itemExists(at: live) else {
+            throw IOSPluginFileStoreError.missing
+        }
+        let liveHash = (try? readLivePlugin(id: id))?.hash ?? ""
+        if let expected = expectedHash?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           liveHash != expected {
+            throw IOSPluginFileStoreError.baseChanged
+        }
 
-    func canRollbackPlugin(id: String) -> Bool {
-        IOSRecipeNames.isValidRecipeName(id)
-            && fileManager.fileExists(
-                atPath: previousSlot(id: id)
-                    .appendingPathComponent("package", isDirectory: true)
-                    .path
+        var state = loadStateFile()
+        let wasEnabled = resolvedEnabled(id: id, state: state)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let installedAt = state.plugins[id]?.installedAtMs ?? nowMs
+        let changed = wasEnabled != enabled || state.plugins[id] == nil
+        if changed {
+            state.plugins[id] = IOSPluginStateEntry(
+                enabled: enabled,
+                installedAtMs: installedAt,
+                updatedAtMs: nowMs
             )
+            try saveStateFile(state)
+            cleanupLegacyDisabledMarker(id: id)
+        }
+        return IOSPluginLifecycleReceipt(id: id, hash: liveHash, changed: wasEnabled != enabled)
     }
 
     @discardableResult
-    func rollbackPlugin(id: String, expectedCurrentHash: String) throws -> IOSPluginApplyReceipt {
+    func deletePlugin(id: String, expectedHash: String? = nil) throws -> IOSPluginLifecycleReceipt {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
-        let current = try readLivePlugin(id: id)
-        guard current.hash == expectedCurrentHash else { throw IOSPluginFileStoreError.baseChanged }
-        let slot = previousSlot(id: id)
-        let packageDirectory = slot.appendingPathComponent("package", isDirectory: true)
-        guard fileManager.fileExists(atPath: packageDirectory.path) else {
-            throw IOSPluginFileStoreError.rollbackUnavailable
+
+        guard IOSRecipeNames.isValidRecipeName(id) else {
+            throw IOSPluginFileStoreError.invalidPluginId
         }
-        let previous = try makePackage(files: readPackageFiles(at: packageDirectory))
-        let enabledURL = slot.appendingPathComponent("enabled")
-        let restoreEnabled = (try? String(contentsOf: enabledURL, encoding: .utf8)) == "true"
-        let currentEnabled = isPluginEnabled(id: id)
-        let currentTrust = trustRecord(id: id)
-        let storedPreviousTrust = (try? Data(contentsOf: slot.appendingPathComponent("trust.json")))
-            .flatMap { try? JSONDecoder().decode(IOSPluginTrustRecord.self, from: $0) }
-        let previousTrust = storedPreviousTrust ?? .localUnsigned
-        let staging = pluginsDirectory.appendingPathComponent(".\(id)-rollback-\(UUID().uuidString)")
-        try fileManager.copyItem(at: packageDirectory, to: staging)
-        defer { try? fileManager.removeItem(at: staging) }
-        // Keep rollback fail-closed across the lock-free registry read path.
-        try setDisabledMarker(id: id, disabled: true)
-        do {
-            try setTrustRecord(id: id, trust: previousTrust)
-            _ = try fileManager.replaceItemAt(pluginDirectory(id: id), withItemAt: staging)
-        } catch {
-            try? setDisabledMarker(id: id, disabled: !currentEnabled)
-            try? setTrustRecord(id: id, trust: currentTrust)
-            throw error
+        let live = pluginDirectory(id: id)
+        var state = loadStateFile()
+        let existsOnDisk = itemExists(at: live)
+        let existsInState = state.plugins[id] != nil
+        guard existsOnDisk || existsInState else {
+            throw IOSPluginFileStoreError.missing
         }
-        let restoredTrustIsValid = storedPreviousTrust != nil
-            && IOSPluginArchiveCodec.isTrustValid(previousTrust, packageHash: previous.hash)
-        let restoredEnabled = restoreEnabled && restoredTrustIsValid
-        try setDisabledMarker(id: id, disabled: !restoredEnabled)
-        try? fileManager.removeItem(at: slot)
-        return IOSPluginApplyReceipt(
-            id: id,
-            hash: previous.hash,
-            changed: true,
-            enabled: restoredEnabled,
-            permissionExpanded: false,
-            trust: previousTrust
-        )
+
+        let liveHash = (try? readLivePlugin(id: id))?.hash ?? ""
+        if let expected = expectedHash?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           liveHash != expected {
+            throw IOSPluginFileStoreError.baseChanged
+        }
+
+        if existsOnDisk {
+            try fileManager.removeItem(at: live)
+        }
+        if state.plugins.removeValue(forKey: id) != nil {
+            try? saveStateFile(state)
+        }
+        // Clean up plugin KV data and any legacy hidden artifacts.
+        try? fileManager.removeItem(at: dataFileURL(id: id))
+        cleanupLegacyArtifacts(id: id)
+
+        return IOSPluginLifecycleReceipt(id: id, hash: liveHash, changed: true)
+    }
+
+    func dataFileURL(id: String) -> URL {
+        dataDirectory.appendingPathComponent("\(id).json", isDirectory: false)
     }
 
     // MARK: Validation / hashing
@@ -469,22 +548,41 @@ struct IOSPluginFileStore {
     }
 
     private func readPackageFiles(at directory: URL) throws -> [String: Data] {
+        // Reject when the plugin root directory itself is a symlink (while allowing ancestor
+        // OS symlinks such as /var -> /private/var on iOS).
+        guard itemExists(at: directory) else {
+            throw IOSPluginFileStoreError.missing
+        }
+        guard !isSymlink(at: directory) else {
+            throw IOSPluginFileStoreError.invalidPath(directory.lastPathComponent)
+        }
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw IOSPluginFileStoreError.missing
         }
+        let canonicalRoot = directory.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
         guard let enumerator = fileManager.enumerator(
-            at: directory,
+            at: canonicalRoot,
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: []
         ) else { throw IOSPluginFileStoreError.missing }
         var files: [String: Data] = [:]
         while let url = enumerator.nextObject() as? URL {
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard values.isSymbolicLink != true else { throw IOSPluginFileStoreError.invalidPath(url.lastPathComponent) }
+            guard values.isSymbolicLink != true else {
+                throw IOSPluginFileStoreError.invalidPath(url.lastPathComponent)
+            }
             guard values.isRegularFile == true else { continue }
-            let path = String(url.path.dropFirst(directory.path.count + 1))
-            files[path] = try Data(contentsOf: url, options: [.mappedIfSafe])
+            let canonicalFile = url.resolvingSymlinksInPath().standardizedFileURL
+            guard canonicalFile.path.hasPrefix(rootPrefix) else {
+                throw IOSPluginFileStoreError.invalidPath(url.lastPathComponent)
+            }
+            let path = String(canonicalFile.path.dropFirst(rootPrefix.count))
+            guard IOSPluginValidator.isCanonicalPackagePath(path) else {
+                throw IOSPluginFileStoreError.invalidPath(path)
+            }
+            files[path] = try Data(contentsOf: canonicalFile, options: [.mappedIfSafe])
         }
         return files
     }
@@ -499,58 +597,61 @@ struct IOSPluginFileStore {
         }
     }
 
-    private func replacePreviousSlot(
-        package: IOSPluginPackage,
-        wasEnabled: Bool,
-        trust: IOSPluginTrustRecord
-    ) throws {
-        try fileManager.createDirectory(at: previousDirectory, withIntermediateDirectories: true)
-        let slot = previousSlot(id: package.manifest.id)
-        let staging = previousDirectory.appendingPathComponent(".\(package.manifest.id)-\(UUID().uuidString)")
-        try writePackage(package, to: staging.appendingPathComponent("package", isDirectory: true))
-        try Data((wasEnabled ? "true" : "false").utf8)
-            .write(to: staging.appendingPathComponent("enabled"), options: [.atomic])
+    private func loadStateFile() -> IOSPluginStateFile {
+        guard let data = try? Data(contentsOf: stateFileURL),
+              let decoded = try? JSONDecoder().decode(IOSPluginStateFile.self, from: data) else {
+            return IOSPluginStateFile()
+        }
+        return decoded
+    }
+
+    private func saveStateFile(_ state: IOSPluginStateFile) throws {
+        try fileManager.createDirectory(at: pluginsDirectory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        try encoder.encode(trust).write(
-            to: staging.appendingPathComponent("trust.json"),
-            options: [.atomic]
-        )
-        if fileManager.fileExists(atPath: slot.path) {
-            _ = try fileManager.replaceItemAt(slot, withItemAt: staging)
-        } else {
-            try fileManager.moveItem(at: staging, to: slot)
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        let data = try encoder.encode(state)
+        try data.write(to: stateFileURL, options: [.atomic])
+    }
+
+    private func resolvedEnabled(id: String, state: IOSPluginStateFile) -> Bool {
+        if let record = state.plugins[id] {
+            return record.enabled
+        }
+        // Smooth migration: legacy `.disabled/<id>` marker marks disabled; existing live
+        // packages without a marker (such as pre-existing `Documents/plugins/cap_radar`) stay enabled.
+        return !fileManager.fileExists(atPath: legacyDisabledDirectory.appendingPathComponent(id).path)
+    }
+
+    private func cleanupLegacyDisabledMarker(id: String) {
+        let marker = legacyDisabledDirectory.appendingPathComponent(id)
+        if fileManager.fileExists(atPath: marker.path) {
+            try? fileManager.removeItem(at: marker)
         }
     }
 
-    private func setDisabledMarker(id: String, disabled: Bool) throws {
-        let marker = disabledMarker(id: id)
-        if disabled {
-            try fileManager.createDirectory(at: disabledDirectory, withIntermediateDirectories: true)
-            try Data("disabled\n".utf8).write(to: marker, options: [.atomic])
-        } else if fileManager.fileExists(atPath: marker.path) {
-            try fileManager.removeItem(at: marker)
-        }
+    private func cleanupLegacyArtifacts(id: String) {
+        cleanupLegacyDisabledMarker(id: id)
+        try? fileManager.removeItem(at: pluginsDirectory.appendingPathComponent(".previous/\(id)"))
+        try? fileManager.removeItem(at: pluginsDirectory.appendingPathComponent(".metadata/\(id).json"))
+        try? fileManager.removeItem(at: pluginsDirectory.appendingPathComponent(".health/\(id).json"))
     }
 
-    func trustRecord(id: String) -> IOSPluginTrustRecord {
-        storedTrustRecord(id: id) ?? .localUnsigned
+    private func itemExists(at url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        if fileManager.fileExists(atPath: path) { return true }
+        return (try? fileManager.attributesOfItem(atPath: path)) != nil
     }
 
-    private func storedTrustRecord(id: String) -> IOSPluginTrustRecord? {
-        guard IOSRecipeNames.isValidRecipeName(id),
-              let data = try? Data(contentsOf: trustURL(id: id)),
-              let record = try? JSONDecoder().decode(IOSPluginTrustRecord.self, from: data) else {
-            return nil
-        }
-        return record
+    private func isSymlink(at url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        guard let attrs = try? fileManager.attributesOfItem(atPath: path) else { return false }
+        return (attrs[.type] as? FileAttributeType) == .typeSymbolicLink
     }
 
-    private func setTrustRecord(id: String, trust: IOSPluginTrustRecord) throws {
-        try fileManager.createDirectory(at: metadataDirectory, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        try encoder.encode(trust).write(to: trustURL(id: id), options: [.atomic])
+    private func isDirectoryOrSymlink(at url: URL) -> Bool {
+        if isSymlink(at: url) { return true }
+        var isDir: ObjCBool = false
+        return fileManager.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
     }
 
     private func installedPackage(id: String) throws -> IOSPluginPackage? {
@@ -560,18 +661,6 @@ struct IOSPluginFileStore {
 
     private func pluginDirectory(id: String) -> URL {
         pluginsDirectory.appendingPathComponent(id, isDirectory: true)
-    }
-
-    private func previousSlot(id: String) -> URL {
-        previousDirectory.appendingPathComponent(id, isDirectory: true)
-    }
-
-    private func disabledMarker(id: String) -> URL {
-        disabledDirectory.appendingPathComponent(id)
-    }
-
-    private func trustURL(id: String) -> URL {
-        metadataDirectory.appendingPathComponent("\(id).json")
     }
 
     private func isAllowedPackagePath(_ path: String) -> Bool {
@@ -590,14 +679,6 @@ struct IOSPluginFileStore {
             || !Set(newCaps.networkDomains).isSubset(of: Set(oldCaps.networkDomains))
             || !Set(newCaps.webMountActions).isSubset(of: Set(oldCaps.webMountActions))
             || !Set(newCaps.localRuntimes).isSubset(of: Set(oldCaps.localRuntimes))
-    }
-
-    private static func trustChangeRequiresDisable(
-        from old: IOSPluginTrustRecord,
-        to new: IOSPluginTrustRecord
-    ) -> Bool {
-        new.tier.rank < old.tier.rank
-            || (old.tier == .signed && new.tier == .signed && old.keyId != new.keyId)
     }
 
     private static func sha256(_ data: Data) -> String {
@@ -621,25 +702,21 @@ enum IOSPluginFileStoreError: LocalizedError, Equatable {
     case missing
     case baseChanged
     case candidateChanged
-    case rollbackUnavailable
     case archiveInvalid(String)
-    case signatureInvalid
 
     var errorDescription: String? {
         switch self {
         case .invalidManifest(let details): "plugin.json 不符合 amber.plugin.v1：\(details)"
         case .invalidPluginId: "插件 id 无效。"
         case .invalidRecipe(let path): "\(path) 不是合法的 amber.recipe.v1。"
-        case .invalidScript(let path): "\(path) 不是合法的 UTF-8 JavaScript。"
+        case .invalidScript(let path): "\(path) 不是合法的 UTF-8 脚本。"
         case .invalidPath(let path): "插件路径不安全或不受支持：\(path)。"
         case .fileBudgetExceeded: "插件包超过文件数、单文件或总大小上限。"
         case .validationFailed(let issues): issues.joined(separator: "；")
         case .missing: "插件不存在。"
         case .baseChanged: "插件已在预览后发生变化，请重新预览。"
         case .candidateChanged: "候选插件已在预览后发生变化，请重新预览。"
-        case .rollbackUnavailable: "没有可回退的插件版本。"
         case .archiveInvalid(let reason): "插件归档无效：\(reason)"
-        case .signatureInvalid: "插件签名无效或包内容已被篡改。"
         }
     }
 }

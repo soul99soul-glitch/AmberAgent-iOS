@@ -1149,47 +1149,11 @@ final class ChatRecipeExecution {
     ) -> [UIMessage] {
         preparedExecutions.removeValue(forKey: state.toolCallId)
         checkpointStore.remove(toolCallId: state.toolCallId)
-        if state.candidateTest == nil { recordRecipePluginHealth(output: outputText, state: state) }
         return runtime.messagesByFinishingToolCall(
             context.toolCall,
             outputText: state.candidateTest?.resultJSON(outputText) ?? outputText,
             in: context.baseMessages
         )
-    }
-
-    private func recordRecipePluginHealth(
-        output: String,
-        state: IOSRecipeExecutionState
-    ) {
-        guard let pluginId = state.pluginId,
-              let packageHash = state.pluginPackageHash,
-              let object = ChatToolCallParsing.jsonObject(output) else { return }
-        if object["ok"] as? Bool == true {
-            _ = runtime.pluginHealthStore.recordSuccess(pluginId: pluginId, packageHash: packageHash)
-            return
-        }
-        let status = object["status"] as? String ?? ""
-        let errorCode = object["error_code"] as? String ?? ""
-        let reason = (object["reason"] as? String) ?? (object["error"] as? String) ?? "插件运行失败。"
-        let kind: IOSPluginDiagnosticKind?
-        if status == "timeout" || status == "timed_out" || errorCode == "step_timeout" || reason.localizedCaseInsensitiveContains("超时") {
-            kind = .timeout
-        } else if errorCode == "output_resolution" || reason.contains("输出解析") {
-            kind = .schema
-        } else {
-            kind = nil
-        }
-        guard let kind else { return }
-        let transition = runtime.pluginHealthStore.recordFailure(
-            pluginId: pluginId,
-            packageHash: packageHash,
-            toolId: state.recipeName,
-            kind: kind,
-            detail: reason
-        )
-        if transition.didQuarantine {
-            Task { [recipeRegistry = runtime.recipeRegistry] in _ = await recipeRegistry.refresh() }
-        }
     }
 
     private static func dynamicArtifactId(_ recipeName: String) -> String {

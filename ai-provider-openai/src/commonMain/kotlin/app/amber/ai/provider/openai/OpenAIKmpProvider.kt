@@ -622,15 +622,40 @@ class OpenAIKmpProvider internal constructor(
         put("type", "function")
         put("name", name)
         put("description", description)
-        // Responses can make every property required when strict is omitted.
-        // Phone actions and their postconditions have mutually exclusive fields.
-        if (name == "phone_act" || name == "phone_run_goal" || name == "phone_run_flow") {
+        // Responses defaults strict=true when omitted, forcing every property to be required
+        // and causing models to emit empty strings for mutually exclusive / optional arguments.
+        if (name == "phone_act" || name == "phone_run_goal" || name == "phone_run_flow" ||
+            name.startsWith("plugin_") || name.startsWith("plugin__") ||
+            parameters.hasOptionalProperties()
+        ) {
             put("strict", false)
         }
         parameters?.let { schema ->
             put("parameters", json.encodeToJsonElement(InputSchema.serializer(), schema))
         }
         if (deferLoading) put("defer_loading", true)
+    }
+
+    private fun InputSchema?.hasOptionalProperties(): Boolean {
+        val obj = this as? InputSchema.Obj ?: return false
+        if (obj.properties.isEmpty()) return false
+        val required = obj.required.orEmpty().toSet()
+        if (obj.properties.keys.any { it !in required }) return true
+        return obj.properties.values.any { (it as? JsonObject)?.hasOptionalJsonProperties() == true }
+    }
+
+    private fun JsonObject.hasOptionalJsonProperties(): Boolean {
+        val props = this["properties"] as? JsonObject
+        if (props != null && props.isNotEmpty()) {
+            val required = (this["required"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                ?.toSet()
+                .orEmpty()
+            if (props.keys.any { it !in required }) return true
+            if (props.values.any { (it as? JsonObject)?.hasOptionalJsonProperties() == true }) return true
+        }
+        val items = this["items"] as? JsonObject
+        return items?.hasOptionalJsonProperties() == true
     }
 
     private fun JsonArrayBuilder.addAssistantMessages(

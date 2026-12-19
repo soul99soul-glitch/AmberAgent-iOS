@@ -498,7 +498,6 @@ private fun Tool.mutatesState(): Boolean {
         name.startsWith("recipe_disable") ||
         name.startsWith("plugin_enable") ||
         name.startsWith("plugin_disable") ||
-        name.startsWith("plugin_restore") ||
         name == "provider_config_apply" ||
         name == "provider_refresh_models" ||
         name == "settings_set_model_slot" ||

@@ -514,8 +514,6 @@ struct ChatToolStepModel: Identifiable {
         "plugin_enable": "启用插件",
         "plugin_disable": "停用插件",
         "plugin_delete": "删除插件",
-        "plugin_rollback": "回退插件",
-        "plugin_export": "导出插件",
         "permissions_status": "查看权限状态",
         "runtime_status": "查看运行时状态",
         "tool_search": "查找工具",

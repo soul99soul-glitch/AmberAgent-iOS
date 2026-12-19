@@ -875,7 +875,8 @@ struct IOSSkillMcpToolService {
         ) else {
             return [:]
         }
-        let rootPath = root.standardizedFileURL.path
+        let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         while let fileURL = enumerator.nextObject() as? URL {
             let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             if values.isSymbolicLink == true {
@@ -883,11 +884,11 @@ struct IOSSkillMcpToolService {
                 throw IOSSkillToolError.invalidSkillPath(fileURL.lastPathComponent)
             }
             guard values.isRegularFile == true else { continue }
-            let itemPath = fileURL.standardizedFileURL.path
-            guard itemPath.hasPrefix(rootPath + "/") else {
+            let itemPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard itemPath.hasPrefix(rootPrefix) else {
                 throw IOSSkillToolError.invalidSkillPath(fileURL.path)
             }
-            let relative = String(itemPath.dropFirst(rootPath.count + 1))
+            let relative = String(itemPath.dropFirst(rootPrefix.count))
             try Self.insertSkillFile(
                 Data(contentsOf: fileURL),
                 relativePath: relative,

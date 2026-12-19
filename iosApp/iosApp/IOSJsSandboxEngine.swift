@@ -68,6 +68,16 @@ struct IOSJsSandboxStore: Sendable {
     let store: @Sendable (String, String) async -> String?
 }
 
+/// Plugin-only JS capabilities: persistent KV `storage`, domain-scoped `http.fetch`,
+/// and read-only `host.catalog()`.
+struct IOSJsSandboxPluginBridge: Sendable {
+    let kvStore: IOSPluginKVStore?
+    /// `(url, optionsJSON) -> responseJSON` (or `{"__error": "..."}` on policy/network failure).
+    let httpFetch: (@Sendable (String, String) async -> String)?
+    /// Pre-captured immutable JSON array string for `host.catalog()`.
+    let catalogJSON: String?
+}
+
 /// P3-c: per-evaluation availability gate for the nested `tools` bridge.
 /// The engine closes it the moment the caller abandons the evaluation
 /// (timeout yield or run cancellation); every subsequent `tools.*` call in
@@ -162,6 +172,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
         tools: IOSJsSandboxTools? = nil,
         store: IOSJsSandboxStore? = nil,
         jev: IOSJsSandboxJev? = nil,
+        pluginBridge: IOSJsSandboxPluginBridge? = nil,
         restrictedPluginMode: Bool = false,
         completion: (@Sendable (IOSJsSandboxResult) -> Void)? = nil
     ) async -> IOSJsSandboxResult {
@@ -198,6 +209,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
                             tools: tools,
                             store: store,
                             jev: jev,
+                            pluginBridge: pluginBridge,
                             restrictedPluginMode: restrictedPluginMode,
                             gate: gate
                         )
@@ -253,6 +265,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
         private var _tools: IOSJsSandboxTools?
         private var _store: IOSJsSandboxStore?
         private var _jev: IOSJsSandboxJev?
+        private var _pluginBridge: IOSJsSandboxPluginBridge?
         private var _gate: IOSJsNestedToolsGate?
 
         init(
@@ -260,12 +273,14 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             tools: IOSJsSandboxTools?,
             store: IOSJsSandboxStore?,
             jev: IOSJsSandboxJev?,
+            pluginBridge: IOSJsSandboxPluginBridge?,
             gate: IOSJsNestedToolsGate?
         ) {
             self._logs = logs
             self._tools = tools
             self._store = store
             self._jev = jev
+            self._pluginBridge = pluginBridge
             self._gate = gate
         }
 
@@ -273,6 +288,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
         var tools: IOSJsSandboxTools? { lock.withLock { _tools } }
         var store: IOSJsSandboxStore? { lock.withLock { _store } }
         var jev: IOSJsSandboxJev? { lock.withLock { _jev } }
+        var pluginBridge: IOSJsSandboxPluginBridge? { lock.withLock { _pluginBridge } }
         var gate: IOSJsNestedToolsGate? { lock.withLock { _gate } }
 
         func clear() {
@@ -281,6 +297,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
                 _tools = nil
                 _store = nil
                 _jev = nil
+                _pluginBridge = nil
                 _gate = nil
             }
         }
@@ -292,6 +309,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
         tools: IOSJsSandboxTools? = nil,
         store: IOSJsSandboxStore? = nil,
         jev: IOSJsSandboxJev? = nil,
+        pluginBridge: IOSJsSandboxPluginBridge? = nil,
         restrictedPluginMode: Bool = false,
         gate: IOSJsNestedToolsGate? = nil
     ) -> IOSJsSandboxResult {
@@ -310,6 +328,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
                 tools: tools,
                 store: store,
                 jev: jev,
+                pluginBridge: pluginBridge,
                 gate: gate
             )
             defer { bridgeBox.clear() }
@@ -355,6 +374,10 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
 
             if store != nil {
                 installStoreGlobals(bridgeBox: bridgeBox, into: context)
+            }
+
+            if let pluginBridge {
+                installPluginBridge(pluginBridge, bridgeBox: bridgeBox, into: context)
             }
 
             if restrictedPluginMode {
@@ -752,6 +775,171 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
         delete globalThis.__amberStoreCall;
         delete globalThis.__amberLoadCall;
         """)
+    }
+
+    /// Installs plugin-scoped `storage`, `http.fetch`, and read-only `host.catalog()`.
+    private static func installPluginBridge(
+        _ bridge: IOSJsSandboxPluginBridge,
+        bridgeBox: EvaluationBridgeBox,
+        into context: JSContext
+    ) {
+        if bridge.kvStore != nil {
+            let getCall: @convention(block) (JSValue) -> JSValue? = { keyValue in
+                guard let currentContext = JSContext.current() else { return nil }
+                guard let kv = bridgeBox.pluginBridge?.kvStore else {
+                    return JSValue(nullIn: currentContext)
+                }
+                let key = keyValue.toString() ?? ""
+                if let raw = kv.get(key: key) {
+                    return JSValue(object: raw, in: currentContext)
+                }
+                return JSValue(nullIn: currentContext)
+            }
+            let setCall: @convention(block) (JSValue, JSValue) -> JSValue? = { keyValue, jsonValue in
+                guard let currentContext = JSContext.current() else { return nil }
+                guard let kv = bridgeBox.pluginBridge?.kvStore else {
+                    return JSValue(object: "storage unavailable", in: currentContext)
+                }
+                let key = keyValue.toString() ?? ""
+                let valueJSON = jsonValue.toString() ?? ""
+                if let error = kv.set(key: key, valueJSON: valueJSON) {
+                    return JSValue(object: error, in: currentContext)
+                }
+                return JSValue(nullIn: currentContext)
+            }
+            let deleteCall: @convention(block) (JSValue) -> JSValue? = { keyValue in
+                guard let currentContext = JSContext.current() else { return nil }
+                guard let kv = bridgeBox.pluginBridge?.kvStore else {
+                    return JSValue(bool: false, in: currentContext)
+                }
+                return JSValue(bool: kv.delete(key: keyValue.toString() ?? ""), in: currentContext)
+            }
+            let keysCall: @convention(block) () -> JSValue? = {
+                guard let currentContext = JSContext.current() else { return nil }
+                let keys = bridgeBox.pluginBridge?.kvStore?.keys() ?? []
+                return JSValue(object: keys as NSArray, in: currentContext)
+            }
+            context.setObject(getCall, forKeyedSubscript: "__amberKVGet" as NSString)
+            context.setObject(setCall, forKeyedSubscript: "__amberKVSet" as NSString)
+            context.setObject(deleteCall, forKeyedSubscript: "__amberKVDelete" as NSString)
+            context.setObject(keysCall, forKeyedSubscript: "__amberKVKeys" as NSString)
+            context.evaluateScript("""
+            (function () {
+              const stringify = JSON.stringify;
+              const parse = JSON.parse;
+              const nativeGet = globalThis.__amberKVGet;
+              const nativeSet = globalThis.__amberKVSet;
+              const nativeDelete = globalThis.__amberKVDelete;
+              const nativeKeys = globalThis.__amberKVKeys;
+              Object.defineProperty(globalThis, 'storage', {
+                value: Object.freeze({
+                  get: function (key) {
+                    if (typeof key !== 'string' || !key) { return null; }
+                    const raw = nativeGet(key);
+                    if (raw === null || raw === undefined) { return null; }
+                    try { return parse(raw); } catch (e) { return null; }
+                  },
+                  set: function (key, value) {
+                    if (typeof key !== 'string' || !key) { throw new Error('storage.set: key must be a non-empty string'); }
+                    const json = stringify(value);
+                    if (typeof json !== 'string') { throw new Error('storage.set: value must be JSON-serializable'); }
+                    const err = nativeSet(key, json);
+                    if (err) { throw new Error('storage.set: ' + err); }
+                  },
+                  delete: function (key) {
+                    if (typeof key !== 'string' || !key) { return false; }
+                    return Boolean(nativeDelete(key));
+                  },
+                  keys: function () {
+                    return Array.from(nativeKeys() || []);
+                  }
+                }),
+                writable: false,
+                configurable: false,
+                enumerable: true
+              });
+            })();
+            delete globalThis.__amberKVGet;
+            delete globalThis.__amberKVSet;
+            delete globalThis.__amberKVDelete;
+            delete globalThis.__amberKVKeys;
+            """)
+        }
+
+        if bridge.httpFetch != nil {
+            let fetchCall: @convention(block) (JSValue, JSValue) -> JSValue? = { urlValue, optionsValue in
+                guard let currentContext = JSContext.current() else { return nil }
+                guard let httpFetch = bridgeBox.pluginBridge?.httpFetch, bridgeBox.gate?.isOpen ?? true else {
+                    return JSValue(object: #"{"__error":"http.fetch unavailable after script yielded or was cancelled"}"#, in: currentContext)
+                }
+                let url = urlValue.toString() ?? ""
+                let optionsJSON = optionsValue.toString() ?? "{}"
+                let semaphore = DispatchSemaphore(value: 0)
+                let resultBox = IOSJsNestedToolResultBox()
+                Task {
+                    let responseJSON = await httpFetch(url, optionsJSON)
+                    resultBox.store(responseJSON)
+                    semaphore.signal()
+                }
+                let output = resultBox.waitForValue(semaphore: semaphore) ?? #"{"__error":"http.fetch returned no response"}"#
+                return JSValue(object: output, in: currentContext)
+            }
+            context.setObject(fetchCall, forKeyedSubscript: "__amberPluginHTTPFetch" as NSString)
+            context.evaluateScript("""
+            (function () {
+              const stringify = JSON.stringify;
+              const parse = JSON.parse;
+              const nativeFetch = globalThis.__amberPluginHTTPFetch;
+              Object.defineProperty(globalThis, 'http', {
+                value: Object.freeze({
+                  fetch: function (url, options) {
+                    if (typeof url !== 'string' || !url.trim()) {
+                      throw new Error('http.fetch: url must be a non-empty string');
+                    }
+                    const optsJSON = stringify(options && typeof options === 'object' ? options : {});
+                    const raw = nativeFetch(url, optsJSON);
+                    const parsed = parse(raw);
+                    if (parsed && typeof parsed.__error === 'string') {
+                      throw new Error(parsed.__error);
+                    }
+                    return parsed;
+                  }
+                }),
+                writable: false,
+                configurable: false,
+                enumerable: true
+              });
+            })();
+            delete globalThis.__amberPluginHTTPFetch;
+            """)
+        }
+
+        if let catalogJSON = bridge.catalogJSON {
+            context.setObject(catalogJSON as NSString, forKeyedSubscript: "__amberHostCatalogJSON" as NSString)
+            context.evaluateScript("""
+            (function () {
+              const raw = globalThis.__amberHostCatalogJSON;
+              const parse = JSON.parse;
+              const deepFreeze = (value) => {
+                if (value !== null && typeof value === 'object') {
+                  Object.keys(value).forEach((k) => deepFreeze(value[k]));
+                  Object.freeze(value);
+                }
+                return value;
+              };
+              const snapshot = deepFreeze(parse(raw));
+              Object.defineProperty(globalThis, 'host', {
+                value: Object.freeze({
+                  catalog: function () { return snapshot; }
+                }),
+                writable: false,
+                configurable: false,
+                enumerable: true
+              });
+            })();
+            delete globalThis.__amberHostCatalogJSON;
+            """)
+        }
     }
 
     private static func jsonify(_ value: JSValue?, stringify: JSValue?) -> String {

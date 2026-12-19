@@ -50,37 +50,45 @@ enum IOSPluginDevelopmentSDK {
             "ok": true,
             "schema": IOSPluginManifest.schemaVersion,
             "workflow": [
-                "先用 tool_search / plugins_list 检查已有工具。用户需要持久复用的小能力时，在 /workspace 下创建 plugin.json 和实现文件。",
-                "优先使用受限 JavaScript 处理结构化数据；需要本地命令时选择当前可用的 command 运行环境。",
-                "plugin_validate 校验包，再用 plugin_test 在样例数据上真实执行，带 expected_result 检查行为；失败后修改并重试。试运行不会安装、启用或隔离插件，但执行本身可以产生副作用。",
-                "验证后调用 plugin_import，传 workspace_directory、expected_candidate_hash 和 enable=true。用户一次审批安装并启用；候选文件变化会拒绝导入。",
-                "下一模型轮通过 tool_search 发现 plugin__<id>__<tool> 并调用，完成当前任务。安装的工具在 App 重启后仍可发现。",
-                "更新时保持 id/工具名、增加 version，重新验证、试运行及导入；不要覆盖无关 Workspace 文件。",
+                "先用 tool_search / plugins_list 检查已有能力。需要持久复用工具时，在 /workspace 下创建 plugin.json 和脚本文件。",
+                "plugin_validate 校验候选包，plugin_test 用样例输入试运行（试运行不会安装或修改现网插件）。",
+                "调用 plugin_import(workspace_directory) 一步安装并默认启用（审批通过或完全托管下直接生效），下一模型轮即可通过 tool_search 调用 plugin__<id>__<tool>。",
+                "支持 plugin_enable / plugin_disable / plugin_delete 直接按 id 管理（expected_hash 可选）。",
             ],
             "contract": [
-                "required_manifest_fields": ["schema", "id", "name", "version", "description", "tools", "capabilities", "backgroundAllowed"],
-                "handlers": "每个 tools 成员恰好声明 recipe、script、remote、command 中的一种。script 引用 scripts/*.js；command 引用固定包内入口。",
-                "input_contract": "旧 inputs 映射 string/number/boolean，全部必填。新 input_schema 使用 object 根，支持 properties、required、additionalProperties、array/items、string/number/integer/boolean/null、enum、description；不得与非空 inputs 混用。",
-                "output_contract": "output 为 json/object/array/string/number/boolean；可用 output_schema 进一步约束结果。脚本返回结果值，宿主包装为 {ok,result,logs}。",
-                "javascript": "脚本是接收 input 对象的同步函数体，使用 return 返回 JSON 可编码值。tools.<name>(args) 同步调用声明的 host_tools；无需 await，不支持 Promise。没有 fetch、require、import、eval、Function、DOM、Swift 或直接文件访问。",
-                "host_tools": "JS/Recipe 仅支持按路径授权的 Workspace 工具、scrape_web、站点及工具搜索。先用 tool_search 读取具体工具参数，再声明 host_tools 和 capabilities。",
-                "local_commands": "command 必须在 capabilities.localRuntimes 声明 ambershell 或 ish。此授权覆盖该运行环境，不能用插件路径/域名范围声称限制任意命令。执行保留前台授权、超时与取消；timeout_ms 为 1000...180000，不提供持久后台任务。",
-                "command_inputs": "默认将整个 inputs 对象编码为 JSON；stdin_input 可指定一个字符串字段。AmberShell 通过 stdin 接收，iSH 脚本通过 $1 接收。调用参数不会拼入脚本代码。",
-                "command_outputs": "output=string 返回完整 stdout；其他类型要求 stdout 是完整 JSON。stderr 用于诊断；非零退出、超时、取消或输出截断不会视为成功。",
-                "files": "plugin.json、README.md、recipes/*.json、scripts/*.js/*.sh/*.py、assets/**。只有声明的入口会执行；assets 不会自动挂载到 Shell 或 iSH。",
-                "limits": ["max_files": IOSPluginLimits.maxFiles, "max_file_bytes": IOSPluginLimits.maxFileBytes, "max_package_bytes": IOSPluginLimits.maxPackageBytes],
+                "required_manifest_fields": ["id", "name", "tools"],
+                "optional_manifest_fields": [
+                    "schema": "默认 amber.plugin.v1",
+                    "version": "默认 1.0.0",
+                    "description": "默认空字符串",
+                    "backgroundAllowed": "默认 false",
+                    "capabilities": "默认全空数组；仅需声明实际用到的键",
+                ],
+                "handlers": "每个 tools 成员声明 script / recipe / remote / command 之一。",
+                "input_contract": "支持简洁 inputs（string/number/boolean）或标准 input_schema（object 根，不可同时非空）。",
+                "output_contract": "output 为 json/object/array/string/number/boolean，可选 output_schema。脚本 return 的值由宿主包装为 {ok,result,logs}。",
+                "javascript": "scripts/*.js 是接收 input 对象的同步函数体，直接 return JSON 值。可用全局对象：tools.<name>(args)（需声明 host_tools）、storage.{get,set,delete,keys}（插件专属持久化 KV，上限 1 MiB，无需 Workspace 权限）、http.fetch(url, {method,headers,body,timeoutMs})（仅允许 HTTPS 且域名匹配 capabilities.networkDomains，响应上限 512 KiB，返回 {ok,status,headers,text,json}）、host.catalog()（只读工具元数据快照 [{name,description,parameters,required,needsApproval,source}]）。不支持 eval/Function/require/DOM。",
+                "local_commands": "command 需在 capabilities.localRuntimes 声明 ambershell 或 ish；timeout_ms 为 1000...180000。",
+                "files": "plugin.json、README.md、recipes/*.json、scripts/*.js/*.sh/*.py、assets/**。",
+                "limits": [
+                    "max_files": IOSPluginLimits.maxFiles,
+                    "max_file_bytes": IOSPluginLimits.maxFileBytes,
+                    "max_package_bytes": IOSPluginLimits.maxPackageBytes,
+                    "max_kv_bytes": IOSPluginKVStore.maxBytes,
+                    "max_http_response_bytes": ChatPluginExecution.maxPluginHTTPResponseBytes,
+                ],
             ] as [String: Any],
             "runtimes": [
-                "javascript": ["compiled": true, "notes": "受限 JavaScriptCore；适合数据处理和已授权宿主工具组合。"],
+                "javascript": ["compiled": true, "notes": "受限 JavaScriptCore；内置 storage KV、受控 http.fetch、只读 host.catalog() 与已授权 host_tools。"],
                 "ambershell": [
                     "compiled": true,
                     "commands": IOSAmberShellEngine.supportedCommands,
                     "python_compiled": IOSAmberShellEngine.supportedCommands.contains("python"),
-                    "notes": ".sh 入口仅允许一个受限命令/最多三段管道，不是通用 shell。支持 Python 的构建可用 .py 入口；沿用受限 CPython 模块与语法（如 json/math/re 数据处理），不支持 sys/os、pip、直接文件或网络调用。默认 JSON 输入用 json.loads(input()) 读取。单条展开后的命令最多 4096 字符。stdin 最多 64 KiB。只访问 Amber Workspace。",
+                    "notes": ".sh 仅允许单条受限命令或最多三段管道；支持 Python 构建可用 .py 入口（json/math/re 等受限模块）。",
                 ] as [String: Any],
                 "ish": [
                     "compiled": ishCompiled,
-                    "notes": "仅 ExperimentalGPL。需要可用的嵌入 iSH 资源及用户授权；scripts/*.sh 在 guest 执行，输入是 $1。guest /workspace 与 Amber Workspace 隔离，依赖包需在 guest 中实际安装，不能假定存在。",
+                    "notes": "仅 ExperimentalGPL 构建可用。",
                 ] as [String: Any],
             ],
             "examples": [javascriptExample(), commandExample()],
@@ -92,9 +100,9 @@ enum IOSPluginDevelopmentSDK {
             "workspace_directory": "/workspace/plugins/text_metrics",
             "files": [
                 "plugin.json": [
-                    "schema": IOSPluginManifest.schemaVersion, "id": "text_metrics", "name": "文本统计",
-                    "version": "1.0.0", "description": "统计文本条目并返回去重结果。",
-                    "backgroundAllowed": false, "capabilities": emptyCapabilities,
+                    "id": "text_metrics",
+                    "name": "文本统计",
+                    "description": "统计文本条目并返回去重结果。",
                     "tools": [[
                         "name": "summarize", "script": "scripts/summarize.js", "output": "object",
                         "input_schema": [
@@ -125,15 +133,13 @@ enum IOSPluginDevelopmentSDK {
     }
 
     static func commandExample() -> [String: Any] {
-        var capabilities = emptyCapabilities
-        capabilities["localRuntimes"] = ["ambershell"]
-        return [
+        [
             "workspace_directory": "/workspace/plugins/unique_lines",
             "files": [
                 "plugin.json": [
-                    "schema": IOSPluginManifest.schemaVersion, "id": "unique_lines", "name": "文本行去重",
-                    "version": "1.0.0", "description": "对输入文本按行排序去重。",
-                    "backgroundAllowed": false, "capabilities": capabilities,
+                    "id": "unique_lines",
+                    "name": "文本行去重",
+                    "capabilities": ["localRuntimes": ["ambershell"]],
                     "tools": [[
                         "name": "deduplicate", "inputs": ["text": "string"], "output": "string",
                         "command": ["runtime": "ambershell", "entry": "scripts/unique.sh", "stdin_input": "text"],
@@ -144,8 +150,4 @@ enum IOSPluginDevelopmentSDK {
             "test": ["tool": "deduplicate", "inputs": ["text": "b\na\nb\n"], "expected_result": "a\nb\n"],
         ]
     }
-
-    private static let emptyCapabilities: [String: Any] = [
-        "workspaceReadPrefixes": [], "workspaceWritePrefixes": [], "networkDomains": [], "webMountActions": [],
-    ]
 }

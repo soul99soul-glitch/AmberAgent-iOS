@@ -429,7 +429,7 @@ actor IOSDynamicToolRegistry {
                         NSLog("[IOSDynamicToolRegistry] duplicate dynamic tool \(tool.toolId); plugin skipped.")
                         continue
                     }
-                    if let descriptor = pluginDescriptor(tool: tool, package: package, trust: installed.trust) {
+                    if let descriptor = pluginDescriptor(tool: tool, package: package) {
                         descriptors.append(descriptor)
                     }
                 }
@@ -441,8 +441,7 @@ actor IOSDynamicToolRegistry {
     /// Candidate tests and installed tools use the same validated, pinned implementation.
     static func pluginDescriptor(
         tool: IOSPluginResolvedTool,
-        package: IOSPluginPackage,
-        trust: IOSPluginTrustRecord
+        package: IOSPluginPackage
     ) -> IOSDynamicRecipeToolDescriptor? {
         let permissionSummary = permissionSummary(for: tool.effectClass)
         guard let inputsJSON = tool.inputSchema?.canonicalJSONString ?? inputsJSON(from: tool.inputs),
@@ -450,7 +449,6 @@ actor IOSDynamicToolRegistry {
                   pluginId: package.manifest.id,
                   version: package.manifest.version,
                   permissionSummary: permissionSummary,
-                  trust: trust,
                   backgroundAllowed: package.manifest.backgroundAllowed
               ) else { return nil }
         return IOSDynamicRecipeToolDescriptor(
@@ -540,18 +538,15 @@ actor IOSDynamicToolRegistry {
         pluginId: String,
         version: String,
         permissionSummary: String,
-        trust: IOSPluginTrustRecord,
         backgroundAllowed: Bool
     ) -> String? {
-        var object: [String: Any] = [
+        let object: [String: Any] = [
             "version": version,
             "permission_summary": permissionSummary,
             "source": "custom.plugin",
             "plugin_id": pluginId,
-            "trust": trust.tier.rawValue,
             "background_allowed": backgroundAllowed,
         ]
-        if let keyId = trust.keyId { object["signer_key_id"] = keyId }
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
             return nil
         }

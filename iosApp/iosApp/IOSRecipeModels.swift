@@ -766,10 +766,10 @@ struct IOSPluginCapabilities: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            workspaceReadPrefixes: try container.decode([String].self, forKey: .workspaceReadPrefixes),
-            workspaceWritePrefixes: try container.decode([String].self, forKey: .workspaceWritePrefixes),
-            networkDomains: try container.decode([String].self, forKey: .networkDomains),
-            webMountActions: try container.decode([String].self, forKey: .webMountActions),
+            workspaceReadPrefixes: try container.decodeIfPresent([String].self, forKey: .workspaceReadPrefixes) ?? [],
+            workspaceWritePrefixes: try container.decodeIfPresent([String].self, forKey: .workspaceWritePrefixes) ?? [],
+            networkDomains: try container.decodeIfPresent([String].self, forKey: .networkDomains) ?? [],
+            webMountActions: try container.decodeIfPresent([String].self, forKey: .webMountActions) ?? [],
             localRuntimes: try container.decodeIfPresent([IOSPluginCommandRuntime].self, forKey: .localRuntimes) ?? []
         )
     }
@@ -785,36 +785,6 @@ struct IOSPluginCapabilities: Codable, Equatable, Sendable {
     }
 }
 
-struct IOSPluginDirectoryMetadata: Codable, Equatable, Sendable {
-    let publisher: String
-    let homepageURL: String?
-    let supportURL: String?
-    let privacyURL: String?
-    let minimumAge: Int?
-
-    init(
-        publisher: String,
-        homepageURL: String? = nil,
-        supportURL: String? = nil,
-        privacyURL: String? = nil,
-        minimumAge: Int? = nil
-    ) {
-        self.publisher = publisher
-        self.homepageURL = homepageURL
-        self.supportURL = supportURL
-        self.privacyURL = privacyURL
-        self.minimumAge = minimumAge
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case publisher
-        case homepageURL = "homepage_url"
-        case supportURL = "support_url"
-        case privacyURL = "privacy_url"
-        case minimumAge = "minimum_age"
-    }
-}
-
 struct IOSPluginManifest: Codable, Equatable, Sendable {
     static let schemaVersion = "amber.plugin.v1"
 
@@ -826,20 +796,16 @@ struct IOSPluginManifest: Codable, Equatable, Sendable {
     let tools: [IOSPluginToolManifest]
     let capabilities: IOSPluginCapabilities
     let backgroundAllowed: Bool
-    /// Optional metadata consumed by a future public index. Its presence does
-    /// not imply that a marketplace or server-side listing exists.
-    let directory: IOSPluginDirectoryMetadata?
 
     init(
         schema: String = IOSPluginManifest.schemaVersion,
         id: String,
         name: String,
-        version: String,
-        description: String,
+        version: String = "1.0.0",
+        description: String = "",
         tools: [IOSPluginToolManifest],
         capabilities: IOSPluginCapabilities = .init(),
-        backgroundAllowed: Bool = false,
-        directory: IOSPluginDirectoryMetadata? = nil
+        backgroundAllowed: Bool = false
     ) {
         self.schema = schema
         self.id = id
@@ -849,7 +815,24 @@ struct IOSPluginManifest: Codable, Equatable, Sendable {
         self.tools = tools
         self.capabilities = capabilities
         self.backgroundAllowed = backgroundAllowed
-        self.directory = directory
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schema, id, name, version, description, tools, capabilities, backgroundAllowed
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            schema: try container.decodeIfPresent(String.self, forKey: .schema) ?? Self.schemaVersion,
+            id: try container.decode(String.self, forKey: .id),
+            name: try container.decode(String.self, forKey: .name),
+            version: try container.decodeIfPresent(String.self, forKey: .version) ?? "1.0.0",
+            description: try container.decodeIfPresent(String.self, forKey: .description) ?? "",
+            tools: try container.decode([IOSPluginToolManifest].self, forKey: .tools),
+            capabilities: try container.decodeIfPresent(IOSPluginCapabilities.self, forKey: .capabilities) ?? .init(),
+            backgroundAllowed: try container.decodeIfPresent(Bool.self, forKey: .backgroundAllowed) ?? false
+        )
     }
 
     static func decode(_ data: Data) throws -> IOSPluginManifest {
@@ -925,9 +908,6 @@ enum IOSPluginValidator {
         }
         if manifest.version.isEmpty || manifest.version.contains(where: { $0.isWhitespace }) {
             issues.append("插件版本不能为空且不能包含空白。")
-        }
-        if manifest.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            issues.append("插件描述不能为空。")
         }
         if manifest.tools.isEmpty {
             issues.append("插件至少需要注册一个工具。")
@@ -1039,7 +1019,8 @@ enum IOSPluginValidator {
                 }
                 memberPrimitives = declared
                 inputs = tool.inputs
-                effect = IOSToolEffectClass.conservativeUpperBound(of: effects) ?? .pure
+                let scriptEffects = effects + (manifest.capabilities.networkDomains.isEmpty ? [] : [.networkRead])
+                effect = IOSToolEffectClass.conservativeUpperBound(of: scriptEffects) ?? .pure
                 implementation = .javascript(source: source, hostTools: declared)
             } else if let command = tool.command {
                 guard tool.hostTools.isEmpty else {
@@ -1092,7 +1073,9 @@ enum IOSPluginValidator {
                 description: tool.description
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .flatMap { $0.isEmpty ? nil : $0 }
-                    ?? manifest.description,
+                    ?? (manifest.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? manifest.name
+                        : manifest.description),
                 inputs: inputs,
                 output: tool.output,
                 inputSchema: tool.inputSchema,
@@ -1106,7 +1089,6 @@ enum IOSPluginValidator {
         }
 
         validateCapabilities(manifest.capabilities, issues: &issues)
-        validateDirectoryMetadata(manifest.directory, issues: &issues)
         let envelope = issues.isEmpty
             ? IOSToolEffectClass.conservativeUpperBound(of: resolved.map(\.effectClass))
             : nil
@@ -1207,30 +1189,6 @@ enum IOSPluginValidator {
         }
         for action in capabilities.webMountActions where !action.hasPrefix("wm_") {
             issues.append("WebMount 动作「\(action)」必须是 wm_* 工具名。")
-        }
-    }
-
-    private static func validateDirectoryMetadata(
-        _ metadata: IOSPluginDirectoryMetadata?,
-        issues: inout [String]
-    ) {
-        guard let metadata else { return }
-        if metadata.publisher.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            issues.append("公开索引 publisher 不能为空。")
-        }
-        for (label, raw) in [
-            ("homepage_url", metadata.homepageURL),
-            ("support_url", metadata.supportURL),
-            ("privacy_url", metadata.privacyURL),
-        ] {
-            guard let raw else { continue }
-            guard let url = URL(string: raw), url.scheme?.lowercased() == "https", url.host != nil else {
-                issues.append("公开索引 \(label) 必须是固定 HTTPS 链接。")
-                continue
-            }
-        }
-        if let age = metadata.minimumAge, ![4, 9, 12, 17].contains(age) {
-            issues.append("公开索引 minimum_age 只支持 4、9、12、17。")
         }
     }
 

@@ -684,20 +684,15 @@ enum RecipeToolApprovalRequestBuilder {
                 effectClassRawValue: preview.effectClassRawValue,
                 inputsSummary: "",
                 stepsSummary: preview.toolsSummary,
-                outputsSummary: prepared.enableAfterImport ? "安装并启用"
-                    : preview.mutationKind == .new
-                    ? "新插件默认停用"
-                    : (preview.permissionExpanded ? "权限范围扩大" : "权限范围未扩大"),
-                trustSummary: IOSPluginToolService.trustSummary(preview.trust),
+                outputsSummary: prepared.enableAfterImport ? "安装并启用" : "安装但保持停用",
+                trustSummary: nil,
                 capabilityScopes: preview.capabilityScopes,
                 fileHashes: preview.fileHashes,
                 activationNotice: prepared.enableAfterImport
-                    ? "本次批准同时安装并启用；从下一模型轮可搜索和调用。"
-                    : preview.willRemainDisabled
-                    ? "仅安装并保持停用；手动启用后从下一模型轮生效。"
-                    : "安装后保持当前启用状态；目录变更从下一模型轮生效。"
+                    ? "批准后将直接安装并启用；从下一模型轮可搜索和调用。"
+                    : "批准后仅安装并保持停用；手动启用后从下一模型轮生效。"
             )),
-            reason: "请核对插件工具、逐文件哈希与能力范围；批准后会重新读取 Workspace 并复核 base/candidate 哈希。"
+            reason: "请核对插件工具与能力范围；批准后会从 Workspace 写入本机插件目录。"
         )
     }
 }
@@ -715,11 +710,9 @@ struct IOSPluginImportPreview: Equatable {
     let effectClassRawValue: String
     let permissionSummary: String
     let permissionExpanded: Bool
-    let willRemainDisabled: Bool
     let toolsSummary: [String]
     let capabilityScopes: [String]
     let fileHashes: [String]
-    let trust: IOSPluginTrustRecord
 }
 
 enum IOSPluginImportSource: Equatable {
@@ -730,18 +723,18 @@ enum IOSPluginImportSource: Equatable {
 struct IOSPreparedPluginImport: Equatable {
     let source: IOSPluginImportSource
     let preview: IOSPluginImportPreview
-    var enableAfterImport = false
+    var enableAfterImport = true
 }
 
 enum IOSPluginToolCatalog {
     static let toolNames: Set<String> = [
         "plugins_list", "plugin_sdk", "plugin_test", "plugin_validate", "plugin_import",
-        "plugin_enable", "plugin_disable", "plugin_delete", "plugin_rollback", "plugin_restore", "plugin_export",
+        "plugin_enable", "plugin_disable", "plugin_delete",
     ]
     static let mutatingToolNames: Set<String> = [
-        "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete", "plugin_rollback", "plugin_restore", "plugin_export",
+        "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete",
     ]
-    static let highRiskToolNames: Set<String> = ["plugin_import", "plugin_delete", "plugin_rollback", "plugin_restore", "plugin_export"]
+    static let highRiskToolNames: Set<String> = ["plugin_import", "plugin_delete"]
 }
 
 @MainActor
@@ -769,12 +762,6 @@ struct IOSPluginToolService {
                 return try await setEnabledJSON(args, enabled: toolName == "plugin_enable")
             case "plugin_delete":
                 return try await deleteJSON(args)
-            case "plugin_rollback":
-                return try await rollbackJSON(args)
-            case "plugin_restore":
-                return try await restoreJSON(args)
-            case "plugin_export":
-                return try await exportJSON(args)
             default:
                 return IOSWorkspaceStore.json(["ok": false, "error": "Unknown tool: \(toolName)"])
             }
@@ -792,39 +779,37 @@ struct IOSPluginToolService {
             throw IOSPluginToolError.missingArgument("workspace_directory or workspace_path")
         }
         var result: IOSPreparedPluginImport
-        if let raw = args["workspace_path"] as? String {
-            result = try prepared(source: .archive(try normalizeWorkspaceArchivePath(raw)))
-        } else if let raw = args["workspace_directory"] as? String {
+        if let raw = normalizedText(args["workspace_directory"]) {
             result = try prepared(source: .directory(try normalizeWorkspaceDirectory(raw)))
+        } else if let raw = normalizedText(args["workspace_path"]) {
+            result = try prepared(source: .archive(try normalizeWorkspaceArchivePath(raw)))
         } else {
             throw IOSPluginToolError.missingArgument("workspace_directory or workspace_path")
         }
-        if let expected = args["expected_candidate_hash"] as? String,
+        if let expected = normalizedText(args["expected_candidate_hash"]),
            expected != result.preview.candidateHash {
             throw IOSPluginFileStoreError.candidateChanged
         }
-        result.enableAfterImport = args["enable"] as? Bool == true
+        result.enableAfterImport = (args["enable"] as? Bool) ?? true
         return result
     }
 
     func preparePluginTest(arguments: String) throws -> IOSPreparedPluginTest {
         guard let args = ChatToolCallParsing.jsonObject(arguments),
-              let directory = args["workspace_directory"] as? String,
-              let name = args["tool"] as? String,
+              let directory = normalizedText(args["workspace_directory"]),
+              let name = normalizedText(args["tool"]),
               let inputs = args["inputs"] as? [String: Any] else {
             throw IOSPluginToolError.missingArgument("workspace_directory, tool and inputs")
         }
-        let candidate = try candidate(from: .directory(normalizeWorkspaceDirectory(directory)))
-        let package = candidate.preparation.candidate
+        let files = try workspacePackageFiles(directory: normalizeWorkspaceDirectory(directory))
+        let package = try pluginStore.validateCandidate(files: files)
         guard let tool = package.tools.first(where: { $0.name == name }),
-              let descriptor = IOSDynamicToolRegistry.pluginDescriptor(
-                  tool: tool, package: package, trust: candidate.preparation.candidateTrust
-              ) else {
+              let descriptor = IOSDynamicToolRegistry.pluginDescriptor(tool: tool, package: package) else {
             throw IOSPluginToolError.unknownTool(name)
         }
         let inputData = try JSONSerialization.data(withJSONObject: inputs, options: [.sortedKeys])
         let expected: IOSRecipeJSONValue?
-        if let value = args["expected_result"] {
+        if let value = args["expected_result"], !(value is NSNull) {
             expected = try JSONDecoder().decode(
                 IOSRecipeJSONValue.self,
                 from: JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
@@ -840,45 +825,22 @@ struct IOSPluginToolService {
     }
 
     func applyPreparedPluginImport(_ prepared: IOSPreparedPluginImport) async throws -> String {
-        let reread = try self.prepared(source: prepared.source)
-        guard reread.preview.candidateHash == prepared.preview.candidateHash else {
-            throw IOSPluginFileStoreError.candidateChanged
-        }
-        guard reread.preview.baseHash == prepared.preview.baseHash else {
-            throw IOSPluginFileStoreError.baseChanged
-        }
         let candidate = try candidate(from: prepared.source)
         let receipt = try pluginStore.applyPlugin(
             files: candidate.files,
-            expectedBaseHash: prepared.preview.baseHash,
-            expectedCandidateHash: prepared.preview.candidateHash,
-            trust: candidate.preparation.candidateTrust
+            enable: prepared.enableAfterImport,
+            expectedCandidateHash: prepared.preview.candidateHash
         )
-        var activationError: String?
-        if prepared.enableAfterImport {
-            do {
-                _ = try pluginStore.setPluginEnabled(id: receipt.id, enabled: true, expectedHash: receipt.hash)
-            } catch {
-                activationError = error.localizedDescription
-            }
-        }
         let snapshot = await refreshRegistry()
-        let enabled = pluginStore.listInstalledPlugins().first { $0.package.manifest.id == receipt.id }?.isEnabled == true
-        if prepared.enableAfterImport, !enabled, activationError == nil {
-            activationError = "插件已安装，但仍处于隔离状态；请检查诊断并恢复后再启用。"
-        }
         return IOSWorkspaceStore.json([
-            "ok": activationError == nil,
-            "status": activationError == nil ? (receipt.changed ? "applied" : "unchanged") : "installed_disabled",
+            "ok": true,
+            "status": receipt.changed ? "applied" : "unchanged",
             "installed": true,
             "id": receipt.id,
             "hash": receipt.hash,
-            "enabled": enabled,
-            "activation_error": activationError as Any? ?? NSNull(),
+            "enabled": receipt.enabled,
             "tools": candidate.preparation.candidate.tools.map(\.toolId),
             "permission_expanded": receipt.permissionExpanded,
-            "trust": receipt.trust.tier.rawValue,
-            "signer": receipt.trust.keyId as Any? ?? NSNull(),
             "catalog_revision": snapshot?.revision as Any? ?? NSNull(),
         ])
     }
@@ -899,15 +861,11 @@ struct IOSPluginToolService {
                 effectClassRawValue: package.permissionEnvelope.rawValue,
                 permissionSummary: IOSDynamicToolRegistry.permissionSummary(for: package.permissionEnvelope),
                 permissionExpanded: preparation.permissionExpanded,
-                willRemainDisabled: preparation.base == nil
-                    || preparation.permissionExpanded
-                    || !pluginStore.isPluginEnabled(id: package.manifest.id),
                 toolsSummary: package.tools.map { "\($0.toolId) → \(implementationSummary($0.implementation))" },
                 capabilityScopes: capabilityScopeSummary(package.manifest.capabilities),
                 fileHashes: package.fileHashes.keys.sorted().map {
                     "\($0):\(package.fileHashes[$0]!)"
-                },
-                trust: preparation.candidateTrust
+                }
             )
         )
     }
@@ -920,14 +878,6 @@ struct IOSPluginToolService {
         rows += capabilities.webMountActions.map { "WebMount：\($0)" }
         rows += capabilities.localRuntimes.map(\.permissionSummary)
         return rows.isEmpty ? ["无额外能力范围"] : rows
-    }
-
-    fileprivate nonisolated static func trustSummary(_ trust: IOSPluginTrustRecord) -> String {
-        switch trust.tier {
-        case .builtIn: "信任：内置"
-        case .signed: "信任：已签名（\(trust.keyId ?? "未知签名者")）"
-        case .localUnsigned: "信任：本地未签名"
-        }
     }
 
     private func implementationSummary(_ implementation: IOSPluginToolImplementation) -> String {
@@ -945,11 +895,15 @@ struct IOSPluginToolService {
     }
 
     private func listJSON() -> String {
-        let installed = pluginStore.listInstalledPlugins()
+        let inventory = pluginStore.listPluginInventory()
+        let installed = inventory.installed
         return IOSWorkspaceStore.json([
             "ok": true,
             "installed_count": installed.count,
             "enabled_count": installed.filter(\.isEnabled).count,
+            "unreadable_count": inventory.unreadable.count,
+            "unreadable_plugin_ids": inventory.unreadable.map(\.id),
+            "unreadable_plugins": inventory.unreadable.map { ["id": $0.id, "error": $0.reason] },
             "plugins": installed.map { item in
                 [
                     "id": item.package.manifest.id,
@@ -958,12 +912,6 @@ struct IOSPluginToolService {
                     "description": item.package.manifest.description,
                     "hash": item.package.hash,
                     "enabled": item.isEnabled,
-                    "configured_enabled": item.isConfiguredEnabled,
-                    "quarantined": item.health.isQuarantined,
-                    "quarantine_reason": item.health.quarantineReason as Any? ?? NSNull(),
-                    "consecutive_failures": item.health.consecutiveFailures,
-                    "trust": item.trust.tier.rawValue,
-                    "signer": item.trust.keyId as Any? ?? NSNull(),
                     "tools": item.package.tools.map(\.toolId),
                     "permission_summary": IOSDynamicToolRegistry.permissionSummary(for: item.package.permissionEnvelope),
                     "background_allowed": item.package.manifest.backgroundAllowed,
@@ -975,8 +923,6 @@ struct IOSPluginToolService {
                         case .javascript, .command: return false
                         }
                     }.map(\.toolId),
-                    "publisher": item.package.manifest.directory?.publisher as Any? ?? NSNull(),
-                    "minimum_age": item.package.manifest.directory?.minimumAge as Any? ?? NSNull(),
                 ] as [String: Any]
             },
         ])
@@ -984,14 +930,15 @@ struct IOSPluginToolService {
 
     private func validateJSON(_ args: [String: Any]) throws -> String {
         let package: IOSPluginPackage
-        if let id = normalized(args["id"]), IOSRecipeNames.isValidRecipeName(id) {
-            package = try pluginStore.readLivePlugin(id: id)
-        } else if let raw = normalizedText(args["workspace_directory"]) {
-            package = try pluginStore.preparePlugin(
+        if let raw = normalizedText(args["workspace_directory"]) {
+            package = try pluginStore.validateCandidate(
                 files: workspacePackageFiles(directory: normalizeWorkspaceDirectory(raw))
-            ).candidate
+            )
         } else if let raw = normalizedText(args["workspace_path"]) {
-            package = try candidate(from: .archive(normalizeWorkspaceArchivePath(raw))).preparation.candidate
+            let files = try workspaceArchiveData(path: normalizeWorkspaceArchivePath(raw))
+            package = try pluginStore.validateArchive(data: files).package
+        } else if let id = normalized(args["id"]), IOSRecipeNames.isValidRecipeName(id) {
+            package = try pluginStore.readLivePlugin(id: id)
         } else {
             throw IOSPluginToolError.missingArgument("id, workspace_directory or workspace_path")
         }
@@ -1030,69 +977,11 @@ struct IOSPluginToolService {
         ])
     }
 
-    private func rollbackJSON(_ args: [String: Any]) async throws -> String {
-        let (id, hash) = try target(args)
-        let receipt = try pluginStore.rollbackPlugin(id: id, expectedCurrentHash: hash)
-        let snapshot = await refreshRegistry()
-        return IOSWorkspaceStore.json([
-            "ok": true, "status": "rolled_back", "id": id,
-            "hash": receipt.hash, "enabled": receipt.enabled,
-            "catalog_revision": snapshot?.revision as Any? ?? NSNull(),
-        ])
-    }
-
-    private func restoreJSON(_ args: [String: Any]) async throws -> String {
-        let (id, hash) = try target(args)
-        let receipt = try pluginStore.restorePlugin(id: id, expectedHash: hash)
-        let snapshot = await refreshRegistry()
-        return IOSWorkspaceStore.json([
-            "ok": true,
-            "status": receipt.changed ? "restored" : "unchanged",
-            "id": id,
-            "hash": receipt.hash,
-            "catalog_revision": snapshot?.revision as Any? ?? NSNull(),
-        ])
-    }
-
-    private func exportJSON(_ args: [String: Any]) async throws -> String {
-        let (id, hash) = try target(args)
-        let package = try pluginStore.readLivePlugin(id: id)
-        guard package.hash == hash else { throw IOSPluginFileStoreError.baseChanged }
-        let rawPath = normalizedText(args["workspace_path"]) ?? "/workspace/plugins/\(id).amberplugin"
-        let path = try normalizeWorkspaceArchivePath(rawPath)
-        let archive = try pluginStore.exportArchive(id: id)
-        guard let content = String(data: archive, encoding: .utf8) else {
-            throw IOSPluginToolError.packageMissing
-        }
-        let inputData = try JSONSerialization.data(withJSONObject: [
-            "path": "/workspace/\(path)",
-            "content": content,
-            "overwrite": true,
-        ], options: [.sortedKeys])
-        let result = await workspaceStore.executeTool(
-            toolName: "workspace_file_write",
-            input: String(data: inputData, encoding: .utf8) ?? "{}"
-        )
-        if let reason = ChatToolOutputFormatter.workspaceFailureReason(inOutputJSON: result) {
-            throw IOSPluginToolError.exportFailed(reason)
-        }
-        return IOSWorkspaceStore.json([
-            "ok": true,
-            "status": "exported",
-            "id": id,
-            "hash": hash,
-            "workspace_path": "/workspace/\(path)",
-            "trust": pluginStore.trustRecord(id: id).tier.rawValue,
-        ])
-    }
-
-    private func target(_ args: [String: Any]) throws -> (String, String) {
+    private func target(_ args: [String: Any]) throws -> (String, String?) {
         guard let id = normalized(args["id"]), IOSRecipeNames.isValidRecipeName(id) else {
             throw IOSPluginToolError.missingArgument("id")
         }
-        guard let hash = normalized(args["expected_hash"]) else {
-            throw IOSPluginToolError.missingArgument("expected_hash")
-        }
+        let hash = normalizedText(args["expected_hash"])
         return (id, hash)
     }
 
@@ -1116,6 +1005,18 @@ struct IOSPluginToolService {
         return files
     }
 
+    private func workspaceArchiveData(path: String) throws -> Data {
+        guard let record = workspaceStore.fileRecord(idOrPath: "/workspace/\(path)") else {
+            throw IOSPluginToolError.packageMissing
+        }
+        let url = workspaceStore.fileURL(for: record)
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw IOSPluginFileStoreError.invalidPath(path)
+        }
+        return try Data(contentsOf: url, options: [.mappedIfSafe])
+    }
+
     private func candidate(
         from source: IOSPluginImportSource
     ) throws -> (preparation: IOSPluginPackagePreparation, files: [String: Data]) {
@@ -1124,15 +1025,7 @@ struct IOSPluginToolService {
             let files = try workspacePackageFiles(directory: directory)
             return (try pluginStore.preparePlugin(files: files), files)
         case .archive(let path):
-            guard let record = workspaceStore.fileRecord(idOrPath: "/workspace/\(path)") else {
-                throw IOSPluginToolError.packageMissing
-            }
-            let url = workspaceStore.fileURL(for: record)
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard values.isRegularFile == true, values.isSymbolicLink != true else {
-                throw IOSPluginFileStoreError.invalidPath(path)
-            }
-            return try pluginStore.prepareArchive(data: Data(contentsOf: url, options: [.mappedIfSafe]))
+            return try pluginStore.prepareArchive(data: workspaceArchiveData(path: path))
         }
     }
 

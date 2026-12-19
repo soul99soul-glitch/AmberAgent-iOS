@@ -142,7 +142,6 @@ final class ChatToolRuntime {
     /// refresh）。recipe store 基目录与 registry 同源（nil = documents）。
     let recipeToolService: IOSRecipeToolService
     let pluginToolService: IOSPluginToolService
-    let pluginHealthStore: IOSPluginHealthStore
     let phoneControl: IOSPhoneControlController
     /// Wave B2: checkpoint 落盘（`<base>/recipes/.checkpoints/`）。
 
@@ -370,10 +369,6 @@ final class ChatToolRuntime {
             refreshRegistry: {
                 await resolvedRecipeRegistry.refresh()
             }
-        )
-        self.pluginHealthStore = IOSPluginHealthStore(
-            baseDirectory: resolvedRecipeBaseDirectory,
-            fileManager: .default
         )
         self.soulPreviousStore = soulPreviousStore ?? IOSSoulPreviousStore()
         self.mcpImportClientFactory = mcpImportClientFactory
@@ -973,8 +968,9 @@ final class ChatToolRuntime {
         // SSH profile & key CRUD（读写同一 SettingsStore：见 IOSSSHProfileTools / IOSSSHKeyTools）。
         .union(IOSSSHProfileToolCatalog.toolNames)
         .union(IOSSSHKeyToolCatalog.toolNames)
-        // Wave B2: recipe_import（与 skill_import 同级，deferred 池）。
+        // Wave B2: recipe_import & plugin management tools（deferred 池）。
         .union(IOSRecipeToolCatalog.toolNames)
+        .union(IOSPluginToolCatalog.toolNames)
         // P3-a: exec 仅开关开时存在执行路径；关时零痕迹——模型调用 exec 走
         // 未知名硬失败语义（与声明侧 gate 同源：settingsStore.execJavaScriptEnabled）。
         // P3-c: wait 与 exec 同开关（cell 生命周期续取，无独立设置项）。

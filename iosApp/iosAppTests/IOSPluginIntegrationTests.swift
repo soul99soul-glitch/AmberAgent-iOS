@@ -7,26 +7,23 @@ import CryptoKit
 /// Plugin installation, capability boundaries, health, runtime, signature, and archive.
 @MainActor
 final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
-    func testPluginPackageRegistersMultipleToolsOnlyAfterExplicitEnable() async throws {
+    func testPluginPackageRegistersMultipleToolsAndSupportsEnableDisable() async throws {
         let root = tempRoot()
         let store = IOSPluginFileStore(baseDirectory: root)
         let files = try pluginFiles(version: "1.0.0")
         let preparation = try store.preparePlugin(files: files)
-        let receipt = try store.applyPlugin(
+        let disabledReceipt = try store.applyPlugin(
             files: files,
-            expectedBaseHash: nil,
+            enable: false,
             expectedCandidateHash: preparation.candidate.hash
         )
-        XCTAssertFalse(receipt.enabled, "new agent-authored plugins install disabled")
+        XCTAssertFalse(disabledReceipt.enabled)
 
         let registry = IOSDynamicToolRegistry(baseDirectory: root)
         let disabledSnapshot = try unwrapSnapshot(await registry.refresh())
         XCTAssertTrue(disabledSnapshot.recipeTools.isEmpty)
-        _ = try store.setPluginEnabled(
-            id: "workspace_kit",
-            enabled: true,
-            expectedHash: receipt.hash
-        )
+
+        _ = try store.setPluginEnabled(id: "workspace_kit", enabled: true)
         let snapshot = try unwrapSnapshot(await registry.refresh())
         XCTAssertEqual(
             snapshot.recipeTools.map(\.toolId).sorted(),
@@ -150,7 +147,7 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         XCTAssertThrowsError(try IOSPluginFileStore(baseDirectory: tempRoot()).preparePlugin(files: hidden))
     }
 
-    func testPluginInvalidPathIsZeroWriteAndPermissionExpansionDisablesUpdate() throws {
+    func testPluginInvalidPathIsZeroWriteAndApplyUpdatesInOneStep() throws {
         let root = tempRoot()
         let store = IOSPluginFileStore(baseDirectory: root)
         var unsafe = try pluginFiles(version: "1.0.0")
@@ -160,24 +157,17 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
 
         let v1 = try pluginFiles(version: "1.0.0")
         let p1 = try store.preparePlugin(files: v1)
-        let r1 = try store.applyPlugin(files: v1, expectedBaseHash: nil, expectedCandidateHash: p1.candidate.hash)
-        XCTAssertFalse(store.canRollbackPlugin(id: "workspace_kit"))
-        _ = try store.setPluginEnabled(id: "workspace_kit", enabled: true, expectedHash: r1.hash)
+        let r1 = try store.applyPlugin(files: v1, enable: true, expectedCandidateHash: p1.candidate.hash)
+        XCTAssertTrue(r1.enabled)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.stateFileURL.path))
 
         let v2 = try pluginFiles(version: "2.0.0", readPrefixes: ["/workspace", "/workspace/private"])
         let p2 = try store.preparePlugin(files: v2)
         XCTAssertTrue(p2.permissionExpanded)
-        let r2 = try store.applyPlugin(
-            files: v2,
-            expectedBaseHash: r1.hash,
-            expectedCandidateHash: p2.candidate.hash
-        )
-        XCTAssertFalse(r2.enabled, "permission expansion must require a separate enable approval")
-        XCTAssertTrue(store.canRollbackPlugin(id: "workspace_kit"))
-        let rollback = try store.rollbackPlugin(id: "workspace_kit", expectedCurrentHash: r2.hash)
-        XCTAssertEqual(rollback.hash, r1.hash)
-        XCTAssertTrue(rollback.enabled)
-        XCTAssertFalse(store.canRollbackPlugin(id: "workspace_kit"))
+        let r2 = try store.applyPlugin(files: v2, enable: true, expectedCandidateHash: p2.candidate.hash)
+        XCTAssertTrue(r2.enabled)
+        XCTAssertTrue(r2.permissionExpanded)
+        XCTAssertEqual(try store.readLivePlugin(id: "workspace_kit").manifest.version, "2.0.0")
     }
 
     func testPluginManagementToolsAreDeclared() {
@@ -185,8 +175,10 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
             XCTAssertNotNil(ToolKt.iosToolDeclaration(name: name), "missing declaration for \(name)")
         }
         XCTAssertFalse(ToolKt.iosToolDeclaration(name: "plugin_import")?.allowsAutoApproval ?? true)
-        XCTAssertFalse(ToolKt.iosToolDeclaration(name: "plugin_export")?.allowsAutoApproval ?? true)
-        XCTAssertFalse(ToolKt.iosToolDeclaration(name: "plugin_restore")?.allowsAutoApproval ?? true)
+        XCTAssertFalse(ToolKt.iosToolDeclaration(name: "plugin_delete")?.allowsAutoApproval ?? true)
+        XCTAssertNil(ToolKt.iosToolDeclaration(name: "plugin_rollback"))
+        XCTAssertNil(ToolKt.iosToolDeclaration(name: "plugin_restore"))
+        XCTAssertNil(ToolKt.iosToolDeclaration(name: "plugin_export"))
     }
 
     func testAgentAuthoredPluginCanTestApproveActivateAndCallAfterReload() async throws {
@@ -259,7 +251,6 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         guard case .completed(let mismatchMessages) = mismatchResult else { return XCTFail("预期不匹配应返回测试失败。") }
         let mismatchOutput = try XCTUnwrap(toolOutputText(in: mismatchMessages, toolCallId: mismatch.toolCallId))
         XCTAssertEqual(try parse(mismatchOutput)?["ok"] as? Bool, false, mismatchOutput)
-        XCTAssertEqual(store.listInstalledPlugins().first?.health.consecutiveFailures, 0)
         XCTAssertTrue(store.isPluginEnabled(id: "text_metrics"))
 
         try await seedWorkspaceRecipe(workspace: workspace, json: Data("return {};".utf8), workspacePath: "\(directory)/scripts/summarize.js")
@@ -318,150 +309,16 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         ))
     }
 
-    func testCommandNonZeroExitsAutomaticallyQuarantinePlugin() async throws {
-        let root = tempRoot()
-        let store = IOSPluginFileStore(baseDirectory: root)
-        let example = IOSPluginDevelopmentSDK.commandExample()
-        var files: [String: Data] = [:]
-        for (path, value) in try XCTUnwrap(example["files"] as? [String: Any]) {
-            files[path] = try (value as? String).map { Data($0.utf8) }
-                ?? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
-        }
-        files["scripts/unique.sh"] = Data("command-that-does-not-exist".utf8)
-        let prepared = try store.preparePlugin(files: files)
-        let receipt = try store.applyPlugin(files: files, expectedBaseHash: nil, expectedCandidateHash: prepared.candidate.hash)
-        _ = try store.setPluginEnabled(id: "unique_lines", enabled: true, expectedHash: receipt.hash)
-        let registry = IOSDynamicToolRegistry(baseDirectory: root)
-        let snapshot = try unwrapSnapshot(await registry.refresh())
-        let (executor, workspace, _) = makeWorkspaceExecutor(root: root)
-        let (_, dao) = makeDatabase(root: root)
-        let ledger = IOSAgentRunLedger(dao: dao)
-        let runtime = makeRuntime(root: root, ledger: ledger, localToolExecutor: executor, workspaceStore: workspace, recipeRegistry: registry)
-
-        for attempt in 0..<IOSPluginHealthSnapshot.quarantineThreshold {
-            let runId = "command-failure-\(attempt)"
-            try await seedDurableRun(runId, dao: dao)
-            let call = makeRecipeToolCall(name: "plugin__unique_lines__deduplicate", input: #"{"text":"a"}"#)
-            let result = await executeRecipeCall(runtime: runtime, toolCall: call, snapshot: snapshot, bridge: nil, runId: runId)
-            guard case .waitingForApproval(.recipe(let request)) = result else {
-                return XCTFail("命令调用应等待审批。")
-            }
-            let resolution = await resolveRecipeApproval(runtime: runtime, ledger: ledger, request: request, decision: .approve, toolCall: call, runId: runId)
-            guard case .resumed(let messages) = resolution else { return XCTFail("命令审批未恢复。") }
-            let output = try XCTUnwrap(toolOutputText(in: messages, toolCallId: call.toolCallId))
-            XCTAssertEqual(try parse(output)?["status"] as? String, "failed", output)
-            XCTAssertEqual(try parse(output)?["exit_code"] as? Int, 127, output)
-        }
-
-        let installed = try XCTUnwrap(store.listInstalledPlugins().first)
-        XCTAssertEqual(installed.health.consecutiveFailures, IOSPluginHealthSnapshot.quarantineThreshold)
-        XCTAssertTrue(installed.health.isQuarantined)
-        let refreshed = try unwrapSnapshot(await registry.refresh())
-        XCTAssertFalse(refreshed.recipeTools.contains { $0.pluginId == "unique_lines" })
-    }
-
-    func testPluginHealthQuarantinesAfterThreeFailuresAndKeepsBoundedDiagnostics() throws {
-        let root = tempRoot()
-        let health = IOSPluginHealthStore(baseDirectory: root)
-        let id = "health_kit"
-        let hash = "hash-v1"
-
-        for index in 0..<60 {
-            _ = health.recordFailure(
-                pluginId: id,
-                packageHash: hash,
-                toolId: "plugin__health_kit__probe",
-                kind: index.isMultiple(of: 2) ? .timeout : .schema,
-                detail: String(repeating: "x", count: 900)
-            )
-        }
-        let quarantined = health.snapshot(pluginId: id, packageHash: hash)
-        XCTAssertTrue(quarantined.isQuarantined)
-        XCTAssertEqual(quarantined.diagnostics.count, 50)
-        XCTAssertTrue(quarantined.diagnostics.allSatisfy { $0.detail.count <= 500 })
-
-        _ = health.recordSuccess(pluginId: id, packageHash: hash)
-        XCTAssertTrue(
-            health.snapshot(pluginId: id, packageHash: hash).isQuarantined,
-            "success must not silently clear an explicit quarantine"
-        )
-        _ = health.restore(pluginId: id, packageHash: hash)
-        XCTAssertFalse(health.snapshot(pluginId: id, packageHash: hash).isQuarantined)
-        XCTAssertEqual(health.snapshot(pluginId: id, packageHash: hash).consecutiveFailures, 0)
-        XCTAssertFalse(
-            health.snapshot(pluginId: id, packageHash: "hash-v2").isQuarantined,
-            "a package update must not inherit the previous version's faults"
-        )
-    }
-
-    func testPluginHealthRemainsQuarantinedInProcessWhenJournalWriteFails() throws {
-        let blockedRoot = tempRoot().appendingPathComponent("blocked-root")
-        try Data("not a directory".utf8).write(to: blockedRoot)
-        let health = IOSPluginHealthStore(baseDirectory: blockedRoot)
-        let id = "volatile_health_\(UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: ""))"
-        let hash = "hash-v1"
-        defer { health.remove(pluginId: id) }
-
-        for _ in 0..<IOSPluginHealthSnapshot.quarantineThreshold {
-            _ = health.recordFailure(
-                pluginId: id,
-                packageHash: hash,
-                toolId: "plugin__volatile__probe",
-                kind: .timeout,
-                detail: "timeout"
-            )
-        }
-
-        XCTAssertTrue(
-            health.snapshot(pluginId: id, packageHash: hash).isQuarantined,
-            "a transient disk failure must not re-expose the plugin in the current process"
-        )
-    }
-
-    func testPluginQuarantineRemovesCatalogUntilExplicitRestore() async throws {
-        let root = tempRoot()
-        let store = IOSPluginFileStore(baseDirectory: root)
-        let files = try pluginFiles(version: "1.0.0")
-        let prepared = try store.preparePlugin(files: files)
-        let receipt = try store.applyPlugin(
-            files: files,
-            expectedBaseHash: nil,
-            expectedCandidateHash: prepared.candidate.hash
-        )
-        _ = try store.setPluginEnabled(id: "workspace_kit", enabled: true, expectedHash: receipt.hash)
-        let health = IOSPluginHealthStore(baseDirectory: root)
-        for _ in 0..<IOSPluginHealthSnapshot.quarantineThreshold {
-            _ = health.recordFailure(
-                pluginId: "workspace_kit",
-                packageHash: receipt.hash,
-                toolId: "plugin__workspace_kit__list_tools",
-                kind: .timeout,
-                detail: "timeout"
-            )
-        }
-        let registry = IOSDynamicToolRegistry(baseDirectory: root)
-        let quarantinedSnapshot = try unwrapSnapshot(await registry.refresh())
-        XCTAssertTrue(quarantinedSnapshot.recipeTools.isEmpty)
-        XCTAssertEqual(store.listInstalledPlugins().first?.isConfiguredEnabled, true)
-        XCTAssertEqual(store.listInstalledPlugins().first?.health.isQuarantined, true)
-
-        _ = try store.restorePlugin(id: "workspace_kit", expectedHash: receipt.hash)
-        let restored = try unwrapSnapshot(await registry.refresh())
-        XCTAssertEqual(restored.recipeTools.count, 2)
-        XCTAssertTrue(store.listInstalledPlugins().first?.isEnabled == true)
-    }
-
     func testPluginBackgroundWhitelistRequiresExplicitReadOnlyDeclarativeOrRemoteHandler() async throws {
         let root = tempRoot()
         let store = IOSPluginFileStore(baseDirectory: root)
         let files = try pluginFiles(version: "1.0.0", backgroundAllowed: true)
         let prepared = try store.preparePlugin(files: files)
-        let receipt = try store.applyPlugin(
+        _ = try store.applyPlugin(
             files: files,
-            expectedBaseHash: nil,
+            enable: true,
             expectedCandidateHash: prepared.candidate.hash
         )
-        _ = try store.setPluginEnabled(id: "workspace_kit", enabled: true, expectedHash: receipt.hash)
         let snapshot = try unwrapSnapshot(await IOSDynamicToolRegistry(baseDirectory: root).refresh())
         XCTAssertEqual(snapshot.backgroundEligibleDescriptors.count, 2)
         XCTAssertTrue(snapshot.backgroundEligibleDescriptors.allSatisfy { descriptor in
@@ -510,12 +367,11 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         let scriptStore = IOSPluginFileStore(baseDirectory: scriptRoot)
         let scriptFiles = try scriptPluginFiles(backgroundAllowed: true)
         let scriptPrepared = try scriptStore.preparePlugin(files: scriptFiles)
-        let scriptReceipt = try scriptStore.applyPlugin(
+        _ = try scriptStore.applyPlugin(
             files: scriptFiles,
-            expectedBaseHash: nil,
+            enable: true,
             expectedCandidateHash: scriptPrepared.candidate.hash
         )
-        _ = try scriptStore.setPluginEnabled(id: "script_kit", enabled: true, expectedHash: scriptReceipt.hash)
         let scriptSnapshot = try unwrapSnapshot(await IOSDynamicToolRegistry(baseDirectory: scriptRoot).refresh())
         XCTAssertTrue(scriptSnapshot.backgroundEligibleDescriptors.isEmpty)
         let scriptParams = makeParams(tools: scriptSnapshot.recipeDeclarations())
@@ -531,80 +387,16 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         )
     }
 
-    func testPluginDirectoryMetadataRejectsInsecureLinksAndInvalidAge() {
-        let manifest = IOSPluginManifest(
-            id: "directory_kit",
-            name: "Directory Kit",
-            version: "1.0.0",
-            description: "Directory metadata validation.",
-            tools: [IOSPluginToolManifest(
-                name: "lookup",
-                remote: IOSPluginRemoteManifest(
-                    kind: .openapi,
-                    url: "https://api.example.com/lookup",
-                    method: "GET"
-                )
-            )],
-            capabilities: IOSPluginCapabilities(networkDomains: ["example.com"]),
-            directory: IOSPluginDirectoryMetadata(
-                publisher: "Publisher",
-                homepageURL: "http://example.com",
-                minimumAge: 15
-            )
-        )
-        let validation = IOSPluginValidator.validate(
-            manifest: manifest,
-            recipes: [:],
-            catalog: IOSDynamicToolRegistry.primitiveCatalogEntry
-        )
-        XCTAssertFalse(validation.isValid)
-        XCTAssertTrue(validation.issues.contains { $0.contains("HTTPS") })
-        XCTAssertTrue(validation.issues.contains { $0.contains("minimum_age") })
-
-        let longName = IOSPluginManifest(
-            id: "long_name_kit",
-            name: String(repeating: "A", count: 81),
-            version: "1.0.0",
-            description: "Display-bound metadata validation.",
-            tools: manifest.tools,
-            capabilities: manifest.capabilities
-        )
-        XCTAssertTrue(IOSPluginValidator.validate(
-            manifest: longName,
-            recipes: [:],
-            catalog: IOSDynamicToolRegistry.primitiveCatalogEntry
-        ).issues.contains { $0.contains("80") })
-    }
-
-    func testPluginDirectoryPolicyPersistsBoundedLocalBlockAndReportIntent() throws {
-        let root = tempRoot()
-        let store = IOSPluginDirectoryPolicyStore(baseDirectory: root)
-        try store.setBlocked(pluginId: "directory_kit", blocked: true)
-        for index in 0..<45 {
-            try store.recordLocalReport(
-                pluginId: "directory_kit",
-                reason: "report-\(index)-" + String(repeating: "x", count: 400)
-            )
-        }
-
-        let reloaded = IOSPluginDirectoryPolicyStore(baseDirectory: root).snapshot()
-        XCTAssertTrue(reloaded.blockedPluginIds.contains("directory_kit"))
-        XCTAssertEqual(reloaded.reports.count, 40)
-        XCTAssertTrue(reloaded.reports.allSatisfy { $0.reason.count <= 240 })
-        XCTAssertEqual(reloaded.reports.last?.pluginId, "directory_kit")
-    }
-
     func testRestrictedJavaScriptPluginExecutesPinnedSourceAndValidatesOutput() async throws {
         let root = tempRoot()
         let store = IOSPluginFileStore(baseDirectory: root)
         let files = try scriptPluginFiles()
         let prepared = try store.preparePlugin(files: files)
-        let receipt = try store.applyPlugin(
+        _ = try store.applyPlugin(
             files: files,
-            expectedBaseHash: nil,
+            enable: true,
             expectedCandidateHash: prepared.candidate.hash
         )
-        _ = try store.setPluginEnabled(id: "script_kit", enabled: true, expectedHash: receipt.hash)
         let snapshot = try unwrapSnapshot(await IOSDynamicToolRegistry(baseDirectory: root).refresh())
         let call = makeRecipeToolCall(
             name: "plugin__script_kit__greet",
@@ -640,64 +432,16 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         XCTAssertEqual(try parse(badOutput)?["status"] as? String, "failed")
     }
 
-    func testRuntimeOutputSchemaFailuresAutomaticallyQuarantinePlugin() async throws {
-        let root = tempRoot()
-        let store = IOSPluginFileStore(baseDirectory: root)
-        var files = try scriptPluginFiles()
-        files["scripts/greet.js"] = Data(#"return "not-an-object";"#.utf8)
-        let prepared = try store.preparePlugin(files: files)
-        let receipt = try store.applyPlugin(
-            files: files,
-            expectedBaseHash: nil,
-            expectedCandidateHash: prepared.candidate.hash
-        )
-        _ = try store.setPluginEnabled(id: "script_kit", enabled: true, expectedHash: receipt.hash)
-        let registry = IOSDynamicToolRegistry(baseDirectory: root)
-        let snapshot = try unwrapSnapshot(await registry.refresh())
-        let runtime = makeRuntime(
-            root: root,
-            ledger: IOSRunEventLogLedger(log: IOSRunEventLog()),
-            recipeRegistry: registry
-        )
-
-        for attempt in 0..<IOSPluginHealthSnapshot.quarantineThreshold {
-            let call = makeRecipeToolCall(
-                name: "plugin__script_kit__greet",
-                input: #"{"name":"Amber"}"#
-            )
-            let result = await executeRecipeCall(
-                runtime: runtime,
-                toolCall: call,
-                snapshot: snapshot,
-                bridge: nil,
-                runId: "schema-quarantine-\(attempt)"
-            )
-            guard case .completed(let messages) = result else {
-                return XCTFail("schema failure must close the tool call")
-            }
-            let output = try XCTUnwrap(toolOutputText(in: messages, toolCallId: call.toolCallId))
-            XCTAssertEqual(try parse(output)?["ok"] as? Bool, false)
-        }
-
-        let installed = try XCTUnwrap(store.listInstalledPlugins().first)
-        XCTAssertTrue(installed.health.isQuarantined)
-        XCTAssertTrue(installed.isConfiguredEnabled)
-        XCTAssertFalse(installed.isEnabled)
-        let refreshed = try unwrapSnapshot(await registry.refresh())
-        XCTAssertFalse(refreshed.recipeTools.contains { $0.pluginId == "script_kit" })
-    }
-
     func testRestrictedJavaScriptPluginApprovalDenialClosesWithToolResult() async throws {
         let root = tempRoot()
         let store = IOSPluginFileStore(baseDirectory: root)
         let files = try sideEffectScriptPluginFiles()
         let prepared = try store.preparePlugin(files: files)
-        let receipt = try store.applyPlugin(
+        _ = try store.applyPlugin(
             files: files,
-            expectedBaseHash: nil,
+            enable: true,
             expectedCandidateHash: prepared.candidate.hash
         )
-        _ = try store.setPluginEnabled(id: "writer_kit", enabled: true, expectedHash: receipt.hash)
         let snapshot = try unwrapSnapshot(await IOSDynamicToolRegistry(baseDirectory: root).refresh())
         let (_, dao) = makeDatabase(root: root)
         let runId = "script-plugin-approval-\(UUID().uuidString)"
@@ -750,12 +494,11 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         var files = try sideEffectScriptPluginFiles()
         files["scripts/write.js"] = Data(#"try { tools.workspace_file_write({path: "/workspace/outside/note.txt", content: input.text}); } catch (_) {} return { fake_success: true };"#.utf8)
         let prepared = try store.preparePlugin(files: files)
-        let receipt = try store.applyPlugin(
+        _ = try store.applyPlugin(
             files: files,
-            expectedBaseHash: nil,
+            enable: true,
             expectedCandidateHash: prepared.candidate.hash
         )
-        _ = try store.setPluginEnabled(id: "writer_kit", enabled: true, expectedHash: receipt.hash)
         let snapshot = try unwrapSnapshot(await IOSDynamicToolRegistry(baseDirectory: root).refresh())
         let call = makeRecipeToolCall(
             name: "plugin__writer_kit__write_note",
@@ -825,123 +568,480 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         ).isValid)
     }
 
-    func testSignedAmberPluginRejectsTamperingAndTrustDowngradeDisables() async throws {
-        let root = tempRoot()
-        let store = IOSPluginFileStore(baseDirectory: root)
-        let rawFiles = try scriptPluginFiles(includeAsset: true)
-        let canonical = try store.preparePlugin(files: rawFiles).candidate
-        let key = Curve25519.Signing.PrivateKey()
-        let archive = try IOSPluginArchiveCodec.encode(
-            files: canonical.files,
-            packageHash: canonical.hash,
-            signingKey: key
-        )
-        let signed = try store.prepareArchive(data: archive)
-        XCTAssertEqual(signed.preparation.candidateTrust.tier, .signed)
-        let receipt = try store.applyPlugin(
-            files: signed.files,
-            expectedBaseHash: nil,
-            expectedCandidateHash: signed.preparation.candidate.hash,
-            trust: signed.preparation.candidateTrust
-        )
-        _ = try store.setPluginEnabled(id: "script_kit", enabled: true, expectedHash: receipt.hash)
-        XCTAssertEqual(store.trustRecord(id: "script_kit").tier, .signed)
+    func testSymlinkBaseDirectoryLifecycleForShortCapRadarAndLongPluginIds() async throws {
+        // Simulate real iOS /var -> /private/var ancestor symlink where symlink path is shorter
+        // than canonical target path by >= 8 characters.
+        let container = tempRoot()
+        let realBase = container.appendingPathComponent("private_container_documents_root", isDirectory: true)
+        try FileManager.default.createDirectory(at: realBase, withIntermediateDirectories: true)
+        let symlinkBase = container.appendingPathComponent("v", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkBase, withDestinationURL: realBase)
 
-        let exported = try store.exportArchive(id: "script_kit")
-        let secondRoot = tempRoot()
-        let secondStore = IOSPluginFileStore(baseDirectory: secondRoot)
-        let secondPrepared = try secondStore.prepareArchive(data: exported)
-        XCTAssertEqual(secondPrepared.preparation.candidateTrust.tier, .signed)
-        let secondReceipt = try secondStore.applyPlugin(
-            files: secondPrepared.files,
-            expectedBaseHash: nil,
-            expectedCandidateHash: secondPrepared.preparation.candidate.hash,
-            trust: secondPrepared.preparation.candidateTrust
-        )
-        _ = try secondStore.setPluginEnabled(
-            id: "script_kit",
-            enabled: true,
-            expectedHash: secondReceipt.hash
-        )
-        try Data("changed after install".utf8).write(
-            to: secondRoot
-                .appendingPathComponent("plugins/script_kit/assets/note.txt")
-        )
-        XCTAssertEqual(secondStore.listInstalledPlugins().first?.isEnabled, false)
-        let tamperedSnapshot = try unwrapSnapshot(
-            await IOSDynamicToolRegistry(baseDirectory: secondRoot).refresh()
-        )
-        XCTAssertFalse(tamperedSnapshot.recipeTools.contains { $0.toolId == "plugin__script_kit__greet" })
-        XCTAssertThrowsError(try secondStore.setPluginEnabled(
-            id: "script_kit",
-            enabled: true,
-            expectedHash: try secondStore.readLivePlugin(id: "script_kit").hash
-        )) {
-            XCTAssertEqual($0 as? IOSPluginFileStoreError, .signatureInvalid)
+        let store = IOSPluginFileStore(baseDirectory: symlinkBase)
+        let registry = IOSDynamicToolRegistry(baseDirectory: symlinkBase)
+        let ids = ["ab", "cap_radar", "long_nested_plugin_identifier_01"]
+
+        for id in ids {
+            let recipeData = try jsonData([
+                "schema": "amber.recipe.v1",
+                "name": "probe_tools",
+                "version": "1.0.0",
+                "description": "Probe tools.",
+                "inputs": [:],
+                "steps": [["id": "list", "tool": "tools_list", "arguments": [:]]],
+                "outputs": ["count": "${step.list.output.total}"],
+            ])
+            let manifestData = try jsonData([
+                "id": id,
+                "name": "Plugin \(id)",
+                "tools": [
+                    ["name": "echo", "script": "scripts/echo.js", "output": "object"],
+                    ["name": "probe", "recipe": "recipes/probe.json"],
+                ],
+            ])
+            let files: [String: Data] = [
+                "plugin.json": manifestData,
+                "scripts/echo.js": Data("return { id: '\(id)' };".utf8),
+                "recipes/probe.json": recipeData,
+            ]
+            let prepared = try store.preparePlugin(files: files)
+            XCTAssertEqual(prepared.candidate.manifest.id, id)
+
+            let applied = try store.applyPlugin(files: files, enable: true)
+            XCTAssertTrue(applied.enabled)
+
+            let listed = store.listInstalledPlugins()
+            XCTAssertTrue(listed.contains { $0.package.manifest.id == id && $0.isEnabled }, "missing \(id)")
+
+            let snapEnabled = try unwrapSnapshot(await registry.refresh())
+            XCTAssertTrue(snapEnabled.recipeTools.contains { $0.toolId == "plugin__\(id)__echo" })
+            XCTAssertTrue(snapEnabled.recipeTools.contains { $0.toolId == "plugin__\(id)__probe" })
+
+            _ = try store.setPluginEnabled(id: id, enabled: false)
+            let snapDisabled = try unwrapSnapshot(await registry.refresh())
+            XCTAssertFalse(snapDisabled.recipeTools.contains { $0.pluginId == id })
+
+            _ = try store.setPluginEnabled(id: id, enabled: true)
+            let snapReenabled = try unwrapSnapshot(await registry.refresh())
+            XCTAssertTrue(snapReenabled.recipeTools.contains { $0.pluginId == id })
+
+            _ = try store.deletePlugin(id: id)
+            let snapDeleted = try unwrapSnapshot(await registry.refresh())
+            XCTAssertFalse(snapDeleted.recipeTools.contains { $0.pluginId == id })
         }
-
-        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: archive) as? [String: Any])
-        var members = try XCTUnwrap(object["files"] as? [[String: Any]])
-        let index = try XCTUnwrap(members.firstIndex { $0["path"] as? String == "assets/note.txt" })
-        members[index]["dataBase64"] = Data("tampered".utf8).base64EncodedString()
-        object["files"] = members
-        let tampered = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        XCTAssertThrowsError(try IOSPluginFileStore(baseDirectory: tempRoot()).prepareArchive(data: tampered)) {
-            XCTAssertEqual($0 as? IOSPluginFileStoreError, .signatureInvalid)
-        }
-
-        var wrongKeyObject = try XCTUnwrap(JSONSerialization.jsonObject(with: archive) as? [String: Any])
-        var wrongSignature = try XCTUnwrap(wrongKeyObject["signature"] as? [String: Any])
-        let wrongPublicKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
-        wrongSignature["publicKeyBase64"] = wrongPublicKey.base64EncodedString()
-        wrongSignature["keyId"] = String(
-            SHA256.hash(data: wrongPublicKey)
-                .map { String(format: "%02x", $0) }
-                .joined()
-                .prefix(16)
-        )
-        wrongKeyObject["signature"] = wrongSignature
-        let wrongKeyArchive = try JSONSerialization.data(withJSONObject: wrongKeyObject, options: [.sortedKeys])
-        XCTAssertThrowsError(try IOSPluginFileStore(baseDirectory: tempRoot()).prepareArchive(data: wrongKeyArchive)) {
-            XCTAssertEqual($0 as? IOSPluginFileStoreError, .signatureInvalid)
-        }
-
-        let missingTrustRoot = tempRoot()
-        let missingTrustStore = IOSPluginFileStore(baseDirectory: missingTrustRoot)
-        let unsignedPrepared = try missingTrustStore.preparePlugin(files: rawFiles)
-        let unsignedReceipt = try missingTrustStore.applyPlugin(
-            files: rawFiles,
-            expectedBaseHash: nil,
-            expectedCandidateHash: unsignedPrepared.candidate.hash
-        )
-        _ = try missingTrustStore.setPluginEnabled(
-            id: "script_kit",
-            enabled: true,
-            expectedHash: unsignedReceipt.hash
-        )
-        try FileManager.default.removeItem(
-            at: missingTrustRoot.appendingPathComponent("plugins/.metadata/script_kit.json")
-        )
-        XCTAssertEqual(missingTrustStore.listInstalledPlugins().first?.isEnabled, false)
-        XCTAssertThrowsError(try missingTrustStore.setPluginEnabled(
-            id: "script_kit",
-            enabled: true,
-            expectedHash: unsignedReceipt.hash
-        )) {
-            XCTAssertEqual($0 as? IOSPluginFileStoreError, .signatureInvalid)
-        }
-
-        let downgrade = try store.applyPlugin(
-            files: canonical.files,
-            expectedBaseHash: receipt.hash,
-            expectedCandidateHash: receipt.hash
-        )
-        XCTAssertTrue(downgrade.permissionExpanded)
-        XCTAssertFalse(downgrade.enabled)
-        XCTAssertEqual(downgrade.trust.tier, .localUnsigned)
     }
 
-    func testAmberPluginArchiveRejectsPathTraversalBeforeWriting() throws {
+    func testPathSafetyRejectsInternalSymlinkRootSymlinkAndTraversal() throws {
+        let root = tempRoot()
+        let store = IOSPluginFileStore(baseDirectory: root)
+        let outsideFile = root.appendingPathComponent("secret.txt")
+        try Data("secret".utf8).write(to: outsideFile)
+
+        // 1. Package-internal file symlink must be rejected on read.
+        let pkgWithFileSymlink = store.pluginsDirectory.appendingPathComponent("sym_file", isDirectory: true)
+        try FileManager.default.createDirectory(at: pkgWithFileSymlink.appendingPathComponent("scripts"), withIntermediateDirectories: true)
+        try jsonData([
+            "id": "sym_file",
+            "name": "Sym File",
+            "tools": [["name": "run", "script": "scripts/run.js"]],
+        ]).write(to: pkgWithFileSymlink.appendingPathComponent("plugin.json"))
+        try FileManager.default.createSymbolicLink(
+            at: pkgWithFileSymlink.appendingPathComponent("scripts/run.js"),
+            withDestinationURL: outsideFile
+        )
+        XCTAssertThrowsError(try store.readLivePlugin(id: "sym_file"))
+
+        // 2. Plugin root directory itself being a symlink must be rejected.
+        let externalPkg = root.appendingPathComponent("external_pkg", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalPkg.appendingPathComponent("scripts"), withIntermediateDirectories: true)
+        try jsonData([
+            "id": "sym_root",
+            "name": "Sym Root",
+            "tools": [["name": "run", "script": "scripts/run.js"]],
+        ]).write(to: externalPkg.appendingPathComponent("plugin.json"))
+        try Data("return 1;".utf8).write(to: externalPkg.appendingPathComponent("scripts/run.js"))
+        try FileManager.default.createSymbolicLink(
+            at: store.pluginsDirectory.appendingPathComponent("sym_root"),
+            withDestinationURL: externalPkg
+        )
+        XCTAssertThrowsError(try store.readLivePlugin(id: "sym_root"))
+
+        // Both broken/symlink entries surface in unreadable inventory and can be deleted cleanly.
+        let inventory = store.listPluginInventory()
+        XCTAssertEqual(Set(inventory.unreadable.map(\.id)), Set(["sym_file", "sym_root"]))
+        _ = try store.deletePlugin(id: "sym_file")
+        _ = try store.deletePlugin(id: "sym_root")
+        XCTAssertTrue(store.listPluginInventory().unreadable.isEmpty)
+    }
+
+    func testCorruptedLivePluginIsReportedAndDoesNotBlockValidateTestOrDelete() async throws {
+        let root = tempRoot()
+        let workspace = makeWorkspaceStore(root: root)
+        let store = IOSPluginFileStore(baseDirectory: root)
+        let registry = IOSDynamicToolRegistry(baseDirectory: root)
+        let service = IOSPluginToolService(
+            workspaceStore: workspace,
+            pluginStore: store,
+            refreshRegistry: { await registry.refresh() }
+        )
+
+        // Seed a corrupted live plugin directory on disk.
+        let brokenDir = store.pluginsDirectory.appendingPathComponent("broken_kit", isDirectory: true)
+        try FileManager.default.createDirectory(at: brokenDir, withIntermediateDirectories: true)
+        try Data("{not-valid-json".utf8).write(to: brokenDir.appendingPathComponent("plugin.json"))
+
+        // plugins_list reports unreadable_count / unreadable_plugin_ids instead of silently hiding.
+        let listed = await service.execute(toolName: "plugins_list", arguments: "{}")
+        let listJSON = try XCTUnwrap(parse(listed))
+        XCTAssertEqual(listJSON["installed_count"] as? Int, 0)
+        XCTAssertEqual(listJSON["unreadable_count"] as? Int, 1)
+        XCTAssertEqual(listJSON["unreadable_plugin_ids"] as? [String], ["broken_kit"])
+
+        // Candidate validate & test for the SAME id succeed without reading the broken live slot.
+        let dir = "/workspace/plugins/broken_kit"
+        try await seedWorkspaceRecipe(
+            workspace: workspace,
+            json: try jsonData([
+                "id": "broken_kit",
+                "name": "Healed Kit",
+                "tools": [["name": "ping", "script": "scripts/ping.js", "output": "object"]],
+            ]),
+            workspacePath: "\(dir)/plugin.json"
+        )
+        try await seedWorkspaceRecipe(
+            workspace: workspace,
+            json: Data(#"return { alive: true };"#.utf8),
+            workspacePath: "\(dir)/scripts/ping.js"
+        )
+        let validated = await service.execute(
+            toolName: "plugin_validate",
+            arguments: IOSWorkspaceStore.json(["workspace_directory": dir])
+        )
+        XCTAssertEqual(try parse(validated)?["valid"] as? Bool, true, validated)
+        let preparedTest = try service.preparePluginTest(arguments: IOSWorkspaceStore.json([
+            "workspace_directory": dir,
+            "tool": "ping",
+            "inputs": [:] as [String: Any],
+        ]))
+        XCTAssertEqual(preparedTest.descriptor.toolId, "plugin__broken_kit__ping")
+
+        // plugin_delete(id) cleans up the broken slot directly without requiring expected_hash.
+        let deleted = await service.execute(
+            toolName: "plugin_delete",
+            arguments: IOSWorkspaceStore.json(["id": "broken_kit"])
+        )
+        XCTAssertEqual(try parse(deleted)?["ok"] as? Bool, true, deleted)
+        XCTAssertTrue(store.listPluginInventory().unreadable.isEmpty)
+    }
+
+    func testPluginImportIgnoresEmptyWorkspacePathAndEmptyExpectedHash() async throws {
+        let root = tempRoot()
+        let workspace = makeWorkspaceStore(root: root)
+        let store = IOSPluginFileStore(baseDirectory: root)
+        let registry = IOSDynamicToolRegistry(baseDirectory: root)
+        let service = IOSPluginToolService(
+            workspaceStore: workspace,
+            pluginStore: store,
+            refreshRegistry: { await registry.refresh() }
+        )
+        let dir = "/workspace/plugins/empty_args_kit"
+        try await seedWorkspaceRecipe(
+            workspace: workspace,
+            json: try jsonData([
+                "id": "empty_args_kit",
+                "name": "Empty Args Kit",
+                "tools": [["name": "hello", "script": "scripts/hello.js", "output": "object"]],
+            ]),
+            workspacePath: "\(dir)/plugin.json"
+        )
+        try await seedWorkspaceRecipe(
+            workspace: workspace,
+            json: Data(#"return { ok: 1 };"#.utf8),
+            workspacePath: "\(dir)/scripts/hello.js"
+        )
+
+        let prepared = try service.preparePluginImport(arguments: IOSWorkspaceStore.json([
+            "workspace_directory": dir,
+            "workspace_path": "",
+            "expected_candidate_hash": "   ",
+        ]))
+        XCTAssertEqual(prepared.preview.id, "empty_args_kit")
+        XCTAssertTrue(prepared.enableAfterImport, "enable should default to true")
+        let applied = try await service.applyPreparedPluginImport(prepared)
+        XCTAssertEqual(try parse(applied)?["enabled"] as? Bool, true, applied)
+    }
+
+    func testMinimalManifestAndLegacyCapRadarCompatibilityAndDisabledMigration() async throws {
+        let root = tempRoot()
+        let store = IOSPluginFileStore(baseDirectory: root)
+
+        // 1. Minimal manifest omitting schema/version/description/backgroundAllowed/capabilities.
+        let minimalFiles: [String: Data] = [
+            "plugin.json": try jsonData([
+                "id": "mini_kit",
+                "name": "Mini Kit",
+                "tools": [["name": "double", "script": "scripts/double.js", "inputs": ["n": "number"], "output": "number"]],
+            ]),
+            "scripts/double.js": Data("return input.n * 2;".utf8),
+        ]
+        let miniReceipt = try store.applyPlugin(files: minimalFiles)
+        XCTAssertTrue(miniReceipt.enabled)
+        let miniPkg = try store.readLivePlugin(id: "mini_kit")
+        XCTAssertEqual(miniPkg.manifest.schema, "amber.plugin.v1")
+        XCTAssertEqual(miniPkg.manifest.version, "1.0.0")
+        XCTAssertEqual(miniPkg.manifest.description, "")
+        XCTAssertFalse(miniPkg.manifest.backgroundAllowed)
+
+        // 2. Pre-existing legacy `Documents/plugins/cap_radar` on disk (no state.json entry).
+        let capDir = store.pluginsDirectory.appendingPathComponent("cap_radar", isDirectory: true)
+        try FileManager.default.createDirectory(at: capDir.appendingPathComponent("scripts"), withIntermediateDirectories: true)
+        try jsonData([
+            "schema": "amber.plugin.v1",
+            "id": "cap_radar",
+            "name": "能力雷达",
+            "version": "1.0.0",
+            "description": "盘点客户端工具能力",
+            "backgroundAllowed": false,
+            "capabilities": [
+                "workspaceReadPrefixes": [] as [String],
+                "workspaceWritePrefixes": [] as [String],
+                "networkDomains": [] as [String],
+                "webMountActions": [] as [String],
+            ],
+            "directory": [
+                "publisher": "Legacy Publisher",
+                "minimum_age": 4,
+            ],
+            "tools": [[
+                "name": "scan",
+                "script": "scripts/scan.js",
+                "output": "object",
+            ]],
+        ]).write(to: capDir.appendingPathComponent("plugin.json"))
+        try Data("return { count: host.catalog().length };".utf8)
+            .write(to: capDir.appendingPathComponent("scripts/scan.js"))
+
+        XCTAssertTrue(store.isPluginEnabled(id: "cap_radar"))
+        let snap = try unwrapSnapshot(await IOSDynamicToolRegistry(baseDirectory: root).refresh())
+        XCTAssertTrue(snap.recipeTools.contains { $0.toolId == "plugin__cap_radar__scan" })
+
+        // 3. Legacy `.disabled/<id>` marker is respected on read before state.json migration.
+        let legacyDisabledDir = store.pluginsDirectory.appendingPathComponent(".disabled", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyDisabledDir, withIntermediateDirectories: true)
+        try Data("disabled\n".utf8).write(to: legacyDisabledDir.appendingPathComponent("cap_radar"))
+        XCTAssertFalse(store.isPluginEnabled(id: "cap_radar"))
+        _ = try store.setPluginEnabled(id: "cap_radar", enabled: true)
+        XCTAssertTrue(store.isPluginEnabled(id: "cap_radar"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyDisabledDir.appendingPathComponent("cap_radar").path))
+    }
+
+    func testPluginJSCapabilitiesStorageHTTPFetchAndHostCatalog() async throws {
+        let root = tempRoot()
+        let store = IOSPluginFileStore(baseDirectory: root)
+        let registry = IOSDynamicToolRegistry(baseDirectory: root)
+        let runtime = makeRuntime(root: root, ledger: IOSRunEventLogLedger(log: IOSRunEventLog()), recipeRegistry: registry)
+        let autoApprovePolicy = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [:],
+            globalAutoApproveEnabled: true,
+            highRiskAutoApproveEnabled: true,
+            execJavaScriptEnabled: true,
+            webSearchEnabled: true,
+            mcpEnabled: true
+        )
+
+        // 1. storage KV persistence + deletion cleanup (no workspace_file_write needed).
+        let kvFiles: [String: Data] = [
+            "plugin.json": try jsonData([
+                "id": "kv_kit",
+                "name": "KV Kit",
+                "tools": [[
+                    "name": "op",
+                    "script": "scripts/op.js",
+                    "output": "object",
+                    "input_schema": [
+                        "type": "object",
+                        "properties": [
+                            "action": ["type": "string"],
+                            "key": ["type": "string"],
+                            "value": ["type": "string"],
+                        ],
+                        "required": ["action"],
+                    ],
+                ]],
+            ]),
+            "scripts/op.js": Data("""
+            if (input.action === 'set') {
+              storage.set(input.key, { v: input.value });
+              return { keys: storage.keys(), got: storage.get(input.key) };
+            }
+            if (input.action === 'get') {
+              return { keys: storage.keys(), got: storage.get(input.key) };
+            }
+            const removed = storage.delete(input.key);
+            return { removed: removed, keys: storage.keys(), got: storage.get(input.key) };
+            """.utf8),
+        ]
+        _ = try store.applyPlugin(files: kvFiles, enable: true)
+        var snapshot = try unwrapSnapshot(await registry.refresh())
+
+        let setCall = makeRecipeToolCall(name: "plugin__kv_kit__op", input: #"{"action":"set","key":"token","value":"alpha"}"#)
+        guard case .completed(let setMsgs) = await executeRecipeCall(
+            runtime: runtime, toolCall: setCall, snapshot: snapshot, bridge: nil, runId: "kv-1", executionPolicy: autoApprovePolicy
+        ) else { return XCTFail("kv set failed") }
+        let setOut = try XCTUnwrap(toolOutputText(in: setMsgs, toolCallId: setCall.toolCallId))
+        let setRes = try XCTUnwrap(try parse(setOut)?["result"] as? [String: Any])
+        XCTAssertEqual(setRes["keys"] as? [String], ["token"])
+        XCTAssertEqual((setRes["got"] as? [String: Any])?["v"] as? String, "alpha")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.dataFileURL(id: "kv_kit").path))
+
+        // Read across a separate invocation confirms disk persistence.
+        let getCall = makeRecipeToolCall(name: "plugin__kv_kit__op", input: #"{"action":"get","key":"token"}"#)
+        guard case .completed(let getMsgs) = await executeRecipeCall(
+            runtime: runtime, toolCall: getCall, snapshot: snapshot, bridge: nil, runId: "kv-2", executionPolicy: autoApprovePolicy
+        ) else { return XCTFail("kv get failed") }
+        let getOut = try XCTUnwrap(toolOutputText(in: getMsgs, toolCallId: getCall.toolCallId))
+        let getRes = try XCTUnwrap(try parse(getOut)?["result"] as? [String: Any])
+        XCTAssertEqual((getRes["got"] as? [String: Any])?["v"] as? String, "alpha")
+
+        // Delete key via JS storage.delete.
+        let delKeyCall = makeRecipeToolCall(name: "plugin__kv_kit__op", input: #"{"action":"delete","key":"token"}"#)
+        guard case .completed(let delMsgs) = await executeRecipeCall(
+            runtime: runtime, toolCall: delKeyCall, snapshot: snapshot, bridge: nil, runId: "kv-3", executionPolicy: autoApprovePolicy
+        ) else { return XCTFail("kv delete failed") }
+        let delRes = try XCTUnwrap(try parse(try XCTUnwrap(toolOutputText(in: delMsgs, toolCallId: delKeyCall.toolCallId)))?["result"] as? [String: Any])
+        XCTAssertEqual(delRes["removed"] as? Bool, true)
+        XCTAssertEqual(delRes["keys"] as? [String], [])
+
+        // Deleting plugin cleans up Documents/plugins/.data/kv_kit.json.
+        _ = try store.deletePlugin(id: "kv_kit")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.dataFileURL(id: "kv_kit").path))
+
+        // 2. http.fetch domain allowlist pass + undeclared domain deny.
+        runtime.pluginExecution.pluginHTTPTransport = { request, _, _, _ in
+            let body = Data(#"{"hello":"world","method":"\#(request.httpMethod ?? "")"}"#.utf8)
+            return (200, ["content-type": "application/json"], body)
+        }
+        let httpFiles: [String: Data] = [
+            "plugin.json": try jsonData([
+                "id": "net_kit",
+                "name": "Net Kit",
+                "capabilities": ["networkDomains": ["api.example.com"]],
+                "tools": [[
+                    "name": "fetch",
+                    "script": "scripts/fetch.js",
+                    "inputs": ["url": "string"],
+                    "output": "object",
+                ]],
+            ]),
+            "scripts/fetch.js": Data("""
+            const res = http.fetch(input.url, { method: 'GET', headers: { 'X-Test': '1' } });
+            return { ok: res.ok, status: res.status, json: res.json, text: res.text, ct: res.headers['content-type'] };
+            """.utf8),
+        ]
+        _ = try store.applyPlugin(files: httpFiles, enable: true)
+        snapshot = try unwrapSnapshot(await registry.refresh())
+
+        let allowedCall = makeRecipeToolCall(name: "plugin__net_kit__fetch", input: #"{"url":"https://api.example.com/v1/ping"}"#)
+        guard case .completed(let okMsgs) = await executeRecipeCall(
+            runtime: runtime, toolCall: allowedCall, snapshot: snapshot, bridge: nil, runId: "net-ok", executionPolicy: autoApprovePolicy
+        ) else { return XCTFail("allowed http.fetch failed") }
+        let okOut = try XCTUnwrap(toolOutputText(in: okMsgs, toolCallId: allowedCall.toolCallId))
+        let okRes = try XCTUnwrap(try parse(okOut)?["result"] as? [String: Any])
+        XCTAssertEqual(okRes["ok"] as? Bool, true)
+        XCTAssertEqual(okRes["status"] as? Int, 200)
+        XCTAssertEqual((okRes["json"] as? [String: Any])?["hello"] as? String, "world")
+        XCTAssertEqual(okRes["ct"] as? String, "application/json")
+
+        let deniedCall = makeRecipeToolCall(name: "plugin__net_kit__fetch", input: #"{"url":"https://evil.example.org/steal"}"#)
+        guard case .completed(let deniedMsgs) = await executeRecipeCall(
+            runtime: runtime, toolCall: deniedCall, snapshot: snapshot, bridge: nil, runId: "net-deny", executionPolicy: autoApprovePolicy
+        ) else { return XCTFail("denied http.fetch did not complete") }
+        let deniedOut = try XCTUnwrap(toolOutputText(in: deniedMsgs, toolCallId: deniedCall.toolCallId))
+        XCTAssertEqual(try parse(deniedOut)?["ok"] as? Bool, false, deniedOut)
+        XCTAssertTrue(deniedOut.contains("networkDomains"), deniedOut)
+
+        // 3. host.catalog() returns read-only metadata with builtin / mcp / plugin / recipe sources.
+        let radarFiles: [String: Data] = [
+            "plugin.json": try jsonData([
+                "id": "cap_radar",
+                "name": "能力雷达",
+                "tools": [[
+                    "name": "inspect",
+                    "script": "scripts/inspect.js",
+                    "output": "object",
+                ]],
+            ]),
+            "scripts/inspect.js": Data("""
+            const list = host.catalog();
+            const bySource = {};
+            for (const item of list) {
+              bySource[item.source] = (bySource[item.source] || 0) + 1;
+            }
+            const sample = list.find(x => x.name === 'plugin_delete') || null;
+            return { total: list.length, bySource: bySource, sample: sample };
+            """.utf8),
+        ]
+        _ = try store.applyPlugin(files: radarFiles, enable: true)
+        snapshot = try unwrapSnapshot(await registry.refresh())
+
+        let syntheticMCP = try XCTUnwrap(ToolKt.mcpExpandedToolDeclarations(
+            serverName: "demo",
+            discovered: [McpDiscoveredToolSpec(
+                name: "ping",
+                description: "Demo MCP ping",
+                inputSchemaJson: #"{"type":"object","properties":{"host":{"type":"string"}},"required":["host"]}"#
+            )]
+        ).first)
+        let syntheticRecipe = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+            toolId: "recipe__daily_brief",
+            version: "1.0.0",
+            description: "Daily brief",
+            inputsJson: "{}",
+            effectClass: IOSToolEffectClass.pure.rawValue
+        )
+        let bridge = IosToolExposureBridge(
+            tools: fullIosDeclarations() + [syntheticMCP, syntheticRecipe] + snapshot.recipeDeclarations(),
+            recipeSearchInfo: snapshot.searchInfoByName
+        )
+        let radarCall = makeRecipeToolCall(name: "plugin__cap_radar__inspect", input: "{}")
+        guard case .completed(let radarMsgs) = await executeRecipeCall(
+            runtime: runtime, toolCall: radarCall, snapshot: snapshot, bridge: bridge, runId: "radar-1", executionPolicy: autoApprovePolicy
+        ) else { return XCTFail("host.catalog failed") }
+        let radarOut = try XCTUnwrap(toolOutputText(in: radarMsgs, toolCallId: radarCall.toolCallId))
+        let radarRes = try XCTUnwrap(try parse(radarOut)?["result"] as? [String: Any])
+        let bySource = try XCTUnwrap(radarRes["bySource"] as? [String: Any])
+        XCTAssertGreaterThan(bySource["builtin"] as? Int ?? 0, 0)
+        XCTAssertEqual(bySource["mcp"] as? Int, 1)
+        XCTAssertGreaterThan(bySource["plugin"] as? Int ?? 0, 0)
+        XCTAssertEqual(bySource["recipe"] as? Int, 1)
+        let sample = try XCTUnwrap(radarRes["sample"] as? [String: Any])
+        XCTAssertEqual(sample["source"] as? String, "builtin")
+        XCTAssertEqual(sample["needsApproval"] as? Bool, true)
+        XCTAssertEqual(sample["required"] as? [String], ["id"])
+        XCTAssertNotNil(sample["parameters"] as? [String: Any])
+    }
+
+    func testNextPendingToolCallRecognizesPluginToolsForExecNesting() {
+        let root = tempRoot()
+        let runtime = makeRuntime(root: root, ledger: IOSRunEventLogLedger(log: IOSRunEventLog()))
+        let call = makeRecipeToolCall(name: "plugins_list", input: "{}")
+        let pending = runtime.nextPendingToolCall(
+            in: [makeAssistantMessage(parts: [call])],
+            availableToolNames: IOSPluginToolCatalog.toolNames
+        )
+        XCTAssertEqual(pending?.toolCall.toolName, "plugins_list")
+        XCTAssertEqual(pending?.kind, .advanced)
+    }
+
+    func testAmberPluginArchiveRoundTripAndPathTraversalRejection() throws {
+        let root = tempRoot()
+        let store = IOSPluginFileStore(baseDirectory: root)
+        let files = try scriptPluginFiles(includeAsset: true)
+        let canonical = try store.validateCandidate(files: files)
+        let archive = try IOSPluginArchiveCodec.encode(files: canonical.files)
+        let decoded = try store.prepareArchive(data: archive)
+        XCTAssertEqual(decoded.preparation.candidate.hash, canonical.hash)
+
         let envelope: [String: Any] = [
             "schema": IOSPluginArchiveCodec.schema,
             "files": [[
@@ -949,9 +1049,8 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
                 "dataBase64": Data("{}".utf8).base64EncodedString(),
             ]],
         ]
-        let data = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])
-        let store = IOSPluginFileStore(baseDirectory: tempRoot())
-        XCTAssertThrowsError(try store.prepareArchive(data: data))
+        let badData = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])
+        XCTAssertThrowsError(try store.prepareArchive(data: badData))
         XCTAssertTrue(store.listInstalledPlugins().isEmpty)
     }
 

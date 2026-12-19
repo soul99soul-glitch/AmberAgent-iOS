@@ -1433,9 +1433,6 @@ private val IOS_TOOL_DECLARATION_PROVIDERS: Map<String, () -> Tool> = mapOf(
     "plugin_enable" to ::createPluginEnableToolDeclaration,
     "plugin_disable" to ::createPluginDisableToolDeclaration,
     "plugin_delete" to ::createPluginDeleteToolDeclaration,
-    "plugin_rollback" to ::createPluginRollbackToolDeclaration,
-    "plugin_restore" to ::createPluginRestoreToolDeclaration,
-    "plugin_export" to ::createPluginExportToolDeclaration,
     "subagent_dispatch" to ::createSubAgentDispatchToolDeclaration,
     "model_council_run" to ::createModelCouncilRunToolDeclaration,
     "file_read_selected" to ::createSelectedFileReadToolDeclaration,
@@ -2185,21 +2182,21 @@ fun createRecipeDeleteToolDeclaration(): Tool = Tool(
 
 fun createPluginsListToolDeclaration(): Tool = Tool(
     name = "plugins_list",
-    description = "List installed dynamic plugins, their exact hashes, enabled state, tools and derived permissions.",
+    description = "List installed dynamic plugins (and any unreadable plugin directories), their enabled state, tools and permissions.",
     parameters = { objSchema {} },
     execute = { emptyList() }
 )
 
 fun createPluginSdkToolDeclaration(): Tool = Tool(
     name = "plugin_sdk",
-    description = "Read the on-device plugin development contract, available runtimes and working examples. Use when the user wants Amber to develop, save or dynamically register a reusable tool: write a Workspace package, plugin_validate, plugin_test, then plugin_import with enable=true after user approval. No desktop build is needed for supported script tools.",
+    description = "Read the on-device plugin development contract, JS capabilities (storage, http.fetch, host.catalog), available runtimes and minimal examples.",
     parameters = { objSchema {} },
     execute = { emptyList() }
 )
 
 fun createPluginTestToolDeclaration(): Tool = Tool(
     name = "plugin_test",
-    description = "Execute one tool from a candidate plugin directory in Workspace through the real plugin runtime, before installation or registration. This is a real execution, not a dry run: side effects keep normal approval. Returns candidate_hash and the result; optionally compares expected_result. Read plugin_sdk first. Test on sample data and pass the returned candidate_hash as expected_candidate_hash when importing.",
+    description = "Execute one tool from a candidate plugin directory in Workspace through the real plugin runtime before installation. Returns candidate_hash and the result; optionally asserts expected_result.",
     parameters = {
         objSchema(required = listOf("workspace_directory", "tool", "inputs")) {
                 strProp("workspace_directory")
@@ -2219,11 +2216,11 @@ fun createPluginTestToolDeclaration(): Tool = Tool(
 
 fun createPluginValidateToolDeclaration(): Tool = Tool(
     name = "plugin_validate",
-    description = "Validate an installed amber.plugin.v1 package by id or a package directory under /workspace without changing state. Read plugin_sdk for the exact authoring contract; use plugin_test to check actual behavior before importing.",
+    description = "Validate a candidate plugin directory or .amberplugin archive under /workspace (or an installed plugin by id) without changing state.",
     parameters = {
         objSchema {
             strProp("id")
-            strProp("workspace_directory", "Directory containing plugin.json and its recipes/scripts/resources, as described by plugin_sdk.")
+            strProp("workspace_directory", "Directory containing plugin.json and its scripts/recipes/resources.")
             strProp("workspace_path", "Path to a .amberplugin archive under /workspace.")
         }
     },
@@ -2232,13 +2229,13 @@ fun createPluginValidateToolDeclaration(): Tool = Tool(
 
 fun createPluginImportToolDeclaration(): Tool = Tool(
     name = "plugin_import",
-    description = "Preview an amber.plugin.v1 package for explicit user approval. Set enable=true to approve installation and activation together so its tools are available from the next model round. Otherwise new or permission-expanding packages install disabled. Read plugin_sdk, validate and test the candidate first.",
+    description = "Install or update an amber.plugin.v1 package from Workspace after user approval (or directly in full autonomy mode). Enabled by default unless enable=false.",
     parameters = {
         objSchema {
                 strProp("workspace_directory", "Directory containing plugin.json and its declared resources.")
                 strProp("workspace_path", "Path to a .amberplugin archive under /workspace.")
-                boolProp("enable", "Request installation and activation in the same user approval. Defaults to false.")
-                strProp("expected_candidate_hash", "Candidate hash returned by plugin_test or plugin_validate; rejects changes since that check.")
+                boolProp("enable", "Enable the plugin immediately after install. Defaults to true.")
+                strProp("expected_candidate_hash", "Optional candidate hash returned by plugin_test or plugin_validate.")
             }
     },
     needsApproval = true,
@@ -2246,14 +2243,14 @@ fun createPluginImportToolDeclaration(): Tool = Tool(
     execute = { emptyList() }
 )
 
-private fun pluginLifecycleParameters(): InputSchema = objSchema(required = listOf("id", "expected_hash")) {
+private fun pluginLifecycleParameters(): InputSchema = objSchema(required = listOf("id")) {
         strProp("id")
-        strProp("expected_hash", "Exact hash returned by plugins_list.")
+        strProp("expected_hash", "Optional hash check; omit to operate directly by id.")
     }
 
 fun createPluginEnableToolDeclaration(): Tool = Tool(
     name = "plugin_enable",
-    description = "Enable a validated installed plugin from the next model round.",
+    description = "Enable an installed plugin from the next model round.",
     parameters = { pluginLifecycleParameters() },
     needsApproval = true,
     execute = { emptyList() }
@@ -2261,7 +2258,7 @@ fun createPluginEnableToolDeclaration(): Tool = Tool(
 
 fun createPluginDisableToolDeclaration(): Tool = Tool(
     name = "plugin_disable",
-    description = "Disable a plugin while preserving its package and pinned in-flight calls.",
+    description = "Disable an installed plugin while preserving its package.",
     parameters = { pluginLifecycleParameters() },
     needsApproval = true,
     execute = { emptyList() }
@@ -2269,41 +2266,8 @@ fun createPluginDisableToolDeclaration(): Tool = Tool(
 
 fun createPluginDeleteToolDeclaration(): Tool = Tool(
     name = "plugin_delete",
-    description = "Delete an installed plugin and its rollback slot after approval.",
+    description = "Delete an installed (or unreadable) plugin and its local KV data by id.",
     parameters = { pluginLifecycleParameters() },
-    needsApproval = true,
-    allowsAutoApproval = false,
-    execute = { emptyList() }
-)
-
-fun createPluginRollbackToolDeclaration(): Tool = Tool(
-    name = "plugin_rollback",
-    description = "Restore the previous plugin package after approval.",
-    parameters = { pluginLifecycleParameters() },
-    needsApproval = true,
-    allowsAutoApproval = false,
-    execute = { emptyList() }
-)
-
-fun createPluginRestoreToolDeclaration(): Tool = Tool(
-    name = "plugin_restore",
-    description = "Clear an automatic plugin quarantine after explicit review, without changing the installed package.",
-    parameters = { pluginLifecycleParameters() },
-    needsApproval = true,
-    allowsAutoApproval = false,
-    execute = { emptyList() }
-)
-
-fun createPluginExportToolDeclaration(): Tool = Tool(
-    name = "plugin_export",
-    description = "Export an installed plugin as a safe .amberplugin archive in Workspace, preserving verified signature provenance.",
-    parameters = {
-        objSchema(required = listOf("id", "expected_hash")) {
-                strProp("id")
-                strProp("expected_hash")
-                strProp("workspace_path", "Optional /workspace/*.amberplugin destination.")
-            }
-    },
     needsApproval = true,
     allowsAutoApproval = false,
     execute = { emptyList() }
