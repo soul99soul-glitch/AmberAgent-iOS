@@ -405,6 +405,7 @@ struct IOSAgentProviderStep: Sendable {
         case .streaming:
             break
         }
+        #if os(iOS)
         return try await IOSMagpieGatewayRouter.routed(request.providerSetting) { routed in
             try await streamPreparedStep(
                 request: PreparedStepRequest(providerSetting: routed, params: request.params, mode: .streaming),
@@ -413,6 +414,14 @@ struct IOSAgentProviderStep: Sendable {
                 onAssistantReasoning: onAssistantReasoning, onAssistantMessageSnapshot: onAssistantMessageSnapshot
             )
         }
+        #else
+        // DesktopEngineTransport owns Magpie routing on macOS.
+        return try await streamPreparedStep(
+            request: request, messages: messages, citationTracker: citationTracker,
+            onAssistantStage: onAssistantStage, onAssistantText: onAssistantText,
+            onAssistantReasoning: onAssistantReasoning, onAssistantMessageSnapshot: onAssistantMessageSnapshot
+        )
+        #endif
     }
 
     private func streamPreparedStep(

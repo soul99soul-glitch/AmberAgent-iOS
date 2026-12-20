@@ -434,7 +434,7 @@ enum IOSGeminiPayloadBuilder {
         // The generic Gemini mapper normalizes properties to a smaller vocabulary.
         // Plugin declarations already carry the validated JSON Schema.
         var declarations = array
-        for (index, tool) in tools.enumerated() where IOSDynamicToolRegistry.isPluginToolName(tool.name) {
+        for (index, tool) in tools.enumerated() where tool.name.hasPrefix("plugin__") {
             guard declarations.indices.contains(index), declarations[index]["name"] as? String == tool.name,
                   let text = tool.parametersJsonSchema(),
                   let schema = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
