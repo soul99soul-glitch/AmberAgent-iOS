@@ -6,6 +6,80 @@ import XCTest
         UserDefaults(suiteName: "amber.models.tests.\(UUID().uuidString)")!
     }
 
+    func testModelGroupsSortPreserveOrderAndSearchBothNameAndID() throws {
+        let models = ["zeta/a", "auto/fast", "group/my", "alpha/b", "alpha/a", "plain"].map {
+            DesktopModelConfiguration(modelID: $0, name: $0 == "alpha/b" ? "常用" : "")
+        }
+        let groups = DesktopModelGroup.groups(for: models)
+        XCTAssertEqual(groups.map(\.title), ["路由组", "智能路由", "alpha", "zeta", "其他模型"])
+        XCTAssertEqual(groups.filter(\.initiallyExpanded).map(\.id), ["group"])
+        let alpha = try XCTUnwrap(groups.first { $0.id == "alpha" })
+        XCTAssertEqual(alpha.matches("ALPHA").map(\.modelID), ["alpha/b", "alpha/a"])
+        XCTAssertEqual(alpha.matches("常用").map(\.modelID), ["alpha/b"])
+        XCTAssertEqual(alpha.matches("HA/A").map(\.modelID), ["alpha/a"])
+        XCTAssertTrue(alpha.matches("missing").isEmpty)
+        let plain = (1...9).map { DesktopModelConfiguration(modelID: "plain-\($0)") }
+        XCTAssertTrue(try XCTUnwrap(DesktopModelGroup.groups(for: Array(plain.prefix(8))).first).isFlat)
+        XCTAssertFalse(try XCTUnwrap(DesktopModelGroup.groups(for: plain).first).isFlat)
+    }
+
+    func testMagpiePreselectsOnlyNewCustomGroupsAndMergeKeepsHiddenModel() throws {
+        var provider = try XCTUnwrap(DesktopProviderPreset.all.first { $0.id == "magpie" }).configuration(plan: false)
+        let saved = DesktopModelConfiguration(modelID: "group/existing", name: "保留", isHidden: true, temperature: 0.4)
+        provider.models = [saved]
+        let ids = ["group/existing", "auto/fast", "group/new"] + (1...96).map { "vendor/\($0)" }
+        let catalog = ids.map { DesktopCatalogModel(modelID: $0, name: "") }
+        let selected = DesktopCatalogModel.initialSelection(catalog, for: provider)
+        XCTAssertEqual(selected, ["group/new"])
+        XCTAssertTrue(DesktopCatalogModel.initialSelection(Array(catalog.dropFirst(3)), for: provider).isEmpty)
+        let merged = DesktopModelCatalogMerge.merge(catalog.filter { selected.contains($0.id) }, into: provider.models)
+        XCTAssertEqual(merged.map(\.modelID), ["group/existing", "group/new"])
+        XCTAssertEqual(merged.first, saved)
+    }
+
+    func testRemovedOrDisabledSelectionDoesNotReviveHiddenModel() {
+        let hidden = DesktopModelConfiguration(modelID: "hidden", isHidden: true)
+        let visible = DesktopModelConfiguration(modelID: "visible")
+        var provider = DesktopProviderConfiguration(name: "Models", kind: .openAI, baseURL: "https://example.com/v1",
+            models: [hidden, visible])
+        XCTAssertEqual(provider.selectedModelID, visible.id)
+        provider.models[1].enabled = false
+        XCTAssertNil(provider.selectedModel)
+        provider.models.removeLast()
+        XCTAssertNil(provider.selectedModel)
+        provider.selectedModelID = hidden.id
+        XCTAssertEqual(provider.selectedModel, hidden)
+    }
+
+    func testHiddenModelsKeepCurrentPickerAndExplicitAssignmentsUntilSwitched() throws {
+        let defaults = defaults(), credentials = DesktopMemoryCredentials()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials)
+        let chat = try DesktopJSON.decode(DesktopModelConfiguration.self, from: #"{"modelID":"group/chat"}"#)
+        XCTAssertEqual(chat.isHidden, false)
+        XCTAssertFalse(chat.hidden)
+        let title = DesktopModelConfiguration(modelID: "vendor/title")
+        let other = DesktopModelConfiguration(modelID: "vendor/other")
+        let disabled = DesktopModelConfiguration(modelID: "disabled", enabled: false)
+        var provider = DesktopProviderConfiguration(name: "Models", kind: .openAI, baseURL: "https://example.com/v1",
+            models: [chat, title, other, disabled])
+        try settings.saveProvider(provider, apiKey: "fixture")
+        settings.setAuxiliaryModel(title.id, for: .title)
+        provider.models[0].isHidden = true
+        provider.models[1].isHidden = true
+        try settings.saveProvider(provider, apiKey: "fixture")
+
+        let restored = DesktopSettings(defaults: defaults, credentials: credentials)
+        XCTAssertEqual(restored.selectedModelID, chat.id)
+        XCTAssertTrue(try XCTUnwrap(restored.selectedProvider?.selectedModel).hidden)
+        XCTAssertEqual(restored.modelSelections(including: restored.selectedModelID).map(\.id), [chat.id, other.id])
+        XCTAssertEqual(restored.modelSelections(including: disabled.id).map(\.id), [other.id])
+        XCTAssertEqual(restored.modelSelections.map(\.id), [other.id])
+        XCTAssertEqual(restored.configuredAuxiliaryModel(for: .title)?.selectedModel?.id, title.id)
+        XCTAssertEqual(restored.modelSelections(including: restored.auxiliaryModelIDs["title"]).map(\.id), [title.id, other.id])
+        restored.selectModel(other.id)
+        XCTAssertEqual(restored.modelSelections(including: restored.selectedModelID).map(\.id), [other.id])
+    }
+
     func testUnconfiguredInitialTemplateIsNotOfferedAsCallableModel() throws {
         let settings = DesktopSettings(defaults: defaults(), credentials: DesktopMemoryCredentials())
         XCTAssertNotNil(settings.selectedProvider)

@@ -379,9 +379,14 @@ final class DesktopSettings {
         return name.isEmpty ? "你" : name
     }
 
-    var modelSelections: [DesktopModelSelection] {
+    var modelSelections: [DesktopModelSelection] { modelSelections(including: nil) }
+
+    func modelSelections(including currentID: UUID?) -> [DesktopModelSelection] {
         providers.flatMap { provider in
-            let enabled = provider.models.filter { $0.enabled && !$0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let enabled = provider.models.filter {
+                $0.enabled && (!$0.hidden || $0.id == currentID)
+                    && !$0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
             let ordered = enabled.filter(\.isCustomRoutingGroup)
                 + enabled.filter { $0.isRoutingGroup && !$0.isCustomRoutingGroup }
                 + enabled.filter { !$0.isRoutingGroup }
@@ -595,7 +600,10 @@ final class DesktopSettings {
     }
 
     private func removeUnavailableAuxiliaryModels() {
-        let available = Set(modelSelections.map(\.id))
+        // Visibility only affects new choices. Keep explicit task assignments.
+        let available = Set(providers.flatMap(\.models).filter {
+            $0.enabled && !$0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.map(\.id))
         auxiliaryModelIDs = auxiliaryModelIDs.filter { available.contains($0.value) }
     }
 }

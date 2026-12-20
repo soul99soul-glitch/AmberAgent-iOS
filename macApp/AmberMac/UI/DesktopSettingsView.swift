@@ -29,7 +29,8 @@ struct DesktopSettingsView: View {
     @State private var parameters: [UUID: ModelParameters] = [:]
     @State private var savedParameters: [UUID: ModelParameters] = [:]
     @State private var modelBeingEdited: UUID?
-    @State private var selectedCatalogIDs: Set<String> = []
+    @State private var catalogPresented = false
+    @State private var groupToRemove: DesktopModelGroup<DesktopModelConfiguration>?
     @State private var status: String?
     @State private var failed = false
     @State private var credentialLoadFailed = false
@@ -131,9 +132,9 @@ struct DesktopSettingsView: View {
             fetchModels(testOnly: false)
         }
         .onChange(of: catalogRequest.models) { _, models in
-            // Fresh provider: pre-tick everything so「添加所选模型」is one click.
-            if editingID == nil, draft.models.isEmpty { selectedCatalogIDs = Set(models.map(\.id)) }
+            catalogPresented = draft.usesMagpie && !models.isEmpty
         }
+        .sheet(isPresented: $catalogPresented) { catalogPicker }
         .onChange(of: catalogRequest.failed) { _, failed in
             if failed && draft.authMode == .chatgptSiwc { siwcLogin.reloadAccount() }
         }
@@ -169,7 +170,7 @@ struct DesktopSettingsView: View {
             if draft.selectedModelID != selected { draft.selectedModelID = selected }
         }
         .onChange(of: draft.selectedModelID) { invalidateModelTest() }
-        .onChange(of: requestIdentity) { catalogRequest.cancel(); selectedCatalogIDs = [] }
+        .onChange(of: requestIdentity) { catalogRequest.cancel() }
         .onChange(of: draft.kind) { old, value in
             if draft.baseURL == old.defaultBaseURL { draft.baseURL = value.defaultBaseURL }
             if draft.authMode == .codexOAuth && value != .responses { draft.authMode = .apiKey }
@@ -298,7 +299,11 @@ struct DesktopSettingsView: View {
                     }
                     #endif
                     models
-                    if !catalogRequest.models.isEmpty { catalogModels }
+                    if !draft.usesMagpie && !catalogRequest.models.isEmpty {
+                        Section("可添加的模型") {
+                            catalogPicker
+                        }
+                    }
                 }.formStyle(.grouped).scrollContentBackground(.hidden)
                 statusFooter
             }.frame(minWidth: 560, maxWidth: .infinity)
@@ -399,6 +404,9 @@ struct DesktopSettingsView: View {
                 } else {
                     Button("获取模型列表") { fetchModels(testOnly: false) }
                     Button("测试模型生成") { fetchModels(testOnly: true) }.disabled(draft.selectedModel == nil)
+                }
+                if draft.usesMagpie && !catalogRequest.models.isEmpty {
+                    Button("选择模型…") { catalogPresented = true }
                 }
                 if catalogRequest.isLoading {
                     ProgressView().controlSize(.small)
@@ -551,7 +559,6 @@ struct DesktopSettingsView: View {
     private func logoutSIWC() {
         guard let id = editingID else { return }
         catalogRequest.cancel()
-        selectedCatalogIDs = []
         siwcLoggingOut = true
         siwcLogin.logout(id)
     }
@@ -627,28 +634,16 @@ struct DesktopSettingsView: View {
                     .font(.system(size: 13)).foregroundStyle(DesktopTheme.inkTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                ForEach(draft.models) { model in
-                    HStack(spacing: 10) {
-                        Toggle("启用 \(model.displayName)", isOn: modelBinding(model.id, \.enabled, fallback: true))
-                            .labelsHidden().toggleStyle(.checkbox)
-                        Button { modelBeingEdited = model.id } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(model.displayName.isEmpty ? "新模型" : model.displayName).lineLimit(1)
-                                    if model.isRoutingGroup {
-                                        routingGroupBadge(custom: model.isCustomRoutingGroup)
-                                    }
-                                }
-                                if !model.name.isEmpty { Text(model.modelID).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).lineLimit(1) }
-                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                        if draft.selectedModelID == model.id { Image(systemName: "checkmark.circle.fill").foregroundStyle(DesktopTheme.accent).help("当前模型") }
-                        Button { removeModel(model.id) } label: { Image(systemName: "minus.circle") }
-                            .buttonStyle(.borderless).foregroundStyle(DesktopTheme.inkTertiary)
-                            .help("移除模型").accessibilityLabel("移除 \(model.displayName)")
-                    }
-                    .padding(.vertical, 3).padding(.horizontal, 6)
-                    .background(modelBeingEdited == model.id ? DesktopTheme.accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                DesktopGroupedModelList(models: draft.models) { group, _ in
+                    groupActions(group)
+                } row: { model in
+                    modelRow(model)
+                }
+                .id(draft.id)
+                .alert(item: $groupToRemove) { group in
+                    Alert(title: Text("移除「\(group.title)」全部 \(group.models.count) 个模型？"),
+                          primaryButton: .destructive(Text("移除整组")) { removeModels(Set(group.models.map(\.id))) },
+                          secondaryButton: .cancel(Text("取消")))
                 }
             }
             claudeCaching
@@ -662,6 +657,55 @@ struct DesktopSettingsView: View {
                 modelEditor(id: id, model: model)
             }
         }
+    }
+
+    @ViewBuilder private func groupActions(_ group: DesktopModelGroup<DesktopModelConfiguration>) -> some View {
+        let visible = group.models.filter { !$0.hidden }.count
+        let hide = visible > 0
+        Text("\(visible)/\(group.models.count)").monospacedDigit().foregroundStyle(.secondary)
+            .help("可见模型 / 全部模型")
+        Button {
+            let ids = Set(group.models.map(\.id))
+            for index in draft.models.indices where ids.contains(draft.models[index].id) {
+                draft.models[index].isHidden = hide
+            }
+        } label: { Image(systemName: hide ? "eye" : "eye.slash") }
+            .buttonStyle(.borderless)
+            .help(hide ? "隐藏整组" : "显示整组")
+            .accessibilityLabel("\(hide ? "隐藏" : "显示")整组 \(group.title)")
+        Button { groupToRemove = group } label: { Image(systemName: "trash") }
+            .buttonStyle(.borderless).foregroundStyle(DesktopTheme.inkTertiary)
+            .help("移除整组").accessibilityLabel("移除整组 \(group.title)")
+    }
+
+    private func modelRow(_ model: DesktopModelConfiguration) -> some View {
+        HStack(spacing: 10) {
+            Toggle("启用 \(model.displayName)", isOn: modelBinding(model.id, \.enabled, fallback: true))
+                .labelsHidden().toggleStyle(.checkbox)
+            Button { modelBeingEdited = model.id } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(model.displayName.isEmpty ? "新模型" : model.displayName).lineLimit(1)
+                        if model.isRoutingGroup {
+                            routingGroupBadge(custom: model.isCustomRoutingGroup)
+                        }
+                    }
+                    if !model.name.isEmpty { Text(model.modelID).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).lineLimit(1) }
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if draft.selectedModelID == model.id { Image(systemName: "checkmark.circle.fill").foregroundStyle(DesktopTheme.accent).help("当前模型") }
+            Button {
+                modelBinding(model.id, \.isHidden, fallback: false).wrappedValue = !model.hidden
+            } label: { Image(systemName: model.hidden ? "eye.slash" : "eye") }
+                .buttonStyle(.borderless).foregroundStyle(DesktopTheme.inkSecondary)
+                .help(model.hidden ? "显示模型" : "隐藏模型")
+                .accessibilityLabel("\(model.hidden ? "显示" : "隐藏") \(model.displayName)")
+            Button { removeModels([model.id]) } label: { Image(systemName: "minus.circle") }
+                .buttonStyle(.borderless).foregroundStyle(DesktopTheme.inkTertiary)
+                .help("移除模型").accessibilityLabel("移除 \(model.displayName)")
+        }
+        .padding(.vertical, 3).padding(.horizontal, 6)
+        .background(modelBeingEdited == model.id ? DesktopTheme.accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 6))
     }
 
     @ViewBuilder private func modelEditor(id: UUID, model: DesktopModelConfiguration) -> some View {
@@ -711,83 +755,19 @@ struct DesktopSettingsView: View {
         }.disabled(!model.enabled || !canSave)
     }
 
-    private var catalogModels: some View {
-        let routingGroups = catalogRequest.models.filter(\.isRoutingGroup)
-        let regularModels = catalogRequest.models.filter { !$0.isRoutingGroup }
-        return Section("可添加的模型") {
-            Text("添加会保留已有模型的标识、名称和参数。").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-            if !routingGroups.isEmpty {
-                Text("路由分组（\(routingGroups.count)）")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(DesktopTheme.accentInk)
-                    .padding(.top, 2)
-                ForEach(routingGroups) { model in
-                    catalogModelRow(model)
-                }
-                if !regularModels.isEmpty {
-                    Text("单模型（\(regularModels.count)）")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(DesktopTheme.inkTertiary)
-                        .padding(.top, 6)
-                }
-            }
-            ForEach(regularModels) { model in
-                catalogModelRow(model)
-            }
-            Button("添加所选模型（\(selectedCatalogIDs.count)）") {
-                draft.models.removeAll { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                if let selected = draft.selectedModelID, !draft.models.contains(where: { $0.id == selected }) { draft.selectedModelID = nil }
-                if let editing = modelBeingEdited, !draft.models.contains(where: { $0.id == editing }) { modelBeingEdited = nil }
-                let previous = Set(draft.models.map(\.id))
-                draft.models = DesktopModelCatalogMerge.merge(catalogRequest.models.filter { selectedCatalogIDs.contains($0.id) }, into: draft.models)
-                for model in draft.models where !previous.contains(model.id) { parameters[model.id] = ModelParameters(model) }
-                if draft.selectedModelID == nil { draft.selectedModelID = draft.models.first(where: \.enabled)?.id }
-                if modelBeingEdited == nil { modelBeingEdited = draft.selectedModelID }
-                catalogRequest.cancel(); selectedCatalogIDs = []
-            }.disabled(selectedCatalogIDs.isEmpty)
+    private var catalogPicker: some View {
+        DesktopCatalogPicker(models: catalogRequest.models, provider: draft) { selectedModels in
+            draft.models.removeAll { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if let selected = draft.selectedModelID, !draft.models.contains(where: { $0.id == selected }) { draft.selectedModelID = nil }
+            if let editing = modelBeingEdited, !draft.models.contains(where: { $0.id == editing }) { modelBeingEdited = nil }
+            let previous = Set(draft.models.map(\.id))
+            draft.models = DesktopModelCatalogMerge.merge(selectedModels, into: draft.models)
+            for model in draft.models where !previous.contains(model.id) { parameters[model.id] = ModelParameters(model) }
+            if draft.selectedModelID == nil { draft.selectedModelID = draft.selectedModel?.id }
+            if modelBeingEdited == nil { modelBeingEdited = draft.selectedModelID }
+            catalogPresented = false
+            catalogRequest.cancel()
         }
-    }
-
-    private func catalogModelRow(_ model: DesktopCatalogModel) -> some View {
-        let alreadyAdded = draft.models.contains(where: { $0.modelID == model.modelID })
-        return Toggle(isOn: Binding(get: { selectedCatalogIDs.contains(model.id) }, set: {
-            if $0 { selectedCatalogIDs.insert(model.id) } else { selectedCatalogIDs.remove(model.id) }
-        })) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(model.displayName).lineLimit(1)
-                    if model.isRoutingGroup {
-                        routingGroupBadge(custom: model.isCustomRoutingGroup)
-                    }
-                }
-                let subtitle = [
-                    model.displayName != model.modelID ? model.modelID : nil,
-                    model.metadataBadgeSummary,
-                ].compactMap { $0 }.joined(separator: " · ")
-                if !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(DesktopTheme.inkTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-            if alreadyAdded {
-                Spacer()
-                Text("已添加").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-            }
-        }.toggleStyle(.checkbox).disabled(alreadyAdded)
-    }
-
-    private func routingGroupBadge(custom: Bool) -> some View {
-        Text(custom ? "路由组" : "自动路由")
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(DesktopTheme.accentInk)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(DesktopTheme.honeySoft, in: Capsule())
-            .overlay(Capsule().strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.5))
-            .fixedSize()
     }
 
     private var statusFooter: some View {
@@ -891,7 +871,7 @@ struct DesktopSettingsView: View {
                 ForEach(DesktopAuxiliaryModelTask.allCases) { task in
                     Picker(task.title, selection: Binding(get: { settings.auxiliaryModelIDs[task.rawValue] }, set: { settings.setAuxiliaryModel($0, for: task) })) {
                         Text(task == .imageGeneration ? "未配置" : task == .vision ? "不自动回退" : "跟随当前模型").tag(nil as UUID?)
-                        ForEach(settings.modelSelections) { model in
+                        ForEach(settings.modelSelections(including: settings.auxiliaryModelIDs[task.rawValue])) { model in
                             Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
                         }
                     }
@@ -1051,7 +1031,7 @@ struct DesktopSettingsView: View {
         // A row added by「手动添加模型」and never filled carries no meaning; drop it rather than block saving.
         value.models.removeAll { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if let selected = value.selectedModelID, !value.models.contains(where: { $0.id == selected }) {
-            value.selectedModelID = value.models.first(where: \.enabled)?.id
+            value.selectedModelID = value.selectedModel?.id
         }
         for index in value.models.indices {
             guard let fields = parameters[value.models[index].id] else { continue }
@@ -1077,10 +1057,13 @@ struct DesktopSettingsView: View {
         }
         return value
     }
-    private func removeModel(_ id: UUID) {
-        draft.models.removeAll { $0.id == id }; parameters[id] = nil
-        if draft.selectedModelID == id { draft.selectedModelID = draft.models.first(where: \.enabled)?.id }
-        if modelBeingEdited == id { modelBeingEdited = draft.models.first?.id }
+    private func removeModels(_ ids: Set<UUID>) {
+        draft.models.removeAll { ids.contains($0.id) }
+        for id in ids { parameters[id] = nil }
+        if let selected = draft.selectedModelID, ids.contains(selected) {
+            draft.selectedModelID = draft.selectedModel?.id
+        }
+        if let editing = modelBeingEdited, ids.contains(editing) { modelBeingEdited = nil }
     }
     private func clearSavedStatus() {
         if hasUnsavedChanges && !credentialLoadFailed { status = nil; failed = false }
@@ -1110,7 +1093,7 @@ struct DesktopSettingsView: View {
         }
     }
     private func load(_ id: UUID?) {
-        catalogRequest.cancel(); selectedCatalogIDs = []
+        catalogRequest.cancel()
         editingID = id
         draft = settings.providers.first(where: { $0.id == id }) ?? Self.emptyProvider()
         if draft.usesMagpie {
@@ -1158,7 +1141,6 @@ struct DesktopSettingsView: View {
                 guard let model = value.selectedModel else { throw DesktopRuntimeError.message("请先添加并启用一个模型。") }
                 _ = try model.validated(for: value.kind)
             }
-            selectedCatalogIDs = []
             catalogRequest.fetch(configuration: value, apiKey: apiKey, catalog: catalog, testOnly: testOnly)
         } catch { status = error.localizedDescription; failed = true }
     }
@@ -1308,3 +1290,107 @@ private struct DesktopGrokAuthentication: View {
     }
 }
 #endif
+
+private struct DesktopCatalogPicker: View {
+    let models: [DesktopCatalogModel]
+    let provider: DesktopProviderConfiguration
+    let add: ([DesktopCatalogModel]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedCatalogIDs: Set<String>
+
+    init(models: [DesktopCatalogModel], provider: DesktopProviderConfiguration, add: @escaping ([DesktopCatalogModel]) -> Void) {
+        self.models = models
+        self.provider = provider
+        self.add = add
+        _selectedCatalogIDs = State(initialValue: DesktopCatalogModel.initialSelection(models, for: provider))
+    }
+
+    var body: some View {
+        if provider.usesMagpie {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("选择要添加的模型").font(.headline)
+                ScrollView { catalogList.padding(.trailing, 6) }
+                Divider()
+                HStack {
+                    Spacer()
+                    Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                    addSelectedButton.keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20).frame(width: 520, height: 510)
+            .background(DesktopTheme.paper).tint(DesktopTheme.accent)
+        } else {
+            catalogList
+            addSelectedButton
+        }
+    }
+
+    private var catalogList: some View {
+        let existing = Set(provider.models.map(\.modelID))
+        return DesktopGroupedModelList(models: models) { _, matches in
+            let available = Set(matches.map(\.id)).subtracting(existing)
+            if available.isEmpty {
+                Text("已添加").foregroundStyle(.secondary)
+            } else {
+                let selected = available.intersection(selectedCatalogIDs).count
+                let all = selected == available.count
+                Text("\(selected)/\(available.count)").monospacedDigit().foregroundStyle(.secondary)
+                Button(all ? "取消全选" : "全选") {
+                    if all { selectedCatalogIDs.subtract(available) }
+                    else { selectedCatalogIDs.formUnion(available) }
+                }.buttonStyle(.plain).foregroundStyle(DesktopTheme.accentInk)
+            }
+        } row: { model in
+            catalogModelRow(model, alreadyAdded: existing.contains(model.id))
+        }
+    }
+
+    private var addSelectedButton: some View {
+        Button("添加所选模型（\(selectedCatalogIDs.count)）") {
+            add(models.filter { selectedCatalogIDs.contains($0.id) })
+        }.disabled(selectedCatalogIDs.isEmpty)
+    }
+
+    private func catalogModelRow(_ model: DesktopCatalogModel, alreadyAdded: Bool) -> some View {
+        return Toggle(isOn: Binding(get: { selectedCatalogIDs.contains(model.id) }, set: {
+            if $0 { selectedCatalogIDs.insert(model.id) } else { selectedCatalogIDs.remove(model.id) }
+        })) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(model.displayName).lineLimit(1)
+                        if model.isRoutingGroup {
+                            routingGroupBadge(custom: model.isCustomRoutingGroup)
+                        }
+                    }
+                    let subtitle = [
+                        model.displayName != model.modelID ? model.modelID : nil,
+                        model.metadataBadgeSummary,
+                    ].compactMap { $0 }.joined(separator: " · ")
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                if alreadyAdded {
+                    Spacer()
+                    Text("已添加").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
+                }
+            }
+        }.toggleStyle(.checkbox).disabled(alreadyAdded)
+    }
+}
+
+private func routingGroupBadge(custom: Bool) -> some View {
+    Text(custom ? "路由组" : "智能路由")
+        .font(.system(size: 10.5, weight: .medium))
+        .foregroundStyle(DesktopTheme.accentInk)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1.5)
+        .background(DesktopTheme.honeySoft, in: Capsule())
+        .overlay(Capsule().strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.5))
+        .fixedSize()
+}
