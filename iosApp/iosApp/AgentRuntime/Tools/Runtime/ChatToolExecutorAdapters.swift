@@ -770,7 +770,13 @@ extension ChatToolRuntime {
             }
         }
 
-        return executors
+        return executors.mapValues { executor in
+            IOSObservabilityToolExecutor(
+                inner: executor,
+                observabilityStore: observabilityStore,
+                runId: runId
+            )
+        }
     }
 
     // MARK: - P0-2 B2: 前台内核执行器适配
@@ -1210,6 +1216,91 @@ private final class IOSForegroundPhoneAddAppExecutor: IOSToolExecutor, @unchecke
             let prompt = ChatToolApprovalPrompt.mcp(request)
             approvalPromptBox.put(tool.toolCallId, prompt)
             return .needsApproval(prompt.toolTitle)
+        }
+    }
+}
+
+private final class IOSObservabilityToolExecutor: IOSToolExecutor {
+    private let inner: any IOSToolExecutor
+    private let observabilityStore: IOSAgentObservabilityStore
+    private let runId: String
+
+    init(
+        inner: any IOSToolExecutor,
+        observabilityStore: IOSAgentObservabilityStore,
+        runId: String
+    ) {
+        self.inner = inner
+        self.observabilityStore = observabilityStore
+        self.runId = runId
+    }
+
+    func execute(
+        name: String,
+        arguments: String,
+        isUserInitiated: Bool
+    ) async -> IOSAgentToolOutcome {
+        let startedAt = Date()
+        let outcome = await inner.execute(name: name, arguments: arguments, isUserInitiated: isUserInitiated)
+        record(callId: "bg-\(name)-\(UUID().uuidString)", name: name, arguments: arguments, outcome: outcome, startedAt: startedAt)
+        return outcome
+    }
+
+    func execute(
+        tool: UIMessagePart.Tool,
+        isUserInitiated: Bool
+    ) async -> IOSAgentToolOutcome {
+        let startedAt = Date()
+        let outcome = await inner.execute(tool: tool, isUserInitiated: isUserInitiated)
+        record(callId: tool.toolCallId, name: tool.toolName, arguments: tool.input, outcome: outcome, startedAt: startedAt)
+        return outcome
+    }
+
+    private func record(
+        callId: String,
+        name: String,
+        arguments: String,
+        outcome: IOSAgentToolOutcome,
+        startedAt: Date
+    ) {
+        let durationMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
+        switch outcome {
+        case .filled(let text):
+            let inferred = IOSAgentObservabilityStore.inferOutcome(from: text)
+            observabilityStore.recordExecution(
+                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
+                outputText: text, status: inferred.status, durationMs: durationMs, errorCode: inferred.errorCode
+            )
+        case .filledParts(let parts), .replanRequired(let parts):
+            let text = parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined()
+            let inferred = IOSAgentObservabilityStore.inferOutcome(from: text.isEmpty ? nil : text)
+            observabilityStore.recordExecution(
+                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
+                outputText: text.isEmpty ? nil : text, status: inferred.status, durationMs: durationMs, errorCode: inferred.errorCode
+            )
+        case .denied:
+            observabilityStore.recordExecution(
+                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
+                status: .denied, durationMs: durationMs, errorCode: "denied"
+            )
+        case .failed:
+            observabilityStore.recordExecution(
+                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
+                status: .failed, durationMs: durationMs, errorCode: "failed"
+            )
+        case .outcomeUnknown(let parts):
+            let text = parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined()
+            observabilityStore.recordExecution(
+                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
+                outputText: text.isEmpty ? nil : text, status: .failed, durationMs: durationMs, errorCode: "outcome_unknown"
+            )
+        case .durabilityFailure:
+            observabilityStore.recordExecution(
+                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
+                status: .failed, durationMs: durationMs, errorCode: "durability_failure"
+            )
+        case .needsApproval:
+            observabilityStore.recordEvent(kind: .lifecycle, target: name, outcome: "paused", code: "approval_required")
         }
     }
 }

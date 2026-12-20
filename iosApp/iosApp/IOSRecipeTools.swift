@@ -742,6 +742,7 @@ struct IOSPluginToolService {
     let workspaceStore: IOSWorkspaceStore
     let pluginStore: IOSPluginFileStore
     let refreshRegistry: @MainActor () async -> IOSDynamicToolCatalogSnapshot?
+    var onPluginEvent: (@Sendable (_ pluginId: String, _ outcome: String, _ code: String?) -> Void)? = nil
 
     func execute(toolName: String, arguments: String) async -> String {
         let args = ChatToolCallParsing.jsonObject(arguments) ?? [:]
@@ -836,6 +837,7 @@ struct IOSPluginToolService {
             expectedCandidateHash: prepared.preview.candidateHash
         )
         let snapshot = await refreshRegistry()
+        onPluginEvent?(receipt.id, "imported", nil)
         return IOSWorkspaceStore.json([
             "ok": true,
             "status": receipt.changed ? "applied" : "unchanged",
@@ -962,6 +964,7 @@ struct IOSPluginToolService {
         let (id, hash) = try target(args)
         let receipt = try pluginStore.setPluginEnabled(id: id, enabled: enabled, expectedHash: hash)
         let snapshot = await refreshRegistry()
+        onPluginEvent?(id, enabled ? "enabled" : "disabled", nil)
         return IOSWorkspaceStore.json([
             "ok": true,
             "status": receipt.changed ? (enabled ? "enabled" : "disabled") : "unchanged",
@@ -978,6 +981,7 @@ struct IOSPluginToolService {
         let hash = normalizedText(args["expected_hash"])
         _ = try pluginStore.deletePlugin(id: id, expectedHash: hash)
         let snapshot = await refreshRegistry()
+        onPluginEvent?(id, "deleted", nil)
         return IOSWorkspaceStore.json([
             "ok": true, "status": "deleted", "id": id,
             "catalog_revision": snapshot?.revision as Any? ?? NSNull(),

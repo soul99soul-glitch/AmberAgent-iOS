@@ -17,6 +17,7 @@ final class ChatToolRuntime {
     /// on the pre-contract behavior; the chat coordinator wires its real
     /// ledger here so user denials become durable, attributable facts.
     let ledger: IOSAgentRunLedgering?
+    let observabilityStore: IOSAgentObservabilityStore
     let wakeScheduler: IOSWakeScheduler
     /// Wave B2: recipe store 的基目录（nil = documents，与 registry 同源）。
     /// 也用于 checkpoint 落盘（`recipes/.checkpoints/`）。
@@ -316,10 +317,12 @@ final class ChatToolRuntime {
         agentSoulStore: AgentSoulStore? = nil,
         phoneControl: IOSPhoneControlController? = nil,
         editComposer: IOSEditableTool.Composer? = nil,
-        terminalSessionGrants: TerminalSessionGrants = TerminalSessionGrants()
+        terminalSessionGrants: TerminalSessionGrants = TerminalSessionGrants(),
+        observabilityStore: IOSAgentObservabilityStore = .shared
     ) {
         self.editComposer = editComposer
         self.terminalSessionGrants = terminalSessionGrants
+        self.observabilityStore = observabilityStore
         self.settingsStore = settingsStore
         self.sharedSettings = sharedSettings
         self.localToolExecutor = localToolExecutor
@@ -368,6 +371,14 @@ final class ChatToolRuntime {
             ),
             refreshRegistry: {
                 await resolvedRecipeRegistry.refresh()
+            },
+            onPluginEvent: { [observabilityStore] pluginId, outcome, code in
+                observabilityStore.recordEvent(
+                    kind: .plugin,
+                    target: pluginId,
+                    outcome: outcome,
+                    code: code
+                )
             }
         )
         self.soulPreviousStore = soulPreviousStore ?? IOSSoulPreviousStore()
@@ -549,24 +560,35 @@ final class ChatToolRuntime {
         // silently wrong (not absent) arguments — see `parseInputStrict()`. This
         // does not execute the tool; it resolves it in place with a structured
         // error and lets the existing resume path hand that back to the model.
+        let startedAt = Date()
         if let invalid = context.toolCall.parseInputStrict() as? ToolInputParse.Invalid {
+            let outputText = ChatToolOutputFormatter.toolArgumentsInvalidJSON(
+                toolName: context.toolCall.toolName,
+                message: IOSSecretArgumentRedaction.carriesCredential(context.toolCall.toolName) ? "敏感工具参数不是有效的 JSON。" : invalid.message,
+                rawPrefix: IOSSecretArgumentRedaction.carriesCredential(context.toolCall.toolName) ? "[redacted]" : invalid.rawPrefix
+            )
+            recordToolExecutionMetadata(
+                runId: context.runId,
+                toolCall: context.toolCall,
+                outputText: outputText,
+                statusOverride: .failed,
+                errorCodeOverride: "invalid_args",
+                durationMs: max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
+            )
             let resolvedMessages = messagesByFinishingToolCall(
                 context.toolCall,
-                outputText: ChatToolOutputFormatter.toolArgumentsInvalidJSON(
-                    toolName: context.toolCall.toolName,
-                    message: IOSSecretArgumentRedaction.carriesCredential(context.toolCall.toolName) ? "敏感工具参数不是有效的 JSON。" : invalid.message,
-                    rawPrefix: IOSSecretArgumentRedaction.carriesCredential(context.toolCall.toolName) ? "[redacted]" : invalid.rawPrefix
-                ),
+                outputText: outputText,
                 in: context.baseMessages
             )
             return .completed(resolvedMessages)
         }
+        let runtimeResult: ChatToolRuntimeResult
         if await shouldTightenAutoApproval(pendingToolCall, context: context, toolExposureBridge: toolExposureBridge),
            let tightened = (IOSExecutionPolicyContext.snapshot ?? localToolExecutor?.executionPolicySnapshot(
                execJavaScriptEnabled: effectiveExecJavaScriptEnabled,
                webSearchEnabled: effectiveWebSearchEnabled
            ))?.withoutAutoApprove() {
-            return await IOSExecutionPolicyContext.$snapshot.withValue(tightened) {
+            runtimeResult = await IOSExecutionPolicyContext.$snapshot.withValue(tightened) {
                 await dispatchPendingToolCall(
                     pendingToolCall,
                     context: context,
@@ -575,14 +597,68 @@ final class ChatToolRuntime {
                     recipeCatalogSnapshot: recipeCatalogSnapshot
                 )
             }
+        } else {
+            runtimeResult = await dispatchPendingToolCall(
+                pendingToolCall,
+                context: context,
+                toolExposureBridge: toolExposureBridge,
+                nestedToolRunner: nestedToolRunner,
+                recipeCatalogSnapshot: recipeCatalogSnapshot
+            )
         }
-        return await dispatchPendingToolCall(
-            pendingToolCall,
-            context: context,
-            toolExposureBridge: toolExposureBridge,
-            nestedToolRunner: nestedToolRunner,
-            recipeCatalogSnapshot: recipeCatalogSnapshot
-        )
+        let durationMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
+        let pluginReadOnlyOverride: Bool? = recipeCatalogSnapshot?.recipeTools
+            .first(where: { $0.toolId == context.toolCall.toolName })
+            .map {
+                $0.effectClassRawValue == IOSToolEffectClass.pure.rawValue
+                    || $0.effectClassRawValue == IOSToolEffectClass.networkRead.rawValue
+            }
+        switch runtimeResult {
+        case .completed(let messages):
+            let outputText = Self.extractedToolOutputText(for: context.toolCall.toolCallId, in: messages)
+            recordToolExecutionMetadata(
+                runId: context.runId,
+                toolCall: context.toolCall,
+                outputText: outputText,
+                durationMs: durationMs,
+                isReadOnlyOverride: pluginReadOnlyOverride
+            )
+        case .outcomeUnknown(let messages):
+            let outputText = Self.extractedToolOutputText(for: context.toolCall.toolCallId, in: messages)
+            recordToolExecutionMetadata(
+                runId: context.runId,
+                toolCall: context.toolCall,
+                outputText: outputText,
+                statusOverride: .failed,
+                errorCodeOverride: "outcome_unknown",
+                durationMs: durationMs,
+                isReadOnlyOverride: pluginReadOnlyOverride
+            )
+            observabilityStore.recordEvent(
+                kind: .lifecycle,
+                target: context.toolCall.toolName,
+                outcome: "outcome_unknown",
+                code: "outcome_unknown"
+            )
+        case .durabilityFailure:
+            recordToolExecutionMetadata(
+                runId: context.runId,
+                toolCall: context.toolCall,
+                outputText: nil,
+                statusOverride: .failed,
+                errorCodeOverride: "durability_failure",
+                durationMs: durationMs,
+                isReadOnlyOverride: pluginReadOnlyOverride
+            )
+        case .waitingForApproval:
+            observabilityStore.recordEvent(
+                kind: .lifecycle,
+                target: context.toolCall.toolName,
+                outcome: "paused",
+                code: "approval_required"
+            )
+        }
+        return runtimeResult
     }
 
     /// Jev 自动批准复核（前台入口）：只看可能弹出审批卡的工具类别。
@@ -1087,6 +1163,12 @@ final class ChatToolRuntime {
                 policyDigest: policy?.digest
             )
         }
+        observabilityStore.recordEvent(
+            kind: .approval,
+            target: toolCall.toolName,
+            outcome: action == .allowed ? "approved" : "denied",
+            code: isUserDecision ? nil : "policy"
+        )
         if action == .denied, isUserDecision {
             recordApprovalDeniedInLedger(
                 runId: runId,
@@ -1095,6 +1177,56 @@ final class ChatToolRuntime {
                 capabilityId: capabilityId
             )
         }
+    }
+
+    func recordToolExecutionMetadata(
+        runId: String,
+        toolCall: UIMessagePart.Tool,
+        outputText: String?,
+        statusOverride: IOSObservabilityExecutionStatus? = nil,
+        errorCodeOverride: String? = nil,
+        durationMs: Int,
+        isReadOnlyOverride: Bool? = nil
+    ) {
+        let inferred = IOSAgentObservabilityStore.inferOutcome(from: outputText)
+        let status = statusOverride ?? inferred.status
+        let errorCode = errorCodeOverride ?? (status == .succeeded ? nil : inferred.errorCode)
+        observabilityStore.recordExecution(
+            runId: runId,
+            callId: toolCall.toolCallId,
+            toolName: toolCall.toolName,
+            argumentsJSON: toolCall.input,
+            outputText: outputText,
+            status: status,
+            durationMs: durationMs,
+            errorCode: errorCode,
+            isReadOnlyOverride: isReadOnlyOverride
+        )
+        if isMcpNetworkTool(toolCall.toolName) || IOSMcpManagementToolCatalog.toolNames.contains(toolCall.toolName) {
+            observabilityStore.recordEvent(
+                kind: .mcp,
+                target: toolCall.toolName,
+                outcome: status == .succeeded ? "delivered" : status.rawValue,
+                code: errorCode
+            )
+        } else if IOSRelayToolCatalog.toolNames.contains(toolCall.toolName) {
+            observabilityStore.recordEvent(
+                kind: .crossDevice,
+                target: toolCall.toolName,
+                outcome: status == .succeeded ? "delivered" : status.rawValue,
+                code: errorCode
+            )
+        }
+    }
+
+    static func extractedToolOutputText(for toolCallId: String, in messages: [UIMessage]) -> String? {
+        for message in messages.reversed() where message.role == MessageRole.assistant {
+            for case let tool as UIMessagePart.Tool in message.parts where tool.toolCallId == toolCallId {
+                let text = tool.output.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined()
+                return text.isEmpty ? nil : text
+            }
+        }
+        return nil
     }
 
     /// §15 Phase 0 (§11.1): a user denial of an approval card is a required

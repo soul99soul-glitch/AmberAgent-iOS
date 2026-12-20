@@ -3,9 +3,10 @@ import Foundation
 /// A deliberately small JSON Schema value used by plugin tool contracts.
 ///
 /// The schema is retained as JSON so the exact declaration can be forwarded to
-/// providers. Validation implements a deliberately bounded vocabulary:
+/// providers. Validation implements a bounded vocabulary:
 /// `type`, `properties`, `required`, `items`, `additionalProperties`, `enum`,
-/// and `description`. Unknown keywords fail manifest decoding instead
+/// `description`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`,
+/// `maximum`, and `default`. Unknown keywords fail manifest decoding instead
 /// of being silently ignored.
 struct IOSPluginJSONSchema: Codable, Equatable, Sendable {
     private let value: IOSRecipeJSONValue
@@ -212,6 +213,29 @@ private extension IOSPluginJSONSchema {
             guard case .array(let values) = object["enum"] else { return nil }
             return values
         }
+
+        var minItems: Int? { IOSPluginJSONSchema.nonNegativeInteger(object["minItems"]) }
+        var maxItems: Int? { IOSPluginJSONSchema.nonNegativeInteger(object["maxItems"]) }
+        var minLength: Int? { IOSPluginJSONSchema.nonNegativeInteger(object["minLength"]) }
+        var maxLength: Int? { IOSPluginJSONSchema.nonNegativeInteger(object["maxLength"]) }
+        var minimum: Double? { IOSPluginJSONSchema.finiteNumber(object["minimum"]) }
+        var maximum: Double? { IOSPluginJSONSchema.finiteNumber(object["maximum"]) }
+    }
+
+    static func nonNegativeInteger(_ value: IOSRecipeJSONValue?) -> Int? {
+        guard case .number(let number) = value,
+              number.isFinite,
+              number.rounded(.towardZero) == number,
+              number >= 0,
+              number <= Double(Int.max) else {
+            return nil
+        }
+        return Int(number)
+    }
+
+    static func finiteNumber(_ value: IOSRecipeJSONValue?) -> Double? {
+        guard case .number(let number) = value, number.isFinite else { return nil }
+        return number
     }
 
     static let supportedTypes: Set<String> = [
@@ -322,6 +346,27 @@ private extension IOSPluginJSONSchema {
             issues.append(IOSPluginJSONSchemaIssue(path: "\(path).\(keyword)", message: "\(keyword) 必须是字符串。"))
         }
 
+        for keyword in ["minItems", "maxItems", "minLength", "maxLength"] where object[keyword] != nil {
+            if nonNegativeInteger(object[keyword]) == nil {
+                issues.append(IOSPluginJSONSchemaIssue(path: "\(path).\(keyword)", message: "\(keyword) 必须是非负整数。"))
+            }
+        }
+        if let minItems = node.minItems, let maxItems = node.maxItems, maxItems < minItems {
+            issues.append(IOSPluginJSONSchemaIssue(path: "\(path).maxItems", message: "maxItems 不能小于 minItems。"))
+        }
+        if let minLength = node.minLength, let maxLength = node.maxLength, maxLength < minLength {
+            issues.append(IOSPluginJSONSchemaIssue(path: "\(path).maxLength", message: "maxLength 不能小于 minLength。"))
+        }
+
+        for keyword in ["minimum", "maximum"] where object[keyword] != nil {
+            if finiteNumber(object[keyword]) == nil {
+                issues.append(IOSPluginJSONSchemaIssue(path: "\(path).\(keyword)", message: "\(keyword) 必须是有限数字。"))
+            }
+        }
+        if let minimum = node.minimum, let maximum = node.maximum, maximum < minimum {
+            issues.append(IOSPluginJSONSchemaIssue(path: "\(path).maximum", message: "maximum 不能小于 minimum。"))
+        }
+
         if let types = node.types, types.contains("object") == false, object["properties"] != nil {
             issues.append(IOSPluginJSONSchemaIssue(path: "\(path).properties", message: "带 properties 的节点必须允许 object。"))
         }
@@ -331,6 +376,8 @@ private extension IOSPluginJSONSchema {
     static let allowedKeywords: Set<String> = [
         "type", "properties", "required", "items", "additionalProperties",
         "enum", "description",
+        "minItems", "maxItems", "minLength", "maxLength",
+        "minimum", "maximum", "default",
     ]
 
     func validateValue(
@@ -366,10 +413,35 @@ private extension IOSPluginJSONSchema {
             }
         }
 
-        if case .array(let items) = candidate,
-           let itemSchema = node.items {
-            for (index, item) in items.enumerated() {
-                issues += validateValue(item, against: itemSchema, at: "\(path)[\(index)]")
+        if case .string(let text) = candidate {
+            if let minLength = node.minLength, text.count < minLength {
+                issues.append(IOSPluginJSONSchemaIssue(path: path, message: "字符串长度不能小于 \(minLength)。"))
+            }
+            if let maxLength = node.maxLength, text.count > maxLength {
+                issues.append(IOSPluginJSONSchemaIssue(path: path, message: "字符串长度不能超过 \(maxLength)。"))
+            }
+        }
+
+        if case .number(let number) = candidate {
+            if let minimum = node.minimum, number < minimum {
+                issues.append(IOSPluginJSONSchemaIssue(path: path, message: "数值不能小于 \(minimum)。"))
+            }
+            if let maximum = node.maximum, number > maximum {
+                issues.append(IOSPluginJSONSchemaIssue(path: path, message: "数值不能大于 \(maximum)。"))
+            }
+        }
+
+        if case .array(let items) = candidate {
+            if let minItems = node.minItems, items.count < minItems {
+                issues.append(IOSPluginJSONSchemaIssue(path: path, message: "数组元素个数不能小于 \(minItems)。"))
+            }
+            if let maxItems = node.maxItems, items.count > maxItems {
+                issues.append(IOSPluginJSONSchemaIssue(path: path, message: "数组元素个数不能超过 \(maxItems)。"))
+            }
+            if let itemSchema = node.items {
+                for (index, item) in items.enumerated() {
+                    issues += validateValue(item, against: itemSchema, at: "\(path)[\(index)]")
+                }
             }
         }
         return issues

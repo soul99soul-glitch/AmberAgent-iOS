@@ -65,9 +65,21 @@ enum IOSPluginDevelopmentSDK {
                     "capabilities": "默认全空数组；仅需声明实际用到的键",
                 ],
                 "handlers": "每个 tools 成员声明 script / recipe / remote / command 之一。",
-                "input_contract": "支持简洁 inputs（string/number/boolean）或标准 input_schema（object 根，不可同时非空）。",
-                "output_contract": "output 为 json/object/array/string/number/boolean，可选 output_schema。脚本 return 的值由宿主包装为 {ok,result,logs}。",
-                "javascript": "scripts/*.js 是接收 input 对象的同步函数体，直接 return JSON 值。可用全局对象：tools.<name>(args)（需声明 host_tools）、storage.{get,set,delete,keys}（插件专属持久化 KV，上限 1 MiB，无需 Workspace 权限）、http.fetch(url, {method,headers,body,timeoutMs})（仅允许 HTTPS 且域名匹配 capabilities.networkDomains，响应上限 512 KiB，返回 {ok,status,headers,text,json}）、host.catalog()（只读工具元数据快照 [{name,description,parameters,required,needsApproval,source}]）。不支持 eval/Function/require/DOM。",
+                "input_contract": "支持简洁 inputs（string/number/boolean）或标准 input_schema（object 根，不可同时非空）。支持 JSON Schema 关键字：type、properties、required、items、additionalProperties、enum、description、minItems、maxItems、minLength、maxLength、minimum、maximum、default。",
+                "output_contract": "output 为 json/object/array/string/number/boolean，可选 output_schema（支持与 input_schema 相同的 JSON Schema 关键字）。脚本 return 的值由宿主包装为 {ok,result,logs}。",
+                "json_schema_keywords": [
+                    "type", "properties", "required", "items", "additionalProperties",
+                    "enum", "description", "minItems", "maxItems", "minLength",
+                    "maxLength", "minimum", "maximum", "default",
+                ],
+                "javascript": "scripts/*.js 是接收 input 对象的同步函数体，直接 return JSON 值。可用全局对象：tools.<name>(args)（需声明 host_tools）、storage.{get,set,delete,keys}（插件专属持久化 KV，上限 1 MiB，无需 Workspace 权限）、http.fetch(url, {method,headers,body,timeoutMs})（仅允许 HTTPS 且域名匹配 capabilities.networkDomains，响应上限 512 KiB，返回 {ok,status,headers,text,json}）、只读冻结 host 对象：host.catalog()（工具元数据快照）、host.plugins()（脱敏已安装插件快照）、host.executionHistory({scope:'current_task',limit:100})（当前任务脱敏执行历史 8 字段与确定性 verificationOf）、host.metrics({scope:'recent'|'current_task',sinceMs?})（调用次数/成功率/耗时聚合与 byTool）、host.events({limit:50,kind?,sinceMs?})（白名单脱敏生命周期事件：approval/plugin/mcp/cross_device/lifecycle）。不包含原始参数、工具输出正文、凭据或聊天正文；不支持 eval/Function/require/DOM。",
+                "host_observability": [
+                    "host.catalog()": "返回当前可见工具元数据深冻结数组 [{name,description,parameters,required,needsApproval,source}]。",
+                    "host.plugins()": "返回脱敏已安装插件元数据深冻结数组 [{id,name,version,enabled,tools,packageHash,errorCode}]。",
+                    "host.executionHistory(options?)": "参数 {scope?:'current_task', limit?:100(1...200)}，仅当前任务、不跨会话，返回 8 字段 [{callId,toolName,sequence,status,durationMs,errorCode,verificationStatus,verificationOf}]。",
+                    "host.metrics(options?)": "参数 {scope?:'recent'|'current_task', sinceMs?}，聚合最近最多 300 条调用元数据，返回 {scope,windowCount,totalCalls,succeeded,failed,denied,cancelled,successRate,failureRate,avgDurationMs,p95DurationMs,byTool}。",
+                    "host.events(options?)": "参数 {limit?:50(1...150), kind?:'approval'|'plugin'|'mcp'|'cross_device'|'lifecycle', sinceMs?}，返回白名单脱敏事件 [{ts,kind,target,outcome,code}]。",
+                ],
                 "local_commands": "command 需在 capabilities.localRuntimes 声明 ambershell 或 ish；timeout_ms 为 1000...180000。",
                 "files": "plugin.json、README.md、recipes/*.json、scripts/*.js/*.sh/*.py、assets/**。",
                 "limits": [
@@ -79,7 +91,7 @@ enum IOSPluginDevelopmentSDK {
                 ],
             ] as [String: Any],
             "runtimes": [
-                "javascript": ["compiled": true, "notes": "受限 JavaScriptCore；内置 storage KV、受控 http.fetch、只读 host.catalog() 与已授权 host_tools。"],
+                "javascript": ["compiled": true, "notes": "受限 JavaScriptCore；内置 storage KV、受控 http.fetch、只读 host.{catalog,plugins,executionHistory,metrics,events}() 与已授权 host_tools。"],
                 "ambershell": [
                     "compiled": true,
                     "commands": IOSAmberShellEngine.supportedCommands,

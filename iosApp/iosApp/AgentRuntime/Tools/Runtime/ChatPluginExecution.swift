@@ -302,6 +302,7 @@ final class ChatPluginExecution {
             runId: pending.runId,
             executionPolicy: pending.executionPolicy
         )
+        let startedAt = Date()
         let output: String
         if !allow {
             output = ChatToolOutputFormatter.toolFailureJSON(
@@ -326,6 +327,17 @@ final class ChatPluginExecution {
                 status: "failed"
             )
         }
+        let isReadOnlyPlugin = prepared.map {
+            $0.descriptor.effectClassRawValue == IOSToolEffectClass.pure.rawValue
+                || $0.descriptor.effectClassRawValue == IOSToolEffectClass.networkRead.rawValue
+        }
+        runtime.recordToolExecutionMetadata(
+            runId: pending.runId,
+            toolCall: pending.toolCall,
+            outputText: output,
+            durationMs: max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded())),
+            isReadOnlyOverride: isReadOnlyPlugin
+        )
         return runtime.messagesByFinishingToolCall(
             pending.toolCall,
             outputText: output,
@@ -385,9 +397,20 @@ final class ChatPluginExecution {
                         hostCallState.fail("插件运行时已释放。")
                         return nil
                     }
+                    let nestedStartedAt = Date()
+                    let nestedCallId = "\(context.toolCall.toolCallId)-nested-\(UUID().uuidString)"
                     if let reason = broker.authorize(tool: tool, argumentsJSON: argsJSON) {
                         NSLog("[IOSPluginRuntime] capability denied plugin=\(broker.pluginId) tool=\(tool): \(reason)")
                         hostCallState.fail("主机工具 \(tool) 被能力代理拒绝：\(reason)")
+                        runtime.observabilityStore.recordExecution(
+                            runId: context.runId,
+                            callId: nestedCallId,
+                            toolName: tool,
+                            argumentsJSON: argsJSON,
+                            status: .denied,
+                            durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
+                            errorCode: "capability_denied"
+                        )
                         return nil
                     }
                     hostCallState.markStarted()
@@ -398,17 +421,56 @@ final class ChatPluginExecution {
                         context: context,
                         bridge: bridge
                     ) {
-                    case .output(let text): return text
+                    case .output(let text):
+                        let inferred = IOSAgentObservabilityStore.inferOutcome(from: text)
+                        runtime.observabilityStore.recordExecution(
+                            runId: context.runId,
+                            callId: nestedCallId,
+                            toolName: tool,
+                            argumentsJSON: argsJSON,
+                            outputText: text,
+                            status: inferred.status,
+                            durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
+                            errorCode: inferred.errorCode
+                        )
+                        return text
                     case .failure(let reason):
                         hostCallState.fail("主机工具 \(tool) 失败：\(reason)")
+                        runtime.observabilityStore.recordExecution(
+                            runId: context.runId,
+                            callId: nestedCallId,
+                            toolName: tool,
+                            argumentsJSON: argsJSON,
+                            status: .failed,
+                            durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
+                            errorCode: "failed"
+                        )
                         return nil
                     case .needsApproval(let reason):
                         hostCallState.fail("主机工具 \(tool) 仍需批准：\(reason)")
+                        runtime.observabilityStore.recordExecution(
+                            runId: context.runId,
+                            callId: nestedCallId,
+                            toolName: tool,
+                            argumentsJSON: argsJSON,
+                            status: .denied,
+                            durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
+                            errorCode: "approval_required"
+                        )
                         return nil
                     case .outcomeUnknown(let reason):
                         hostCallState.fail(
                             "主机工具 \(tool) 的结果未知：\(reason)",
                             mayHaveApplied: true
+                        )
+                        runtime.observabilityStore.recordExecution(
+                            runId: context.runId,
+                            callId: nestedCallId,
+                            toolName: tool,
+                            argumentsJSON: argsJSON,
+                            status: .failed,
+                            durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
+                            errorCode: "outcome_unknown"
                         )
                         return nil
                     }
@@ -441,6 +503,9 @@ final class ChatPluginExecution {
             let scriptDeadline = Date(timeIntervalSinceNow: TimeInterval(descriptor.timeoutMs) / 1_000)
             let customTransport = pluginHTTPTransport
             let catalogJSON = Self.hostCatalogJSON(bridge: bridge, fallbackTools: context.params.tools)
+            let pluginBaseDirectory = runtime.pluginToolService.pluginStore.baseDirectory
+            let observabilityStore = runtime.observabilityStore
+            let currentRunId = context.runId
             let pluginBridge = IOSJsSandboxPluginBridge(
                 kvStore: kvStore,
                 httpFetch: { rawURL, optionsJSON in
@@ -454,6 +519,21 @@ final class ChatPluginExecution {
                     )
                 },
                 catalogJSON: catalogJSON,
+                pluginsProvider: {
+                    IOSAgentObservabilityStore.pluginsJSON(
+                        from: IOSPluginFileStore(baseDirectory: pluginBaseDirectory)
+                    )
+                },
+                executionHistoryProvider: { scope, limit in
+                    guard scope == "current_task" else { return "[]" }
+                    return observabilityStore.executionHistoryJSON(runId: currentRunId, limit: limit)
+                },
+                metricsProvider: { scope, sinceMs in
+                    observabilityStore.metricsJSON(runId: currentRunId, scope: scope, sinceMs: sinceMs)
+                },
+                eventsProvider: { limit, kind, sinceMs in
+                    observabilityStore.eventsJSON(limit: limit, kind: kind, sinceMs: sinceMs)
+                },
                 deadline: scriptDeadline
             )
             let result = await runtime.jsSandboxEngine.evaluate(
@@ -1045,6 +1125,7 @@ final class ChatPluginExecution {
             runId: pending.runId,
             executionPolicy: pending.executionPolicy
         )
+        let startedAt = Date()
         let resultText: String
         if allow, let prepared {
             do {
@@ -1065,6 +1146,14 @@ final class ChatPluginExecution {
         } else {
             resultText = "用户拒绝导入插件。"
         }
+        runtime.recordToolExecutionMetadata(
+            runId: pending.runId,
+            toolCall: pending.toolCall,
+            outputText: resultText,
+            statusOverride: allow ? nil : .denied,
+            errorCodeOverride: allow ? nil : "user_denied",
+            durationMs: max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
+        )
         return runtime.messagesByFinishingToolCall(
             pending.toolCall,
             outputText: resultText,

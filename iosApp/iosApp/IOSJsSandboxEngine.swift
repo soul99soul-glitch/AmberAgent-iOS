@@ -69,14 +69,42 @@ struct IOSJsSandboxStore: Sendable {
 }
 
 /// Plugin-only JS capabilities: persistent KV `storage`, domain-scoped `http.fetch`,
-/// and read-only `host.catalog()`.
+/// and read-only `host.{catalog,plugins,executionHistory,metrics,events}()`.
 struct IOSJsSandboxPluginBridge: Sendable {
     let kvStore: IOSPluginKVStore?
     /// `(url, optionsJSON) -> responseJSON` (or `{"__error": "..."}` on policy/network failure).
     let httpFetch: (@Sendable (String, String) async -> String)?
     /// Pre-captured immutable JSON array string for `host.catalog()`.
     let catalogJSON: String?
+    /// Read-only `host.plugins()` JSON array supplier.
+    let pluginsProvider: (@Sendable () -> String)?
+    /// Read-only `host.executionHistory({ scope, limit })` JSON array supplier.
+    let executionHistoryProvider: (@Sendable (_ scope: String, _ limit: Int) -> String)?
+    /// Read-only `host.metrics({ scope, sinceMs })` JSON object supplier.
+    let metricsProvider: (@Sendable (_ scope: String, _ sinceMs: Int64?) -> String)?
+    /// Read-only `host.events({ limit, kind, sinceMs })` JSON array supplier.
+    let eventsProvider: (@Sendable (_ limit: Int, _ kind: String?, _ sinceMs: Int64?) -> String)?
     let deadline: Date
+
+    init(
+        kvStore: IOSPluginKVStore? = nil,
+        httpFetch: (@Sendable (String, String) async -> String)? = nil,
+        catalogJSON: String? = nil,
+        pluginsProvider: (@Sendable () -> String)? = nil,
+        executionHistoryProvider: (@Sendable (_ scope: String, _ limit: Int) -> String)? = nil,
+        metricsProvider: (@Sendable (_ scope: String, _ sinceMs: Int64?) -> String)? = nil,
+        eventsProvider: (@Sendable (_ limit: Int, _ kind: String?, _ sinceMs: Int64?) -> String)? = nil,
+        deadline: Date = Date(timeIntervalSinceNow: 10)
+    ) {
+        self.kvStore = kvStore
+        self.httpFetch = httpFetch
+        self.catalogJSON = catalogJSON
+        self.pluginsProvider = pluginsProvider
+        self.executionHistoryProvider = executionHistoryProvider
+        self.metricsProvider = metricsProvider
+        self.eventsProvider = eventsProvider
+        self.deadline = deadline
+    }
 }
 
 /// P3-c: per-evaluation availability gate for the nested `tools` bridge.
@@ -919,23 +947,105 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             """)
         }
 
-        if let catalogJSON = bridge.catalogJSON {
-            context.setObject(catalogJSON as NSString, forKeyedSubscript: "__amberHostCatalogJSON" as NSString)
+        let hasHostBridge = bridge.catalogJSON != nil
+            || bridge.pluginsProvider != nil
+            || bridge.executionHistoryProvider != nil
+            || bridge.metricsProvider != nil
+            || bridge.eventsProvider != nil
+
+        if hasHostBridge {
+            context.setObject((bridge.catalogJSON ?? "[]") as NSString, forKeyedSubscript: "__amberHostCatalogJSON" as NSString)
+
+            let pluginsCall: @convention(block) () -> JSValue? = {
+                guard let currentContext = JSContext.current() else { return nil }
+                let raw = bridgeBox.pluginBridge?.pluginsProvider?() ?? "[]"
+                return JSValue(object: raw, in: currentContext)
+            }
+            let historyCall: @convention(block) (JSValue, JSValue) -> JSValue? = { scopeValue, limitValue in
+                guard let currentContext = JSContext.current() else { return nil }
+                let scope = (!scopeValue.isNull && !scopeValue.isUndefined && scopeValue.isString)
+                    ? (scopeValue.toString() ?? "current_task")
+                    : "current_task"
+                let limit = (!limitValue.isNull && !limitValue.isUndefined && limitValue.isNumber)
+                    ? Int(limitValue.toInt32())
+                    : 100
+                let raw = bridgeBox.pluginBridge?.executionHistoryProvider?(scope, limit) ?? "[]"
+                return JSValue(object: raw, in: currentContext)
+            }
+            let metricsCall: @convention(block) (JSValue, JSValue) -> JSValue? = { scopeValue, sinceValue in
+                guard let currentContext = JSContext.current() else { return nil }
+                let scope = (!scopeValue.isNull && !scopeValue.isUndefined && scopeValue.isString)
+                    ? (scopeValue.toString() ?? "recent")
+                    : "recent"
+                let sinceMs: Int64? = (!sinceValue.isNull && !sinceValue.isUndefined && sinceValue.isNumber)
+                    ? Int64(sinceValue.toDouble())
+                    : nil
+                let raw = bridgeBox.pluginBridge?.metricsProvider?(scope, sinceMs) ?? "{}"
+                return JSValue(object: raw, in: currentContext)
+            }
+            let eventsCall: @convention(block) (JSValue, JSValue, JSValue) -> JSValue? = { limitValue, kindValue, sinceValue in
+                guard let currentContext = JSContext.current() else { return nil }
+                let limit = (!limitValue.isNull && !limitValue.isUndefined && limitValue.isNumber)
+                    ? Int(limitValue.toInt32())
+                    : 50
+                let kind: String? = (!kindValue.isNull && !kindValue.isUndefined && kindValue.isString)
+                    ? kindValue.toString()
+                    : nil
+                let sinceMs: Int64? = (!sinceValue.isNull && !sinceValue.isUndefined && sinceValue.isNumber)
+                    ? Int64(sinceValue.toDouble())
+                    : nil
+                let raw = bridgeBox.pluginBridge?.eventsProvider?(limit, kind, sinceMs) ?? "[]"
+                return JSValue(object: raw, in: currentContext)
+            }
+
+            context.setObject(pluginsCall, forKeyedSubscript: "__amberHostPlugins" as NSString)
+            context.setObject(historyCall, forKeyedSubscript: "__amberHostExecutionHistory" as NSString)
+            context.setObject(metricsCall, forKeyedSubscript: "__amberHostMetrics" as NSString)
+            context.setObject(eventsCall, forKeyedSubscript: "__amberHostEvents" as NSString)
+
             context.evaluateScript("""
             (function () {
-              const raw = globalThis.__amberHostCatalogJSON;
+              const rawCatalog = globalThis.__amberHostCatalogJSON;
+              const nativePlugins = globalThis.__amberHostPlugins;
+              const nativeHistory = globalThis.__amberHostExecutionHistory;
+              const nativeMetrics = globalThis.__amberHostMetrics;
+              const nativeEvents = globalThis.__amberHostEvents;
               const parse = JSON.parse;
+              const freeze = Object.freeze;
+              const keys = Object.keys;
+              const isFiniteNum = Number.isFinite;
+              const trunc = Math.trunc;
               const deepFreeze = (value) => {
                 if (value !== null && typeof value === 'object') {
-                  Object.keys(value).forEach((k) => deepFreeze(value[k]));
-                  Object.freeze(value);
+                  keys(value).forEach((k) => deepFreeze(value[k]));
+                  freeze(value);
                 }
                 return value;
               };
-              const snapshot = deepFreeze(parse(raw));
+              const catalogSnapshot = deepFreeze(parse(rawCatalog));
               Object.defineProperty(globalThis, 'host', {
-                value: Object.freeze({
-                  catalog: function () { return snapshot; }
+                value: freeze({
+                  catalog: function () { return catalogSnapshot; },
+                  plugins: function () { return deepFreeze(parse(nativePlugins())); },
+                  executionHistory: function (options) {
+                    const opts = (options && typeof options === 'object') ? options : {};
+                    const scope = (typeof opts.scope === 'string' && opts.scope) ? opts.scope : 'current_task';
+                    const limit = (typeof opts.limit === 'number' && isFiniteNum(opts.limit)) ? trunc(opts.limit) : 100;
+                    return deepFreeze(parse(nativeHistory(scope, limit)));
+                  },
+                  metrics: function (options) {
+                    const opts = (options && typeof options === 'object') ? options : {};
+                    const scope = (typeof opts.scope === 'string' && opts.scope) ? opts.scope : 'recent';
+                    const sinceMs = (typeof opts.sinceMs === 'number' && isFiniteNum(opts.sinceMs)) ? trunc(opts.sinceMs) : null;
+                    return deepFreeze(parse(nativeMetrics(scope, sinceMs)));
+                  },
+                  events: function (options) {
+                    const opts = (options && typeof options === 'object') ? options : {};
+                    const limit = (typeof opts.limit === 'number' && isFiniteNum(opts.limit)) ? trunc(opts.limit) : 50;
+                    const kind = (typeof opts.kind === 'string' && opts.kind) ? opts.kind : null;
+                    const sinceMs = (typeof opts.sinceMs === 'number' && isFiniteNum(opts.sinceMs)) ? trunc(opts.sinceMs) : null;
+                    return deepFreeze(parse(nativeEvents(limit, kind, sinceMs)));
+                  }
                 }),
                 writable: false,
                 configurable: false,
@@ -943,6 +1053,10 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
               });
             })();
             delete globalThis.__amberHostCatalogJSON;
+            delete globalThis.__amberHostPlugins;
+            delete globalThis.__amberHostExecutionHistory;
+            delete globalThis.__amberHostMetrics;
+            delete globalThis.__amberHostEvents;
             """)
         }
     }
