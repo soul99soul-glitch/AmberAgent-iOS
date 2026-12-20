@@ -507,6 +507,8 @@ struct ChatToolStepModel: Identifiable {
         "recipe_disable": "停用 Recipe",
         "recipe_delete": "删除 Recipe",
         "plugins_list": "列出插件",
+        "plugin_read": "读取插件源码",
+        "plugin_trigger_control": "管理插件触发器",
         "plugin_sdk": "查看工具开发说明",
         "plugin_test": "试运行插件",
         "plugin_validate": "校验插件",

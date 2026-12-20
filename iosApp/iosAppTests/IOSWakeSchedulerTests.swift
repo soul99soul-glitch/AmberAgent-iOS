@@ -653,12 +653,15 @@ final class IOSWakeSchedulerTests: XCTestCase {
 }
 
 @MainActor
-private final class WakeNotificationCenter: IOSLocalNotificationCenter {
+final class WakeNotificationCenter: IOSLocalNotificationCenter {
     var requests: [String: IOSLocalNotificationRequest] = [:]
     var addCount = 0
-    func authorization() async -> IOSLocalNotificationAuthorization { .allowed }
+    var permission: IOSLocalNotificationAuthorization = .allowed
+    var addError: Error?
+    func authorization() async -> IOSLocalNotificationAuthorization { permission }
     func requestAuthorization() async throws -> Bool { true }
     func add(_ request: IOSLocalNotificationRequest) async throws {
+        if let addError { throw addError }
         requests[request.identifier] = request
         addCount += 1
     }

@@ -75,6 +75,8 @@ struct IOSJsSandboxPluginBridge: Sendable {
     /// `(url, optionsJSON) -> responseJSON` (or `{"__error": "..."}` on policy/network failure).
     let httpFetch: (@Sendable (String, String) async -> String)?
     /// Pre-captured immutable JSON array string for `host.catalog()`.
+    var eventContextJSON: String?
+    var history: IOSPluginHistory?
     let catalogJSON: String?
     /// Read-only `host.plugins()` JSON array supplier.
     let pluginsProvider: (@Sendable () -> String)?
@@ -953,13 +955,35 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             """)
         }
 
-        let hasHostBridge = bridge.catalogJSON != nil
+        if bridge.history != nil {
+            let query: @convention(block) (JSValue, JSValue) -> JSValue? = { operation, args in
+                guard let current = JSContext.current(), bridgeBox.gate?.isOpen == true,
+                      let plugin = bridgeBox.pluginBridge, let history = plugin.history else { return nil }
+                let name = operation.toString() ?? ""
+                let input = args.toString() ?? "{}"
+                let semaphore = DispatchSemaphore(value: 0)
+                let result = IOSJsNestedToolResultBox()
+                let request = Task { @MainActor in
+                    result.store(await history.call(name, arguments: input))
+                    semaphore.signal()
+                }
+                let deadline = DispatchTime.now() + max(0, plugin.deadline.timeIntervalSinceNow)
+                guard let value = result.waitForValue(semaphore: semaphore, timeout: deadline) else {
+                    request.cancel()
+                    return nil
+                }
+                return JSValue(object: value, in: current)
+            }
+            context.setObject(query, forKeyedSubscript: "__amberPluginHistory" as NSString)
+        }
+        let hasHostBridge = bridge.history != nil || bridge.catalogJSON != nil || bridge.eventContextJSON != nil
             || bridge.pluginsProvider != nil
             || bridge.executionHistoryProvider != nil
             || bridge.metricsProvider != nil
             || bridge.eventsProvider != nil
 
         if hasHostBridge {
+            context.setObject((bridge.eventContextJSON ?? "null") as NSString, forKeyedSubscript: "__amberEventJSON" as NSString)
             context.setObject((bridge.catalogJSON ?? "[]") as NSString, forKeyedSubscript: "__amberHostCatalogJSON" as NSString)
 
             let pluginsCall: @convention(block) () -> JSValue? = {
@@ -1029,9 +1053,19 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
                 return value;
               };
               const catalogSnapshot = deepFreeze(parse(rawCatalog));
+              const event = deepFreeze(parse(globalThis.__amberEventJSON));
+              delete globalThis.__amberEventJSON;
+              const historyCall = globalThis.__amberPluginHistory;
+              delete globalThis.__amberPluginHistory;
+              const stringify = JSON.stringify;
+              const read = name => options => deepFreeze(parse(historyCall(name, stringify(options ?? {}))));
               let pluginSnapshot;
               Object.defineProperty(globalThis, 'host', {
                 value: freeze({
+                  ...(historyCall ? {history: freeze({
+                    list_days: read('list_days'), read_range: read('read_range'), delta: read('delta'), search: read('search')
+                  })} : {}),
+                  eventContext: function () { return event; },
                   catalog: function () { return catalogSnapshot; },
                   plugins: function () { return pluginSnapshot ??= deepFreeze(parse(nativePlugins())); },
                   executionHistory: function (options) {

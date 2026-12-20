@@ -658,6 +658,9 @@ final class IOSContextCompactionCoordinator {
             compacts.append(compact)
         }
         try store.save(compacts, conversationId: conversationKey)
+        if self === IOSContextCompactionCoordinator.shared {
+            IOSWakeScheduler.shared.pluginArchived(conversationId: conversationKey, messageCount: sourceMessageIds.count)
+        }
         NSLog("[ContextCompact] \(reason) compacted \(sourceMessageIds.count) messages into \(compact.id)")
         return compact
     }

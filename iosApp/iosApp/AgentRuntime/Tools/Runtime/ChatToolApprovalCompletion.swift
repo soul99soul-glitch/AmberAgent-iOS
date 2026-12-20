@@ -319,6 +319,9 @@ extension ChatToolRuntime {
         let rawSSHArguments = dynamicToolLifecycle.sshArguments.take(
             runId: pending.runId, toolCallId: pending.toolCall.toolCallId
         )
+        let eventTestHash = dynamicToolLifecycle.takeEventTestHash(
+            runId: pending.runId, toolCallId: pending.toolCall.toolCallId
+        )
         let audit: (capabilityId: String, actionName: String)
         if IOSEditableTool.names.contains(pending.toolCall.toolName) {
             audit = (IOSEditableTool.capability(pending.toolCall.toolName), "Amber 设置或输入框操作")
@@ -377,6 +380,10 @@ extension ChatToolRuntime {
                 } else {
                     resultText = IOSWorkspaceStore.json(["ok": false, "error": "审批已过期，请重新发起。"])
                 }
+            } else if pending.toolCall.toolName == "plugin_test" {
+                resultText = await pluginToolService.execute(
+                    toolName: pending.toolCall.toolName, arguments: pending.toolCall.input, approvedEventHash: eventTestHash
+                )
             } else if pending.toolCall.toolName == "skill_import" {
                 if let preparedSkillImport {
                     do {

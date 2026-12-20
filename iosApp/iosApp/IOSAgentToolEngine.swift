@@ -112,6 +112,8 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         /// surface `pendingApproval`. When false, an approval request is
         /// treated as a denial (engine does not block).
         public let honorApprovalPause: Bool
+        /// Silent workers have no user-facing summary and must not exceed their provider turn budget.
+        var summarizeLoopGuardStop = true
         public let fastFirstReasoning: Bool
         public let routerReasoningName: String?
         public let workerReasoningName: String?
@@ -1039,13 +1041,13 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         onAssistantMessageSnapshot: (@Sendable (UIMessage) -> Void)?,
         onMessagesUpdated: (@Sendable ([UIMessage]) -> Void)?
     ) async -> IOSAgentToolEngineResult {
-        guard !Task.isCancelled else {
+        guard configuration.summarizeLoopGuardStop, !Task.isCancelled else {
             return IOSAgentToolEngineResult(
                 messages: messages,
                 stepsExecuted: stepsExecuted,
                 pendingApproval: nil,
                 hitStepLimit: false,
-                wasCancelled: true,
+                wasCancelled: Task.isCancelled,
                 guardStopped: true
             )
         }

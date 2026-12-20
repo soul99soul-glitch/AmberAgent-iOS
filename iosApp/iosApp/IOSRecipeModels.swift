@@ -744,23 +744,29 @@ struct IOSPluginCapabilities: Codable, Equatable, Sendable {
     let webMountActions: [String]
     /// Whole local runtime grants; path/domain scopes do not sandbox commands.
     let localRuntimes: [IOSPluginCommandRuntime]
+    let historyRead: Bool
+    let historyExcludedConversationIds: [String]
 
     init(
         workspaceReadPrefixes: [String] = [],
         workspaceWritePrefixes: [String] = [],
         networkDomains: [String] = [],
         webMountActions: [String] = [],
-        localRuntimes: [IOSPluginCommandRuntime] = []
+        localRuntimes: [IOSPluginCommandRuntime] = [],
+        historyRead: Bool = false,
+        historyExcludedConversationIds: [String] = []
     ) {
         self.workspaceReadPrefixes = workspaceReadPrefixes
         self.workspaceWritePrefixes = workspaceWritePrefixes
         self.networkDomains = networkDomains
         self.webMountActions = webMountActions
         self.localRuntimes = localRuntimes
+        self.historyRead = historyRead
+        self.historyExcludedConversationIds = historyExcludedConversationIds
     }
 
     private enum CodingKeys: String, CodingKey {
-        case workspaceReadPrefixes, workspaceWritePrefixes, networkDomains, webMountActions, localRuntimes
+        case workspaceReadPrefixes, workspaceWritePrefixes, networkDomains, webMountActions, localRuntimes, historyRead, historyExcludedConversationIds
     }
 
     init(from decoder: Decoder) throws {
@@ -770,7 +776,9 @@ struct IOSPluginCapabilities: Codable, Equatable, Sendable {
             workspaceWritePrefixes: try container.decodeIfPresent([String].self, forKey: .workspaceWritePrefixes) ?? [],
             networkDomains: try container.decodeIfPresent([String].self, forKey: .networkDomains) ?? [],
             webMountActions: try container.decodeIfPresent([String].self, forKey: .webMountActions) ?? [],
-            localRuntimes: try container.decodeIfPresent([IOSPluginCommandRuntime].self, forKey: .localRuntimes) ?? []
+            localRuntimes: try container.decodeIfPresent([IOSPluginCommandRuntime].self, forKey: .localRuntimes) ?? [],
+            historyRead: try container.decodeIfPresent(Bool.self, forKey: .historyRead) ?? false,
+            historyExcludedConversationIds: try container.decodeIfPresent([String].self, forKey: .historyExcludedConversationIds) ?? []
         )
     }
 
@@ -781,6 +789,10 @@ struct IOSPluginCapabilities: Codable, Equatable, Sendable {
         try container.encode(networkDomains, forKey: .networkDomains)
         try container.encode(webMountActions, forKey: .webMountActions)
         // Old packages keep their canonical bytes and signature hashes.
+        if historyRead { try container.encode(true, forKey: .historyRead) }
+        if !historyExcludedConversationIds.isEmpty {
+            try container.encode(historyExcludedConversationIds, forKey: .historyExcludedConversationIds)
+        }
         if !localRuntimes.isEmpty { try container.encode(localRuntimes, forKey: .localRuntimes) }
     }
 }
@@ -794,6 +806,8 @@ struct IOSPluginManifest: Codable, Equatable, Sendable {
     let version: String
     let description: String
     let tools: [IOSPluginToolManifest]
+    let triggers: [IOSPluginEvent]?
+    let hooks: [IOSPluginEvent]?
     let capabilities: IOSPluginCapabilities
     let backgroundAllowed: Bool
 
@@ -803,7 +817,9 @@ struct IOSPluginManifest: Codable, Equatable, Sendable {
         name: String,
         version: String = "1.0.0",
         description: String = "",
-        tools: [IOSPluginToolManifest],
+        tools: [IOSPluginToolManifest] = [],
+        triggers: [IOSPluginEvent]? = nil,
+        hooks: [IOSPluginEvent]? = nil,
         capabilities: IOSPluginCapabilities = .init(),
         backgroundAllowed: Bool = false
     ) {
@@ -813,12 +829,14 @@ struct IOSPluginManifest: Codable, Equatable, Sendable {
         self.version = version
         self.description = description
         self.tools = tools
+        self.triggers = triggers
+        self.hooks = hooks
         self.capabilities = capabilities
         self.backgroundAllowed = backgroundAllowed
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schema, id, name, version, description, tools, capabilities, backgroundAllowed
+        case schema, id, name, version, description, tools, triggers, hooks, capabilities, backgroundAllowed
     }
 
     init(from decoder: Decoder) throws {
@@ -829,7 +847,9 @@ struct IOSPluginManifest: Codable, Equatable, Sendable {
             name: try container.decode(String.self, forKey: .name),
             version: try container.decodeIfPresent(String.self, forKey: .version) ?? "1.0.0",
             description: try container.decodeIfPresent(String.self, forKey: .description) ?? "",
-            tools: try container.decode([IOSPluginToolManifest].self, forKey: .tools),
+            tools: try container.decodeIfPresent([IOSPluginToolManifest].self, forKey: .tools) ?? [],
+            triggers: try container.decodeIfPresent([IOSPluginEvent].self, forKey: .triggers),
+            hooks: try container.decodeIfPresent([IOSPluginEvent].self, forKey: .hooks),
             capabilities: try container.decodeIfPresent(IOSPluginCapabilities.self, forKey: .capabilities) ?? .init(),
             backgroundAllowed: try container.decodeIfPresent(Bool.self, forKey: .backgroundAllowed) ?? false
         )
@@ -909,9 +929,7 @@ enum IOSPluginValidator {
         if manifest.version.isEmpty || manifest.version.contains(where: { $0.isWhitespace }) {
             issues.append("插件版本不能为空且不能包含空白。")
         }
-        if manifest.tools.isEmpty {
-            issues.append("插件至少需要注册一个工具。")
-        }
+        issues += manifest.eventIssues(scripts: scripts)
 
         var seenNames: Set<String> = []
         var resolved: [IOSPluginResolvedTool] = []
@@ -1091,7 +1109,7 @@ enum IOSPluginValidator {
 
         validateCapabilities(manifest.capabilities, issues: &issues)
         let envelope = issues.isEmpty
-            ? IOSToolEffectClass.conservativeUpperBound(of: resolved.map(\.effectClass))
+            ? IOSToolEffectClass.conservativeUpperBound(of: resolved.map(\.effectClass) + (manifest.events.isEmpty ? [] : [.sideEffect]))
             : nil
         return IOSPluginValidationResult(
             issues: issues,

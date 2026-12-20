@@ -172,7 +172,7 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
 
     func testPluginManagementToolsAreDeclared() {
         for name in IOSPluginToolCatalog.toolNames {
-            XCTAssertNotNil(ToolKt.iosToolDeclaration(name: name), "missing declaration for \(name)")
+            XCTAssertNotNil(IOSPluginToolCatalog.declarations.first { $0.name == name }, "missing declaration for \(name)")
         }
         XCTAssertFalse(ToolKt.iosToolDeclaration(name: "plugin_import")?.allowsAutoApproval ?? true)
         XCTAssertFalse(ToolKt.iosToolDeclaration(name: "plugin_delete")?.allowsAutoApproval ?? true)

@@ -314,6 +314,15 @@ extension ChatViewModel {
         let terminal = try? await runStore.snapshot(runId: runId)
         let resolvedStatus = terminalStatusOverride ?? terminal?.status
         if let terminal, terminal.status.isTerminal, terminal.finishedAt != nil {
+            let state = runRegistry.run(for: conversationId)?.state
+            if state?.isOrchestratedChild != true, state?.waitingForChildRunId != runId {
+                wakeScheduler.pluginTurnEnded(
+                    conversationId: conversationId.toHexDashString(), runId: runId,
+                    hadError: terminal.status != .completed,
+                    scheduled: wakeScheduler.task(forRunID: runId) != nil
+                        || ChatRuntimeContextBuilder.isScheduledWakeConversation(displayBaseline)
+                )
+            }
             await wakeScheduler.recordRunTerminal(
                 runID: runId, status: terminal.status.wireName,
                 result: IOSWakeTaskOutput.text(in: finalMessages, baseline: displayBaseline),

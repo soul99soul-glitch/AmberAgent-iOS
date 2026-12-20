@@ -1122,7 +1122,7 @@ final class IOSChatBackgroundGenerationCoordinator {
     ) -> IosToolExposureBridge {
         let bridge: IosToolExposureBridge
         if !fullToolNames.isEmpty {
-            var rebuilt = ToolKt.iosToolDeclarations(names: fullToolNames)
+            var rebuilt = IOSPluginToolCatalog.backgroundDeclarations(names: fullToolNames)
             // Restore declarations outside KMP iosToolDeclarations without widening the frozen catalog.
             let extra = IOSWakeToolCatalog.declarations
                 + IOSShortcutAuthoringToolCatalog.declarations

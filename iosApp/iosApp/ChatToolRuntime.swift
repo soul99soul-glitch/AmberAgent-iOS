@@ -372,6 +372,7 @@ final class ChatToolRuntime {
             refreshRegistry: {
                 await resolvedRecipeRegistry.refresh()
             },
+            historyStore: conversationStoreProvider,
             onPluginEvent: { [observabilityStore] pluginId, outcome, code in
                 observabilityStore.recordEvent(
                     kind: .plugin,

@@ -351,7 +351,7 @@ extension IOSChatBackgroundGenerationCoordinator {
         additionalDeclarations: [Tool]
     ) -> [Tool] {
         guard !names.isEmpty else { return legacyTools }
-        let declarations = ToolKt.iosToolDeclarations(names: names)
+        let declarations = IOSPluginToolCatalog.backgroundDeclarations(names: names)
             + IOSWakeToolCatalog.declarations.filter { names.contains($0.name) }
             + IOSShortcutAuthoringToolCatalog.declarations.filter { names.contains($0.name) }
             + IOSShortcutRunnerToolCatalog.declarations.filter { names.contains($0.name) }
