@@ -302,7 +302,6 @@ final class ChatPluginExecution {
             runId: pending.runId,
             executionPolicy: pending.executionPolicy
         )
-        let startedAt = Date()
         let output: String
         if !allow {
             output = ChatToolOutputFormatter.toolFailureJSON(
@@ -327,17 +326,6 @@ final class ChatPluginExecution {
                 status: "failed"
             )
         }
-        let isReadOnlyPlugin = prepared.map {
-            $0.descriptor.effectClassRawValue == IOSToolEffectClass.pure.rawValue
-                || $0.descriptor.effectClassRawValue == IOSToolEffectClass.networkRead.rawValue
-        }
-        runtime.recordToolExecutionMetadata(
-            runId: pending.runId,
-            toolCall: pending.toolCall,
-            outputText: output,
-            durationMs: max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded())),
-            isReadOnlyOverride: isReadOnlyPlugin
-        )
         return runtime.messagesByFinishingToolCall(
             pending.toolCall,
             outputText: output,
@@ -398,19 +386,21 @@ final class ChatPluginExecution {
                         return nil
                     }
                     let nestedStartedAt = Date()
-                    let nestedCallId = "\(context.toolCall.toolCallId)-nested-\(UUID().uuidString)"
-                    if let reason = broker.authorize(tool: tool, argumentsJSON: argsJSON) {
-                        NSLog("[IOSPluginRuntime] capability denied plugin=\(broker.pluginId) tool=\(tool): \(reason)")
-                        hostCallState.fail("主机工具 \(tool) 被能力代理拒绝：\(reason)")
+                    var status: IOSObservabilityExecutionStatus?
+                    var code: String?
+                    var output: String?
+                    defer {
                         runtime.observabilityStore.recordExecution(
-                            runId: context.runId,
-                            callId: nestedCallId,
-                            toolName: tool,
-                            argumentsJSON: argsJSON,
-                            status: .denied,
-                            durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
-                            errorCode: "capability_denied"
+                            runId: context.runId, callId: "nested-\(UUID().uuidString)",
+                            toolName: tool, argumentsJSON: argsJSON, outputText: output,
+                            status: status, durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
+                            errorCode: code
                         )
+                    }
+                    if let reason = broker.authorize(tool: tool, argumentsJSON: argsJSON) {
+                        hostCallState.fail("主机工具 \(tool) 被能力代理拒绝：\(reason)")
+                        status = .denied
+                        code = "capability_denied"
                         return nil
                     }
                     hostCallState.markStarted()
@@ -422,58 +412,21 @@ final class ChatPluginExecution {
                         bridge: bridge
                     ) {
                     case .output(let text):
-                        let inferred = IOSAgentObservabilityStore.inferOutcome(from: text)
-                        runtime.observabilityStore.recordExecution(
-                            runId: context.runId,
-                            callId: nestedCallId,
-                            toolName: tool,
-                            argumentsJSON: argsJSON,
-                            outputText: text,
-                            status: inferred.status,
-                            durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
-                            errorCode: inferred.errorCode
-                        )
-                        return text
+                        output = text
                     case .failure(let reason):
                         hostCallState.fail("主机工具 \(tool) 失败：\(reason)")
-                        runtime.observabilityStore.recordExecution(
-                            runId: context.runId,
-                            callId: nestedCallId,
-                            toolName: tool,
-                            argumentsJSON: argsJSON,
-                            status: .failed,
-                            durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
-                            errorCode: "failed"
-                        )
-                        return nil
+                        status = .failed
+                        code = "failed"
                     case .needsApproval(let reason):
                         hostCallState.fail("主机工具 \(tool) 仍需批准：\(reason)")
-                        runtime.observabilityStore.recordExecution(
-                            runId: context.runId,
-                            callId: nestedCallId,
-                            toolName: tool,
-                            argumentsJSON: argsJSON,
-                            status: .denied,
-                            durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
-                            errorCode: "approval_required"
-                        )
-                        return nil
+                        status = .denied
+                        code = "approval_required"
                     case .outcomeUnknown(let reason):
-                        hostCallState.fail(
-                            "主机工具 \(tool) 的结果未知：\(reason)",
-                            mayHaveApplied: true
-                        )
-                        runtime.observabilityStore.recordExecution(
-                            runId: context.runId,
-                            callId: nestedCallId,
-                            toolName: tool,
-                            argumentsJSON: argsJSON,
-                            status: .failed,
-                            durationMs: max(0, Int((Date().timeIntervalSince(nestedStartedAt) * 1_000).rounded())),
-                            errorCode: "outcome_unknown"
-                        )
-                        return nil
+                        hostCallState.fail("主机工具 \(tool) 的结果未知：\(reason)", mayHaveApplied: true)
+                        status = .failed
+                        code = "outcome_unknown"
                     }
+                    return output
                 },
                 toolDescriptions: toolDescriptions
             )
@@ -1125,7 +1078,6 @@ final class ChatPluginExecution {
             runId: pending.runId,
             executionPolicy: pending.executionPolicy
         )
-        let startedAt = Date()
         let resultText: String
         if allow, let prepared {
             do {
@@ -1146,14 +1098,6 @@ final class ChatPluginExecution {
         } else {
             resultText = "用户拒绝导入插件。"
         }
-        runtime.recordToolExecutionMetadata(
-            runId: pending.runId,
-            toolCall: pending.toolCall,
-            outputText: resultText,
-            statusOverride: allow ? nil : .denied,
-            errorCodeOverride: allow ? nil : "user_denied",
-            durationMs: max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
-        )
         return runtime.messagesByFinishingToolCall(
             pending.toolCall,
             outputText: resultText,

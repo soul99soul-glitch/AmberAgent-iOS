@@ -72,7 +72,7 @@ extension ChatToolRuntime {
             }
         }
         let phoneExecutor = IOSPhoneControlToolExecutor(runID: runId,
-            highRiskAutoApprove: executionPolicy?.highRiskAutoApproveEnabled)
+            highRiskAutoApprove: executionPolicy?.highRiskAutoApproveEnabled, observabilityStore: observabilityStore)
         for name in IOSPhoneControlToolCatalog.toolNames where availableToolNames.contains(name) {
             if name == "phone_add_app" {
                 executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] toolName, arguments, isUserInitiated in
@@ -770,8 +770,19 @@ extension ChatToolRuntime {
             }
         }
 
-        return executors.mapValues { executor in
-            IOSObservabilityToolExecutor(
+        return observedExecutors(executors, runId: runId)
+    }
+
+    private func observedExecutors(
+        _ executors: [String: any IOSToolExecutor], runId: String
+    ) -> [String: any IOSToolExecutor] {
+        executors.mapValues { executor in
+            // Foreground dispatch already records at ChatToolRuntime.execute. The engine
+            // also needs the concrete phone executor for ownership and voice navigation.
+            if executor is IOSForegroundKernelToolExecutor || executor is IOSPhoneControlToolExecutor {
+                return executor
+            }
+            return IOSObservabilityToolExecutor(
                 inner: executor,
                 observabilityStore: observabilityStore,
                 runId: runId
@@ -953,7 +964,8 @@ extension ChatToolRuntime {
                 } else {
                     executors[name] = IOSPhoneControlToolExecutor(
                         runID: runId, controller: resolvedController, approvalBox: approvalPromptBox,
-                        highRiskAutoApprove: executionPolicy?.highRiskAutoApproveEnabled
+                        highRiskAutoApprove: executionPolicy?.highRiskAutoApproveEnabled,
+                        observabilityStore: observabilityStore
                     )
                 }
                 continue
@@ -979,7 +991,7 @@ extension ChatToolRuntime {
                 phoneControl: phoneControl
             )
         }
-        return executors
+        return observedExecutors(executors, runId: runId)
     }
 
     private func voiceCallToolExecutor(conversationId: KotlinUuid?, epoch: Int?) -> any IOSToolExecutor {
@@ -1201,7 +1213,8 @@ private final class IOSForegroundPhoneAddAppExecutor: IOSToolExecutor, @unchecke
         let autoApprove = isUserInitiated
             || (executionPolicy?.highRiskAutoApproveEnabled ?? runtime.effectiveHighRiskAutoApproveEnabled)
         if autoApprove {
-            return await executor.execute(tool: tool, isUserInitiated: isUserInitiated)
+            // This adapter owns the outer tool call and its observation.
+            return await executor.execute(name: tool.toolName, arguments: tool.input, isUserInitiated: isUserInitiated)
         }
         switch await executor.prepareAddAppApproval(arguments: tool.input) {
         case .immediate(let outcome):
@@ -1242,7 +1255,8 @@ private final class IOSObservabilityToolExecutor: IOSToolExecutor {
     ) async -> IOSAgentToolOutcome {
         let startedAt = Date()
         let outcome = await inner.execute(name: name, arguments: arguments, isUserInitiated: isUserInitiated)
-        record(callId: "bg-\(name)-\(UUID().uuidString)", name: name, arguments: arguments, outcome: outcome, startedAt: startedAt)
+        observabilityStore.recordOutcome(runId: runId, callId: UUID().uuidString, name: name,
+                                         arguments: arguments, outcome: outcome, startedAt: startedAt)
         return outcome
     }
 
@@ -1252,55 +1266,56 @@ private final class IOSObservabilityToolExecutor: IOSToolExecutor {
     ) async -> IOSAgentToolOutcome {
         let startedAt = Date()
         let outcome = await inner.execute(tool: tool, isUserInitiated: isUserInitiated)
-        record(callId: tool.toolCallId, name: tool.toolName, arguments: tool.input, outcome: outcome, startedAt: startedAt)
+        observabilityStore.recordOutcome(runId: runId, callId: tool.toolCallId, name: tool.toolName,
+                                         arguments: tool.input, outcome: outcome, startedAt: startedAt)
         return outcome
     }
+}
 
-    private func record(
+extension IOSAgentObservabilityStore {
+    func recordOutcome(
+        runId: String,
         callId: String,
         name: String,
         arguments: String,
         outcome: IOSAgentToolOutcome,
-        startedAt: Date
+        startedAt: Date,
+        phoneReadback: (bundle: String, priorObservation: String)? = nil
     ) {
-        let durationMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
+        var status: IOSObservabilityExecutionStatus?
+        var code: String?
+        var output: String?
         switch outcome {
         case .filled(let text):
-            let inferred = IOSAgentObservabilityStore.inferOutcome(from: text)
-            observabilityStore.recordExecution(
-                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
-                outputText: text, status: inferred.status, durationMs: durationMs, errorCode: inferred.errorCode
-            )
-        case .filledParts(let parts), .replanRequired(let parts):
-            let text = parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined()
-            let inferred = IOSAgentObservabilityStore.inferOutcome(from: text.isEmpty ? nil : text)
-            observabilityStore.recordExecution(
-                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
-                outputText: text.isEmpty ? nil : text, status: inferred.status, durationMs: durationMs, errorCode: inferred.errorCode
-            )
+            output = text
+        case .filledParts(let parts):
+            // Additional parts can contain a UI tree or image. Only the receipt
+            // in the first part is structured metadata.
+            output = (parts.first as? UIMessagePart.Text)?.text
+        case .replanRequired:
+            status = .cancelled
+            code = "replan_required"
         case .denied:
-            observabilityStore.recordExecution(
-                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
-                status: .denied, durationMs: durationMs, errorCode: "denied"
-            )
+            status = .denied
+            code = "denied"
         case .failed:
-            observabilityStore.recordExecution(
-                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
-                status: .failed, durationMs: durationMs, errorCode: "failed"
-            )
-        case .outcomeUnknown(let parts):
-            let text = parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined()
-            observabilityStore.recordExecution(
-                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
-                outputText: text.isEmpty ? nil : text, status: .failed, durationMs: durationMs, errorCode: "outcome_unknown"
-            )
+            status = Task.isCancelled ? .cancelled : .failed
+            code = status?.rawValue
+        case .outcomeUnknown:
+            status = .failed
+            code = "outcome_unknown"
         case .durabilityFailure:
-            observabilityStore.recordExecution(
-                runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
-                status: .failed, durationMs: durationMs, errorCode: "durability_failure"
-            )
+            status = .failed
+            code = "durability_failure"
         case .needsApproval:
-            observabilityStore.recordEvent(kind: .lifecycle, target: name, outcome: "paused", code: "approval_required")
+            recordEvent(kind: .lifecycle, target: name, outcome: "paused", code: "approval_required")
+            return
         }
+        recordExecution(
+            runId: runId, callId: callId, toolName: name, argumentsJSON: arguments,
+            outputText: output, status: status,
+            durationMs: max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded())),
+            errorCode: code, phoneReadback: phoneReadback
+        )
     }
 }

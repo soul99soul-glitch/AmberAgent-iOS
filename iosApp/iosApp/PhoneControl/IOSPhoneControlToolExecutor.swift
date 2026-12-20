@@ -23,6 +23,7 @@ enum IOSPhoneControlReturnPreference {
 final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     private let approvalBox: ChatToolRuntime.IOSForegroundApprovalPromptBox?
     private let approvalID: String?
+    private let observabilityStore: IOSAgentObservabilityStore
     private let highRiskAutoApprove: Bool
     private let voiceRuntime: VoiceCallRuntimeRegistry
 
@@ -98,6 +99,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
          approvalBox: ChatToolRuntime.IOSForegroundApprovalPromptBox? = nil,
          approvalID: String? = nil,
          highRiskAutoApprove: Bool? = nil,
+         observabilityStore: IOSAgentObservabilityStore = .shared,
          voiceRuntime: VoiceCallRuntimeRegistry = .shared,
          jev: IOSJevPhoneControlService = .shared,
          clipboard: ClipboardAccess = .system,
@@ -105,6 +107,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
          ensureClaimedOnFirstUse: (@MainActor () -> Bool)? = nil) {
         self.approvalBox = approvalBox
         self.approvalID = approvalID
+        self.observabilityStore = observabilityStore
         self.highRiskAutoApprove = highRiskAutoApprove ?? IOSExecutionPolicyContext.snapshot?.highRiskAutoApproveEnabled
             ?? IOSLocalToolExecutor.isHighRiskAutoApproveEnabled
         self.voiceRuntime = voiceRuntime
@@ -160,6 +163,26 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     }
 
     func execute(tool: UIMessagePart.Tool, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
+        let startedAt = Date()
+        let runner = tool.toolName == "phone_observe" ? try? controller.runner(runID: runID) : nil
+        let prior = await runner?.latestObservation
+        let result = await dispatch(tool: tool, isUserInitiated: isUserInitiated)
+        var readback: (bundle: String, priorObservation: String)?
+        if let prior, let current = await runner?.latestObservation, current.bundleID == prior.bundleID {
+            if case .failed = result {
+                readback = (prior.bundleID, prior.observationID)
+            } else if current.observationID != prior.observationID {
+                readback = (prior.bundleID, prior.observationID)
+            }
+        }
+        observabilityStore.recordOutcome(
+            runId: runID, callId: tool.toolCallId, name: tool.toolName, arguments: tool.input,
+            outcome: result, startedAt: startedAt, phoneReadback: readback
+        )
+        return result
+    }
+
+    private func dispatch(tool: UIMessagePart.Tool, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
         if tool.toolName == "phone_act", approvalID == nil,
            let request = try? Self.request(name: tool.toolName, arguments: tool.input),
            let runner = try? controller.runner(runID: runID), let screen = await runner.latestObservation {

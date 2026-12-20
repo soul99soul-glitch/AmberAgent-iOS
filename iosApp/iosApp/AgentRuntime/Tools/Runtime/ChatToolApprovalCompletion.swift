@@ -48,21 +48,12 @@ extension ChatToolRuntime {
             executionPolicy: pending.executionPolicy
         )
 
-        let startedAt = Date()
         let resultText = IOSMemoryToolExecutor.execute(
             input: pending.toolCall.input,
             runtime: sharedSettings.agentRuntime,
             writePolicy: writePolicy,
             expectedUpdatedAt: expectedUpdatedAt,
             conversationId: pending.conversationId?.toHexDashString()
-        )
-        recordToolExecutionMetadata(
-            runId: pending.runId,
-            toolCall: pending.toolCall,
-            outputText: resultText,
-            statusOverride: allowed ? nil : .denied,
-            errorCodeOverride: allowed ? nil : "user_denied",
-            durationMs: max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
         )
         return messagesByFinishingToolCall(
             pending.toolCall,
@@ -83,7 +74,6 @@ extension ChatToolRuntime {
             runId: pending.runId,
             executionPolicy: pending.executionPolicy
         )
-        let startedAt = Date()
         let result = allow
             ? await withExecutionPolicy(pending.executionPolicy ?? IOSExecutionPolicyContext.snapshot) {
                 await dispatchSearchToolOutput(pending.toolCall, isUserInitiated: true)
@@ -93,14 +83,6 @@ extension ChatToolRuntime {
                 reason: "User denied network search.",
                 denied: true
             ))
-        recordToolExecutionMetadata(
-            runId: pending.runId,
-            toolCall: pending.toolCall,
-            outputText: result.text,
-            statusOverride: allow ? nil : .denied,
-            errorCodeOverride: allow ? nil : "user_denied",
-            durationMs: max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
-        )
         return messagesByFinishingSearchToolCall(
             pending,
             output: result,
@@ -238,7 +220,6 @@ extension ChatToolRuntime {
             runId: pending.runId,
             executionPolicy: pending.executionPolicy
         )
-        let startedAt = Date()
         let resultText: String
         if allow {
             let output = await workspaceToolExecutionOutput(
@@ -256,14 +237,6 @@ extension ChatToolRuntime {
                 "reason": "User denied Workspace tool access."
             ])
         }
-        recordToolExecutionMetadata(
-            runId: pending.runId,
-            toolCall: pending.toolCall,
-            outputText: resultText,
-            statusOverride: allow ? nil : .denied,
-            errorCodeOverride: allow ? nil : "user_denied",
-            durationMs: max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
-        )
         return messagesByFinishingToolCall(
             pending.toolCall,
             outputText: resultText,
@@ -544,14 +517,6 @@ extension ChatToolRuntime {
                 in: pending.baseMessages
             )
         }
-        recordToolExecutionMetadata(
-            runId: pending.runId,
-            toolCall: pending.toolCall,
-            outputText: resultText,
-            statusOverride: allow ? nil : .denied,
-            errorCodeOverride: allow ? nil : "user_denied",
-            durationMs: 0
-        )
         return messagesByFinishingToolCall(
             pending.toolCall,
             outputText: resultText,

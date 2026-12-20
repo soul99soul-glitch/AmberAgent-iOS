@@ -5,6 +5,118 @@ import XCTest
 @MainActor
 final class IOSPluginObservabilityTests: IOSRecipeIntegrationTestCase {
 
+    func testJSClampsBeforeConvertingAndDeepFreezesNestedRows() async throws {
+        let store = IOSAgentObservabilityStore()
+        for i in 0..<201 {
+            store.recordExecution(runId: "run", callId: "c\(i)", toolName: "runtime_status",
+                                  argumentsJSON: "{}", status: .succeeded, durationMs: 1)
+            store.recordEvent(kind: .lifecycle, target: "runtime_status", outcome: "completed")
+        }
+        let result = await IOSJsSandboxEngine().evaluate(
+            code: """
+            Array.prototype.forEach = function () {};
+            const h = host.executionHistory({limit: 4294967296});
+            const e = host.events({limit: 4294967296, sinceMs: -1e40});
+            const m = host.metrics({sinceMs: 1e40});
+            [h.length, h[0].sequence, e.length, m.totalCalls, host.events({sinceMs: 1e40}).length,
+             Object.isFrozen(h[0]), Object.isFrozen(e[0])]
+            """,
+            pluginBridge: IOSJsSandboxPluginBridge(
+                executionHistoryProvider: { _, limit in store.executionHistoryJSON(runId: "run", limit: limit) },
+                metricsProvider: { scope, since in store.metricsJSON(runId: "run", scope: scope, sinceMs: since) },
+                eventsProvider: { limit, kind, since in store.eventsJSON(limit: limit, kind: kind, sinceMs: since) }
+            ),
+            restrictedPluginMode: true
+        )
+        XCTAssertEqual(result, .success(result: "[200,2,150,0,0,true,true]", logs: []))
+    }
+
+    func testDifferentCandidatesAndUnrelatedListNeverVerifyAnImport() {
+        let store = IOSAgentObservabilityStore()
+        let directory = #"{"workspace_directory":"plugins/example"}"#
+        store.recordExecution(runId: "a", callId: "install", toolName: "plugin_import", argumentsJSON: directory,
+                              outputText: #"{"id":"example","hash":"version1"}"#, status: .succeeded, durationMs: 1)
+        store.recordExecution(runId: "a", callId: "test", toolName: "plugin_test", argumentsJSON: directory,
+                              outputText: #"{"candidate_hash":"version2"}"#, status: .succeeded, durationMs: 1)
+        store.recordExecution(runId: "a", callId: "list", toolName: "plugins_list", argumentsJSON: "{}",
+                              outputText: #"{"plugins":[{"id":"other"}]}"#, status: .succeeded, durationMs: 1)
+        XCTAssertEqual(store.executionHistory(runId: "a").first?.verificationStatus, .unverified)
+        store.recordExecution(runId: "a", callId: "confirm", toolName: "plugins_list", argumentsJSON: "{}",
+                              outputText: #"{"plugins":[{"id":"example"}]}"#, status: .succeeded, durationMs: 1)
+        XCTAssertEqual(store.executionHistory(runId: "a").map(\.verificationOf), [nil, nil, nil, "install"])
+    }
+
+    func testUntrustedOutputCannotBecomeAnErrorCodeAcrossTasks() throws {
+        let root = tempRoot()
+        let (_, dao) = makeDatabase(root: root)
+        let runtime = makeRuntime(root: root, ledger: IOSAgentRunLedger(dao: dao))
+        let run = UUID().uuidString
+        let store = runtime.observabilityStore
+        for key in ["error", "code", "error_code", "policy"] {
+            runtime.recordToolExecutionMetadata(
+                runId: run, toolCall: makeRecipeToolCall(name: "mcp_call", input: "{}"),
+                outputText: #"{"ok":false,"\#(key)":"PRIVATE_TEST_TOKEN","denied":\#(key == "policy")}"#,
+                durationMs: 1
+            )
+        }
+        XCTAssertEqual(store.executionHistory(runId: run).map(\.status), [.failed, .failed, .failed, .denied])
+        for json in [store.executionHistoryJSON(runId: run), store.metricsJSON(runId: "another"), store.eventsJSON()] {
+            XCTAssertFalse(json.contains("PRIVATE_TEST_TOKEN"))
+        }
+        XCTAssertEqual(IOSAgentObservabilityStore.inferOutcome(from: #"{"error":"something failed"}"#).status, .failed)
+        XCTAssertEqual(IOSAgentObservabilityStore.inferOutcome(from: #"{"status":"running"}"#).status, .pending)
+    }
+
+    func testVerificationUsesActualWorkspaceFileAndSearchResults() async throws {
+        let workspace = makeWorkspaceStore(root: tempRoot())
+        let store = IOSAgentObservabilityStore()
+        func call(_ id: String, _ name: String, _ arguments: String) async throws -> String {
+            let output = await workspace.executeTool(toolName: name, input: arguments)
+            let receipt = try XCTUnwrap(parse(output))
+            XCTAssertEqual(receipt["ok"] as? Bool, true, output)
+            store.recordExecution(runId: "run", callId: id, toolName: name, argumentsJSON: arguments,
+                                  outputText: output, status: .succeeded, durationMs: 1)
+            return receipt["id"] as? String ?? ""
+        }
+        let b = try await call("b", "workspace_file_write", #"{"path":"b.txt","content":"bravo"}"#)
+        let a = try await call("a", "workspace_file_write", #"{"path":"a.txt","content":"alpha"}"#)
+        _ = try await call("read-b", "workspace_file_read", #"{"file_id":"\#(b)","path":"a.txt"}"#)
+        _ = try await call("miss", "workspace_file_search", #"{"query":"no-such-content"}"#)
+        _ = try await call("hit", "workspace_file_search", #"{"query":"bravo"}"#)
+        _ = try await call("read-a", "workspace_file_read", #"{"file_id":"\#(a)"}"#)
+        XCTAssertEqual(store.executionHistory(runId: "run").map(\.verificationOf), [nil, nil, "b", nil, "b", "a"])
+    }
+
+    func testPhoneStatusAndUnrelatedObservationNeverVerifyAnAction() {
+        let store = IOSAgentObservabilityStore()
+        for (name, output) in [("phone_act", #"{"bundle_id":"app.one"}"#),
+                               ("phone_status", "{}"), ("phone_observe", #"{"bundle_id":"app.two"}"#)] {
+            store.recordExecution(runId: "phone", callId: name, toolName: name, argumentsJSON: "{}",
+                                  outputText: output, status: .succeeded, durationMs: 5)
+        }
+        let entries = store.executionHistory(runId: "phone")
+        XCTAssertEqual(entries.map(\.verificationOf), [nil, nil, nil])
+        XCTAssertEqual(entries.map(\.verificationStatus), [.unverified, .notApplicable, .notApplicable])
+    }
+
+    func testForegroundPhoneExecutorRecordsRealCallWithoutChangingExecutorType() async throws {
+        let root = tempRoot()
+        let (_, dao) = makeDatabase(root: root)
+        let runtime = makeRuntime(root: root, ledger: IOSAgentRunLedger(dao: dao))
+        let run = UUID().uuidString
+        let executors = runtime.foregroundToolExecutors(
+            providerSetting: makeProviderSetting(), params: makeParams(tools: IOSPhoneControlToolCatalog.declarations),
+            runId: run, startedAt: 1, inputDigest: "", conversationId: nil, toolExposureBridge: nil,
+            baseMessagesProvider: { [] }, approvalPromptBox: .init()
+        )
+        let executor = try XCTUnwrap(executors["phone_status"] as? IOSPhoneControlToolExecutor)
+        let call = makeRecipeToolCall(name: "phone_status", input: "{}")
+        _ = await executor.execute(tool: call, isUserInitiated: false)
+        let entries = runtime.observabilityStore.executionHistory(runId: run)
+        XCTAssertEqual(entries.map(\.callId), [call.toolCallId])
+        XCTAssertEqual(entries.first?.verificationStatus, .notApplicable)
+    }
+
     // MARK: - Store & Verification Contract (§3.1, §3.3, §3.4)
 
     func testExecutionHistoryExactFieldsDeterministicVerificationAndNoCrossSessionLeak() throws {
@@ -399,6 +511,13 @@ final class IOSPluginObservabilityTests: IOSRecipeIntegrationTestCase {
         )
 
         let snapshot = try unwrapSnapshot(await registry.refresh())
+        let declaration = try XCTUnwrap(IOSGeminiPayloadBuilder.functionDeclarations(tools: snapshot.recipeDeclarations()).first)
+        let schema = try XCTUnwrap(declaration["parametersJsonSchema"] as? [String: Any])
+        XCTAssertNil(declaration["parameters"])
+        let properties = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
+        XCTAssertEqual(properties["tags"]?["maxItems"] as? Int, 2)
+        XCTAssertEqual(properties["tags"]?["default"] as? [String], ["ok"])
+        XCTAssertEqual((properties["tags"]?["items"] as? [String: Any])?["minLength"] as? Int, 1)
         let bridge = IOSDynamicToolBridgeRebuilder.rebuiltBridge(
             from: IosToolExposureBridge(tools: fullIosDeclarations()),
             snapshot: snapshot

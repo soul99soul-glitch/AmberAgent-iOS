@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import Shared
 
 enum IOSObservabilityExecutionStatus: String, Sendable, Equatable {
     case succeeded
@@ -80,9 +81,12 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
 
     private enum TargetKey: Equatable, Hashable, Sendable {
         case workspacePath(String)
+        case workspaceDirectory(String)
+        case workspaceFileID(String)
+        case pluginHash(String)
         case pluginId(String)
         case pluginWorkspaceDir(String)
-        case phoneUI(String?)
+        case phoneUI(String?, String?)
     }
 
     private enum TargetRole: Sendable {
@@ -106,7 +110,7 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
         let timestampMs: Int64
         var entry: IOSObservabilityExecutionEntry
         let role: TargetRole
-        let targetKeys: [TargetKey]
+        let targetKeys: Set<TargetKey>
     }
 
     private let lock = NSLock()
@@ -140,30 +144,36 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
         toolName: String,
         argumentsJSON: String,
         outputText: String? = nil,
-        status: IOSObservabilityExecutionStatus,
+        status statusOverride: IOSObservabilityExecutionStatus? = nil,
         durationMs: Int,
         errorCode: String? = nil,
         isReadOnlyOverride: Bool? = nil,
+        phoneReadback: (bundle: String, priorObservation: String)? = nil,
         timestampMs: Int64 = IOSAgentObservabilityStore.nowMs()
     ) {
         let normalizedRunId = runId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let safeCallId = callId.isEmpty ? UUID().uuidString : callId
+        let safeCallId = Self.sanitizeIdentifier(callId, fallback: UUID().uuidString)
         let safeToolName = Self.sanitizeIdentifier(toolName, fallback: "unknown_tool")
         let safeDuration = max(0, durationMs)
-        let safeErrorCode = status == .succeeded ? nil : Self.sanitizeCode(errorCode)
-        let args = Self.parseJSONObject(argumentsJSON)
         let output = outputText.flatMap(Self.parseJSONObject)
+        let inferred = Self.inferOutcome(output)
+        let status = statusOverride ?? inferred.status
+        let code = errorCode ?? (statusOverride == nil ? inferred.errorCode : nil)
+        let safeErrorCode = status == .succeeded ? nil : Self.sanitizeCode(code)
+        let args = Self.parseJSONObject(argumentsJSON)
         let role = Self.classifyRole(
             toolName: safeToolName,
             args: args,
+            argumentsJSON: argumentsJSON,
             isReadOnlyOverride: isReadOnlyOverride
         )
-        let targetKeys = Self.extractTargetKeys(
+        let targetKeys = Set(Self.extractTargetKeys(
             role: role,
             toolName: safeToolName,
             args: args,
-            output: output
-        )
+            output: output,
+            phoneReadback: phoneReadback
+        ))
         let initialVerification: IOSObservabilityVerificationStatus = Self.isDefaultNotApplicable(role)
             ? .notApplicable
             : .unverified
@@ -251,7 +261,7 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
                 timestampMs: timestampMs,
                 entry: entry,
                 role: role,
-                targetKeys: targetKeys
+                targetKeys: Self.retainsTargets(role) && status == .succeeded ? targetKeys : []
             )
 
             rollingExecutions.append(stored)
@@ -276,43 +286,48 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
                 runExecutions[normalizedRunId] = list
             }
         }
+
+        let kind: IOSObservabilityEventKind
+        if safeToolName == "mcp_call" || ToolKt.isExpandedMcpToolName(name: safeToolName)
+            || IOSMcpManagementToolCatalog.toolNames.contains(safeToolName) {
+            kind = .mcp
+        } else if IOSRelayToolCatalog.toolNames.contains(safeToolName) {
+            kind = .crossDevice
+        } else {
+            return
+        }
+        recordEvent(kind: kind, target: safeToolName,
+                    outcome: status == .succeeded ? "delivered" : status.rawValue, code: safeErrorCode)
     }
 
     /// Infers sanitized status and error code from a tool output payload without retaining the payload.
     static func inferOutcome(
-        from outputText: String?,
-        defaultStatus: IOSObservabilityExecutionStatus = .succeeded
+        from outputText: String?
     ) -> (status: IOSObservabilityExecutionStatus, errorCode: String?) {
-        guard let outputText, let obj = parseJSONObject(outputText) else {
-            return (defaultStatus, defaultStatus == .succeeded ? nil : defaultStatus.rawValue)
+        inferOutcome(outputText.flatMap(parseJSONObject))
+    }
+
+    // Output fields, including "code" and "policy", may be arbitrary MCP response text.
+    // Translate recognized outcomes to host constants, never propagate their values.
+    private static func inferOutcome(
+        _ obj: [String: Any]?
+    ) -> (status: IOSObservabilityExecutionStatus, errorCode: String?) {
+        guard let obj else { return (.succeeded, nil) }
+        let status = (obj["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if obj["denied"] as? Bool == true || status == "denied" { return (.denied, "denied") }
+        switch status {
+        case "cancelled", "canceled": return (.cancelled, "cancelled")
+        case "timeout", "timed_out": return (.failed, "timeout")
+        case "outcome_unknown", "unknown_after_action", "unknown": return (.failed, "outcome_unknown")
+        case "test_failed": return (.failed, "test_failed")
+        case "failed", "error": return (.failed, "failed")
+        default: break
         }
-        let rawStatus = (obj["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let denied = (obj["denied"] as? Bool) == true || rawStatus == "denied"
-        if denied {
-            let code = sanitizeCode(obj["policy"] as? String)
-                ?? sanitizeCode(obj["error_code"] as? String)
-                ?? sanitizeCode(obj["code"] as? String)
-                ?? "denied"
-            return (.denied, code)
+        if obj["ok"] as? Bool == false || (obj["ok"] == nil && obj["error"] is String) {
+            return (.failed, "failed")
         }
-        if rawStatus == "cancelled" || rawStatus == "canceled" {
-            return (.cancelled, "cancelled")
-        }
-        if rawStatus == "timeout" || rawStatus == "timed_out" {
-            return (.failed, "timeout")
-        }
-        if rawStatus == "outcome_unknown" || rawStatus == "unknown_after_action" {
-            return (.failed, "outcome_unknown")
-        }
-        if (obj["ok"] as? Bool) == false || rawStatus == "failed" || rawStatus == "test_failed" {
-            let code = sanitizeCode(obj["error_code"] as? String)
-                ?? sanitizeCode(obj["code"] as? String)
-                ?? sanitizeCode(obj["error"] as? String)
-                ?? sanitizeCode(rawStatus)
-                ?? "failed"
-            return (.failed, code)
-        }
-        return (defaultStatus, defaultStatus == .succeeded ? nil : defaultStatus.rawValue)
+        if status == "running" || status == "pending" { return (.pending, nil) }
+        return (.succeeded, nil)
     }
 
     func recordEvent(
@@ -494,8 +509,8 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
         var rows: [[String: Any]] = inventory.installed.map { item in
             [
                 "id": item.package.manifest.id,
-                "name": item.package.manifest.name,
-                "version": item.package.manifest.version,
+                "name": sanitizedLabel(item.package.manifest.name, fallback: item.package.manifest.id),
+                "version": sanitizedLabel(item.package.manifest.version, fallback: ""),
                 "enabled": item.isEnabled,
                 "tools": item.package.tools.map(\.toolId).sorted(),
                 "packageHash": item.package.hash,
@@ -534,30 +549,13 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
     ]
     private static let phoneMutatingTools: Set<String> = [
         "phone_act", "phone_launch_app", "phone_run_goal", "phone_run_flow",
-        "phone_scroll_until", "phone_return_to_amber", "phone_add_app", "phone_stop",
-    ]
-    private static let phoneObserveTools: Set<String> = [
-        "phone_observe", "phone_status",
-    ]
-    private static let knownReadOnlyTools: Set<String> = [
-        "tool_search", "tools_list", "plugins_list", "plugin_sdk", "runtime_status",
-        "plugin_validate", "plugin_test", "recipes_list", "recipe_validate",
-        "skills_list", "use_skill", "skill_validate",
-        "mcp_list", "mcp_describe_tool",
-        "session_search", "session_read", "history_search", "history_fetch", "chat_episode_recall",
-        "provider_config_status", "theme_pack_status", "ssh_profile_list", "ssh_key_list",
-        "phone_apps", "phone_control_preflight", "phone_collect_list",
-        "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
-        "ask_user", "current_time", "current_location",
-        "weather_read", "health_summary_read", "health_detail_read",
-        "calendar_events_list", "reminders_list",
-        "agent_soul_get", "bot_list", "personal_todo_list",
-        "device_list", "relay_list", "wake_list", "voice_companion_status",
+        "phone_scroll_until", "phone_return_to_amber",
     ]
 
     private static func classifyRole(
         toolName: String,
         args: [String: Any]?,
+        argumentsJSON: String,
         isReadOnlyOverride: Bool?
     ) -> TargetRole {
         if workspaceMutatingTools.contains(toolName) { return .workspaceMutating }
@@ -572,10 +570,10 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
             return .pluginInvocation(pluginId, isReadOnly: isReadOnlyOverride ?? false)
         }
         if phoneMutatingTools.contains(toolName) { return .phoneMutating }
-        if phoneObserveTools.contains(toolName) { return .phoneObserve }
+        if toolName == "phone_observe" { return .phoneObserve }
         if toolName == "phone_system" {
             let action = (args?["action"] as? String)?.lowercased()
-            return (action == "observe" || action == "lock_state") ? .phoneObserve : .phoneMutating
+            return action == "observe" || action == "lock_state" ? .readOnly : .phoneMutating
         }
         if toolName == "phone_clipboard" {
             let action = (args?["action"] as? String)?.lowercased() ?? "read"
@@ -584,8 +582,9 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
         if let isReadOnlyOverride {
             return isReadOnlyOverride ? .readOnly : .mutating
         }
-        if knownReadOnlyTools.contains(toolName) { return .readOnly }
-        return .mutating
+        if toolName == "plugin_sdk" { return .readOnly }
+        let effect = IOSToolEffectClassMapping.forToolName(toolName, input: argumentsJSON)
+        return effect == .pure || effect == .networkRead ? .readOnly : .mutating
     }
 
     private static func isDefaultNotApplicable(_ role: TargetRole) -> Bool {
@@ -601,170 +600,118 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
         }
     }
 
+    private static func retainsTargets(_ role: TargetRole) -> Bool {
+        switch role {
+        case .workspaceMutating, .pluginImport, .pluginValidate, .phoneMutating: true
+        default: false
+        }
+    }
+
     private static func extractTargetKeys(
         role: TargetRole,
         toolName: String,
         args: [String: Any]?,
-        output: [String: Any]?
+        output: [String: Any]?,
+        phoneReadback: (bundle: String, priorObservation: String)?
     ) -> [TargetKey] {
-        var keys: [TargetKey] = []
-        switch role {
-        case .workspaceMutating, .workspaceReadExact, .workspaceReadScope:
-            for field in ["path", "file_path", "workspace_path", "destination_path", "to_path", "directory", "prefix"] {
-                if let raw = args?[field] as? String,
-                   let normalized = normalizeWorkspacePath(raw) {
-                    keys.append(.workspacePath(normalized))
-                }
-            }
-            if keys.isEmpty, case .workspaceReadScope = role {
-                keys.append(.workspacePath("/workspace"))
-            }
-        case .pluginImport, .pluginValidate, .pluginTest:
-            if let rawId = (output?["id"] as? String) ?? (args?["id"] as? String) ?? (args?["plugin_id"] as? String),
-               let id = normalizedPluginId(rawId) {
-                keys.append(.pluginId(id))
-            }
-            for field in ["workspace_directory", "workspace_path"] {
-                if let raw = args?[field] as? String,
-                   let normalized = normalizeWorkspacePath(raw) {
-                    keys.append(.pluginWorkspaceDir(normalized))
-                }
-            }
-        case .pluginMutating:
-            if let rawId = (args?["id"] as? String) ?? (output?["id"] as? String),
-               let id = normalizedPluginId(rawId) {
-                keys.append(.pluginId(id))
-            }
-        case .pluginInvocation(let pluginId, _):
-            keys.append(.pluginId(pluginId))
-        case .phoneMutating, .phoneObserve:
-            let bundleId = (args?["bundle_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            keys.append(.phoneUI(bundleId?.isEmpty == false ? bundleId : nil))
-        case .pluginList, .readOnly, .mutating:
-            break
+        func path(_ value: Any?) -> String? {
+            (value as? String).flatMap(normalizeWorkspacePath)
         }
-        return keys
+        switch role {
+        case .workspaceMutating, .workspaceReadExact:
+            // The Workspace store resolves file_id before path and returns the actual
+            // destination after a move. Ignore unused argument fields.
+            if toolName.hasPrefix("workspace_artifact_") { return [] }
+            if let resolved = path(output?["path"]) {
+                var keys: [TargetKey] = [.workspacePath(resolved)]
+                if let id = output?["id"] as? String { keys.append(.workspaceFileID(id)) }
+                return keys
+            }
+            if toolName.hasSuffix("_move") {
+                return path(args?["destination_path"]).map { [.workspacePath($0)] } ?? []
+            }
+            if !toolName.hasSuffix("_write"), let id = args?["file_id"] as? String, !id.isEmpty {
+                return [.workspaceFileID(id)]
+            }
+            return path(args?["path"]).map { [.workspacePath($0)] } ?? []
+        case .workspaceReadScope:
+            // Search has no path parameter. A successful unrelated search/list cannot
+            // confirm a write just because both happened under /workspace.
+            if let rows = (output?["results"] ?? output?["files"]) as? [[String: Any]] {
+                return rows.compactMap { path($0["path"]).map(TargetKey.workspacePath) }
+            }
+            if toolName == "workspace_file_search" { return [] }
+            return path(args?["path"]).map { [.workspaceDirectory($0)] } ?? []
+        case .pluginImport, .pluginValidate, .pluginTest:
+            var keys: [TargetKey] = []
+            if let hash = (output?["candidate_hash"] ?? output?["hash"]) as? String, !hash.isEmpty {
+                keys.append(.pluginHash(hash))
+            }
+            if let directory = path(args?["workspace_directory"]) {
+                keys.append(.pluginWorkspaceDir(directory))
+            }
+            let requestedID = keys.isEmpty ? args?["id"] ?? args?["plugin_id"] : nil
+            if let raw = (output?["id"] ?? requestedID) as? String, let id = normalizedPluginId(raw) {
+                keys.append(.pluginId(id))
+            }
+            return keys
+        case .pluginInvocation(let pluginId, _):
+            return [.pluginId(pluginId)]
+        case .pluginList:
+            return (output?["plugins"] as? [[String: Any]] ?? []).compactMap {
+                ($0["id"] as? String).flatMap(normalizedPluginId).map(TargetKey.pluginId)
+            }
+        case .phoneMutating, .phoneObserve:
+            if let verification = output?["verification"] as? [String: Any],
+               verification["status"] as? String != "satisfied" { return [] }
+            let bundle = (output?["bundle_id"] ?? args?["bundle_id"]) as? String
+            if let phoneReadback { return [.phoneUI(phoneReadback.bundle, phoneReadback.priorObservation)] }
+            if output != nil && bundle == nil { return [] }
+            return [.phoneUI(bundle, output?["observation_id"] as? String)]
+        case .pluginMutating, .readOnly, .mutating:
+            return []
+        }
     }
 
     private static func findVerifiedTargetIndex(
         forRole role: TargetRole,
-        targetKeys: [TargetKey],
+        targetKeys keys: Set<TargetKey>,
         in earlier: [StoredExecution]
     ) -> Int? {
+        guard !keys.isEmpty else { return nil }
         switch role {
-        case .workspaceReadExact:
-            let readPaths = targetKeys.compactMap { key -> String? in
-                if case .workspacePath(let path) = key { return path }
-                return nil
-            }
-            guard !readPaths.isEmpty else { return nil }
-            for idx in earlier.indices.reversed() {
-                let candidate = earlier[idx]
-                guard candidate.entry.status == .succeeded,
-                      case .workspaceMutating = candidate.role else { continue }
-                let mutatedPaths = candidate.targetKeys.compactMap { key -> String? in
-                    if case .workspacePath(let path) = key { return path }
-                    return nil
-                }
-                if mutatedPaths.contains(where: { readPaths.contains($0) }) {
-                    return idx
+        case .workspaceReadExact, .workspaceReadScope:
+            return earlier.lastIndex { candidate in
+                guard case .workspaceMutating = candidate.role else { return false }
+                return candidate.targetKeys.contains { target in
+                    if keys.contains(target) { return true }
+                    guard case .workspacePath(let file) = target, keys.count == 1,
+                          case .workspaceDirectory(let prefix) = keys.first else { return false }
+                    return file == prefix || file.hasPrefix(prefix + "/")
                 }
             }
-            return nil
-
-        case .workspaceReadScope:
-            let scopeDirs = targetKeys.compactMap { key -> String? in
-                if case .workspacePath(let path) = key { return path }
-                return nil
-            }
-            guard !scopeDirs.isEmpty else { return nil }
-            for idx in earlier.indices.reversed() {
-                let candidate = earlier[idx]
-                guard candidate.entry.status == .succeeded,
-                      case .workspaceMutating = candidate.role else { continue }
-                let mutatedPaths = candidate.targetKeys.compactMap { key -> String? in
-                    if case .workspacePath(let path) = key { return path }
-                    return nil
-                }
-                if mutatedPaths.contains(where: { targetPath in
-                    scopeDirs.contains(where: { scopeDir in
-                        targetPath == scopeDir || targetPath.hasPrefix(scopeDir + "/")
-                    })
-                }) {
-                    return idx
-                }
-            }
-            return nil
-
         case .pluginTest:
-            guard !targetKeys.isEmpty else { return nil }
-            let keySet = Set(targetKeys)
-            for idx in earlier.indices.reversed() {
-                let candidate = earlier[idx]
-                guard candidate.entry.status == .succeeded else { continue }
+            let hash = keys.first { key in
+                if case .pluginHash = key { return true }
+                return false
+            }
+            return earlier.lastIndex { candidate in
                 switch candidate.role {
                 case .pluginImport, .pluginValidate:
-                    if candidate.targetKeys.contains(where: { keySet.contains($0) }) {
-                        return idx
-                    }
-                default:
-                    continue
+                    if let hash { return candidate.targetKeys.contains(hash) }
+                    return !keys.isDisjoint(with: candidate.targetKeys)
+                default: return false
                 }
             }
-            return nil
-
-        case .pluginList:
-            for idx in earlier.indices.reversed() {
-                let candidate = earlier[idx]
-                guard candidate.entry.status == .succeeded else { continue }
-                switch candidate.role {
-                case .pluginImport, .pluginMutating:
-                    return idx
-                default:
-                    continue
-                }
+        case .pluginList, .pluginInvocation:
+            return earlier.lastIndex { candidate in
+                guard case .pluginImport = candidate.role else { return false }
+                return !keys.isDisjoint(with: candidate.targetKeys)
             }
-            return nil
-
-        case .pluginInvocation(let pluginId, _):
-            let key = TargetKey.pluginId(pluginId)
-            for idx in earlier.indices.reversed() {
-                let candidate = earlier[idx]
-                guard candidate.entry.status == .succeeded else { continue }
-                switch candidate.role {
-                case .pluginImport, .pluginMutating:
-                    if candidate.targetKeys.contains(key) {
-                        return idx
-                    }
-                default:
-                    continue
-                }
-            }
-            return nil
-
         case .phoneObserve:
-            let requestedBundle: String? = targetKeys.compactMap { key -> String? in
-                if case .phoneUI(let bundle) = key { return bundle }
-                return nil
-            }.first
-            for idx in earlier.indices.reversed() {
-                let candidate = earlier[idx]
-                guard candidate.entry.status == .succeeded,
-                      case .phoneMutating = candidate.role else { continue }
-                if let requestedBundle {
-                    let candidateBundle = candidate.targetKeys.compactMap { key -> String? in
-                        if case .phoneUI(let bundle) = key { return bundle }
-                        return nil
-                    }.first
-                    if candidateBundle == nil || candidateBundle == requestedBundle {
-                        return idx
-                    }
-                } else {
-                    return idx
-                }
-            }
-            return nil
-
+            guard let index = earlier.lastIndex(where: { $0.entry.toolName.hasPrefix("phone_") }),
+                  case .phoneMutating = earlier[index].role, earlier[index].targetKeys == keys else { return nil }
+            return index
         default:
             return nil
         }
@@ -789,31 +736,13 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
     private static func normalizeWorkspacePath(_ raw: String) -> String? {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }
-        while value.contains("//") {
-            value = value.replacingOccurrences(of: "//", with: "/")
-        }
-        if value == "/workspace" || value == "/workspace/" || value == "." || value == "/" {
-            return "/workspace"
-        }
-        if !value.hasPrefix("/workspace/") {
-            if value.hasPrefix("/") {
-                value = "/workspace" + value
-            } else {
-                value = "/workspace/" + value
-            }
-        }
-        var segments: [String] = []
-        for component in value.split(separator: "/") {
-            let part = String(component)
-            if part == "." || part.isEmpty { continue }
-            if part == ".." {
-                if segments.count > 1 { segments.removeLast() }
-            } else {
-                segments.append(part)
-            }
-        }
-        guard !segments.isEmpty else { return "/workspace" }
-        return "/" + segments.joined(separator: "/")
+        if value == "/workspace" || value == "/workspace/" { return "/workspace" }
+        if value.hasPrefix("/workspace/") { value.removeFirst("/workspace/".count) }
+        value = value.replacingOccurrences(of: "\\", with: "/")
+        let parts = value.split(separator: "/")
+        guard !value.hasPrefix("/"), !value.contains(":"), !parts.isEmpty,
+              !parts.contains("."), !parts.contains("..") else { return nil }
+        return "/workspace/" + parts.joined(separator: "/")
     }
 
     private static func parseJSONObject(_ raw: String) -> [String: Any]? {
@@ -824,22 +753,31 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
         return obj
     }
 
-    private static func sanitizeIdentifier(_ raw: String, fallback: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return fallback }
-        return String(trimmed.prefix(64))
+    private static let identifierCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-:")
+
+    private static func sanitizeIdentifier(_ raw: String, fallback: @autoclosure () -> String) -> String {
+        guard !raw.isEmpty, raw.utf8.count <= 192,
+              raw.unicodeScalars.allSatisfy({ identifierCharacters.contains($0) }),
+              IOSCredentialRedactor.redactCredentials(raw) == raw else { return fallback() }
+        return raw
+    }
+
+    private static func sanitizedLabel(_ raw: String, fallback: String) -> String {
+        guard !raw.contains("://"), !raw.contains("?"), !raw.contains("@"),
+              !raw.contains(where: \.isNewline),
+              IOSCredentialRedactor.redactCredentials(raw) == raw else { return fallback }
+        return String(raw.prefix(80))
     }
 
     private static func sanitizeTarget(_ raw: String) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return "unknown" }
         // Never leak URL query parameters, fragments, or userinfo credentials.
-        if let schemeRange = value.range(of: "://"),
+        if value.contains("://"),
            let url = URL(string: value),
            let host = url.host, !host.isEmpty {
             let path = url.path
-            value = host + (path.isEmpty ? "" : path)
-            _ = schemeRange
+            value = host + path
         } else {
             if let queryIdx = value.firstIndex(of: "?") {
                 value = String(value[..<queryIdx])
@@ -848,22 +786,15 @@ final class IOSAgentObservabilityStore: @unchecked Sendable {
                 value = String(value[..<hashIdx])
             }
         }
-        value = value.replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return "unknown" }
-        return String(value.prefix(64))
+        guard !value.contains("://"), !value.contains("="), !value.contains("@") else { return "unknown" }
+        return String(sanitizedLabel(value, fallback: "unknown").prefix(64))
     }
 
-    /// Accepts only short structured code tokens (never free-form text/args/paths/secrets).
     private static func sanitizeCode(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 48 else { return nil }
-        guard !trimmed.contains("://"), !trimmed.contains("?"), !trimmed.contains("=") else { return nil }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-:")
-        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
-        return trimmed
+        guard let raw, !raw.isEmpty, raw.utf8.count <= 48,
+              raw.unicodeScalars.allSatisfy({ identifierCharacters.contains($0) }),
+              IOSCredentialRedactor.redactCredentials(raw) == raw else { return nil }
+        return raw
     }
 
     private static func round4(_ value: Double) -> Double {

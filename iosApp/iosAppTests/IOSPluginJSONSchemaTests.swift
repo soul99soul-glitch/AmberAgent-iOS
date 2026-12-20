@@ -81,6 +81,13 @@ final class IOSPluginJSONSchemaTests: XCTestCase {
         XCTAssertThrowsError(try IOSPluginJSONSchema.decode(Data(#"{"type":"string","pattern":".*"}"#.utf8)))
     }
 
+    func testLengthCountsUnicodeCodePointsIncludingCombiningMarks() throws {
+        let schema = try IOSPluginJSONSchema.decode(Data(#"{"minLength":2,"maxLength":2}"#.utf8))
+        XCTAssertTrue(schema.validateValue(.string("e\u{301}")).isEmpty)
+        XCTAssertFalse(schema.validateValue(.string("e\u{301}x")).isEmpty)
+        XCTAssertFalse(schema.validateValue(.string("😀")).isEmpty)
+    }
+
     func testConstraintKeywordsAndDefaultValidateRuntimeValues() throws {
         let schema = try IOSPluginJSONSchema.decode(Data(#"""
         {
@@ -144,6 +151,7 @@ final class IOSPluginJSONSchemaTests: XCTestCase {
     }
 
     func testInvalidConstraintKeywordBoundsAreRejected() {
+        XCTAssertThrowsError(try IOSPluginJSONSchema.decode(Data(#"{"maxItems":9223372036854775808}"#.utf8)))
         // maxItems < minItems
         XCTAssertThrowsError(try IOSPluginJSONSchema.decode(Data(#"{"type":"array","minItems":3,"maxItems":2}"#.utf8)))
         // maxLength < minLength

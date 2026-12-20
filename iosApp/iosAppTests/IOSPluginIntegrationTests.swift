@@ -252,6 +252,11 @@ final class IOSPluginIntegrationTests: IOSRecipeIntegrationTestCase {
         let mismatchOutput = try XCTUnwrap(toolOutputText(in: mismatchMessages, toolCallId: mismatch.toolCallId))
         XCTAssertEqual(try parse(mismatchOutput)?["ok"] as? Bool, false, mismatchOutput)
         XCTAssertTrue(store.isPluginEnabled(id: "text_metrics"))
+        let history = runtime.observabilityStore.executionHistory(runId: runId)
+        XCTAssertEqual(history.map(\.callId), [testCall, importCall, call, mismatch].map(\.toolCallId))
+        XCTAssertEqual(history.last?.verificationOf, importCall.toolCallId)
+        XCTAssertEqual(history.last?.status, .failed)
+        XCTAssertEqual(history.first { $0.callId == importCall.toolCallId }?.verificationStatus, .verificationFailed)
 
         try await seedWorkspaceRecipe(workspace: workspace, json: Data("return {};".utf8), workspacePath: "\(directory)/scripts/summarize.js")
         XCTAssertThrowsError(try service.preparePluginImport(arguments: IOSWorkspaceStore.json([

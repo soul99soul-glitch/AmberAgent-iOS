@@ -1188,35 +1188,12 @@ final class ChatToolRuntime {
         durationMs: Int,
         isReadOnlyOverride: Bool? = nil
     ) {
-        let inferred = IOSAgentObservabilityStore.inferOutcome(from: outputText)
-        let status = statusOverride ?? inferred.status
-        let errorCode = errorCodeOverride ?? (status == .succeeded ? nil : inferred.errorCode)
         observabilityStore.recordExecution(
-            runId: runId,
-            callId: toolCall.toolCallId,
-            toolName: toolCall.toolName,
-            argumentsJSON: toolCall.input,
-            outputText: outputText,
-            status: status,
-            durationMs: durationMs,
-            errorCode: errorCode,
+            runId: runId, callId: toolCall.toolCallId, toolName: toolCall.toolName,
+            argumentsJSON: toolCall.input, outputText: outputText,
+            status: statusOverride, durationMs: durationMs, errorCode: errorCodeOverride,
             isReadOnlyOverride: isReadOnlyOverride
         )
-        if isMcpNetworkTool(toolCall.toolName) || IOSMcpManagementToolCatalog.toolNames.contains(toolCall.toolName) {
-            observabilityStore.recordEvent(
-                kind: .mcp,
-                target: toolCall.toolName,
-                outcome: status == .succeeded ? "delivered" : status.rawValue,
-                code: errorCode
-            )
-        } else if IOSRelayToolCatalog.toolNames.contains(toolCall.toolName) {
-            observabilityStore.recordEvent(
-                kind: .crossDevice,
-                target: toolCall.toolName,
-                outcome: status == .succeeded ? "delivered" : status.rawValue,
-                code: errorCode
-            )
-        }
     }
 
     static func extractedToolOutputText(for toolCallId: String, in messages: [UIMessage]) -> String? {

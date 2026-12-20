@@ -223,14 +223,8 @@ private extension IOSPluginJSONSchema {
     }
 
     static func nonNegativeInteger(_ value: IOSRecipeJSONValue?) -> Int? {
-        guard case .number(let number) = value,
-              number.isFinite,
-              number.rounded(.towardZero) == number,
-              number >= 0,
-              number <= Double(Int.max) else {
-            return nil
-        }
-        return Int(number)
+        guard case .number(let number) = value, number >= 0 else { return nil }
+        return Int(exactly: number)
     }
 
     static func finiteNumber(_ value: IOSRecipeJSONValue?) -> Double? {
@@ -413,11 +407,13 @@ private extension IOSPluginJSONSchema {
             }
         }
 
-        if case .string(let text) = candidate {
-            if let minLength = node.minLength, text.count < minLength {
+        if case .string(let text) = candidate, node.minLength != nil || node.maxLength != nil {
+            // JSON Schema counts code points, including combining marks.
+            let count = text.unicodeScalars.count
+            if let minLength = node.minLength, count < minLength {
                 issues.append(IOSPluginJSONSchemaIssue(path: path, message: "字符串长度不能小于 \(minLength)。"))
             }
-            if let maxLength = node.maxLength, text.count > maxLength {
+            if let maxLength = node.maxLength, count > maxLength {
                 issues.append(IOSPluginJSONSchemaIssue(path: path, message: "字符串长度不能超过 \(maxLength)。"))
             }
         }

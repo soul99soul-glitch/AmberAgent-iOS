@@ -845,6 +845,7 @@ final class ChatRunKernelAdapter {
                         controller: controller,
                         approvalBox: promptBox,
                         highRiskAutoApprove: request.executionPolicy?.highRiskAutoApproveEnabled,
+                        observabilityStore: runtime.observabilityStore,
                         ensureClaimedOnFirstUse: ensureClaimed
                     )
                 } else if let underlying = executors[name] {

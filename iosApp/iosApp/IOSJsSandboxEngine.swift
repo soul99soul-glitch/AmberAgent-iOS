@@ -806,7 +806,13 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
         """)
     }
 
-    /// Installs plugin-scoped `storage`, `http.fetch`, and read-only `host.catalog()`.
+    private static func sinceMilliseconds(_ value: JSValue) -> Int64? {
+        guard value.isNumber else { return nil }
+        let ms = value.toDouble()
+        guard ms.isFinite else { return nil }
+        return Int64(exactly: ms.rounded(.towardZero)) ?? (ms < 0 ? .min : .max)
+    }
+
     private static func installPluginBridge(
         _ bridge: IOSJsSandboxPluginBridge,
         bridgeBox: EvaluationBridgeBox,
@@ -957,12 +963,12 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             context.setObject((bridge.catalogJSON ?? "[]") as NSString, forKeyedSubscript: "__amberHostCatalogJSON" as NSString)
 
             let pluginsCall: @convention(block) () -> JSValue? = {
-                guard let currentContext = JSContext.current() else { return nil }
+                guard let currentContext = JSContext.current(), bridgeBox.gate?.isOpen == true else { return nil }
                 let raw = bridgeBox.pluginBridge?.pluginsProvider?() ?? "[]"
                 return JSValue(object: raw, in: currentContext)
             }
             let historyCall: @convention(block) (JSValue, JSValue) -> JSValue? = { scopeValue, limitValue in
-                guard let currentContext = JSContext.current() else { return nil }
+                guard let currentContext = JSContext.current(), bridgeBox.gate?.isOpen == true else { return nil }
                 let scope = (!scopeValue.isNull && !scopeValue.isUndefined && scopeValue.isString)
                     ? (scopeValue.toString() ?? "current_task")
                     : "current_task"
@@ -973,27 +979,23 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
                 return JSValue(object: raw, in: currentContext)
             }
             let metricsCall: @convention(block) (JSValue, JSValue) -> JSValue? = { scopeValue, sinceValue in
-                guard let currentContext = JSContext.current() else { return nil }
+                guard let currentContext = JSContext.current(), bridgeBox.gate?.isOpen == true else { return nil }
                 let scope = (!scopeValue.isNull && !scopeValue.isUndefined && scopeValue.isString)
                     ? (scopeValue.toString() ?? "recent")
                     : "recent"
-                let sinceMs: Int64? = (!sinceValue.isNull && !sinceValue.isUndefined && sinceValue.isNumber)
-                    ? Int64(sinceValue.toDouble())
-                    : nil
+                let sinceMs = sinceMilliseconds(sinceValue)
                 let raw = bridgeBox.pluginBridge?.metricsProvider?(scope, sinceMs) ?? "{}"
                 return JSValue(object: raw, in: currentContext)
             }
             let eventsCall: @convention(block) (JSValue, JSValue, JSValue) -> JSValue? = { limitValue, kindValue, sinceValue in
-                guard let currentContext = JSContext.current() else { return nil }
+                guard let currentContext = JSContext.current(), bridgeBox.gate?.isOpen == true else { return nil }
                 let limit = (!limitValue.isNull && !limitValue.isUndefined && limitValue.isNumber)
                     ? Int(limitValue.toInt32())
                     : 50
                 let kind: String? = (!kindValue.isNull && !kindValue.isUndefined && kindValue.isString)
                     ? kindValue.toString()
                     : nil
-                let sinceMs: Int64? = (!sinceValue.isNull && !sinceValue.isUndefined && sinceValue.isNumber)
-                    ? Int64(sinceValue.toDouble())
-                    : nil
+                let sinceMs = sinceMilliseconds(sinceValue)
                 let raw = bridgeBox.pluginBridge?.eventsProvider?(limit, kind, sinceMs) ?? "[]"
                 return JSValue(object: raw, in: currentContext)
             }
@@ -1015,22 +1017,27 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
               const keys = Object.keys;
               const isFiniteNum = Number.isFinite;
               const trunc = Math.trunc;
+              const min = Math.min, max = Math.max;
+              const boundedLimit = (value, fallback, upper) =>
+                isFiniteNum(value) ? min(upper, max(1, trunc(value))) : fallback;
               const deepFreeze = (value) => {
                 if (value !== null && typeof value === 'object') {
-                  keys(value).forEach((k) => deepFreeze(value[k]));
+                  const names = keys(value);
+                  for (let i = 0; i < names.length; ++i) deepFreeze(value[names[i]]);
                   freeze(value);
                 }
                 return value;
               };
               const catalogSnapshot = deepFreeze(parse(rawCatalog));
+              let pluginSnapshot;
               Object.defineProperty(globalThis, 'host', {
                 value: freeze({
                   catalog: function () { return catalogSnapshot; },
-                  plugins: function () { return deepFreeze(parse(nativePlugins())); },
+                  plugins: function () { return pluginSnapshot ??= deepFreeze(parse(nativePlugins())); },
                   executionHistory: function (options) {
                     const opts = (options && typeof options === 'object') ? options : {};
                     const scope = (typeof opts.scope === 'string' && opts.scope) ? opts.scope : 'current_task';
-                    const limit = (typeof opts.limit === 'number' && isFiniteNum(opts.limit)) ? trunc(opts.limit) : 100;
+                    const limit = boundedLimit(opts.limit, 100, 200);
                     return deepFreeze(parse(nativeHistory(scope, limit)));
                   },
                   metrics: function (options) {
@@ -1041,7 +1048,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
                   },
                   events: function (options) {
                     const opts = (options && typeof options === 'object') ? options : {};
-                    const limit = (typeof opts.limit === 'number' && isFiniteNum(opts.limit)) ? trunc(opts.limit) : 50;
+                    const limit = boundedLimit(opts.limit, 50, 150);
                     const kind = (typeof opts.kind === 'string' && opts.kind) ? opts.kind : null;
                     const sinceMs = (typeof opts.sinceMs === 'number' && isFiniteNum(opts.sinceMs)) ? trunc(opts.sinceMs) : null;
                     return deepFreeze(parse(nativeEvents(limit, kind, sinceMs)));

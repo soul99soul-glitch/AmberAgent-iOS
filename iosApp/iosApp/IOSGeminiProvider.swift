@@ -431,7 +431,18 @@ enum IOSGeminiPayloadBuilder {
               let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return []
         }
-        return array
+        // The generic Gemini mapper normalizes properties to a smaller vocabulary.
+        // Plugin declarations already carry the validated JSON Schema.
+        var declarations = array
+        for (index, tool) in tools.enumerated() where IOSDynamicToolRegistry.isPluginToolName(tool.name) {
+            guard declarations.indices.contains(index), declarations[index]["name"] as? String == tool.name,
+                  let text = tool.parametersJsonSchema(),
+                  let schema = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                  let properties = schema["properties"] as? [String: Any], !properties.isEmpty else { continue }
+            declarations[index].removeValue(forKey: "parameters")
+            declarations[index]["parametersJsonSchema"] = schema
+        }
+        return declarations
     }
 
     /// Gemini's implicit default is often 8192. Thinking models spend that

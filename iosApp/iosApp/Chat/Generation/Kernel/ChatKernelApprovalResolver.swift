@@ -64,7 +64,8 @@ final class ChatKernelApprovalResolver {
         candidates: PreparedApprovalCandidates,
         request: ChatRunKernelAdapter.RunRequest
     ) async -> ApprovalResolution {
-        await runtime.withExecutionPolicy(pending.executionPolicy) {
+        let startedAt = Date()
+        let resolution = await runtime.withExecutionPolicy(pending.executionPolicy) {
             await self.resolveApprovalWithCurrentExecutionPolicy(
                 prompt: prompt,
                 decision: decision,
@@ -73,6 +74,43 @@ final class ChatKernelApprovalResolver {
                 request: request
             )
         }
+        // Record at the common resume boundary, including early MCP / direct UI returns.
+        // An intermediate recipe pause is still the same call.
+        let output: String?
+        var status: IOSObservabilityExecutionStatus?
+        var code: String?
+        switch resolution {
+        case .rePause:
+            return resolution
+        case .failed:
+            output = nil
+            status = Task.isCancelled ? .cancelled : .failed
+            code = status?.rawValue
+        case .outcomeUnknown:
+            output = nil
+            status = .failed
+            code = "outcome_unknown"
+        case .resumed(let messages):
+            if pending.toolCall.toolName == "phone_act", decision == .approve {
+                // The phone executor records the typed outcome before it is converted to parts.
+                return resolution
+            }
+            output = ChatToolRuntime.extractedToolOutputText(for: pending.toolCall.toolCallId, in: messages)
+            if decision == .deny {
+                status = .denied
+                code = "user_denied"
+            }
+        }
+        runtime.recordToolExecutionMetadata(
+            runId: pending.runId, toolCall: pending.toolCall, outputText: output,
+            statusOverride: status, errorCodeOverride: code,
+            durationMs: max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded())),
+            isReadOnlyOverride: candidates.pluginInvocation.map {
+                $0.descriptor.effectClassRawValue == IOSToolEffectClass.pure.rawValue ||
+                    $0.descriptor.effectClassRawValue == IOSToolEffectClass.networkRead.rawValue
+            }
+        )
+        return resolution
     }
 
     private func resolveApprovalWithCurrentExecutionPolicy(
@@ -102,11 +140,13 @@ final class ChatKernelApprovalResolver {
             let unknown: Bool
             var terminal = allow ? "completed" : "denied"
             if case .mcp(let approval) = prompt, pending.toolCall.toolName == "phone_act" {
+                runtime.observabilityStore.recordEvent(kind: .approval, target: pending.toolCall.toolName,
+                                                       outcome: allow ? "approved" : "denied")
                 let controller = pending.phoneControl ?? .shared
                 let outcome: IOSAgentToolOutcome
                 if allow {
                     let executor = IOSPhoneControlToolExecutor(runID: pending.runId,
-                        controller: controller, approvalID: approval.id)
+                        controller: controller, approvalID: approval.id, observabilityStore: runtime.observabilityStore)
                     outcome = await executor.execute(tool: pending.toolCall, isUserInitiated: true)
                 } else {
                     controller.clearApproval(runID: pending.runId, id: approval.id)

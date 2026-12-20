@@ -683,6 +683,28 @@ final class IOSJsSandboxEngineTests: XCTestCase {
 
     // MARK: - P3-d 安全审查：yield 后嵌套 gate 的诚实错误
 
+    func testAbandonedPluginCannotReadNewRuntimeEvents() async {
+        let completion = IOSJsSandboxResultBox()
+        let store = IOSAgentObservabilityStore()
+        store.recordEvent(kind: .lifecycle, target: "runtime_status", outcome: "resumed")
+        let result = await IOSJsSandboxEngine().evaluate(
+            code: """
+            const until = Date.now() + 150;
+            while (Date.now() < until) {}
+            try { host.events()?.length ?? 0 } catch (_) { 0 }
+            """,
+            timeoutMs: 30,
+            pluginBridge: IOSJsSandboxPluginBridge(eventsProvider: { limit, kind, since in
+                store.eventsJSON(limit: limit, kind: kind, sinceMs: since)
+            }),
+            restrictedPluginMode: true,
+            completion: { completion.store($0) }
+        )
+        XCTAssertEqual(result, .timedOut(timeoutMs: 30))
+        let final = await completion.waitForValue()
+        XCTAssertEqual(final, .success(result: "0", logs: []))
+    }
+
     func testNestedCallsAfterTimeoutYieldFailHonestlyWithClosedGate() async {
         // P3-c abandon 语义：超时后调用方收到 .timedOut，脚本仍在自己的队列跑；
         // 第一个嵌套调用阻塞在宿主执行上，宿主返回后脚本继续——此时 gate 已关，
