@@ -343,6 +343,8 @@ extension ChatView {
                                 && voiceCallSession.presentationMode == .inlineTalkBar {
                                 VoiceCallTalkBarView(
                                     session: voiceCallSession,
+                                    viewModel: viewModel,
+                                    onPickFile: presentFileImporter,
                                     ttsLevelMeter: IOSTTSPlayer.shared.levelMeter,
                                     onTakePhoto: presentCamera,
                                     onPickPhoto: presentPhotosPicker,

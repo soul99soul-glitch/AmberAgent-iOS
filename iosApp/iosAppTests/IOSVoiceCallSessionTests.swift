@@ -1579,6 +1579,133 @@ final class IOSVoiceCallSessionTests: XCTestCase {
 
     // MARK: - Helpers
 
+    func testReadingMarkdownAndBoundaries() {
+        XCTAssertEqual(VoiceReading.split("# 第一章\n\n> **月光**和[星星](https://example.org)\n---\n_夜_ *风* \u{60}雨\u{60}"),
+                       ["第一章\n\n月光和星星\n\n夜 风 雨"])
+        let sentence = String(repeating: "风", count: 95) + "。"
+        let text = String(repeating: sentence, count: 15)
+        let pieces = VoiceReading.split(text)
+        XCTAssertEqual(pieces.joined(), text)
+        XCTAssertEqual(pieces.count, 3)
+        XCTAssertTrue(pieces.allSatisfy { $0.hasSuffix("。") && $0.count <= 600 })
+        let long = String(repeating: "花", count: 630) + "。"
+        XCTAssertEqual(VoiceReading.split(long), [long])
+    }
+
+    func testReadingTypedMessageUsesOnlyCallTransport() async throws {
+        for realtime in [true, false] {
+            let settings = makeIsolatedSettingsStore()
+            let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+            let transport = StubVoiceCallTransport()
+            transport.handlesFullDuplexAudio = realtime
+            let session = VoiceCallSession(permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+                audioPipeline: StubVoiceAudioPipeline(), asrFactory: { _ in StubVoiceASRService() }, transportFactory: { transport })
+            await session.startCall(viewModel: vm, sharedSettings: settings)
+            defer { session.endCall() }
+            XCTAssertTrue(session.sendCallText("用一句话回答"))
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(vm.messages.filter { $0.role == .user && $0.toText() == "用一句话回答" }.count, 1)
+            XCTAssertFalse(vm.isGenerationActive)
+            if realtime {
+                XCTAssertTrue(transport.contexts.last?.contains("用一句话回答") == true)
+                XCTAssertEqual(transport.channels.last ?? nil, .speakable)
+            } else {
+                XCTAssertEqual(transport.submittedUtterances, ["用一句话回答"])
+            }
+        }
+    }
+
+    func testReadingAutomaticContinuationAndInterruptions() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let transport = StubVoiceCallTransport()
+        transport.handlesFullDuplexAudio = true
+        let session = VoiceCallSession(permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(), transportFactory: { transport })
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        let text = ["甲","乙","丙"].map { String(repeating: $0, count: 420) + "。" }.joined(separator: "\n\n")
+        let file = SelectedDocumentReadResult(fileName: "月色.md", fileType: "text", totalBytes: Int64(text.utf8.count),
+            bytesRead: text.utf8.count, characterCount: text.count, preview: text, isTruncated: false, note: nil)
+        XCTAssertTrue(session.sendCallText("", file: file))
+        for _ in 0..<60 where transport.contexts.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(session.reading.title, "月色")
+        XCTAssertEqual(session.reading.chunks.count, 3)
+        XCTAssertTrue(transport.contexts.last?.contains("甲") == true)
+        XCTAssertFalse(vm.isGenerationActive)
+        XCTAssertTrue(vm.messages.contains { $0.role == .user && $0.toText().contains("月色.md") })
+        transport.callbacks?.onAssistantTranscriptCompleted?("甲", false)
+        try await Task.sleep(for: .milliseconds(750))
+        XCTAssertEqual(session.reading.currentIndex, 1)
+        XCTAssertTrue(transport.contexts.last?.contains("乙") == true)
+        transport.callbacks?.onUserTranscriptDelta?("u","等一下")
+        XCTAssertEqual(session.reading.state, .pausedForChat)
+        transport.callbacks?.onUserTurnCompleted?("u","接着读")
+        XCTAssertEqual(session.reading.state, .reading)
+        XCTAssertTrue(session.sendCallText("这是谁？"))
+        XCTAssertEqual(session.reading.state, .pausedForChat)
+        XCTAssertTrue(session.sendCallText("重念这段"))
+        XCTAssertEqual(session.reading.currentIndex, 1)
+        XCTAssertTrue(session.sendCallText("下一段"))
+        XCTAssertEqual(session.reading.currentIndex, 2)
+        XCTAssertTrue(session.sendCallText("跳过"))
+        XCTAssertEqual(session.reading.state, .completed)
+        XCTAssertTrue(session.sendCallText("别念了"))
+        XCTAssertEqual(session.reading.state, .idle)
+    }
+
+    func testReadingCascadedWaitsForAudioAndStopsAtLastChunk() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let profile = TtsEngineProfile(id: "read", name: "Read", provider: .openaiCompatible,
+            baseUrl: "https://example.test/v1", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
+            model: "tts", voiceId: "coral", speed: 1, instructions: "", streaming: true)
+        settings.upsertTtsProfile(profile, apiKey: "test-only", activate: true)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let transport = StubVoiceCallTransport()
+        let backend = StubCallAudioBackend()
+        let cloud = RecordingMiniMaxCallTTS()
+        let session = VoiceCallSession(permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(), ttsPlayer: IOSTTSPlayer(cloudSynthesizer: cloud, playbackBackend: backend),
+            asrFactory: { _ in StubVoiceASRService() }, transportFactory: { transport })
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        XCTAssertTrue(session.sendCallText("朗读：\n" + String(repeating: "花开", count: 210) + "。\n\n第二段。"))
+        for _ in 0..<100 where backend.playedCount == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(session.reading.chunks.count, 2)
+        XCTAssertEqual(session.reading.currentIndex, 0)
+        XCTAssertTrue(transport.submittedUtterances.isEmpty)
+        var finished = 0
+        for _ in 0..<200 where session.reading.state != .completed {
+            if backend.playedCount > finished {
+                finished += 1
+                backend.finishCurrent()
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(session.reading.state, .completed)
+        XCTAssertTrue(cloud.recordedRequests().last?.text.contains("第二段") == true)
+    }
+
+    func testReadingFindsPreviousDocument() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        for title in ["旧书.md", "新书.txt"] {
+            let file = SelectedDocumentReadResult(fileName: title, fileType: "text", totalBytes: 12, bytesRead: 12,
+                characterCount: 4, preview: "星光点点", isTruncated: false, note: nil)
+            _ = vm.appendUserMessage(text: ChatViewModel.promptText(userText: "", selectedFilePreview: file), images: [])
+        }
+        let transport = StubVoiceCallTransport()
+        transport.handlesFullDuplexAudio = true
+        let session = VoiceCallSession(permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(), transportFactory: { transport })
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        transport.callbacks?.onUserTurnCompleted?("u", "念一下我刚发的小说")
+        for _ in 0..<60 where session.reading.state == .idle { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(session.reading.title, "新书")
+        XCTAssertEqual(session.reading.current, "星光点点")
+    }
+
     private func makeIsolatedSettingsStore() -> IOSSharedSettingsStore {
         let suite = "VoiceCallTest-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

@@ -740,7 +740,7 @@ final class DocumentAccessStore {
         )
     }
 
-    nonisolated private static func decodeText(_ data: Data) -> String? {
+    nonisolated static func decodeText(_ data: Data) -> String? {
         if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) {
             return String(data: data, encoding: .utf16)
         }

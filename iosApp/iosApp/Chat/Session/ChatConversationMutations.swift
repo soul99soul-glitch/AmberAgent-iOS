@@ -6,7 +6,7 @@ import SwiftUI
 @preconcurrency import Shared
 
 extension ChatViewModel {
-    private func rejectMessageMutationIfNeeded(in state: ChatConversationRunState? = nil) -> Bool {
+    func rejectMessageMutationIfNeeded(in state: ChatConversationRunState? = nil) -> Bool {
         guard let store = conversationStore, let id = (state ?? currentRun.state).conversationId,
               store.isMessageMutationInProgress(for: id) else { return false }
         if isCurrentConversation(id) { configurationError = IOSConversationStore.messageMutationPendingMessage }
@@ -117,7 +117,7 @@ extension ChatViewModel {
 
     /// Sends a committed voice-call utterance directly through the active conversation's
     /// real Agent pipeline without touching or clearing any text composer draft.
-    func sendVoiceCallMessage(_ text: String, delegationItemId: String? = nil, voiceCallId: String? = nil) -> ChatAsyncTaskSlot? {
+    func sendVoiceCallMessage(_ text: String, delegationItemId: String? = nil, voiceCallId: String? = nil, visibleMessageID: String? = nil) -> ChatAsyncTaskSlot? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !rejectMessageMutationIfNeeded(),
@@ -137,7 +137,7 @@ extension ChatViewModel {
         configurationError = nil
         let metadata = delegationItemId.map { ChatVoiceDelegationMetadata.makeMetadata(delegationItemId: $0) }
             ?? voiceCallId.map(ChatVoiceCallMetadata.makeTranscriptMetadata(callId:))
-        let (digest, conversationId, messageId) = appendUserMessage(
+        let (digest, conversationId, messageId) = visibleMessageID.map { (chatInputDigest(for: trimmed), currentConversationId, $0) } ?? appendUserMessage(
             text: trimmed,
             images: [],
             metadata: metadata,

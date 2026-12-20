@@ -84,6 +84,11 @@ private struct VoiceCompanionCycleGlyphView: View {
 /// phase label + native `Text(since, style: .timer)`, speaking barge-in button, mute, and End pill.
 struct VoiceCallTalkBarView: View {
     let session: VoiceCallSession
+    let viewModel: ChatViewModel
+    let onPickFile: () -> Void
+    @State private var typing = false
+    @State private var draft = ""
+    @FocusState private var keyboardFocused: Bool
     let ttsLevelMeter: VoiceAudioLevelMeter
     var onTakePhoto: (() -> Void)? = nil
     var onPickPhoto: (() -> Void)? = nil
@@ -118,8 +123,14 @@ struct VoiceCallTalkBarView: View {
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
+            if let progress = session.reading.progress {
+                Text(progress).font(.caption).foregroundStyle(AmberTheme.foreground2)
+                    .lineLimit(1).truncationMode(.middle)
+            }
             if session.phase == .failed {
                 failedTalkBarContent
+            } else if typing {
+                callInput
             } else {
                 activeTalkBarContent
             }
@@ -129,11 +140,56 @@ struct VoiceCallTalkBarView: View {
         .sensoryFeedback(.start, trigger: session.readyHapticToken)
         .sensoryFeedback(.impact(weight: .medium), trigger: session.interruptedHapticToken)
         .sensoryFeedback(.error, trigger: session.errorHapticToken)
+        .onChange(of: viewModel.pendingSelectedFilePreview) { _, file in
+            if file != nil { typing = true }
+        }
         .accessibilityIdentifier("chat.voiceCall.talkBar")
     }
 
+    @ViewBuilder private var attachmentActions: some View {
+        Button(action: onPickFile) { Label("选文件（Markdown、TXT 等）", systemImage: "doc") }
+        if let onTakePhoto {
+            Button(action: onTakePhoto) { Label("随手拍给它看", systemImage: "camera") }
+        }
+        if let onPickPhoto {
+            Button(action: onPickPhoto) { Label("从相册发图", systemImage: "photo.on.rectangle") }
+        }
+    }
+
+    private var callInput: some View {
+        HStack(spacing: 8) {
+            Menu { attachmentActions } label: {
+                Image(systemName: "plus").frame(width: 32, height: 42)
+            }.accessibilityLabel("添加附件")
+            TextField("通话中发消息", text: $draft, axis: .vertical)
+                .lineLimit(1...4).focused($keyboardFocused)
+                .onAppear { keyboardFocused = typing }
+            Button {
+                keyboardFocused = false
+                typing = false
+            } label: {
+                Image(systemName: "waveform").frame(width: 32, height: 42)
+            }.accessibilityLabel("返回通话栏")
+            Button {
+                if session.sendCallText(draft, file: viewModel.pendingSelectedFilePreview) {
+                    draft = ""
+                    keyboardFocused = false
+                    typing = false
+                }
+            } label: {
+                Image(systemName: "arrow.up.circle.fill").font(.title)
+            }
+            .disabled(session.phase == .connecting || session.phase == .reconnecting || viewModel.isAttachingSelectedFile ||
+                (draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && viewModel.pendingSelectedFilePreview == nil))
+            .accessibilityLabel("发送给语音助手")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 4)
+        .composerDockGlass(cornerRadius: 24)
+        .tint(AmberTheme.accent)
+    }
+
     private var activeTalkBarContent: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             // 48pt brand circle orb badge — tap to expand optional immersive Amber Orb view.
             Button {
                 withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
@@ -249,38 +305,28 @@ struct VoiceCallTalkBarView: View {
                 .accessibilityLabel("打断说话")
             }
 
-            // In-call vision shortcut: take a photo or pick from album without hanging up
-            if onTakePhoto != nil || onPickPhoto != nil {
-                Menu {
-                    if let onTakePhoto {
-                        Button {
-                            AmberHaptics.trigger(.selection)
-                            onTakePhoto()
-                        } label: {
-                            Label("随手拍给它看", systemImage: "camera")
-                        }
-                    }
-                    if let onPickPhoto {
-                        Button {
-                            AmberHaptics.trigger(.selection)
-                            onPickPhoto()
-                        } label: {
-                            Label("从相册发图", systemImage: "photo.on.rectangle")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "camera.viewfinder")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(AmberTheme.foreground2)
-                        .frame(width: 36, height: 36)
-                        .background(AmberTheme.surface2.opacity(0.75), in: Circle())
-                        .overlay {
-                            Circle().stroke(AmberTheme.borderSoft.opacity(0.75), lineWidth: 0.6)
-                        }
-                }
-                .accessibilityLabel("通话中拍照或选图")
-                .accessibilityIdentifier("chat.voiceCall.visionPicker")
+            Button {
+                typing = true
+            } label: {
+                Image(systemName: "keyboard").frame(width: 32, height: 36)
             }
+            .accessibilityLabel("通话中打字")
+            .accessibilityIdentifier("chat.voiceCall.keyboard")
+
+            Menu {
+                attachmentActions
+            } label: {
+                Image(systemName: "camera.viewfinder")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(AmberTheme.foreground2)
+                    .frame(width: 36, height: 36)
+                    .background(AmberTheme.surface2.opacity(0.75), in: Circle())
+                    .overlay {
+                        Circle().stroke(AmberTheme.borderSoft.opacity(0.75), lineWidth: 0.6)
+                    }
+            }
+            .accessibilityLabel("通话中选择文件或图片")
+            .accessibilityIdentifier("chat.voiceCall.visionPicker")
 
             // Mute toggle
             Button {
