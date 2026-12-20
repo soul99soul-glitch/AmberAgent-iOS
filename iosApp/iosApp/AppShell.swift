@@ -770,6 +770,11 @@ struct AppShell: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             MacGatewayStore.shared.setDeviceToolAppActive(phase == .active)
             if phase == .active {
+                for provider in sharedSettings.snapshot.providers {
+                    guard provider.enabled, IOSCodexProviderResolver.isChatGptSiwcProvider(provider) else { continue }
+                    let client = IOSChatGptSiwcOAuthClient(providerId: provider.id.description())
+                    Task(priority: .utility) { await client.refreshOnActivation() }
+                }
                 MacGatewayStore.shared.startForegroundCrossDeviceEventStream()
                 if !MacGatewayStore.shared.deviceEventsPollSupported {
                     Task {

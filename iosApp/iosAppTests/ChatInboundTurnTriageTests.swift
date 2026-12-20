@@ -613,6 +613,29 @@ final class ChatInboundTurnTriageTests: XCTestCase {
         XCTAssertEqual(restarted.currentMessages.map { $0.toText() }, ["first", "second", "third"])
     }
 
+    func testRecoveryDropsTerminalTextWithoutReplayingMissingMessages() async throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await store.bootstrap()
+        let id = try XCTUnwrap(store.currentConversation?.id)
+        let queue = IOSSteerQueueStore(directoryURL: directory.appendingPathComponent("queue"))
+        let today = UIMessage.companion.user(prompt: "今天")
+        await store.saveCurrent(messages: [today])
+        queue.persist([
+            IOSSteerQueueEntry(id: "old", text: "你觉得呢", createdAt: Date(), status: .cancelled),
+            IOSSteerQueueEntry(id: "late", text: "卡了吗", createdAt: Date(), targetRunId: "ended"),
+            IOSSteerQueueEntry(id: "done", text: "已处理", createdAt: Date(), status: .consumed)
+        ], for: id)
+        let defaults = makeDefaults()
+        let vm = makeViewModel(defaults: defaults, sharedSettings: makeSharedSettings(defaults: defaults),
+                               store: store, steerQueueStore: queue)
+        vm.reloadFromStore()
+        await vm.steerQueueLoadTask?.value
+        XCTAssertEqual(vm.messages.map { $0.id }, [today.id])
+        XCTAssertTrue(vm.steerQueue.isEmpty)
+        XCTAssertTrue(queue.load(conversationId: id).isEmpty)
+    }
+
     func testCancelledFollowupSurvivesReloadAndRefillsAllAttachments() async throws {
         let (store, directory) = try makeStore()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -628,6 +651,7 @@ final class ChatInboundTurnTriageTests: XCTestCase {
         let defaults = makeDefaults()
         let viewModel = makeViewModel(defaults: defaults,
             sharedSettings: makeSharedSettings(defaults: defaults), store: store, steerQueueStore: queue)
+        await store.saveCurrent(messages: [viewModel.queuedUserMessage(entry, receipt: "queued")])
         viewModel.reloadFromStore()
         await viewModel.steerQueueLoadTask?.value
         XCTAssertEqual(viewModel.steerQueue.first?.status, .cancelled)
@@ -650,7 +674,9 @@ final class ChatInboundTurnTriageTests: XCTestCase {
         let removed = IOSSteerQueueEntry(id: "discard", text: "删除此补充", createdAt: Date(),
             selectedFile: IOSSteerQueuedFile(makeSampleSelectedFile(name: "draft.md", content: "private draft")),
             targetRunId: "ended-run", status: .cancelled)
-        let kept = IOSSteerQueueEntry(id: "keep", text: "保留此补充", createdAt: Date(), status: .cancelled)
+        let kept = IOSSteerQueueEntry(id: "keep", text: "保留此补充", createdAt: Date(),
+            selectedFile: IOSSteerQueuedFile(makeSampleSelectedFile(name: "keep.md", content: "keep")),
+            status: .cancelled)
         queue.persist([removed, kept], for: id)
         queue.persist([removed], for: otherID)
         let defaults = makeDefaults()

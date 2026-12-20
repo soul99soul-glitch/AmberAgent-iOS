@@ -207,7 +207,25 @@ final class ChatScheduledWakeTests: XCTestCase {
         XCTAssertTrue(saved)
         let provider = Provider()
         let viewModel = makeViewModel(store: store, provider: provider)
-        let task = makeTask(conversationID: conversationID, userMessage: originalRequest)
+        var task = makeTask(conversationID: conversationID, userMessage: originalRequest)
+        let line = await store.createExecutionLine(parent: conversationID, title: task.title)
+        let lineID = try XCTUnwrap(line)
+        let key = lineID.toHexDashString()
+        task.executionConversationID = key
+        let history = (1...40).flatMap { index in
+            [UIMessage.companion.user(prompt: "检查 \(index)"), UIMessage.companion.assistant(prompt: "完成")]
+        }
+        // An existing boundary keeps all 40 turns in the window after the saved wake becomes node 81.
+        let archived = UIMessage.companion.assistant(prompt: "上次巡检已完成")
+        let seeded = await store.save(messages: [archived] + history, to: lineID)
+        XCTAssertTrue(seeded)
+        await ChatEpisodeStore.shared.loadIfNeeded(conversationId: key, storage: store.storage)
+        let previous = try XCTUnwrap(ChatEpisodeStore.shared.sealCurrentEpisodeIfNeeded(
+            conversationId: key, messages: [archived], reason: .manualNewTopic, isExecutionLine: true
+        ))
+        await ChatEpisodeStore.shared.flushPendingWritesForTesting()
+        ChatEpisodeStore.shared.recordMessageTimestamp(conversationId: key,
+            messageId: history.last!.id.toHexDashString(), timestampMillis: 1)
         let reachedSave = expectation(description: "wake prompt reached durable save")
         var resumeSave: CheckedContinuation<Void, Never>?
         var claimCurrent = true
@@ -225,11 +243,13 @@ final class ChatScheduledWakeTests: XCTestCase {
         let cancelled = await preparing.value
         guard case .deferred = cancelled else { return XCTFail("Cancelled claim must defer: \(cancelled)") }
         XCTAssertNil(viewModel.host(runId: "cancelled-preparation"))
+        XCTAssertEqual(ChatEpisodeStore.shared.episodes(for: key).map(\.id), [previous.id])
         XCTAssertTrue(provider.request.0.isEmpty)
 
         let retryRunID = "wake-retry-\(UUID().uuidString)"
         let retry = await viewModel.startWakeTask(task, runID: retryRunID, isClaimCurrent: { true })
         XCTAssertEqual(retry, .started)
+        XCTAssertEqual(ChatEpisodeStore.shared.episodes(for: key).last?.afterMessageId, history.last?.id.toHexDashString())
         let terminal = try await waitForTerminal(viewModel, runID: retryRunID)
         XCTAssertEqual(terminal?.status, .completed)
         let executionIDs = try await store.storage.executionLineIds(parentId: conversationID)

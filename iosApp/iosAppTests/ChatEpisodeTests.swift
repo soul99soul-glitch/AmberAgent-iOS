@@ -142,6 +142,29 @@ final class ChatEpisodeTests: XCTestCase {
         }
     }
 
+    func testDelayedArchiveAnchorCannotAbsorbNewerMessages() async throws {
+        try await withFixture { f in
+            let key = try XCTUnwrap(f.conversationStore.currentConversation?.id).toHexDashString()
+            let store = ChatEpisodeStore(storage: f.conversationStore.storage, baseDirectoryURL: f.root)
+            let old = UIMessage.companion.user(prompt: "昨天")
+            let answer = UIMessage.companion.assistant(prompt: "已回复")
+            let today = UIMessage.companion.user(prompt: "今天")
+            await f.conversationStore.saveCurrent(messages: [old, answer, today])
+            await store.loadIfNeeded(conversationId: key)
+            XCTAssertNotNil(store.sealCurrentEpisodeIfNeeded(conversationId: key, messages: [old, answer], reason: .manualNewTopic))
+            await store.flushPendingWritesForTesting()
+            await store.syncMessageSeqs(for: key)
+            let delayed = [today, answer]
+            XCTAssertTrue(store.timelineBoundaries(conversationId: key, messages: delayed).isEmpty)
+            XCTAssertNil(store.activeBoundaryMessageId(for: key, in: delayed))
+            XCTAssertEqual(store.timelineBoundaries(conversationId: key, messages: [old, answer, today]).first?.afterMessageId,
+                           answer.id.toHexDashString())
+            store.recordMessageTimestamp(conversationId: key, messageId: today.id.toHexDashString(), timestampMillis: 1)
+            XCTAssertNil(store.evaluateAutoSealReason(conversationId: key, existingMessages: [today],
+                incomingMillis: 86_400_001, exemptFromTimeSplits: false, tokenThreshold: nil))
+        }
+    }
+
     func testAutomaticThreeHourIdleGapSealsPriorEpisodeBeforeNewMessage() async throws {
         try await withFixture { f in
             let convId = try XCTUnwrap(f.conversationStore.currentConversation?.id)

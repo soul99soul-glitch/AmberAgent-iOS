@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import Network
 import Security
+import os
 @preconcurrency import Shared
 
 enum IOSChatGptSiwcConstants {
@@ -19,6 +20,7 @@ enum IOSChatGptSiwcConstants {
     static let dynamicClientId = "dynamic_agent_client"
     static let agentNameHint = "Amber"
     static let callbackPath = "/auth/callback"
+    static let regionDeniedMessage = "ChatGPT 登录刷新失败（HTTP 403）。auth.openai.com 拒绝了当前地区或代理节点的请求。若 VPN 刚唤醒，请等连接稳定后重试，并检查代理分流规则和节点。"
     static let refreshSkewMillis: Int64 = 120_000
     static let fallbackTokenLifetimeMillis: Int64 = 3_600_000
     static let jwtClockSkewSeconds: TimeInterval = 60
@@ -966,19 +968,32 @@ final class IOSChatGptSiwcLoopbackServer: @unchecked Sendable {
 
 // MARK: - Main SIWC OAuth client
 
+// A lost response after uploading a rotating refresh grant is unsafe to replay.
+private final class SiwcRefreshUpload: NSObject, URLSessionTaskDelegate {
+    let sentBody = OSAllocatedUnfairLock(initialState: false)
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        if totalBytesSent > 0 { sentBody.withLock { $0 = true } }
+    }
+}
+
 actor IOSChatGptSiwcOAuthClient {
     private let providerId: String
     private let session: URLSession
     private let jwksCache: IOSChatGptSiwcJwksCache
+    private let makeSession: @Sendable (URLSessionConfiguration) -> URLSession
 
     init(
         providerId: String,
         session: URLSession = .shared,
-        jwksCache: IOSChatGptSiwcJwksCache = .shared
+        jwksCache: IOSChatGptSiwcJwksCache = .shared,
+        makeSession: @escaping @Sendable (URLSessionConfiguration) -> URLSession = { URLSession(configuration: $0) }
     ) {
         self.providerId = providerId
         self.session = session
         self.jwksCache = jwksCache
+        self.makeSession = makeSession
     }
 
     nonisolated static func cached(providerId: String) -> IOSChatGptSiwcCredentials? {
@@ -1206,7 +1221,18 @@ actor IOSChatGptSiwcOAuthClient {
         try await validCredentials().accessToken
     }
 
-    private func validCredentials(afterRejection rejected: IOSChatGptSiwcCredentials? = nil) async throws -> IOSChatGptSiwcCredentials {
+    func refreshOnActivation() async {
+        guard let current = IOSChatGptSiwcAuthStore.load(providerId: providerId),
+              !current.canReuse(rejectedAccessToken: nil),
+              await IOSChatGptSiwcResolveCoordinator.shared.beginPreflight(providerId: providerId) else { return }
+        do {
+            _ = try await validCredentials(silent: true)
+        } catch {
+            NSLog("[SIWC] 前台预刷新失败，保留登录状态")
+        }
+    }
+
+    private func validCredentials(afterRejection rejected: IOSChatGptSiwcCredentials? = nil, silent: Bool = false) async throws -> IOSChatGptSiwcCredentials {
         guard let current = IOSChatGptSiwcAuthStore.load(providerId: providerId) else {
             throw IOSChatGptSiwcOAuthError(message: "尚未登录 ChatGPT 套餐，请先点击 Continue with ChatGPT 完成授权。")
         }
@@ -1222,11 +1248,35 @@ actor IOSChatGptSiwcOAuthClient {
                 throw IOSChatGptSiwcOAuthError(message: "ChatGPT 登录账号已变更，已取消令牌刷新。")
             }
             if latest.canReuse(rejectedAccessToken: rejected?.accessToken) { return latest }
-            return try await refresh(latest)
+            return try await refresh(latest, silent: silent)
         }
     }
 
-    private func refresh(_ current: IOSChatGptSiwcCredentials) async throws -> IOSChatGptSiwcCredentials {
+    private static func regionDenied(_ data: Data, _ response: URLResponse) -> Bool {
+        guard (response as? HTTPURLResponse)?.statusCode == 403, !isUnusableRefreshTokenResponse(data) else { return false }
+        let body = String(decoding: data, as: UTF8.self).lowercased()
+        return body.contains("unsupported_country_region_territory") ||
+            body.contains("country, region, or territory not supported")
+    }
+
+    private func sendRefresh(_ request: URLRequest, current: IOSChatGptSiwcCredentials) async throws -> (Data, URLResponse) {
+        let upload = SiwcRefreshUpload()
+        do {
+            let (data, response) = try await session.data(for: request, delegate: upload)
+            if !Self.regionDenied(data, response) { return (data, response) }
+        } catch {
+            guard Self.isTransientTransport(error), !upload.sentBody.withLock({ $0 }) else { throw error }
+        }
+        try await Task.sleep(for: .milliseconds(400))
+        guard IOSChatGptSiwcAuthStore.load(providerId: providerId) == current else {
+            throw IOSChatGptSiwcOAuthError(message: "ChatGPT 登录状态已变更，已取消令牌刷新。")
+        }
+        let fresh = makeSession(.ephemeral)
+        defer { fresh.finishTasksAndInvalidate() }
+        return try await fresh.data(for: request)
+    }
+
+    private func refresh(_ current: IOSChatGptSiwcCredentials, silent: Bool) async throws -> IOSChatGptSiwcCredentials {
         let form = Self.formEncode([
             "grant_type": "refresh_token",
             "refresh_token": current.refreshToken,
@@ -1240,13 +1290,15 @@ actor IOSChatGptSiwcOAuthClient {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = Data(form.utf8)
 
-        // A lost response may already have rotated the refresh token. Do not replay this grant.
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await sendRefresh(request, current: current)
+        if Self.regionDenied(data, response) {
+            throw IOSChatGptSiwcOAuthError(message: IOSChatGptSiwcConstants.regionDeniedMessage)
+        }
         try Task.checkCancellation()
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             if (400..<500).contains(status), Self.isUnusableRefreshTokenResponse(data) {
-                _ = IOSChatGptSiwcAuthStore.clearSession(providerId: providerId, matching: current)
+                if !silent { _ = IOSChatGptSiwcAuthStore.clearSession(providerId: providerId, matching: current) }
                 throw Self.oauthError("ChatGPT 会话已失效，请重新登录", status: status, body: data)
             }
             throw Self.oauthError("ChatGPT SIWC 令牌刷新失败", status: status, body: data)
@@ -1263,7 +1315,7 @@ actor IOSChatGptSiwcOAuthClient {
             fallback: current.scope
         )
         guard Self.hasRequiredDirectTokenScope(refreshedScope) else {
-            _ = IOSChatGptSiwcAuthStore.clearSession(providerId: providerId, matching: current)
+            if !silent { _ = IOSChatGptSiwcAuthStore.clearSession(providerId: providerId, matching: current) }
             throw IOSChatGptSiwcOAuthError(
                 message: "刷新后的 ChatGPT 授权缺少 \(IOSChatGptSiwcConstants.requiredDirectTokenScope) 权限，请重新登录。"
             )
@@ -1547,6 +1599,15 @@ actor IOSChatGptSiwcResolveCoordinator {
         let providerId: String
         let clientId: String
         let subject: String?
+    }
+
+    private var lastPreflight: [String: ContinuousClock.Instant] = [:]
+
+    func beginPreflight(providerId: String) -> Bool {
+        let now = ContinuousClock.now
+        if let last = lastPreflight[providerId], now - last < .seconds(30) { return false }
+        lastPreflight[providerId] = now
+        return true
     }
 
     private var inFlight: [Key: Task<IOSChatGptSiwcCredentials, Error>] = [:]

@@ -97,13 +97,6 @@ extension ChatViewModel {
             return .deferred("任务执行线正在更新，等待更新完成后续跑。")
         }
 
-        _ = sealActiveEpisodeIfNeeded(
-            trigger: .scheduledWake,
-            incomingMillis: Int64(Date().timeIntervalSince1970 * 1_000.0),
-            conversationId: executionConversationID,
-            messages: storedMessages,
-            isExecutionLine: executionConversationID != parentConversationID
-        )
         let wakeMessage: UIMessage
         do { wakeMessage = try Self.scheduledWakeMessage(task) }
         catch { return .failed("未能准备续跑来源资料：\(error.localizedDescription)") }
@@ -132,6 +125,15 @@ extension ChatViewModel {
             return .deferred(configurationIssue?.message ?? ChatConfigurationIssue.missingProvider.message)
         }
 
+        // A deferred attempt may already have saved this wake. Keep it in the new episode on retry.
+        let priorMessages = storedMessages.last?.id == wakeMessage.id ? Array(storedMessages.dropLast()) : storedMessages
+        _ = sealActiveEpisodeIfNeeded(
+            trigger: .scheduledWake,
+            incomingMillis: Int64(Date().timeIntervalSince1970 * 1_000.0),
+            conversationId: executionConversationID,
+            messages: priorMessages,
+            isExecutionLine: executionConversationID != parentConversationID
+        )
         AmberHubStore.shared.bindWakeMemoryOwner(
             parentConversationID.toHexDashString(), for: executionConversationID.toHexDashString()
         )

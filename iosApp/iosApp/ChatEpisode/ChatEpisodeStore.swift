@@ -289,7 +289,8 @@ final class ChatEpisodeStore {
     ) -> ChatEpisodeSealReason? {
         guard let key = normalizedKey(conversationId) else { return nil }
         let activeSlice = unsealedNonSystemMessages(for: key, in: existingMessages)
-        guard let last = activeSlice.last, let lastVisible = activeSlice.last(where: ChatMessageProjector.isVisibleInTimeline) else {
+        guard let last = activeSlice.last, let lastVisible = activeSlice.last(where: ChatMessageProjector.isVisibleInTimeline),
+              lastVisible.role != .user else {
             return nil
         }
         let lastTimestamp = resolvedTimestampMillis(for: last, conversationId: key)
@@ -342,7 +343,7 @@ final class ChatEpisodeStore {
         guard let key = normalizedKey(conversationId) else { return nil }
         let unsealed = unsealedNonSystemMessages(for: key, in: existingMessages)
             .filter(ChatMessageProjector.isVisibleInTimeline)
-        guard let lastActiveMessage = unsealed.last,
+        guard let lastActiveMessage = unsealed.last, lastActiveMessage.role != .user,
               let lastMillis = resolvedTimestampMillis(for: lastActiveMessage, conversationId: key) else {
             return nil
         }
@@ -678,24 +679,23 @@ final class ChatEpisodeStore {
         let stored = ledger(for: key).episodes
         guard !stored.isEmpty else { return [] }
 
-        let existingIds = Set(messages.map(ChatMessageProjector.messageId(for:)))
         let seqMap = messageSeqByConversation[key] ?? [:]
-        var seenAnchors = Set<String>()
+        let windowIds = messages.map(ChatMessageProjector.messageId(for:))
+        var upperBound = windowIds.endIndex
         var boundaries: [ChatContextCompactBoundary] = []
 
-        for episode in stored {
-            guard let anchor = resolveWindowAnchorMessageId(
+        // Older episodes must end before every newer visible boundary, even during partial seq hydration.
+        for episode in stored.reversed() {
+            guard let index = resolveWindowAnchorIndex(
                 for: episode,
-                in: messages,
-                existingIds: existingIds,
+                in: windowIds[..<upperBound],
                 seqMap: seqMap
-            ), seenAnchors.insert(anchor).inserted else {
-                continue
-            }
+            ) else { continue }
+            upperBound = index
             boundaries.append(
                 ChatContextCompactBoundary(
                     id: "episode-\(episode.id)",
-                    afterMessageId: anchor,
+                    afterMessageId: windowIds[index],
                     coveredMessageIds: [],
                     state: ChatContextCompactState(
                         status: .completed,
@@ -711,7 +711,7 @@ final class ChatEpisodeStore {
                 )
             )
         }
-        return boundaries
+        return boundaries.reversed()
     }
 
     // MARK: - Proactive Insight Signal Notification
@@ -1323,20 +1323,16 @@ final class ChatEpisodeStore {
 
         // Primary path (§3.1): seq-based boundary (`seq <= latest.endSeq` is sealed; `seq > latest.endSeq` is active).
         if latest.endSeq != Int64.min, let seqMap = messageSeqByConversation[key], !seqMap.isEmpty {
-            var sawAnyKnownSeq = false
-            for idx in stride(from: nonSystemMessages.count - 1, through: 0, by: -1) {
-                let msgId = ChatMessageProjector.messageId(for: nonSystemMessages[idx])
-                if let seq = seqMap[msgId] {
-                    sawAnyKnownSeq = true
-                    if seq <= latest.endSeq {
-                        return idx
-                    }
-                }
+            var boundary: Int?
+            for (index, message) in nonSystemMessages.enumerated() {
+                let id = ChatMessageProjector.messageId(for: message)
+                guard let seq = seqMap[id] else { continue }
+                // Once the active suffix starts, a delayed old ID cannot extend the sealed prefix.
+                if seq > latest.endSeq { return boundary }
+                if seq == latest.endSeq { return index }
+                boundary = index
             }
-            if sawAnyKnownSeq {
-                // Every known message in this window has `seq > latest.endSeq` (all sealed messages are before this window or deleted).
-                return nil
-            }
+            if let boundary { return boundary }
         }
 
         // Fallback when seq map has not yet been populated for these in-memory messages.
@@ -1361,32 +1357,24 @@ final class ChatEpisodeStore {
         return nil
     }
 
-    private func resolveWindowAnchorMessageId(
+    private func resolveWindowAnchorIndex(
         for episode: ChatEpisodeRecord,
-        in messages: [UIMessage],
-        existingIds: Set<String>,
+        in windowIds: ArraySlice<String>,
         seqMap: [String: Int64]
-    ) -> String? {
-        if existingIds.contains(episode.afterMessageId) {
-            return episode.afterMessageId
-        }
-        if existingIds.contains(episode.endMessageId) {
-            return episode.endMessageId
-        }
-        if episode.hasValidSeqRange, !seqMap.isEmpty {
-            for message in messages.reversed() {
-                let msgId = ChatMessageProjector.messageId(for: message)
-                if let seq = seqMap[msgId], seq >= episode.startSeq && seq <= episode.endSeq {
-                    return msgId
-                }
+    ) -> Int? {
+        var anchor: Int?
+        for index in windowIds.indices {
+            let id = windowIds[index]
+            if episode.hasValidSeqRange, let seq = seqMap[id] {
+                if seq > episode.endSeq { break }
+                if seq == episode.endSeq { return index }
+                if seq >= episode.startSeq { anchor = index }
+            } else if id == episode.afterMessageId || id == episode.endMessageId ||
+                        (!episode.hasValidSeqRange && episode.messageIds.contains(id)) {
+                anchor = index
             }
-            // If seqs are known for the window and none fall in `[startSeq, endSeq]`, this episode is outside the window.
-            return nil
         }
-        if !episode.messageIds.isEmpty {
-            return episode.messageIds.reversed().first { existingIds.contains($0) }
-        }
-        return nil
+        return anchor
     }
 
     private func ensureMonotonicInMemorySeqs(for key: String, messages: [UIMessage]) {

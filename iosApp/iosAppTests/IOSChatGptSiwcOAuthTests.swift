@@ -479,6 +479,67 @@ final class IOSChatGptSiwcOAuthTests: XCTestCase {
         XCTAssertEqual(persisted?.refreshToken, "refresh_v2_rotated")
     }
 
+    @MainActor
+    func testRefreshRetriesRegionAndUnsentTransportOnceOnFreshSession() async throws {
+        for transport in [false, true] {
+            let id = "siwc-retry-\(UUID())"
+            defer { IOSChatGptSiwcAuthStore.clearAll(providerId: id) }
+            let account = credentials(for: "expired", expiresAtMillis: 1)
+            XCTAssertTrue(IOSChatGptSiwcAuthStore.save(providerId: id, credentials: account))
+            let initial = makeMockSession()
+            let client = IOSChatGptSiwcOAuthClient(providerId: id, session: initial, makeSession: { config in
+                XCTAssertEqual(config.urlCache?.diskCapacity, 0)
+                config.protocolClasses = [SiwcMockURLProtocol.self]
+                config.httpAdditionalHeaders = ["X-Test-Fresh": "yes"]
+                return URLSession(configuration: config)
+            })
+            var fresh: [Bool] = []
+            SiwcMockURLProtocol.handler = { request in
+                fresh.append(request.value(forHTTPHeaderField: "X-Test-Fresh") == "yes")
+                if transport { throw URLError(.networkConnectionLost) }
+                return (403, Data((fresh.count == 1
+                    ? #"{"error":{"code":"unsupported_country_region_territory"}}"#
+                    : #"{"error":{"message":"Country, region, or territory not supported"}}"#).utf8))
+            }
+            do {
+                _ = try await client.getValidAccessToken()
+                XCTFail("Persistent failure should reach the caller")
+            } catch {
+                if transport {
+                    XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+                } else {
+                    let message = ChatViewModel.userFacingGenerationError("请求错误：\(error.localizedDescription)")
+                    XCTAssertTrue(message.contains("auth.openai.com"))
+                    XCTAssertTrue(message.contains("代理分流"))
+                    XCTAssertFalse(message.contains("服务商配置"))
+                }
+            }
+            XCTAssertEqual(fresh, [false, true])
+            XCTAssertEqual(IOSChatGptSiwcAuthStore.load(providerId: id), account)
+        }
+    }
+
+    func testActivationSkipsFreshTokensAndThrottlesFailedPreflightWithoutClearingSession() async throws {
+        let id = "siwc-active-\(UUID())"
+        defer { IOSChatGptSiwcAuthStore.clearAll(providerId: id) }
+        let client = IOSChatGptSiwcOAuthClient(providerId: id, session: makeMockSession())
+        var count = 0
+        SiwcMockURLProtocol.handler = { _ in
+            count += 1
+            return (401, Data(#"{"error":"invalid_grant"}"#.utf8))
+        }
+        await client.refreshOnActivation()
+        XCTAssertTrue(IOSChatGptSiwcAuthStore.save(providerId: id, credentials: credentials(for: "test")))
+        await client.refreshOnActivation()
+        XCTAssertEqual(count, 0)
+        let expiring = credentials(for: "test", expiresAtMillis: Int64(Date().timeIntervalSince1970 * 1000) + 30_000)
+        XCTAssertTrue(IOSChatGptSiwcAuthStore.save(providerId: id, credentials: expiring))
+        await client.refreshOnActivation()
+        await IOSChatGptSiwcOAuthClient(providerId: id, session: makeMockSession()).refreshOnActivation()
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(IOSChatGptSiwcAuthStore.load(providerId: id), expiring)
+    }
+
     // MARK: - Model list filtering & ordering
 
     func testModel401FromPreviousAccountDoesNotRefreshReplacementAccount() async throws {
@@ -681,9 +742,9 @@ final class IOSChatGptSiwcOAuthTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func credentials(for subject: String) -> IOSChatGptSiwcCredentials {
+    private func credentials(for subject: String, expiresAtMillis: Int64 = Int64(Date().timeIntervalSince1970 + 3600) * 1000) -> IOSChatGptSiwcCredentials {
         .init(clientId: "client-\(subject)", accessToken: "access-\(subject)", refreshToken: "refresh-\(subject)",
-              expiresAtMillis: Int64(Date().timeIntervalSince1970 + 3600) * 1000,
+              expiresAtMillis: expiresAtMillis,
               scope: IOSChatGptSiwcConstants.scope, idToken: nil, subject: subject, email: nil, name: nil)
     }
 

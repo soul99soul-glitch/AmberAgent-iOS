@@ -24,6 +24,10 @@ extension ChatViewModel {
     func projectQueuedEntry(_ entry: IOSSteerQueueEntry, receipt: String?, state: ChatConversationRunState,
                             reason: ChatMessageUpdateReason = .toolResultAppended) {
         let existingIndex = state.messages.firstIndex { $0.id.toHexDashString() == entry.messageId }
+        // A terminal receipt may update its original bubble, never recreate a paged-out message.
+        if existingIndex == nil && (entry.status == .cancelled || entry.status == .consumed || receipt == "not_applied") {
+            return
+        }
         let existingRunId = existingIndex.flatMap { idx -> String? in
             guard let part = state.messages[idx].parts.compactMap({ $0 as? UIMessagePart.Text }).first,
                   let runId = IosToolOutputJsonBridge.shared.metadataString(part: part, key: "chat_followup_run_id"),
@@ -149,7 +153,11 @@ extension ChatViewModel {
             case .received: "queued"
             case .routing, .consumed: nil
             }
-            projectQueuedEntry(entry, receipt: receipt, state: state)
+            projectQueuedEntry(state.steerQueue[index], receipt: receipt, state: state)
+        }
+        state.steerQueue.removeAll { entry in
+            entry.status == .cancelled && !entry.hasAttachments && !state.routingEntryIds.contains(entry.id) &&
+                !state.isCommittingSteerQueue
         }
         inboxIO.persistQueue(state.steerQueue, for: state.conversationId)
     }
