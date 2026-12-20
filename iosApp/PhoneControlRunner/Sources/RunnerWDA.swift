@@ -222,25 +222,29 @@ extension RunnerTests {
       return "diagnostic"
     }
     let probePID = IPURBridge.islandHitPID(at: point ?? CGPoint(x: screen.width / 2, y: 57))
-    let from: CGPoint, to: CGPoint
-    switch ExpandedIsland.plan(probePID: probePID, foregroundPID: foregroundPID, boardPID: pid,
+    let probeBundle = probePID > 0 && probePID != pid && probePID != foregroundPID
+      ? IPURBridge.bundleID(forPID: probePID) : nil
+    let from: CGPoint, to: CGPoint, hostPID: Int32
+    switch ExpandedIsland.plan(probePID: probePID, probeBundle: probeBundle,
+                               foregroundPID: foregroundPID, boardPID: pid,
                                screen: screen, over: point, snapshot: snapshot) {
     case .stop(let reason): return reason
-    case .swipe(let start, let end): (from, to) = (start, end)
+    case .swipe(let start, let end, let host): (from, to, hostPID) = (start, end, host)
     }
     IPURBridge.invalidateRequestCache()
     guard foreground().pid == foregroundPID, windowSizePoints() == screen,
-          IPURBridge.islandHitPID(at: from) == pid else { return "unsafe_target" }
+          IPURBridge.islandHitPID(at: from) == hostPID else { return "unsafe_target" }
     guard beginIslandSwipe(foregroundPID: foregroundPID) else { return "throttled" }
     guard IPURBridge.synthesizeDrag(from: from, to: to, duration: 0.15, pid: 0) == nil
     else { return "gesture_failed" }
-    Thread.sleep(forTimeInterval: 0.35)
+    // The title can disappear before SpringBoard releases the expanded hit area.
+    Thread.sleep(forTimeInterval: 0.5)
     IPURBridge.invalidateRequestCache()
     guard foreground().pid == foregroundPID, windowSizePoints() == screen,
           let after = snapshot() else { return "snapshot_failed" }
     guard ExpandedIsland.ownedPill(springBoard: after, title: ExpandedIsland.defaultTitle, screen: screen) == nil
     else { return "still_expanded" }
-    if let point, IPURBridge.islandHitPID(at: point) != foregroundPID { return "unsafe_target" }
+    guard IPURBridge.islandHitPID(at: point ?? from) == foregroundPID else { return "unsafe_target" }
     return "collapsed"
   }
 

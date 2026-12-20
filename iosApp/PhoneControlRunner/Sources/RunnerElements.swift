@@ -472,15 +472,20 @@ enum ExpandedIsland {
     return phases.contains(phase.trimmingCharacters(in: .whitespaces))
   }
 
+  // On device the pill is in SpringBoard's tree, but its content receives
+  // touches in Apple's separate continued-processing UI process.
+  static let progressBundle = "com.apple.ActivityProgress.ActivityProgressUI"
+
   enum Plan: Equatable {
     case stop(String)
-    case swipe(from: CGPoint, to: CGPoint)
+    case swipe(from: CGPoint, to: CGPoint, hostPID: Int32)
   }
 
-  static func plan(probePID: Int32, foregroundPID: Int32, boardPID: Int32,
+  static func plan(probePID: Int32, probeBundle: String? = nil, foregroundPID: Int32, boardPID: Int32,
                    screen: CGSize, over point: CGPoint?, snapshot: () -> UINode?) -> Plan {
     if probePID == foregroundPID { return .stop("not_present") }
-    if probePID > 0 && probePID != boardPID { return .stop("unsafe_target") }
+    let remote = probePID > 0 && probePID != boardPID
+    if remote && probeBundle != progressBundle { return .stop("unsafe_target") }
     // An unavailable first hit can still be resolved by the tree. Only a fresh
     // positive hit on the chosen start point can authorize the actual swipe.
     guard let tree = snapshot() else { return .stop("snapshot_failed") }
@@ -488,9 +493,17 @@ enum ExpandedIsland {
       return .stop(probePID > 0 ? "not_owned" : "probe_unavailable")
     }
     guard let swipe = collapseSwipe(pill: pill, allowFallback: true) else { return .stop("unsafe_target") }
+    let ancestors = RunnerTests.ancestors(of: pill)
+    if remote {
+      let client = "client-identifier:" + progressBundle
+      guard ([pill] + ancestors).contains(where: { node in
+        guard let fields = node.identifier?.split(separator: ",") else { return false }
+        return fields.contains(Substring(client))
+          && fields.contains("element-identifier:systemApertureElementIdentifierLiveActivity")
+      }) else { return .stop("unsafe_target") }
+    }
     // Notifications share SpringBoard's PID. Reject an overlapping banner in
     // another branch even if the island is still present behind it.
-    let ancestors = RunnerTests.ancestors(of: pill)
     for other in tree.descendants() where other !== pill {
       let rect = other.rect
       guard rect.width >= screen.width * 0.8, rect.height >= 60, rect.height <= 160,
@@ -499,7 +512,7 @@ enum ExpandedIsland {
             !RunnerTests.ancestors(of: other).contains(where: { $0 === pill }) else { continue }
       return .stop("unsafe_target")
     }
-    return .swipe(from: swipe.from, to: swipe.to)
+    return .swipe(from: swipe.from, to: swipe.to, hostPID: remote ? probePID : boardPID)
   }
 
   /// The owned pill, or nil when SpringBoard shows no expanded island titled `title`.

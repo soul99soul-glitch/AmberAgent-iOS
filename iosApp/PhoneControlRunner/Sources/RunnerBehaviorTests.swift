@@ -164,6 +164,31 @@ final class RunnerBehaviorTests: XCTestCase {
     XCTAssertEqual(ExpandedIsland.ownedPill(springBoard: board(island), title: "Amber", screen: screen)?.rect.maxY, 103)
   }
 
+  func testIslandAcceptsOnlyTheProgressHostOfTheAmberLiveActivity() {
+    // iPhone 18 Pro: the SpringBoard wrapper and the touch receiver have different PIDs.
+    let bundle = "com.apple.ActivityProgress.ActivityProgressUI"
+    let identifier = "jindo-container-view:1,client-identifier:\(bundle),element-identifier:systemApertureElementIdentifierLiveActivity"
+    let label = "Amber, 正在操作手机, 取消"
+    func plan(_ hitBundle: String, _ container: String, _ text: String) -> ExpandedIsland.Plan {
+      let frame = [14, 14, 374, 90]
+      let pill = axNode("Other", text, frame)
+      var wrapper = axNode("Other", nil, frame, [pill])
+      wrapper["rawIdentifier"] = container
+      let raw = axNode("Application", nil, [0, 0, 402, 874], [wrapper])
+      return ExpandedIsland.plan(probePID: 55, probeBundle: hitBundle, foregroundPID: 42, boardPID: 39,
+                                 screen: CGSize(width: 402, height: 874), over: nil) {
+        UINode(raw: raw, parent: nil, pid: 39)
+      }
+    }
+    XCTAssertEqual(plan(bundle, identifier, label),
+                   .swipe(from: CGPoint(x: 201, y: 77), to: CGPoint(x: 201, y: 4), hostPID: 55))
+    XCTAssertEqual(plan("app.other", identifier, label), .stop("unsafe_target"))
+    XCTAssertEqual(plan(bundle, "client-identifier:\(bundle)", label), .stop("unsafe_target"))
+    XCTAssertEqual(plan(bundle, identifier.replacingOccurrences(of: bundle, with: "app.other"), label),
+                   .stop("unsafe_target"))
+    XCTAssertEqual(plan(bundle, identifier, "Music, 正在操作手机, 取消"), .stop("not_owned"))
+  }
+
   func testIslandDoesNotSwipeThroughAnotherSpringBoardBanner() {
     let screen = CGSize(width: 402, height: 874)
     let island = axNode("Other", "Amber 正在操作手机", [12, 12, 378, 91])
