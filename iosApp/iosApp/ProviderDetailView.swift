@@ -16,6 +16,8 @@ struct ProviderDetailView: View {
     @State private var alert: ProviderDetailAlert?
     @State private var connectionStatus: ProviderConnectionStatus = .idle
     @State private var fetchState: ProviderModelFetchState = .idle
+    @State private var showsCandidates = false
+    @State private var removalGroup: ProviderModelGroup?
     @State private var availableModels: [Model] = []
     @State private var modelFetchTask: Task<Void, Never>?
     @State private var modelFetchRequestID: UUID?
@@ -77,7 +79,11 @@ struct ProviderDetailView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onAppear(perform: loadDraft)
-        .onChange(of: providerId) { _, _ in loadDraft() }
+        .onChange(of: providerId) { _, _ in
+            cancelModelFetch(clearAvailableModels: true)
+            showsCandidates = false
+            loadDraft()
+        }
         .onChange(of: sharedSettings.revision) { _, _ in loadDraft() }
         .onChange(of: settingsStore.apiKey) { _, _ in refreshCachedLegacyApiKey() }
         .onDisappear { cancelModelFetch() }
@@ -85,6 +91,19 @@ struct ProviderDetailView: View {
             get: { modelDraft == nil ? alert : nil },
             set: { alert = $0 }
         ), content: makeAlert)
+        .sheet(isPresented: $showsCandidates) {
+            ProviderModelCandidates(store: sharedSettings, providerId: providerId,
+                                    models: availableModels, magpie: gateway.isMagpieGateway)
+        }
+        .confirmationDialog("移除「\(removalGroup?.title ?? "")」中的 \(removalGroup?.entries.count ?? 0) 个模型？",
+                            isPresented: Binding(get: { removalGroup != nil }, set: { if !$0 { removalGroup = nil } }),
+                            titleVisibility: .visible, presenting: removalGroup) { group in
+            Button("移除 \(group.entries.count) 个模型", role: .destructive) {
+                if !sharedSettings.removeModels(group.entries.map(\.model), providerId: providerId) {
+                    showModelSaveFailure()
+                }
+            }
+        }
         .sheet(item: $modelDraft) { draft in
             ProviderModelEditorSheet(
                 draft: draft,
@@ -1150,9 +1169,21 @@ struct ProviderDetailView: View {
         let enabledLookup = ProviderModelListSupport.enabledModelLookup(from: currentEnabledModels)
         let availableEntries = ProviderModelListSupport.availableRowEntries(from: availableModels)
 
+        let hidden = sharedSettings.hiddenModelIDs[providerId] ?? []
+        let usePicker = usesCandidatePicker(availableModels)
+
         return ScrollView {
             LazyVStack(spacing: 0) {
-                AmberSectionLabel(text: "已启用模型")
+                modelActions
+                if usePicker && !availableEntries.isEmpty {
+                    Button {
+                        showsCandidates = true
+                    } label: {
+                        ProviderRowContent(title: "候选模型", subtitle: "", value: "\(availableEntries.count)", valueStyle: .accent)
+                    }
+                    .buttonStyle(.plain).padding(.horizontal, 16)
+                }
+                AmberSectionLabel(text: "已添加模型")
                 ProviderLazyFormGroup {
                     if enabledEntries.isEmpty {
                         ProviderStaticRow(
@@ -1161,44 +1192,56 @@ struct ProviderDetailView: View {
                             value: "空"
                         )
                     } else {
-                        ForEach(enabledEntries) { entry in
-                            let model = entry.model
-                            let selection = ProviderModelListSupport.defaultSelectionTitle(
-                                for: model,
-                                currentChatModelId: currentChatModelId,
-                                currentImageModelId: currentImageModelId
-                            )
-                            VStack(spacing: 0) {
-                                ProviderModelRow(
-                                    systemImage: selection == nil ? modelSystemImage(for: model) : "checkmark.circle.fill",
-                                    name: displayName(for: model),
-                                    badge: selection ?? modelTypeTitle(for: model),
-                                    summary: modelSummary(model),
-                                    isCurrent: selection != nil,
-                                    canSetCurrent: model.type == ModelType.chat || model.type == ModelType.image,
-                                    setCurrentTitle: model.type == ModelType.image ? "设为生图默认" : "设为聊天默认",
-                                    onEdit: {
-                                        modelDraft = ProviderModelDraft(model: model)
-                                    },
-                                    onSetCurrent: {
-                                        setCurrent(model)
-                                    },
-                                    onDelete: {
-                                        deleteModel(model)
-                                    }
-                                )
-                                .accessibilityIdentifier("provider.model.\(model.modelId)")
-                                if entry.showsDivider {
-                                    ProviderDetailDivider()
-                                }
+                        ProviderModelGroups(groups: ProviderModelGroup.groups(enabledEntries)) { group in
+                            let ids = Set(group.entries.map { $0.model.modelId })
+                            let allHidden = ids.isSubset(of: hidden)
+                            Button {
+                                sharedSettings.setHidden(!allHidden, modelIDs: ids, providerId: providerId)
+                            } label: {
+                                Image(systemName: allHidden ? "eye.slash" : "eye")
+                                    .foregroundStyle(allHidden ? AmberTheme.muted : AmberTheme.accent)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(allHidden ? "显示本组" : "隐藏本组")
+                            Button {
+                                removalGroup = group
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.subheadline)
+                                    .foregroundStyle(AmberTheme.muted)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除本组")
+                        } row: { model in
+                            let selection = ProviderModelListSupport.defaultSelectionTitle(
+                                for: model, currentChatModelId: currentChatModelId, currentImageModelId: currentImageModelId
+                            )
+                            let isHidden = hidden.contains(model.modelId)
+                            ProviderModelRow(
+                                isHidden: isHidden,
+                                name: displayName(for: model),
+                                badge: selection ?? modelTypeTitle(for: model),
+                                summary: modelSummary(model),
+                                isCurrent: selection != nil,
+                                canSetCurrent: model.type == .chat || model.type == .image,
+                                setCurrentTitle: model.type == .image ? "设为生图默认" : "设为聊天默认",
+                                onToggleVisibility: {
+                                    sharedSettings.setHidden(!isHidden, modelIDs: [model.modelId], providerId: providerId)
+                                },
+                                onEdit: { modelDraft = ProviderModelDraft(model: model) },
+                                onSetCurrent: { setCurrent(model) },
+                                onDelete: { deleteModel(model) }
+                            )
+                            .accessibilityIdentifier("provider.model.\(model.modelId)")
                         }
                     }
                 }
 
-                modelActions
-
-                if !availableEntries.isEmpty {
+                if !usePicker && !availableEntries.isEmpty {
                     AmberSectionLabel(text: isCodex ? "可用聊天模型与 GPT Image 生图预设" : "可用模型")
                     ProviderLazyFormGroup {
                         ForEach(availableEntries) { entry in
@@ -1488,6 +1531,10 @@ struct ProviderDetailView: View {
         loadDraft()
     }
 
+    private func usesCandidatePicker(_ models: [Model]) -> Bool {
+        gateway.isMagpieGateway || models.count > 8 || models.contains { $0.modelId.contains("/") }
+    }
+
     private func fetchModels(
         saveBeforeFetch: Bool = true,
         revealModels: Bool = false,
@@ -1520,6 +1567,7 @@ struct ProviderDetailView: View {
             if reportsConnectionStatus { connectionStatus = .failure(message) }
             return
         }
+        if gateway.isMagpieGateway { availableModels = [] }
         let headersAtStart = IOSProviderRequestHeaderStore.headers(for: providerId)
         let requestID = UUID()
         modelFetchRequestID = requestID
@@ -1539,13 +1587,8 @@ struct ProviderDetailView: View {
                     let result = try await MagpieGatewayModels.fetch(id: providerId, key: openAI.apiKey, config: config)
                     guard !Task.isCancelled, modelFetchRequestID == requestID,
                           sharedSettings.magpieRoutes.config(for: provider) == config else { return }
-                    guard sharedSettings.syncMagpieModels(providerId: providerId, models: result.models) else {
-                        throw NSError(domain: "Magpie", code: 1, userInfo: [
-                            NSLocalizedDescriptionKey: sharedSettings.credentialPersistenceError ?? "模型未能保存。"
-                        ])
-                    }
-                    models = []
-                    successMessage = "已通过\(result.route)同步 \(result.models.count) 个模型"
+                    models = result.models
+                    successMessage = "已通过\(result.route)获取 \(models.count) 个候选模型"
                 } else if IOSCodexProviderResolver.isChatGptSiwcProvider(provider),
                    let openAI = provider as? ProviderSetting.OpenAI {
                     let discovered = try await IOSChatGptSiwcOAuthClient(
@@ -1617,6 +1660,10 @@ struct ProviderDetailView: View {
                 }
                 guard !Task.isCancelled, modelFetchRequestID == requestID else { return }
                 availableModels = models
+                if !models.isEmpty && usesCandidatePicker(models) {
+                    selectedTab = .models
+                    showsCandidates = true
+                }
                 let message = successMessage ?? (models.isEmpty
                     ? IOSAppLocalization.string(
                         "连接成功，但服务商没有返回可列出的模型。可手动添加 Model ID。",
@@ -1835,7 +1882,7 @@ struct ProviderDetailView: View {
 
 }
 
-private struct ProviderLazyFormGroup<Content: View>: View {
+struct ProviderLazyFormGroup<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {

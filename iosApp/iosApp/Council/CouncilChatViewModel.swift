@@ -415,7 +415,11 @@ final class CouncilChatViewModel {
     var availableModelIds: [String] {
         var seen = Set<String>()
         var ids: [String] = []
-        for model in sharedSettings.resolveCurrentProviderSetting()?.models ?? []
+        _ = sharedSettings.revision
+        guard let provider = sharedSettings.resolveCurrentProviderSetting() else {
+            return currentModelId.isEmpty ? [] : [currentModelId]
+        }
+        for model in sharedSettings.pickerModels(in: provider, keeping: nil)
             where model.type == ModelType.chat {
             let modelId = model.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !modelId.isEmpty, seen.insert(modelId).inserted else { continue }

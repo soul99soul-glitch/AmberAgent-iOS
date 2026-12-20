@@ -272,8 +272,10 @@ extension IOSSharedSettingsStore {
     var chatModelIds: [String] {
         var seen = Set<String>()
         var ids: [String] = []
+        _ = revision
+        let current = snapshot.getCurrentChatModel()?.id.description()
         for provider in snapshot.providers {
-            for model in provider.models where model.type == ModelType.chat {
+            for model in pickerModels(in: provider, keeping: current) where model.type == ModelType.chat {
                 let modelId = model.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !modelId.isEmpty else { continue }
                 guard seen.insert(modelId).inserted else { continue }

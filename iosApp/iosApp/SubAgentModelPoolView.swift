@@ -23,7 +23,7 @@ struct SubAgentModelPoolView: View {
 
     private var availableModels: [IOSSharedSettingsStore.ChatModelOption] {
         let providers = sharedSettings.snapshot.providers
-        return sharedSettings.availableChatModels().filter { option in
+        return sharedSettings.availableChatModels(keeping: selectedModelIDs).filter { option in
             guard let model = providers
                 .flatMap(\.models)
                 .first(where: { $0.id.toHexDashString().caseInsensitiveCompare(option.id) == .orderedSame }),
@@ -222,7 +222,7 @@ struct SubAgentModelPoolView: View {
     }
 
     private func unavailableModelRow(id: String) -> some View {
-        let configured = sharedSettings.availableChatModels().first { $0.id == id }
+        let configured = sharedSettings.availableChatModels(keeping: selectedModelIDs).first { $0.id == id }
         return HStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 17, weight: .semibold))

@@ -28,14 +28,8 @@ extension ProviderDetailView {
         return "聊天"
     }
 
-    func modelSystemImage(for model: Model) -> String {
-        if model.type == ModelType.image { return "photo" }
-        if model.type == ModelType.embedding { return "function" }
-        return "cpu"
-    }
-
     func modelSummary(_ model: Model) -> String {
-        var parts: [String] = [model.modelId]
+        var parts = displayName(for: model) == model.modelId ? [] : [model.modelId]
         if let context = intValue(model.contextWindowTokens) {
             parts.append("\(context) ctx")
         }

@@ -101,10 +101,10 @@ struct SubAgentRoleView: View {
                     Spacer(minLength: 12)
                     Picker("默认模型", selection: $modelId) {
                         Text("跟随主代理").tag("")
-                        ForEach(sharedSettings.availableChatModels()) { model in
+                        ForEach(sharedSettings.availableChatModels(keeping: [modelId])) { model in
                             Text("\(model.displayName) · \(model.providerName)").tag(model.id)
                         }
-                        if !modelId.isEmpty && !sharedSettings.availableChatModels().contains(where: { $0.id == modelId }) {
+                        if !modelId.isEmpty && !sharedSettings.availableChatModels(keeping: [modelId]).contains(where: { $0.id == modelId }) {
                             Text("已移除的模型，请重新选择").tag(modelId)
                         }
                     }

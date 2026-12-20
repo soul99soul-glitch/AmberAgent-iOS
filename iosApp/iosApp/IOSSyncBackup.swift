@@ -20,6 +20,7 @@ struct IOSSyncBackup {
     private static let manifestEntry = "manifest.json"
     private static let payloadEntry = "payload.enc"
     private static let settingsEntry = "settings.json"
+    private static let hiddenModelsEntry = "hidden-models.json"
     private static let routesEntry = "magpie-routes.json"
     private static let payloadManifestEntry = "payload_manifest.json"
     private static let conversationsEntry = "conversations.zip"
@@ -49,7 +50,8 @@ struct IOSSyncBackup {
         passphrase: String?,
         remoteRevision: String? = nil,
         conversationsZip: Data? = nil,
-        routes: MagpieGatewayRoutes = .shared
+        routes: MagpieGatewayRoutes = .shared,
+        hiddenModels: [String: Set<String>]? = nil
     ) throws -> Data {
         // Scheme B: redact credentials before capturing into the backup payload
         // (parity with Android BackupSettingsRedactor; iOS uses
@@ -65,6 +67,9 @@ struct IOSSyncBackup {
         var zipEntries: [IOSStoredZipArchive.Entry] = [
             .init(name: settingsEntry, data: settingsData)
         ]
+        if let hiddenModels {
+            zipEntries.append(.init(name: hiddenModelsEntry, data: try JSONEncoder().encode(hiddenModels)))
+        }
         let gateways = routes.export(settings.providers)
         if !gateways.isEmpty {
             zipEntries.append(.init(name: routesEntry, data: try JSONEncoder().encode(gateways)))
@@ -428,6 +433,9 @@ struct IOSSyncBackup {
             settings: settings,
             preview: preview,
             conversationsZip: payloadEntries[conversationsEntry],
+            hiddenModels: try payloadEntries[hiddenModelsEntry].map {
+                try JSONDecoder().decode([String: Set<String>].self, from: $0)
+            },
             routes: try payloadEntries[routesEntry].map {
                 try JSONDecoder().decode([String: MagpieGatewayRouteConfig].self, from: $0)
             } ?? [:]
@@ -491,6 +499,7 @@ struct IOSSyncImportResult {
     let settings: Settings
     let preview: IOSSyncPreview
     let conversationsZip: Data?
+    let hiddenModels: [String: Set<String>]?
     let routes: [String: MagpieGatewayRouteConfig]
 }
 

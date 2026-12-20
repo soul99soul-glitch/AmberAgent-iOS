@@ -2,9 +2,10 @@ import Foundation
 @preconcurrency import Shared
 
 enum MagpieGatewayModels {
-    static func fetch(id: String, key: String, config: MagpieGatewayRouteConfig) async throws
+    static func fetch(id: String, key: String, config: MagpieGatewayRouteConfig,
+                      router: IOSMagpieGatewayRouter = .shared) async throws
         -> (models: [Model], route: String) {
-        let hit = try await IOSMagpieGatewayRouter.shared.select(
+        let hit = try await router.select(
             id: id, config: config,
             key: key.trimmingCharacters(in: .whitespacesAndNewlines), fetchModels: true
         )

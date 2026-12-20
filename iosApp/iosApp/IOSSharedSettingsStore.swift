@@ -117,6 +117,8 @@ final class IOSSharedSettingsStore {
     @ObservationIgnored private var searchProviderMirror: [[String: String]] = []
 
     let defaults: UserDefaults
+    private static let hiddenModelsKey = "app.amber.ios.hiddenModels.v1"
+    private(set) var hiddenModelIDs: [String: Set<String>]
     let magpieRoutes: MagpieGatewayRoutes
     private let fullSettingsJsonKey = "app.amber.ios.sharedSettingsJson"
     private let seatsKey = "app.amber.ios.councilSeats"
@@ -143,6 +145,8 @@ final class IOSSharedSettingsStore {
         deleteCredential: @escaping (String) -> Bool = IOSCredentialSideTable.delete
     ) {
         self.defaults = userDefaults
+        let hidden = userDefaults.dictionary(forKey: Self.hiddenModelsKey) as? [String: [String]] ?? [:]
+        hiddenModelIDs = hidden.mapValues { Set($0) }
         magpieRoutes = userDefaults === UserDefaults.standard ? .shared : MagpieGatewayRoutes(defaults: userDefaults)
         self.loadCredential = loadCredential
         self.storeCredential = storeCredential
@@ -163,6 +167,7 @@ final class IOSSharedSettingsStore {
             try? IOSCredentialRedactor.decodeSettings($0, loadCredential: loadCredential, decode: Self.decodeSettings)
         }
         self.snapshot = stored?.snapshot ?? IosSettingsDefaults.shared.defaultSeededSettings()
+        if stored != nil { saveHiddenModels(hiddenModelIDs) }
         searchProviderMirror = defaults.array(forKey: searchProvidersKey) as? [[String: String]] ?? []
         // iOS identity: introduce as "Amber" and don't claim to run on Android.
         // Applied on every load (idempotent) so persisted snapshots are rebranded too.
@@ -178,6 +183,30 @@ final class IOSSharedSettingsStore {
         if stored?.hasPlaintextAPIKey == true || soulMigratedFromFactory || reasoningMigrated {
             persistRuntimeSettings(self.snapshot)
         }
+    }
+
+    func setHidden(_ hidden: Bool, modelIDs: Set<String>, providerId: String) {
+        var next = hiddenModelIDs
+        let previous = next[providerId] ?? []
+        next[providerId] = hidden ? previous.union(modelIDs) : previous.subtracting(modelIDs)
+        if saveHiddenModels(next) { revision &+= 1 }
+    }
+
+    @discardableResult
+    private func saveHiddenModels(_ proposed: [String: Set<String>]) -> Bool {
+        var valid = [String: Set<String>]()
+        if !proposed.isEmpty {
+            for provider in snapshot.providers {
+                let id = provider.id.description()
+                guard let hidden = proposed[id] else { continue }
+                let retained = hidden.intersection(provider.models.map(\.modelId))
+                if !retained.isEmpty { valid[id] = retained }
+            }
+        }
+        guard valid != hiddenModelIDs else { return false }
+        defaults.set(valid.mapValues { $0.sorted() }, forKey: Self.hiddenModelsKey)
+        hiddenModelIDs = valid
+        return true
     }
 
     /// Reads the apiKey from a provider by sealed type.
@@ -220,7 +249,8 @@ final class IOSSharedSettingsStore {
     /// provider credentials to a different origin. Keep model UUIDs (chat selection),
     /// while isolating both the provider's local headers and its Keychain references.
     func restoreBackupSnapshot(
-        _ settings: Settings, routes: [String: MagpieGatewayRouteConfig] = [:]
+        _ settings: Settings, routes: [String: MagpieGatewayRouteConfig] = [:],
+        hiddenModels: [String: Set<String>]? = nil
     ) throws -> Bool {
         let encoded = IosSettingsJsonBridge.shared.encode(settings: settings)
         guard var root = try JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any],
@@ -230,6 +260,7 @@ final class IOSSharedSettingsStore {
 
         var isolatedIDs = Set<String>()
         var restoredRoutes = [String: MagpieGatewayRouteConfig]()
+        var restoredHidden = [String: Set<String>]()
         let oldRoutes = magpieRoutes.export(snapshot.providers)
         func isolateIfNeeded(_ row: inout [String: Any], active: ProviderSetting?, routesChanged: Bool = false) -> Bool {
             guard let id = row["id"] as? String else { return false }
@@ -257,7 +288,10 @@ final class IOSSharedSettingsStore {
                 }
             }
             _ = isolateIfNeeded(&rows[index], active: active, routesChanged: providerID.flatMap { oldRoutes[$0] } != route)
-            if let id = rows[index]["id"] as? String { restoredRoutes[id] = route }
+            if let id = rows[index]["id"] as? String {
+                restoredRoutes[id] = route
+                if let providerID { restoredHidden[id] = hiddenModels?[providerID] }
+            }
             guard var models = rows[index]["models"] as? [[String: Any]] else { continue }
             var previousOverrides: [String: ProviderSetting] = [:]
             for model in active?.models ?? [] {
@@ -279,6 +313,7 @@ final class IOSSharedSettingsStore {
         }
         func commitRoutes(_ saved: Bool) -> Bool {
             guard saved else { return false }
+            if hiddenModels != nil { saveHiddenModels(restoredHidden) }
             for id in Set(oldRoutes.keys).union(restoredRoutes.keys) {
                 magpieRoutes.save(restoredRoutes[id], id: id)
             }
@@ -344,6 +379,7 @@ final class IOSSharedSettingsStore {
         // Commit the masked configuration only after every required credential succeeded.
         defaults.set(proposed.json, forKey: fullSettingsJsonKey)
         snapshot = runtimeSettings
+        saveHiddenModels(hiddenModelIDs)
         for key in Set(previous.values.keys).subtracting(proposed.values.keys) where !preservingCredential(key) {
             _ = deleteCredential(key)
         }
@@ -1077,14 +1113,17 @@ final class IOSSharedSettingsStore {
     /// All chat models across every configured provider in the shared snapshot,
     /// de-duplicated by model UUID. Pickers (Board / Council seat / etc.) should
     /// use this instead of the legacy registry's single-provider model list.
-    func availableChatModels() -> [ChatModelOption] {
+    func availableChatModels(keeping selected: Set<String> = []) -> [ChatModelOption] {
+        _ = revision
         var seen = Set<String>()
         var options: [ChatModelOption] = []
         for provider in snapshot.providers {
+            let hidden = hiddenModelIDs[provider.id.description()] ?? []
             for model in provider.models where model.type == ModelType.chat {
                 let wire = model.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !wire.isEmpty else { continue }
                 let hexId = model.id.toHexDashString()
+                guard !hidden.contains(model.modelId) || selected.contains(hexId) else { continue }
                 guard seen.insert(hexId).inserted else { continue }
                 let display = model.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
                 options.append(ChatModelOption(

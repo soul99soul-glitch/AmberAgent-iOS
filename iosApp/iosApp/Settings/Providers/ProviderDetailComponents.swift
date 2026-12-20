@@ -545,13 +545,14 @@ struct ProviderRowContent: View {
 }
 
 struct ProviderModelRow: View {
-    let systemImage: String
+    let isHidden: Bool
     let name: String
     let badge: String
     let summary: String
     let isCurrent: Bool
     let canSetCurrent: Bool
     let setCurrentTitle: String
+    let onToggleVisibility: () -> Void
     let onEdit: () -> Void
     let onSetCurrent: () -> Void
     let onDelete: () -> Void
@@ -565,7 +566,7 @@ struct ProviderModelRow: View {
                 standardRow
             }
         }
-        .frame(minHeight: 64)
+        .frame(minHeight: summary.isEmpty ? 44 : 56)
         .padding(.horizontal, 14)
         .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 8 : 4)
         .background {
@@ -574,14 +575,11 @@ struct ProviderModelRow: View {
                     .fill(AmberTheme.accentGreen.opacity(0.045))
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            onEdit()
-        }
+        .opacity(isHidden ? 0.62 : 1)
     }
 
     private var standardRow: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 6) {
             modelIcon
             modelText
             ProviderModelBadge(text: badge, isCurrent: isCurrent)
@@ -602,18 +600,14 @@ struct ProviderModelRow: View {
     }
 
     private var modelIcon: some View {
-        Image(systemName: systemImage)
-            .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(isCurrent ? AmberTheme.accentGreen : AmberTheme.accent)
-            .frame(width: 36, height: 36)
-            .background(
-                isCurrent ? AmberTheme.accentGreen.opacity(0.12) : AmberTheme.accentTint,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke((isCurrent ? AmberTheme.accentGreen : AmberTheme.accent).opacity(0.13), lineWidth: 0.5)
-            }
+        Button(action: onToggleVisibility) {
+            Image(systemName: isHidden ? "eye.slash" : "eye")
+                .foregroundStyle(isHidden ? AmberTheme.muted : AmberTheme.accent)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isHidden ? "显示\(name)" : "隐藏\(name)")
     }
 
     private var modelText: some View {
@@ -623,13 +617,17 @@ struct ProviderModelRow: View {
                 .foregroundStyle(AmberTheme.foreground)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
-            Text(summary)
-                .font(.caption)
-                .foregroundStyle(AmberTheme.muted)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+            if !summary.isEmpty {
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(AmberTheme.muted)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onEdit)
     }
 
     private var actionsMenu: some View {

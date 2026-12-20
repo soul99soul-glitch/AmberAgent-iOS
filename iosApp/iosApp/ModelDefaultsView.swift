@@ -133,47 +133,24 @@ struct ModelDefaultsView: View {
 
     private var chatModelOptions: [ModelDefaultOption] {
         _ = sharedSettings.revision
-        var seen = Set<String>()
-        var options: [ModelDefaultOption] = []
-        for provider in sharedSettings.snapshot.providers where provider.enabled && ChatProviderConfiguration.supportsChatStreaming(provider) {
-            for model in provider.models where model.type == ModelType.chat {
-                let uuid = model.id.description()
-                guard seen.insert(uuid).inserted else { continue }
-                let modelID = model.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !modelID.isEmpty else { continue }
-                options.append(
-                    ModelDefaultOption(
-                        id: uuid,
-                        providerName: provider.name,
-                        modelId: modelID,
-                        displayName: model.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    )
-                )
-            }
-        }
-        return options
+        return modelOptions(type: .chat, keeping: sharedSettings.snapshot.getCurrentChatModel()?.id)
     }
 
-    /// IMAGE-typed models across enabled providers (for the 生图模型 picker), so a
-    /// codex image model or any IMAGE model is selectable — not just chat models.
-    private var imageModelOptions: [ModelDefaultOption] {
+    private func modelOptions(type: ModelType, keeping currentID: KotlinUuid?) -> [ModelDefaultOption] {
         _ = sharedSettings.revision
         var seen = Set<String>()
         var options: [ModelDefaultOption] = []
         for provider in sharedSettings.snapshot.providers where provider.enabled {
-            for model in provider.models where model.type == ModelType.image {
+            if type == .chat && !ChatProviderConfiguration.supportsChatStreaming(provider) { continue }
+            for model in sharedSettings.pickerModels(in: provider, keeping: currentID?.description()) where model.type == type {
                 let uuid = model.id.description()
                 guard seen.insert(uuid).inserted else { continue }
                 let modelID = model.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !modelID.isEmpty else { continue }
-                options.append(
-                    ModelDefaultOption(
-                        id: uuid,
-                        providerName: provider.name,
-                        modelId: modelID,
-                        displayName: model.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    )
-                )
+                options.append(ModelDefaultOption(
+                    id: uuid, providerName: provider.name, modelId: modelID,
+                    displayName: model.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                ))
             }
         }
         return options
@@ -213,7 +190,6 @@ struct ModelDefaultsView: View {
                     title: "视觉识别模型",
                     subtitle: "当前模型不支持图片时使用",
                     currentId: sharedSettings.snapshot.ocrModelId,
-                    options: chatModelOptions,
                     set: { sharedSettings.setOcrModelId($0) }
                 )
                 ModelDefaultsDivider()
@@ -222,7 +198,6 @@ struct ModelDefaultsView: View {
                     title: "标题总结模型",
                     subtitle: "总结对话标题",
                     currentId: sharedSettings.snapshot.titleModelId,
-                    options: chatModelOptions,
                     set: { sharedSettings.setTitleModelId($0) }
                 )
                 ModelDefaultsDivider()
@@ -231,7 +206,6 @@ struct ModelDefaultsView: View {
                     title: "聊天建议模型",
                     subtitle: "生成对话建议",
                     currentId: sharedSettings.snapshot.suggestionModelId,
-                    options: chatModelOptions,
                     set: { sharedSettings.setSuggestionModelId($0) }
                 )
                 ModelDefaultsDivider()
@@ -240,7 +214,6 @@ struct ModelDefaultsView: View {
                     title: "压缩模型",
                     subtitle: "压缩对话历史",
                     currentId: sharedSettings.snapshot.compressModelId,
-                    options: chatModelOptions,
                     set: { sharedSettings.setCompressModelId($0) }
                 )
                 ModelDefaultsDivider()
@@ -249,7 +222,7 @@ struct ModelDefaultsView: View {
                     title: "生图模型",
                     subtitle: "对话中说“画一张…”时用它出图",
                     currentId: sharedSettings.snapshot.imageGenerationModelId,
-                    options: imageModelOptions,
+                    type: .image,
                     clearTitle: "清除（不生成图片）",
                     set: { sharedSettings.setImageGenerationModelId($0) }
                 )
@@ -264,10 +237,11 @@ struct ModelDefaultsView: View {
         title: String,
         subtitle: String,
         currentId: KotlinUuid,
-        options: [ModelDefaultOption],
+        type: ModelType = .chat,
         clearTitle: String = "清除（回退当前聊天模型）",
         set: @escaping (String) -> Void
     ) -> some View {
+        let options = modelOptions(type: type, keeping: currentId)
         if options.isEmpty {
             ModelDefaultStaticRow(
                 systemImage: icon,

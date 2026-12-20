@@ -638,7 +638,8 @@ struct SyncBackupView: View {
         let data = try IOSSyncBackup.export(
             settings: sharedSettings.snapshot,
             passphrase: passphrase,
-            conversationsZip: conversationsZip
+            conversationsZip: conversationsZip,
+            hiddenModels: sharedSettings.hiddenModelIDs
         )
         exportedFile = IOSSyncBackupDocument(data: data)
         isExportingFile = true
@@ -697,7 +698,8 @@ struct SyncBackupView: View {
                 settings: sharedSettings.snapshot,
                 passphrase: passphrase,
                 remoteRevision: scopedStatus.remoteRevision,
-                conversationsZip: conversationsZip
+                conversationsZip: conversationsZip,
+                hiddenModels: sharedSettings.hiddenModelIDs
             )
             let preview = try IOSSyncBackup.inspectManifest(data: data)
             let fileName = IOSRemoteSnapshot.fileName(for: preview.manifest)
@@ -758,7 +760,9 @@ struct SyncBackupView: View {
                     threadEdges: threadEdges
                 )
             }
-            guard try sharedSettings.restoreBackupSnapshot(result.settings, routes: result.routes) else {
+            guard try sharedSettings.restoreBackupSnapshot(
+                result.settings, routes: result.routes, hiddenModels: result.hiddenModels
+            ) else {
                 let detail = sharedSettings.credentialPersistenceError ?? "备份设置未能安全保存。"
                 throw NSError(domain: "IOSSyncBackup", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: restoredConversationCount > 0

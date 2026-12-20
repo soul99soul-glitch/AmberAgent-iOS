@@ -325,7 +325,7 @@ struct ComposerProviderGroup: Identifiable {
     static func currentConfiguration(sharedSettings: any IOSSettingsSnapshotSource, currentModel: String) -> [ComposerProviderGroup] {
         sharedSettings.snapshot.providers.compactMap { provider in
             guard provider.enabled, ChatProviderConfiguration.supportsChatStreaming(provider) else { return nil }
-            let models = provider.models
+            let models = sharedSettings.pickerModels(in: provider, keeping: currentModel)
                 .filter { $0.type == ModelType.chat }
                 .map { model in
                     ComposerModelOption(

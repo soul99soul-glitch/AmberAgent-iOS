@@ -548,6 +548,9 @@ struct CouncilRoomSettingsSheet: View {
 
     private func modelMenu(title: String, value: String, setValue: @escaping (String) -> Void) -> some View {
         Menu {
+            if !value.isEmpty && !availableModelIds.contains(value) {
+                Button(value) { setValue(value) }
+            }
             ForEach(availableModelIds, id: \.self) { modelId in
                 Button(modelId) { setValue(modelId) }
             }
