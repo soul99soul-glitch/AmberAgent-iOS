@@ -1059,6 +1059,7 @@ final class ChatEpisodeStore {
             enqueueWrite { [weak self] in
                 await self?.persistSealedEpisodeToSQLite(
                     record: record,
+                    isExecutionLine: isExecutionLine,
                     conversationKey: key,
                     conversationUuid: uuid,
                     storage: targetStorage
@@ -1070,6 +1071,7 @@ final class ChatEpisodeStore {
 
     private func persistSealedEpisodeToSQLite(
         record: ChatEpisodeRecord,
+        isExecutionLine: Bool,
         conversationKey key: String,
         conversationUuid uuid: KotlinUuid,
         storage: SqliteConversationStorage
@@ -1118,6 +1120,9 @@ final class ChatEpisodeStore {
         guard let row = resolvedRecord.toEpisodeRow(conversationUuid: uuid) else { return }
         do {
             try await storage.insertEpisode(row: row)
+            if self === ChatEpisodeStore.shared, !isExecutionLine, record.sealReason != .legacyBackfill {
+                IOSWakeScheduler.shared.pluginArchived(conversationId: key, episodeId: record.id, messageCount: record.messageIds.count)
+            }
         } catch {
             NSLog("[AmberEpisode] Failed to persist episode %@ for %@: %@", record.id, key, error.localizedDescription)
         }

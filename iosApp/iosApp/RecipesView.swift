@@ -1026,9 +1026,15 @@ struct PluginDetailView: View {
     @Environment(\.dismiss) private var dismiss
 
     let pluginId: String
-    private let store = IOSPluginFileStore(baseDirectory: recipeStoreBaseDirectory())
+    private let store: IOSPluginFileStore
+
+    init(pluginId: String, store: IOSPluginFileStore = IOSPluginFileStore(baseDirectory: .documentsDirectory)) {
+        self.pluginId = pluginId
+        self.store = store
+    }
 
     @State private var plugin: IOSInstalledPlugin?
+    @State private var events: [IOSPluginEventState] = []
     @State private var existsOnDisk = false
     @State private var didLoad = false
     @State private var notice: PluginNotice?
@@ -1042,7 +1048,8 @@ struct PluginDetailView: View {
                     header
                     hero
                     identitySection
-                    toolsSection
+                    if plugin?.package.tools.isEmpty != true { toolsSection }
+                    if !events.isEmpty { eventsSection }
                     permissionsSection
                     managementSection
                 }
@@ -1053,6 +1060,9 @@ struct PluginDetailView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .task { load() }
+        .onReceive(NotificationCenter.default.publisher(for: IOSPluginFileStore.eventsChanged)) { change in
+            if change.object as? URL == store.baseDirectory { load() }
+        }
         .alert(item: $notice) { notice in
             Alert(title: Text(notice.title), message: Text(notice.message), dismissButton: .default(Text("知道了")))
         }
@@ -1121,6 +1131,50 @@ struct PluginDetailView: View {
             RecipeDetailDivider()
             RecipeDetailRow(title: "包哈希", value: plugin?.package.hash ?? "—", monospace: true)
         }
+    }
+
+    private var eventsSection: some View {
+        pluginSection(title: "自动执行") {
+            ForEach(events) { item in
+                if item.id != events.first?.id { RecipeDetailDivider() }
+                Toggle(isOn: Binding(get: { item.enabled }, set: { enabled in
+                    do {
+                        _ = try item.change(enabled ? "enable" : "disable", args: [:], store: store)
+                    } catch {
+                        notice = PluginNotice(title: "操作失败", message: error.localizedDescription)
+                    }
+                    load()
+                })) {
+                    HStack {
+                        Text(item.id).lineLimit(1)
+                        Spacer()
+                        Text(eventSummary(item)).font(.caption).foregroundStyle(AmberTheme.muted2).lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .disabled(plugin?.isEnabled != true)
+            }
+        }
+        .padding(.top, 20)
+    }
+
+    private func eventSummary(_ item: IOSPluginEventState) -> String {
+        let type = switch item.event ?? item.kind {
+        case "after_turn": "对话结束"
+        case "on_foreground": "回到前台"
+        case "conversation.archived": "对话归档"
+        case "voice_call.ended": "通话结束"
+        case "cron": item.cron ?? "定时"
+        default: "每 \(item.intervalMinutes ?? 30) 分钟"
+        }
+        let result = switch item.lastResult {
+        case "silent": "无变化"
+        case "woke": "已触发"
+        case "suppressed": "已抑制"
+        case "failed": "运行失败"
+        default: "待运行"
+        }
+        return "\(type) · \(result)"
     }
 
     private var toolsSection: some View {
@@ -1197,7 +1251,10 @@ struct PluginDetailView: View {
     }
 
     private func load() {
-        plugin = store.listInstalledPlugins().first { $0.package.manifest.id == pluginId }
+        let current = store.listInstalledPlugins().first { $0.package.manifest.id == pluginId }
+        if current != plugin { plugin = current }
+        let records = (try? store.eventStates(includeDisabled: true).filter { $0.pluginId == pluginId }) ?? []
+        if records != events { events = records }
         existsOnDisk = store.pluginExists(id: pluginId)
         didLoad = true
     }
@@ -1250,6 +1307,7 @@ private func pluginScopeRows(_ capabilities: IOSPluginCapabilities) -> [String] 
     var rows: [String] = []
     rows += capabilities.workspaceReadPrefixes.map { "Workspace 读取：\($0)" }
     rows += capabilities.workspaceWritePrefixes.map { "Workspace 写入：\($0)" }
+    if capabilities.historyRead { rows.append("对话历史 · 只读") }
     rows += capabilities.networkDomains.map { "网络：\($0)" }
     rows += capabilities.webMountActions.map { "WebMount：\($0)" }
     rows += capabilities.localRuntimes.map(\.permissionSummary)

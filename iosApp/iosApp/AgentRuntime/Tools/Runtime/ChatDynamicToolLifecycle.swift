@@ -21,6 +21,7 @@ extension ChatToolRuntime {
 final class ChatDynamicToolLifecycle {
     unowned let runtime: ChatToolRuntime
     let sshArguments = IOSPendingSSHArguments()
+    private var eventTestApprovals: [String: (runId: String, hash: String)] = [:]
     private var preparedSkillImportsForApproval: [String: IOSPreparedSkillImport] = [:]
     private var preparedSoulImportsForApproval: [String: IOSPreparedSoulImport] = [:]
     private var preparedMcpImportsForApproval: [String: IOSPreparedMcpImport] = [:]
@@ -39,7 +40,13 @@ final class ChatDynamicToolLifecycle {
         preparedMcpImportsForApproval.removeValue(forKey: toolCallId)
     }
 
+    func takeEventTestHash(runId: String, toolCallId: String) -> String? {
+        guard eventTestApprovals[toolCallId]?.runId == runId else { return nil }
+        return eventTestApprovals.removeValue(forKey: toolCallId)?.hash
+    }
+
     func discardPreparedImports(toolCallId: String) {
+        eventTestApprovals.removeValue(forKey: toolCallId)
         preparedSkillImportsForApproval.removeValue(forKey: toolCallId)
         preparedSoulImportsForApproval.removeValue(forKey: toolCallId)
         preparedMcpImportsForApproval.removeValue(forKey: toolCallId)
@@ -583,6 +590,25 @@ final class ChatDynamicToolLifecycle {
 
         if toolName == "plugin_test" {
             do {
+                let args = ChatToolCallParsing.jsonObject(pending.toolCall.input) ?? [:]
+                if IOSPluginToolCatalog.isEventTest(args) {
+                    let package = try runtime.pluginToolService.prepareEventTest(args)
+                    let domains = package.manifest.capabilities.networkDomains
+                    let readsHistory = package.manifest.capabilities.historyRead
+                    if (readsHistory || !domains.isEmpty) && !runtime.effectiveHighRiskAutoApproveEnabled {
+                        let scopes = domains + (readsHistory ? ["对话历史（只读）"] : [])
+                        guard let request = ChatToolApprovalRequestBuilder.extensionMutation(
+                            for: pending.toolCall,
+                            reason: "插件试运行可能访问 \(scopes.joined(separator: "、"))，需要你确认。"
+                        ) else { throw IOSWakeError.invalid("无法创建试运行确认。") }
+                        eventTestApprovals[pending.toolCall.toolCallId] = (pending.runId, package.hash)
+                        return .waitingForApproval(.mcp(request))
+                    }
+                    let output = try await runtime.pluginToolService.testEvent(args, package: package, approvedCandidate: runtime.effectiveHighRiskAutoApproveEnabled)
+                    return .completed(runtime.messagesByFinishingToolCall(
+                        pending.toolCall, outputText: output, in: pending.baseMessages
+                    ))
+                }
                 let test = try runtime.pluginToolService.preparePluginTest(arguments: pending.toolCall.input)
                 if case .recipe = test.descriptor.implementation {
                     return await runtime.recipeExecution.executeRecipeToolCall(
@@ -653,12 +679,14 @@ final class ChatDynamicToolLifecycle {
 
         let mutatingWorkflow = IOSRecipeToolCatalog.mutatingToolNames.contains(toolName)
             || IOSPluginToolCatalog.mutatingToolNames.contains(toolName)
-        if mutatingWorkflow,
+        let statusOnly = toolName == "plugin_trigger_control"
+            && (ChatToolCallParsing.jsonObject(pending.toolCall.input)?["action"] as? String) == "status"
+        if mutatingWorkflow, !statusOnly,
            !runtime.effectiveGlobalAutoApproveEnabled,
            !runtime.effectiveHighRiskAutoApproveEnabled,
            let request = ChatToolApprovalRequestBuilder.extensionMutation(
                for: pending.toolCall,
-               reason: "将修改本机工作流的启用状态，需要你确认。"
+               reason: toolName == "plugin_trigger_control" ? "将调整插件或立即真实运行，可能触发通知或唤醒。" : "将修改本机工作流的启用状态，需要你确认。"
            ) {
             return .waitingForApproval(.mcp(request))
         }

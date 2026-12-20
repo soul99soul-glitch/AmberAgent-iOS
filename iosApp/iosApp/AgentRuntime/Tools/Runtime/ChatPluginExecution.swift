@@ -131,8 +131,9 @@ final class ChatPluginExecution {
                 ? runtime.effectiveHighRiskAutoApproveEnabled
                 : (runtime.effectiveGlobalAutoApproveEnabled || runtime.effectiveHighRiskAutoApproveEnabled)
         }
-        if descriptor.effectClassRawValue != IOSToolEffectClass.pure.rawValue, !autoApproved {
-            let capabilities = pluginInvocationCapabilities(descriptor)
+        let testsHistory = candidateTest != nil && descriptor.capabilityBroker?.capabilities.historyRead == true
+        if (descriptor.effectClassRawValue != IOSToolEffectClass.pure.rawValue || testsHistory), !autoApproved {
+            let capabilities = pluginInvocationCapabilities(descriptor) + (testsHistory ? ["只读对话历史"] : [])
             preparedInvocations[pending.toolCall.toolCallId] = IOSPreparedPluginInvocation(
                 descriptor: descriptor,
                 argumentsJSON: invocationArguments,
@@ -181,9 +182,18 @@ final class ChatPluginExecution {
         runId: String,
         conversationId: KotlinUuid?,
         bridge: IosToolExposureBridge?,
-        executionPolicy: IOSExecutionPolicySnapshot?
+        executionPolicy: IOSExecutionPolicySnapshot?,
+        workerPluginId: String? = nil,
+        allowWorkerHistory: Bool = false
     ) async -> IOSAgentToolOutcome {
-        guard descriptor.isBackgroundEligible else {
+        // Only the owning isolated worker may invoke a KV-only JS tool. Never grant a host primitive.
+        let workerJS: Bool
+        if let workerPluginId, descriptor.pluginId == workerPluginId,
+           case .javascript(_, let hostTools) = descriptor.implementation, hostTools.isEmpty,
+           descriptor.effectClassRawValue == IOSToolEffectClass.pure.rawValue {
+            workerJS = true
+        } else { workerJS = false }
+        guard workerJS || descriptor.isBackgroundEligible else {
             return .denied("该插件处理器未获后台只读执行许可。")
         }
         if let issue = pluginInputIssue(argumentsJSON, matches: descriptor) {
@@ -214,6 +224,11 @@ final class ChatPluginExecution {
             executionPolicy: executionPolicy
         )
         switch descriptor.implementation {
+        case .javascript where workerJS:
+            return .filled(await executePinnedPluginBody(
+                descriptor: descriptor, argumentsJSON: argumentsJSON, context: context, bridge: nil,
+                isUserInitiated: false, isCandidateTest: false, allowHistory: allowWorkerHistory
+            ))
         case .javascript, .command:
             return .denied("脚本和本地命令插件不在后台白名单中。")
         case .remote:
@@ -359,7 +374,8 @@ final class ChatPluginExecution {
         context: ChatPendingToolApproval,
         bridge: IosToolExposureBridge?,
         isUserInitiated: Bool,
-        isCandidateTest: Bool
+        isCandidateTest: Bool,
+        allowHistory: Bool = true
     ) async -> String {
         switch descriptor.implementation {
         case .recipe:
@@ -459,7 +475,7 @@ final class ChatPluginExecution {
             let pluginBaseDirectory = runtime.pluginToolService.pluginStore.baseDirectory
             let observabilityStore = runtime.observabilityStore
             let currentRunId = context.runId
-            let pluginBridge = IOSJsSandboxPluginBridge(
+            var pluginBridge = IOSJsSandboxPluginBridge(
                 kvStore: kvStore,
                 httpFetch: { rawURL, optionsJSON in
                     await Self.performPluginHTTPFetch(
@@ -489,6 +505,13 @@ final class ChatPluginExecution {
                 },
                 deadline: scriptDeadline
             )
+            if allowHistory && broker.capabilities.historyRead {
+                pluginBridge.history = IOSPluginHistory(
+                    store: runtime.conversationStoreProvider?(), directory: pluginBaseDirectory,
+                    pluginId: broker.pluginId, hash: descriptor.manifestHash,
+                    capabilities: broker.capabilities, approvedCandidate: isCandidateTest
+                )
+            }
             let result = await runtime.jsSandboxEngine.evaluate(
                 code: wrapped,
                 timeoutMs: descriptor.timeoutMs,
@@ -614,7 +637,7 @@ final class ChatPluginExecution {
         return text
     }
 
-    nonisolated private static func performPluginHTTPFetch(
+    nonisolated static func performPluginHTTPFetch(
         rawURL: String,
         optionsJSON: String,
         allowedDomains: [String],
@@ -783,7 +806,8 @@ final class ChatPluginExecution {
         case .remote:
             return descriptor.effectClassRawValue == IOSToolEffectClass.sideEffect.rawValue
         case .javascript(_, let hostTools):
-            if descriptor.capabilityBroker?.capabilities.networkDomains.isEmpty == false { return true }
+            if descriptor.capabilityBroker?.capabilities.networkDomains.isEmpty == false
+                || descriptor.capabilityBroker?.capabilities.historyRead == true { return true }
             return hostTools.contains { tool in
                 IOSCapabilityRegistry.capability(forToolName: tool)?.risk == .high
             }

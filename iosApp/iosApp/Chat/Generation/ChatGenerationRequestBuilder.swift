@@ -1359,7 +1359,7 @@ final class ChatStaticToolDeclarationCache {
         tools.append(ToolKt.createSoulImportToolDeclaration())
         tools.append(contentsOf: AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations())
         tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSRecipeToolCatalog.toolNames).sorted()))
-        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSPluginToolCatalog.toolNames).sorted()))
+        tools.append(contentsOf: IOSPluginToolCatalog.declarations)
         return tools
     }()
     static let baseBlock2Tools: [Tool] = {

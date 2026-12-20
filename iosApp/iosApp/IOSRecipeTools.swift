@@ -728,11 +728,11 @@ struct IOSPreparedPluginImport: Equatable {
 
 enum IOSPluginToolCatalog {
     static let toolNames: Set<String> = [
-        "plugins_list", "plugin_sdk", "plugin_test", "plugin_validate", "plugin_import",
+        "plugins_list", "plugin_sdk", "plugin_read", "plugin_trigger_control", "plugin_test", "plugin_validate", "plugin_import",
         "plugin_enable", "plugin_disable", "plugin_delete",
     ]
     static let mutatingToolNames: Set<String> = [
-        "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete",
+        "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete", "plugin_trigger_control",
     ]
     static let highRiskToolNames: Set<String> = ["plugin_import", "plugin_delete"]
 }
@@ -742,9 +742,18 @@ struct IOSPluginToolService {
     let workspaceStore: IOSWorkspaceStore
     let pluginStore: IOSPluginFileStore
     let refreshRegistry: @MainActor () async -> IOSDynamicToolCatalogSnapshot?
+    var historyStore: (() -> IOSConversationStore?)? = nil
     var onPluginEvent: (@Sendable (_ pluginId: String, _ outcome: String, _ code: String?) -> Void)? = nil
 
-    func execute(toolName: String, arguments: String) async -> String {
+    func prepareEventTest(_ args: [String: Any]) throws -> IOSPluginPackage {
+        guard let directory = normalizedText(args["workspace_directory"]) else {
+            throw IOSPluginToolError.missingArgument("workspace_directory")
+        }
+        let files = try workspacePackageFiles(directory: normalizeWorkspaceDirectory(directory))
+        return try pluginStore.validateCandidate(files: files)
+    }
+
+    func execute(toolName: String, arguments: String, approvedEventHash: String? = nil) async -> String {
         let args = ChatToolCallParsing.jsonObject(arguments) ?? [:]
         do {
             switch toolName {
@@ -752,7 +761,20 @@ struct IOSPluginToolService {
                 return listJSON()
             case "plugin_sdk":
                 return IOSPluginDevelopmentSDK.response()
+            case "plugin_read":
+                return try readPlugin(args)
+            case "plugin_trigger_control":
+                return try await control(args)
             case "plugin_test":
+                if IOSPluginToolCatalog.isEventTest(args) {
+                    let package = try prepareEventTest(args)
+                    if let approvedEventHash {
+                        guard approvedEventHash == package.hash else { throw IOSPluginFileStoreError.candidateChanged }
+                    } else if !package.manifest.capabilities.networkDomains.isEmpty || package.manifest.capabilities.historyRead {
+                        throw IOSWakeError.invalid("联网或历史读取试运行需要确认候选插件。")
+                    }
+                    return try await testEvent(args, package: package, approvedCandidate: approvedEventHash != nil)
+                }
                 return IOSWorkspaceStore.json([
                     "ok": false, "status": "failed",
                     "error": "插件试运行需要当前前台聊天的执行与审批上下文。",
@@ -799,7 +821,7 @@ struct IOSPluginToolService {
         guard let args = ChatToolCallParsing.jsonObject(arguments),
               let directory = normalizedText(args["workspace_directory"]),
               let name = normalizedText(args["tool"]),
-              let inputs = args["inputs"] as? [String: Any] else {
+              let inputs = (args["inputs"] ?? args["input"]) as? [String: Any] else {
             throw IOSPluginToolError.missingArgument("workspace_directory, tool and inputs")
         }
         let files = try workspacePackageFiles(directory: normalizeWorkspaceDirectory(directory))
@@ -868,7 +890,8 @@ struct IOSPluginToolService {
                 permissionSummary: IOSDynamicToolRegistry.permissionSummary(for: package.permissionEnvelope),
                 permissionExpanded: preparation.permissionExpanded,
                 toolsSummary: package.tools.map { "\($0.toolId) → \(implementationSummary($0.implementation))" },
-                capabilityScopes: capabilityScopeSummary(package.manifest.capabilities),
+                capabilityScopes: capabilityScopeSummary(package.manifest.capabilities)
+                    + package.manifest.events.map { "自动执行：\($0.id) · \($0.kind ?? $0.event ?? "")" },
                 fileHashes: package.fileHashes.keys.sorted().map {
                     "\($0):\(package.fileHashes[$0]!)"
                 }
@@ -880,6 +903,7 @@ struct IOSPluginToolService {
         var rows: [String] = []
         rows += capabilities.workspaceReadPrefixes.map { "Workspace 读取：\($0)" }
         rows += capabilities.workspaceWritePrefixes.map { "Workspace 写入：\($0)" }
+        if capabilities.historyRead { rows.append("只读对话历史（含归档与语音转写）") }
         rows += capabilities.networkDomains.map { "网络域名：\($0)" }
         rows += capabilities.webMountActions.map { "WebMount：\($0)" }
         rows += capabilities.localRuntimes.map(\.permissionSummary)
@@ -920,6 +944,7 @@ struct IOSPluginToolService {
                     "enabled": item.isEnabled,
                     "tools": item.package.tools.map(\.toolId),
                     "permission_summary": IOSDynamicToolRegistry.permissionSummary(for: item.package.permissionEnvelope),
+                    "historyRead": item.package.manifest.capabilities.historyRead,
                     "background_allowed": item.package.manifest.backgroundAllowed,
                     "background_eligible_tools": item.package.tools.filter { tool in
                         guard item.package.manifest.backgroundAllowed,
@@ -951,11 +976,14 @@ struct IOSPluginToolService {
         return IOSWorkspaceStore.json([
             "ok": true,
             "valid": true,
+            "historyRead": package.manifest.capabilities.historyRead,
             "id": package.manifest.id,
             "version": package.manifest.version,
             "hash": package.hash,
             "candidate_hash": package.hash,
             "tools": package.tools.map(\.toolId),
+            "triggers": (package.manifest.triggers ?? []).map(\.id),
+            "hooks": (package.manifest.hooks ?? []).map(\.id),
             "file_hashes": package.fileHashes,
         ])
     }
@@ -1064,7 +1092,7 @@ struct IOSPluginToolService {
     }
 }
 
-private enum IOSPluginToolError: LocalizedError {
+enum IOSPluginToolError: LocalizedError {
     case missingArgument(String)
     case invalidWorkspaceDirectory
     case invalidWorkspaceArchive

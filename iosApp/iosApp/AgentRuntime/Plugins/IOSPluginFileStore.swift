@@ -55,6 +55,8 @@ private struct IOSPluginStateEntry: Codable, Equatable {
     var enabled: Bool
     var installedAtMs: Int64
     var updatedAtMs: Int64
+    var events: [String: IOSPluginEventState]?
+    var historyGrantHash: String?
 }
 
 private struct IOSPluginStateFile: Codable, Equatable {
@@ -205,16 +207,18 @@ struct IOSPluginFileStore {
 
     /// Validates a candidate package in isolation without reading any live plugin slot.
     func validateCandidate(files: [String: Data]) throws -> IOSPluginPackage {
-        try makePackage(files: files)
+        let package = try makePackage(files: files)
+        try package.manifest.validateEventSyntax(files: files)
+        return package
     }
 
     func validateArchive(data: Data) throws -> (package: IOSPluginPackage, files: [String: Data]) {
         let files = try IOSPluginArchiveCodec.decode(data)
-        return (try makePackage(files: files), files)
+        return (try validateCandidate(files: files), files)
     }
 
     func preparePlugin(files: [String: Data]) throws -> IOSPluginPackagePreparation {
-        let candidate = try makePackage(files: files)
+        let candidate = try validateCandidate(files: files)
         // Tolerate a corrupted live slot so re-importing can heal it without self-locking.
         let base = try? installedPackage(id: candidate.manifest.id)
         return IOSPluginPackagePreparation(
@@ -240,7 +244,7 @@ struct IOSPluginFileStore {
         defer { Self.mutationLock.unlock() }
 
         try checkPluginsDirectory()
-        let candidate = try makePackage(files: files)
+        let candidate = try validateCandidate(files: files)
         if let expected = expectedCandidateHash?.trimmingCharacters(in: .whitespacesAndNewlines),
            !expected.isEmpty,
            candidate.hash != expected {
@@ -258,14 +262,21 @@ struct IOSPluginFileStore {
         let wasEnabled = resolvedEnabled(id: candidate.manifest.id, state: state)
         let expanded = base.map { Self.permissionsExpanded(from: $0, to: candidate) } ?? true
 
+        let id = candidate.manifest.id
+        let previous = state.plugins[id]?.events
+        let historyGrant = candidate.manifest.capabilities.historyRead ? candidate.hash : nil
+        let events = candidate.manifest.events.map { item in
+            IOSPluginEventState(pluginId: id, hash: candidate.hash, item: item, now: Date(), previous: previous?[item.id])
+        }
+        let records = events.isEmpty ? nil : Dictionary(uniqueKeysWithValues: events.map { ($0.id, $0) })
         if base?.hash == candidate.hash {
             let changed = wasEnabled != enable || state.plugins[candidate.manifest.id] == nil
-            if changed {
+            if changed || records != nil || historyGrant != nil {
                 let installedAt = state.plugins[candidate.manifest.id]?.installedAtMs ?? nowMs
                 state.plugins[candidate.manifest.id] = IOSPluginStateEntry(
                     enabled: enable,
                     installedAtMs: installedAt,
-                    updatedAtMs: nowMs
+                    updatedAtMs: nowMs, events: records, historyGrantHash: historyGrant
                 )
                 try saveStateFile(state)
                 cleanupLegacyDisabledMarker(id: candidate.manifest.id)
@@ -305,7 +316,7 @@ struct IOSPluginFileStore {
         state.plugins[candidate.manifest.id] = IOSPluginStateEntry(
             enabled: enable,
             installedAtMs: installedAt,
-            updatedAtMs: nowMs
+            updatedAtMs: nowMs, events: records, historyGrantHash: historyGrant
         )
         try saveStateFile(state)
         cleanupLegacyDisabledMarker(id: candidate.manifest.id)
@@ -399,7 +410,8 @@ struct IOSPluginFileStore {
         guard IOSRecipeNames.isValidRecipeName(id) else {
             throw IOSPluginFileStoreError.invalidPluginId
         }
-        let liveHash = try readLivePlugin(id: id).hash
+        let live = try readLivePlugin(id: id)
+        let liveHash = live.hash
         if let expected = expectedHash?.trimmingCharacters(in: .whitespacesAndNewlines),
            !expected.isEmpty,
            liveHash != expected {
@@ -412,10 +424,15 @@ struct IOSPluginFileStore {
         let installedAt = state.plugins[id]?.installedAtMs ?? nowMs
         let changed = wasEnabled != enabled || state.plugins[id] == nil
         if changed {
+            let historyGrant = state.plugins[id]?.historyGrantHash
+            var records = state.plugins[id]?.events
+            for item in live.manifest.events {
+                records?[item.id]?.resetSchedule(at: Date())
+            }
             state.plugins[id] = IOSPluginStateEntry(
                 enabled: enabled,
                 installedAtMs: installedAt,
-                updatedAtMs: nowMs
+                updatedAtMs: nowMs, events: records, historyGrantHash: historyGrant
             )
             try saveStateFile(state)
             cleanupLegacyDisabledMarker(id: id)
@@ -530,7 +547,8 @@ struct IOSPluginFileStore {
             files[path] = try recipe.canonicalJSONData()
         }
         var scripts: [String: String] = [:]
-        for path in files.keys.sorted() where path.hasPrefix("scripts/") {
+        let entries = Set(manifest.events.compactMap { $0.scriptPath(manifest.tools) })
+        for path in files.keys.sorted() where path.hasPrefix("scripts/") || entries.contains(path) {
             guard let data = files[path], let source = String(data: data, encoding: .utf8) else {
                 throw IOSPluginFileStoreError.invalidScript(path)
             }
@@ -628,12 +646,51 @@ struct IOSPluginFileStore {
         return try JSONDecoder().decode(IOSPluginStateFile.self, from: data)
     }
 
-    private func saveStateFile(_ state: IOSPluginStateFile) throws {
+    func hasHistoryGrant(id: String, hash: String) -> Bool {
+        Self.mutationLock.withLock {
+            guard !pluginsDirectory.isPackageSymlink, let record = try? loadStateFile().plugins[id] else { return false }
+            return record.enabled && record.historyGrantHash == hash
+        }
+    }
+
+    func eventStates(includeDisabled: Bool = false) throws -> [IOSPluginEventState] {
+        try Self.mutationLock.withLock {
+            try checkPluginsDirectory()
+            let records = try loadStateFile().plugins
+            return records.values.filter { includeDisabled || $0.enabled }.flatMap {
+                Array(($0.events ?? [:]).values)
+            }.sorted { ($0.pluginId, $0.id) < ($1.pluginId, $1.id) }
+        }
+    }
+
+    // Compare the revision under the same lock as package replacement and enable/disable.
+    func saveEvent(_ record: IOSPluginEventState, replacing old: IOSPluginEventState) throws {
+        try Self.mutationLock.withLock {
+            try checkPluginsDirectory()
+            var state = try loadStateFile()
+            guard state.plugins[old.pluginId]?.events?[old.id] == old else {
+                throw IOSPluginFileStoreError.baseChanged
+            }
+            state.plugins[old.pluginId]?.events?[old.id] = record
+            try saveStateFile(state, reschedule: record.revision != old.revision)
+        }
+    }
+
+    static let eventsChanged = Notification.Name("AmberPluginEventsChanged")
+
+    private func saveStateFile(_ state: IOSPluginStateFile, reschedule: Bool = true) throws {
         try fileManager.createDirectory(at: pluginsDirectory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
         let data = try encoder.encode(state)
         try data.write(to: stateFileURL, options: [.atomic])
+        let directory = baseDirectory
+        Task { @MainActor in
+            NotificationCenter.default.post(name: Self.eventsChanged, object: directory)
+            if reschedule && directory.standardizedFileURL == URL.documentsDirectory.standardizedFileURL {
+                await IOSWakeScheduler.shared.refreshScheduling()
+            }
+        }
     }
 
     private func resolvedEnabled(id: String, state: IOSPluginStateFile) -> Bool {
@@ -686,7 +743,7 @@ struct IOSPluginFileStore {
     }
 
     private func isAllowedPackagePath(_ path: String) -> Bool {
-        path == "plugin.json" || path == "README.md"
+        path == "plugin.json" || path == "README.md" || path.hasSuffix(".js")
             || (path.hasPrefix("recipes/") && path.hasSuffix(".json"))
             || (path.hasPrefix("scripts/") && ["js", "sh", "py"].contains(URL(fileURLWithPath: path).pathExtension))
             || path.hasPrefix("assets/")
@@ -695,7 +752,10 @@ struct IOSPluginFileStore {
     private static func permissionsExpanded(from old: IOSPluginPackage, to new: IOSPluginPackage) -> Bool {
         let oldCaps = old.manifest.capabilities
         let newCaps = new.manifest.capabilities
-        return !new.primitiveTools.isSubset(of: old.primitiveTools)
+        return (!new.manifest.events.isEmpty && old.manifest.events.isEmpty)
+            || (newCaps.historyRead && (!oldCaps.historyRead
+                || !Set(oldCaps.historyExcludedConversationIds).isSubset(of: Set(newCaps.historyExcludedConversationIds))))
+            || !new.primitiveTools.isSubset(of: old.primitiveTools)
             || !Set(newCaps.workspaceReadPrefixes).isSubset(of: Set(oldCaps.workspaceReadPrefixes))
             || !Set(newCaps.workspaceWritePrefixes).isSubset(of: Set(oldCaps.workspaceWritePrefixes))
             || !Set(newCaps.networkDomains).isSubset(of: Set(oldCaps.networkDomains))

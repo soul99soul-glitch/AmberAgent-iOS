@@ -34,6 +34,7 @@
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).chat.*</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).keepalive.*</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).wake</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).wake.plugins</string>
 	</array>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
@@ -172,6 +173,7 @@
 	<array>
 		<string>audio</string>
 		<string>processing</string>
+		<string>fetch</string>
 		<string>remote-notification</string>
 	</array>
 	<key>UILaunchScreen</key>

@@ -404,6 +404,16 @@ extension ChatViewModel {
                             )
                         }
                     }
+                    if let conversationId, !state.isOrchestratedChild, taskSlot?.voiceCallId == nil,
+                       taskSlot?.roundtripReplyContext == nil, taskSlot?.handoffAutoGreetKey == nil,
+                       state.waitingForChildRunId != runId {
+                        self.wakeScheduler.pluginTurnEnded(
+                            conversationId: conversationId.toHexDashString(), runId: runId,
+                            hadError: terminalStatus != .completed,
+                            scheduled: self.wakeScheduler.task(forRunID: runId) != nil
+                                || ChatRuntimeContextBuilder.isScheduledWakeConversation(displayBaseline)
+                        )
+                    }
                     let terminal = try? await self.runStore.snapshot(runId: runId)
                     if let terminal, terminal.status.isTerminal, terminal.finishedAt != nil {
                         await self.wakeScheduler.recordRunTerminal(

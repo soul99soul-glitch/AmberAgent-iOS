@@ -406,7 +406,13 @@ extension ChatViewModel {
         owner.messages.append(summaryMessage)
         if isCurrentConversation(owner.conversationId) { bumpMessageRevision(reason: .assistantStreamClosed) }
         let persistence = Task { @MainActor [weak self] in
-            await self?.persistMessages(state: owner) ?? false
+            guard let self, await self.persistMessages(state: owner) else { return false }
+            if !entries.isEmpty {
+                self.wakeScheduler.pluginEvent("voice_call.ended", metadata: [
+                    "callId": resolvedCallId, "durationSec": durationSeconds, "turnCount": resolvedTurnCount
+                ], conversationId: owner.conversationId?.toHexDashString())
+            }
+            return true
         }
         return (messageId, resolvedCallId, persistence)
     }
