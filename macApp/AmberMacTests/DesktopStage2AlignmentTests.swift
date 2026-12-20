@@ -399,7 +399,10 @@ final class DesktopStage2AlignmentTests: XCTestCase {
         XCTAssertNil(DesktopPersonaStatus.cleanImmediateAck("已完成修改"))
         XCTAssertNil(DesktopPersonaStatus.cleanImmediateAck("我查到有 3 条日程"))
         XCTAssertNil(DesktopPersonaStatus.cleanImmediateAck("马上调用 health_summary_read"))
-        XCTAssertNil(DesktopPersonaStatus.cleanImmediateAck("none"))
+        for sentinel in ["none", "空字符串", "空字符串。", "「空字符串」", "empty string", "SKIP", "SKIP.", "无需回复"] {
+            XCTAssertNil(DesktopPersonaStatus.cleanImmediateAck(sentinel), sentinel)
+        }
+        XCTAssertEqual(DesktopPersonaStatus.cleanImmediateAck("我先查一下。"), "我先查一下。")
     }
 
     func testImmediateAckPrefersTitleModelMergesIntoAssistantPrefixAndCancelsOnMainBody() async throws {

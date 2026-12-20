@@ -366,7 +366,10 @@ private val immediateAckLabelPrefix = Regex(
     RegexOption.IGNORE_CASE,
 )
 private val immediateAckEmptySentinels = setOf(
-    "null", "none", "empty", "n/a", "na", "skip", "无", "空", "无需应承", "不应承", "跳过",
+    "null", "none", "empty", "empty string", "empty_string", "emptystring", "blank", "n/a", "na",
+    "skip", "no ack", "no_ack", "noack", "无", "空", "空白", "空内容", "空字符串", "留空",
+    "无需应承", "不应承", "不需应承", "不需要应承", "不用应承", "无需回复", "不回复",
+    "无需回应", "不回应", "不输出", "跳过",
 )
 private val immediateAckControlTag = Regex("<amber-[a-z0-9_-]+[^>]*>", RegexOption.IGNORE_CASE)
 private val immediateAckCompletionChinese = Regex(
@@ -408,8 +411,8 @@ fun cleanImmediateAck(raw: String?): String? {
         candidate = candidate.trim()
         if (candidate == before) break
     }
-    if (candidate.isEmpty()) return null
-    if (candidate.lowercase() in immediateAckEmptySentinels) return null
+    val sentinelKey = candidate.trimEnd('。', '.', '！', '!', '，', ',', '；', ';', '：', ':').trim().lowercase()
+    if (sentinelKey.isEmpty() || sentinelKey in immediateAckEmptySentinels) return null
     if (candidate.any { it in bracketChars }) return null
     if (immediateAckControlTag.containsMatchIn(candidate)) return null
     if (snakeCaseTool.containsMatchIn(candidate)) return null

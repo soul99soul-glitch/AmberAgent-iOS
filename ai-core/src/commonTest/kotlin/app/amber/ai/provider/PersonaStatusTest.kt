@@ -255,6 +255,7 @@ class PersonaStatusTest {
             "NONE",
             "null",
             "无",
+            "空字符串", "空字符串。", "「空字符串」", "empty string", "SKIP", "SKIP.", "无需回复",
             "已完成修改",
             "我已经帮你改好了配置文件",
             "已发送邮件给对方",

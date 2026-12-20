@@ -183,9 +183,17 @@ import Observation
         let lines = raw.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard lines.count == 1 else { return nil }
         let candidate = lines[0]
-        let lower = candidate.lowercased()
-        let sentinels: Set<String> = ["null", "none", "empty", "n/a", "na", "skip", "无", "空", "无需应承", "不应承", "跳过"]
-        if sentinels.contains(lower) || candidate.contains("```") || candidate.contains("<amber-") { return nil }
+        let sentinels: Set<String> = [
+            "null", "none", "empty", "empty string", "empty_string", "emptystring", "blank", "n/a", "na",
+            "skip", "no ack", "no_ack", "noack", "无", "空", "空白", "空内容", "空字符串", "留空",
+            "无需应承", "不应承", "不需应承", "不需要应承", "不用应承", "无需回复", "不回复",
+            "无需回应", "不回应", "不输出", "跳过",
+        ]
+        let wrappers = CharacterSet(charactersIn: "\"'`「」『』“”‘’《》()（）").union(.whitespacesAndNewlines)
+        var key = candidate.trimmingCharacters(in: wrappers)
+        while let last = key.last, "。.！!，,；;：:".contains(last) { key.removeLast() }
+        let sentinelKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if sentinelKey.isEmpty || sentinels.contains(sentinelKey) || candidate.contains("```") || candidate.contains("<amber-") { return nil }
         if candidate.range(of: #"\d+"#, options: .regularExpression) != nil { return nil }
         if candidate.range(of: #"[a-z]+_[a-z0-9_]+"#, options: .regularExpression) != nil { return nil }
         return candidate.count >= 3 && candidate.count <= 120 ? candidate : nil

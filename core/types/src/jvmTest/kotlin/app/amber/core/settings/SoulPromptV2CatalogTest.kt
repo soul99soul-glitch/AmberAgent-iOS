@@ -266,7 +266,7 @@ class SoulPromptV2CatalogTest {
         assertTrue(contract.contains("完成态"))
         assertTrue(contract.contains("数字"))
         assertTrue(contract.contains("权限"))
-        assertTrue(contract.contains("空字符串"))
+        assertTrue(contract.contains("SKIP"))
 
         // Non-bypass operating guide keeps round-0 self-ack instruction for platforms without bypass yet
         val standardGuide = SoulPromptV2Catalog.renderOperatingGuideV2(listOf("工作区"))
