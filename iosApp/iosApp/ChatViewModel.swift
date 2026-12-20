@@ -386,6 +386,11 @@ final class ChatViewModel {
                 naturalText: naturalText
             )
         }
+        host.mediaAttachments = { [weak self] source in
+            guard let self, self.currentConversationId?.toHexDashString().lowercased() == source.conversationID.lowercased(),
+                  (self.conversationStore?.currentRecapBranchID ?? "main") == source.branchNodeID else { return [] }
+            return GenUIMedia.attachments(self.messages, source: source)
+        }
         cachedGenUINativeHost = host
         return host
     }

@@ -1274,7 +1274,9 @@ private struct MessageBubbleStatefulContent: View {
                 let isActivelyStreaming = isTextPartStreaming || isPacingReveal
                 let isSegmented = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
                 let sourceIsStreaming = isGenerating && isLastMessage
-                let displayText = isSegmented
+                let previewsNative = sourceIsStreaming && generativeUiSetting?.enabled == true
+                    && generativeUiSetting?.enableSemanticGeneration == true
+                let displayText = isSegmented && !previewsNative
                     ? GenUISegmentedFenceFilter.displayText(revealedText, streaming: sourceIsStreaming)
                     : revealedText
                 let bubbles = splitExplicitAssistantBubbles(
@@ -1400,7 +1402,7 @@ private struct MessageBubbleStatefulContent: View {
                         sourceMessageID: messageID
                     )
                     .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
-                    .environment(\.genUIMaxLiveChars, Int(generativeUiSetting?.maxWidgetCodeChars ?? 12_000))
+                    .environment(\.genUIMaxLiveChars, GenUILiveSandbox.budget(generativeUiSetting?.maxWidgetCodeChars))
                     .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                     .id("genui-surface:\(messageID):\(surface.surfaceId):\(surface.revision)")
                 } else {
@@ -1510,8 +1512,8 @@ private struct MessageBubbleStatefulContent: View {
         let messageHexID = ChatMessageProjector.messageId(for: message)
         if tool.toolName != "generate_image" {
             if (generativeUiSetting?.enabled ?? true),
-               let rawSurface = IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool),
-               let surface = GenUINativeSurface.decodeValidated(from: rawSurface) {
+               let surface = IOSGenUIWave2Runtime.toolSurface(in: tool, messageID: messageHexID,
+                   preview: isGenerating && isLastMessage && generativeUiSetting?.enableSemanticGeneration == true) {
                 GenUINativeSurfaceView(
                     surface: surface,
                     isPreview: isGenerating && isLastMessage,
@@ -1519,7 +1521,7 @@ private struct MessageBubbleStatefulContent: View {
                     sourceMessageID: messageHexID
                 )
                 .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
-                .environment(\.genUIMaxLiveChars, Int(generativeUiSetting?.maxWidgetCodeChars ?? 12_000))
+                .environment(\.genUIMaxLiveChars, GenUILiveSandbox.budget(generativeUiSetting?.maxWidgetCodeChars))
                 .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                 .id("genui-tool-surface:\(messageHexID):\(tool.toolCallId):\(surface.surfaceId):\(surface.revision)")
             }
@@ -1621,7 +1623,7 @@ private struct MessageBubbleStatefulContent: View {
                         sourceMessageID: messageHexID
                     )
                     .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
-                    .environment(\.genUIMaxLiveChars, Int(generativeUiSetting?.maxWidgetCodeChars ?? 12_000))
+                    .environment(\.genUIMaxLiveChars, GenUILiveSandbox.budget(generativeUiSetting?.maxWidgetCodeChars))
                     .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                     .id("genui-surface:\(messageHexID):\(surface.surfaceId):\(surface.revision)")
                 } else {
@@ -1677,8 +1679,8 @@ private struct MessageBubbleStatefulContent: View {
                 }
                 if tool.toolName != "generate_image" {
                     if (generativeUiSetting?.enabled ?? true),
-                       let rawSurface = IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool),
-                       let surface = GenUINativeSurface.decodeValidated(from: rawSurface) {
+                       let surface = IOSGenUIWave2Runtime.toolSurface(in: tool, messageID: messageHexID,
+                           preview: isLiveStream && generativeUiSetting?.enableSemanticGeneration == true) {
                         GenUINativeSurfaceView(
                             surface: surface,
                             isPreview: isLiveStream,
@@ -1686,7 +1688,7 @@ private struct MessageBubbleStatefulContent: View {
                             sourceMessageID: messageHexID
                         )
                         .environment(\.genUILiveWidgetsEnabled, generativeUiSetting?.enableLiveWidgets ?? true)
-                        .environment(\.genUIMaxLiveChars, Int(generativeUiSetting?.maxWidgetCodeChars ?? 12_000))
+                        .environment(\.genUIMaxLiveChars, GenUILiveSandbox.budget(generativeUiSetting?.maxWidgetCodeChars))
                         .environment(\.genUIMaxLiveHeight, CGFloat(generativeUiSetting?.maxWidgetHeightDp ?? 720))
                         .id("genui-tool-surface:\(messageHexID):\(tool.toolCallId):\(surface.surfaceId):\(surface.revision)")
                     }

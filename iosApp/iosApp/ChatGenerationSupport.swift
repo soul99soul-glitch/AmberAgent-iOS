@@ -317,7 +317,9 @@ enum IOSGenerativeUiRequestPolicy {
             hasLiveWidgetTool: hasLiveWidgetTool,
             allowLiveFence: allowLiveFence
         )
-        let prompt = [basePrompt, routePrompt]
+        let guidance = GenUICatalog.guidance(routePrompt, native: hasNativeUiTool, fence: allowGenUiFence,
+                                              live: hasLiveWidgetTool, liveFence: allowLiveFence)
+        let prompt = [basePrompt, guidance]
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n")
         var parts: [UIMessagePart] = prompt.isEmpty ? [] : [UIMessagePart.Text(text: prompt, metadata: nil)]

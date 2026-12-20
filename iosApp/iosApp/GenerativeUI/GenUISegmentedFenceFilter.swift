@@ -9,7 +9,7 @@ enum GenUISegmentedFenceTag: String, Equatable, Sendable, CaseIterable {
     case widget = "widget"
     case generativeUI = "generative-ui"
 
-    var supportsInlineStreamingPreview: Bool { self != .genui }
+    var supportsInlineStreamingPreview: Bool { true }
 }
 
 /// Shared strict CommonMark fence classifier for segmented streaming passthrough.

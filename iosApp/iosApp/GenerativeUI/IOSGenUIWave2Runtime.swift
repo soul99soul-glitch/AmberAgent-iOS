@@ -32,6 +32,40 @@ enum IOSGenUIWave2Runtime {
         return raw
     }
 
+    static func toolSurface(in tool: UIMessagePart.Tool, messageID: String, preview: Bool) -> GenUINativeSurface? {
+        if let json = toolSurfaceJSON(in: tool) { return GenUINativeSurface.decodeValidated(from: json) }
+        guard preview, tool.toolName == GenUINativeSurface.renderNativeToolName, tool.output.isEmpty,
+              let input = GenUIWire.snapshotPrefix(tool.input),
+              let nodes = input["nodes"]?.arrayValue, !nodes.isEmpty, nodes.count <= 160 else { return nil }
+        var lines = [GenUIFields]()
+        lines.append(["op": .string("open"), "v": .int(2), "mode": .string("native"),
+                      "fallback": input["fallback"] ?? .string("生成中")])
+        var ops = [GenUIJSONValue]()
+        func append(_ path: String, _ value: GenUIJSONValue) {
+            ops.append(.object(["op": .string("add"), "path": .string(path), "value": value]))
+            if ops.count == 32 {
+                lines.append(["op": .string("patch"), "ops": .array(ops)])
+                ops.removeAll(keepingCapacity: true)
+            }
+        }
+        for value in nodes {
+            guard var node = value.objectValue, let id = node.removeValue(forKey: "id")?.stringValue,
+                  GenUICompiler.validID(id) else { continue }
+            append("/nodes/" + id, .object(node))
+        }
+        for section in ["data","computed"] {
+            for (key,value) in input[section]?.objectValue ?? [:] where GenUICompiler.validID(key) {
+                append("/" + section + "/" + key, value)
+            }
+        }
+        if !ops.isEmpty { lines.append(["op": .string("patch"), "ops": .array(ops)]) }
+        let body = lines.compactMap(GenUIWire.encode).joined(separator: "\n") + "\n"
+        guard let snapshot = GenUINativeBridgeClient.parseFenceBody(
+            body, surfaceId: "native_" + tool.toolCallId, sourceMessageId: messageID, isStreaming: true
+        )?.snapshot, snapshot.nodes[snapshot.root] != nil else { return nil }
+        return snapshot
+    }
+
     static func eventReceipts(in message: UIMessage) -> [GenUINativeEventReceipt] {
         guard message.role == .user else { return [] }
         return message.parts.compactMap { part in
@@ -163,7 +197,7 @@ enum IOSGenUIWave2Runtime {
             surfaceId: surfaceID,
             sourceMessageId: sourceMessageID,
             sourceToolCallId: toolCallID,
-            maxLiveChars: Int(setting.maxWidgetCodeChars)
+            maxLiveChars: GenUILiveSandbox.budget(setting.maxWidgetCodeChars)
         )
         guard let surface = normalized.surface, let surfaceJSON = surface.toJSONString() else {
             arbiter?.releaseOrDegrade(sourceId: toolCallID)
@@ -294,11 +328,10 @@ enum IOSGenUIWave2Runtime {
             guard !baselineIDs.contains(msgID) else { return message }
 
             var changed = false
-            var partCounter = 0
             var nextParts: [UIMessagePart] = []
             nextParts.reserveCapacity(message.parts.count)
 
-            for part in message.parts {
+            for (partCounter, part) in message.parts.enumerated() {
                 if !succeeded, let tool = part as? UIMessagePart.Tool, toolSurfaceJSON(in: tool) != nil {
                     nextParts.append(PromptTranscript.shared.doCopyTool(
                         tool: tool, input: tool.input, output: tool.output.map { output in
@@ -321,15 +354,18 @@ enum IOSGenUIWave2Runtime {
                     continue
                 }
                 let surfacePrefix = "fence_\(msgID.prefix(8))_p\(partCounter)"
-                let segments = GenUiNativeBridge.shared.splitTopLevelGenUiFences(
-                    markdown: textPart.text,
-                    surfaceIdPrefix: surfacePrefix,
-                    sourceMessageId: msgID,
-                    succeeded: allowSurface,
-                    maxLiveChars: setting.maxWidgetCodeChars,
+                let segments = GenUIFenceSegmentParser.parse(
+                    textPart.text, isStreaming: false, surfaceIdPrefix: surfacePrefix,
+                    sourceMessageId: msgID, succeeded: allowSurface,
+                    maxLiveChars: GenUILiveSandbox.budget(setting.maxWidgetCodeChars),
                     allowLiveMode: setting.enableLiveWidgets
-                )
-                partCounter += 1
+                ).map { segment -> (text: String, surfaceJson: String?) in
+                    switch segment {
+                    case .text(let text), .fallbackText(let text): return (text, nil)
+                    case .loading(let text): return (text ?? "界面暂不可用。", nil)
+                    case .surface(let value, _): return (value.fallback, value.toJSONString())
+                    }
+                }
                 let didSplit = segments.count > 1
                     || segments.contains(where: { $0.surfaceJson != nil })
                     || (segments.count == 1 && segments[0].text != textPart.text)

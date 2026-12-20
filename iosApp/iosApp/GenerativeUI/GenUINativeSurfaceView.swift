@@ -88,7 +88,11 @@ struct GenUINativeSurfaceView: View {
     private var layoutInvalidationID: String? { nil }
     #endif
 
+    @State private var loadedMedia = GenUIMedia()
+    @State private var mediaSource: GenUINativeSource?
+    private var media: GenUIMedia { source == mediaSource ? loadedMedia : GenUIMedia() }
     @State private var localData: [String: GenUIJSONValue] = [:]
+    @State private var editedKeys = Set<String>()
     @State private var localTabs: [String: String] = [:]
     @State private var evaluation: GenUINativeEvaluation = GenUINativeEvaluation()
     @State private var errorMessage: String? = nil
@@ -120,7 +124,7 @@ struct GenUINativeSurfaceView: View {
     }
 
     private var isInteractive: Bool {
-        !isPreview && isSourceMessageComplete && actionsEnabled && !isSubmitted && !isPending
+        actionsEnabled && !isSubmitted && !isPending
     }
 
     private var placeholderMinHeight: CGFloat? {
@@ -137,13 +141,29 @@ struct GenUINativeSurfaceView: View {
         return nil
     }
 
+    private var needsMedia: Bool {
+        surface.live?.html.contains("/media/") == true || surface.nodes.values.contains { $0["type"] == .string("MediaImage") }
+    }
+
     var body: some View {
+        card.task(id: needsMedia ? source : nil) {
+            guard needsMedia, let host, let source else { return }
+            let urls = host.mediaAttachments(source)
+            let loaded = await Task.detached { GenUIMedia.load(urls, conversation: source.conversationID) }.value
+            guard !Task.isCancelled, media != loaded else { return }
+            markGenUIRowDirty(layoutInvalidationID, remeasureOnChildUpdate: true)
+            loadedMedia = loaded
+            mediaSource = source
+        }
+    }
+
+    @ViewBuilder private var card: some View {
         if surface.isLiveMode {
             GenUILiveSurfaceView(
                 surface: surface,
                 isPreview: isPreview,
                 isSourceMessageComplete: isSourceMessageComplete,
-                sourceMessageID: sourceMessageID
+                sourceMessageID: sourceMessageID, media: media
             )
             .id(source)
         } else {
@@ -199,6 +219,8 @@ struct GenUINativeSurfaceView: View {
         }
         .onChange(of: source) { _, _ in
             markGenUIRowDirty(layoutInvalidationID)
+            editedKeys = []
+            localTabs = [:]
             statusMessage = nil
             errorMessage = nil
             reconcileWithUpdatedSurface()
@@ -231,6 +253,9 @@ struct GenUINativeSurfaceView: View {
     }
 
     private func reconcileWithUpdatedSurface() {
+        if surface.nodes.values.contains(where: { $0["visibleWhen"] != nil }) {
+            markGenUIRowDirty(layoutInvalidationID, remeasureOnChildUpdate: true)
+        }
         if let host, let source {
             // Host merges surface.data with draft.editedValues so late model defaults never clobber user edits (§2.2).
             localData = host.effectiveData(for: source, surface: surface)
@@ -238,7 +263,7 @@ struct GenUINativeSurfaceView: View {
             localTabs = draft.tabSelections
         } else {
             var merged = surface.data
-            for (k, v) in localData {
+            for (k, v) in localData where editedKeys.contains(k) {
                 merged[k] = v
             }
             localData = merged
@@ -251,6 +276,10 @@ struct GenUINativeSurfaceView: View {
 
     private func mutateLocalField(key: String, value: GenUIJSONValue) {
         guard localData[key] != value else { return }
+        if surface.nodes.values.contains(where: { $0["visibleWhen"] != nil }) {
+            markGenUIRowDirty(layoutInvalidationID, remeasureOnChildUpdate: true)
+        }
+        editedKeys.insert(key)
         localData[key] = value
         if let host, let source {
             host.updateField(source: source, key: key, value: value)
@@ -300,12 +329,22 @@ struct GenUINativeSurfaceView: View {
         return (nil, nil)
     }
 
-    // MARK: - 16-Primitive Node Dispatcher
+    // MARK: - 23-Primitive Node Dispatcher
 
     private func renderNode(id: String, depth: Int) -> AnyView {
         guard depth <= 8, let node = surface.nodes[id], let type = node["type"]?.stringValue else {
             return AnyView(EmptyView())
         }
+        let data = didSeedInitialState ? localData : surface.data
+        guard GenUIFormula.condition(node["visibleWhen"], data: data, computed: evaluation.values) != false else {
+            return AnyView(EmptyView())
+        }
+        let disabled = GenUIFormula.condition(node["disabledWhen"], data: data, computed: evaluation.values) == true
+        return AnyView(component(id: id, depth: depth, node: node, type: type)
+            .modifier(GenUINodeStyle(node: node)).disabled(disabled).opacity(disabled ? 0.58 : 1))
+    }
+
+    private func component(id: String, depth: Int, node: GenUIFields, type: String) -> AnyView {
         switch type {
         case "Card":
             return AnyView(cardView(id: id, node: node, depth: depth))
@@ -340,7 +379,7 @@ struct GenUINativeSurfaceView: View {
         case "ActionBar":
             return AnyView(actionBarView(id: id, node: node))
         default:
-            return AnyView(EmptyView())
+            return AnyView(extendedNode(id, node, depth, type))
         }
     }
 
@@ -383,12 +422,12 @@ struct GenUINativeSurfaceView: View {
                 renderNode(id: childID, depth: depth + 1)
             }
         }
-        .padding(16)
+        .padding(node["variant"] == .string("inline") ? 0 : 16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(node["variant"] == nil || node["variant"] == .string("surface") ? AmberTheme.surface : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(isSubmitted ? AmberTheme.accent.opacity(0.45) : AmberTheme.borderSoft, lineWidth: 1)
+                .stroke(isSubmitted ? AmberTheme.accent.opacity(0.45) : AmberTheme.borderSoft, lineWidth: node["variant"] == nil || node["variant"] == .string("surface") ? 1 : 0)
         )
     }
 
@@ -443,8 +482,8 @@ struct GenUINativeSurfaceView: View {
         let style = node["style"]?.stringValue ?? "body"
         if !content.isEmpty {
             Text(content)
-                .font(textFont(for: style))
-                .foregroundStyle(style == "muted" || style == "caption" ? AmberTheme.muted : AmberTheme.foreground)
+                .font(node.hierarchy ?? textFont(for: style))
+                .foregroundStyle(style == "muted" || style == "caption" ? AmberTheme.muted : node.ink)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -482,8 +521,8 @@ struct GenUINativeSurfaceView: View {
                     .accessibilityIdentifier("genui-metric-error")
             } else if let value = resolved.value {
                 Text(GenUINativeSurface.formatMetric(value: value, format: format, unit: unit))
-                    .font(.title3.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(AmberTheme.foreground)
+                    .font((node.hierarchy ?? .title3.weight(.semibold)).monospacedDigit())
+                    .foregroundStyle(node.ink)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             } else {
@@ -500,11 +539,9 @@ struct GenUINativeSurfaceView: View {
         .accessibilityValue(resolved.error ?? resolved.value.map { GenUINativeSurface.formatMetric(value: $0, format: format, unit: unit) } ?? "无数据")
     }
 
-    // 6. ChartBasic (Swift Charts line/bar + accessible VoiceOver summary)
+    // 6. ChartBasic
     @ViewBuilder
     private func chartBasicView(node: [String: GenUIJSONValue]) -> some View {
-        let label = node["label"]?.stringValue ?? ""
-        let kind = node["kind"]?.stringValue ?? "bar"
         let resolved = resolveBoundValue(node["bind"]?.stringValue)
         let points: [(label: String, value: Double)] = (resolved.value?.arrayValue ?? []).enumerated().compactMap { idx, item in
             guard let obj = item.objectValue,
@@ -513,52 +550,7 @@ struct GenUINativeSurfaceView: View {
             let x = obj["x"]?.stringValue ?? obj["label"]?.stringValue ?? "\(idx + 1)"
             return (x, y)
         }
-        let summaryText = points.map { "\($0.label) \(GenUIJSONValue.double($0.value).displayText)" }.joined(separator: "，")
-
-        VStack(alignment: .leading, spacing: 8) {
-            if !label.isEmpty {
-                Text(label)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(AmberTheme.foreground2)
-            }
-            if points.isEmpty {
-                Text("暂无图表数据")
-                    .font(.footnote)
-                    .foregroundStyle(AmberTheme.muted)
-            } else {
-                Chart(Array(points.enumerated()), id: \.offset) { _, pt in
-                    if kind == "line" {
-                        LineMark(
-                            x: .value("项目", pt.label),
-                            y: .value("数值", pt.value)
-                        )
-                        .foregroundStyle(AmberTheme.accent)
-                        .interpolationMethod(.catmullRom)
-                        PointMark(
-                            x: .value("项目", pt.label),
-                            y: .value("数值", pt.value)
-                        )
-                        .foregroundStyle(AmberTheme.accent)
-                    } else {
-                        BarMark(
-                            x: .value("项目", pt.label),
-                            y: .value("数值", pt.value)
-                        )
-                        .foregroundStyle(AmberTheme.accent.gradient)
-                        .cornerRadius(4)
-                    }
-                }
-                .chartYAxis {
-                    AxisMarks(position: .leading)
-                }
-                .frame(height: 150)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(label.isEmpty ? "图表" : label)
-                .accessibilityValue(summaryText)
-            }
-        }
-        .padding(12)
-        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        GenUIChart(node: node, points: points)
     }
 
     // 7. CompareTable (switches to vertical stacked rows on narrow widths)
@@ -1017,7 +1009,7 @@ struct GenUINativeSurfaceView: View {
     private func tabsView(id: String, node: [String: GenUIJSONValue], depth: Int) -> some View {
         let tabs = node["tabs"]?.arrayValue?.compactMap(\.objectValue) ?? []
         let defaultTabID = tabs.first?["id"]?.stringValue
-        let activeTabID = localTabs[id] ?? defaultTabID
+        let activeTabID = tabs.first { $0["id"]?.stringValue == localTabs[id] }?["id"]?.stringValue ?? defaultTabID
 
         VStack(alignment: .leading, spacing: 10) {
             GenUIGlassGroup(spacing: 6) {
@@ -1056,7 +1048,7 @@ struct GenUINativeSurfaceView: View {
         let action = node["action"]?.stringValue ?? "submit"
         let fields = node["fields"]?.stringArrayValue ?? []
         let disabledByFormula = evaluation.hasError && (action == "submit" || action == "ask")
-        let canExecute = isInteractive && !isBusy && !disabledByFormula && (host != nil)
+        let canExecute = isInteractive && !isPreview && isSourceMessageComplete && !isBusy && !disabledByFormula && (host != nil)
 
         GenUIGlassGroup(spacing: 10) {
             HStack(spacing: 10) {
@@ -1248,5 +1240,106 @@ private struct GenUINativeInputControl: View {
 private extension Comparable {
     func genUiClamped(to range: ClosedRange<Self>) -> Self {
         min(max(self, range.lowerBound), range.upperBound)
+    }
+}
+
+private extension GenUINativeSurfaceView {
+    @ViewBuilder
+    func extendedNode(_ id: String, _ node: GenUIFields, _ depth: Int, _ type: String) -> some View {
+        let path = node["bind"]?.stringValue
+        let key = String((path ?? "").dropFirst(6))
+        let resolved = resolveBoundValue(path)
+        let title = node["title"]?.stringValue ?? node["label"]?.stringValue
+        let children = node["children"]?.stringArrayValue ?? []
+        switch type {
+        case "Callout":
+            VStack(alignment: .leading, spacing: 6) {
+                if let title { Text(title).font(node.hierarchy ?? .headline) }
+                if let text = node["text"]?.stringValue ?? resolved.value?.displayText {
+                    Text(text).font(node.hierarchy ?? .subheadline).fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(children, id: \.self) { renderNode(id: $0, depth: depth + 1) }
+            }
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(node["variant"] == nil ? node.ink.opacity(0.065) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(alignment: .leading) { Capsule().fill(node.ink).frame(width: 3).padding(.vertical, 6) }
+        case "Accordion":
+            let expanded = localTabs[id].map { $0 == "open" } ?? node["defaultExpanded"]?.boolValue ?? false
+            VStack(alignment: .leading, spacing: 10) {
+                Button {
+                    mutateLocalTab(nodeID: id, tabID: expanded ? "closed" : "open")
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(title ?? "").font(node.hierarchy ?? .headline)
+                            if let sub = node["subtitle"]?.stringValue { Text(sub).font(.caption).foregroundStyle(AmberTheme.muted) }
+                        }
+                        Spacer()
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption)
+                    }.frame(minHeight: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityValue(expanded ? "已展开" : "已收起")
+                if expanded {
+                    ForEach(children, id: \.self) { renderNode(id: $0, depth: depth + 1) }
+                }
+            }
+        case "BadgeRow":
+            GenUIBadges(items: resolved.value?.arrayValue ?? node["items"]?.arrayValue ?? [])
+        case "Progress":
+            if let value = resolved.value { GenUIProgress(node: node, value: value) }
+            else if let error = resolved.error { Text(error) }
+        case "Stepper":
+            if let lo = node["min"]?.doubleValue, let hi = node["max"]?.doubleValue, lo < hi {
+                let step = node["step"]?.doubleValue ?? 1
+                let current = (resolved.value?.doubleValue ?? lo).genUiClamped(to: lo...hi)
+                HStack(spacing: 8) {
+                    if let title { Text(title).font(node.hierarchy ?? .subheadline) }
+                    Spacer()
+                    Button { mutateLocalField(key: key, value: .double(max(lo,current-step))) } label: {
+                        Image(systemName: "minus").frame(width: 36,height: 44)
+                    }.disabled(current <= lo).accessibilityLabel("减少")
+                    Text(GenUINativeSurface.formatMetric(value: .double(current), format: nil, unit: node["unit"]?.stringValue))
+                        .monospacedDigit()
+                    Button { mutateLocalField(key: key, value: .double(min(hi,current+step))) } label: {
+                        Image(systemName: "plus").frame(width: 36,height: 44)
+                    }.disabled(current >= hi).accessibilityLabel("增加")
+                }.buttonStyle(.borderless).disabled(!isInteractive)
+            }
+        case "FilterChips":
+            let multi = node["multiSelect"]?.boolValue == true
+            let ids = resolved.value?.stringArrayValue ?? []
+            GenUIBadgeFlow {
+                ForEach(Array((node["options"]?.arrayValue ?? []).enumerated()), id: \.offset) { _, item in
+                    if let option = item.objectValue, let optionID = option["id"]?.stringValue {
+                        let selected = multi ? ids.contains(optionID) : resolved.value?.stringValue == optionID
+                        Button {
+                            let next = selected ? ids.filter { $0 != optionID } : ids + [optionID]
+                            mutateLocalField(key: key, value: multi ? .array(next.map(GenUIJSONValue.string)) : .string(optionID))
+                        } label: {
+                            HStack(spacing: 5) {
+                                if let symbol = option.symbol { Image(systemName: symbol) }
+                                Image(systemName: "checkmark").opacity(selected ? 1 : 0).accessibilityHidden(true)
+                                VStack(alignment: .leading) {
+                                    Text(option["label"]?.stringValue ?? optionID).font(.subheadline)
+                                    if let detail = option["detail"]?.stringValue { Text(detail).font(.caption2) }
+                                }
+                            }
+                            .padding(.horizontal, 12).frame(minHeight: 40)
+                            .background(selected ? node.ink.opacity(0.14) : AmberTheme.surface2, in: Capsule())
+                        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }.disabled(!isInteractive)
+        case "MediaImage":
+            let ref = node["mediaRef"]?.stringValue ?? resolved.value?.stringValue ?? ""
+            VStack(alignment: .leading, spacing: 4) {
+                if let data = media.image(ref)?.bytes, let image = UIImage(data: data) {
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .aspectRatio(node["aspectRatio"]?.doubleValue.map { CGFloat($0) }, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                if let caption = node["caption"]?.stringValue { Text(caption).font(.caption).foregroundStyle(AmberTheme.muted) }
+            }
+        default: EmptyView()
+        }
     }
 }

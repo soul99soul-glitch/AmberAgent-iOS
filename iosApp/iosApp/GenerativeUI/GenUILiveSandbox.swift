@@ -182,19 +182,31 @@ enum GenUILiveSandbox {
     static let liveScheme = "amber-full-html"
     static let liveOriginURL = URL(string: "amber-full-html://live/")!
     static let maxLiveBytes = 64 * 1024
-    static let defaultMaxLiveChars = 12_000
+    static let defaultMaxLiveChars = 28_000
+    static let runtimes = ["three","motion","lucide","vchart"]
+    static func budget(_ setting: Int32?) -> Int {
+        // The shared setting still uses the v2.0 default for legacy widgets.
+        guard let setting, setting != 12_000 else { return defaultMaxLiveChars }
+        return Int(setting)
+    }
+
+    private static let kit: String = {
+        guard let url = Bundle.main.url(forResource: "amber-live-kit", withExtension: "css"),
+              let css = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        return "<style id=\"amber-live-kit\">" + css + "</style>"
+    }()
     static let offlineRuleListIdentifier = "amber-genui-live-offline-v1"
     // The policies intersect. A nonce allows inline code but cannot authorize a remote script URL.
     static let scriptSourcePolicy = "script-src 'unsafe-inline' amber-full-html://runtime/"
 
     @MainActor
-    static func makeWebViewConfiguration() -> WKWebViewConfiguration {
+    static func makeWebViewConfiguration(runtimes: [String] = [], media: GenUIMedia = GenUIMedia()) -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.preferences.isElementFullscreenEnabled = false
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
-        configuration.setURLSchemeHandler(GenUILiveRuntimeSchemeHandler(), forURLScheme: liveScheme)
+        configuration.setURLSchemeHandler(GenUILiveRuntimeSchemeHandler(declared: Set(normalizeRuntimes(runtimes)), media: media), forURLScheme: liveScheme)
         configuration.userContentController.addUserScript(WKUserScript(
             source: """
             (() => {
@@ -264,7 +276,7 @@ enum GenUILiveSandbox {
 
     /// Exact blueprint §3.3 CSP with per-document cryptographic `{nonce}` and zero network access.
     static func contentSecurityPolicy(nonce: String) -> String {
-        "default-src 'none'; script-src 'nonce-\(nonce)' amber-full-html:; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+        "default-src 'none'; script-src 'nonce-\(nonce)' amber-full-html:; style-src 'unsafe-inline'; img-src data: amber-full-html://live/media/; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     }
 
     struct ValidationOutcome: Equatable, Sendable {
@@ -322,6 +334,10 @@ enum GenUILiveSandbox {
         channelToken: String,
         maxChars: Int = defaultMaxLiveChars
     ) -> ValidationOutcome {
+        let normalizedRuntimes = normalizeRuntimes(runtimes)
+        guard runtimes.allSatisfy({ normalizedRuntimes.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }) else {
+            return ValidationOutcome(valid: false, reason: "unsupported_live_runtime", prepared: nil)
+        }
         let trimmed = rawHTML.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return ValidationOutcome(valid: false, reason: "empty live html", prepared: nil)
@@ -352,11 +368,10 @@ enum GenUILiveSandbox {
         }
 
         // Validate all <script src="..."> and ES module imports against bundled local runtime allowlist
-        if let scriptErr = validateScriptsAndImports(rewritten) {
+        if let scriptErr = validateScriptsAndImports(rewritten, declared: normalizedRuntimes) {
             return ValidationOutcome(valid: false, reason: scriptErr, prepared: nil)
         }
 
-        let normalizedRuntimes = normalizeRuntimes(runtimes)
         let nonce = generateNonce()
         let csp = contentSecurityPolicy(nonce: nonce)
 
@@ -383,6 +398,7 @@ enum GenUILiveSandbox {
         \(scriptSourceMeta)
         \(viewportMeta)
         \(themeStyle)
+        \(kit)
         \(pageBootstrap)
         \(runtimeTags)
         """
@@ -423,14 +439,17 @@ enum GenUILiveSandbox {
         var result: [String] = []
         for rt in runtimes {
             let clean = rt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if ["three", "motion", "lucide"].contains(clean), seen.insert(clean).inserted {
+            if Self.runtimes.contains(clean), seen.insert(clean).inserted {
                 result.append(clean)
             }
         }
         return result
     }
 
-    private static func validateScriptsAndImports(_ html: String) -> String? {
+    private static func validateScriptsAndImports(_ html: String, declared: [String]) -> String? {
+        func allows(_ url: String) -> Bool {
+            declared.contains { url == "amber-full-html://runtime/\($0).min.js" }
+        }
         let srcPattern = #"<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#
         if let regex = try? NSRegularExpression(pattern: srcPattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
             for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
@@ -438,7 +457,7 @@ enum GenUILiveSandbox {
                     guard let range = Range(match.range(at: idx), in: html), !range.isEmpty else { return nil }
                     return String(html[range])
                 }.first ?? ""
-                if IOSGuizangHtmlDeckValidator.runtimeAssetForURL(url) == nil {
+                if !allows(url) {
                     return "external script src is not an allowed local runtime: \(String(url.prefix(64)))"
                 }
             }
@@ -448,7 +467,7 @@ enum GenUILiveSandbox {
                 for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
                     guard let range = Range(match.range(at: 2), in: html) else { continue }
                     let specifier = String(html[range])
-                    if IOSGuizangHtmlDeckValidator.runtimeAssetForURL(specifier) == nil {
+                    if !allows(specifier) {
                         return "module import is not an allowed local runtime: \(String(specifier.prefix(64)))"
                     }
                 }
@@ -489,6 +508,7 @@ enum GenUILiveSandbox {
         for rt in runtimes {
             let url: String
             switch rt {
+            case "vchart": url = "amber-full-html://runtime/vchart.min.js"
             case "three": url = IOSGuizangHtmlDeckValidator.localThreeURL
             case "lucide": url = IOSGuizangHtmlDeckValidator.localLucideURL
             case "motion": url = IOSGuizangHtmlDeckValidator.localMotionURL
@@ -550,44 +570,38 @@ enum GenUILiveSandbox {
 // MARK: - Strict Offline Local Runtime Scheme Handler (`amber-full-html://runtime/`)
 
 final class GenUILiveRuntimeSchemeHandler: NSObject, WKURLSchemeHandler {
-    typealias AssetLoader = @Sendable (IOSGuizangHtmlDeckValidator.RuntimeAsset) -> Data?
-    private let assetLoader: AssetLoader
+    private let declared: Set<String>
+    private let media: GenUIMedia
 
-    init(assetLoader: @escaping AssetLoader = GenUILiveRuntimeSchemeHandler.defaultBundleLoader) {
-        self.assetLoader = assetLoader
+    init(declared: Set<String>, media: GenUIMedia = GenUIMedia()) {
+        self.declared = declared.intersection(GenUILiveSandbox.runtimes)
+        self.media = media
     }
 
-    nonisolated static func defaultBundleLoader(_ asset: IOSGuizangHtmlDeckValidator.RuntimeAsset) -> Data? {
-        let url = Bundle.main.url(
-            forResource: asset.resourceName,
-            withExtension: "js",
-            subdirectory: "generative-libs/guizang"
-        ) ?? Bundle.main.url(forResource: asset.resourceName, withExtension: "js")
-        guard let url else { return nil }
-        return try? Data(contentsOf: url)
+    func resource(_ request: URLRequest) -> (bytes: Data, mime: String)? {
+        if let image = media.resolve(request) { return (image.bytes, image.mime) }
+        guard request.httpMethod == "GET", let url = request.url,
+              let name = declared.first(where: { url.absoluteString == "amber-full-html://runtime/\($0).min.js" }) else { return nil }
+        let folder = name == "vchart" ? "generative-libs" : "generative-libs/guizang"
+        guard let file = Bundle.main.url(forResource: name + ".min", withExtension: "js", subdirectory: folder)
+            ?? Bundle.main.url(forResource: name + ".min", withExtension: "js"),
+              let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return nil }
+        return (data, "application/javascript")
     }
 
-    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
-        guard let url = urlSchemeTask.request.url,
-              let asset = IOSGuizangHtmlDeckValidator.runtimeAssetForURL(url.absoluteString),
-              let data = assetLoader(asset) else {
-            let error = NSError(
-                domain: "GenUILiveRuntimeSchemeHandler",
-                code: 403,
-                userInfo: [NSLocalizedDescriptionKey: "Only bundled amber-full-html://runtime/ assets are served offline."]
-            )
-            urlSchemeTask.didFailWithError(error)
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url, let value = resource(task.request) else {
+            if let url = task.request.url, let denied = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil) {
+                task.didReceive(denied)
+                task.didFinish()
+            } else { task.didFailWithError(URLError(.noPermissionsToReadFile)) }
             return
         }
-        let response = URLResponse(
-            url: url,
-            mimeType: "application/javascript",
-            expectedContentLength: data.count,
-            textEncodingName: "utf-8"
-        )
-        urlSchemeTask.didReceive(response)
-        urlSchemeTask.didReceive(data)
-        urlSchemeTask.didFinish()
+        let response = URLResponse(url: url, mimeType: value.mime, expectedContentLength: value.bytes.count,
+                                   textEncodingName: value.mime == "application/javascript" ? "utf-8" : nil)
+        task.didReceive(response)
+        task.didReceive(value.bytes)
+        task.didFinish()
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}

@@ -423,6 +423,7 @@ enum ChatTaskStreamGrouping {
     /// Tools that draw images/video/GenUI surfaces in the conversation besides their task row.
     static func isMediaBearing(_ tool: UIMessagePart.Tool) -> Bool {
         if tool.toolName == "generate_image" { return true }
+        if tool.toolName == GenUINativeSurface.renderNativeToolName && tool.output.isEmpty { return true }
         if IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool) != nil { return true }
         if tool.output.contains(where: { $0 is UIMessagePart.Image || $0 is UIMessagePart.Video }) {
             return true

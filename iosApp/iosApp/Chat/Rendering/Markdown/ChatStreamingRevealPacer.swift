@@ -1096,7 +1096,7 @@ private struct ChatSegmentedCommitState: Sendable {
             if GenUISegmentedFenceFilter.isClosingFence(line, marker: current.marker, minLength: current.runLength) {
                 openFence = nil
                 if let genUI = current.genUIFence {
-                    committedUTF16Count = genUI.streamsInlinePreview ? endUTF16 : nextLineStartUTF16
+                    committedUTF16Count = genUI.tag == .genui ? nextLineStartUTF16 : endUTF16
                 }
                 lastContentEndUTF16 = endUTF16
                 return
@@ -1105,7 +1105,8 @@ private struct ChatSegmentedCommitState: Sendable {
                 genUI.lastCompleteLineEndUTF16 = endUTF16
                 current = OpenFence(marker: current.marker, runLength: current.runLength, genUIFence: genUI)
                 openFence = current
-                if genUI.streamsInlinePreview {
+                // The open header alone has no drawable nodes. Publish complete patch lines.
+                if genUI.streamsInlinePreview && (genUI.tag != .genui || startUTF16 > genUI.bodyStartUTF16) {
                     committedUTF16Count = nextLineStartUTF16
                 }
             }
@@ -1129,7 +1130,7 @@ private struct ChatSegmentedCommitState: Sendable {
                     lastCompleteLineEndUTF16: nextLineStartUTF16
                 )
                 openFence = OpenFence(marker: opening.marker, runLength: opening.runLength, genUIFence: active)
-                committedUTF16Count = active.streamsInlinePreview ? nextLineStartUTF16 : lastContentEndUTF16
+                committedUTF16Count = active.streamsInlinePreview && tag != .genui ? nextLineStartUTF16 : lastContentEndUTF16
             } else {
                 openFence = OpenFence(marker: opening.marker, runLength: opening.runLength, genUIFence: nil)
             }
@@ -1154,7 +1155,7 @@ private struct ChatSegmentedCommitState: Sendable {
         effectiveScannedUTF16Count: Int
     ) -> Int {
         guard let genUI = openFence?.genUIFence,
-              genUI.streamsInlinePreview,
+              genUI.streamsInlinePreview, genUI.tag != .genui,
               effectiveScannedUTF8Offset > processedUTF8Offset else {
             return committedUTF16Count
         }

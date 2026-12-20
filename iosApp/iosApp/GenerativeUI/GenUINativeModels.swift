@@ -143,10 +143,16 @@ struct GenUINativeSurface: Codable, Equatable, Sendable {
     let initialHeight: Int?
     let aspectRatio: Double?
     let root: String
-    let nodes: [String: [String: GenUIJSONValue]]
+    var nodes: [String: [String: GenUIJSONValue]]
     let data: [String: GenUIJSONValue]
-    let computed: [String: GenUIJSONValue]
-    let live: GenUILivePayload?
+    var computed: [String: GenUIJSONValue]
+    var live: GenUILivePayload?
+    var diagnostics: [String] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case v, surfaceId, mode, revision, sourceMessageId, sourceToolCallId, fallback, initialHeight
+        case aspectRatio, root, nodes, data, computed, live
+    }
 
     var isLiveMode: Bool {
         mode == "live" && live != nil && !(live?.html.isEmpty ?? true)
@@ -203,13 +209,15 @@ struct GenUINativeSurface: Codable, Equatable, Sendable {
     }
 
     static func decodeValidated(from rawJSON: String) -> GenUINativeSurface? {
-        decodeValidated(from: rawJSON, maxLiveChars: 12_000)
+        decodeValidated(from: rawJSON, maxLiveChars: 28_000)
     }
 
     static func decodeValidated(from rawJSON: String, maxLiveChars: Int) -> GenUINativeSurface? {
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        var compiler = GenUICompiler()
+        guard let json = compiler.prepare(rawJSON, persisted: true) else { return nil }
         let outcomeJSON = GenUiNativeBridge.shared.validatePersistedSurface(
-            surfaceJson: rawJSON,
+            surfaceJson: json,
             maxLiveChars: Int32(maxLiveChars)
         )
         guard let data = outcomeJSON.data(using: .utf8),
@@ -218,7 +226,7 @@ struct GenUINativeSurface: Codable, Equatable, Sendable {
               let snapshot = outcome.snapshot else {
             return nil
         }
-        return snapshot
+        return compiler.restore(snapshot)
         #else
         guard let data = rawJSON.data(using: .utf8),
               let surface = try? JSONDecoder().decode(GenUINativeSurface.self, from: data),
@@ -237,7 +245,7 @@ struct GenUINativeSurface: Codable, Equatable, Sendable {
 
     func toJSONString() -> String? {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let encoded = try? encoder.encode(self) else { return nil }
         return String(decoding: encoded, as: UTF8.self)
     }
@@ -425,7 +433,7 @@ private struct GenUIValidationOutcomeDTO: Codable {
 
 struct GenUIReducerStateDTO: Codable, Equatable, Sendable {
     let lifecycle: String
-    let snapshot: GenUINativeSurface?
+    var snapshot: GenUINativeSurface?
     let fallbackText: String
     let nextExpectedSeq: Int
     let isSealed: Bool
@@ -444,29 +452,7 @@ enum GenUINativeBridgeClient {
         changedDataKeys: [String]? = nil
     ) -> GenUINativeEvaluation {
         guard !computed.isEmpty else { return GenUINativeEvaluation() }
-        #if !AMBER_MAC_PREVIEW && canImport(Shared)
-        let encoder = JSONEncoder()
-        guard let dataBytes = try? encoder.encode(data),
-              let compBytes = try? encoder.encode(computed) else {
-            return GenUINativeEvaluation()
-        }
-        let prevValuesJSON = previous.flatMap { try? encoder.encode($0.values) }.map { String(decoding: $0, as: UTF8.self) }
-        let prevErrorsJSON = previous.flatMap { try? encoder.encode($0.errors) }.map { String(decoding: $0, as: UTF8.self) }
-        let resultJSON = GenUiNativeBridge.shared.evaluateFormulas(
-            dataJson: String(decoding: dataBytes, as: UTF8.self),
-            computedJson: String(decoding: compBytes, as: UTF8.self),
-            previousValuesJson: prevValuesJSON,
-            previousErrorsJson: prevErrorsJSON,
-            changedDataKeys: changedDataKeys
-        )
-        guard let outData = resultJSON.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(GenUINativeEvaluation.self, from: outData) else {
-            return GenUINativeEvaluation()
-        }
-        return decoded
-        #else
-        return GenUINativeEvaluation()
-        #endif
+        return GenUIFormula.run(data: data, computed: computed, previous: previous, changed: changedDataKeys)
     }
 
     static func parseFenceBody(
@@ -475,12 +461,14 @@ enum GenUINativeBridgeClient {
         sourceMessageId: String,
         isStreaming: Bool,
         succeeded: Bool = true,
-        maxLiveChars: Int = 12_000,
+        maxLiveChars: Int = 28_000,
         allowLiveMode: Bool = true
     ) -> GenUIReducerStateDTO? {
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        var compiler = GenUICompiler()
+        guard let body = compiler.fence(fenceBody, streaming: isStreaming) else { return nil }
         let raw = GenUiNativeBridge.shared.parseAndValidateFence(
-            fenceBody: fenceBody,
+            fenceBody: body,
             surfaceId: surfaceId,
             sourceMessageId: sourceMessageId,
             revision: 1,
@@ -490,7 +478,12 @@ enum GenUINativeBridgeClient {
             allowLiveMode: allowLiveMode
         )
         guard let data = raw.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(GenUIReducerStateDTO.self, from: data)
+        var state = try? JSONDecoder().decode(GenUIReducerStateDTO.self, from: data)
+        if let surface = state?.snapshot {
+            let restored = compiler.restore(surface, open: state?.isSealed == false)
+            state?.snapshot = restored
+        }
+        return state
         #else
         return nil
         #endif
@@ -503,14 +496,18 @@ enum GenUINativeBridgeClient {
         sourceToolCallId: String
     ) -> (surface: GenUINativeSurface?, failureReason: String?) {
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        var compiler = GenUICompiler()
+        guard let json = compiler.prepare(toolInputJson, live: false) else {
+            return (nil, "invalid_tool_json: Check keys, size and JSON structure.")
+        }
         let raw = GenUiNativeBridge.shared.normalizeRenderNativeTool(
-            toolInputJson: toolInputJson,
+            toolInputJson: json,
             surfaceId: surfaceId,
             sourceMessageId: sourceMessageId,
             sourceToolCallId: sourceToolCallId,
             revision: 1
         )
-        return decodeToolOutcome(raw, hint: "Correct the native card arguments and try again.")
+        return decodeToolOutcome(raw, compiler: &compiler, hint: "Correct the native card arguments and try again.")
         #else
         return (nil, "native_ui_unavailable: Native cards are unavailable.")
         #endif
@@ -521,18 +518,22 @@ enum GenUINativeBridgeClient {
         surfaceId: String,
         sourceMessageId: String,
         sourceToolCallId: String,
-        maxLiveChars: Int = 12_000
+        maxLiveChars: Int = 28_000
     ) -> (surface: GenUINativeSurface?, failureReason: String?) {
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        var compiler = GenUICompiler()
+        guard let json = compiler.prepare(toolInputJson, live: true) else {
+            return (nil, "invalid_tool_json: Check keys, size and JSON structure.")
+        }
         let raw = GenUiNativeBridge.shared.normalizeRenderLiveTool(
-            toolInputJson: toolInputJson,
+            toolInputJson: json,
             surfaceId: surfaceId,
             sourceMessageId: sourceMessageId,
             sourceToolCallId: sourceToolCallId,
             revision: 1,
             maxLiveChars: Int32(maxLiveChars)
         )
-        return decodeToolOutcome(raw, hint: "Check html and runtime. Use self-contained offline HTML and supported bundled runtimes.")
+        return decodeToolOutcome(raw, compiler: &compiler, hint: "Check html and runtime. Use self-contained offline HTML and supported bundled runtimes.")
         #else
         return (nil, "live_widget_unavailable: Live widgets are unavailable.")
         #endif
@@ -540,13 +541,14 @@ enum GenUINativeBridgeClient {
 
     private static func decodeToolOutcome(
         _ raw: String,
+        compiler: inout GenUICompiler,
         hint: String
     ) -> (surface: GenUINativeSurface?, failureReason: String?) {
         guard let outcome = try? JSONDecoder().decode(GenUIValidationOutcomeDTO.self, from: Data(raw.utf8)) else {
             return (nil, "invalid_validation_result: The card could not be created.")
         }
         if outcome.valid, let surface = outcome.snapshot {
-            return (surface, nil)
+            return (compiler.restore(surface), nil)
         }
         let codes = outcome.diagnostics?.codes.joined(separator: ", ") ?? ""
         let code = codes.isEmpty ? "invalid_surface" : codes
@@ -612,7 +614,10 @@ enum GenUIFenceSegmentParser {
         _ markdown: String,
         isStreaming: Bool,
         surfaceIdPrefix: String,
-        sourceMessageId: String
+        sourceMessageId: String,
+        succeeded: Bool = true,
+        maxLiveChars: Int = 28_000,
+        allowLiveMode: Bool = true
     ) -> [GenUIFenceSegment] {
         guard mayContainGenUIFence(markdown) else {
             return [.text(markdown)]
@@ -648,7 +653,7 @@ enum GenUIFenceSegmentParser {
                             surfaceId: surfaceId,
                             sourceMessageId: sourceMessageId,
                             isStreaming: false,
-                            succeeded: true
+                            succeeded: succeeded, maxLiveChars: maxLiveChars, allowLiveMode: allowLiveMode
                         ), reduced.isSealed, let snap = reduced.snapshot {
                             segments.append(.surface(snap, isPreview: isStreaming))
                         } else {
@@ -800,6 +805,7 @@ final class GenUINativeHost: Equatable {
         let eventReceipts: [GenUINativeEventReceipt]
     }
 
+    @ObservationIgnored var mediaAttachments: (GenUINativeSource) -> [String] = { _ in [] }
     let stateStore: IOSIntelligentUIStateStore
     private(set) var submittedReceipts: [GenUINativeReceiptKey: GenUINativeEventReceipt] = [:]
     private(set) var completedAskEventIDs: Set<String> = []
@@ -946,7 +952,8 @@ final class GenUINativeHost: Equatable {
         }
 
         // Tabs keep display state. A Text with static content never reads its binding.
-        let visibleBindings = Set(surface.nodes.values.compactMap { node -> String? in
+        let visibleBindings = Set(surface.visibleNodes(data: currentData, computed: evaluation.values,
+            selections: stateStore.genUiDraft(for: source).tabSelections).compactMap { node -> String? in
             switch node["type"]?.stringValue {
             case "Tabs": return nil
             case "Text" where node["text"]?.stringValue?.isEmpty == false: return nil

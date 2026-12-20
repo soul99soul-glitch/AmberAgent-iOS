@@ -182,7 +182,7 @@ struct ChatAssistantMarkdownView: View {
                     let genUiSegments = GenUIFenceSegmentParser.parse(
                         renderedMarkdown,
                         isStreaming: activeStreaming,
-                        surfaceIdPrefix: "stream_\(sourceMessageID ?? "msg")_\(sourceTextPartIndex)",
+                        surfaceIdPrefix: "fence_\((sourceMessageID ?? "msg").prefix(8))_p\(sourceTextPartIndex)",
                         sourceMessageId: sourceMessageID ?? ""
                     )
                     VStack(alignment: .leading, spacing: 12) {

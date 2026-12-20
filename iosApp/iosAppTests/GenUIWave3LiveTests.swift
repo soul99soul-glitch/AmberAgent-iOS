@@ -92,7 +92,7 @@ final class GenUIWave3LiveTests: XCTestCase {
 
         let customSizeHTML = "<p>" + String(repeating: "x", count: 12_100) + "</p>"
         XCTAssertFalse(GenUILiveSandbox.prepareInlineDocument(
-            rawHTML: customSizeHTML, runtimes: [], theme: theme, channelToken: "ios-tok"
+            rawHTML: customSizeHTML, runtimes: [], theme: theme, channelToken: "ios-tok", maxChars: 12_000
         ).valid)
         XCTAssertTrue(GenUILiveSandbox.prepareInlineDocument(
             rawHTML: customSizeHTML, runtimes: [], theme: theme, channelToken: "ios-tok", maxChars: 13_000

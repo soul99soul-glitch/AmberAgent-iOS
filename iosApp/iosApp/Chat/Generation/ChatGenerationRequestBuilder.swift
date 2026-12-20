@@ -840,8 +840,8 @@ extension ChatViewModel {
         let declaresNativeUI = offersNativeUI && !excludedToolNames.contains(nativeTool)
         let declaresLiveWidget = offersLiveWidget && !excludedToolNames.contains(liveTool)
         var extraGenUiTools: [Tool] = []
-        if declaresNativeUI { extraGenUiTools.append(GenUiCatalog.shared.renderNativeUiToolDeclaration()) }
-        if declaresLiveWidget { extraGenUiTools.append(GenUiCatalog.shared.renderLiveWidgetToolDeclaration()) }
+        if declaresNativeUI { extraGenUiTools.append(GenUICatalog.upgrade(GenUiCatalog.shared.renderNativeUiToolDeclaration())) }
+        if declaresLiveWidget { extraGenUiTools.append(GenUICatalog.upgrade(GenUiCatalog.shared.renderLiveWidgetToolDeclaration())) }
         let activeConversationHex = state.conversationId?.toHexDashString()
         let inActiveVoiceCall = !state.isOrchestratedChild && (
             VoiceCallRuntimeRegistry.shared.isActive(forConversationId: activeConversationHex)

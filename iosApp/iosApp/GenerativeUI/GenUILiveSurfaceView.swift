@@ -78,6 +78,7 @@ struct GenUILiveSurfaceView: View {
     var isPreview: Bool = false
     var isSourceMessageComplete: Bool = true
     var sourceMessageID: String? = nil
+    var media = GenUIMedia()
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.genUINativeHost) private var host
@@ -331,6 +332,7 @@ struct GenUILiveSurfaceView: View {
             sessionID: conversationID ?? "session",
             branchNodeID: branchNodeID ?? "main",
             sourceMessageID: sourceMessageID ?? surface.sourceMessageId,
+            media: media,
             html: payload.html,
             runtimes: payload.runtime,
             fallback: surface.fallback,
@@ -594,6 +596,7 @@ struct GenUILiveWebHostConfiguration: Equatable {
     let sessionID: String
     var branchNodeID: String = "main"
     var sourceMessageID: String = ""
+    var media = GenUIMedia()
     let html: String
     let runtimes: [String]
     let fallback: String
@@ -880,7 +883,7 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
             if old.theme != next.theme {
                 bridge.updateHostContext(makeHostContext(for: next))
             }
-            if old.stateKey != next.stateKey || old.html != next.html || old.maxHTMLChars != next.maxHTMLChars
+            if old.stateKey != next.stateKey || old.html != next.html || old.media != next.media || old.maxHTMLChars != next.maxHTMLChars
                 || old.runtimes != next.runtimes || old.reloadNonce != next.reloadNonce {
                 crashRecoveryAttempts = 0
                 unmount(sendTeardown: true)
@@ -946,7 +949,7 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
             GenUILiveRuntimeStateStore.shared.saveState(stateJSON, for: self.configuration.stateKey)
         }
 
-        let config = GenUILiveSandbox.makeWebViewConfiguration()
+        let config = GenUILiveSandbox.makeWebViewConfiguration(runtimes: configuration.runtimes, media: configuration.media)
         // Register handler strictly in `.defaultClient` (isolated from page world, §3.3)
         config.userContentController.addScriptMessageHandler(
             bridge,
@@ -974,7 +977,7 @@ final class GenUILiveMacHostView: NSView, DesktopWidgetWebClient, WKNavigationDe
         channelToken: String
     ) {
         let outcome = GenUILiveSandbox.prepareInlineDocument(
-            rawHTML: configuration.html,
+            rawHTML: configuration.media.materialize(configuration.html),
             runtimes: configuration.runtimes,
             theme: configuration.theme,
             displayMode: displayMode.rawValue,
@@ -1411,7 +1414,7 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
             if old.theme != next.theme {
                 bridge.updateHostContext(makeHostContext(for: next))
             }
-            if old.stateKey != next.stateKey || old.html != next.html || old.maxHTMLChars != next.maxHTMLChars
+            if old.stateKey != next.stateKey || old.html != next.html || old.media != next.media || old.maxHTMLChars != next.maxHTMLChars
                 || old.runtimes != next.runtimes || old.reloadNonce != next.reloadNonce {
                 crashRecoveryAttempts = 0
                 unmount(sendTeardown: true)
@@ -1476,7 +1479,7 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
             GenUILiveRuntimeStateStore.shared.saveState(stateJSON, for: self.configuration.stateKey)
         }
 
-        let config = GenUILiveSandbox.makeWebViewConfiguration()
+        let config = GenUILiveSandbox.makeWebViewConfiguration(runtimes: configuration.runtimes, media: configuration.media)
         config.userContentController.addScriptMessageHandler(
             bridge,
             contentWorld: .defaultClient,
@@ -1506,7 +1509,7 @@ final class GenUILiveIOSHostView: UIView, IOSWidgetPreviewClient, WKNavigationDe
         channelToken: String
     ) {
         let outcome = GenUILiveSandbox.prepareInlineDocument(
-            rawHTML: configuration.html,
+            rawHTML: configuration.media.materialize(configuration.html),
             runtimes: configuration.runtimes,
             theme: configuration.theme,
             displayMode: displayMode.rawValue,
