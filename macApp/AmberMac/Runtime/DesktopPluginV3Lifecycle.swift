@@ -292,10 +292,27 @@ final class DesktopPluginRuntimeHost {
         guard let store else { return }
         let pluginID = plugin.id
         let fallbackWorkspace = currentWorkspaceDirectory ?? store.workspaceDirectory
+        let historyReader = store.historyCall(for: plugin)
 
         let owner = lifecycleID
         let dispatchSyncBlock: @convention(block) (String, String, String) -> String = { [weak store, weak self] namespace, method, argsJSON in
             do {
+                if !Thread.isMainThread {
+                    try Self.bridgeOnMain { [weak self, weak store] in
+                        guard let self, self.lifecycleID == owner else { throw CancellationError() }
+                        guard let history = self.currentInvocation?.subagentHistoryAllowed else { return }
+                        guard ["storage", "kv", "host", "http"].contains(namespace) ||
+                              (namespace == "settings" && method == "get") || (namespace == "history" && history) else {
+                            store?.observability.recordEvent(kind: .plugin, target: pluginID, outcome: "background_denied")
+                            throw DesktopRuntimeError.message("后台子代理禁止调用该宿主接口。")
+                        }
+                    }
+                }
+                if namespace == "history" {
+                    guard let historyReader else { throw DesktopRuntimeError.message("未授权 history.read") }
+                    return try DesktopPluginStore.blockingHostCall(historyReader, name: method, input: argsJSON,
+                                                                    deadline: .now() + .seconds(20))
+                }
                 if namespace == "http", !Thread.isMainThread {
                     let (request, host, allowedDomains, timeoutSec, transport) = try Self.bridgeOnMain { [weak self, weak store] in
                         guard let self, let store, self.lifecycleID == owner,
@@ -483,19 +500,21 @@ extension DesktopPluginStore {
         }
         let data = try Data(contentsOf: manifestURL)
         let manifest = try JSONDecoder().decode(DesktopPluginManifest.self, from: data)
-        try manifest.validated()
+        try manifest.validated(installed: true)
         let script = try Self.pluginScript(in: folder, manifest: manifest)
         let updatedPlugin = DesktopInstalledPlugin(
             manifest: manifest,
             scriptSource: script,
             enabled: existing.enabled,
             isBuiltIn: false,
-            lastSyncStatus: existing.lastSyncStatus
+            lastSyncStatus: existing.lastSyncStatus,
+            eventScripts: try manifest.eventScripts(in: folder, mainSource: script)
         )
         var nextPlugins = plugins
         nextPlugins[index] = updatedPlugin
         plugins = nextPlugins
         pluginReloadRevisions[id, default: 0] += 1
+        syncEvents(reset: id)
 
         if updatedPlugin.enabled && updatedPlugin.manifest.isV3 {
             let host = runtimeHosts[id] ?? DesktopPluginRuntimeHost(pluginID: id, store: self)

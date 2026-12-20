@@ -683,6 +683,10 @@ extension DesktopWorkspace {
         // Failed runs notify anyway; a completed one gets a line and a noteworthy flag (B6 reads it).
         let completedReply = conversations.first(where: { $0.id == conversationID })?.messages.last(where: { $0.role == .assistant })?.text
         drainNextBotDispatch(for: conversationID)
+        if conversationID == resolvedMainConversationID {
+            plugins.dispatchHook("after_turn", turn: .init(turnId: record.id.uuidString,
+                toolCallCount: agentRun?.transactions.count ?? 0, hadError: record.status != .completed), automatic: true)
+        }
         if record.status == .completed, let boardWriter, let completedReply,
            let result = await boardWriter.summarize(completedReply) {
             record.summary = result.summary

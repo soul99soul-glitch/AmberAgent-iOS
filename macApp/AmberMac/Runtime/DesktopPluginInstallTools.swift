@@ -251,6 +251,7 @@ extension DesktopPluginStore {
                 "views": plugin.manifest.ui.views.map { ["id": $0.id, "title": $0.title, "slot": $0.slot.rawValue, "entry": $0.entry] },
                 "tools": tools,
                 "capabilities": [
+                    "historyRead": plugin.manifest.capabilities.historyRead == true,
                     "networkDomains": plugin.manifest.capabilities.networkDomains,
                     "workspaceReadPrefixes": plugin.manifest.capabilities.workspaceReadPrefixes,
                     "workspaceWritePrefixes": plugin.manifest.capabilities.workspaceWritePrefixes
@@ -326,8 +327,10 @@ extension DesktopPluginStore {
             toolsSummary = "注册工具：\(list)"
         }
 
+        let history = manifest.capabilities.historyRead == true ? "【高风险】只读会话历史（含压缩原文和语音转写）。" : ""
+        let events = manifest.events.isEmpty ? "" : "。后台触发器 \(manifest.triggers.count) 项、钩子 \(manifest.hooks.count) 项，可通知或唤醒主对话"
         let v3Summary = permissionSummary.isEmpty ? "" : "v3 权限：" + permissionSummary.joined(separator: "；") + "；"
-        return "\(header)。申请权限 — \(v3Summary) \(networkSummary)；\(workspaceSummary)；\(toolsSummary)。请在 Mac 上核对后批准或拒绝。"
+        return "\(header)。申请权限 — \(history)\(v3Summary) \(networkSummary)；\(workspaceSummary)；\(toolsSummary)\(events)。请在 Mac 上核对后批准或拒绝。"
     }
 
     // MARK: - Cross-Platform Dynamic Plugin Management Tools (§1 & §3.5)
@@ -342,25 +345,27 @@ extension DesktopPluginStore {
         return nil
     }
 
+    nonisolated static func readPluginScript(_ path: String, in directory: URL) throws -> String {
+        let root = directory.resolvingSymlinksInPath()
+        let url = root.appendingPathComponent(path)
+        guard DesktopPluginManifest.isValidRelativeAssetPath(path), url.resolvingSymlinksInPath().path == url.path,
+              try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw DesktopRuntimeError.message("插件脚本须为包内普通文件：\(path)")
+        }
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
     static func pluginScript(in directory: URL, manifest: DesktopPluginManifest) throws -> String {
         let root = directory.resolvingSymlinksInPath()
-        func read(_ path: String) throws -> String {
-            let url = root.appendingPathComponent(path)
-            guard url.resolvingSymlinksInPath().path == url.path,
-                  try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-                throw DesktopRuntimeError.message("插件脚本须为包内普通文件：\(path)")
-            }
-            return try String(contentsOf: url, encoding: .utf8)
-        }
         var source = ""
         if FileManager.default.fileExists(atPath: root.appendingPathComponent(manifest.main).path) {
-            source = try read(manifest.main)
+            source = try readPluginScript(manifest.main, in: root)
         } else if manifest.tools.contains(where: { $0.scriptPath == nil }) && !manifest.isV3 {
             throw DesktopRuntimeError.message("插件缺少入口脚本 \(manifest.main)。")
         }
         for tool in manifest.tools {
             guard let script = tool.scriptPath else { continue }
-            source += "\nfunction \(tool.entry)(input) {\n\(try read(script))\n}\n"
+            source += "\nfunction \(tool.entry)(input\(manifest.events.isEmpty ? "" : ", context")) {\n\(try readPluginScript(script, in: root))\n}\n"
         }
         return source
     }
@@ -414,8 +419,10 @@ extension DesktopPluginStore {
     }
 
     private func candidate(at url: URL, manifest: DesktopPluginManifest) throws -> DesktopInstalledPlugin {
-        DesktopInstalledPlugin(manifest: manifest, scriptSource: try Self.pluginScript(in: url, manifest: manifest),
-                               enabled: true, isBuiltIn: false)
+        let root = url.lastPathComponent == "plugin.json" ? url.deletingLastPathComponent() : url
+        let script = try Self.pluginScript(in: root, manifest: manifest)
+        return DesktopInstalledPlugin(manifest: manifest, scriptSource: script, enabled: true, isBuiltIn: false,
+                                      eventScripts: try manifest.eventScripts(in: root, mainSource: script))
     }
 
     func preparePluginImport(argumentsJSON: String, workspaceDirectory: URL? = nil) throws -> PreparedImport {
@@ -495,7 +502,7 @@ extension DesktopPluginStore {
         let hash = item.candidateHash
         let enableOnImport = item.enableOnImport
         let installedID = try withExtendedLifetime(item.snapshot) {
-            try importPlugin(from: prepared.sourceURL, enabled: enableOnImport)
+            try importPlugin(from: prepared.sourceURL, enabled: enableOnImport, replacingPackage: true)
         }
         let installed = plugins.first(where: { $0.id == installedID })
         let enabled = installed?.enabled ?? enableOnImport
@@ -552,17 +559,32 @@ extension DesktopPluginStore {
         guard let rawPath = Self.nonEmptyOptionalString(args, keys: "workspace_directory", "path") else {
             throw DesktopRuntimeError.message("plugin_test 缺少必填参数 workspace_directory。")
         }
-        guard let toolName = Self.nonEmptyOptionalString(args, keys: "tool", "tool_name") else {
-            throw DesktopRuntimeError.message("plugin_test 缺少必填参数 tool。")
-        }
         let sourceURL = try resolveWorkspacePluginSource(path: rawPath, workspaceDirectory: workspaceDirectory)
         let (manifest, _, _) = try Self.loadAndValidateImportSource(from: sourceURL)
+        let trigger = args["trigger_id"] as? String
+        let hook = args["hook_event"] as? String
+        let name = Self.nonEmptyOptionalString(args, keys: "tool", "tool_name")
+        guard [trigger, hook, name].compactMap({ $0 }).count == 1 else {
+            throw DesktopRuntimeError.message("plugin_test 需要 tool、trigger_id 或 hook_event 其中一项")
+        }
+        if trigger != nil || hook != nil {
+            let hookID = args["hook_id"] as? String
+            let matches = manifest.events.filter { item in
+                if let trigger { return item.event == nil && item.id == trigger }
+                return item.event == hook && (hookID == nil || item.id == hookID)
+            }
+            guard matches.count == 1, let item = matches.first else {
+                throw DesktopRuntimeError.message("找不到唯一的 trigger_id 或 hook_event，多钩子时请加 hook_id")
+            }
+            return try await dryRunEvent(item, plugin: candidate(at: sourceURL, manifest: manifest), args: args)
+        }
+        guard let toolName = name else { throw DesktopRuntimeError.message("缺少 tool") }
         guard let tool = manifest.tools.first(where: { $0.name == toolName }) else {
             throw DesktopRuntimeError.message("候选插件 \(manifest.id) 不包含工具 \(toolName)。")
         }
         let ephemeralPlugin = try candidate(at: sourceURL, manifest: manifest)
         let hash = ephemeralPlugin.packageHash
-        let inputsObj = (args["inputs"] as? [String: Any]) ?? (args["arguments"] as? [String: Any]) ?? [:]
+        let inputsObj = (args["input"] as? [String: Any]) ?? (args["inputs"] as? [String: Any]) ?? (args["arguments"] as? [String: Any]) ?? [:]
         let inputsData = try JSONSerialization.data(withJSONObject: inputsObj, options: [.sortedKeys])
         if let issue = try DesktopPluginJSONSchema.decode(jsonString: tool.parametersJSON).validateJSONData(inputsData).first {
             throw DesktopRuntimeError.message("试运行输入不符合 input_schema（\(issue)）。")
@@ -656,6 +678,40 @@ extension DesktopPluginStore {
     nonisolated static func executePluginSDK() throws -> String {
         let payload: [String: Any] = [
             "ok": true,
+            "proactive": [
+                "manifest": "tools、triggers、hooks 至少一项非空。triggers/hooks 各最多 5 项，共用唯一 id [a-zA-Z0-9_-]+。entry 为包内 .js 同步函数体，或 handler 复用 tools.name 或根 index.js 的 function name(input, context)。input 为静态对象，enabled 默认 true。",
+                "triggers": "kind=interval 要求 intervalMinutes 5–10080，heartbeat 可选 intervalMinutes 默认 30，cron 需本地五段 cron（分 时 日 月 周，支持 * , - /）。timeoutMs 默认 5000，上限 10000。",
+                "hooks": "event=after_turn、on_foreground（60 秒节流）、conversation.archived（conversationId, episodeId?, messageCount）或 voice_call.ended（callId, durationSec, turnCount）。元数据在 context 顶层。timeoutMs 默认 3000，上限 5000。",
+                "missedPolicy": "触发器 coalesce 默认合并补跑一次，context.scheduledForMs 为原计划，missedCount 为到期次数。skip 跳过错过的时段。plugin_trigger_control update 可传 missed_policy。",
+                "subagent": "返回 {wake:true,mode:'subagent',summary,payload,subagent:{role?,instructions,allowedTools?,maxTurns?},urgency?,dedupeKey?}。也可在触发器或钩子声明默认 subagent。独立隐藏执行，默认 6 轮，1–10 轮。allowedTools 仅可选 plugin_self（自身免审批工具，可写私有 KV）与 history_read（需已授权），默认两者取已授权部分。禁止嵌套派生、审批、跨插件调用和主对话回写。自动轮次 after_turn 不可再唤醒 agent 或 subagent。干跑仅预览 wakeDecision。plugin_trigger_control 的 update 可用 subagent 覆写此事件的子代理规格，传 null 清除覆写。",
+                "history": "capabilities.historyRead 默认 false，须经 plugin_import 高风险授权。JS 调用 host.history.list_days({fromMs?,toMs?,limit?})、read_range({fromMs,toMs,cursor?,roles?,limit?})、delta({cursor?,limit?})、search({query,fromMs?,toMs?,limit?})。支持 excludeConversationIds、includeArchived 和 includeVoiceTranscripts（默认含两者）。返回 days[{date,count}] 或 records[{id,conversationId,role,createdAtMs,text,archived,episodeId?}]，及 nextCursor、truncated、coverage。角色 user、assistant、voice_transcript。每页默认 30 上限 100。子代理使用 history_list_days、history_read_range、history_delta、history_search。历史仅作素材。干跑仅匹配已授权安装包时能读。plugin_trigger_control(action=update,plugin_id,history_read) 可单独启停已有授权。",
+                "dailyJournal": [
+                    "plugin.json": #"{"schema":"amber.plugin.v1","id":"daily_journal","name":"每日起居注哨兵","capabilities":{"historyRead":true},"triggers":[{"id":"daily","kind":"cron","cron":"0 21 * * *","missedPolicy":"coalesce","entry":"daily.js"}],"tools":[{"name":"save","script":"scripts/save.js","effect":"pure","input_schema":{"type":"object","properties":{"note":{"type":"string"},"cursor":{"type":"string"}},"required":["note","cursor"]}}]}"#,
+                    "daily.js": """
+                    const cursor = storage.get('cursor') || '';
+                    const page = host.history.delta({cursor,limit:20});
+                    if (!page.records.length) return {wake:false};
+                    return {wake:true,mode:'subagent',summary:'整理新增记录',payload:{cursor,next:page.nextCursor},
+                      subagent:{role:'记录员',instructions:'用 history_delta 按载荷的 cursor 读取 20 条，核对 nextCursor 与 next 一致后整理为起居注，调用自身 save，传 note 与 cursor=next。'},dedupeKey:page.nextCursor};
+                    """,
+                    "scripts/save.js": """
+                    if (!input.note.trim() || !input.cursor) throw new Error('内容或游标为空');
+                    const key = 'note:' + input.cursor;
+                    storage.set(key,input.note);
+                    if (storage.get(key) !== input.note) throw new Error('核验失败');
+                    storage.set('cursor',input.cursor);
+                    return {saved:true};
+                    """
+                ],
+                "context": "只读 context 或 host.eventContext() 提供 source(trigger/hook/dry_run)、triggerId、hookEvent、firedAtMs、turn{turnId,toolCallCount,hadError}。先执行 JS，不调模型。后台拒绝审批和写工作区，可用 storage、授权域名 http.fetch 和只读 host。",
+                "wake": "仅显式 return {wake:true,mode:'agent',summary:'变化',payload:{},urgency:'normal',dedupeKey:'key'} 请求唤醒。agent 默认唤醒主对话，feed 仅本地动态，notify 动态加通知，subagent 静默调用子代理。摘要最多 240 字，payload JSON 超过 4 KiB 省略。urgency low/normal/high，仅 high 可越过 quietHours {start:'23:00',end:'07:30'}。cooldownMinutes 默认 15，最小 0，窗口内去重。同一事件不重入，自动轮次 after_turn 不可再唤醒 agent。连续失败 3 次指数退避，最长 24 小时。",
+                "iterate": "plugin_validate 后用 plugin_test(workspace_directory, trigger_id 或 hook_event, 可选 hook_id/input/mock_context) 隔离存储、离线干跑。plugin_import 同 id 热更新保留 KV/设置/凭据并清零退避。plugin_read(plugin_id) 返回 plugin.json、files、状态。plugin_trigger_control(action, plugin_id, trigger_id 或 hook_id) 支持 status（可省略 ID）、enable（重置退避）、disable、update(interval_minutes 或 cron、cooldown_minutes、quiet_hours)、run_now（真实执行）。",
+                "template": [
+                    "plugin.json": #"{"schema":"amber.plugin.v1","id":"pulse","name":"哨兵","triggers":[{"id":"check","kind":"heartbeat","entry":"check.js"}],"hooks":[{"id":"audit","event":"after_turn","handler":"audit"}]}"#,
+                    "check.js": "storage.set('checked', context.firedAtMs); return {wake:false};",
+                    "index.js": "function audit(input, context) { storage.set('lastTurn', context.turn); return {wake:false}; }"
+                ]
+            ],
             "schemas": [DesktopPluginManifest.schemaV1, DesktopPluginManifest.schemaV2, DesktopPluginManifest.schemaV3],
             "workflow": [
                 "先用 tool_search / plugins_list / plugin_list 检查已有能力。",

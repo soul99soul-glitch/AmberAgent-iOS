@@ -931,3 +931,60 @@ final class DesktopPluginTests: XCTestCase {
     }
 
 }
+
+extension DesktopPluginTests {
+    func testPluginWakeGoesToMainConversationWithoutSyntheticUserOrRecursiveWake() async throws {
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials, voiceSecrets: DesktopMemoryVoiceSecretStore())
+        let model = DesktopModelConfiguration(modelID: "chat")
+        try settings.saveProvider(DesktopProviderConfiguration(name: "Test", kind: .openAI,
+            baseURL: "https://example.test/v1", models: [model]), apiKey: "fixture")
+        settings.selectModel(model.id)
+        let store = makeStore()
+        let conversation = DesktopConversation(title: "Main", messages: [.init(role: .user, text: "original")])
+        let provider = PluginWakeProvider()
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([conversation]),
+            provider: provider, initialConversations: [conversation], plugins: store)
+        let scheduler = DesktopScheduler(store: .init(directory: nil), defaults: defaults, runner: { _,_ in
+            XCTFail("Plugin JS must not create a scheduled task")
+            return .init(startedAt: Date(), status: .failed)
+        }, timerEnabled: false)
+        scheduler.attachPlugins(store)
+        await scheduler.waitUntilLoaded()
+        store.deliverPluginWake = { [weak workspace] plugin, wake in try await workspace?.deliverPluginWake(plugin, wake) }
+        let source = tempDirectory.appendingPathComponent(".draft")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data(#"{"id":"pulse","name":"Pulse","triggers":[{"id":"tick","kind":"heartbeat","entry":"run.js"}],"hooks":[{"id":"audit","event":"after_turn","entry":"run.js","cooldownMinutes":0}]}"#.utf8)
+            .write(to: source.appendingPathComponent("plugin.json"))
+        try Data("return {wake:true,summary:'price changed',payload:{price:7}};".utf8)
+            .write(to: source.appendingPathComponent("run.js"))
+        try store.importPlugin(from: source)
+        workspace.draft = "unfinished"
+        let result = try await store.executePluginTriggerControl(argumentsJSON:
+            #"{"action":"run_now","plugin_id":"pulse","trigger_id":"tick"}"#)
+        XCTAssertTrue(result.contains("woke"), result)
+        for task in workspace.activeTasks.values { await task.task?.value }
+        await scheduler.flush()
+        XCTAssertEqual(provider.requests.count, 1)
+        XCTAssertTrue(provider.requests.first?.contains(where: { $0.text.contains("price changed") }) == true)
+        XCTAssertEqual(workspace.selectedConversation?.messages.filter { $0.role == .user }.map(\.text), ["original"])
+        XCTAssertEqual(workspace.selectedConversation?.messages.last?.text, "updated")
+        XCTAssertEqual(workspace.draft, "unfinished")
+        XCTAssertEqual(store.eventStates["pulse:audit"]?.reason, "suppressed_recursive")
+        let plugin = try XCTUnwrap(store.plugins.first { $0.id == "pulse" })
+        try await workspace.deliverPluginWake(plugin, DesktopPluginWake(["wake":true, "mode":"feed", "summary":"note"]))
+        XCTAssertEqual(workspace.agentNotes.listActive().first?.body, "note")
+        XCTAssertEqual(provider.requests.count, 1)
+    }
+}
+
+@MainActor private final class PluginWakeProvider: DesktopTextProvider {
+    var requests: [[DesktopMessage]] = []
+    func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage],
+               responseID: UUID) throws -> DesktopGeneration {
+        requests.append(messages)
+        let run = DesktopGeneration()
+        run.yield(.snapshot(text: "updated", reasoning: ""))
+        run.yield(.complete)
+        return run
+    }
+}

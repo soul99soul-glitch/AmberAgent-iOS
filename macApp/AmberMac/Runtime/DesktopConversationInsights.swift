@@ -137,6 +137,7 @@ final class DesktopConversationInsights {
         let record = records[owner]
         return [record?.recap?.id, record?.suggestions?.id, record?.compact?.id, record?.compacts.last?.id]
     }
+    @ObservationIgnored var onArchived: ((UUID, DesktopCompactCheckpoint) -> Void)?
     @ObservationIgnored private let store: DesktopInsightStore
     @ObservationIgnored private var loaded: Set<UUID> = []
     @ObservationIgnored private var readFailures: Set<UUID> = []
@@ -203,6 +204,11 @@ final class DesktopConversationInsights {
     }
 
     /// The active chained checkpoint, with a version-1 single slot migrated on read.
+    nonisolated func savedCheckpoint(for conversation: DesktopConversation) async throws -> DesktopCompactCheckpoint? {
+        guard let record = try await store.load(conversation.id) else { return nil }
+        return DesktopCompactChain.active(record.compacts, legacy: record.compact, messageIDs: conversation.messages.map(\.id))
+    }
+
     func checkpoint(for conversation: DesktopConversation, completeHistory: Bool = false) -> DesktopCompactCheckpoint? {
         checkpoint(for: conversation.id, messages: conversation.messages, completeHistory: completeHistory)
     }
@@ -378,6 +384,7 @@ final class DesktopConversationInsights {
                 try await store.save(record, id: owner)
                 guard tokens[owner] == token else { return }
                 records[owner] = record
+                if kind == .compact, let saved = record.compacts.last { onArchived?(owner, saved) }
             } catch is CancellationError {
                 // Cancellation publishes no partially generated summary.
             } catch {

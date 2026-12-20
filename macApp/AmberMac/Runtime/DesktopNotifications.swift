@@ -288,6 +288,10 @@ extension DesktopScheduleRunRecord {
         )
     }
 
+    func notifyPlugin(name: String, summary: String) async -> Bool {
+        await deliver(identifier: "amber.plugin." + UUID().uuidString, title: name, body: summary, userInfo: [:], category: nil)
+    }
+
     private func deliver(identifier: String, title: String, body: String, userInfo: [String: String], category: String?) async -> Bool {
         guard settings.notificationsEnabled else { return false }
         guard await delivery.isAuthorized(), settings.notificationsEnabled else {

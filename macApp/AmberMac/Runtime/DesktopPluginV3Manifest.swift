@@ -209,6 +209,8 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
     var capabilities: DesktopPluginCapabilities = .init()
     var settingsSchema: [DesktopPluginSettingField] = []
     var tools: [DesktopPluginToolManifest] = []
+    var triggers: [DesktopPluginEvent] = []
+    var hooks: [DesktopPluginEvent] = []
     var ui: DesktopPluginUIManifest = .init()
 
     var isV3: Bool {
@@ -226,7 +228,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         case devReloadCamel = "devReload"
         case permissions, capabilities
         case settingsSchema = "settings_schema"
-        case tools, ui
+        case tools, triggers, hooks, ui
     }
 
     init(
@@ -288,6 +290,19 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         capabilities = try container.decodeIfPresent(DesktopPluginCapabilities.self, forKey: .capabilities) ?? .init()
         settingsSchema = try container.decodeIfPresent([DesktopPluginSettingField].self, forKey: .settingsSchema) ?? []
         tools = try container.decodeIfPresent([DesktopPluginToolManifest].self, forKey: .tools) ?? []
+        do {
+            triggers = try container.decodeIfPresent([DesktopPluginEvent].self, forKey: .triggers) ?? []
+            hooks = try container.decodeIfPresent([DesktopPluginEvent].self, forKey: .hooks) ?? []
+        } catch let error as DecodingError {
+            var path: [CodingKey]
+            switch error {
+            case .keyNotFound(let key, let context): path = context.codingPath + [key]
+            case .typeMismatch(_, let c), .valueNotFound(_, let c), .dataCorrupted(let c): path = c.codingPath
+            @unknown default: throw error
+            }
+            let location = path.map { key in key.intValue.map { "[\($0)]" } ?? "." + key.stringValue }.joined().dropFirst()
+            throw DesktopRuntimeError.message("\(location) 缺失或格式错误")
+        }
         ui = try container.decodeIfPresent(DesktopPluginUIManifest.self, forKey: .ui) ?? .init()
         mergePermissionsIntoCapabilities()
     }
@@ -308,6 +323,8 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         try container.encode(capabilities, forKey: .capabilities)
         if !settingsSchema.isEmpty { try container.encode(settingsSchema, forKey: .settingsSchema) }
         if !tools.isEmpty { try container.encode(tools, forKey: .tools) }
+        if !triggers.isEmpty { try container.encode(triggers, forKey: .triggers) }
+        if !hooks.isEmpty { try container.encode(hooks, forKey: .hooks) }
         try container.encode(ui, forKey: .ui)
     }
 
@@ -333,7 +350,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    func validated() throws {
+    func validated(installed: Bool = false) throws {
         guard schema == Self.schemaV3 || schema == Self.schemaV2 || schema == Self.schemaV1 else {
             throw DesktopRuntimeError.message("插件 schema 须为 amber.plugin.v3、amber.plugin.v2 或 amber.plugin.v1。")
         }
@@ -350,9 +367,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         for perm in permissions {
             try DesktopPluginPermissionCatalog.validateToken(perm)
         }
-        if schema == Self.schemaV1 && !isV3 && tools.isEmpty {
-            throw DesktopRuntimeError.message("插件 tools 不可为空。")
-        }
+        try validateEvents()
         var seenTools = Set<String>()
         for tool in tools {
             guard Self.isValidIdentifier(tool.name, minLength: 1), seenTools.insert(tool.name).inserted else {
@@ -405,6 +420,11 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         }
         for module in capabilities.hostModules where DesktopPluginHostModule(rawValue: module) == nil {
             throw DesktopRuntimeError.message("插件声明的宿主模块未知：\(module)。")
+        }
+        let legacyExtension = isV3 || (schema == Self.schemaV2 && (installed || !capabilities.hostModules.isEmpty ||
+            !ui.workspaceViews.isEmpty || !ui.inspectorCards.isEmpty || !ui.commands.isEmpty))
+        if tools.isEmpty && events.isEmpty && !legacyExtension {
+            throw DesktopRuntimeError.message("tools、triggers、hooks 至少一项非空。")
         }
     }
 

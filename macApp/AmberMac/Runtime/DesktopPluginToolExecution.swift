@@ -1,5 +1,6 @@
 import Foundation
 import JavaScriptCore
+import os
 
 typealias DesktopPluginHostCall = @Sendable (String, String) async throws -> String
 
@@ -9,6 +10,11 @@ struct DesktopPluginInvocation: Sendable {
     var catalog: [DesktopObservabilityCatalogEntry]?
     enum Mode { case installed, candidate, exec }
     var mode: Mode = .installed
+    // nil for standard tool calls, otherwise the plugin subagent's scoped history grant.
+    var subagentHistoryAllowed: Bool?
+    var historyPackageHash: String?
+    var eventContextJSON: String?
+    var eventRevision: Int?
     var isolated: Bool { mode != .installed }
 }
 
@@ -54,7 +60,8 @@ extension DesktopPluginStore {
         workspaceDirectory: URL? = nil,
         runID: String? = nil,
         catalog: [DesktopObservabilityCatalogEntry]? = nil,
-        hostCall: DesktopPluginHostCall? = nil
+        hostCall: DesktopPluginHostCall? = nil,
+        subagentHistoryAllowed: Bool? = nil
     ) async throws -> String {
         guard let parsed = Self.parseQualifiedToolName(qualifiedName) else {
             throw DesktopRuntimeError.message("无效的插件工具名称：\(qualifiedName)。")
@@ -70,6 +77,10 @@ extension DesktopPluginStore {
             throw DesktopRuntimeError.message("插件 \(plugin.manifest.name) 不包含工具 \(parsed.toolName)。")
         }
 
+        if subagentHistoryAllowed != nil, plugin.isBuiltIn || tool.effect == .sideEffect || tool.effect == .idempotent {
+            observability.recordEvent(kind: .plugin, target: plugin.id, outcome: "background_denied")
+            throw DesktopRuntimeError.message("后台子代理不可执行审批工具。")
+        }
         if plugin.manifest.isV3 {
             try requirePermission(plugin: plugin, permission: "agent.tools")
         }
@@ -242,7 +253,7 @@ extension DesktopPluginStore {
             return try await feishuMeetingCloseout(arguments: args)
         }
 
-        let invocation = DesktopPluginInvocation(hostCall: hostCall, runID: runID, catalog: catalog)
+        let invocation = DesktopPluginInvocation(hostCall: hostCall, runID: runID, catalog: catalog, subagentHistoryAllowed: subagentHistoryAllowed)
         if plugin.manifest.isV3 {
             let host = ensureRuntimeHost(for: plugin)
             let result = try await host.invokeTool(
@@ -413,7 +424,14 @@ extension DesktopPluginStore {
         default:
             throw DesktopRuntimeError.message("插件不允许调用该主机工具。")
         }
-        let input = try encodeJSONObject(args)
+        return try blockingHostCall(call, name: name, input: encodeJSONObject(args), deadline: deadline)
+    }
+
+    nonisolated static func blockingHostCall(_ call: @escaping DesktopPluginHostCall, name: String,
+                                             input: String, deadline: DispatchTime) throws -> String {
+        guard !Thread.isMainThread, DispatchTime.now() < deadline else {
+            throw DesktopRuntimeError.message("只能在后台脚本运行期间读取历史。")
+        }
         let box = HostResult()
         let done = DispatchSemaphore(value: 0)
         let task = Task.detached(priority: .userInitiated) {
@@ -545,9 +563,13 @@ extension DesktopPluginStore {
         workspaceDirectory: URL?,
         invocation: DesktopPluginInvocation
     ) async throws -> String {
-        let initialStorage = invocation.isolated ? [:] : readPluginStorage(pluginID: plugin.id)
+        let isEvent = invocation.eventContextJSON != nil
+        let canStore = !isEvent || invocation.isolated || hasPermission(plugin: plugin, permission: "storage")
+        let canReadSettings = !isEvent || hasPermission(plugin: plugin, permission: "settings")
+        let canReadWorkspace = invocation.subagentHistoryAllowed == nil && (!isEvent || hasPermission(plugin: plugin, permission: "workspace.read"))
+        let initialStorage = invocation.isolated || !canStore ? [:] : readPluginStorage(pluginID: plugin.id)
         var settingsMap: [String: String] = [:]
-        for field in plugin.manifest.settingsSchema where !invocation.isolated && field.kind != .secret {
+        for field in plugin.manifest.settingsSchema where !invocation.isolated && canReadSettings && field.kind != .secret {
             settingsMap[field.key] = settingValue(pluginID: plugin.id, key: field.key)
         }
         settingsMap["today"] = Self.dateFormatter.string(from: referenceDateProvider())
@@ -559,8 +581,19 @@ extension DesktopPluginStore {
         let hostPluginsSnapshot = self.hostPluginsJSON()
         let observabilityStore = self.observability
         let capturedRunID = invocation.runID
+        let historyReader = invocation.subagentHistoryAllowed == false ? nil : historyCall(for: plugin, hash: invocation.historyPackageHash)
 
-        let timeout = min(30_000, max(1_000, tool.timeoutMs))
+        let timeout = isEvent ? tool.timeoutMs : min(30_000, max(1_000, tool.timeoutMs))
+        let domains = plugin.manifest.capabilities.networkDomains.filter {
+            !isEvent || hasPermission(plugin: plugin, permission: "http:" + $0)
+        }.map { $0.lowercased() }
+        // The watchdog can release the scheduler before JavaScriptCore leaves a synchronous call.
+        // Keep a timed-out worker reserved until its actual exit, even if the next tick has arrived.
+        let workerKey = plugin.id + ":" + tool.name
+        let workers = isEvent && !invocation.isolated ? eventWorkers : nil
+        if workers?.withLock({ $0.insert(workerKey).inserted }) == false {
+            throw DesktopRuntimeError.message("上次脚本超时，尚未退出。")
+        }
         let deadline = DispatchTime.now() + .milliseconds(timeout)
         let stream = AsyncThrowingStream<(String, [String: String], Bool, [String]), Error> { continuation in
             let watchdog = Task {
@@ -569,6 +602,7 @@ extension DesktopPluginStore {
             }
             continuation.onTermination = { _ in watchdog.cancel() }
             DispatchQueue.global(qos: .userInitiated).async {
+                defer { _ = workers?.withLock { $0.remove(workerKey) } }
                 guard let context = JSContext() else {
                     continuation.finish(throwing: DesktopRuntimeError.message("无法初始化插件 JavaScript 沙箱。"))
                     return
@@ -585,14 +619,23 @@ extension DesktopPluginStore {
                 let getSettingBlock: @convention(block) (String) -> String = { key in
                     frozenSettingsMap[key] ?? ""
                 }
+                func storageAllowed() -> Bool {
+                    if !canStore, let ctx = JSContext.current() {
+                        ctx.exception = JSValue(newErrorFromMessage: "未授权 storage", in: ctx)
+                    }
+                    return canStore
+                }
                 let getStorageBlock: @convention(block) (String) -> String = { key in
-                    currentStorage[key] ?? ""
+                    guard storageAllowed() else { return "" }
+                    return currentStorage[key] ?? ""
                 }
                 let setStorageBlock: @convention(block) (String, String) -> Void = { key, value in
+                    guard storageAllowed() else { return }
                     currentStorage[key] = value
                     storageMutated = true
                 }
                 let kvGetBlock: @convention(block) (String) -> JSValue? = { key in
+                    guard storageAllowed() else { return nil }
                     guard let ctx = JSContext.current() else { return nil }
                     guard !key.isEmpty, let raw = currentStorage[key] else {
                         return JSValue(nullIn: ctx)
@@ -600,6 +643,7 @@ extension DesktopPluginStore {
                     return JSValue(object: raw, in: ctx)
                 }
                 let kvSetBlock: @convention(block) (String, String) -> String = { key, jsonValue in
+                    guard storageAllowed() else { return "" }
                     guard !key.isEmpty else {
                         return "__AMBER_ERR__:storage.set: key must be a non-empty string"
                     }
@@ -616,13 +660,15 @@ extension DesktopPluginStore {
                     return "ok"
                 }
                 let kvDeleteBlock: @convention(block) (String) -> Bool = { key in
+                    guard storageAllowed() else { return false }
                     guard !key.isEmpty else { return false }
                     let existed = currentStorage.removeValue(forKey: key) != nil
                     if existed { storageMutated = true }
                     return existed
                 }
                 let kvKeysBlock: @convention(block) () -> [String] = {
-                    Array(currentStorage.keys).sorted()
+                    guard storageAllowed() else { return [] }
+                    return Array(currentStorage.keys).sorted()
                 }
                 let httpFetchBlock: @convention(block) (String, String) -> String = { urlString, optionsJSON in
                     guard !invocation.isolated, !watchdog.isCancelled, DispatchTime.now() < deadline else { return "__AMBER_ERR__:候选试运行或超时后禁止访问网络。" }
@@ -631,7 +677,7 @@ extension DesktopPluginStore {
                           let host = url.host?.lowercased() else {
                         return "__AMBER_ERR__:插件仅允许访问 HTTPS 地址：\(urlString)"
                     }
-                    let allowedDomains = plugin.manifest.capabilities.networkDomains.map { $0.lowercased() }
+                    let allowedDomains = domains
                     let permitted = allowedDomains.contains { allowed in
                         host == allowed || host.hasSuffix("." + allowed)
                     }
@@ -642,6 +688,10 @@ extension DesktopPluginStore {
                     let optionsData = Data(optionsJSON.utf8)
                     let options = (try? JSONSerialization.jsonObject(with: optionsData) as? [String: Any]) ?? [:]
                     let method = ((options["method"] as? String) ?? "GET").uppercased()
+                    if invocation.subagentHistoryAllowed != nil, tool.effect != .networkRead || !["GET", "HEAD"].contains(method) {
+                        observabilityStore.recordEvent(kind: .plugin, target: plugin.id, outcome: "background_denied")
+                        return "__AMBER_ERR__:子代理不可发送外部写请求"
+                    }
                     let timeoutSec: TimeInterval
                     if let rawTimeoutMs = options["timeoutMs"] as? Double, rawTimeoutMs.isFinite {
                         timeoutSec = min(max(rawTimeoutMs / 1000.0, 1.0), 20.0)
@@ -652,7 +702,10 @@ extension DesktopPluginStore {
                     }
                     var request = URLRequest(url: url)
                     request.httpMethod = method
-                    request.timeoutInterval = timeoutSec
+                    let remaining = (Double(deadline.uptimeNanoseconds) - Double(DispatchTime.now().uptimeNanoseconds)) / 1e9
+                    let budget = isEvent ? min(timeoutSec, remaining) : timeoutSec
+                    guard budget > 0 else { return "__AMBER_ERR__:执行超时" }
+                    request.timeoutInterval = budget
                     if let headers = options["headers"] as? [String: Any] {
                         for (k, v) in headers {
                             request.setValue(String(describing: v), forHTTPHeaderField: k)
@@ -672,7 +725,7 @@ extension DesktopPluginStore {
                             host: host,
                             transport: transport,
                             allowedDomains: allowedDomains,
-                            timeoutSeconds: timeoutSec
+                            timeoutSeconds: budget
                         )
                     } catch {
                         return "__AMBER_ERR__:\(error.localizedDescription)"
@@ -682,6 +735,11 @@ extension DesktopPluginStore {
                     let opts = (optionsJSON.data(using: .utf8)
                         .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
                     switch method {
+                    case "eventContext": return invocation.eventContextJSON ?? "null"
+                    case "list_days", "read_range", "delta", "search":
+                        guard !watchdog.isCancelled, let historyReader else { return "__AMBER_ERR__:未授权 history.read" }
+                        do { return try Self.blockingHostCall(historyReader, name: method, input: optionsJSON, deadline: deadline) }
+                        catch { return "__AMBER_ERR__:" + error.localizedDescription }
                     case "catalog":
                         return hostCatalogSnapshot
                     case "plugins":
@@ -697,7 +755,7 @@ extension DesktopPluginStore {
                     }
                 }
                 let workspaceReadBlock: @convention(block) (String) -> String = { relativePath in
-                    guard !invocation.isolated else { return "__AMBER_ERR__:候选试运行禁止读取工作区。" }
+                    guard !invocation.isolated, canReadWorkspace else { return "__AMBER_ERR__:未获授权或候选试运行禁止读取工作区。" }
                     do {
                         let url = try DesktopPluginStore.resolveAuthorizedWorkspaceFileURL(
                             rootDirectory: targetWorkspaceDir,
@@ -717,7 +775,12 @@ extension DesktopPluginStore {
                         return "__AMBER_ERR__:\(error.localizedDescription)"
                     }
                 }
+                let deny: @Sendable (String) -> String = { name in
+                    observabilityStore.recordEvent(kind: .plugin, target: plugin.id, outcome: "background_denied")
+                    return "__AMBER_ERR__:后台禁止审批或写入工作区 (\(name))"
+                }
                 let workspaceWriteBlock: @convention(block) (String, String) -> String = { relativePath, content in
+                    if isEvent || invocation.subagentHistoryAllowed != nil { return deny("workspace_file_write") }
                     guard !invocation.isolated, !watchdog.isCancelled, DispatchTime.now() < deadline else { return "__AMBER_ERR__:候选试运行或超时后禁止写入工作区。" }
                     guard tool.effect == .sideEffect || tool.effect == .idempotent else {
                         return "__AMBER_ERR__:只读工具（\(tool.name)，effect=\(tool.effect.rawValue)）禁止调用 amber.workspace.write 写入工作区文件；请将工具 effect 声明为 sideEffect 或 idempotent。"
@@ -751,6 +814,17 @@ extension DesktopPluginStore {
                 let invoke: @convention(block) (String, String) -> String = { name, args in
                     do {
                         guard !watchdog.isCancelled else { throw CancellationError() }
+                        if invocation.subagentHistoryAllowed != nil { return deny(name) }
+                        if isEvent {
+                            guard tool.hostTools.contains(name) else { return deny(name) }
+                            switch name {
+                            case "plugin_sdk": return try Self.executePluginSDK()
+                            case "plugins_list": return hostPluginsSnapshot
+                            case "tools_list": return hostCatalogSnapshot
+                            case "get_time_info": return try DesktopCurrentTime.toolOutputJSON()
+                            default: return deny(name)
+                            }
+                        }
                         return try Self.nestedCall(name, arguments: args, tool: tool, plugin: plugin,
                             invocation: invocation, workspace: targetWorkspaceDir, deadline: deadline)
                     } catch { return "__AMBER_ERR__:\(error.localizedDescription)" }
@@ -869,6 +943,12 @@ extension DesktopPluginStore {
                     });
                     Object.defineProperty(globalThis, 'host', {
                         value: Object.freeze({
+                            history: Object.freeze(Object.fromEntries(['list_days','read_range','delta','search'].map(
+                                name => [name, (opts = {}) => deepFreeze(parse(__amberUnwrap(hostQuery(name, stringify(opts)))))]
+                            ))),
+                            eventContext: function() {
+                                return deepFreeze(parse(hostQuery('eventContext', '{}')));
+                            },
                             catalog: function() {
                                 return deepFreeze(parse(hostQuery('catalog', '{}')));
                             },
@@ -913,7 +993,9 @@ extension DesktopPluginStore {
                     continuation.finish(throwing: DesktopRuntimeError.message("插件 \(plugin.manifest.name) 缺少入口函数 \(tool.entry)。"))
                     return
                 }
-                guard let resultValue = fn.call(withArguments: [arguments]) else {
+                var callArgs: [Any] = [arguments]
+                if isEvent, let event = context.evaluateScript("host.eventContext()") { callArgs.append(event) }
+                guard let resultValue = fn.call(withArguments: callArgs) else {
                     continuation.finish(throwing: DesktopRuntimeError.message("插件工具 \(tool.name) 未返回结果。"))
                     return
                 }
@@ -927,7 +1009,9 @@ extension DesktopPluginStore {
                     return
                 }
                 let serialized: String
-                if let json = context.objectForKeyedSubscript("JSON")?
+                if isEvent && resultValue.isUndefined {
+                    serialized = "null"
+                } else if let json = context.objectForKeyedSubscript("JSON")?
                     .objectForKeyedSubscript("stringify")?
                     .call(withArguments: [resultValue])?
                     .toString(),
@@ -944,9 +1028,25 @@ extension DesktopPluginStore {
         var iterator = stream.makeAsyncIterator()
         guard let (jsonString, updatedStorage, storageMutated, logs) = try await iterator.next() else { throw CancellationError() }
         try Task.checkCancellation()
+        if isEvent && DispatchTime.now() >= deadline { throw DesktopRuntimeError.message("插件执行超时。") }
+        if invocation.subagentHistoryAllowed != nil,
+           !plugins.contains(where: { $0.enabled && $0.id == plugin.id && $0.packageHash == plugin.packageHash }) {
+            throw CancellationError()
+        }
+        if let revision = invocation.eventRevision, revision != eventRevisions[plugin.id + ":" + tool.name, default: 0] {
+            throw CancellationError()
+        }
         try tool.validateOutput(jsonString)
         if storageMutated && !invocation.isolated {
-            writePluginStorage(pluginID: plugin.id, storage: updatedStorage)
+            // Other triggers or foreground tools may have committed different keys during the JS call.
+            var merged = readPluginStorage(pluginID: plugin.id)
+            for key in Set(initialStorage.keys).union(updatedStorage.keys) where initialStorage[key] != updatedStorage[key] {
+                merged[key] = updatedStorage[key]
+            }
+            if isEvent, try JSONEncoder().encode(merged).count > Self.maxKVStorageBytes {
+                throw DesktopRuntimeError.message("插件 storage 超过 1 MiB。")
+            }
+            writePluginStorage(pluginID: plugin.id, storage: merged)
             if plugin.id == "feishu_calendar" {
                 loadCalendarEventsFromStorage()
                 loadBotActivitiesFromStorage()
@@ -954,7 +1054,7 @@ extension DesktopPluginStore {
             rebuildProjections()
         }
 
-        if invocation.mode == .exec || (tool.scriptPath != nil && !invocation.isolated) {
+        if isEvent || invocation.mode == .exec || (tool.scriptPath != nil && !invocation.isolated) {
             let result = try JSONSerialization.jsonObject(with: Data(jsonString.utf8), options: .fragmentsAllowed)
             return try Self.encodeJSONObject(["ok": true, "result": result, "logs": logs])
         }

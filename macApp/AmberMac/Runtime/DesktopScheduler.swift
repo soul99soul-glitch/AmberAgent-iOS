@@ -42,7 +42,7 @@ import Observation
         didSet {
             guard isPaused != oldValue else { return }
             defaults.set(isPaused, forKey: Self.pausedKey)
-            if !isPaused { recomputeAll(); tick() } else { queued.removeAll() }
+            if !isPaused { recomputeAll(); tick() } else { queued.removeAll(); pendingHooks.removeAll() }
             rescheduleTimer()
         }
     }
@@ -65,6 +65,55 @@ import Observation
     /// Writes run in order so a later state never lands under an earlier one.
     @ObservationIgnored private var writes: Task<Void, Never>?
     @ObservationIgnored private var cancelReason: String?
+
+    @ObservationIgnored private weak var plugins: DesktopPluginStore?
+    @ObservationIgnored private var eventRuns: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingHooks: [(key: String, turn: DesktopPluginTurn?, automatic: Bool, metadata: DesktopPluginEventMetadata?)] = []
+    private var activeCount: Int { running.count + eventRuns.count }
+    var pluginNow: Date { clock() }
+    var pluginCalendar: Calendar { calendar() }
+
+    func attachPlugins(_ store: DesktopPluginStore) {
+        plugins = store
+        store.eventScheduler = self
+        store.syncEvents()
+        rescheduleTimer()
+    }
+
+    func pluginScheduleChanged() { rescheduleTimer() }
+
+    func enqueueHook(_ key: String, turn: DesktopPluginTurn?, automatic: Bool, metadata: DesktopPluginEventMetadata?) {
+        guard !isPaused, eventRuns[key] == nil, !pendingHooks.contains(where: { $0.key == key }) else { return }
+        pendingHooks.append((key, turn, automatic, metadata))
+        drainEvents()
+    }
+
+    private func drainEvents() {
+        guard isLoaded, !isPaused, let plugins else { return }
+        while activeCount < Self.maxConcurrentRuns && !pendingHooks.isEmpty {
+            let hook = pendingHooks.removeFirst()
+            _ = startEvent(hook.key, turn: hook.turn, automatic: hook.automatic, metadata: hook.metadata)
+        }
+        for (key, state) in plugins.eventStates where activeCount < Self.maxConcurrentRuns {
+            if let due = state.nextRun, due <= clock(), eventRuns[key] == nil { _ = startEvent(key) }
+        }
+    }
+
+    func startEvent(_ key: String, turn: DesktopPluginTurn? = nil, automatic: Bool = false,
+                    manual: Bool = false, metadata: DesktopPluginEventMetadata? = nil) -> Task<Void, Never>? {
+        guard let plugins, !isPaused, eventRuns[key] == nil, activeCount < Self.maxConcurrentRuns,
+              plugins.enabledEvent(key) != nil else { return nil }
+        activity.begin()
+        let task = Task { [weak self] in
+            if !Task.isCancelled { try? await plugins.runEvent(key, turn: turn, automatic: automatic, manual: manual, metadata: metadata) }
+            guard let self else { return }
+            self.eventRuns[key] = nil
+            if self.activeCount == 0 { self.activity.end() }
+            if !Task.isCancelled { self.drainQueue() }
+        }
+        eventRuns[key] = task
+        return task
+    }
 
     private static let pausedKey = "desktop.schedules-paused"
 
@@ -153,7 +202,7 @@ import Observation
     func runNow(_ id: UUID) -> String? {
         guard let task = tasks.first(where: { $0.id == id }) else { return "找不到此任务。" }
         guard !running.contains(id) else { return "这个任务正在运行。" }
-        guard running.count < Self.maxConcurrentRuns else { return "已有 \(Self.maxConcurrentRuns) 个定时任务在运行，请稍后再试。" }
+        guard activeCount < Self.maxConcurrentRuns else { return "已有 \(Self.maxConcurrentRuns) 个定时任务在运行，请稍后再试。" }
         start(task, scheduledFor: nil)
         return nil
     }
@@ -171,7 +220,7 @@ import Observation
             return finishSkipped(id, scheduledFor: nil,
                 reason: "距上次事件触发不足 \(DesktopSchedule.minimumIntervalMinutes) 分钟，本次已跳过。", context: context)
         }
-        if running.count >= Self.maxConcurrentRuns {
+        if activeCount >= Self.maxConcurrentRuns {
             queued.append(id); queuedContexts[id] = context
         } else {
             start(task, scheduledFor: nil, context: context)
@@ -182,10 +231,14 @@ import Observation
     func cancelAll(reason: String? = nil) {
         cancelReason = reason
         queued.removeAll(); queuedSlots.removeAll(); queuedContexts.removeAll()
+        pendingHooks.removeAll()
+        for task in eventRuns.values { task.cancel() }
         for task in runTasks.values { task.cancel() }
     }
 
-    func flush() async { for task in Array(runTasks.values) { await task.value } }
+    func flush() async {
+        for task in Array(runTasks.values) + Array(eventRuns.values) { await task.value }
+    }
 
     // MARK: timing
 
@@ -203,18 +256,19 @@ import Observation
                 advance(task.id, to: next)
                 if running.contains(task.id) || queuedSlots[task.id] != nil {
                     finishSkipped(task.id, scheduledFor: slot, reason: "上一次运行尚未结束，本次已跳过。")
-                } else if running.count >= Self.maxConcurrentRuns {
+                } else if activeCount >= Self.maxConcurrentRuns {
                     queued.append(task.id); queuedSlots[task.id] = slot
                 } else if let current = tasks.first(where: { $0.id == task.id }) {
                     start(current, scheduledFor: slot)
                 }
             }
         }
+        drainEvents()
         rescheduleTimer()
     }
 
     /// Clock or time-zone change: move wall-clock rules to the new local time, then evaluate.
-    func systemClockChanged() { recomputeAll(); tick() }
+    func systemClockChanged() { plugins?.syncEvents(clockChange: true); recomputeAll(); tick() }
 
     func startObservingSystem() {
         guard observers.isEmpty else { return }
@@ -229,7 +283,13 @@ import Observation
         let zone = center.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { NSTimeZone.resetSystemTimeZone(); self?.systemClockChanged() }
         }
-        observers = [(workspaceCenter, wake), (center, clock), (center, zone)]
+        let active = center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.plugins?.dispatchHook("on_foreground")
+                self?.tick()
+            }
+        }
+        observers = [(workspaceCenter, wake), (center, clock), (center, zone), (center, active)]
     }
 
     private func recomputeAll() {
@@ -245,8 +305,13 @@ import Observation
     private func rescheduleTimer() {
         timer?.cancel()
         guard timerEnabled, isLoaded, !isPaused else { timer = nil; return }
-        guard let next = tasks.lazy.compactMap({ $0.enabled && $0.trigger == nil ? $0.nextRunAt : nil })
-            .min(by: { $0.timeIntervalSince($1) < 0 }) else { timer = nil; return }
+        var dates = tasks.compactMap { $0.enabled && $0.trigger == nil ? $0.nextRunAt : nil }
+        if activeCount < Self.maxConcurrentRuns, let plugins {
+            for (key, state) in plugins.eventStates where eventRuns[key] == nil {
+                if let next = state.nextRun, plugins.enabledEvent(key) != nil { dates.append(next) }
+            }
+        }
+        guard let next = dates.min() else { timer = nil; return }
         let delay = max(0, next.timeIntervalSince(clock()))
         timer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay + 0.05))
@@ -275,19 +340,21 @@ import Observation
             self.update(task.id) { $0.record(record) }
             self.running.remove(task.id)
             self.runTasks[task.id] = nil
-            if self.running.isEmpty { self.activity.end() }
+            if self.activeCount == 0 { self.activity.end() }
             if let current = self.tasks.first(where: { $0.id == task.id }) { self.onRunFinished?(current, record) }
             self.drainQueue()
         }
     }
 
     private func drainQueue() {
-        while !isPaused, running.count < Self.maxConcurrentRuns, !queued.isEmpty {
+        while !isPaused, activeCount < Self.maxConcurrentRuns, !queued.isEmpty {
             let id = queued.removeFirst()
             let slot = queuedSlots.removeValue(forKey: id), context = queuedContexts.removeValue(forKey: id)
             guard let task = tasks.first(where: { $0.id == id }), task.enabled, !running.contains(id) else { continue }
             start(task, scheduledFor: slot, context: context)
         }
+        drainEvents()
+        rescheduleTimer()
     }
 
     private func dequeue(_ id: UUID) {

@@ -117,6 +117,12 @@ struct DesktopToolActivity: Equatable {
         case "plugin_sdk":
             action = ("正在读取插件 SDK 文档", "已读取插件 SDK 文档")
             englishAction = ("Reading plugin SDK", "Read plugin SDK")
+        case "plugin_read":
+            action = ("正在查看插件", "已查看插件")
+            englishAction = ("Reading plugin", "Read plugin")
+        case "plugin_trigger_control":
+            action = ("正在管理插件触发器", "已管理插件触发器")
+            englishAction = ("Managing plugin triggers", "Managed plugin triggers")
         case "plugin_validate":
             action = ("正在校验候选插件", "已校验候选插件"); detail = (string("workspace_directory") ?? string("path")).map(Self.fileName)
             englishAction = ("Validating plugin", "Validated plugin")
@@ -928,7 +934,7 @@ enum DesktopToolHumanDetailFormatter {
         "relay_send_to_device", "relay_list_inbox", "relay_receive_item",
         "terminal_exec", "workspace_file_write", "workspace_file_read", "workspace_file_list",
         "workspace_artifact_delete", "mcp_call_tool", "mcp_describe_tool", "mcp_list",
-        "plugin_install", "plugin_import", "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test", "plugin_enable", "plugin_disable", "plugin_delete", "subagent_dispatch", "interrupt_agent",
+        "plugin_install", "plugin_import", "plugin_list", "plugins_list", "plugin_sdk", "plugin_read", "plugin_trigger_control", "plugin_validate", "plugin_test", "plugin_enable", "plugin_disable", "plugin_delete", "subagent_dispatch", "interrupt_agent",
         "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
         "memory_tool", "ask_user", "mac_run_task", "mac_open_url", "android_virtual_screen_run"
     ]

@@ -54,6 +54,7 @@ enum DesktopCorePlugin: String, Codable, CaseIterable, Identifiable, Sendable {
 // MARK: - Extension Plugin Manifest (amber.plugin.v2, compatible with amber.plugin.v1)
 
 struct DesktopPluginCapabilities: Codable, Equatable, Sendable {
+    var historyRead: Bool?
     var networkDomains: [String]
     var webMountActions: [String] = []
     var localRuntimes: [String] = []
@@ -74,6 +75,8 @@ struct DesktopPluginCapabilities: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        do { historyRead = try container.decodeIfPresent(Bool.self, forKey: .historyRead) }
+        catch { throw DesktopRuntimeError.message("capabilities.historyRead 须为布尔值") }
         webMountActions = try container.decodeIfPresent([String].self, forKey: .webMountActions) ?? []
         localRuntimes = try container.decodeIfPresent([String].self, forKey: .localRuntimes) ?? []
         networkDomains = try container.decodeIfPresent([String].self, forKey: .networkDomains) ?? []

@@ -245,6 +245,9 @@ struct DesktopPluginsSettingsView: View {
         if DesktopPluginHostModule.calendar.isWired(for: plugin) {
             return "本机日历 · \(plugin.manifest.tools.count) 项工具"
         }
+        if plugin.manifest.tools.isEmpty && !plugin.manifest.events.isEmpty {
+            return "v\(plugin.manifest.version) · \(plugin.manifest.events.count) 项自动化"
+        }
         return "v\(plugin.manifest.version) · \(plugin.manifest.tools.count) 项工具"
     }
 
@@ -392,6 +395,41 @@ struct DesktopPluginsSettingsView: View {
             // Tier 1: Overview & Module Selection
             overviewCard(plugin: plugin, overview: overview)
 
+            if !plugin.manifest.events.isEmpty || plugin.manifest.capabilities.historyRead == true {
+                arquielSurfaceCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(plugin.manifest.events.isEmpty ? "权限" : "触发器与钩子")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.ink)
+                        if plugin.manifest.capabilities.historyRead == true {
+                            let granted = plugins.historyApproved(plugin)
+                            let enabled = plugins.historyEnabled(plugin)
+                            Button {
+                                do { try plugins.setHistoryEnabled(plugin, enabled: !enabled) }
+                                catch { setStatus(error.localizedDescription, isError: true) }
+                            } label: {
+                                HStack {
+                                    Text("只读会话历史").foregroundStyle(DesktopTheme.ink)
+                                    Spacer()
+                                    Text(granted ? (enabled ? "已授权" : "已停用") : "未授权")
+                                    DesktopSwitch(isOn: enabled)
+                                }
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(DesktopTheme.inkSecondary)
+                                .frame(height: 28)
+                                .padding(.trailing, 8)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(DesktopQuietButtonStyle())
+                            .disabled(!granted || !plugin.enabled)
+                        }
+                        ForEach(plugin.manifest.events) { entry in
+                            eventRow(plugin, entry)
+                        }
+                    }
+                }
+            }
+
             // Tier 2: Connection Settings (连接到飞书 / 核心凭据)
             if !categories.connectionKeys.isEmpty || plugin.id == "feishu_calendar" {
                 connectionSettingsCard(plugin: plugin, keys: categories.connectionKeys)
@@ -415,6 +453,42 @@ struct DesktopPluginsSettingsView: View {
             // Tier 5: Permission Summary & Technical Details (权限摘要与技术详情 · 默认折叠)
             permissionsAndTechnicalCard(plugin: plugin, summary: permissions)
         }
+    }
+
+    private func eventRow(_ plugin: DesktopInstalledPlugin, _ entry: DesktopPluginEvent) -> some View {
+        let key = plugin.id + ":" + entry.id
+        let state = plugins.eventStates[key] ?? .init()
+        let item = state.effective(entry)
+        let enabled = item.enabled == true
+        let schedule: String = switch item.event {
+        case "after_turn": "对话结束"
+        case "on_foreground": "回到前台"
+        case "conversation.archived": "会话归档"
+        case "voice_call.ended": "通话结束"
+        default: item.cron ?? "每 \(item.intervalMinutes ?? 30) 分钟"
+        }
+        let labels = ["woke": "已触发", "silent": "无变化", "failed": "失败", "suppressed": "已抑制"]
+        return Button {
+            plugins.setEventEnabled(plugin, entry, enabled: !enabled)
+        } label: {
+            HStack(spacing: 8) {
+                Text(entry.id).foregroundStyle(DesktopTheme.ink).truncationMode(.middle)
+                Text(item.missedPolicy == "skip" ? schedule + " · 错过跳过" : schedule)
+                Spacer()
+                if let last = state.lastRun { Text(last, style: .time) }
+                Text(plugins.runningEvents.contains(key) ? "运行中" : labels[state.lastResult ?? ""] ?? "尚未运行")
+                DesktopSwitch(isOn: enabled)
+            }
+            .font(.system(size: 12.5))
+            .foregroundStyle(DesktopTheme.inkSecondary)
+            .lineLimit(1)
+            .frame(height: 28)
+            .padding(.trailing, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(DesktopQuietButtonStyle())
+        .accessibilityLabel("\(entry.id)，\(schedule)")
+        .accessibilityValue(enabled ? "已启用" : "已停用")
     }
 
     // MARK: - Tier 1: Overview & Module Selector Card

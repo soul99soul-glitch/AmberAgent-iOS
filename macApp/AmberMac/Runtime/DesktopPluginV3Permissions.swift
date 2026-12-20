@@ -69,6 +69,10 @@ enum DesktopPluginPermissionCatalog {
     }
 
     static func descriptor(for token: String, manifest: DesktopPluginManifest, isNewlyRequested: Bool = false) -> DesktopPluginPermissionDescriptor {
+        if token == "history.read" {
+            return .init(token: token, title: "只读会话历史", summary: "含已压缩原文与已保存的语音转写。",
+                         isHighRisk: true, isNewlyRequested: isNewlyRequested)
+        }
         if token == "ui.views" {
             return DesktopPluginPermissionDescriptor(
                 token: token,
@@ -172,6 +176,7 @@ enum DesktopPluginPermissionCatalog {
         func appendUnique(_ token: String) {
             if !ordered.contains(token) { ordered.append(token) }
         }
+        if manifest.capabilities.historyRead == true { appendUnique("history.read") }
         for raw in manifest.permissions {
             let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { appendUnique(clean) }
@@ -213,7 +218,7 @@ extension DesktopPluginStore {
             return Set(stored)
         }
         if let plugin = plugins.first(where: { $0.id == pluginID }) {
-            return Set(DesktopPluginPermissionCatalog.canonicalPermissions(for: plugin.manifest))
+            return Set(DesktopPluginPermissionCatalog.canonicalPermissions(for: plugin.manifest)).subtracting(["history.read"])
         }
         return []
     }
@@ -260,12 +265,13 @@ extension DesktopPluginStore {
             isUpgrade: existing != nil,
             previousVersion: existing?.manifest.version,
             permissions: descriptors,
-            requiresUserApproval: manifest.isV3 && (!descriptors.isEmpty && (existing == nil || hasUnapproved))
+            requiresUserApproval: (manifest.isV3 || manifest.capabilities.historyRead == true) && (!descriptors.isEmpty && (existing == nil || hasUnapproved))
         )
     }
 
     func hasPermission(plugin: DesktopInstalledPlugin, permission: String) -> Bool {
         let cleanPerm = permission.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanPerm == "history.read" { return historyApproved(plugin) }
         if !plugin.manifest.isV3 {
             // v2 compatibility rules
             switch cleanPerm {

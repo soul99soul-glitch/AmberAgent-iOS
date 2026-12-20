@@ -89,13 +89,20 @@ enum DesktopToolRegistry {
         ),
         declaration("plugin_list", "列出已安装的插件、版本和启用状态；只读，免审批。", properties: [:]),
         declaration("plugins_list", "列出已安装的插件、版本和启用状态（plugin_list 跨端兼容别名）；只读，免审批。", properties: [:]),
-        declaration("plugin_sdk", "查看 Amber 插件开发契约、JSON Schema 关键字（含 minItems/maxItems/minLength/maxLength/minimum/maximum/default）与全局 storage/http/host 只读观测 SDK 文档；只读，免审批。", properties: [:]),
+        declaration("plugin_sdk", "查看 Amber 插件开发契约、静默子代理、历史只读桥、触发器、钩子、JSON Schema 关键字（含 minItems/maxItems/minLength/maxLength/minimum/maximum/default）与全局 storage/http/host 只读观测 SDK 文档；只读，免审批。", properties: [:]),
+        declaration("plugin_read", "回读插件清单、JS 入口源码与触发器和钩子状态。", properties: ["plugin_id": "string"], required: ["plugin_id"]),
+        DesktopToolDeclaration(
+            name: "plugin_trigger_control",
+            description: "查询、启停、调参或真实试跑触发器/钩子。status 可省略 ID。事件修改需 plugin_id 和 trigger_id 或 hook_id。update 可单独切换已授权插件的 history_read。",
+            parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["status","enable","disable","update","run_now"]},"plugin_id":{"type":"string"},"trigger_id":{"type":"string"},"hook_id":{"type":"string"},"missed_policy":{"type":"string","enum":["coalesce","skip"]},"history_read":{"type":"boolean"},"subagent":{"type":["object","null"],"properties":{"instructions":{"type":"string"},"role":{"type":"string"},"maxTurns":{"type":"integer","minimum":1,"maximum":10},"allowedTools":{"type":"array","items":{"type":"string","enum":["plugin_self","history_read"]}}},"required":["instructions"]},"interval_minutes":{"type":"integer","minimum":5,"maximum":10080},"cron":{"type":"string"},"cooldown_minutes":{"type":"integer","minimum":0},"quiet_hours":{"type":"object","properties":{"start":{"type":"string"},"end":{"type":"string"}},"required":["start","end"]}},"required":["action"],"additionalProperties":false}"#,
+            needsApproval: true
+        ),
         declaration("plugin_validate", "校验当前会话工作区内的候选插件包（plugin.json 与 JSON Schema），返回候选哈希；只读，免审批。",
             properties: ["workspace_directory": "string", "path": "string"]),
         DesktopToolDeclaration(
             name: "plugin_test",
-            description: "在不安装或修改现网插件的前提下，使用样例输入试运行工作区候选插件的一个工具；只读，免审批。",
-            parametersJSON: #"{"type":"object","properties":{"workspace_directory":{"type":"string"},"path":{"type":"string"},"tool":{"type":"string"},"inputs":{"type":"object"},"expected_result":{}},"required":["tool"],"additionalProperties":false}"#,
+            description: "在不安装或修改现网插件的前提下，使用样例输入干跑候选插件的工具、触发器或钩子；只读，免审批。",
+            parametersJSON: #"{"type":"object","properties":{"workspace_directory":{"type":"string"},"path":{"type":"string"},"tool":{"type":"string"},"inputs":{"type":"object"},"input":{"type":"object"},"trigger_id":{"type":"string"},"hook_event":{"type":"string"},"hook_id":{"type":"string"},"mock_context":{"type":"object"},"expected_result":{}},"additionalProperties":false}"#,
             needsApproval: false
         ),
         DesktopToolDeclaration(
@@ -314,7 +321,8 @@ enum DesktopToolRegistry {
     /// Creating or changing a scheduled task makes Amber act later, unattended: always ask, whatever the policy says.
     static func alwaysAsks(_ name: String) -> Bool { name == "schedule_create" || name == "schedule_update" }
 
-    static func isHighRisk(_ name: String) -> Bool {
+    static func isHighRisk(_ name: String, arguments: String = "{}") -> Bool {
+        if name == "plugin_trigger_control" { return effect(for: name, arguments: arguments) != .pure }
         // A plugin tool writes into another system (calendar, bot, document), so it carries the same gate as
         // shell, deletion and MCP: the ordinary switch must not run it and a phone may only deny it. A plugin
         // tool with no declared effect is treated as a write, never as a safe read.
@@ -428,7 +436,7 @@ enum DesktopToolRegistry {
 
     /// Static L1/L2/L3 risk table. Unknown tools fail closed to L3.
     static func riskLevel(for name: String, arguments: String = "{}", pluginEffect: ((String) -> DesktopToolEffect)? = nil) -> DesktopToolRiskLevel {
-        if isHighRisk(name) || alwaysAsks(name) {
+        if isHighRisk(name, arguments: arguments) || alwaysAsks(name) {
             return .l3
         }
         let resolvedEffect = effect(for: name, arguments: arguments, pluginEffect: pluginEffect)
@@ -530,10 +538,13 @@ enum DesktopToolRegistry {
         switch name {
         case "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
-             "exec", "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
+             "exec", "plugin_read", "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
              "agent_soul_get", "bot_list", "get_time_info", CurrentLocationTool.name, "todo_list",
              GenUINativeSurface.renderNativeToolName,
              GenUINativeSurface.renderLiveToolName: return .pure
+        case "plugin_trigger_control":
+            let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
+            return args?["action"] as? String == "status" ? .pure : .sideEffect
         case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message",
              "todo_add", "todo_complete", "leave_note": return .idempotent
         case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
