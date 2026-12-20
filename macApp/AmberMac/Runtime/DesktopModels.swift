@@ -60,7 +60,7 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
     }
 
     var selectedModel: DesktopModelConfiguration? {
-        models.first { $0.id == selectedModelID && $0.enabled } ?? models.first { $0.enabled }
+        models.first { $0.id == selectedModelID && $0.enabled } ?? models.first { $0.enabled && !$0.hidden }
     }
 
     var modelID: String {
@@ -91,7 +91,7 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
          authMode: DesktopProviderAuthMode = .apiKey, promptCaching: Bool = false) {
         self.id = id; self.name = name; self.kind = kind; self.baseURL = baseURL
         self.models = models
-        self.selectedModelID = selectedModelID ?? models.first(where: \.enabled)?.id
+        self.selectedModelID = selectedModelID ?? models.first { $0.enabled && !$0.hidden }?.id
         self.authMode = authMode; self.promptCaching = promptCaching
     }
 
@@ -111,7 +111,7 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
         } else {
             models = [DesktopModelConfiguration(modelID: try values.decodeIfPresent(String.self, forKey: .modelID) ?? "")]
         }
-        selectedModelID = try values.decodeIfPresent(UUID.self, forKey: .selectedModelID) ?? models.first(where: \.enabled)?.id
+        selectedModelID = try values.decodeIfPresent(UUID.self, forKey: .selectedModelID) ?? models.first { $0.enabled && !$0.hidden }?.id
         authMode = try values.decodeIfPresent(DesktopProviderAuthMode.self, forKey: .authMode) ?? .apiKey
         promptCaching = try values.decodeIfPresent(Bool.self, forKey: .promptCaching) ?? false
         isMagpieGateway = try values.decodeIfPresent(Bool.self, forKey: .isMagpieGateway)

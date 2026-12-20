@@ -413,6 +413,8 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
     var modelID: String
     var name = ""
     var enabled = true
+    var isHidden: Bool? = false
+    var hidden: Bool { isHidden ?? false }
     var contextWindowTokens: Int?
     var temperature: Double?
     var maxOutputTokens: Int?
@@ -496,7 +498,7 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
 
 extension DesktopModelConfiguration {
     private enum CodingKeys: String, CodingKey {
-        case id, modelID, name, enabled, contextWindowTokens, temperature, maxOutputTokens, reasoning
+        case id, modelID, name, enabled, isHidden, contextWindowTokens, temperature, maxOutputTokens, reasoning
         case customHeaders, customBody, supportsVision, inputModalities, supportedReasoningLevels, supportsToolCall
     }
     init(from decoder: Decoder) throws {
@@ -505,6 +507,7 @@ extension DesktopModelConfiguration {
         modelID = try values.decode(String.self, forKey: .modelID)
         name = try values.decodeIfPresent(String.self, forKey: .name) ?? ""
         enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        isHidden = try values.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
         contextWindowTokens = try values.decodeIfPresent(Int.self, forKey: .contextWindowTokens)
         temperature = try values.decodeIfPresent(Double.self, forKey: .temperature)
         maxOutputTokens = try values.decodeIfPresent(Int.self, forKey: .maxOutputTokens)

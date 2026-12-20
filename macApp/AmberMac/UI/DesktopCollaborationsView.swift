@@ -206,7 +206,7 @@ struct DesktopCollaborationsView: View {
     private func modelPicker(_ label: String, selection: Binding<UUID?>) -> some View {
         Picker(label, selection: selection) {
             Text(council ? "当前会话模型" : "自动轮换模型").tag(Optional<UUID>.none)
-            ForEach(workspace.settings.modelSelections) { model in
+            ForEach(workspace.settings.modelSelections(including: selection.wrappedValue)) { model in
                 Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
             }
         }

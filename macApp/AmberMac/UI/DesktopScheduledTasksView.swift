@@ -165,10 +165,8 @@ struct DesktopScheduledTasksView: View {
             section("运行方式") {
                 Picker("模型", selection: binding.modelID) {
                     Text("当前默认模型").tag(UUID?.none)
-                    ForEach(workspace.settings.providers) { provider in
-                        ForEach(provider.models.filter(\.enabled)) { model in
-                            Text("\(provider.name) · \(model.displayName)").tag(UUID?.some(model.id))
-                        }
+                    ForEach(workspace.settings.modelSelections(including: binding.modelID.wrappedValue)) { model in
+                        Text("\(model.providerName) · \(model.modelName)").tag(UUID?.some(model.id))
                     }
                 }
                 Toggle("使用工具", isOn: binding.toolsEnabled)
