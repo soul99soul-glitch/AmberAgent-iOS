@@ -20,6 +20,7 @@ struct IOSSyncBackup {
     private static let manifestEntry = "manifest.json"
     private static let payloadEntry = "payload.enc"
     private static let settingsEntry = "settings.json"
+    private static let routesEntry = "magpie-routes.json"
     private static let payloadManifestEntry = "payload_manifest.json"
     private static let conversationsEntry = "conversations.zip"
     private static let threadEdgesEntry = "thread-edges.json"
@@ -47,7 +48,8 @@ struct IOSSyncBackup {
         settings: Settings,
         passphrase: String?,
         remoteRevision: String? = nil,
-        conversationsZip: Data? = nil
+        conversationsZip: Data? = nil,
+        routes: MagpieGatewayRoutes = .shared
     ) throws -> Data {
         // Scheme B: redact credentials before capturing into the backup payload
         // (parity with Android BackupSettingsRedactor; iOS uses
@@ -63,6 +65,10 @@ struct IOSSyncBackup {
         var zipEntries: [IOSStoredZipArchive.Entry] = [
             .init(name: settingsEntry, data: settingsData)
         ]
+        let gateways = routes.export(settings.providers)
+        if !gateways.isEmpty {
+            zipEntries.append(.init(name: routesEntry, data: try JSONEncoder().encode(gateways)))
+        }
         if let conversationsZip {
             zipEntries.append(.init(name: conversationsEntry, data: conversationsZip))
             datasets.append(IOSSyncDatasetSummary(
@@ -421,7 +427,10 @@ struct IOSSyncBackup {
         return IOSSyncImportResult(
             settings: settings,
             preview: preview,
-            conversationsZip: payloadEntries[conversationsEntry]
+            conversationsZip: payloadEntries[conversationsEntry],
+            routes: try payloadEntries[routesEntry].map {
+                try JSONDecoder().decode([String: MagpieGatewayRouteConfig].self, from: $0)
+            } ?? [:]
         )
     }
 
@@ -482,6 +491,7 @@ struct IOSSyncImportResult {
     let settings: Settings
     let preview: IOSSyncPreview
     let conversationsZip: Data?
+    let routes: [String: MagpieGatewayRouteConfig]
 }
 
 struct IOSSyncPreview: Equatable, Sendable {

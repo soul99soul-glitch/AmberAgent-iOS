@@ -53,20 +53,7 @@ extension ProviderDetailView {
     }
 
     func hasConnectionCredential(_ provider: ProviderSetting) -> Bool {
-        if IOSCodexProviderResolver.isChatGptSiwcProvider(provider) {
-            return IOSCodexProviderResolver.isSignedIn(provider)
-        }
-        if IOSCodexProviderResolver.isCodexProvider(provider) {
-            return IOSCodexProviderResolver.isSignedIn(provider)
-        }
-        if IOSGrokWebProviderResolver.isGrokWebProvider(provider) {
-            return IOSGrokWebProviderResolver.isSignedIn(provider)
-        }
-        if let google = provider as? ProviderSetting.Google,
-           IOSGeminiProviderResolver.isAntigravityOAuth(google) {
-            return IOSGeminiProviderResolver.isSignedIn(provider)
-        }
-        return !apiKey(of: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ChatProviderConfiguration.hasUsableCredential(provider)
     }
 
     func connectionCredentialIssue(_ provider: ProviderSetting) -> ChatConfigurationIssue {

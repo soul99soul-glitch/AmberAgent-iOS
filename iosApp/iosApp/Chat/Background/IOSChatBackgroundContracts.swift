@@ -185,7 +185,7 @@ struct IOSChatBackgroundProvider: IOSAgentTextProvider, IOSAgentStreamingProvide
         params: TextGenerationParams
     ) async throws -> MessageChunk {
         if let openAI = providerSetting as? ProviderSetting.OpenAI {
-            return try await openAIProvider.generateText(providerSetting: openAI, messages: messages, params: params)
+            return try await openAIProvider.generateRoutedText(provider: openAI, messages: messages, params: params)
         }
         if let claude = providerSetting as? ProviderSetting.Claude {
             return try await claudeProvider.generateText(providerSetting: claude, messages: messages, params: params)

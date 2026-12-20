@@ -117,6 +117,7 @@ final class IOSSharedSettingsStore {
     @ObservationIgnored private var searchProviderMirror: [[String: String]] = []
 
     let defaults: UserDefaults
+    let magpieRoutes: MagpieGatewayRoutes
     private let fullSettingsJsonKey = "app.amber.ios.sharedSettingsJson"
     private let seatsKey = "app.amber.ios.councilSeats"
     private let remoteSyncStatusKey = "app.amber.ios.remoteSyncStatus"
@@ -142,6 +143,7 @@ final class IOSSharedSettingsStore {
         deleteCredential: @escaping (String) -> Bool = IOSCredentialSideTable.delete
     ) {
         self.defaults = userDefaults
+        magpieRoutes = userDefaults === UserDefaults.standard ? .shared : MagpieGatewayRoutes(defaults: userDefaults)
         self.loadCredential = loadCredential
         self.storeCredential = storeCredential
         self.deleteCredential = deleteCredential
@@ -217,7 +219,9 @@ final class IOSSharedSettingsStore {
     /// A backup owns its endpoints, but it cannot authorize sending this device's
     /// provider credentials to a different origin. Keep model UUIDs (chat selection),
     /// while isolating both the provider's local headers and its Keychain references.
-    func restoreBackupSnapshot(_ settings: Settings) throws -> Bool {
+    func restoreBackupSnapshot(
+        _ settings: Settings, routes: [String: MagpieGatewayRouteConfig] = [:]
+    ) throws -> Bool {
         let encoded = IosSettingsJsonBridge.shared.encode(settings: settings)
         guard var root = try JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any],
               var rows = root["providers"] as? [[String: Any]] else {
@@ -225,9 +229,11 @@ final class IOSSharedSettingsStore {
         }
 
         var isolatedIDs = Set<String>()
-        func isolateIfNeeded(_ row: inout [String: Any], active: ProviderSetting?) -> Bool {
+        var restoredRoutes = [String: MagpieGatewayRouteConfig]()
+        let oldRoutes = magpieRoutes.export(snapshot.providers)
+        func isolateIfNeeded(_ row: inout [String: Any], active: ProviderSetting?, routesChanged: Bool = false) -> Bool {
             guard let id = row["id"] as? String else { return false }
-            if let url = row["baseUrl"] as? String, let origin = Self.providerOrigin(url),
+            if !routesChanged, let url = row["baseUrl"] as? String, let origin = Self.providerOrigin(url),
                let active, active.id.description() == id,
                Self.providerOrigin(ChatProviderConfiguration.baseURL(of: active)) == origin {
                 return false
@@ -242,7 +248,16 @@ final class IOSSharedSettingsStore {
         for index in rows.indices {
             let providerID = rows[index]["id"] as? String
             let active = snapshot.providers.first { $0.id.description() == providerID }
-            _ = isolateIfNeeded(&rows[index], active: active)
+            let route = providerID.flatMap { routes[$0] }?.normalized
+            if let route {
+                guard route.isMagpieGateway, let base = route.candidates().first?.url.absoluteString,
+                      base == rows[index]["baseUrl"] as? String,
+                      settings.providers[index] is ProviderSetting.OpenAI else {
+                    throw IOSSyncBackupError.invalidArchive("Magpie 网关地址无效")
+                }
+            }
+            _ = isolateIfNeeded(&rows[index], active: active, routesChanged: providerID.flatMap { oldRoutes[$0] } != route)
+            if let id = rows[index]["id"] as? String { restoredRoutes[id] = route }
             guard var models = rows[index]["models"] as? [[String: Any]] else { continue }
             var previousOverrides: [String: ProviderSetting] = [:]
             for model in active?.models ?? [] {
@@ -262,7 +277,14 @@ final class IOSSharedSettingsStore {
             }
             rows[index]["models"] = models
         }
-        guard !isolatedIDs.isEmpty else { return restoreSnapshot(settings) }
+        func commitRoutes(_ saved: Bool) -> Bool {
+            guard saved else { return false }
+            for id in Set(oldRoutes.keys).union(restoredRoutes.keys) {
+                magpieRoutes.save(restoredRoutes[id], id: id)
+            }
+            return true
+        }
+        guard !isolatedIDs.isEmpty else { return commitRoutes(restoreSnapshot(settings)) }
         root["providers"] = rows
         let json = try JSONSerialization.data(withJSONObject: root)
         func isolated(_ key: String) -> Bool {
@@ -278,7 +300,7 @@ final class IOSSharedSettingsStore {
             loadCredential: { isolated($0) ? nil : self.loadCredential($0) },
             decode: Self.decodeSettings
         )
-        return persistRuntimeSettings(restored.snapshot, preservingCredential: isolated)
+        return commitRoutes(persistRuntimeSettings(restored.snapshot, preservingCredential: isolated))
     }
 
     private static func providerOrigin(_ value: String) -> URLComponents? {
@@ -1008,6 +1030,7 @@ final class IOSSharedSettingsStore {
         // the Settings JSON. Remove every store keyed by this provider id so a
         // deleted provider cannot leave usable credentials or header secrets
         // behind in Keychain/UserDefaults.
+        magpieRoutes.save(nil, id: providerId)
         IOSCodexAuthStore.clear(providerId: providerId)
         IOSChatGptSiwcAuthStore.clearAll(providerId: providerId)
         IOSGrokOAuthClients.logout(providerId: providerId)

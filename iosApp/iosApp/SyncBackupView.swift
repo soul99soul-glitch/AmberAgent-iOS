@@ -758,7 +758,7 @@ struct SyncBackupView: View {
                     threadEdges: threadEdges
                 )
             }
-            guard try sharedSettings.restoreBackupSnapshot(result.settings) else {
+            guard try sharedSettings.restoreBackupSnapshot(result.settings, routes: result.routes) else {
                 let detail = sharedSettings.credentialPersistenceError ?? "备份设置未能安全保存。"
                 throw NSError(domain: "IOSSyncBackup", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: restoredConversationCount > 0

@@ -367,6 +367,7 @@ struct ProviderAddView: View {
     @Environment(RouterPath.self) private var router
 
     @State private var name = "New Provider"
+    @State private var gateway = MagpieGatewayRouteConfig(isMagpieGateway: false)
     @State private var protocolOption: ProviderProtocolOption = .openAI
     @State private var apiBase = "https://api.openai.com/v1"
     @State private var apiKey = ""
@@ -385,12 +386,21 @@ struct ProviderAddView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         quickTemplateSection
-                        connectionSection
-                        if protocolOption != .chatGptSiwc {
-                            credentialSection
-                            modelSection
+                        if gateway.isMagpieGateway {
+                            AmberSectionLabel(text: "连接")
+                            AmberFormGroup {
+                                ProviderEditableTextFieldRow(title: "名称", text: $name, placeholder: "Magpie 网关")
+                                ProviderDetailDivider()
+                                MagpieGatewayFields(key: $apiKey, route: $gateway)
+                            }
                         } else {
-                            siwcHintSection
+                            connectionSection
+                            if protocolOption != .chatGptSiwc {
+                                credentialSection
+                                modelSection
+                            } else {
+                                siwcHintSection
+                            }
                         }
                     }
                     .padding(.bottom, 36)
@@ -457,6 +467,28 @@ struct ProviderAddView: View {
             AmberSectionLabel(text: "快捷模板")
             AmberFormGroup {
                 Button {
+                    gateway.isMagpieGateway.toggle()
+                    apiKey = ""
+                    if gateway.isMagpieGateway {
+                        switchProtocol(to: .openAI)
+                        name = "Magpie 网关"
+                    } else {
+                        name = protocolOption.defaultName
+                    }
+                } label: {
+                    ProviderRowContent(
+                        title: "Magpie 网关", subtitle: "",
+                        value: gateway.isMagpieGateway ? "已选择" : "选择",
+                        valueStyle: .accent, showsChevron: false
+                    )
+                }
+                .buttonStyle(.plain)
+                ProviderDivider()
+                Button {
+                    if gateway.isMagpieGateway {
+                        gateway.isMagpieGateway = false
+                        name = "New Provider"
+                    }
                     applyChatGptSiwcTemplate()
                 } label: {
                     HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: 12) {
@@ -644,6 +676,26 @@ struct ProviderAddView: View {
     private func save() {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = trimmedName.isEmpty ? protocolOption.defaultName : trimmedName
+
+        if gateway.isMagpieGateway {
+            guard let base = gateway.validatedBaseURL else {
+                alert = .credentialSaveFailed("请填写有效的 Magpie 地址，公网地址须使用 HTTPS。")
+                return
+            }
+            let provider = IosSettingsMutations.shared.buildBlankOpenAIProvider(
+                name: trimmedName.isEmpty ? "Magpie 网关" : trimmedName,
+                apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                baseUrl: base.absoluteString
+            )
+            let added = sharedSettings.addProvider(provider)
+            if let error = sharedSettings.credentialPersistenceError {
+                alert = .credentialSaveFailed(error)
+                return
+            }
+            sharedSettings.magpieRoutes.save(gateway, id: added.id.description())
+            replaceProviderAddRoute(with: added.id.description())
+            return
+        }
 
         if protocolOption == .chatGptSiwc {
             let provider = IosSettingsMutations.shared.buildChatGptSiwcProvider(name: finalName)

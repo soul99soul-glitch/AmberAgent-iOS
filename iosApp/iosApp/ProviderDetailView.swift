@@ -25,6 +25,7 @@ struct ProviderDetailView: View {
     @State private var draftEnabled = true
     @State private var draftApiKey = ""
     @State private var draftBaseURL = ""
+    @State private var gateway = MagpieGatewayRouteConfig(isMagpieGateway: false)
     @State private var draftChatPath = "/chat/completions"
     @State private var draftUseResponseAPI = false
     @State private var draftPromptCaching = false
@@ -363,91 +364,20 @@ struct ProviderDetailView: View {
                         text: $draftName,
                         placeholder: "Provider"
                     )
-                    ProviderDetailDivider()
-                    protocolRow
+                    if !gateway.isMagpieGateway {
+                        ProviderDetailDivider()
+                        protocolRow
+                    }
                 }
 
                 AmberSectionLabel(text: "连接")
-                AmberFormGroup {
-                    if let openAI = provider as? ProviderSetting.OpenAI,
-                       tokenPlanMode(for: openAI.brand) != nil {
-                        tokenPlanSection
-                        ProviderDetailDivider()
-                    }
-                    if provider is ProviderSetting.Google {
-                        geminiAuthModeSection
-                        ProviderDetailDivider()
-                    }
-                    if !isGeminiOAuth && !isChatGptSiwcProvider {
-                        ProviderEditableTextFieldRow(
-                            title: "API Key",
-                            text: $draftApiKey,
-                            placeholder: apiKeyPlaceholder,
-                            isSecure: true,
-                            monospace: true
-                        )
-                        ProviderDetailDivider()
-                    }
-                    if let openAI = provider as? ProviderSetting.OpenAI, isCodingPlan(openAI.authMode), openAI.brand != OpenAIBrand.mimo {
-                        ProviderStaticRow(title: "API 地址", subtitle: "", value: draftBaseURL, valueStyle: .mono)
-                    } else if isChatGptSiwcProvider {
-                        ProviderStaticRow(
-                            title: "API 地址",
-                            subtitle: "",
-                            value: IOSChatGptSiwcConstants.apiBaseUrl,
-                            valueStyle: .mono
-                        )
-                    } else if isGeminiOAuth {
-                        ProviderStaticRow(
-                            title: "API 地址",
-                            subtitle: "",
-                            value: IOSGeminiConstants.cloudcodePaBaseUrl,
-                            valueStyle: .mono
-                        )
-                    } else {
-                        ProviderEditableTextFieldRow(
-                            title: "API 地址",
-                            text: $draftBaseURL,
-                            placeholder: protocolOption?.defaultBaseURL ?? "https://api.openai.com/v1",
-                            monospace: true
-                        )
-                    }
-                    if provider is ProviderSetting.OpenAI && !isChatGptSiwcProvider {
-                        ProviderDetailDivider()
-                        ProviderEditableTextFieldRow(
-                            title: "路径",
-                            text: $draftChatPath,
-                            placeholder: "/chat/completions",
-                            monospace: true
-                        )
-                    }
-                }
-                if let openAI = provider as? ProviderSetting.OpenAI, isCodingPlan(openAI.authMode), openAI.brand != OpenAIBrand.mimo {
-                    ProviderDetailFooter("已钉到该品牌官方 Coding Plan 地址。")
-                } else if isChatGptSiwcProvider {
-                    ProviderDetailFooter("已钉到 OpenAI 官方 Responses API（Sign in with ChatGPT）。")
-                } else if isGeminiOAuth {
-                    ProviderDetailFooter("已钉到 Antigravity Gemini 官方地址。")
-                }
-
-                legacyKeyImportSection
-
-                grokSection
-
-                chatGptSiwcSection
-
-                codexSection
-
-                antigravitySection
-
-                if provider is ProviderSetting.Claude {
-                    AmberSectionLabel(text: "选项")
+                if gateway.isMagpieGateway {
                     AmberFormGroup {
-                        ProviderToggleRow(title: "Prompt Caching", isOn: $draftPromptCaching)
+                        MagpieGatewayFields(key: $draftApiKey, route: $gateway)
                     }
+                } else {
+                    standardConnection
                 }
-
-                headerDisguiseSection
 
                 if let notice {
                     ProviderDetailFooter(notice)
@@ -458,6 +388,90 @@ struct ProviderDetailView: View {
             .padding(.bottom, 36)
         }
         .scrollIndicators(.hidden)
+    }
+
+    @ViewBuilder
+    private var standardConnection: some View {
+        AmberFormGroup {
+            if let openAI = provider as? ProviderSetting.OpenAI,
+               tokenPlanMode(for: openAI.brand) != nil {
+                tokenPlanSection
+                ProviderDetailDivider()
+            }
+            if provider is ProviderSetting.Google {
+                geminiAuthModeSection
+                ProviderDetailDivider()
+            }
+            if !isGeminiOAuth && !isChatGptSiwcProvider {
+                ProviderEditableTextFieldRow(
+                    title: "API Key",
+                    text: $draftApiKey,
+                    placeholder: apiKeyPlaceholder,
+                    isSecure: true,
+                    monospace: true
+                )
+                ProviderDetailDivider()
+            }
+            if let openAI = provider as? ProviderSetting.OpenAI, isCodingPlan(openAI.authMode), openAI.brand != OpenAIBrand.mimo {
+                ProviderStaticRow(title: "API 地址", subtitle: "", value: draftBaseURL, valueStyle: .mono)
+            } else if isChatGptSiwcProvider {
+                ProviderStaticRow(
+                    title: "API 地址",
+                    subtitle: "",
+                    value: IOSChatGptSiwcConstants.apiBaseUrl,
+                    valueStyle: .mono
+                )
+            } else if isGeminiOAuth {
+                ProviderStaticRow(
+                    title: "API 地址",
+                    subtitle: "",
+                    value: IOSGeminiConstants.cloudcodePaBaseUrl,
+                    valueStyle: .mono
+                )
+            } else {
+                ProviderEditableTextFieldRow(
+                    title: "API 地址",
+                    text: $draftBaseURL,
+                    placeholder: protocolOption?.defaultBaseURL ?? "https://api.openai.com/v1",
+                    monospace: true
+                )
+            }
+            if provider is ProviderSetting.OpenAI && !isChatGptSiwcProvider {
+                ProviderDetailDivider()
+                ProviderEditableTextFieldRow(
+                    title: "路径",
+                    text: $draftChatPath,
+                    placeholder: "/chat/completions",
+                    monospace: true
+                )
+            }
+        }
+        if let openAI = provider as? ProviderSetting.OpenAI, isCodingPlan(openAI.authMode), openAI.brand != OpenAIBrand.mimo {
+            ProviderDetailFooter("已钉到该品牌官方 Coding Plan 地址。")
+        } else if isChatGptSiwcProvider {
+            ProviderDetailFooter("已钉到 OpenAI 官方 Responses API（Sign in with ChatGPT）。")
+        } else if isGeminiOAuth {
+            ProviderDetailFooter("已钉到 Antigravity Gemini 官方地址。")
+        }
+
+        legacyKeyImportSection
+
+        grokSection
+
+        chatGptSiwcSection
+
+        codexSection
+
+        antigravitySection
+
+        if provider is ProviderSetting.Claude {
+            AmberSectionLabel(text: "选项")
+            AmberFormGroup {
+                ProviderToggleRow(title: "Prompt Caching", isOn: $draftPromptCaching)
+            }
+        }
+
+        headerDisguiseSection
     }
 
     @ViewBuilder
@@ -1065,7 +1079,7 @@ struct ProviderDetailView: View {
                 } label: {
                     ProviderActionRow(
                         systemImage: connectionStatus.isTesting ? "hourglass" : "bolt.horizontal",
-                        title: connectionStatus.isTesting ? "正在测试" : "测试连接",
+                        title: connectionStatus.isTesting ? "正在测试" : (gateway.isMagpieGateway ? "测试并拉取模型" : "测试连接"),
                         tint: AmberTheme.accentAmber
                     )
                 }
@@ -1084,6 +1098,7 @@ struct ProviderDetailView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .frame(maxWidth: gateway.isMagpieGateway && !dynamicTypeSize.isAccessibilitySize ? 128 : .infinity)
                 }
             }
 
@@ -1293,6 +1308,7 @@ struct ProviderDetailView: View {
     private func loadDraft() {
         refreshCachedLegacyApiKey()
         guard let provider else { return }
+        gateway = sharedSettings.magpieRoutes.config(for: provider) ?? .init(isMagpieGateway: false)
         draftName = provider.name
         draftEnabled = provider.enabled
         if let openAI = provider as? ProviderSetting.OpenAI {
@@ -1324,9 +1340,11 @@ struct ProviderDetailView: View {
     private func saveConfig(showSuccess: Bool, forceEnabled: Bool = false) -> Bool {
         guard let provider else { return false }
         let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? provider.name : draftName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseURL = normalizedBaseURL(draftBaseURL)
-        guard isValidHTTPBaseURL(baseURL) else {
-            alert = .invalidBaseURL
+        let baseURL = gateway.isMagpieGateway
+            ? gateway.validatedBaseURL?.absoluteString ?? "" : normalizedBaseURL(draftBaseURL)
+        guard gateway.isMagpieGateway ? !baseURL.isEmpty : isValidHTTPBaseURL(baseURL) else {
+            alert = gateway.isMagpieGateway
+                ? .configurationSaveFailed("请填写有效的 Magpie 地址，公网地址须使用 HTTPS。") : .invalidBaseURL
             return false
         }
         let path = draftChatPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "/chat/completions" : draftChatPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1336,6 +1354,7 @@ struct ProviderDetailView: View {
         if let openAI = provider as? ProviderSetting.OpenAI {
             requestConfigurationChanged = openAI.apiKey != draftApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
                 || openAI.baseUrl != baseURL
+                || (gateway.isMagpieGateway && sharedSettings.magpieRoutes.config(for: openAI) != gateway.normalized)
                 || openAI.chatCompletionsPath != path
                 || openAI.useResponseApi != draftUseResponseAPI
                 || openAI.enabled != enabled
@@ -1370,6 +1389,7 @@ struct ProviderDetailView: View {
             alert = .configurationSaveFailed(message)
             return false
         }
+        if gateway.isMagpieGateway { sharedSettings.magpieRoutes.save(gateway, id: providerId) }
         if forceEnabled { draftEnabled = true }
         if isCurrentProvider {
             sharedSettings.syncLegacySettingsStoreForCurrentChat(settingsStore)
@@ -1514,7 +1534,19 @@ struct ProviderDetailView: View {
             do {
                 let models: [Model]
                 let successMessage: String?
-                if IOSCodexProviderResolver.isChatGptSiwcProvider(provider),
+                if gateway.isMagpieGateway, let openAI = provider as? ProviderSetting.OpenAI {
+                    let config = gateway.normalized
+                    let result = try await MagpieGatewayModels.fetch(id: providerId, key: openAI.apiKey, config: config)
+                    guard !Task.isCancelled, modelFetchRequestID == requestID,
+                          sharedSettings.magpieRoutes.config(for: provider) == config else { return }
+                    guard sharedSettings.syncMagpieModels(providerId: providerId, models: result.models) else {
+                        throw NSError(domain: "Magpie", code: 1, userInfo: [
+                            NSLocalizedDescriptionKey: sharedSettings.credentialPersistenceError ?? "模型未能保存。"
+                        ])
+                    }
+                    models = []
+                    successMessage = "已通过\(result.route)同步 \(result.models.count) 个模型"
+                } else if IOSCodexProviderResolver.isChatGptSiwcProvider(provider),
                    let openAI = provider as? ProviderSetting.OpenAI {
                     let discovered = try await IOSChatGptSiwcOAuthClient(
                         providerId: IOSCodexProviderResolver.providerKey(openAI)
@@ -1794,7 +1826,7 @@ struct ProviderDetailView: View {
             connectionStatus = .failure(connectionCredentialIssue(provider).message)
             return
         }
-        guard isValidHTTPBaseURL(baseURL(of: provider)) else {
+        guard gateway.isMagpieGateway || isValidHTTPBaseURL(baseURL(of: provider)) else {
             connectionStatus = .failure(ChatConfigurationIssue.invalidBaseURL.message)
             return
         }

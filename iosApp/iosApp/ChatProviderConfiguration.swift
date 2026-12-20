@@ -134,6 +134,11 @@ enum ChatProviderConfiguration {
             if model.modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .missingModel }
             return nil
         }
+        if let gateway = MagpieGatewayRoutes.shared.config(for: provider) {
+            guard !gateway.candidates().isEmpty else { return .invalidBaseURL }
+            guard hasUsableCredential(provider) else { return .missingAPIKey }
+            return model.modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .missingModel : nil
+        }
         return issue(
             baseUrl: baseURL(of: provider),
             apiKey: apiKey(of: provider),
@@ -192,6 +197,9 @@ enum ChatProviderConfiguration {
         if let google = provider as? ProviderSetting.Google,
            IOSGeminiProviderResolver.isAntigravityOAuth(google) {
             return IOSGeminiProviderResolver.isSignedIn(provider)
+        }
+        if let gateway = MagpieGatewayRoutes.shared.config(for: provider), !gateway.requiresKey {
+            return !gateway.candidates().isEmpty
         }
         return !apiKey(of: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }

@@ -308,6 +308,7 @@ struct ProviderEditableTextFieldRow: View {
     let placeholder: String
     var isSecure = false
     var monospace = false
+    var labelWidth: CGFloat = 86
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
@@ -319,7 +320,7 @@ struct ProviderEditableTextFieldRow: View {
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    titleLabel.frame(width: 86, alignment: .leading)
+                    titleLabel.frame(width: labelWidth, alignment: .leading)
                     textInput(alignment: .trailing)
                 }
             }
@@ -671,5 +672,24 @@ private struct ProviderModelBadge: View {
                 (isCurrent ? AmberTheme.accentGreen : AmberTheme.muted).opacity(0.10),
                 in: Capsule()
             )
+    }
+}
+
+struct MagpieGatewayFields: View {
+    @Binding var key: String
+    @Binding var route: MagpieGatewayRouteConfig
+
+    var body: some View {
+        ProviderEditableTextFieldRow(title: "Gateway Key", text: $key, placeholder: "填写密钥",
+                                     isSecure: true, monospace: true, labelWidth: 106)
+        ProviderDetailDivider()
+        ProviderEditableTextFieldRow(title: "局域网主地址", text: $route.lanPrimaryURL,
+                                     placeholder: "http://mini.local:3425", monospace: true, labelWidth: 106)
+        ProviderDetailDivider()
+        ProviderEditableTextFieldRow(title: "局域网备地址", text: $route.lanBackupURL,
+                                     placeholder: "可选", monospace: true, labelWidth: 106)
+        ProviderDetailDivider()
+        ProviderEditableTextFieldRow(title: "公网隧道地址", text: $route.publicTunnelURL,
+                                     placeholder: "可选 · https://", monospace: true, labelWidth: 106)
     }
 }

@@ -400,6 +400,16 @@ final class IOSCouncilTextStreamer: IOSCouncilTextStreaming {
             ),
             provider: effectiveProvider
         )
+        return try await IOSMagpieGatewayRouter.routed(effectiveProvider) { routed in
+            try await self.runStream(effectiveProvider: routed, messages: messages,
+                                     effectiveParams: effectiveParams, onUpdate: onUpdate)
+        }
+    }
+
+    private func runStream(
+        effectiveProvider: ProviderSetting, messages: [UIMessage], effectiveParams: TextGenerationParams,
+        onUpdate: @escaping @MainActor (String, CGFloat) -> Void
+    ) async throws -> String {
         let accumulator = MessageStreamAccumulator(initialMessages: messages, model: effectiveParams.model)
         let eventSink = ChatStreamEventSink()
         let eventStream = AsyncStream<ChatStreamEvent>(bufferingPolicy: .unbounded) { continuation in

@@ -217,8 +217,16 @@ final class IOSProviderConfigToolService {
         if let newName, !newName.isEmpty { willChangeBasics = true }
 
         var willChangeEndpoint = false
+        var gateway = sharedSettings.magpieRoutes.config(for: provider)
+        var endpoint = baseUrl
         if let baseUrl, !baseUrl.isEmpty {
-            guard IOSProviderEndpointPolicy.isValidBaseURL(baseUrl) else {
+            if gateway != nil {
+                guard let url = MagpieGatewayRouteConfig.normalize(baseUrl) else {
+                    return fail("provider_config_apply", "Magpie 地址无效，公网地址须使用 HTTPS。")
+                }
+                endpoint = url.absoluteString
+                gateway?.lanPrimaryURL = url.absoluteString
+            } else if !IOSProviderEndpointPolicy.isValidBaseURL(baseUrl) {
                 return fail("provider_config_apply", "base_url 必须是带有主机的合法 https URL；http 仅支持 IP 地址。")
             }
             willChangeEndpoint = true
@@ -272,7 +280,7 @@ final class IOSProviderConfigToolService {
             proposed = IosSettingsMutations.shared.updateProviderEndpoint(
                 settings: proposed,
                 providerId: providerId,
-                baseUrl: (baseUrl?.isEmpty == false) ? baseUrl! : currentBase,
+                baseUrl: (endpoint?.isEmpty == false) ? endpoint! : currentBase,
                 chatCompletionsPath: (path?.isEmpty == false) ? path! : currentPath,
                 useResponseApi: useResponse ?? currentResponse,
                 promptCaching: currentPromptCaching
@@ -292,6 +300,7 @@ final class IOSProviderConfigToolService {
             return fail("provider_config_apply", sharedSettings.credentialPersistenceError ?? "凭据保存失败，配置没有提交。")
         }
 
+        if let gateway { sharedSettings.magpieRoutes.save(gateway, id: providerId) }
         let updated = sharedSettings.snapshot.providers.first {
             ($0.id.description() as String) == providerId
         }
@@ -324,8 +333,11 @@ final class IOSProviderConfigToolService {
             .lowercased()
 
         let models: [Model]
+        let gateway = sharedSettings.magpieRoutes.config(for: provider)
         do {
-            if IOSCodexProviderResolver.isChatGptSiwcProvider(provider),
+            if let gateway, let openAI = provider as? ProviderSetting.OpenAI {
+                models = try await MagpieGatewayModels.fetch(id: providerId, key: openAI.apiKey, config: gateway).models
+            } else if IOSCodexProviderResolver.isChatGptSiwcProvider(provider),
                let openAI = provider as? ProviderSetting.OpenAI {
                 let discovered = try await IOSChatGptSiwcOAuthClient(
                     providerId: IOSCodexProviderResolver.providerKey(openAI)
@@ -388,7 +400,12 @@ final class IOSProviderConfigToolService {
                 return (model.modelId, display.isEmpty ? model.modelId : display)
             }
         let beforeCount = provider.models.filter { $0.type == ModelType.chat }.count
-        if mode == "replace_chat" {
+        if let gateway {
+            guard gateway == sharedSettings.magpieRoutes.config(for: provider),
+                  sharedSettings.syncMagpieModels(providerId: providerId, models: models, replace: mode == "replace_chat") else {
+                return fail("provider_refresh_models", sharedSettings.credentialPersistenceError ?? "模型配置未能保存，请重试。")
+            }
+        } else if mode == "replace_chat" {
             guard sharedSettings.updateProviderChatModels(providerId: providerId, models: chatPairs) != nil else {
                 return fail("provider_refresh_models", sharedSettings.credentialPersistenceError ?? "模型配置未能保存，请重试。")
             }

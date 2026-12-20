@@ -66,10 +66,8 @@ public struct OpenAIKmpProviderAdapter: IOSAgentTextProvider, IOSAgentStreamingP
             return try await grokGenerator(openAI, messages, params)
         }
         if let openAI = resolvedProvider as? ProviderSetting.OpenAI {
-            return try await openAIProvider.generateText(
-                providerSetting: openAI,
-                messages: messages,
-                params: resolvedParams
+            return try await openAIProvider.generateRoutedText(
+                provider: openAI, messages: messages, params: resolvedParams
             )
         }
         if let claude = resolvedProvider as? ProviderSetting.Claude {

@@ -405,6 +405,25 @@ struct IOSAgentProviderStep: Sendable {
         case .streaming:
             break
         }
+        return try await IOSMagpieGatewayRouter.routed(request.providerSetting) { routed in
+            try await streamPreparedStep(
+                request: PreparedStepRequest(providerSetting: routed, params: request.params, mode: .streaming),
+                messages: messages, citationTracker: citationTracker,
+                onAssistantStage: onAssistantStage, onAssistantText: onAssistantText,
+                onAssistantReasoning: onAssistantReasoning, onAssistantMessageSnapshot: onAssistantMessageSnapshot
+            )
+        }
+    }
+
+    private func streamPreparedStep(
+        request: PreparedStepRequest,
+        messages: [UIMessage],
+        citationTracker: IOSMemoryCitationTracker?,
+        onAssistantStage: (@Sendable (AgentActivityStage) -> Void)?,
+        onAssistantText: (@Sendable (String) -> Void)?,
+        onAssistantReasoning: (@Sendable (String) -> Void)?,
+        onAssistantMessageSnapshot: (@Sendable (UIMessage) -> Void)?
+    ) async throws -> MessageChunk {
         let streaming = provider as! IOSAgentStreamingProvider
         let state = Self.makeStepState()
         do {
