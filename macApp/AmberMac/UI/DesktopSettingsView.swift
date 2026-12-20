@@ -87,7 +87,7 @@ struct DesktopSettingsView: View {
     }
     /// Changes whenever a new preset draft becomes fetchable (key typed, or keyless local server).
     private var autoFetchKey: String? {
-        guard editingID == nil, let preset = DesktopProviderPreset.matching(draft), preset.id != "custom" else { return nil }
+        guard !draft.usesMagpie, editingID == nil, let preset = DesktopProviderPreset.matching(draft), preset.id != "custom" else { return nil }
         if !preset.needsKey { return draft.baseURL + ":" }
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         return key.count >= 8 ? draft.baseURL + "|" + key : nil
@@ -98,10 +98,11 @@ struct DesktopSettingsView: View {
     }
     private var canSave: Bool {
         !credentialLoadFailed && !deleting && !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (draft.usesMagpie || !draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
     private var requestIdentity: [String] {
-        [draft.id.uuidString, draft.kind.rawValue, draft.authMode.rawValue, draft.baseURL, apiKey]
+        [draft.id.uuidString, draft.kind.rawValue, draft.authMode.rawValue, draft.baseURL, apiKey,
+         draft.lanPrimaryURL ?? "", draft.lanBackupURL ?? "", draft.publicTunnelURL ?? ""]
     }
 
     var body: some View {
@@ -304,6 +305,10 @@ struct DesktopSettingsView: View {
         }.disabled(deleting)
     }
 
+    private func gatewayAddress(_ path: WritableKeyPath<DesktopProviderConfiguration, String?>) -> Binding<String> {
+        Binding(get: { draft[keyPath: path] ?? "" }, set: { draft[keyPath: path] = $0 })
+    }
+
     private var providerConfiguration: some View {
         let preset = DesktopProviderPreset.matching(draft)
         return Section(editingID == nil ? "添加服务商" : "服务商配置") {
@@ -342,11 +347,11 @@ struct DesktopSettingsView: View {
                 if preset?.needsKey != false || preset?.allowsOptionalKey == true {
                     let isOptionalKey = preset?.allowsOptionalKey == true && preset?.needsKey == false
                     SecureField(
-                        isOptionalKey ? "Gateway Key（可选）" : "API Key",
+                        isOptionalKey ? "Gateway Key" : "API Key",
                         text: $apiKey,
                         prompt: Text(preset?.keyPlaceholder ?? "sk-…")
                     ).accessibilityIdentifier("provider-api-key")
-                    if isOptionalKey {
+                    if isOptionalKey && !draft.usesMagpie {
                         Text(DesktopSettings.isLoopbackEndpoint(draft.baseURL)
                              ? "本机回环地址可直接免 Key 使用；若连接局域网共享 Magpie，请在此填写 Gateway Key。"
                              : "当前为非本机地址，如目标 Magpie 开启了认证请填写 Gateway Key。")
@@ -358,7 +363,12 @@ struct DesktopSettingsView: View {
                     }
                 }
             }
-            if preset == nil || preset?.id == "custom" || advancedConnection {
+            if draft.usesMagpie {
+                TextField("本机 / 局域网主地址", text: gatewayAddress(\.lanPrimaryURL), prompt: Text("http://127.0.0.1:3425/v1"))
+                    .accessibilityIdentifier("provider-base-url")
+                TextField("局域网备地址", text: gatewayAddress(\.lanBackupURL), prompt: Text("可选"))
+                TextField("公网隧道地址", text: gatewayAddress(\.publicTunnelURL), prompt: Text("可选 · HTTPS"))
+            } else if preset == nil || preset?.id == "custom" || advancedConnection {
                 Picker("协议", selection: $draft.kind) {
                     ForEach(DesktopProviderKind.allCases) { Text($0.title).tag($0) }
                 }
@@ -384,8 +394,12 @@ struct DesktopSettingsView: View {
                 }
             }
             HStack {
-                Button("获取模型列表") { fetchModels(testOnly: false) }
-                Button("测试模型生成") { fetchModels(testOnly: true) }.disabled(draft.selectedModel == nil)
+                if draft.usesMagpie {
+                    Button("测试并拉取模型") { fetchModels(testOnly: false) }.disabled(catalogRequest.isLoading)
+                } else {
+                    Button("获取模型列表") { fetchModels(testOnly: false) }
+                    Button("测试模型生成") { fetchModels(testOnly: true) }.disabled(draft.selectedModel == nil)
+                }
                 if catalogRequest.isLoading {
                     ProgressView().controlSize(.small)
                     Button("取消") { catalogRequest.cancel() }.buttonStyle(.borderless)
@@ -604,7 +618,7 @@ struct DesktopSettingsView: View {
     private var models: some View {
         let preset = DesktopProviderPreset.matching(draft)
         return Section("模型") {
-            if draft.models.isEmpty {
+            if draft.models.isEmpty && !draft.usesMagpie {
                 Text(draft.authMode == .chatgptSiwc
                      ? "完成 ChatGPT 登录后将自动拉取可用模型，也可点击上方「获取模型列表」或手动添加。"
                      : (preset?.needsKey == false
@@ -1099,6 +1113,12 @@ struct DesktopSettingsView: View {
         catalogRequest.cancel(); selectedCatalogIDs = []
         editingID = id
         draft = settings.providers.first(where: { $0.id == id }) ?? Self.emptyProvider()
+        if draft.usesMagpie {
+            draft.isMagpieGateway = true
+            if draft.lanPrimaryURL == nil && draft.lanBackupURL == nil && draft.publicTunnelURL == nil {
+                draft.lanPrimaryURL = draft.baseURL
+            }
+        }
         // The first-run template carries one empty model slot; models come from「获取模型列表」, so hide it.
         draft.models.removeAll { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if let selected = draft.selectedModelID, !draft.models.contains(where: { $0.id == selected }) { draft.selectedModelID = nil }
@@ -1132,7 +1152,8 @@ struct DesktopSettingsView: View {
         do {
             let value: DesktopProviderConfiguration
             if testOnly { value = try configuredDraft() } else { value = draft }
-            try DesktopSettings.validateEndpoint(value.baseURL.trimmingCharacters(in: .whitespacesAndNewlines))
+            if value.usesMagpie { _ = try DesktopMagpieRoutes(value, key: apiKey) }
+            else { try DesktopSettings.validateEndpoint(value.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)) }
             if testOnly {
                 guard let model = value.selectedModel else { throw DesktopRuntimeError.message("请先添加并启用一个模型。") }
                 _ = try model.validated(for: value.kind)

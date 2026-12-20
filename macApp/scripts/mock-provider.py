@@ -16,6 +16,23 @@ class ProviderHandler(BaseHTTPRequestHandler):
     def log_message(self, _format, *_args):
         pass
 
+    def send_json(self, status, value):
+        data = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        parts = self.path.split("/")
+        if len(parts) >= 4 and parts[1] == "magpie":
+            if parts[3] == "calls":
+                return self.send_json(200, self.server.magpie_calls.get(parts[2], []))
+            if self.path.endswith("/v1/models"):
+                return self.send_json(200, {"data": [{"id": "group/fixture"}]})
+        self.send_error(404)
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         try:
@@ -23,6 +40,34 @@ class ProviderHandler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             self.send_error(400)
             return
+        if self.path.startswith("/magpie/"):
+            _, _, session, node, *rest = self.path.split("/")
+            self.server.magpie_calls.setdefault(session, []).append(node)
+            if rest != ["v1", "chat", "completions"] or self.headers.get("Authorization") != "Bearer amber-mac-integration-only":
+                return self.send_json(400, {})
+            if node.isdigit():
+                return self.send_json(int(node), {"error": "fixture"})
+            if node == "disconnect":
+                self.close_connection = True
+                return
+            if node in ("headers-only", "partial", "tool"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", "4096")
+                self.end_headers()
+                if node == "partial":
+                    self.wfile.write(b'data: {"id":')
+                elif node == "tool":
+                    self.event({"id": "fixture", "choices": [{"index": 0, "delta": {"role": "assistant",
+                        "tool_calls": [{"index": 0, "id": "t", "type": "function",
+                                        "function": {"name": "test", "arguments": "{}"}}]}}]})
+                self.wfile.flush()
+                time.sleep(0.05)
+                self.close_connection = True
+                return
+            if not body.get("stream"):
+                return self.send_json(200, {"id": node, "model": body["model"], "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]})
         is_claude = self.path.rstrip("/").endswith("/messages")
         is_openai = self.path.rstrip("/").endswith("/chat/completions")
         if not (is_claude or is_openai) or not body.get("stream") or not body.get("messages"):
@@ -208,6 +253,7 @@ def main():
     args = parser.parse_args()
     server = ThreadingHTTPServer(("127.0.0.1", 0), ProviderHandler)
     server.daemon_threads = True
+    server.magpie_calls = {}
     Path(args.ready_file).write_text(str(server.server_port))
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
     try:

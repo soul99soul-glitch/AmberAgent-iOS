@@ -16,14 +16,25 @@ struct DesktopComposer: View {
     @State private var optionsPresented = false
     @State private var confirmingFullAutomation = false
     @State private var pasteKeyMonitor: Any?
+    @State private var callPendingDocument: DesktopImportedDocument?
+    @State private var isPickingCallDocument = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if workspace.voiceCall.keepsCallSurfaceVisible {
                 DesktopVoiceCallTalkBar(
                     session: workspace.voiceCall,
-                    ttsLevelMeter: workspace.speech.levelMeter
+                    ttsLevelMeter: workspace.speech.levelMeter,
+                    pendingDocument: callPendingDocument,
+                    isPickingDocument: isPickingCallDocument,
+                    onPickFile: pickCallReadingFile,
+                    onClearPendingDocument: { callPendingDocument = nil }
                 )
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard let first = urls.first(where: \.isFileURL) else { return false }
+                    loadCallReadingDocument(from: first)
+                    return true
+                }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             } else {
             VStack(alignment: .leading, spacing: 8) {
@@ -69,6 +80,38 @@ struct DesktopComposer: View {
         }
         .sheet(item: $previewedAttachment) { document in
             DesktopAttachmentPreview(document: document)
+        }
+        .onChange(of: workspace.voiceCall.isActive) { _, active in
+            if !active { callPendingDocument = nil }
+        }
+    }
+
+    private func pickCallReadingFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = ["md", "markdown", "txt"].compactMap { UTType(filenameExtension: $0) }
+        panel.prompt = "选择"
+        panel.message = "选择 Markdown（.md）或 TXT 文件在通话中分段朗读"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        loadCallReadingDocument(from: url)
+    }
+
+    private func loadCallReadingDocument(from url: URL) {
+        guard !isPickingCallDocument, let callID = workspace.voiceCall.activeCallID,
+              ["md", "markdown", "txt"].contains(url.pathExtension.lowercased()) else { return }
+        isPickingCallDocument = true
+        Task { @MainActor in
+            defer { isPickingCallDocument = false }
+            do {
+                let doc = try await DesktopDocumentImport.read(url)
+                guard workspace.voiceCall.activeCallID == callID else { return }
+                callPendingDocument = doc
+            } catch {
+                guard workspace.voiceCall.activeCallID == callID else { return }
+                workspace.recordError(error.localizedDescription, owner: workspace.voiceCall.callOwnerID)
+            }
         }
     }
 

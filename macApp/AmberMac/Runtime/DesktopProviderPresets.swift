@@ -46,9 +46,9 @@ struct DesktopProviderPreset: Identifiable, Equatable, Sendable {
               keyURL: URL(string: "https://platform.minimaxi.com/user-center/basic-information/interface-key")),
         .init(id: "mimo", name: "小米 MiMo", group: .domestic, kind: .openAI, baseURL: "https://api.xiaomimimo.com/v1",
               summary: "MiMo 系列；支持 Token Plan", plan: .mimoCodingPlan, planTitle: "Token Plan"),
-        .init(id: "magpie", name: "Magpie（本机网关）", group: .local, kind: .openAI, baseURL: "http://127.0.0.1:3425/v1",
-              summary: "本机 AI 网关，免 Key 自动识别路由组与多模型",
-              keyPlaceholder: "本机可留空；局域网共享填 Gateway Key", needsKey: false, allowsOptionalKey: true),
+        .init(id: "magpie", name: "Magpie 网关", group: .local, kind: .openAI, baseURL: "http://127.0.0.1:3425/v1",
+              summary: "本机、局域网主备与公网隧道",
+              keyPlaceholder: "本机直连可留空", needsKey: false, allowsOptionalKey: true),
         .init(id: "ollama", name: "Ollama", group: .local, kind: .openAI, baseURL: "http://localhost:11434/v1",
               summary: "本机模型，无需 Key", needsKey: false),
         .init(id: "lmstudio", name: "LM Studio", group: .local, kind: .openAI, baseURL: "http://localhost:1234/v1",
@@ -59,6 +59,7 @@ struct DesktopProviderPreset: Identifiable, Equatable, Sendable {
 
     /// The preset this saved provider came from, matched by plan or address.
     static func matching(_ provider: DesktopProviderConfiguration) -> DesktopProviderPreset? {
+        if provider.usesMagpie { return all.first { $0.id == "magpie" } }
         if provider.authMode.isPlan { return all.first { $0.plan == provider.authMode } }
         let base = provider.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         if let exact = all.first(where: { !$0.baseURL.isEmpty && $0.baseURL == base && $0.kind == provider.kind }) {
@@ -84,7 +85,12 @@ struct DesktopProviderPreset: Identifiable, Equatable, Sendable {
 
     func configuration(plan usePlan: Bool) -> DesktopProviderConfiguration {
         let mode = usePlan ? (plan ?? .apiKey) : .apiKey
-        return DesktopProviderConfiguration(name: usePlan && plan != nil ? "\(name) · \(planTitle)" : name, kind: kind,
+        var config = DesktopProviderConfiguration(name: usePlan && plan != nil ? "\(name) · \(planTitle)" : name, kind: kind,
             baseURL: mode.planBaseURL ?? baseURL, models: [], authMode: mode)
+        if id == "magpie" {
+            config.isMagpieGateway = true
+            config.lanPrimaryURL = baseURL
+        }
+        return config
     }
 }

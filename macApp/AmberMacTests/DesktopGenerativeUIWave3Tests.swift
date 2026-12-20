@@ -392,7 +392,7 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
             revision: 1,
             hostContext: hostCtx
         )
-        let config = GenUILiveSandbox.makeWebViewConfiguration()
+        let config = GenUILiveSandbox.makeWebViewConfiguration(runtimes: prepared.declaredRuntimes)
         config.userContentController.addUserScript(WKUserScript(source: """
             (() => {
               const locked = (owner, key) => {
@@ -537,6 +537,42 @@ final class DesktopGenerativeUIWave3Tests: XCTestCase {
             forName: GenUIMCPAppsBridgeScript.handlerName,
             contentWorld: .defaultClient
         )
+    }
+
+    func testOfflineVChartAndTurnImageInBothDisplayModes() async throws {
+        let html = """
+        <div class="a-inline-only">概览</div>
+        <div class="a-fullscreen-only">完整数据</div>
+        <img src="mediaRef:image1">
+        """
+        let inline = GenUILiveMacHostView(
+            configuration: GenUILiveWebHostConfiguration(
+                surfaceID: "offline-kit", revision: 1, sessionID: UUID().uuidString,
+                html: html, runtimes: ["vchart"], fallback: "概览", theme: .current(isDark: true),
+                isVisible: true, isProtected: false, maxInlineHeight: 520, reloadNonce: 0,
+                images: [.init(url: DesktopGenerativeUIRedTeamTests.png)]
+            ),
+            pool: DesktopWidgetWebPool(), onMeasuredHeight: { _, _, _ in }, onRequestDisplayMode: { $0 },
+            onMessageConfirmation: { _ in false }, onTerminalCrash: { XCTFail($0) }
+        )
+        defer { inline.close() }
+        let web = try XCTUnwrap(inline.subviews.compactMap { $0 as? WKWebView }.first)
+        try await waitUntil("bundled VChart and current-turn image") {
+            (try? await web.evaluateJavaScript("""
+                typeof window.VChart?.default === 'function' && document.images[0]?.naturalWidth === 1 &&
+                getComputedStyle(document.querySelector('.a-fullscreen-only')).display === 'none' &&
+                getComputedStyle(document.querySelector('.a-inline-only')).display !== 'none'
+            """)) as? Bool == true
+        }
+        let expanded = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 560))
+        inline.setFullscreenContainer(expanded)
+        try await waitUntil("kit fullscreen styles") {
+            (try? await web.evaluateJavaScript("""
+                getComputedStyle(document.querySelector('.a-fullscreen-only')).display !== 'none' &&
+                getComputedStyle(document.querySelector('.a-inline-only')).display === 'none'
+            """)) as? Bool == true
+        }
+        inline.setFullscreenContainer(nil)
     }
 
     func testLiveHostExportsBeforeDismantleAndRestoresOnlyWithinTheSameConversation() async throws {

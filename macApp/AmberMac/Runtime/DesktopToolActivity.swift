@@ -111,12 +111,30 @@ struct DesktopToolActivity: Equatable {
             action = ("正在启用技能", "已启用技能"); detail = string("name")
         case "skill_disable":
             action = ("正在停用技能", "已停用技能"); detail = string("name")
-        case "plugin_list":
+        case "plugin_list", "plugins_list":
             action = ("正在查看已安装插件", "已查看已安装插件")
             englishAction = ("Listing installed plugins", "Listed installed plugins")
-        case "plugin_install":
-            action = ("正在安装插件", "已安装插件"); detail = string("path").map(Self.fileName)
+        case "plugin_sdk":
+            action = ("正在读取插件 SDK 文档", "已读取插件 SDK 文档")
+            englishAction = ("Reading plugin SDK", "Read plugin SDK")
+        case "plugin_validate":
+            action = ("正在校验候选插件", "已校验候选插件"); detail = (string("workspace_directory") ?? string("path")).map(Self.fileName)
+            englishAction = ("Validating plugin", "Validated plugin")
+        case "plugin_test":
+            action = ("正在试运行候选插件", "已试运行候选插件"); detail = string("tool")
+            englishAction = ("Testing plugin", "Tested plugin")
+        case "plugin_install", "plugin_import":
+            action = ("正在安装插件", "已安装插件"); detail = (string("workspace_directory") ?? string("path")).map(Self.fileName)
             englishAction = ("Installing plugin", "Installed plugin")
+        case "plugin_enable":
+            action = ("正在启用插件", "已启用插件"); detail = string("id")
+            englishAction = ("Enabling plugin", "Enabled plugin")
+        case "plugin_disable":
+            action = ("正在停用插件", "已停用插件"); detail = string("id")
+            englishAction = ("Disabling plugin", "Disabled plugin")
+        case "plugin_delete":
+            action = ("正在删除插件", "已删除插件"); detail = string("id")
+            englishAction = ("Deleting plugin", "Deleted plugin")
         case "mcp_list":
             action = ("正在查看 MCP 服务", "已查看 MCP 服务")
         case "mcp_describe_tool":
@@ -910,7 +928,7 @@ enum DesktopToolHumanDetailFormatter {
         "relay_send_to_device", "relay_list_inbox", "relay_receive_item",
         "terminal_exec", "workspace_file_write", "workspace_file_read", "workspace_file_list",
         "workspace_artifact_delete", "mcp_call_tool", "mcp_describe_tool", "mcp_list",
-        "plugin_install", "plugin_list", "subagent_dispatch", "interrupt_agent",
+        "plugin_install", "plugin_import", "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test", "plugin_enable", "plugin_disable", "plugin_delete", "subagent_dispatch", "interrupt_agent",
         "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
         "memory_tool", "ask_user", "mac_run_task", "mac_open_url", "android_virtual_screen_run"
     ]

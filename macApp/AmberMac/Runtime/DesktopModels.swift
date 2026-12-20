@@ -48,6 +48,16 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
     var authMode: DesktopProviderAuthMode
     /// Claude only: send `cache_control` so a stable prefix can be reused. Off by default (cache writes are billed).
     var promptCaching = false
+    var isMagpieGateway: Bool?
+    var lanPrimaryURL: String?
+    var lanBackupURL: String?
+    var publicTunnelURL: String?
+
+    var usesMagpie: Bool {
+        guard kind == .openAI, authMode == .apiKey else { return false }
+        // Recognize the former preset without opting arbitrary custom providers on port 3425 in.
+        return isMagpieGateway ?? (name == "Magpie（本机网关）" || baseURL == "http://127.0.0.1:3425/v1")
+    }
 
     var selectedModel: DesktopModelConfiguration? {
         models.first { $0.id == selectedModelID && $0.enabled } ?? models.first { $0.enabled }
@@ -87,6 +97,7 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
 
     private enum CodingKeys: String, CodingKey {
         case id, name, kind, baseURL, modelID, models, selectedModelID, authMode, promptCaching
+        case isMagpieGateway, lanPrimaryURL, lanBackupURL, publicTunnelURL
     }
 
     init(from decoder: any Decoder) throws {
@@ -103,6 +114,10 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
         selectedModelID = try values.decodeIfPresent(UUID.self, forKey: .selectedModelID) ?? models.first(where: \.enabled)?.id
         authMode = try values.decodeIfPresent(DesktopProviderAuthMode.self, forKey: .authMode) ?? .apiKey
         promptCaching = try values.decodeIfPresent(Bool.self, forKey: .promptCaching) ?? false
+        isMagpieGateway = try values.decodeIfPresent(Bool.self, forKey: .isMagpieGateway)
+        lanPrimaryURL = try values.decodeIfPresent(String.self, forKey: .lanPrimaryURL)
+        lanBackupURL = try values.decodeIfPresent(String.self, forKey: .lanBackupURL)
+        publicTunnelURL = try values.decodeIfPresent(String.self, forKey: .publicTunnelURL)
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -112,6 +127,10 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
         try values.encode(models, forKey: .models); try values.encodeIfPresent(selectedModelID, forKey: .selectedModelID)
         try values.encode(authMode, forKey: .authMode)
         if promptCaching { try values.encode(true, forKey: .promptCaching) }
+        try values.encodeIfPresent(isMagpieGateway, forKey: .isMagpieGateway)
+        try values.encodeIfPresent(lanPrimaryURL, forKey: .lanPrimaryURL)
+        try values.encodeIfPresent(lanBackupURL, forKey: .lanBackupURL)
+        try values.encodeIfPresent(publicTunnelURL, forKey: .publicTunnelURL)
         try values.encode(modelID, forKey: .modelID)
     }
 }
@@ -1034,7 +1053,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         return fallback
     }
 
-    private static func parseCanonicalParts(from jsonString: String, fallbackTools: [DesktopToolCall]) -> [DesktopMessageContentPart]? {
+    static func parseCanonicalParts(from jsonString: String, fallbackTools: [DesktopToolCall]) -> [DesktopMessageContentPart]? {
         guard let data = jsonString.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawParts = root["parts"] as? [[String: Any]] else {

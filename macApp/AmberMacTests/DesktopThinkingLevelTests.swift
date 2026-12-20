@@ -168,7 +168,10 @@ final class DesktopThinkingLevelTests: XCTestCase {
         let sentConfig = try XCTUnwrap(provider.configurations.last)
         let sentMessages = try XCTUnwrap(provider.requests.last)
         XCTAssertEqual(sentConfig.selectedModel?.reasoning, .max)
-        XCTAssertEqual(sentMessages.first(where: { $0.role == .system })?.text, DesktopDeepSeekBoost.prompt)
+        let system = try XCTUnwrap(sentMessages.first(where: { $0.role == .system })?.text)
+        XCTAssertTrue(system.hasPrefix(DesktopSoulPromptV2Catalog.hostCoreDiscipline.trimmingCharacters(in: .newlines)))
+        XCTAssertEqual(system.components(separatedBy: "\n\n").last, DesktopDeepSeekBoost.prompt)
+        XCTAssertEqual(system.components(separatedBy: DesktopDeepSeekBoost.prompt).count, 2)
 
         // Turning off /boost only removes the system prompt suffix; the model's thinking level stays .max.
         workspace.toggleBoost()

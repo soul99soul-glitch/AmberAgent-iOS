@@ -20,6 +20,7 @@ final class DesktopPluginRuntimeHost {
     private nonisolated(unsafe) var workspaceWatcherSources: [String: DispatchSourceFileSystemObject] = [:]
     /// Effect of the tool currently executing in this runtime (nil outside tool execution).
     private(set) var currentToolEffect: DesktopToolEffect?
+    private(set) var currentInvocation: DesktopPluginInvocation?
     /// Workspace the bridge resolves relative paths against.
     private(set) var currentWorkspaceDirectory: URL?
 
@@ -84,6 +85,7 @@ final class DesktopPluginRuntimeHost {
         }
         lifecycleID = UUID()
         evaluatingTool = false
+        currentInvocation = nil
         currentToolEffect = nil
         context = nil
         isLoaded = false
@@ -105,19 +107,41 @@ final class DesktopPluginRuntimeHost {
         directoryWatcherSource?.cancel()
         let fd = open(folderURL.path, O_EVTONLY)
         guard fd >= 0 else { return }
+        var lastSignature = Self.pluginSourceSignature(in: folderURL)
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .rename, .delete, .extend, .attrib],
             queue: .main
         )
-        source.setEventHandler {
+        source.setEventHandler { [weak self] in
             Task { @MainActor in
+                guard let self, !self.evaluatingTool else { return }
+                let currentSignature = Self.pluginSourceSignature(in: folderURL)
+                guard currentSignature != lastSignature else { return }
+                lastSignature = currentSignature
                 onModified()
             }
         }
         source.setCancelHandler { close(fd) }
         source.resume()
         directoryWatcherSource = source
+    }
+
+    private static func pluginSourceSignature(in folderURL: URL) -> [String] {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: folderURL,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return urls.compactMap { url in
+            let name = url.lastPathComponent
+            if name == "storage.json" || name.hasPrefix(".") { return nil }
+            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let mtime = vals?.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0
+            let size = vals?.fileSize ?? 0
+            return "\(name):\(size):\(mtime)"
+        }.sorted()
     }
 
     func emitEvent(name: String, payload: [String: Any]) {
@@ -140,7 +164,8 @@ final class DesktopPluginRuntimeHost {
         plugin: DesktopInstalledPlugin,
         tool: DesktopPluginToolManifest,
         arguments: [String: Any],
-        workspaceDirectory: URL
+        workspaceDirectory: URL,
+        invocation: DesktopPluginInvocation = .init()
     ) async throws -> String {
         if !isLoaded || context == nil {
             try start(plugin: plugin, workspaceDirectory: workspaceDirectory)
@@ -154,19 +179,20 @@ final class DesktopPluginRuntimeHost {
                 throw DesktopRuntimeError.message("插件 \(plugin.manifest.name) 运行时已重载。")
             }
             let job = PluginToolJob(context: PluginJSContext(ctx), tool: tool, arguments: arguments)
-            return try await runTool(job, owner: owner, workspaceDirectory: workspaceDirectory)
+            return try await runTool(job, owner: owner, workspaceDirectory: workspaceDirectory, invocation: invocation)
         }
         invocationTail = Task { _ = await call.result }
         return try await withTaskCancellationHandler { try await call.value } onCancel: { call.cancel() }
     }
 
-    private func runTool(_ job: PluginToolJob, owner: UUID, workspaceDirectory: URL) async throws -> String {
+    private func runTool(_ job: PluginToolJob, owner: UUID, workspaceDirectory: URL, invocation: DesktopPluginInvocation) async throws -> String {
         let previousWorkspace = currentWorkspaceDirectory
         evaluatingTool = true
         defer {
             if lifecycleID == owner {
                 currentWorkspaceDirectory = previousWorkspace
                 currentToolEffect = nil
+                currentInvocation = nil
                 evaluatingTool = false
             }
         }
@@ -177,6 +203,7 @@ final class DesktopPluginRuntimeHost {
                 guard let self, self.lifecycleID == owner else { return false }
                 self.currentWorkspaceDirectory = workspaceDirectory
                 self.currentToolEffect = job.tool.effect
+                self.currentInvocation = invocation
                 return true
             }
             if current == true {
@@ -270,17 +297,23 @@ final class DesktopPluginRuntimeHost {
         let dispatchSyncBlock: @convention(block) (String, String, String) -> String = { [weak store, weak self] namespace, method, argsJSON in
             do {
                 if namespace == "http", !Thread.isMainThread {
-                    let (request, host, transport) = try Self.bridgeOnMain { [weak self, weak store] in
+                    let (request, host, allowedDomains, timeoutSec, transport) = try Self.bridgeOnMain { [weak self, weak store] in
                         guard let self, let store, self.lifecycleID == owner,
                               let current = store.plugins.first(where: { $0.id == pluginID && $0.enabled }) else {
                             throw DesktopRuntimeError.message("插件宿主已释放或停用。")
                         }
                         let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [Any]) ?? []
-                        let (request, host) = try store.prepareHTTPSyncBridgeCall(plugin: current, method: method,
+                        let (request, host, allowedDomains, timeoutSec) = try store.prepareHTTPSyncBridgeCall(plugin: current, method: method,
                             args: args, activeToolEffect: self.currentToolEffect)
-                        return (request, host, store.httpTransport)
+                        return (request, host, allowedDomains, timeoutSec, store.httpTransport)
                     }
-                    return try DesktopPluginStore.performSynchronousHTTPRequest(request: request, host: host, transport: transport)
+                    return try DesktopPluginStore.performSynchronousHTTPRequest(
+                        request: request,
+                        host: host,
+                        transport: transport,
+                        allowedDomains: allowedDomains,
+                        timeoutSeconds: timeoutSec
+                    )
                 }
                 return try Self.bridgeOnMain { [weak self, weak store] in
                     guard let self, let store, self.lifecycleID == owner else {
@@ -301,6 +334,7 @@ final class DesktopPluginRuntimeHost {
 
         let bootstrap = DesktopPluginWebViewBridgeScript.backgroundContextBootstrapJS(isV3: plugin.manifest.isV3)
         ctx.evaluateScript(bootstrap)
+        ctx.evaluateScript(DesktopPluginStore.sandboxRestrictions)
     }
 
     func registerDynamicTool(_ tool: DesktopPluginDynamicTool) {
@@ -450,10 +484,7 @@ extension DesktopPluginStore {
         let data = try Data(contentsOf: manifestURL)
         let manifest = try JSONDecoder().decode(DesktopPluginManifest.self, from: data)
         try manifest.validated()
-        let scriptURL = folder.appendingPathComponent(manifest.main)
-        let script = FileManager.default.fileExists(atPath: scriptURL.path)
-            ? try String(contentsOf: scriptURL, encoding: .utf8)
-            : ""
+        let script = try Self.pluginScript(in: folder, manifest: manifest)
         let updatedPlugin = DesktopInstalledPlugin(
             manifest: manifest,
             scriptSource: script,

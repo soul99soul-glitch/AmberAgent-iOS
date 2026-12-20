@@ -460,6 +460,7 @@ final class DesktopWorkspace {
         var roundtripId: String? = nil
         var roundtripSourceDeviceName: String? = nil
         var toolHeadline: String? = nil
+        var genUIPolicy: DesktopGenUIRunPolicy = .disabled
         var generativeUiRequirement: DesktopGenerativeUiRequirement = .none
         var generativeUiRepairAttempted: Bool = false
         var generativeUiRepairNoticeID: UUID? = nil
@@ -1458,12 +1459,13 @@ final class DesktopWorkspace {
     }
 
     func validatedRequest(_ config: DesktopProviderConfiguration) throws -> (DesktopProviderConfiguration, String) {
-        try DesktopSettings.validateEndpoint(config.baseURL)
+        if !config.usesMagpie { try DesktopSettings.validateEndpoint(config.baseURL) }
         guard !config.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopRuntimeError.message("请先在服务商设置中填写 Model ID。")
         }
         let key = try settings.apiKey(for: config.id)
-        if config.authMode == .apiKey, key.isEmpty, !config.baseURL.hasPrefix("http://") {
+        if config.usesMagpie { _ = try DesktopMagpieRoutes(config, key: key) }
+        else if config.authMode == .apiKey, key.isEmpty, !config.baseURL.hasPrefix("http://") {
             throw DesktopRuntimeError.message("请先在服务商设置中填写 API Key。本机模型可留空。")
         }
         var resolved = config

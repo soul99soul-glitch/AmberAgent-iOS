@@ -241,7 +241,7 @@ struct DesktopBackupRestoreResult: Sendable {
     }
 
     func snapshot(current: [DesktopConversation], windowStartSeqs: [UUID: Int64] = [:]) async throws -> DesktopBackupPayload {
-        let templates = settings.providers.filter { $0.authMode == .apiKey && $0.models.allSatisfy { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
+        let templates = settings.providers.filter { !$0.usesMagpie && $0.authMode == .apiKey && $0.models.allSatisfy { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
         let templateIDs = Set(templates.map(\.id))
         var value = DesktopBackupPayload(providers: settings.providers.filter { !templateIDs.contains($0.id) },
             unconfiguredProviders: templates, memories: knowledge.memories)
@@ -284,7 +284,8 @@ struct DesktopBackupRestoreResult: Sendable {
         try Task.checkCancellation()
         try DesktopBackup.validate(payload)
         for provider in payload.providers {
-            try DesktopSettings.validateEndpoint(provider.baseURL)
+            if provider.usesMagpie { _ = try DesktopMagpieRoutes.normalized(provider) }
+            else { try DesktopSettings.validateEndpoint(provider.baseURL) }
             for model in provider.models { _ = try model.validated(for: provider.kind) }
         }
         var prepared: [(DesktopBackupPayload.Conversation, DesktopConversation)] = []

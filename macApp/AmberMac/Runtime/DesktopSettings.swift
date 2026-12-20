@@ -424,6 +424,7 @@ final class DesktopSettings {
     func saveProvider(_ config: DesktopProviderConfiguration, apiKey: String,
                       editing original: DesktopProviderConfiguration? = nil) throws {
         var value = try validatedProvider(config)
+        if value.usesMagpie { _ = try DesktopMagpieRoutes(value, key: apiKey) }
         // A settings window can outlive several model switches in the composer.
         if let original, original.id == value.id, original.selectedModelID == value.selectedModelID,
            let current = providers.first(where: { $0.id == value.id })?.selectedModelID,
@@ -479,7 +480,8 @@ final class DesktopSettings {
         value.baseURL = value.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while value.baseURL.hasSuffix("/") { value.baseURL.removeLast() }
         guard !value.name.isEmpty else { throw DesktopRuntimeError.message("请填写服务商名称。") }
-        guard !value.models.isEmpty || !(value.authMode == .apiKey || value.authMode.isPlan) else { throw DesktopRuntimeError.message("请至少添加一个模型。") }
+        if value.usesMagpie { value = try DesktopMagpieRoutes.normalized(value) }
+        guard !value.models.isEmpty || value.usesMagpie || !(value.authMode == .apiKey || value.authMode.isPlan) else { throw DesktopRuntimeError.message("请至少添加一个模型。") }
         value.models = try value.models.map { try $0.validated(for: value.kind) }
         guard Set(value.models.map(\.id)).count == value.models.count else {
             throw DesktopRuntimeError.message("模型标识重复，请重新添加该模型。")
@@ -503,7 +505,7 @@ final class DesktopSettings {
         if value.authMode == .antigravityOAuth, value.kind != .gemini {
             throw DesktopRuntimeError.message("Antigravity 登录须使用 Gemini 协议。")
         }
-        try Self.validateEndpoint(value.baseURL)
+        if !value.usesMagpie { try Self.validateEndpoint(value.baseURL) }
         return value
     }
 
@@ -524,13 +526,13 @@ final class DesktopSettings {
         }
     }
 
-    static func isLoopbackEndpoint(_ value: String) -> Bool {
+    nonisolated static func isLoopbackEndpoint(_ value: String) -> Bool {
         guard let url = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
               let host = url.host, !host.isEmpty else { return false }
         return isLoopback(host.lowercased())
     }
 
-    private static func isLoopback(_ host: String) -> Bool {
+    nonisolated private static func isLoopback(_ host: String) -> Bool {
         let lower = host.lowercased()
         return lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]" || lower == "::1"
     }

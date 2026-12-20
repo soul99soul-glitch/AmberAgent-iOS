@@ -1,0 +1,1292 @@
+// macOS implementation based on the GenUI v2 host at 7559ce1d.
+import SwiftUI
+
+// MARK: - Liquid Glass Helper (26+ Switchers & Primary Submit Capsule Only)
+
+private struct GenUIGlassCapsuleModifier: ViewModifier {
+    let prominent: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        #if os(iOS) || os(macOS)
+        if #available(iOS 26.0, macOS 26.0, *), !reduceTransparency {
+            content
+                .glassEffect(
+                    prominent ? .regular.tint(AmberTheme.accent).interactive() : .regular.interactive(),
+                    in: .capsule
+                )
+        } else {
+            content
+                .background(
+                    prominent ? AmberTheme.accent : AmberTheme.surface2,
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(prominent ? AmberTheme.accent : AmberTheme.borderSoft, lineWidth: 1)
+                )
+        }
+        #else
+        content
+            .background(prominent ? AmberTheme.accent : AmberTheme.surface2, in: Capsule())
+        #endif
+    }
+}
+
+private struct GenUIGlassGroup<Content: View>: View {
+    let spacing: CGFloat
+    let content: Content
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    init(spacing: CGFloat = 10, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    var body: some View {
+        if #available(iOS 26.0, macOS 26.0, *), !reduceTransparency {
+            GlassEffectContainer(spacing: spacing) {
+                content
+            }
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Main Native v2 Surface View (23 Primitives)
+
+@MainActor
+struct GenUINativeSurfaceView: View {
+    let surface: GenUINativeSurface
+    var isPreview: Bool = false
+    var isSourceMessageComplete: Bool = true
+    var sourceMessageID: String? = nil
+
+    @Environment(\.genUINativeHost) private var host
+    @Environment(\.genUINativeConversationID) private var conversationID
+    @Environment(\.genUINativeBranchNodeID) private var branchNodeID
+    @Environment(\.genUINativeBusy) private var isBusy
+    @Environment(\.genUINativeActionsEnabled) private var actionsEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
+    @Environment(\.genUIInvalidateRow) private var invalidateRow
+    @Environment(\.genUITurnImages) private var turnImages
+
+    @State private var localData: [String: GenUIJSONValue] = [:]
+    @State private var localTabs: [String: String] = [:]
+    @State private var evaluation: GenUINativeEvaluation = GenUINativeEvaluation()
+    @State private var errorMessage: String? = nil
+    @State private var statusMessage: String? = nil
+    @State private var availableWidth: CGFloat = 480
+    @State private var didSeedInitialState = false
+
+    private var source: GenUINativeSource? {
+        guard let conversationID, !conversationID.isEmpty else { return nil }
+        let msgID = sourceMessageID ?? surface.sourceMessageId
+        guard !msgID.isEmpty else { return nil }
+        return GenUINativeSource(
+            conversationID: conversationID,
+            branchNodeID: branchNodeID ?? "main",
+            messageID: msgID,
+            surfaceID: surface.surfaceId,
+            revision: surface.revision
+        )
+    }
+
+    private var isSubmitted: Bool {
+        guard let host, let source else { return false }
+        return host.isSubmitted(source: source)
+    }
+
+    private var isPending: Bool {
+        guard let host, let source else { return false }
+        return host.isPending(source: source)
+    }
+
+    private var isInteractive: Bool {
+        (isPreview || isSourceMessageComplete) && actionsEnabled && !isSubmitted && !isPending
+    }
+
+    private var placeholderMinHeight: CGFloat? {
+        guard isPreview else { return nil }
+        if let host, let hint = host.measuredHeightHint(surfaceID: surface.surfaceId, revision: surface.revision, width: availableWidth) {
+            return hint
+        }
+        if let initial = surface.initialHeight, initial >= 80 {
+            return CGFloat(initial)
+        }
+        if let ratio = surface.aspectRatio, ratio > 0 {
+            return min(max(availableWidth / CGFloat(ratio), 120), 480)
+        }
+        return nil
+    }
+
+    var body: some View {
+        if surface.isLiveMode {
+            GenUILiveSurfaceView(
+                surface: surface,
+                isPreview: isPreview,
+                isSourceMessageComplete: isSourceMessageComplete,
+                sourceMessageID: sourceMessageID
+            )
+            .id(source)
+        } else {
+            nativeCardBody
+        }
+    }
+
+    private var nativeCardBody: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if surface.nodes[surface.root] != nil {
+                renderNode(id: surface.root, depth: 0)
+            } else {
+                Text(surface.fallback)
+                    .font(.subheadline)
+                    .foregroundStyle(AmberTheme.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let statusMessage, !statusMessage.isEmpty {
+                Text(statusMessage)
+                    .font(.footnote)
+                    .foregroundStyle(AmberTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(AmberTheme.accentRed)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("genui-v2-error")
+            }
+        }
+        .frame(maxWidth: maxReadingWidth, minHeight: placeholderMinHeight, alignment: .topLeading)
+        .onGeometryChange(for: CGSize.self, of: \.size) { newSize in
+            if newSize.width > 80 {
+                availableWidth = newSize.width
+                if !isPreview, let host {
+                    host.recordMeasuredHeight(
+                        surfaceID: surface.surfaceId,
+                        revision: surface.revision,
+                        width: newSize.width,
+                        height: newSize.height
+                    )
+                }
+            }
+        }
+        .onAppear {
+            seedStateIfNeeded()
+        }
+        .onChange(of: surface) { _, _ in
+            reconcileWithUpdatedSurface()
+        }
+        .onChange(of: source) { _, _ in
+            invalidateRow()
+            statusMessage = nil
+            errorMessage = nil
+            reconcileWithUpdatedSurface()
+        }
+        .onChange(of: isSubmitted) { _, submitted in
+            if submitted {
+                invalidateRow()
+                statusMessage = "已提交选择，后续回复基于此次确认继续。"
+                errorMessage = nil
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("genui-v2-surface-\(surface.surfaceId)")
+    }
+
+    private var maxReadingWidth: CGFloat {
+        return 680
+    }
+
+    // MARK: - Local State & Incremental Formula Sync
+
+    private func seedStateIfNeeded() {
+        guard !didSeedInitialState else { return }
+        didSeedInitialState = true
+        reconcileWithUpdatedSurface()
+    }
+
+    private func reconcileWithUpdatedSurface() {
+        invalidateRow()
+        if let host, let source {
+            // Host merges surface.data with draft.editedValues so late model defaults never clobber user edits (§2.2).
+            localData = host.effectiveData(for: source, surface: surface)
+            let draft = host.stateStore.genUiDraft(for: source)
+            localTabs = draft.tabSelections
+        } else {
+            var merged = surface.data
+            for (k, v) in localData {
+                merged[k] = v
+            }
+            localData = merged
+        }
+        evaluation = GenUINativeBridgeClient.evaluateFormulas(
+            data: localData,
+            computed: surface.computed
+        )
+    }
+
+    private func mutateLocalField(key: String, value: GenUIJSONValue) {
+        guard localData[key] != value else { return }
+        if surface.nodes.values.contains(where: { $0["visibleWhen"] != nil }) { invalidateRow() }
+        localData[key] = value
+        if let host, let source {
+            host.updateField(source: source, key: key, value: value)
+        }
+        // Incremental dependency-only recomputation; zero provider requests (§2.2).
+        if !surface.computed.isEmpty {
+            let nextEval = GenUINativeBridgeClient.evaluateFormulas(
+                data: localData,
+                computed: surface.computed,
+                previous: evaluation,
+                changedDataKeys: [key]
+            )
+            if nextEval.hasError != evaluation.hasError {
+                invalidateRow()
+            }
+            evaluation = nextEval
+        }
+        if errorMessage != nil {
+            invalidateRow()
+            errorMessage = nil
+        }
+    }
+
+    private func mutateLocalTab(nodeID: String, tabID: String) {
+        guard localTabs[nodeID] != tabID else { return }
+        // Iron Law (§3.1): mark historical row dirty BEFORE changing height-affecting tab state.
+        invalidateRow()
+        localTabs[nodeID] = tabID
+        if let host, let source {
+            host.updateTab(source: source, nodeID: nodeID, tabID: tabID)
+        }
+    }
+
+    private func resolveBoundValue(_ bindPath: String?) -> (value: GenUIJSONValue?, error: String?) {
+        guard let bindPath else { return (nil, nil) }
+        if bindPath.hasPrefix("/data/") {
+            let key = String(bindPath.dropFirst("/data/".count))
+            return (localData[key] ?? surface.data[key], nil)
+        }
+        if bindPath.hasPrefix("/computed/") {
+            let key = String(bindPath.dropFirst("/computed/".count))
+            if let err = evaluation.errors[key] {
+                return (nil, err)
+            }
+            return (evaluation.values[key], nil)
+        }
+        return (nil, nil)
+    }
+
+    // MARK: - 23-Primitive Node Dispatcher
+
+    private func renderNode(id: String, depth: Int) -> AnyView {
+        guard depth <= 8, let node = surface.nodes[id], let type = node["type"]?.stringValue else {
+            return AnyView(EmptyView())
+        }
+        guard GenUIFormula.condition(node["visibleWhen"], data: localData, values: evaluation.values) != false
+        else { return AnyView(EmptyView()) }
+        let disabled = GenUIFormula.condition(node["disabledWhen"], data: localData, values: evaluation.values) == true
+        let body = primitive(type, id: id, node: node, depth: depth)
+        return AnyView(body.modifier(GenUIStyle(node: node)).disabled(disabled))
+    }
+
+    private func primitive(_ type: String, id: String, node: GenUIObject, depth: Int) -> AnyView {
+        switch type {
+        case "Card":
+            return AnyView(cardView(id: id, node: node, depth: depth))
+        case "Stack":
+            return AnyView(stackView(node: node, depth: depth))
+        case "Grid":
+            return AnyView(gridView(node: node, depth: depth))
+        case "Text":
+            return AnyView(textView(node: node))
+        case "Metric":
+            return AnyView(metricView(node: node))
+        case "ChartBasic":
+            return AnyView(chartBasicView(node: node))
+        case "CompareTable":
+            return AnyView(compareTableView(node: node))
+        case "Timeline":
+            return AnyView(timelineView(node: node))
+        case "Picker":
+            return AnyView(pickerView(id: id, node: node))
+        case "Checklist":
+            return AnyView(checklistView(id: id, node: node))
+        case "Toggle":
+            return AnyView(toggleView(id: id, node: node))
+        case "Slider":
+            return AnyView(sliderView(id: id, node: node))
+        case "Input":
+            return AnyView(inputView(id: id, node: node))
+        case "Date":
+            return AnyView(dateView(id: id, node: node))
+        case "Tabs":
+            return AnyView(tabsView(id: id, node: node, depth: depth))
+        case "Callout","Accordion","FilterChips","Stepper","Progress","BadgeRow","MediaImage":
+            return AnyView(extraNode(type, id: id, node: node, depth: depth))
+        case "ActionBar":
+            return AnyView(actionBarView(id: id, node: node))
+        default:
+            return AnyView(EmptyView())
+        }
+    }
+
+    @ViewBuilder
+    private func extraNode(_ type: String, id: String, node: GenUIObject, depth: Int) -> some View {
+        let path = node["bind"]?.stringValue
+        let key = String((path ?? "").dropFirst(6))
+        let value = resolveBoundValue(path).value
+        let title = node["title"]?.stringValue
+        let kids = node["children"]?.stringArrayValue ?? []
+        switch type {
+        case "Accordion":
+            let expanded = localTabs[id].map { $0 == "open" } ?? node["defaultExpanded"]?.boolValue ?? false
+            VStack(alignment: .leading, spacing: 10) {
+                Button { mutateLocalTab(nodeID: id, tabID: expanded ? "closed" : "open") } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(title ?? "详情").font(node.emphasisFont ?? .headline)
+                            if let subtitle = node["subtitle"]?.stringValue { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
+                        }
+                        Spacer()
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if expanded {
+                    ForEach(kids, id: \.self) { renderNode(id: $0, depth: depth + 1) }
+                }
+            }
+        case "Callout":
+            let variant = node["variant"]?.stringValue
+            VStack(alignment: .leading, spacing: 6) {
+                if let title { Text(title).font(node.emphasisFont ?? .headline) }
+                if let text = node["text"]?.stringValue ?? value?.displayText { Text(text) }
+                ForEach(kids, id: \.self) { renderNode(id: $0, depth: depth + 1) }
+            }
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(node.ink.opacity(variant == "inline" || variant == "outline" ? 0 : 0.07), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(variant == "outline" ? node.ink.opacity(0.3) : .clear))
+            .overlay(alignment: .leading) { Capsule().fill(node.ink).frame(width: 3).padding(.vertical, 6) }
+        case "BadgeRow": GenUIChips(node: node, value: value, change: nil)
+        case "Progress": GenUIProgress(node: node, value: value)
+        case "FilterChips":
+            GenUIChips(node: node, value: value) { mutateLocalField(key: key, value: $0) }.disabled(!isInteractive)
+        case "Stepper":
+            let n = value?.doubleValue ?? 0
+            let step = node["step"]?.doubleValue ?? 1
+            let lower = node["min"]?.doubleValue ?? 0
+            let upper = node["max"]?.doubleValue ?? 100
+            HStack {
+                Text(node["label"]?.stringValue ?? key)
+                Spacer()
+                Button { mutateLocalField(key: key, value: .double(max(lower,n-step))) } label: { Image(systemName: "minus") }
+                    .disabled(n <= lower).accessibilityLabel("减少")
+                Text((value?.displayText ?? "—") + (node["unit"]?.stringValue ?? "")).monospacedDigit().padding(.horizontal, 4)
+                Button { mutateLocalField(key: key, value: .double(min(upper,n+step))) } label: { Image(systemName: "plus") }
+                    .disabled(n >= upper).accessibilityLabel("增加")
+            }.disabled(!isInteractive)
+        case "MediaImage":
+            GenUIMediaImage(node: node, reference: node["mediaRef"]?.stringValue ?? value?.stringValue, images: turnImages)
+        default: EmptyView()
+        }
+    }
+
+    // 1. Card
+    @ViewBuilder
+    private func cardView(id: String, node: [String: GenUIJSONValue], depth: Int) -> some View {
+        let title = node["title"]?.stringValue
+        let subtitle = node["subtitle"]?.stringValue
+        let children = node["children"]?.stringArrayValue ?? []
+        VStack(alignment: .leading, spacing: 12) {
+            if let title, !title.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(title)
+                        .font(node.emphasisFont ?? .headline.weight(.semibold))
+                        .foregroundStyle(node.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if isPreview {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("生成中")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(AmberTheme.muted)
+                        }
+                    } else if isSubmitted {
+                        Label("已确认", systemImage: "checkmark.seal.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AmberTheme.accentGreen)
+                    }
+                }
+            }
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.footnote)
+                    .foregroundStyle(AmberTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(children, id: \.self) { childID in
+                renderNode(id: childID, depth: depth + 1)
+            }
+        }
+        .padding(node["variant"] == .string("inline") ? 0 : 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground(node), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(cardStroke(node), lineWidth: 1)
+        )
+    }
+
+    private func cardBackground(_ node: GenUIObject) -> Color {
+        switch node["variant"]?.stringValue {
+        case "inline", "outline": .clear
+        case "tinted": node.ink.opacity(0.07)
+        default: AmberTheme.surface
+        }
+    }
+
+    private func cardStroke(_ node: GenUIObject) -> Color {
+        if node["variant"] == .string("inline") { return .clear }
+        if node["variant"] == .string("outline") { return node.ink.opacity(0.42) }
+        return isSubmitted ? AmberTheme.accent.opacity(0.45) : AmberTheme.borderSoft
+    }
+
+    // 2. Stack
+    @ViewBuilder
+    private func stackView(node: [String: GenUIJSONValue], depth: Int) -> some View {
+        let axis = node["axis"]?.stringValue ?? "vertical"
+        let spacing = CGFloat(node["spacing"]?.doubleValue ?? 12).genUiClamped(to: 4...24)
+        let children = node["children"]?.stringArrayValue ?? []
+        if axis == "horizontal" && availableWidth >= 320 {
+            HStack(alignment: .top, spacing: spacing) {
+                ForEach(children, id: \.self) { childID in
+                    renderNode(id: childID, depth: depth + 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: spacing) {
+                ForEach(children, id: \.self) { childID in
+                    renderNode(id: childID, depth: depth + 1)
+                }
+            }
+        }
+    }
+
+    // 3. Grid (1-3 columns, collapses to 1 on narrow widths)
+    @ViewBuilder
+    private func gridView(node: [String: GenUIJSONValue], depth: Int) -> some View {
+        let requestedCols = min(max(node["columns"]?.intValue ?? 2, 1), 3)
+        let effectiveCols = availableWidth < 340 ? 1 : requestedCols
+        let children = node["children"]?.stringArrayValue ?? []
+        let columns = Array(repeating: GridItem(.flexible(minimum: 80), spacing: 12, alignment: .top), count: effectiveCols)
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
+            ForEach(children, id: \.self) { childID in
+                renderNode(id: childID, depth: depth + 1)
+            }
+        }
+    }
+
+    // 4. Text
+    @ViewBuilder
+    private func textView(node: [String: GenUIJSONValue]) -> some View {
+        let content: String = {
+            if let text = node["text"]?.stringValue, !text.isEmpty { return text }
+            if let bind = node["bind"]?.stringValue {
+                let resolved = resolveBoundValue(bind)
+                if let err = resolved.error { return err }
+                return resolved.value?.displayText ?? ""
+            }
+            return node["label"]?.stringValue ?? ""
+        }()
+        let style = node["style"]?.stringValue ?? "body"
+        if !content.isEmpty {
+            Text(content)
+                .font(node.emphasisFont ?? textFont(for: style))
+                .foregroundStyle(style == "muted" || style == "caption" ? AmberTheme.muted : node.ink)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func textFont(for style: String) -> Font {
+        switch style {
+        case "title": return .headline.weight(.semibold)
+        case "subtitle": return .subheadline.weight(.medium)
+        case "caption", "muted": return .footnote
+        case "badge": return .caption.weight(.semibold)
+        default: return .subheadline
+        }
+    }
+
+    // 5. Metric (monospaced digits, shows "暂无法计算" on formula error)
+    @ViewBuilder
+    private func metricView(node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? ""
+        let bind = node["bind"]?.stringValue
+        let format = node["format"]?.stringValue
+        let unit = node["unit"]?.stringValue
+        let resolved = resolveBoundValue(bind)
+
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            if !label.isEmpty {
+                Text(label)
+                    .font(.subheadline)
+                    .foregroundStyle(AmberTheme.muted)
+            }
+            Spacer(minLength: 8)
+            if let err = resolved.error {
+                Text(err)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AmberTheme.accentRed)
+                    .accessibilityIdentifier("genui-metric-error")
+            } else if let value = resolved.value {
+                Text(GenUINativeSurface.formatMetric(value: value, format: format, unit: unit))
+                    .font((node.emphasisFont ?? .title3.weight(.semibold)).monospacedDigit())
+                    .foregroundStyle(node.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            } else {
+                Text("—")
+                    .font(.title3.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(AmberTheme.muted)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(label)
+        .accessibilityValue(resolved.error ?? resolved.value.map { GenUINativeSurface.formatMetric(value: $0, format: format, unit: unit) } ?? "无数据")
+    }
+
+    // 6. ChartBasic (Swift Charts line/bar + accessible VoiceOver summary)
+    @ViewBuilder
+    private func chartBasicView(node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? ""
+        let kind = node["kind"]?.stringValue ?? "bar"
+        let resolved = resolveBoundValue(node["bind"]?.stringValue)
+        let points: [(label: String, value: Double)] = (resolved.value?.arrayValue ?? []).enumerated().compactMap { idx, item in
+            guard let obj = item.objectValue,
+                  let y = (obj["y"]?.doubleValue ?? obj["value"]?.doubleValue),
+                  y.isFinite else { return nil }
+            let x = obj["x"]?.stringValue ?? obj["label"]?.stringValue ?? "\(idx + 1)"
+            return (x, y)
+        }
+        let summaryText = points.map { "\($0.label) \(GenUIJSONValue.double($0.value).displayText)" }.joined(separator: "，")
+
+        VStack(alignment: .leading, spacing: 8) {
+            if !label.isEmpty {
+                Text(label)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(AmberTheme.foreground2)
+            }
+            if points.isEmpty {
+                Text("暂无图表数据")
+                    .font(.footnote)
+                    .foregroundStyle(AmberTheme.muted)
+            } else {
+                GenUIChart(points: points, kind: kind, color: node["tone"] == nil ? AmberTheme.accent : node.ink,
+                           unit: node["unit"]?.stringValue ?? "",
+                           showValues: node["showValues"]?.boolValue ?? (kind == "bar" || kind == "donut"))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(label.isEmpty ? "图表" : label)
+                .accessibilityValue(summaryText)
+            }
+        }
+        .padding(12)
+        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // 7. CompareTable (switches to vertical stacked rows on narrow widths)
+    @ViewBuilder
+    private func compareTableView(node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? ""
+        let resolved = resolveBoundValue(node["bind"]?.stringValue)
+        let tableObj = resolved.value?.objectValue
+        let columns = tableObj?["columns"]?.stringArrayValue ?? []
+        let rows = tableObj?["rows"]?.arrayValue?.compactMap(\.objectValue) ?? []
+
+        VStack(alignment: .leading, spacing: 8) {
+            if !label.isEmpty {
+                Text(label)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(AmberTheme.foreground2)
+            }
+            if columns.isEmpty || rows.isEmpty {
+                Text("暂无对比数据")
+                    .font(.footnote)
+                    .foregroundStyle(AmberTheme.muted)
+            } else if availableWidth < 380 || columns.count > 4 {
+                // Narrow screen: vertical stacked cards (§3.1)
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(columns, id: \.self) { col in
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text(col)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(AmberTheme.muted)
+                                    Spacer(minLength: 4)
+                                    Text(row[col]?.displayText ?? "—")
+                                        .font(.footnote.monospacedDigit())
+                                        .foregroundStyle(AmberTheme.foreground)
+                                        .multilineTextAlignment(.trailing)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 8) {
+                        ForEach(columns, id: \.self) { col in
+                            Text(col)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AmberTheme.muted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(AmberTheme.surface2)
+                    ForEach(Array(rows.enumerated()), id: \.offset) { idx, row in
+                        Divider()
+                        HStack(alignment: .top, spacing: 8) {
+                            ForEach(columns, id: \.self) { col in
+                                Text(row[col]?.displayText ?? "—")
+                                    .font(.footnote.monospacedDigit())
+                                    .foregroundStyle(AmberTheme.foreground)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(idx.isMultiple(of: 2) ? Color.clear : AmberTheme.surface2.opacity(0.45))
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(AmberTheme.borderSoft, lineWidth: 1))
+            }
+        }
+    }
+
+    // 8. Timeline
+    @ViewBuilder
+    private func timelineView(node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? ""
+        let resolved = resolveBoundValue(node["bind"]?.stringValue)
+        let items = resolved.value?.arrayValue?.compactMap(\.objectValue) ?? []
+
+        VStack(alignment: .leading, spacing: 8) {
+            if !label.isEmpty {
+                Text(label)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(AmberTheme.foreground2)
+            }
+            if items.isEmpty {
+                Text("暂无时间轴日程")
+                    .font(.footnote)
+                    .foregroundStyle(AmberTheme.muted)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                        let title = item["title"]?.stringValue ?? "未命名事项"
+                        let start = item["start_at"]?.stringValue ?? ""
+                        let end = item["end_at"]?.stringValue ?? ""
+                        let allDay = item["all_day"]?.boolValue ?? false
+                        let sourceLabel = item["source"]?.stringValue
+                        HStack(alignment: .top, spacing: 10) {
+                            Circle()
+                                .fill(AmberTheme.accent)
+                                .frame(width: 7, height: 7)
+                                .padding(.top, 6)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(AmberTheme.foreground)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 6) {
+                                    Text(allDay ? "全天 · \(start.prefix(10))" : formatTimelineRange(start: start, end: end))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(AmberTheme.muted)
+                                    if let sourceLabel, !sourceLabel.isEmpty {
+                                        Text("· \(sourceLabel)")
+                                            .font(.caption)
+                                            .foregroundStyle(AmberTheme.muted2)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(10)
+                        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+            }
+        }
+    }
+
+    private func formatTimelineRange(start: String, end: String) -> String {
+        if end.isEmpty || end == start { return start }
+        if start.prefix(10) == end.prefix(10), start.count >= 16, end.count >= 16 {
+            let datePart = String(start.prefix(10))
+            let startTime = String(start.dropFirst(11).prefix(5))
+            let endTime = String(end.dropFirst(11).prefix(5))
+            let tzSuffix = start.count > 19 ? String(start.dropFirst(19)) : ""
+            return "\(datePart) \(startTime)–\(endTime)\(tzSuffix)"
+        }
+        return "\(start) → \(end)"
+    }
+
+    // 9. Picker (uses Liquid Glass switcher on 26+ for compact <= 4 options)
+    @ViewBuilder
+    private func pickerView(id: String, node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? ""
+        let bindKey = node["bind"]?.stringValue?.replacingOccurrences(of: "/data/", with: "") ?? ""
+        let options = node["options"]?.arrayValue?.compactMap(\.objectValue) ?? []
+        let selected = localData[bindKey]?.stringValue ?? surface.data[bindKey]?.stringValue
+
+        VStack(alignment: .leading, spacing: 8) {
+            if !label.isEmpty {
+                Text(label)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AmberTheme.foreground)
+            }
+            if options.count <= 4 && options.allSatisfy({ ($0["detail"]?.stringValue ?? "").isEmpty }) {
+                GenUIGlassGroup(spacing: 6) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(options.enumerated()), id: \.offset) { _, opt in
+                            let optID = opt["id"]?.stringValue ?? ""
+                            let optLabel = opt["label"]?.stringValue ?? optID
+                            let isSelected = selected == optID
+                            Button {
+                                guard isInteractive else { return }
+                                mutateLocalField(key: bindKey, value: .string(optID))
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isSelected {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption2.weight(.bold))
+                                    }
+                                    Text(optLabel)
+                                        .font(.footnote.weight(isSelected ? .semibold : .medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(isSelected ? Color.white : AmberTheme.foreground)
+                                .padding(.horizontal, 12)
+                                .frame(maxWidth: .infinity, minHeight: minTouchTarget)
+                                .modifier(GenUIGlassCapsuleModifier(prominent: isSelected))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!isInteractive)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
+                }
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(Array(options.enumerated()), id: \.offset) { _, opt in
+                        let optID = opt["id"]?.stringValue ?? ""
+                        let optLabel = opt["label"]?.stringValue ?? optID
+                        let optDetail = opt["detail"]?.stringValue
+                        let isSelected = selected == optID
+                        Button {
+                            guard isInteractive else { return }
+                            mutateLocalField(key: bindKey, value: .string(optID))
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isSelected ? AmberTheme.accent : AmberTheme.muted)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(optLabel)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(AmberTheme.foreground)
+                                    if let optDetail, !optDetail.isEmpty {
+                                        Text(optDetail)
+                                            .font(.caption)
+                                            .foregroundStyle(AmberTheme.muted)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, minHeight: minTouchTarget, alignment: .leading)
+                            .background(
+                                isSelected ? AmberTheme.accentTint : AmberTheme.surface2,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(isSelected ? AmberTheme.accent : AmberTheme.borderSoft, lineWidth: isSelected ? 1.5 : 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!isInteractive)
+                        .accessibilityValue(isSelected ? "已选择" : "未选择")
+                    }
+                }
+            }
+        }
+    }
+
+    // 10. Checklist
+    @ViewBuilder
+    private func checklistView(id: String, node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? ""
+        let bindKey = node["bind"]?.stringValue?.replacingOccurrences(of: "/data/", with: "") ?? ""
+        let options = node["options"]?.arrayValue?.compactMap(\.objectValue) ?? []
+        let currentSet = Set(localData[bindKey]?.stringArrayValue ?? surface.data[bindKey]?.stringArrayValue ?? [])
+
+        VStack(alignment: .leading, spacing: 8) {
+            if !label.isEmpty {
+                Text(label)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AmberTheme.foreground)
+            }
+            VStack(spacing: 6) {
+                ForEach(Array(options.enumerated()), id: \.offset) { _, opt in
+                    let optID = opt["id"]?.stringValue ?? ""
+                    let optLabel = opt["label"]?.stringValue ?? optID
+                    let optDetail = opt["detail"]?.stringValue
+                    let optURL = opt["url"]?.stringValue.flatMap(URL.init(string:))
+                    let checked = currentSet.contains(optID)
+                    HStack(spacing: 10) {
+                        Button {
+                            guard isInteractive else { return }
+                            var next = currentSet
+                            if checked { next.remove(optID) } else { next.insert(optID) }
+                            let ordered = options.compactMap { $0["id"]?.stringValue }.filter { next.contains($0) }
+                            mutateLocalField(key: bindKey, value: .array(ordered.map { .string($0) }))
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                    .foregroundStyle(checked ? AmberTheme.accent : AmberTheme.muted)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(optLabel)
+                                        .font(.subheadline)
+                                        .foregroundStyle(AmberTheme.foreground)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if let optDetail, !optDetail.isEmpty {
+                                        Text(optDetail)
+                                            .font(.caption)
+                                            .foregroundStyle(AmberTheme.muted)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .frame(minHeight: minTouchTarget, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!isInteractive)
+                        .accessibilityLabel(optLabel)
+                        .accessibilityValue(checked ? "已勾选" : "未勾选")
+
+                        if let optURL, ["http", "https"].contains(optURL.scheme?.lowercased() ?? "") {
+                            Button {
+                                openURL(optURL)
+                            } label: {
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.footnote)
+                                    .foregroundStyle(AmberTheme.accent)
+                                    .frame(width: 32, height: 32)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("打开来源 \(optLabel)")
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        checked ? AmberTheme.accentTint.opacity(0.7) : AmberTheme.surface2,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                }
+            }
+        }
+    }
+
+    // 11. Toggle
+    @ViewBuilder
+    private func toggleView(id: String, node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? id
+        let bindKey = node["bind"]?.stringValue?.replacingOccurrences(of: "/data/", with: "") ?? ""
+        let binding = Binding<Bool>(
+            get: { localData[bindKey]?.boolValue ?? surface.data[bindKey]?.boolValue ?? false },
+            set: { newValue in
+                guard isInteractive else { return }
+                mutateLocalField(key: bindKey, value: .bool(newValue))
+            }
+        )
+        Toggle(isOn: binding) {
+            Text(label)
+                .font(.subheadline)
+                .foregroundStyle(AmberTheme.foreground)
+        }
+        .tint(AmberTheme.accent)
+        .disabled(!isInteractive)
+        .frame(minHeight: minTouchTarget)
+        .padding(.horizontal, 12)
+        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // 12. Slider (local-only, monospaced value readout, zero provider requests)
+    @ViewBuilder
+    private func sliderView(id: String, node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? id
+        let bindKey = node["bind"]?.stringValue?.replacingOccurrences(of: "/data/", with: "") ?? ""
+        let minVal = node["min"]?.doubleValue ?? 0
+        let maxVal = max(node["max"]?.doubleValue ?? 100, minVal + 1)
+        let stepVal = node["step"]?.doubleValue
+        let format = node["format"]?.stringValue
+        let unit = node["unit"]?.stringValue
+        let current = localData[bindKey]?.doubleValue ?? surface.data[bindKey]?.doubleValue ?? minVal
+
+        let binding = Binding<Double>(
+            get: { min(max(current, minVal), maxVal) },
+            set: { newValue in
+                guard isInteractive else { return }
+                let snapped: Double = {
+                    if let stepVal, stepVal > 0 {
+                        return (minVal + ((newValue - minVal) / stepVal).rounded() * stepVal).genUiClamped(to: minVal...maxVal)
+                    }
+                    return newValue
+                }()
+                guard snapped.isFinite else { return }
+                let jsonVal = Int(exactly: snapped).map(GenUIJSONValue.int) ?? .double(snapped)
+                mutateLocalField(key: bindKey, value: jsonVal)
+            }
+        )
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(label)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AmberTheme.foreground)
+                Spacer()
+                Text(GenUINativeSurface.formatMetric(
+                    value: .double(current),
+                    format: format,
+                    unit: unit
+                ))
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(AmberTheme.accent)
+            }
+            if let stepVal, stepVal > 0 {
+                Slider(value: binding, in: minVal...maxVal, step: stepVal)
+                    .tint(AmberTheme.accent)
+                    .disabled(!isInteractive)
+                    .accessibilityLabel(label)
+            } else {
+                Slider(value: binding, in: minVal...maxVal)
+                    .tint(AmberTheme.accent)
+                    .disabled(!isInteractive)
+                    .accessibilityLabel(label)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityIdentifier("genui-slider-\(id)")
+    }
+
+    // 13. Input (preserves focus & IME composition state via isolated subview)
+    @ViewBuilder
+    private func inputView(id: String, node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? id
+        let placeholder = node["placeholder"]?.stringValue ?? "请输入…"
+        let maxLength = min(max(node["maxLength"]?.intValue ?? 500, 1), 2_000)
+        let bindKey = node["bind"]?.stringValue?.replacingOccurrences(of: "/data/", with: "") ?? ""
+        let initial = localData[bindKey]?.stringValue ?? surface.data[bindKey]?.stringValue ?? ""
+
+        GenUINativeInputControl(
+            label: label,
+            placeholder: placeholder,
+            maxLength: maxLength,
+            externalText: initial,
+            isEnabled: isInteractive,
+            minHeight: minTouchTarget,
+            onCommitText: { updated in
+                mutateLocalField(key: bindKey, value: .string(updated))
+            }
+        )
+        .id("genui-input-\(surface.surfaceId)-\(id)")
+    }
+
+    // 14. Date (ISO YYYY-MM-DD)
+    @ViewBuilder
+    private func dateView(id: String, node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? id
+        let bindKey = node["bind"]?.stringValue?.replacingOccurrences(of: "/data/", with: "") ?? ""
+        let rawISO = localData[bindKey]?.stringValue ?? surface.data[bindKey]?.stringValue ?? ""
+
+        let binding = Binding<Date>(
+            get: { Self.isoDateFormatter.date(from: String(rawISO.prefix(10))) ?? Date() },
+            set: { newDate in
+                guard isInteractive else { return }
+                mutateLocalField(key: bindKey, value: .string(Self.isoDateFormatter.string(from: newDate)))
+            }
+        )
+
+        HStack {
+            Text(label)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(AmberTheme.foreground)
+            Spacer()
+            DatePicker("", selection: binding, displayedComponents: .date)
+                .labelsHidden()
+                .disabled(!isInteractive)
+        }
+        .frame(minHeight: minTouchTarget)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityLabel(label)
+    }
+
+    // 15. Tabs (Liquid Glass switcher on 26+, marks row dirty BEFORE changing tab!)
+    @ViewBuilder
+    private func tabsView(id: String, node: [String: GenUIJSONValue], depth: Int) -> some View {
+        let tabs = node["tabs"]?.arrayValue?.compactMap(\.objectValue) ?? []
+        let defaultTabID = tabs.first?["id"]?.stringValue
+        let activeTabID = localTabs[id] ?? defaultTabID
+
+        VStack(alignment: .leading, spacing: 10) {
+            GenUIGlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(Array(tabs.enumerated()), id: \.offset) { _, tab in
+                        let tabID = tab["id"]?.stringValue ?? ""
+                        let tabLabel = tab["label"]?.stringValue ?? tabID
+                        let selected = tabID == activeTabID
+                        Button {
+                            mutateLocalTab(nodeID: id, tabID: tabID)
+                        } label: {
+                            Text(tabLabel)
+                                .font(.footnote.weight(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Color.white : AmberTheme.foreground)
+                                .padding(.horizontal, 12)
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .modifier(GenUIGlassCapsuleModifier(prominent: selected))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityIdentifier("genui-tab-\(id)-\(tabID)")
+                    }
+                }
+            }
+            if let activeTab = tabs.first(where: { $0["id"]?.stringValue == activeTabID }),
+               let childID = activeTab["child"]?.stringValue {
+                renderNode(id: childID, depth: depth + 1)
+            }
+        }
+    }
+
+    // 16. ActionBar (submit / ask / reset with explicit fields whitelist; Liquid Glass primary capsule on 26+)
+    @ViewBuilder
+    private func actionBarView(id: String, node: [String: GenUIJSONValue]) -> some View {
+        let label = node["label"]?.stringValue ?? "确认"
+        let action = node["action"]?.stringValue ?? "submit"
+        let fields = node["fields"]?.stringArrayValue ?? []
+        let disabledByFormula = evaluation.hasError && (action == "submit" || action == "ask")
+        let canExecute = isInteractive && isSourceMessageComplete && !isPreview && !isBusy && !disabledByFormula && (host != nil)
+
+        GenUIGlassGroup(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    triggerAction(action: action, label: label, fields: fields)
+                } label: {
+                    HStack(spacing: 6) {
+                        if isPending {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: actionSymbol(action))
+                                .font(.footnote.weight(.semibold))
+                        }
+                        Text(isSubmitted && action == "submit" ? "已确认" : label)
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(canExecute ? Color.white : AmberTheme.muted)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: minTouchTarget)
+                    .modifier(GenUIGlassCapsuleModifier(prominent: canExecute))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canExecute)
+                .accessibilityIdentifier("genui-action-\(id)")
+
+                if isInteractive, action != "reset", hasLocalChanges {
+                    Button {
+                        invalidateRow()
+                        if let host, let source {
+                            host.resetDraft(source: source)
+                        }
+                        localTabs.removeAll()
+                        localData = surface.data
+                        evaluation = GenUINativeBridgeClient.evaluateFormulas(data: localData, computed: surface.computed)
+                        errorMessage = nil
+                    } label: {
+                        Text("重置")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(AmberTheme.muted)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: minTouchTarget)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("genui-reset-\(id)")
+                }
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.top, 2)
+        .overlay(alignment: .bottomLeading) {
+            if disabledByFormula {
+                EmptyView()
+            }
+        }
+    }
+
+    private var hasLocalChanges: Bool {
+        localData != surface.data
+    }
+
+    private var minTouchTarget: CGFloat {
+        return 32
+    }
+
+    private func actionSymbol(_ action: String) -> String {
+        switch action {
+        case "ask": return "bubble.left.and.text.bubble.right"
+        case "reset": return "arrow.counterclockwise"
+        default: return "checkmark"
+        }
+    }
+
+    private func triggerAction(action: String, label: String, fields: [String]) {
+        guard let host, let source else {
+            invalidateRow()
+            errorMessage = "当前卡片未绑定会话，暂不可提交。"
+            return
+        }
+        if isBusy {
+            invalidateRow()
+            errorMessage = "当前回复正在生成，完成后可提交（已保留你的草稿）。"
+            return
+        }
+        Task { @MainActor in
+            invalidateRow()
+            errorMessage = nil
+            let result = await host.submit(
+                source: source,
+                surface: surface,
+                action: action,
+                actionLabel: label,
+                fields: fields
+            )
+            invalidateRow()
+            switch result {
+            case .started:
+                statusMessage = "已提交选择，正在继续处理…"
+            case .saved:
+                if action == "reset" {
+                    reconcileWithUpdatedSurface()
+                }
+                statusMessage = action == "reset" ? nil : "选择已保存。"
+            case .failure(let reason):
+                errorMessage = reason
+            }
+        }
+    }
+
+    private static let isoDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone.current
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+}
+
+// MARK: - Focus & IME-Safe Text Input Subview
+
+private struct GenUINativeInputControl: View {
+    let label: String
+    let placeholder: String
+    let maxLength: Int
+    let externalText: String
+    let isEnabled: Bool
+    let minHeight: CGFloat
+    let onCommitText: (String) -> Void
+
+    @State private var text: String
+    @FocusState private var isFocused: Bool
+
+    init(
+        label: String,
+        placeholder: String,
+        maxLength: Int,
+        externalText: String,
+        isEnabled: Bool,
+        minHeight: CGFloat,
+        onCommitText: @escaping (String) -> Void
+    ) {
+        self.label = label
+        self.placeholder = placeholder
+        self.maxLength = maxLength
+        self.externalText = externalText
+        self.isEnabled = isEnabled
+        self.minHeight = minHeight
+        self.onCommitText = onCommitText
+        _text = State(initialValue: externalText)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(AmberTheme.foreground)
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .focused($isFocused)
+                .disabled(!isEnabled)
+                .padding(.horizontal, 12)
+                .frame(minHeight: minHeight)
+                .background(AmberTheme.surface2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(isFocused ? AmberTheme.accent : AmberTheme.borderSoft, lineWidth: isFocused ? 1.5 : 1)
+                )
+                .onChange(of: text) { _, newValue in
+                    let clamped = newValue.count > maxLength ? String(newValue.prefix(maxLength)) : newValue
+                    if clamped != newValue {
+                        text = clamped
+                    }
+                    onCommitText(clamped)
+                }
+                .onChange(of: externalText) { _, newExternal in
+                    // Never clobber active IME composition while user is focused
+                    if !isFocused && text != newExternal {
+                        text = newExternal
+                    }
+                }
+        }
+    }
+}
+
+private extension Comparable {
+    func genUiClamped(to range: ClosedRange<Self>) -> Self {
+        min(max(self, range.lowerBound), range.upperBound)
+    }
+}

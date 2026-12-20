@@ -17,6 +17,13 @@ struct DesktopInstalledPlugin: Identifiable, Equatable, Sendable {
     func qualifiedToolName(_ toolName: String) -> String {
         "plugin__\(manifest.id)__\(toolName)"
     }
+
+    var packageHash: String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let manifestData = (try? encoder.encode(manifest)) ?? Data()
+        return DesktopObservabilityStore.packageHash(manifestJSON: manifestData, scriptSource: scriptSource)
+    }
 }
 
 struct DesktopPluginEventItem: Codable, Equatable, Identifiable, Sendable {
@@ -153,8 +160,49 @@ struct DesktopPluginBotActivityItem: Codable, Equatable, Identifiable, Sendable 
 
 // MARK: - Controlled HTTP Transport for Plugins
 
+struct DesktopPluginHTTPResponse: Sendable {
+    let data: Data
+    let status: Int
+    let headers: [String: String]
+}
+
 protocol DesktopPluginHTTPTransport: Sendable {
     func send(request: URLRequest) async throws -> (Data, Int)
+    func sendWithHeaders(request: URLRequest, allowedDomains: [String]) async throws -> DesktopPluginHTTPResponse
+}
+
+extension DesktopPluginHTTPTransport {
+    func sendWithHeaders(request: URLRequest, allowedDomains: [String]) async throws -> DesktopPluginHTTPResponse {
+        let (data, status) = try await send(request: request)
+        return DesktopPluginHTTPResponse(data: data, status: status, headers: [:])
+    }
+}
+
+final class PluginRedirectPolicyDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    let allowedDomains: [String]
+    init(allowedDomains: [String]) {
+        self.allowedDomains = allowedDomains.map { $0.lowercased() }
+    }
+
+    func permits(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        return allowedDomains.contains { !$0.isEmpty && (host == $0 || host.hasSuffix("." + $0)) }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url, permits(url) else {
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
 }
 
 struct URLSessionPluginHTTPTransport: DesktopPluginHTTPTransport {
@@ -162,6 +210,30 @@ struct URLSessionPluginHTTPTransport: DesktopPluginHTTPTransport {
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 200
         return (data, status)
+    }
+
+    func sendWithHeaders(request: URLRequest, allowedDomains: [String]) async throws -> DesktopPluginHTTPResponse {
+        let delegate = PluginRedirectPolicyDelegate(allowedDomains: allowedDomains)
+        guard let url = request.url, delegate.permits(url) else {
+            throw DesktopRuntimeError.message("请求目标不在 HTTPS 域名白名单内。")
+        }
+        let (bytes, response) = try await URLSession.shared.bytes(for: request, delegate: delegate)
+        guard let http = response as? HTTPURLResponse, let final = http.url, delegate.permits(final) else {
+            throw DesktopRuntimeError.message("重定向目标不在 HTTPS 域名白名单内。")
+        }
+        let status = http.statusCode
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < DesktopPluginStore.maxHTTPResponseBytes else {
+                throw DesktopRuntimeError.message("外部响应超过 512 KiB 上限。")
+            }
+            data.append(byte)
+        }
+        var headers: [String: String] = [:]
+        for (key, value) in http.allHeaderFields {
+            headers[String(describing: key).lowercased()] = String(describing: value)
+        }
+        return DesktopPluginHTTPResponse(data: data, status: status, headers: headers)
     }
 }
 
@@ -172,6 +244,8 @@ final class DesktopPluginStore {
     static let disabledCoreKey = "desktop.plugins.disabledCore.v1"
     static let disabledPluginsKey = "desktop.plugins.disabledExtensions.v1"
     static let settingsPrefix = "desktop.plugins.settings.v1."
+    nonisolated static let maxKVStorageBytes = 1_048_576
+    nonisolated static let maxHTTPResponseBytes = 512 * 1024
 
     var disabledCorePlugins: Set<DesktopCorePlugin> = []
     var plugins: [DesktopInstalledPlugin] = []
@@ -212,6 +286,7 @@ final class DesktopPluginStore {
     @ObservationIgnored var onOpenPluginViewRequest: ((String, String) -> Void)?
     @ObservationIgnored var onConfirmRequest: ((String, String) async -> Bool)?
     @ObservationIgnored var onStateChanged: (() -> Void)?
+    @ObservationIgnored var observability: DesktopObservabilityStore = .shared
 
     nonisolated static let injectedSandboxAPIs: Set<String> = [
         "amber.settings.get",
@@ -330,10 +405,7 @@ final class DesktopPluginStore {
                 guard manifest.id == name else {
                     throw DesktopRuntimeError.message("插件目录名 \(name) 与 plugin.json id \(manifest.id) 不一致。")
                 }
-                let scriptURL = folder.appendingPathComponent(manifest.main)
-                let script = FileManager.default.fileExists(atPath: scriptURL.path)
-                    ? try String(contentsOf: scriptURL, encoding: .utf8)
-                    : ""
+                let script = try Self.pluginScript(in: folder, manifest: manifest)
                 loaded.append(DesktopInstalledPlugin(
                     manifest: manifest,
                     scriptSource: script,
@@ -400,10 +472,15 @@ final class DesktopPluginStore {
             }
         }
         rebuildProjections()
+        observability.recordEvent(
+            kind: .plugin,
+            target: id,
+            outcome: enabled ? "enabled" : "disabled"
+        )
     }
 
     @discardableResult
-    func importPlugin(from url: URL, approvePermissions: Bool = true) throws -> String {
+    func importPlugin(from url: URL, approvePermissions: Bool = true, enabled: Bool? = nil) throws -> String {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
 
@@ -430,7 +507,19 @@ final class DesktopPluginStore {
             defaults.set([String](), forKey: Self.approvedPermissionsPrefix + manifest.id)
         }
 
+        // Apply the requested state before reload can run V3 onload.
+        if let enabled {
+            var disabled = Set(defaults.stringArray(forKey: Self.disabledPluginsKey) ?? [])
+            if enabled { disabled.remove(manifest.id) } else { disabled.insert(manifest.id) }
+            defaults.set(disabled.sorted(), forKey: Self.disabledPluginsKey)
+        }
         reload()
+        if let loadError { throw DesktopRuntimeError.message(loadError) }
+        observability.recordEvent(
+            kind: .plugin,
+            target: manifest.id,
+            outcome: "imported"
+        )
         return manifest.id
     }
 
@@ -528,6 +617,11 @@ final class DesktopPluginStore {
         defaults.removeObject(forKey: Self.approvedPermissionsPrefix + id)
         settingsCache.removeValue(forKey: id)
         reload()
+        observability.recordEvent(
+            kind: .plugin,
+            target: id,
+            outcome: "deleted"
+        )
     }
 
     // MARK: Plugin Settings & Keychain Secrets
@@ -952,6 +1046,80 @@ final class DesktopPluginStore {
         if activeSlashCommands != nextCommands { activeSlashCommands = nextCommands }
         if inspectorSnapshots != nextCards { inspectorSnapshots = nextCards }
         if stateChanged { onStateChanged?() }
+    }
+
+    // MARK: - §1.3 & §3 Host Read-Only Snapshots (Catalog & Observability)
+
+    func hostCatalogEntries() -> [DesktopObservabilityCatalogEntry] {
+        let all = DesktopToolRegistry.declarations + DesktopMCPManager.declarations + activeToolDeclarations
+        return all.map { decl in
+            let source: String
+            if decl.name.hasPrefix("plugin__") {
+                source = "plugin"
+            } else if decl.name.hasPrefix("mcp_") {
+                source = "mcp"
+            } else {
+                source = "builtin"
+            }
+            return DesktopObservabilityCatalogEntry(
+                name: decl.name,
+                description: decl.description,
+                parametersJSON: decl.parametersJSON,
+                needsApproval: decl.needsApproval,
+                source: source
+            )
+        }
+    }
+
+    func hostCatalogJSON(_ catalog: [DesktopObservabilityCatalogEntry]? = nil) -> String {
+        let entries = (catalog ?? hostCatalogEntries()).map(\.publicDictionary)
+        return DesktopObservabilityStore.encodeJSON(entries) ?? "[]"
+    }
+
+    func hostPluginsEntries() -> [DesktopObservabilityPluginEntry] {
+        plugins.map { plugin in
+            var toolNames = plugin.manifest.tools.map { plugin.qualifiedToolName($0.name) }
+            if let host = runtimeHosts[plugin.id] {
+                for dyn in host.dynamicTools.values.sorted(by: { $0.manifest.name < $1.manifest.name }) {
+                    let qName = plugin.qualifiedToolName(dyn.manifest.name)
+                    if !toolNames.contains(qName) {
+                        toolNames.append(qName)
+                    }
+                }
+            }
+            return DesktopObservabilityPluginEntry(
+                id: plugin.id,
+                name: plugin.manifest.name,
+                version: plugin.manifest.version,
+                enabled: plugin.enabled,
+                tools: toolNames,
+                packageHash: plugin.packageHash,
+                errorCode: nil
+            )
+        }
+    }
+
+    func hostPluginsJSON() -> String {
+        let entries = hostPluginsEntries().map(\.publicDictionary)
+        return DesktopObservabilityStore.encodeJSON(entries) ?? "[]"
+    }
+
+    func handleHostObservabilityBridgeCall(method: String, args: [Any], invocation: DesktopPluginInvocation?) throws -> String {
+        let options = args.first as? [String: Any]
+        switch method {
+        case "catalog":
+            return hostCatalogJSON(invocation?.catalog)
+        case "plugins":
+            return hostPluginsJSON()
+        case "executionHistory":
+            return observability.executionHistoryJSON(currentRunID: invocation?.runID, options: options)
+        case "metrics":
+            return observability.metricsJSON(currentRunID: invocation?.runID, options: options)
+        case "events":
+            return observability.eventsJSON(options: options)
+        default:
+            throw DesktopRuntimeError.message("未知的 host 方法：\(method)")
+        }
     }
 
 }

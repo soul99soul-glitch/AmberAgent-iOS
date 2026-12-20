@@ -204,6 +204,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
     var icon: String = "puzzlepiece.extension"
     var main: String = "main.js"
     var devReload: Bool = false
+    var backgroundAllowed = false
     var permissions: [String] = []
     var capabilities: DesktopPluginCapabilities = .init()
     var settingsSchema: [DesktopPluginSettingField] = []
@@ -220,7 +221,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         case schema
         case manifestVersion = "manifest_version"
         case apiVersion = "api_version"
-        case id, name, version, description, icon, main
+        case id, name, version, description, icon, main, backgroundAllowed
         case devReload = "dev_reload"
         case devReloadCamel = "devReload"
         case permissions, capabilities
@@ -271,14 +272,15 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         } else if decodedManifestVer == 3 {
             schema = Self.schemaV3
         } else {
-            schema = Self.schemaV2
+            schema = decodedManifestVer == 2 ? Self.schemaV2 : Self.schemaV1
         }
         id = try container.decode(String.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
-        version = try container.decode(String.self, forKey: .version)
-        description = try container.decode(String.self, forKey: .description)
+        version = try container.decodeIfPresent(String.self, forKey: .version) ?? "1.0.0"
+        description = try container.decodeIfPresent(String.self, forKey: .description) ?? ""
         icon = try container.decodeIfPresent(String.self, forKey: .icon) ?? "puzzlepiece.extension"
         main = try container.decodeIfPresent(String.self, forKey: .main) ?? "main.js"
+        backgroundAllowed = try container.decodeIfPresent(Bool.self, forKey: .backgroundAllowed) ?? false
         devReload = try container.decodeIfPresent(Bool.self, forKey: .devReload)
             ?? (try container.decodeIfPresent(Bool.self, forKey: .devReloadCamel))
             ?? false
@@ -300,6 +302,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         try container.encode(description, forKey: .description)
         try container.encode(icon, forKey: .icon)
         if main != "main.js" { try container.encode(main, forKey: .main) }
+        if backgroundAllowed { try container.encode(true, forKey: .backgroundAllowed) }
         if devReload { try container.encode(devReload, forKey: .devReload) }
         if !permissions.isEmpty { try container.encode(permissions, forKey: .permissions) }
         try container.encode(capabilities, forKey: .capabilities)
@@ -338,9 +341,8 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
             throw DesktopRuntimeError.message("插件 id 无效：\(id)（须为 2–32 位小写字母、数字、下划线或连字符）。")
         }
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw DesktopRuntimeError.message("插件 name、version 与 description 不能为空。")
+              !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw DesktopRuntimeError.message("插件 name 与 version 不能为空。")
         }
         guard Self.isValidRelativeAssetPath(main) else {
             throw DesktopRuntimeError.message("插件入口脚本路径无效：\(main)。")
@@ -348,15 +350,32 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         for perm in permissions {
             try DesktopPluginPermissionCatalog.validateToken(perm)
         }
+        if schema == Self.schemaV1 && !isV3 && tools.isEmpty {
+            throw DesktopRuntimeError.message("插件 tools 不可为空。")
+        }
         var seenTools = Set<String>()
         for tool in tools {
             guard Self.isValidIdentifier(tool.name, minLength: 1), seenTools.insert(tool.name).inserted else {
                 throw DesktopRuntimeError.message("插件工具名称无效或重复：\(tool.name)。")
             }
-            guard let data = tool.parametersJSON.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  object["type"] as? String == "object" else {
-                throw DesktopRuntimeError.message("插件工具 \(tool.name) 的参数 Schema 须为 JSON object。")
+            if let script = tool.scriptPath, !Self.isValidRelativeAssetPath(script) || !script.hasPrefix("scripts/") {
+                throw DesktopRuntimeError.message("插件工具 \(tool.name) 的脚本须在 scripts/ 内。")
+            }
+            let inputSchema: DesktopPluginJSONSchema
+            do {
+                inputSchema = try DesktopPluginJSONSchema.decode(jsonString: tool.parametersJSON)
+            } catch {
+                throw DesktopRuntimeError.message("插件工具 \(tool.name) 的输入参数 Schema 无效：\(error.localizedDescription)")
+            }
+            if let issue = inputSchema.inputSchemaIssues.first {
+                throw DesktopRuntimeError.message("插件工具 \(tool.name) 的输入参数 Schema 无效（\(issue)）。")
+            }
+            if let outputSchemaJSON = tool.outputSchemaJSON {
+                do {
+                    _ = try DesktopPluginJSONSchema.decode(jsonString: outputSchemaJSON)
+                } catch {
+                    throw DesktopRuntimeError.message("插件工具 \(tool.name) 的输出 Schema 无效：\(error.localizedDescription)")
+                }
             }
         }
         var seenViews = Set<String>()

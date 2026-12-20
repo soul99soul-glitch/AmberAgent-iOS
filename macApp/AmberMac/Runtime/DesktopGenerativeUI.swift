@@ -160,7 +160,9 @@ enum DesktopGenerativeUiRequestPolicy {
                 hasLiveWidgetTool: hasLiveWidgetTool,
                 allowLiveFence: allowGenUiFence && enableLiveWidgets
             ).trimmingCharacters(in: .whitespacesAndNewlines)
-        let isPlainProseRoute = rawRoutePrompt.contains("Answer in normal Markdown. Do NOT create a widget")
+        let isPlainProseRoute = rawRoutePrompt.contains("Answer in normal Markdown")
+            || (!hasImageGenTool && !hasNativeUiTool && !hasLiveWidgetTool && !allowGenUiFence
+                && rawRoutePrompt.contains("Decide autonomously whether normal Markdown"))
         let previousAssistantHadWidget: Bool = {
             guard let lastUserIdx = messages.lastIndex(where: { $0.role == .user }),
                   let previousAssistant = messages[..<lastUserIdx].last(where: { $0.role == .assistant }) else {
@@ -182,7 +184,8 @@ enum DesktopGenerativeUiRequestPolicy {
             ? GenerativeUiPromptCatalog.shared.build(setting: setting, model: sharedModel)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             : ""
-        let routePrompt = isPlainProseRoute ? "" : rawRoutePrompt
+        let routePrompt = isPlainProseRoute ? "" : DesktopGenUIWave2Runtime.guidance(
+            rawRoutePrompt, nativeTool: hasNativeUiTool, liveTool: hasLiveWidgetTool, fence: allowGenUiFence)
         return DesktopGenerativeUiPlan(
             basePrompt: basePrompt,
             routePrompt: routePrompt,
@@ -445,7 +448,7 @@ enum DesktopGenUIWave2Runtime {
         return DesktopToolDeclaration(
             name: GenUINativeSurface.renderNativeToolName,
             description: "Render one native interactive decision, comparison, or parameter-tuning card inline in chat. Only use when the user benefits from choosing, comparing, or adjusting inputs; never use for casual chat, simple facts, or progress indicators.",
-            parametersJSON: schema,
+            parametersJSON: schema21(schema, live: false),
             needsApproval: false
         )
     }()
@@ -458,8 +461,8 @@ enum DesktopGenUIWave2Runtime {
         #endif
         return DesktopToolDeclaration(
             name: GenUINativeSurface.renderLiveToolName,
-            description: "Render one strictly offline inline interactive live widget (continuous simulation, canvas drag, or 3D) ONLY when native controls cannot express it.",
-            parametersJSON: schema,
+            description: "Render one strictly offline inline interactive live widget (advanced charts, physics, canvas drag, or 3D) ONLY when native controls cannot express it.",
+            parametersJSON: schema21(schema, live: true),
             needsApproval: false
         )
     }()
@@ -552,6 +555,9 @@ enum DesktopGenUIWave2Runtime {
         let needsSurfaceRemoval = !succeeded
             && message.canonicalJSON?.contains(GenUINativeSurface.metadataKey) == true
         guard containsFence || needsSurfaceRemoval else { return message }
+        if succeeded, enabled, containsFence, let result = message.publishingGenUIFence(allowLive: allowLiveFence) {
+            return result
+        }
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
         guard let encoded = try? JSONEncoder().encode(message),
               let updatedJSON = try? DesktopProviderBridge.shared.finalizeGenUiFenceInMessage(
@@ -560,7 +566,7 @@ enum DesktopGenUIWave2Runtime {
                 succeeded: succeeded,
                 allowFence: enabled,
                 allowLiveFence: allowLiveFence,
-                maxLiveChars: 12_000
+                maxLiveChars: 28_000
               ),
               let decoded = try? JSONDecoder().decode(DesktopMessage.self, from: Data(updatedJSON.utf8)),
               decoded.canonicalJSON != message.canonicalJSON else {
@@ -632,7 +638,7 @@ enum DesktopGenUIWave2Runtime {
         sourceMessageID: String,
         enabled: Bool,
         arbiter: GenUiTurnArbiter?,
-        maxLiveChars: Int = 12_000
+        maxLiveChars: Int = 28_000
     ) -> IOSAgentToolOutcome {
         guard enabled else {
             return .failed("disabled: Inline live widgets are disabled in settings.")
@@ -727,4 +733,71 @@ enum DesktopGenUIWave2Runtime {
         return existingParts + [fallbackPart]
     }
     #endif
+}
+
+extension DesktopGenUIWave2Runtime {
+    static func guidance(_ route: String, nativeTool: Bool, liveTool: Bool, fence: Bool) -> String {
+        guard let marker = route.range(of: "**Amber Native UI v2**") else { return route }
+        let guidance = route[marker.upperBound...]
+        var lines = [String(route[..<marker.upperBound]), "先简述结论，简单问题用正文，每轮至多一张卡，克制排版。"]
+        if nativeTool && guidance.contains("render_native_ui") || fence && guidance.contains("mode\":\"native") {
+            lines.append(nativeTool ? "优先 render_native_ui，先给 fallback、data，再按根到叶写 nodes。" :
+                "独占行 genui JSONL，首行 {\"v\":2,\"op\":\"open\",\"mode\":\"native\",\"fallback\":\"摘要\"}，patch ops 仅改 /nodes/id、/data/key、/computed/key，最后 {\"op\":\"seal\"}。")
+            lines.append("""
+            root 为根。\(GenUICompiler.primitives.joined(separator: " "))。样式仅 tone/emphasis/variant/icon，勿用色码。媒体 mediaRef=image1（本轮首图）。
+            输入绑定 /data/key，只读可绑定 /computed/key。computed 可写 "price * qty"，visibleWhen、disabledWhen 可写 "qty >= 2"。ActionBar 仅 submit/ask/reset，显式 fields。
+            """)
+        }
+        if liveTool && guidance.contains("render_live_widget") || fence && guidance.contains("mode\":\"live") {
+            lines.append("""
+            高级图表、物理或 3D 才用 \(liveTool ? "render_live_widget" : "genui mode=live，patch /live/html 和 /live/runtime 后 seal")。仅离线 HTML，禁外网和事件属性。runtime 按需声明 three/motion/lucide/vchart。
+            用 .a-shell .a-card .a-row .a-kpi .a-btn .a-inline-only .a-fullscreen-only，图片 <img src="mediaRef:image1">。
+            """)
+        }
+        if let tail = guidance.range(of: "Never put show-widget") {
+            lines.append(String(guidance[tail.lowerBound...]))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func schema21(_ raw: String, live: Bool) -> String {
+        typealias Object = [String: Any]
+        guard var root = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? Object,
+              var props = root["properties"] as? Object else { return raw }
+        func choice(_ values: [String]) -> Object { ["type":"string","enum":values] }
+        if live {
+            props["runtime"] = ["type":"array","items":choice(GenUICompiler.runtimes)]
+            props["html"] = ["type":"string","minLength":1,"maxLength":28_000,
+                             "description":"Offline HTML with Amber .a-* classes. Use mediaRef:image1 for the first turn image."]
+        } else if var nodes = props["nodes"] as? Object {
+            var item = nodes["items"] as? Object ?? [:]
+            var fields = item["properties"] as? Object ?? [:]
+            fields["type"] = choice(GenUICompiler.primitives)
+            fields["kind"] = choice(GenUICompiler.charts)
+            for (key, values) in GenUICompiler.styles { fields[key] = choice(values) }
+            for name in ["visibleWhen","disabledWhen"] {
+                fields[name] = ["anyOf":[["type":"string"],["type":"object"]]]
+            }
+            for name in ["multiSelect","defaultExpanded","showValues"] { fields[name] = ["type":"boolean"] }
+            for name in ["style","mediaRef","caption"] { fields[name] = ["type":"string"] }
+            fields["aspectRatio"] = props["aspectRatio"]
+            fields["items"] = ["type":"array","items":["type":"object","properties":[
+                "label":["type":"string"], "tone":choice(GenUICompiler.styles["tone"] ?? []), "icon":choice(GenUICompiler.symbols.keys.sorted())], "required":["label"]]]
+            if var options = fields["options"] as? Object, var option = options["items"] as? Object,
+               var attributes = option["properties"] as? Object {
+                attributes["icon"] = fields["icon"]
+                attributes["detail"] = ["type":"string"]
+                option["properties"] = attributes
+                options["items"] = option
+                fields["options"] = options
+            }
+            item["properties"] = fields
+            nodes["items"] = item
+            props["nodes"] = nodes
+            props["computed"] = ["type":"object","description":"Expressions or {fn,args}/{ref}. " + GenUIFormula.operators.joined(separator: ",")]
+        }
+        root["properties"] = props
+        guard let bytes = try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]) else { return raw }
+        return String(decoding: bytes, as: UTF8.self)
+    }
 }

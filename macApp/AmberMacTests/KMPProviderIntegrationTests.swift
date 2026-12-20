@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+@preconcurrency import Shared
 @preconcurrency import GatewayCore
 @preconcurrency import GatewayTransport
 @testable import AmberMac
@@ -22,6 +23,94 @@ final class KMPProviderIntegrationTests: XCTestCase {
         }
         return DesktopProviderConfiguration(name: "Local protocol fixture", kind: kind,
             baseURL: base + "/v1", modelID: model)
+    }
+
+    private func magpie(_ node: String) throws -> (DesktopProviderConfiguration, String) {
+        var config = try configuration(kind: .openAI)
+        let root = String(config.baseURL.dropLast(3)) + "/magpie/" + config.id.uuidString
+        config.isMagpieGateway = true
+        config.lanPrimaryURL = root + "/" + node
+        config.lanBackupURL = root + "/backup/v1"
+        return (try DesktopMagpieRoutes.normalized(config), root)
+    }
+
+    private func checkCalls(_ root: String, _ expected: [String]) async throws {
+        let url = try XCTUnwrap(URL(string: root + "/calls"))
+        let (data, _) = try await URLSession.shared.data(from: url)
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: data), expected)
+    }
+
+    func testMagpieStreamSwitchesBeforeFirstByteOnly() async throws {
+        for node in ["502", "503", "504", "disconnect", "headers-only", "partial", "tool", "400", "401", "403", "429"] {
+            let (config, root) = try magpie(node)
+            let run = try DesktopKMPProvider().start(configuration: config, apiKey: fixtureKey,
+                messages: [DesktopMessage(role: .user, text: "Say hello")], responseID: UUID())
+            let events = try await collect(run)
+            let retry = ["502", "503", "504", "disconnect", "headers-only"].contains(node)
+            try await checkCalls(root, retry ? [node, "backup"] : [node])
+            XCTAssertEqual(events.contains { if case .complete = $0 { true } else { false } }, retry, node)
+            if retry { XCTAssertEqual(snapshots(events).last?.text, "你好，Amber", node) }
+            else { XCTAssertTrue(events.contains { if case .failed = $0 { true } else { false } }, node) }
+        }
+    }
+
+    func testMagpiePrimary502Backup503ThenTunnel200() async throws {
+        let (config, root) = try magpie("502")
+        let bridge = DesktopProviderBridge.shared
+        let provider = try XCTUnwrap(try bridge.configurationWithAuth(kind: "openai", id: config.id.uuidString,
+            name: config.name, baseUrl: config.baseURL, apiKey: fixtureKey, authMode: "apiKey") as? ProviderSetting.OpenAI)
+        let input = try bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .user, text: "Hello")]))
+        // Simulate the tunnel with a third loopback path. Production tunnel validation still requires HTTPS.
+        let next = [config.baseURL: root + "/503/v1", root + "/503/v1": root + "/tunnel/v1"]
+        let transport = DesktopMagpieOpenAI { @Sendable failed, resume in _ = resume(next[failed]) }
+        let chunk = try await transport.generateText(providerSetting: provider, messages: input, params: bridge.params(modelID: config.modelID))
+        XCTAssertEqual(chunk.id, "tunnel")
+        try await checkCalls(root, ["502", "503", "tunnel"])
+    }
+
+    func testMagpieCatalogAndEngineBlockingFailover() async throws {
+        let (config, root) = try magpie("502")
+        let request = DesktopCatalogRequest()
+        request.fetch(configuration: config, apiKey: fixtureKey, catalog: DesktopKMPModelCatalog())
+        await request.waitUntilIdle()
+        XCTAssertEqual(request.models.map(\.modelID), ["group/fixture"])
+        XCTAssertEqual(request.status, "已通过本机同步 1 个模型。")
+        let bridge = DesktopProviderBridge.shared
+        let provider = try bridge.configurationWithAuth(kind: "openai", id: config.id.uuidString, name: config.name,
+            baseUrl: config.baseURL, apiKey: fixtureKey, authMode: "apiKey")
+        let input = try bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .user, text: "Hello")]))
+        let transport = DesktopEngineTransport(magpie: try DesktopMagpieRoutes(config, key: fixtureKey))
+        let chunk = try await transport.generateText(providerSetting: provider, messages: input, params: bridge.params(modelID: config.modelID))
+        XCTAssertEqual(chunk.id, "backup")
+        try await checkCalls(root, ["502", "backup"])
+    }
+
+    func testMagpieAgentStreamSwitchesToBackup() async throws {
+        let (config, root) = try magpie("502")
+        let bridge = DesktopProviderBridge.shared
+        let provider = try bridge.configurationWithAuth(kind: "openai", id: config.id.uuidString, name: config.name,
+            baseUrl: config.baseURL, apiKey: fixtureKey, authMode: "apiKey")
+        let input = try bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .user, text: "Hello")]))
+        let transport = DesktopEngineTransport(magpie: try DesktopMagpieRoutes(config, key: fixtureKey))
+        let result = await IOSAgentToolEngine(provider: transport, executors: [:]).run(
+            providerSetting: provider, messages: input, params: bridge.params(modelID: config.modelID))
+        XCTAssertNil(result.providerFailureMessage)
+        XCTAssertEqual(result.messages.last?.role, .assistant)
+        try await checkCalls(root, ["502", "backup"])
+    }
+
+    func testMagpieBlockingPartialResponseCannotReplay() async throws {
+        let (config, root) = try magpie("partial")
+        let bridge = DesktopProviderBridge.shared
+        let provider = try bridge.configurationWithAuth(kind: "openai", id: config.id.uuidString, name: config.name,
+            baseUrl: config.baseURL, apiKey: fixtureKey, authMode: "apiKey")
+        let input = try bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .user, text: "Hello")]))
+        let transport = DesktopEngineTransport(magpie: try DesktopMagpieRoutes(config, key: fixtureKey))
+        do {
+            _ = try await transport.generateText(providerSetting: provider, messages: input, params: bridge.params(modelID: config.modelID))
+            XCTFail("Expected an incomplete body to surface the transport error")
+        } catch {}
+        try await checkCalls(root, ["partial"])
     }
 
     func testOpenAIStreamsOrderedSnapshotsThroughRealKMP() async throws {

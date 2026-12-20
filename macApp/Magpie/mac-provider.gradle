@@ -1,0 +1,7 @@
+// Xcode only. The OpenAI transport injection point is internal to the provider module.
+gradle.afterProject { project ->
+    if (project.path == ':ai-provider-openai') {
+        project.kotlin.sourceSets.getByName('macosArm64Main').kotlin.srcDir(
+            project.rootProject.file('macApp/Magpie'))
+    }
+}

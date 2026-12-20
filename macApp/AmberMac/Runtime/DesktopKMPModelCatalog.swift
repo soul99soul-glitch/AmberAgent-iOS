@@ -2,7 +2,20 @@ import Foundation
 @preconcurrency import Shared
 
 @MainActor final class DesktopKMPModelCatalog: DesktopModelCatalog {
+    func catalogResult(for configuration: DesktopProviderConfiguration, apiKey: String) async throws -> (models: [DesktopCatalogModel], route: String?) {
+        if configuration.usesMagpie {
+            let routes = try DesktopMagpieRoutes(configuration, key: apiKey)
+            let result = try await DesktopMagpieGatewayRouter.shared.resolve(routes, fetchModels: true)
+            return (try DesktopCatalogModel.magpieModels(result.data), result.node.label)
+        }
+        return (try await standardModels(for: configuration, apiKey: apiKey), nil)
+    }
+
     func models(for configuration: DesktopProviderConfiguration, apiKey: String) async throws -> [DesktopCatalogModel] {
+        try await catalogResult(for: configuration, apiKey: apiKey).models
+    }
+
+    private func standardModels(for configuration: DesktopProviderConfiguration, apiKey: String) async throws -> [DesktopCatalogModel] {
         do {
             if configuration.authMode == .codexOAuth {
                 let models = try await IOSCodexOAuthClient(providerId: configuration.id.uuidString.lowercased()).fetchCodexModelsOrThrow()

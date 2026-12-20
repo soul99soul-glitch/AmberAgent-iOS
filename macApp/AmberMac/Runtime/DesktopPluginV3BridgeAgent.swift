@@ -46,12 +46,21 @@ extension DesktopPluginStore {
                 schemaJSON = #"{"type":"object","properties":{},"additionalProperties":false}"#
             }
 
+            if let issue = try DesktopPluginJSONSchema.decode(jsonString: schemaJSON).inputSchemaIssues.first {
+                throw DesktopRuntimeError.message("动态工具输入 Schema 无效（\(issue)）。")
+            }
+            var outputSchema: String?
+            if let raw = dict["outputSchema"] ?? dict["output_schema"] {
+                let data = try JSONSerialization.data(withJSONObject: raw, options: .fragmentsAllowed)
+                outputSchema = try DesktopPluginJSONSchema.decode(data).canonicalJSONString
+            }
             let toolManifest = DesktopPluginToolManifest(
                 name: name,
                 description: description,
                 effect: declaredEffect,
                 entry: entry,
-                parametersJSON: schemaJSON
+                parametersJSON: schemaJSON,
+                outputSchemaJSON: outputSchema
             )
             let dynamicTool = DesktopPluginDynamicTool(
                 pluginID: plugin.id,

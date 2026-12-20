@@ -26,7 +26,8 @@ enum DesktopSubagentToolPolicy {
     static let readOnlyToolNames: Set<String> = ["search_web", "scrape_web", "workspace_file_read", "workspace_file_list", "plugin_list"]
     static let deniedToolNames: Set<String> = ["workspace_file_write", "workspace_artifact_delete", "terminal_exec",
         "mcp_call_tool", "memory_tool", "skill_enable", "skill_disable", "generate_image",
-        "subagent_dispatch", "model_council_run", "interrupt_agent", "plugin_install",
+        "subagent_dispatch", "model_council_run", "interrupt_agent", "plugin_install", "exec",
+        "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete",
         "bot_create", "bot_list", "bot_send_message", "react_to_message"]
 
     /// Custom members (no built-in role) get every read-only tool, like iOS custom roles.
@@ -529,7 +530,8 @@ private actor DesktopCollaborationStore {
         guard let config, let model = config.selectedModel else { throw DesktopRuntimeError.message("请为每位成员选择已启用的模型。") }
         _ = try model.validated(for: config.kind)
         let key = try settings.apiKey(for: config.id)
-        if config.authMode == .apiKey && key.isEmpty && !config.baseURL.hasPrefix("http://") {
+        if config.usesMagpie { _ = try DesktopMagpieRoutes(config, key: key) }
+        else if config.authMode == .apiKey && key.isEmpty && !config.baseURL.hasPrefix("http://") {
             throw DesktopRuntimeError.message("\(config.name) 缺少 API Key。")
         }
         guard !member.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
