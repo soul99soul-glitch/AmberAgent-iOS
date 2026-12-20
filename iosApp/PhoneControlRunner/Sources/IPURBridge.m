@@ -309,6 +309,24 @@ static BOOL IPURUseRequestCache(void)
   return hit;
 }
 
+// XCAXClient_iOS advertises accessibilityElementForElementAtPoint:error: but raises
+// "only supported in the local macOS AX interface" on device. A nil root asks iOS
+// for the topmost element across processes, including SpringBoard over the app.
++ (int)islandHitPIDAtPoint:(CGPoint)point
+{
+  id client = [self axClient];
+  SEL selector = NSSelectorFromString(@"hitTestElement:withPoint:error:");
+  if (![client respondsToSelector:selector]) return 0;
+  typedef id (*HitTest)(id, SEL, id, CGPoint, NSError **);
+  NSError *error = nil;
+  @try {
+    id hit = ((HitTest)objc_msgSend)(client, selector, nil, point, &error);
+    return error == nil ? [self pidForAXElement:hit] : 0;
+  } @catch (__unused NSException *exception) {
+    return 0;
+  }
+}
+
 + (nullable XCUIApplication *)applicationForPID:(int)pid
 {
   if (pid <= 0) return nil;

@@ -443,6 +443,65 @@ enum ExpandedIsland {
     reason == "not_present" || reason == "collapsed"
   }
 
+  // ChatRunProgressPresentation and IOSChatBackgroundGenerationCoordinator can
+  // present the title alone or combined with the current localized phase.
+  private static let backgroundTitles: Set<String> = [
+    "Amber 后台生成", "Amber 背景產生", "Amber background generation",
+    "Amber がバックグラウンドで生成中", "Amber 백그라운드 생성", "Фоновая генерация Amber",
+  ]
+  private static let phases: Set<String> = [
+    "正在操作手机", "正在执行工具", "正在接收回复", "正在生成回复",
+    "正在執行工具", "正在接收回覆", "正在產生回覆",
+    "Running tool", "Receiving response", "Generating response",
+    "ツールを実行中", "返信を受信中", "返信を生成中",
+    "도구 실행 중", "응답 수신 중", "응답 생성 중",
+    "Выполнение инструмента", "Получение ответа", "Генерация ответа",
+  ]
+
+  private static func matchesTitle(_ node: UINode, title: String) -> Bool {
+    guard let label = node.label else { return node.identifier == title }
+    if label == title { return true }
+    guard title == defaultTitle else { return false }
+    if node.identifier == title && phases.contains(label) { return true }
+    guard label.contains(defaultTitle) else { return false }
+    let parts = label.components(separatedBy: CharacterSet(charactersIn: ",，\n"))
+    let first = parts[0].trimmingCharacters(in: .whitespaces)
+    if backgroundTitles.contains(first) { return true }
+    guard first == title || first.hasPrefix(title + " ") else { return false }
+    let phase = first == title ? parts.dropFirst().first ?? "" : String(first.dropFirst(title.count))
+    return phases.contains(phase.trimmingCharacters(in: .whitespaces))
+  }
+
+  enum Plan: Equatable {
+    case stop(String)
+    case swipe(from: CGPoint, to: CGPoint)
+  }
+
+  static func plan(probePID: Int32, foregroundPID: Int32, boardPID: Int32,
+                   screen: CGSize, over point: CGPoint?, snapshot: () -> UINode?) -> Plan {
+    if probePID == foregroundPID { return .stop("not_present") }
+    if probePID > 0 && probePID != boardPID { return .stop("unsafe_target") }
+    // An unavailable first hit can still be resolved by the tree. Only a fresh
+    // positive hit on the chosen start point can authorize the actual swipe.
+    guard let tree = snapshot() else { return .stop("snapshot_failed") }
+    guard let pill = ownedPill(springBoard: tree, title: defaultTitle, screen: screen, over: point) else {
+      return .stop(probePID > 0 ? "not_owned" : "probe_unavailable")
+    }
+    guard let swipe = collapseSwipe(pill: pill, allowFallback: true) else { return .stop("unsafe_target") }
+    // Notifications share SpringBoard's PID. Reject an overlapping banner in
+    // another branch even if the island is still present behind it.
+    let ancestors = RunnerTests.ancestors(of: pill)
+    for other in tree.descendants() where other !== pill {
+      let rect = other.rect
+      guard rect.width >= screen.width * 0.8, rect.height >= 60, rect.height <= 160,
+            rect.contains(swipe.from), rect.minY >= 30 || other.label != nil,
+            !ancestors.contains(where: { $0 === other }),
+            !RunnerTests.ancestors(of: other).contains(where: { $0 === pill }) else { continue }
+      return .stop("unsafe_target")
+    }
+    return .swipe(from: swipe.from, to: swipe.to)
+  }
+
   /// The owned pill, or nil when SpringBoard shows no expanded island titled `title`.
   /// The title node must sit inside a full-width pill hugging the top of the screen: the compact
   /// island, a notification banner and home-screen icons (or their labels) never qualify.
@@ -450,22 +509,19 @@ enum ExpandedIsland {
     guard screen.width > 0, screen.height > screen.width, !title.isEmpty else { return nil }
     let band = min(160, screen.height * 0.2)
     for node in springBoard.descendants() {
-      let labelTitle = node.label.map { String($0.prefix { !",，\n".contains($0) }) }
-      let exactTitle = labelTitle == title || node.identifier == title
-      guard exactTitle || labelTitle?.hasPrefix(title + " ") == true else { continue }
+      guard matchesTitle(node, title: title) else { continue }
       var pill: UINode?
       var current: UINode? = node
-      while let candidate = current, candidate.type != "XCUIElementTypeIcon" {
-        if isExpandedPill(candidate.rect, screen: screen, band: band) { pill = candidate }
+      while let candidate = current, candidate.type != "XCUIElementTypeIcon",
+            candidate.type != "XCUIElementTypeStatusBar" {
+        // Keep the innermost qualifying frame. An outer system container may
+        // extend below the visible pill and into the target app.
+        if pill == nil, isExpandedPill(candidate.rect, screen: screen, band: band) { pill = candidate }
         current = candidate.parent
       }
-      // Reached an icon (or its label inside one): not an island.
+      // A home icon or the status bar’s return-to-app label can also say Amber.
       guard current == nil, let pill, pill.rect.contains(node.center) else { continue }
       if let point, !pill.rect.contains(point) { continue }
-      // A combined title and localized status needs a control, unlike a bare name such as "Amber Music".
-      let contents = pill.descendants()
-      guard exactTitle || pill.type == "XCUIElementTypeButton"
-        || contents.contains(where: { $0.type == "XCUIElementTypeButton" }) else { continue }
       return pill
     }
     return nil
@@ -474,11 +530,18 @@ enum ExpandedIsland {
   static func collapseSwipe(springBoard: UINode, title: String, screen: CGSize,
                             over point: CGPoint? = nil, allowFallback: Bool = false) -> (from: CGPoint, to: CGPoint)? {
     guard let pill = ownedPill(springBoard: springBoard, title: title, screen: screen, over: point) else { return nil }
+    return collapseSwipe(pill: pill, allowFallback: allowFallback)
+  }
+
+  private static func collapseSwipe(pill: UINode, allowFallback: Bool) -> (from: CGPoint, to: CGPoint)? {
+    // The compact island still hits SpringBoard at y=57 on hardware. Start in
+    // the lower portion so a banner that just retracted exposes the app here.
+    let startY = pill.rect.maxY - pill.rect.height * 0.3
     let controls = pill.descendants().filter {
       $0.type == "XCUIElementTypeButton" || $0.type == "XCUIElementTypeIcon"
     }
     for fraction: CGFloat in allowFallback ? [0.5, 0.3, 0.7, 0.2, 0.8] : [0.5] {
-      let start = CGPoint(x: pill.rect.minX + fraction * pill.rect.width, y: pill.rect.midY)
+      let start = CGPoint(x: pill.rect.minX + fraction * pill.rect.width, y: startY)
       if !controls.contains(where: { $0.rect.insetBy(dx: -6, dy: -6).contains(start) }) {
         return (start, CGPoint(x: start.x, y: 4))
       }
@@ -490,7 +553,7 @@ enum ExpandedIsland {
     root.descendants().filter { $0.rect.minY >= 0 && $0.rect.maxY <= 160 }.prefix(24).map {
       let rect = $0.rect
       let kind = RunnerElementTypes.indexByName[$0.type] == nil ? "other" : $0.type
-      let match = $0.identifier == defaultTitle || $0.label == defaultTitle
+      let match = matchesTitle($0, title: defaultTitle)
       return "\(kind):\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height)),\(match ? 1 : 0),\($0.type == "XCUIElementTypeButton" ? 1 : 0)"
     }.joined(separator: "|")
   }

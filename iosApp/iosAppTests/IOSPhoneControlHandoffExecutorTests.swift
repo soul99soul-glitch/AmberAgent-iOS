@@ -256,6 +256,12 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
         _ = await harness.executor.execute(name: "phone_observe", arguments: "{}", isUserInitiated: true)
         XCTAssertTrue(harness.http.mutationPaths.isEmpty)
 
+        // The HTTP fixture switches bundles without backgrounding the XCTest host.
+        // Model that handoff at the client boundary, keeping the live lease check.
+        let runner = try harness.controller.runner(runID: harness.runID)
+        await runner.prepareIslandCollapse { [runID = harness.runID] bundle in
+            bundle == "app.test" && keepAlive.executionAssertion(for: runID) == .adopted
+        }
         let adoption = Task { @MainActor in await keepAlive.adoptTask(AdoptedTask(), leaseId: harness.runID) }
         for _ in 0..<100 where keepAlive.executionAssertion(for: harness.runID) != .adopted { await Task.yield() }
         XCTAssertEqual(keepAlive.executionAssertion(for: harness.runID), .adopted)

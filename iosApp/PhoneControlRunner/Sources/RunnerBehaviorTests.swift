@@ -74,7 +74,8 @@ final class RunnerBehaviorTests: XCTestCase {
     // Hardware screenshot: the expanded island spans x 12...390, y 12...103.
     let expanded = springBoard([node("XCUIElementTypeOther", nil, x: 12, y: 12, width: 378, height: 91, [title(y: 30)])])
     let swipe = try XCTUnwrap(ExpandedIsland.collapseSwipe(springBoard: expanded, title: "Amber", screen: screen))
-    XCTAssertEqual(swipe.from, CGPoint(x: 201, y: 57.5))
+    XCTAssertEqual(swipe.from.x, 201)
+    XCTAssertEqual(swipe.from.y, 75.7, accuracy: 0.01)
     XCTAssertEqual(swipe.to, CGPoint(x: 201, y: 4))
 
     for label in ["Amber 正在接收回复", "Amber 正在执行工具", "Amber 正在操作手机",
@@ -127,6 +128,71 @@ final class RunnerBehaviorTests: XCTestCase {
                               "rect": ["x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]]]
     if let label { raw["label"] = label }
     return raw
+  }
+
+  @MainActor func testIslandPointHitWorksOnIOS() {
+    let center = RunnerTests().screenCenter()
+    XCTAssertGreaterThan(IPURBridge.islandHitPID(at: center), 0)
+  }
+
+  func testIslandRequiresAmberTaskTitleEvenWhenAnotherBannerHasButtons() {
+    let screen = CGSize(width: 402, height: 874)
+    func board(_ label: String, controls: Bool = false) -> UINode {
+      let buttons = controls ? [axNode("Button", "Cancel", [306, 36, 44, 44])] : []
+      let banner = axNode("Other", label, [12, 12, 378, 91], buttons)
+      return UINode(raw: axNode("Application", nil, [0, 0, 402, 874], [banner]), parent: nil, pid: 39)
+    }
+    for label in ["Amber 后台生成", "Amber 后台生成，正在接收回复", "Amber background generation",
+                  "Amber, 正在操作手机", "Amber 正在操作手机"] {
+      XCTAssertNotNil(ExpandedIsland.collapseSwipe(springBoard: board(label), title: "Amber", screen: screen), label)
+    }
+    for label in ["Amber Music", "Amber, 新消息", "Amberly", "Music"] {
+      XCTAssertNil(ExpandedIsland.collapseSwipe(springBoard: board(label, controls: true),
+                                               title: "Amber", screen: screen), label)
+    }
+  }
+
+  func testIslandIgnoresStatusBarReturnLabelAndUsesVisiblePillBounds() {
+    let screen = CGSize(width: 402, height: 874)
+    let back = axNode("StatusBar", nil, [0, 0, 402, 62], [axNode("Button", "Amber", [8, 28, 80, 28])])
+    let island = axNode("Other", "Amber 正在操作手机", [12, 12, 378, 91])
+    func board(_ child: [String: Any]) -> UINode {
+      let wrapper = axNode("Other", nil, [0, 0, 374, 160], [child])
+      return UINode(raw: axNode("Application", nil, [0, 0, 402, 874], [wrapper]), parent: nil, pid: 39)
+    }
+    XCTAssertNil(ExpandedIsland.ownedPill(springBoard: board(back), title: "Amber", screen: screen))
+    XCTAssertEqual(ExpandedIsland.ownedPill(springBoard: board(island), title: "Amber", screen: screen)?.rect.maxY, 103)
+  }
+
+  func testIslandDoesNotSwipeThroughAnotherSpringBoardBanner() {
+    let screen = CGSize(width: 402, height: 874)
+    let island = axNode("Other", "Amber 正在操作手机", [12, 12, 378, 91])
+    let notification = axNode("Other", "Messages", [8, 58, 386, 80])
+    let tree = UINode(raw: axNode("Application", nil, [0, 0, 402, 874], [island, notification]),
+                      parent: nil, pid: 39)
+    XCTAssertEqual(ExpandedIsland.plan(probePID: 39, foregroundPID: 42, boardPID: 39,
+                                       screen: screen, over: nil) { tree }, .stop("unsafe_target"))
+  }
+
+  func testIslandMissingPointHitNeedsOwnedTreeAndTopTapNeedsPositiveEvidence() {
+    let screen = CGSize(width: 402, height: 874)
+    let point = CGPoint(x: 120, y: 86)
+    func plan(_ hit: Int32, _ label: String?, over target: CGPoint? = nil) -> ExpandedIsland.Plan {
+      ExpandedIsland.plan(probePID: hit, foregroundPID: 42, boardPID: 39, screen: screen, over: target) {
+        guard let label else { return nil }
+        let banner = axNode("Other", label, [12, 12, 378, 91])
+        return UINode(raw: axNode("Application", nil, [0, 0, 402, 874], [banner]), parent: nil, pid: 39)
+      }
+    }
+    let owned = plan(39, "Amber", over: point)
+    guard case .swipe = owned else { return XCTFail("Expected a safe swipe candidate") }
+    XCTAssertEqual(plan(0, "Amber 后台生成", over: point), owned)
+    XCTAssertEqual(plan(0, "Music", over: point), .stop("probe_unavailable"))
+    XCTAssertEqual(plan(0, nil), .stop("snapshot_failed"))
+    XCTAssertEqual(plan(39, "Music"), .stop("not_owned"))
+    XCTAssertEqual(plan(39, "Amber", over: CGPoint(x: 120, y: 125)), .stop("not_owned"))
+    XCTAssertEqual(plan(43, "Amber", over: point), .stop("unsafe_target"))
+    XCTAssertEqual(plan(42, nil, over: point), .stop("not_present"))
   }
 
   func testOcclusionRefusesOnlyOnPositiveEvidence() throws {

@@ -221,34 +221,26 @@ extension RunnerTests {
       diagnostic(ExpandedIsland.summary(tree))
       return "diagnostic"
     }
-    guard let probe = IPURBridge.accessibilityElement(at: point ?? CGPoint(x: screen.width / 2, y: 57))
-    else { return "probe_unavailable" }
-    let probePID = IPURBridge.pid(forAXElement: probe)
-    guard probePID > 0 else { return "probe_unavailable" }
-    guard probePID == pid else { return "not_present" }
-    guard let tree = snapshot() else { return "snapshot_failed" }
-    let title = ExpandedIsland.defaultTitle
-    guard ExpandedIsland.ownedPill(springBoard: tree, title: title, screen: screen, over: point) != nil
-    else { return "not_owned" }
-    guard let swipe = ExpandedIsland.collapseSwipe(springBoard: tree, title: title, screen: screen,
-      over: point, allowFallback: true) else { return "unsafe_target" }
+    let probePID = IPURBridge.islandHitPID(at: point ?? CGPoint(x: screen.width / 2, y: 57))
+    let from: CGPoint, to: CGPoint
+    switch ExpandedIsland.plan(probePID: probePID, foregroundPID: foregroundPID, boardPID: pid,
+                               screen: screen, over: point, snapshot: snapshot) {
+    case .stop(let reason): return reason
+    case .swipe(let start, let end): (from, to) = (start, end)
+    }
     IPURBridge.invalidateRequestCache()
     guard foreground().pid == foregroundPID, windowSizePoints() == screen,
-          let hit = IPURBridge.accessibilityElement(at: swipe.from),
-          IPURBridge.pid(forAXElement: hit) == pid else { return "unsafe_target" }
+          IPURBridge.islandHitPID(at: from) == pid else { return "unsafe_target" }
     guard beginIslandSwipe(foregroundPID: foregroundPID) else { return "throttled" }
-    guard IPURBridge.synthesizeDrag(from: swipe.from, to: swipe.to, duration: 0.15, pid: 0) == nil
+    guard IPURBridge.synthesizeDrag(from: from, to: to, duration: 0.15, pid: 0) == nil
     else { return "gesture_failed" }
     Thread.sleep(forTimeInterval: 0.35)
     IPURBridge.invalidateRequestCache()
     guard foreground().pid == foregroundPID, windowSizePoints() == screen,
           let after = snapshot() else { return "snapshot_failed" }
-    guard ExpandedIsland.ownedPill(springBoard: after, title: title, screen: screen) == nil
+    guard ExpandedIsland.ownedPill(springBoard: after, title: ExpandedIsland.defaultTitle, screen: screen) == nil
     else { return "still_expanded" }
-    if let point {
-      guard let hit = IPURBridge.accessibilityElement(at: point),
-            IPURBridge.pid(forAXElement: hit) == foregroundPID else { return "unsafe_target" }
-    }
+    if let point, IPURBridge.islandHitPID(at: point) != foregroundPID { return "unsafe_target" }
     return "collapsed"
   }
 

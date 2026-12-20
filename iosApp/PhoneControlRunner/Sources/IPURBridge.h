@@ -65,6 +65,9 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
 /// server cannot answer.
 + (nullable id)accessibilityElementAtPoint:(CGPoint)point NS_SWIFT_NAME(accessibilityElement(at:));
 
+/// System-wide hit for island and top-edge checks. Zero means the owner is unknown.
++ (int)islandHitPIDAtPoint:(CGPoint)point NS_SWIFT_NAME(islandHitPID(at:));
+
 /// Same, with the probe point computed only when the hit-test needs it.
 + (nullable id)foregroundApplicationElementWithProbe:(CGPoint (NS_NOESCAPE ^)(void))probe pid:(int *)pid
   NS_SWIFT_NAME(foregroundApplicationElement(probePoint:pid:));
