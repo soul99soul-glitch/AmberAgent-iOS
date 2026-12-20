@@ -1475,13 +1475,52 @@ extension DesktopWorkspace {
 
     // MARK: - Voice Call Integration
 
+    /// Appends a visible user text/file message sent during an active voice call without
+    /// starting an independent text-composer generation (the active voice transport owns the reply).
+    @discardableResult
+    func appendVisibleVoiceCallTextMessage(
+        _ rawText: String,
+        document: DesktopImportedDocument? = nil,
+        in id: UUID
+    ) -> UUID? {
+        guard !isStorageReadOnlyLegacyFallback,
+              !isLoading, !mutatingBranchConversationIDs.contains(id), !isManagingBackup,
+              loadedConversationIDs.contains(id),
+              let index = conversations.firstIndex(where: { $0.id == id }) else {
+            return nil
+        }
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || document != nil else { return nil }
+        let attachments = document.map { [DesktopMessageAttachment($0)] } ?? []
+        let displayText = trimmed.isEmpty ? (document.map { "请朗读《\($0.name)》" } ?? "") : trimmed
+        guard var message = try? provider.userMessage(id: UUID(), text: displayText, attachments: attachments) else {
+            return nil
+        }
+        message.state = .complete
+        let convString = id.uuidString.lowercased()
+        message.originRef = DesktopMessageOriginRef(
+            conversationId: convString,
+            originLedgerId: "local:\(convString)",
+            eventId: message.id.uuidString.lowercased()
+        )
+        conversations[index].messages.append(message)
+        if conversations[index].messages.count == 1 {
+            conversations[index].title = String(displayText.prefix(60))
+            persistMetadata(conversations[index])
+        }
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+        return message.id
+    }
+
     /// Submits a spoken user utterance into the active conversation and starts generation,
     /// returning the run token and initial assistant message ID for live delta streaming.
     func sendVoiceCallMessage(
         _ rawText: String,
         in id: UUID,
         delegationItemId: String? = nil,
-        voiceCallID: String? = nil
+        voiceCallID: String? = nil,
+        visibleMessageID: UUID? = nil
     ) -> (conversationID: UUID, runToken: UUID, assistantID: UUID)? {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -1497,22 +1536,29 @@ extension DesktopWorkspace {
         do {
             let request = try requestConfiguration(conversationID: id)
 
-            var message = try provider.userMessage(id: UUID(), text: text, attachments: [])
-            let convString = id.uuidString.lowercased()
-            message.originRef = DesktopMessageOriginRef(
-                conversationId: convString,
-                originLedgerId: "local:\(convString)",
-                eventId: message.id.uuidString.lowercased()
-            )
-            if let delegationItemId {
-                try message.markVoiceDelegation(itemId: delegationItemId)
-            } else if let voiceCallID {
-                message.markVoiceCallTranscript(callID: voiceCallID)
-            }
-            conversations[index].messages.append(message)
-            if delegationItemId == nil && conversations[index].messages.count == 1 {
-                conversations[index].title = String(text.prefix(60))
-                persistMetadata(conversations[index])
+            let triggerID: UUID
+            if let visibleMessageID,
+               conversations[index].messages.contains(where: { $0.id == visibleMessageID }) {
+                triggerID = visibleMessageID
+            } else {
+                var message = try provider.userMessage(id: UUID(), text: text, attachments: [])
+                let convString = id.uuidString.lowercased()
+                message.originRef = DesktopMessageOriginRef(
+                    conversationId: convString,
+                    originLedgerId: "local:\(convString)",
+                    eventId: message.id.uuidString.lowercased()
+                )
+                if let delegationItemId {
+                    try message.markVoiceDelegation(itemId: delegationItemId)
+                } else if let voiceCallID {
+                    message.markVoiceCallTranscript(callID: voiceCallID)
+                }
+                conversations[index].messages.append(message)
+                if delegationItemId == nil && conversations[index].messages.count == 1 {
+                    conversations[index].title = String(text.prefix(60))
+                    persistMetadata(conversations[index])
+                }
+                triggerID = message.id
             }
 
             let previousTokens = Set(activeTaskOrder)
@@ -1521,10 +1567,10 @@ extension DesktopWorkspace {
                 conversationID: id,
                 configuration: request.0,
                 apiKey: request.1,
-                triggerUserMessageID: message.id,
+                triggerUserMessageID: triggerID,
                 taskTitle: taskTitle,
                 statusInput: text,
-                voiceCallID: delegationItemId == nil ? voiceCallID : nil,
+                voiceCallID: delegationItemId == nil && visibleMessageID == nil ? voiceCallID : nil,
                 isVoiceDelegation: delegationItemId != nil
             )
 

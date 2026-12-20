@@ -178,17 +178,26 @@ struct DesktopPluginToolManifest: Codable, Equatable, Identifiable, Sendable {
     var effect: DesktopToolEffect = .pure
     var entry: String
     var parametersJSON: String
+    var outputSchemaJSON: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case name, description, effect, entry, script, parametersJSON = "parameters_json", inputSchema = "input_schema", inputs
+        case name, description, effect, entry, script, parametersJSON = "parameters_json", inputSchema = "input_schema", inputs, outputSchema = "output_schema", outputSchemaCamel = "outputSchema"
     }
 
-    init(name: String, description: String, effect: DesktopToolEffect = .pure, entry: String, parametersJSON: String) {
+    init(
+        name: String,
+        description: String,
+        effect: DesktopToolEffect = .pure,
+        entry: String,
+        parametersJSON: String,
+        outputSchemaJSON: String? = nil
+    ) {
         self.name = name
         self.description = description
         self.effect = effect
         self.entry = entry
         self.parametersJSON = parametersJSON
+        self.outputSchemaJSON = outputSchemaJSON
     }
 
     init(from decoder: Decoder) throws {
@@ -232,6 +241,14 @@ struct DesktopPluginToolManifest: Codable, Equatable, Identifiable, Sendable {
         } else {
             parametersJSON = #"{"type":"object","properties":{},"additionalProperties":false}"#
         }
+        if let outObj = try container.decodeIfPresent(DesktopRecipeJSONValue.self, forKey: .outputSchema)
+            ?? (try container.decodeIfPresent(DesktopRecipeJSONValue.self, forKey: .outputSchemaCamel)) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            outputSchemaJSON = String(decoding: try encoder.encode(outObj), as: UTF8.self)
+        } else {
+            outputSchemaJSON = nil
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -241,6 +258,11 @@ struct DesktopPluginToolManifest: Codable, Equatable, Identifiable, Sendable {
         try container.encode(effect.rawValue, forKey: .effect)
         try container.encode(entry, forKey: .entry)
         try container.encode(parametersJSON, forKey: .parametersJSON)
+        if let outputSchemaJSON,
+           let data = outputSchemaJSON.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(DesktopRecipeJSONValue.self, from: data) {
+            try container.encode(decoded, forKey: .outputSchema)
+        }
     }
 }
 

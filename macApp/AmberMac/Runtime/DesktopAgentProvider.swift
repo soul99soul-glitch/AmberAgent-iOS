@@ -802,6 +802,82 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     }
 
     func execute(tool: UIMessagePart.Tool, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
+        let startTime = Date()
+        let resolvedPluginEffect: DesktopToolEffect? = tool.toolName.hasPrefix("plugin__")
+            ? await MainActor.run { plugins?.toolEffect(for: tool.toolName) }
+            : nil
+        let effect = DesktopToolRegistry.effect(
+            for: tool.toolName,
+            arguments: tool.input,
+            pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
+        )
+        let outcome = await executeCore(tool: tool, isUserInitiated: isUserInitiated, resolvedPluginEffect: resolvedPluginEffect, effect: effect)
+        let durationMs = max(0, Int(Date().timeIntervalSince(startTime) * 1000))
+        let status: DesktopObservabilityCallStatus
+        var errorCode: String? = nil
+        var resolvedPluginID: String? = nil
+        switch outcome {
+        case .filled(let output):
+            status = .succeeded
+            if ["plugin_install", "plugin_import", "plugin_validate", "plugin_test", "plugin_enable", "plugin_disable", "plugin_delete"].contains(tool.toolName),
+               let obj = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
+               let pid = obj["id"] as? String, !pid.isEmpty {
+                resolvedPluginID = pid
+            }
+        case .filledParts:
+            status = .succeeded
+        case .denied(let reason):
+            status = reason.contains("取消") ? .cancelled : .denied
+            errorCode = reason.contains("取消") ? "E_CANCELLED" : "E_PERMISSION_DENIED"
+        case .needsApproval:
+            status = .pending
+        case .failed(let message), .durabilityFailure(let message):
+            status = .failed
+            errorCode = DesktopObservabilityStore.classifyErrorCode(message)
+        case .outcomeUnknown:
+            status = .failed
+            errorCode = "E_OUTCOME_UNKNOWN"
+        case .replanRequired:
+            status = .failed
+            errorCode = "E_REPLAN_REQUIRED"
+        }
+        let observability = await MainActor.run { plugins?.observability ?? DesktopObservabilityStore.shared }
+        observability.recordToolExecution(
+            runID: runID.uuidString.lowercased(),
+            callId: tool.toolCallId,
+            toolName: tool.toolName,
+            effect: effect,
+            status: status,
+            durationMs: durationMs,
+            errorCode: errorCode,
+            argumentsJSON: tool.input,
+            resolvedPluginID: resolvedPluginID
+        )
+        if tool.toolName == "mcp_call_tool", status == .succeeded || status == .failed {
+            let mcpTarget = ((try? JSONSerialization.jsonObject(with: Data(tool.input.utf8)) as? [String: Any])?["name"] as? String) ?? tool.toolName
+            observability.recordEvent(
+                kind: .mcp,
+                target: mcpTarget,
+                outcome: status == .succeeded ? "succeeded" : "failed",
+                code: errorCode
+            )
+        } else if DesktopCrossDevicePhase2ToolNames.isCrossDeviceTool(tool.toolName), status == .succeeded || status == .failed {
+            observability.recordEvent(
+                kind: .crossDevice,
+                target: tool.toolName,
+                outcome: status == .succeeded ? "delivered" : "failed",
+                code: errorCode
+            )
+        }
+        return outcome
+    }
+
+    private func executeCore(
+        tool: UIMessagePart.Tool,
+        isUserInitiated: Bool,
+        resolvedPluginEffect: DesktopToolEffect?,
+        effect: DesktopToolEffect
+    ) async -> IOSAgentToolOutcome {
         guard !Task.isCancelled else { return .denied("任务已取消，工具未执行。") }
         if roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
            DesktopCrossDevicePhase2ToolNames.roundtripBlockedToolNames.contains(tool.toolName) {
@@ -834,14 +910,6 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 return .needsApproval("等待用户回答。")
             } catch { return .durabilityFailure("无法保存待回答的问题。") }
         }
-        let resolvedPluginEffect: DesktopToolEffect? = tool.toolName.hasPrefix("plugin__")
-            ? await MainActor.run { plugins?.toolEffect(for: tool.toolName) }
-            : nil
-        let effect = DesktopToolRegistry.effect(
-            for: tool.toolName,
-            arguments: tool.input,
-            pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
-        )
         let isTurnTainted = taintState.isTainted || IOSTaintEgressGate.inheritedTaint
         let autoApproveHighRiskEnabled = await MainActor.run { tasks.autoApproveHighRisk }
         let enforceTaint = !autoApproveHighRiskEnabled || policy?.autoApproveHighRisk == false
@@ -908,7 +976,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             approvedEgressAuthorization = grant
         }
         if approval, !autoApproved {
+            let obs = await MainActor.run { plugins?.observability ?? DesktopObservabilityStore.shared }
             if let decision = await tasks.decision(runID: runID, toolID: tool.toolCallId) {
+                obs.recordEvent(kind: .approval, target: tool.toolName, outcome: decision ? "approved" : "denied")
                 if !decision { return .denied("用户拒绝了这一次工具调用。") }
                 if egressApproval {
                     approvedEgressAuthorization = await MainActor.run {
@@ -956,10 +1026,22 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     } catch {
                         return .failed(error.localizedDescription)
                     }
+                } else if tool.toolName == "plugin_import" {
+                    guard let plugins else { return .failed("插件运行时未初始化。") }
+                    do {
+                        let workspaceDir = try await files.commandDirectory(conversationID: owner)
+                        let prepared = try await MainActor.run {
+                            try plugins.preparePluginImport(argumentsJSON: tool.input, workspaceDirectory: workspaceDir).prepared
+                        }
+                        approvalReason = prepared.approvalReason
+                    } catch {
+                        return .failed(error.localizedDescription)
+                    }
                 }
                 do {
                     try await tasks.requestApproval(runID: runID, approval: DesktopToolApproval(id: tool.toolCallId,
                         name: tool.toolName, arguments: tool.input, reason: approvalReason))
+                    obs.recordEvent(kind: .approval, target: tool.toolName, outcome: "requested")
                     return .needsApproval("等待用户确认这一次操作。")
                 } catch { return .durabilityFailure("无法保存工具审批，工具未执行。") }
             }
@@ -1195,23 +1277,66 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 }
                 await collaborations.cancel(id)
                 output = try Self.json(["ok": true, "run_id": id.uuidString])
-            case "plugin_list":
+            case "plugin_list", "plugins_list":
                 guard let plugins else { return .failed("插件运行时未初始化。") }
                 output = try await MainActor.run { try plugins.executePluginList() }
+            case "plugin_sdk":
+                output = try DesktopPluginStore.executePluginSDK()
+            case "plugin_validate":
+                guard let plugins else { return .failed("插件运行时未初始化。") }
+                let workspaceDir = try await files.commandDirectory(conversationID: owner)
+                output = try await MainActor.run {
+                    try plugins.executePluginValidate(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
+                }
+            case "plugin_test":
+                guard let plugins else { return .failed("插件运行时未初始化。") }
+                let workspaceDir = try await files.commandDirectory(conversationID: owner)
+                output = try await plugins.executePluginTest(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
+            case "plugin_import":
+                guard let plugins else { return .failed("插件运行时未初始化。") }
+                let workspaceDir = try await files.commandDirectory(conversationID: owner)
+                output = try await MainActor.run {
+                    try plugins.executePluginImport(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
+                }
             case "plugin_install":
                 guard let plugins else { return .failed("插件运行时未初始化。") }
                 let workspaceDir = try await files.commandDirectory(conversationID: owner)
                 output = try await MainActor.run {
                     try plugins.executePluginInstall(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
                 }
+            case "plugin_enable":
+                guard let plugins else { return .failed("插件运行时未初始化。") }
+                output = try await MainActor.run { try plugins.executePluginEnable(argumentsJSON: tool.input) }
+            case "plugin_disable":
+                guard let plugins else { return .failed("插件运行时未初始化。") }
+                output = try await MainActor.run { try plugins.executePluginDisable(argumentsJSON: tool.input) }
+            case "plugin_delete":
+                guard let plugins else { return .failed("插件运行时未初始化。") }
+                output = try await MainActor.run { try plugins.executePluginDelete(argumentsJSON: tool.input) }
             default:
                 if tool.toolName.hasPrefix("plugin__") {
                     guard let plugins else { return .failed("插件运行时未初始化。") }
                     let workspaceDir = try? await files.commandDirectory(conversationID: owner)
+                    let visibleNames = Set(await MainActor.run { exposure.visibleTools().map(\.name) })
+                    let catalog: [DesktopObservabilityCatalogEntry] = declarations
+                        .filter { visibleNames.contains($0.name) }
+                        .map { decl in
+                            let source = decl.name.hasPrefix("plugin__") ? "plugin"
+                                : (decl.name.hasPrefix("mcp_") ? "mcp" : "builtin")
+                            return DesktopObservabilityCatalogEntry(
+                                name: decl.name,
+                                description: decl.description,
+                                parametersJSON: decl.parametersJSON,
+                                needsApproval: decl.needsApproval,
+                                source: source
+                            )
+                        }
                     output = try await plugins.executeTool(
                         qualifiedName: tool.toolName,
                         argumentsJSON: tool.input,
-                        workspaceDirectory: workspaceDir
+                        workspaceDirectory: workspaceDir,
+                        runID: runID.uuidString.lowercased(),
+                        catalog: catalog
                     )
                 } else {
                     return .failed("当前桌面工具目录没有此执行器。")

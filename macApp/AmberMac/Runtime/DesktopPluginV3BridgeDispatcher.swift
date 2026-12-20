@@ -141,6 +141,87 @@ enum DesktopPluginWebViewBridgeScript {
         });
         globalThis.window = globalThis.window || globalThis;
         globalThis.window.amber = amber;
+
+        (function() {
+            const stringify = JSON.stringify;
+            const parse = JSON.parse;
+            const deepFreeze = function(value) {
+                if (value !== null && typeof value === 'object') {
+                    Object.keys(value).forEach(function(k) { deepFreeze(value[k]); });
+                    Object.freeze(value);
+                }
+                return value;
+            };
+            Object.defineProperty(globalThis, 'storage', {
+                value: Object.freeze({
+                    get: function(key) {
+                        if (typeof key !== 'string' || !key) { return null; }
+                        const raw = __amberCall('kv', 'get', [key]);
+                        if (raw === null || raw === undefined || raw === '') { return null; }
+                        if (typeof raw === 'string') {
+                            try { return parse(raw); } catch (e) { return raw; }
+                        }
+                        return raw;
+                    },
+                    set: function(key, value) {
+                        if (typeof key !== 'string' || !key) {
+                            throw new Error('storage.set: key must be a non-empty string');
+                        }
+                        const json = stringify(value);
+                        if (typeof json !== 'string') {
+                            throw new Error('storage.set: value must be JSON-serializable');
+                        }
+                        __amberCall('kv', 'set', [key, json]);
+                    },
+                    delete: function(key) {
+                        if (typeof key !== 'string' || !key) { return false; }
+                        return Boolean(__amberCall('kv', 'delete', [key]));
+                    },
+                    keys: function() {
+                        const list = __amberCall('kv', 'keys', []);
+                        return Array.isArray(list) ? list : [];
+                    }
+                }),
+                writable: false,
+                configurable: false,
+                enumerable: true
+            });
+            Object.defineProperty(globalThis, 'http', {
+                value: Object.freeze({
+                    fetch: function(url, options) {
+                        if (typeof url !== 'string' || !url.trim()) {
+                            throw new Error('http.fetch: url must be a non-empty string');
+                        }
+                        return __amberCall('http', 'fetch', [url, options && typeof options === 'object' ? options : {}]);
+                    }
+                }),
+                writable: false,
+                configurable: false,
+                enumerable: true
+            });
+            Object.defineProperty(globalThis, 'host', {
+                value: Object.freeze({
+                    catalog: function() {
+                        return deepFreeze(__amberCall('host', 'catalog', []));
+                    },
+                    plugins: function() {
+                        return deepFreeze(__amberCall('host', 'plugins', []));
+                    },
+                    executionHistory: function(options) {
+                        return deepFreeze(__amberCall('host', 'executionHistory', [options && typeof options === 'object' ? options : {}]));
+                    },
+                    metrics: function(options) {
+                        return deepFreeze(__amberCall('host', 'metrics', [options && typeof options === 'object' ? options : {}]));
+                    },
+                    events: function(options) {
+                        return deepFreeze(__amberCall('host', 'events', [options && typeof options === 'object' ? options : {}]));
+                    }
+                }),
+                writable: false,
+                configurable: false,
+                enumerable: true
+            });
+        })();
         """
     }
 
@@ -371,6 +452,10 @@ extension DesktopPluginStore {
         switch namespace {
         case "storage":
             return try handleStorageBridgeCall(plugin: plugin, method: method, args: args)
+        case "kv":
+            return try handleKVBridgeCall(plugin: plugin, method: method, args: args)
+        case "host":
+            return try handleHostObservabilityBridgeCall(method: method, args: args)
         case "settings":
             return try handleSettingsBridgeCall(plugin: plugin, method: method, args: args)
         case "workspace":

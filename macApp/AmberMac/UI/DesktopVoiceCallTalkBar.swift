@@ -5,7 +5,14 @@ import SwiftUI
 struct DesktopVoiceCallTalkBar: View {
     let session: DesktopVoiceCallSession
     let ttsLevelMeter: VoiceAudioLevelMeter
+    var pendingDocument: DesktopImportedDocument? = nil
+    var isPickingDocument: Bool = false
+    var onPickFile: (() -> Void)? = nil
+    var onClearPendingDocument: (() -> Void)? = nil
 
+    @State private var typing = false
+    @State private var draft = ""
+    @FocusState private var inputFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -32,15 +39,142 @@ struct DesktopVoiceCallTalkBar: View {
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
+            if let progress = session.reading.progress {
+                HStack(spacing: 8) {
+                    Image(systemName: "book.pages")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.accentInk)
+                    Text(progress)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    Button("停止") {
+                        session.stopReading()
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("停止朗读")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .desktopGlass(cornerRadius: 12)
+                .accessibilityIdentifier("desktop-voice-call-reading-progress")
+            }
+
             if session.phase == .failed {
                 failedBar
+            } else if typing {
+                callInputBar
             } else {
                 activeBar
             }
         }
         .scaleEffect(session.phase == .interrupted && !reduceMotion ? 0.99 : 1.0)
         .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78), value: session.phase)
+        .onChange(of: pendingDocument) { _, newDoc in
+            if newDoc != nil {
+                typing = true
+                inputFocused = true
+            }
+        }
         .accessibilityIdentifier("desktop-voice-call-talkbar")
+    }
+
+    private var canSubmitCallInput: Bool {
+        session.phase != .connecting && session.phase != .reconnecting && !isPickingDocument &&
+            (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingDocument != nil)
+    }
+
+    private func submitCallInput() {
+        guard canSubmitCallInput else { return }
+        if session.sendCallText(draft, document: pendingDocument) {
+            draft = ""
+            onClearPendingDocument?()
+            inputFocused = false
+            typing = false
+        }
+    }
+
+    private var callInputBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let doc = pendingDocument {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.accentInk)
+                    Text(doc.name)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DesktopTheme.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button {
+                        onClearPendingDocument?()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("移除附件")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(DesktopTheme.paperDeep, in: Capsule())
+            }
+
+            HStack(spacing: 8) {
+                if let onPickFile {
+                    Button(action: onPickFile) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.inkSecondary)
+                            .frame(width: 32, height: 32)
+                            .background(DesktopTheme.paperDeep, in: Circle())
+                    }
+                    .buttonStyle(DesktopPressButtonStyle())
+                    .help("选择 Markdown 或 TXT 文件朗读")
+                    .accessibilityLabel("添加附件")
+                }
+
+                TextField("通话中发消息", text: $draft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5))
+                    .focused($inputFocused)
+                    .onAppear { inputFocused = typing }
+                    .onSubmit { submitCallInput() }
+                    .accessibilityIdentifier("desktop-voice-call-text-input")
+
+                Button {
+                    inputFocused = false
+                    typing = false
+                } label: {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .frame(width: 32, height: 32)
+                        .background(DesktopTheme.paperDeep, in: Circle())
+                }
+                .buttonStyle(DesktopPressButtonStyle())
+                .help("返回语音通话栏")
+                .accessibilityLabel("返回通话栏")
+
+                Button(action: submitCallInput) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 24))
+                        .foregroundStyle(canSubmitCallInput ? DesktopTheme.accent : DesktopTheme.inkTertiary)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSubmitCallInput)
+                .help("发送给语音助手")
+                .accessibilityLabel("发送给语音助手")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .desktopGlass(cornerRadius: 22, highlighted: true)
     }
 
     private var activeBar: some View {
@@ -146,6 +280,37 @@ struct DesktopVoiceCallTalkBar: View {
                 .help("打断当前说话")
                 .accessibilityLabel("打断说话")
                 .transition(.scale(scale: 0.7).combined(with: .opacity))
+            }
+
+            // Mid-call text input toggle
+            Button {
+                typing = true
+                inputFocused = true
+            } label: {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .frame(width: 34, height: 34)
+                    .background(DesktopTheme.paperDeep, in: Circle())
+            }
+            .buttonStyle(DesktopPressButtonStyle())
+            .help("通话中打字发消息")
+            .accessibilityLabel("通话中打字")
+            .accessibilityIdentifier("desktop-voice-call-keyboard")
+
+            // Pick .md / .txt file for segmented reading
+            if let onPickFile {
+                Button(action: onPickFile) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .frame(width: 34, height: 34)
+                        .background(DesktopTheme.paperDeep, in: Circle())
+                }
+                .buttonStyle(DesktopPressButtonStyle())
+                .help("选择 Markdown / TXT 文件朗读")
+                .accessibilityLabel("通话中选择文件")
+                .accessibilityIdentifier("desktop-voice-call-file-picker")
             }
 
             // Mute toggle

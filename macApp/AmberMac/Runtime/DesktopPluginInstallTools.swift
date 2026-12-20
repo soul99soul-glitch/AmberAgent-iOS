@@ -43,6 +43,9 @@ extension DesktopPluginStore {
     func resolveWorkspacePluginSource(path rawPath: String, workspaceDirectory: URL? = nil) throws -> URL {
         let rootDirectory = workspaceDirectory ?? self.workspaceDirectory
         var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/workspace/") {
+            trimmed = String(trimmed.dropFirst("/workspace/".count))
+        }
         guard !trimmed.isEmpty,
               !trimmed.hasPrefix("/"),
               !trimmed.hasPrefix("~"),
@@ -313,6 +316,299 @@ extension DesktopPluginStore {
 
         let v3Summary = permissionSummary.isEmpty ? "" : "v3 权限：" + permissionSummary.joined(separator: "；") + "；"
         return "\(header)。申请权限 — \(v3Summary) \(networkSummary)；\(workspaceSummary)；\(toolsSummary)。请在 Mac 上核对后批准或拒绝。"
+    }
+
+    // MARK: - Cross-Platform Dynamic Plugin Management Tools (§1 & §3.5)
+
+    private static func nonEmptyOptionalString(_ args: [String: Any], keys: String...) -> String? {
+        for key in keys {
+            if let raw = args[key] as? String {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return nil
+    }
+
+    private func candidatePackageHash(at sourceURL: URL, manifest: DesktopPluginManifest) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let manifestData = (try? encoder.encode(manifest)) ?? Data()
+        let scriptURL = sourceURL.appendingPathComponent(manifest.main)
+        let scriptSource = (try? String(contentsOf: scriptURL, encoding: .utf8)) ?? ""
+        return DesktopObservabilityStore.packageHash(manifestJSON: manifestData, scriptSource: scriptSource)
+    }
+
+    func preparePluginImport(argumentsJSON: String, workspaceDirectory: URL? = nil) throws -> (prepared: DesktopPreparedPluginInstall, candidateHash: String, enableOnImport: Bool) {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DesktopRuntimeError.message("plugin_import 参数须为合法 JSON 对象。")
+        }
+        let workspacePath = Self.nonEmptyOptionalString(args, keys: "workspace_directory", "path")
+        let archivePath = Self.nonEmptyOptionalString(args, keys: "archive_path")
+        if workspacePath != nil && archivePath != nil {
+            throw DesktopRuntimeError.message("plugin_import 不能同时提供 workspace_directory 与 archive_path，请只提供其中一项。")
+        }
+        if archivePath != nil {
+            throw DesktopRuntimeError.message("macOS 端暂不支持归档文件导入，请传入会话工作区插件目录 workspace_directory。")
+        }
+        guard let resolvedPath = workspacePath else {
+            throw DesktopRuntimeError.message("plugin_import 缺少必填参数 workspace_directory。")
+        }
+        let sourceURL = try resolveWorkspacePluginSource(path: resolvedPath, workspaceDirectory: workspaceDirectory)
+        let plan = try inspectPluginPackage(at: sourceURL)
+        let manifest = plan.manifest
+        let hash = candidatePackageHash(at: sourceURL, manifest: manifest)
+        if let expectedHash = Self.nonEmptyOptionalString(args, keys: "expected_candidate_hash", "expected_hash"),
+           expectedHash.lowercased() != hash.lowercased() {
+            throw DesktopRuntimeError.message("插件候选包哈希不匹配（期望 \(expectedHash)，实际 \(hash)）。")
+        }
+
+        let overwriteExplicit = args["overwrite"] as? Bool
+        let enableOnImport = (args["enable"] as? Bool) ?? true
+        let installKind: DesktopPreparedPluginInstall.InstallKind
+        let versionComparison: String?
+        if let existing = plugins.first(where: { $0.id == manifest.id && !$0.isBuiltIn }) {
+            let oldVersion = existing.manifest.version
+            let newVersion = manifest.version
+            let comparison = "v\(oldVersion) → v\(newVersion)"
+            let isUpgrade = Self.compareVersions(newVersion, oldVersion) == .orderedDescending
+            let kind: DesktopPreparedPluginInstall.InstallKind = isUpgrade
+                ? .upgrade(previousVersion: oldVersion)
+                : .overwrite(previousVersion: oldVersion)
+            if overwriteExplicit == false {
+                throw DesktopRuntimeError.message(
+                    "同名插件「\(manifest.name)」（\(manifest.id)）已安装（\(kind.actionLabel)：\(comparison)），且 overwrite=false。"
+                )
+            }
+            installKind = kind
+            versionComparison = comparison
+        } else {
+            installKind = .fresh
+            versionComparison = nil
+        }
+
+        let approvalReason = Self.buildInstallApprovalReason(
+            manifest: manifest,
+            installKind: installKind,
+            versionComparison: versionComparison,
+            permissionSummary: manifest.isV3 ? plan.humanReadableSummaryLines : []
+        )
+        let prepared = DesktopPreparedPluginInstall(
+            sourceURL: sourceURL,
+            manifest: manifest,
+            installKind: installKind,
+            versionComparison: versionComparison,
+            approvalReason: approvalReason
+        )
+        return (prepared, hash, enableOnImport)
+    }
+
+    func executePluginImport(argumentsJSON: String, workspaceDirectory: URL? = nil) throws -> String {
+        let (prepared, hash, enableOnImport) = try preparePluginImport(argumentsJSON: argumentsJSON, workspaceDirectory: workspaceDirectory)
+        let installedID = try importPlugin(from: prepared.sourceURL)
+        if !enableOnImport {
+            try? setPluginEnabled(installedID, enabled: false)
+        } else if let existing = plugins.first(where: { $0.id == installedID }), !existing.enabled {
+            try? setPluginEnabled(installedID, enabled: true)
+        }
+        let installed = plugins.first(where: { $0.id == installedID })
+        let enabled = installed?.enabled ?? enableOnImport
+        let qualifiedTools = prepared.manifest.tools.map { tool in
+            installed?.qualifiedToolName(tool.name) ?? "plugin__\(installedID)__\(tool.name)"
+        }
+        var payload: [String: Any] = [
+            "ok": true,
+            "id": installedID,
+            "name": prepared.manifest.name,
+            "version": prepared.manifest.version,
+            "enabled": enabled,
+            "candidate_hash": hash,
+            "package_hash": installed?.packageHash ?? hash,
+            "action": prepared.installKind.actionCode,
+            "tools": qualifiedTools
+        ]
+        if let previousVersion = prepared.installKind.previousVersion {
+            payload["previous_version"] = previousVersion
+        }
+        return try Self.encodeJSONObject(payload)
+    }
+
+    func executePluginValidate(argumentsJSON: String, workspaceDirectory: URL? = nil) throws -> String {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DesktopRuntimeError.message("plugin_validate 参数须为合法 JSON 对象。")
+        }
+        guard let rawPath = Self.nonEmptyOptionalString(args, keys: "workspace_directory", "path") else {
+            throw DesktopRuntimeError.message("plugin_validate 缺少必填参数 workspace_directory。")
+        }
+        let sourceURL = try resolveWorkspacePluginSource(path: rawPath, workspaceDirectory: workspaceDirectory)
+        let plan = try inspectPluginPackage(at: sourceURL)
+        let manifest = plan.manifest
+        let hash = candidatePackageHash(at: sourceURL, manifest: manifest)
+        return try Self.encodeJSONObject([
+            "ok": true,
+            "id": manifest.id,
+            "name": manifest.name,
+            "version": manifest.version,
+            "schema": manifest.schema,
+            "candidate_hash": hash,
+            "tools": manifest.tools.map { "plugin__\(manifest.id)__\($0.name)" }
+        ])
+    }
+
+    func executePluginTest(argumentsJSON: String, workspaceDirectory: URL? = nil) async throws -> String {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DesktopRuntimeError.message("plugin_test 参数须为合法 JSON 对象。")
+        }
+        guard let rawPath = Self.nonEmptyOptionalString(args, keys: "workspace_directory", "path") else {
+            throw DesktopRuntimeError.message("plugin_test 缺少必填参数 workspace_directory。")
+        }
+        guard let toolName = Self.nonEmptyOptionalString(args, keys: "tool", "tool_name") else {
+            throw DesktopRuntimeError.message("plugin_test 缺少必填参数 tool。")
+        }
+        let sourceURL = try resolveWorkspacePluginSource(path: rawPath, workspaceDirectory: workspaceDirectory)
+        let (manifest, _, _) = try Self.loadAndValidateImportSource(from: sourceURL)
+        guard let tool = manifest.tools.first(where: { $0.name == toolName }) else {
+            throw DesktopRuntimeError.message("候选插件 \(manifest.id) 不包含工具 \(toolName)。")
+        }
+        let scriptURL = sourceURL.appendingPathComponent(manifest.main)
+        let scriptSource = FileManager.default.fileExists(atPath: scriptURL.path)
+            ? try String(contentsOf: scriptURL, encoding: .utf8)
+            : ""
+        let hash = candidatePackageHash(at: sourceURL, manifest: manifest)
+        let inputsObj = (args["inputs"] as? [String: Any]) ?? (args["arguments"] as? [String: Any]) ?? [:]
+        let inputsData = try JSONSerialization.data(withJSONObject: inputsObj, options: [.sortedKeys])
+        if let inputSchema = try? DesktopPluginJSONSchema.decode(jsonString: tool.parametersJSON),
+           let issue = inputSchema.validateJSONData(inputsData).first {
+            throw DesktopRuntimeError.message("试运行输入不符合 input_schema（\(issue)）。")
+        }
+        let ephemeralPlugin = DesktopInstalledPlugin(
+            manifest: manifest,
+            scriptSource: scriptSource,
+            enabled: true,
+            isBuiltIn: false,
+            lastSyncStatus: nil
+        )
+        let rawOutput = try await evaluateJSTool(
+            plugin: ephemeralPlugin,
+            tool: tool,
+            argumentsData: inputsData,
+            workspaceDirectory: workspaceDirectory
+        )
+        let parsedResult = (try? JSONSerialization.jsonObject(with: Data(rawOutput.utf8))) ?? rawOutput
+        var payload: [String: Any] = [
+            "ok": true,
+            "id": manifest.id,
+            "tool": tool.name,
+            "candidate_hash": hash,
+            "candidate_test": true,
+            "registered": false,
+            "result": parsedResult
+        ]
+        if let expected = args["expected_result"] {
+            let expectedData = try JSONSerialization.data(withJSONObject: expected, options: [.fragmentsAllowed])
+            let actualData = try JSONSerialization.data(withJSONObject: parsedResult, options: [.fragmentsAllowed])
+            let expectedVal = try? JSONDecoder().decode(DesktopRecipeJSONValue.self, from: expectedData)
+            let actualVal = try? JSONDecoder().decode(DesktopRecipeJSONValue.self, from: actualData)
+            let matched = expectedVal != nil && expectedVal == actualVal
+            payload["expected_match"] = matched
+            if !matched {
+                payload["ok"] = false
+                payload["error"] = "实际结果与 expected_result 不一致。"
+            }
+        }
+        return try Self.encodeJSONObject(payload)
+    }
+
+    func executePluginEnable(argumentsJSON: String) throws -> String {
+        try executePluginToggle(argumentsJSON: argumentsJSON, enabled: true)
+    }
+
+    func executePluginDisable(argumentsJSON: String) throws -> String {
+        try executePluginToggle(argumentsJSON: argumentsJSON, enabled: false)
+    }
+
+    private func executePluginToggle(argumentsJSON: String, enabled: Bool) throws -> String {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DesktopRuntimeError.message("插件启停参数须为合法 JSON 对象。")
+        }
+        guard let id = Self.nonEmptyOptionalString(args, keys: "id", "plugin_id") else {
+            throw DesktopRuntimeError.message("缺少必填参数 id。")
+        }
+        guard let plugin = plugins.first(where: { $0.id == id }) else {
+            throw DesktopRuntimeError.message("找不到插件：\(id)。")
+        }
+        if let expectedHash = Self.nonEmptyOptionalString(args, keys: "expected_hash", "expected_candidate_hash"),
+           expectedHash.lowercased() != plugin.packageHash.lowercased() {
+            throw DesktopRuntimeError.message("插件哈希不匹配。")
+        }
+        try setPluginEnabled(id, enabled: enabled)
+        return try Self.encodeJSONObject([
+            "ok": true,
+            "id": id,
+            "enabled": enabled
+        ])
+    }
+
+    func executePluginDelete(argumentsJSON: String) throws -> String {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DesktopRuntimeError.message("plugin_delete 参数须为合法 JSON 对象。")
+        }
+        guard let id = Self.nonEmptyOptionalString(args, keys: "id", "plugin_id") else {
+            throw DesktopRuntimeError.message("plugin_delete 缺少必填参数 id。")
+        }
+        guard let plugin = plugins.first(where: { $0.id == id }) else {
+            throw DesktopRuntimeError.message("找不到插件：\(id)。")
+        }
+        if let expectedHash = Self.nonEmptyOptionalString(args, keys: "expected_hash", "expected_candidate_hash"),
+           expectedHash.lowercased() != plugin.packageHash.lowercased() {
+            throw DesktopRuntimeError.message("插件哈希不匹配。")
+        }
+        try removePlugin(id: id)
+        return try Self.encodeJSONObject([
+            "ok": true,
+            "id": id,
+            "deleted": true
+        ])
+    }
+
+    nonisolated static func executePluginSDK() throws -> String {
+        let payload: [String: Any] = [
+            "ok": true,
+            "schemas": [DesktopPluginManifest.schemaV1, DesktopPluginManifest.schemaV2, DesktopPluginManifest.schemaV3],
+            "workflow": [
+                "先用 tool_search / plugins_list / plugin_list 检查已有能力。",
+                "在当前会话工作区创建 <id>/plugin.json 与 <id>/main.js，调用 plugin_validate 校验并调用 plugin_test 试运行。",
+                "调用 plugin_import(workspace_directory) 一步导入并默认启用（审批通过或全自动模式下生效），或使用 plugin_install / plugin_enable / plugin_disable / plugin_delete 管理。"
+            ],
+            "json_schema_keywords": [
+                "type", "properties", "required", "items", "additionalProperties", "enum", "description",
+                "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "default"
+            ],
+            "javascript_globals": [
+                "storage": "插件专属持久化 KV（上限 1 MiB，无需工作区权限）：storage.get(key) / storage.set(key, value) / storage.delete(key) / storage.keys()。",
+                "http": "受控 HTTPS 请求（仅允许 capabilities.networkDomains 白名单含重定向校验，响应上限 512 KiB）：http.fetch(url, { method, headers, body, timeoutMs }) -> { ok, status, headers, text, json }。",
+                "host": [
+                    "host.catalog()": "深冻结只读工具元数据快照 [{ name, description, parameters, required, needsApproval, source }]。",
+                    "host.plugins()": "深冻结只读已安装插件脱敏元数据 [{ id, name, version, enabled, tools, packageHash, errorCode }]。",
+                    "host.executionHistory({ scope, limit })": "当前任务（scope='current_task'，默认 limit=100，范围 1...200）工具执行元数据（精确 8 字段：callId, toolName, sequence, status, durationMs, errorCode, verificationStatus, verificationOf；不含原始参数或输出正文）。",
+                    "host.metrics(options?)": "有上限环形窗口（上限 300 条，scope='recent'|'current_task'，可选 sinceMs）成功率/失败率/平均耗时/P95 耗时与按工具统计。",
+                    "host.events(options?)": "白名单生命周期事件（上限 150 条，limit 默认 50 范围 1...150，kind 仅限 approval|plugin|mcp|cross_device|lifecycle，可选 sinceMs），返回 [{ ts, kind, target, outcome, code }]。"
+                ],
+                "amber": "保留完整 macOS Plugin V3 兼容桥（amber.settings / amber.storage / amber.http / amber.workspace / amber.commands / amber.events / amber.ui / amber.agent）。"
+            ],
+            "limits": [
+                "max_kv_bytes": DesktopPluginStore.maxKVStorageBytes,
+                "max_http_response_bytes": DesktopPluginStore.maxHTTPResponseBytes,
+                "max_execution_history_ring": DesktopObservabilityStore.maxExecutionEntries,
+                "max_events_ring": DesktopObservabilityStore.maxEventEntries
+            ]
+        ]
+        return try Self.encodeJSONObject(payload)
     }
 
 }

@@ -27,6 +27,7 @@ enum DesktopSubagentToolPolicy {
     static let deniedToolNames: Set<String> = ["workspace_file_write", "workspace_artifact_delete", "terminal_exec",
         "mcp_call_tool", "memory_tool", "skill_enable", "skill_disable", "generate_image",
         "subagent_dispatch", "model_council_run", "interrupt_agent", "plugin_install",
+        "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete",
         "bot_create", "bot_list", "bot_send_message", "react_to_message"]
 
     /// Custom members (no built-in role) get every read-only tool, like iOS custom roles.

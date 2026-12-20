@@ -82,8 +82,30 @@ enum DesktopToolRegistry {
         exaFindSimilarDeclaration,
         declaration("terminal_exec", "在当前会话工作区执行一条macOS shell命令；每次需要批准，返回真实退出码和输出。", properties: ["command": "string"], required: ["command"], approval: true),
         declaration("plugin_list", "列出已安装的插件、版本和启用状态；只读，免审批。", properties: [:]),
+        declaration("plugins_list", "列出已安装的插件、版本和启用状态（plugin_list 跨端兼容别名）；只读，免审批。", properties: [:]),
+        declaration("plugin_sdk", "查看 Amber 插件开发契约、JSON Schema 关键字（含 minItems/maxItems/minLength/maxLength/minimum/maximum/default）与全局 storage/http/host 只读观测 SDK 文档；只读，免审批。", properties: [:]),
+        declaration("plugin_validate", "校验当前会话工作区内的候选插件包（plugin.json 与 JSON Schema），返回候选哈希；只读，免审批。",
+            properties: ["workspace_directory": "string", "path": "string"]),
+        DesktopToolDeclaration(
+            name: "plugin_test",
+            description: "在不安装或修改现网插件的前提下，使用样例输入试运行工作区候选插件的一个工具；只读，免审批。",
+            parametersJSON: #"{"type":"object","properties":{"workspace_directory":{"type":"string"},"path":{"type":"string"},"tool":{"type":"string"},"inputs":{"type":"object"},"expected_result":{}},"required":["tool"],"additionalProperties":false}"#,
+            needsApproval: false
+        ),
+        DesktopToolDeclaration(
+            name: "plugin_import",
+            description: "从当前会话工作区一步导入插件并默认启用（enable 默认 true，空字符串可选参数按缺省处理）；高风险操作，需在 Mac 上批准或全自动策略放行。",
+            parametersJSON: #"{"type":"object","properties":{"workspace_directory":{"type":"string"},"archive_path":{"type":"string"},"path":{"type":"string"},"expected_candidate_hash":{"type":"string"},"enable":{"type":"boolean"},"overwrite":{"type":"boolean"}},"additionalProperties":false}"#,
+            needsApproval: true
+        ),
         declaration("plugin_install", "从当前会话工作区内的插件目录或 plugin.json 路径安装插件；高风险操作，需在 Mac 上批准，同名插件已存在时须设置 overwrite=true。",
             properties: ["path": "string", "overwrite": "boolean"], required: ["path"], approval: true),
+        declaration("plugin_enable", "按插件 id 启用已安装的插件（expected_hash 可选）；需批准。",
+            properties: ["id": "string", "expected_hash": "string"], required: ["id"], approval: true),
+        declaration("plugin_disable", "按插件 id 停用已安装的插件（expected_hash 可选）；需批准。",
+            properties: ["id": "string", "expected_hash": "string"], required: ["id"], approval: true),
+        declaration("plugin_delete", "按插件 id 删除已安装的第三方插件（expected_hash 可选）；高风险操作，需批准。",
+            properties: ["id": "string", "expected_hash": "string"], required: ["id"], approval: true),
         agentSoulGetDeclaration,
         agentSoulUpdateDeclaration,
         reactToMessageDeclaration,
@@ -295,7 +317,8 @@ enum DesktopToolRegistry {
             return declared == .sideEffect || declared == .idempotent
         }
         return name == "terminal_exec" || name == "workspace_artifact_delete" || name == "mcp_call_tool"
-            || name == "interrupt_agent" || name == "plugin_install"
+            || name == "interrupt_agent" || name == "plugin_install" || name == "plugin_import"
+            || name == "plugin_enable" || name == "plugin_disable" || name == "plugin_delete"
     }
 
     static let diffPreviewLimit = 400
@@ -501,7 +524,8 @@ enum DesktopToolRegistry {
         switch name {
         case "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
-             "plugin_list", "agent_soul_get", "bot_list", "get_time_info", CurrentLocationTool.name, "todo_list",
+             "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
+             "agent_soul_get", "bot_list", "get_time_info", CurrentLocationTool.name, "todo_list",
              GenUINativeSurface.renderNativeToolName,
              GenUINativeSurface.renderLiveToolName: return .pure
         case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message",

@@ -33,11 +33,15 @@ extension DesktopPluginStore {
             headers: headers,
             body: bodyData
         )
+        guard data.count <= Self.maxHTTPResponseBytes else {
+            throw DesktopRuntimeError.message("外部响应超过 512 KiB 上限：\(host)")
+        }
         let bodyText = String(decoding: data, as: UTF8.self)
         let parsedJSON = (try? JSONSerialization.jsonObject(with: data)) ?? NSNull()
         return try Self.encodeAnyJSON([
             "ok": (200...299).contains(status),
             "status": status,
+            "headers": [String: String](),
             "body": bodyText,
             "text": bodyText,
             "json": parsedJSON
@@ -50,8 +54,14 @@ extension DesktopPluginStore {
         args: [Any],
         activeToolEffect: DesktopToolEffect?
     ) throws -> String {
-        let (request, host) = try prepareHTTPSyncBridgeCall(plugin: plugin, method: method, args: args, activeToolEffect: activeToolEffect)
-        return try Self.performSynchronousHTTPRequest(request: request, host: host, transport: httpTransport)
+        let (request, host, allowedDomains, timeoutSec) = try prepareHTTPSyncBridgeCall(plugin: plugin, method: method, args: args, activeToolEffect: activeToolEffect)
+        return try Self.performSynchronousHTTPRequest(
+            request: request,
+            host: host,
+            transport: httpTransport,
+            allowedDomains: allowedDomains,
+            timeoutSeconds: timeoutSec
+        )
     }
 
     func prepareHTTPSyncBridgeCall(
@@ -59,7 +69,7 @@ extension DesktopPluginStore {
         method: String,
         args: [Any],
         activeToolEffect: DesktopToolEffect?
-    ) throws -> (URLRequest, String) {
+    ) throws -> (URLRequest, String, [String], TimeInterval) {
         guard method == "fetch" else {
             throw DesktopRuntimeError.message("未知的 http 方法：\(method)")
         }
@@ -78,9 +88,17 @@ extension DesktopPluginStore {
         if let effect = activeToolEffect, effect == .networkRead, httpMethod != "GET" && httpMethod != "HEAD" {
             throw DesktopRuntimeError.message("只读网络工具（effect=networkRead）仅允许发起 GET/HEAD 请求，禁止 \(httpMethod) 写操作。")
         }
+        let timeoutSec: TimeInterval
+        if let rawTimeoutMs = options["timeoutMs"] as? Double, rawTimeoutMs.isFinite {
+            timeoutSec = min(max(rawTimeoutMs / 1000.0, 1.0), 20.0)
+        } else if let rawTimeoutMs = options["timeoutMs"] as? Int {
+            timeoutSec = min(max(Double(rawTimeoutMs) / 1000.0, 1.0), 20.0)
+        } else {
+            timeoutSec = 20.0
+        }
         var request = URLRequest(url: url)
         request.httpMethod = httpMethod
-        request.timeoutInterval = 20
+        request.timeoutInterval = timeoutSec
         if let headers = options["headers"] as? [String: Any] {
             for (k, v) in headers { request.setValue(String(describing: v), forHTTPHeaderField: k) }
         }
@@ -92,6 +110,7 @@ extension DesktopPluginStore {
                   let data = try? JSONSerialization.data(withJSONObject: bodyObj) {
             request.httpBody = data
         }
-        return (request, host)
+        let allowedDomains = plugin.manifest.capabilities.networkDomains.map { $0.lowercased() }
+        return (request, host, allowedDomains, timeoutSec)
     }
 }

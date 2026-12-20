@@ -28,7 +28,13 @@ extension DesktopPluginStore {
         return tool.effect
     }
 
-    func executeTool(qualifiedName: String, argumentsJSON: String, workspaceDirectory: URL? = nil) async throws -> String {
+    func executeTool(
+        qualifiedName: String,
+        argumentsJSON: String,
+        workspaceDirectory: URL? = nil,
+        runID: String? = nil,
+        catalog: [DesktopObservabilityCatalogEntry]? = nil
+    ) async throws -> String {
         guard let parsed = Self.parseQualifiedToolName(qualifiedName) else {
             throw DesktopRuntimeError.message("无效的插件工具名称：\(qualifiedName)。")
         }
@@ -49,6 +55,21 @@ extension DesktopPluginStore {
 
         let argsData = argumentsJSON.data(using: .utf8) ?? Data("{}".utf8)
         let args = (try? JSONSerialization.jsonObject(with: argsData) as? [String: Any]) ?? [:]
+
+        if !plugin.isBuiltIn,
+           let inputSchema = try? DesktopPluginJSONSchema.decode(jsonString: tool.parametersJSON),
+           let issue = inputSchema.validateJSONData(argsData).first {
+            throw DesktopRuntimeError.message("插件工具 \(tool.name) 参数校验失败（\(issue)）。")
+        }
+
+        let previousRunID = activeObservabilityRunID
+        let previousCatalogProvider = activeCatalogProvider
+        if let runID { activeObservabilityRunID = runID }
+        if let catalog { activeCatalogProvider = { catalog } }
+        defer {
+            activeObservabilityRunID = previousRunID
+            activeCatalogProvider = previousCatalogProvider
+        }
 
         // Host-native calendar: no JavaScript can reach EventKit, so the host runs these tools itself.
         if plugin.id == DesktopAppleScheduleTools.pluginID {
@@ -343,34 +364,45 @@ extension DesktopPluginStore {
     }
 
     private final class SandboxHTTPBox: @unchecked Sendable {
-        var result: Result<(Data, Int), Error>?
+        var result: Result<DesktopPluginHTTPResponse, Error>?
     }
 
-    nonisolated static func performSynchronousHTTPRequest(request: URLRequest, host: String,
-        transport: any DesktopPluginHTTPTransport) throws -> String {
+    nonisolated static func performSynchronousHTTPRequest(
+        request: URLRequest,
+        host: String,
+        transport: any DesktopPluginHTTPTransport,
+        allowedDomains: [String] = [],
+        timeoutSeconds: TimeInterval = 20
+    ) throws -> String {
         let box = SandboxHTTPBox()
         let semaphore = DispatchSemaphore(value: 0)
         let capturedRequest = request
+        let domains = allowedDomains.isEmpty ? [host] : allowedDomains
         let work = Task.detached {
             do {
-                let response = try await transport.send(request: capturedRequest)
+                let response = try await transport.sendWithHeaders(request: capturedRequest, allowedDomains: domains)
                 box.result = .success(response)
             } catch {
                 box.result = .failure(error)
             }
             semaphore.signal()
         }
-        if semaphore.wait(timeout: .now() + 22) == .timedOut {
+        let waitDuration = min(max(timeoutSeconds, 1.0), 20.0) + 2.0
+        if semaphore.wait(timeout: .now() + waitDuration) == .timedOut {
             work.cancel()
-            throw DesktopRuntimeError.message("外部请求超时（20 秒）：\(host)")
+            throw DesktopRuntimeError.message("外部请求超时（\(Int(timeoutSeconds)) 秒）：\(host)")
         }
         switch box.result {
-        case .success(let (data, status)):
-            let bodyText = String(decoding: data, as: UTF8.self)
-            let parsedJSON = (try? JSONSerialization.jsonObject(with: data)) ?? NSNull()
+        case .success(let response):
+            guard response.data.count <= DesktopPluginStore.maxHTTPResponseBytes else {
+                throw DesktopRuntimeError.message("外部响应超过 512 KiB 上限：\(host)")
+            }
+            let bodyText = String(decoding: response.data, as: UTF8.self)
+            let parsedJSON = (try? JSONSerialization.jsonObject(with: response.data)) ?? NSNull()
             let payload: [String: Any] = [
-                "ok": (200...299).contains(status),
-                "status": status,
+                "ok": (200...299).contains(response.status),
+                "status": response.status,
+                "headers": response.headers,
                 "body": bodyText,
                 "text": bodyText,
                 "json": parsedJSON
@@ -456,6 +488,10 @@ extension DesktopPluginStore {
         let frozenSettingsMap = settingsMap
         let transport = self.httpTransport
         let targetWorkspaceDir = workspaceDirectory ?? self.workspaceDirectory
+        let hostCatalogSnapshot = self.hostCatalogJSON()
+        let hostPluginsSnapshot = self.hostPluginsJSON()
+        let observabilityStore = self.observability
+        let capturedRunID = self.activeObservabilityRunID
 
         let (jsonString, updatedStorage, storageMutated) = try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<(String, [String: String], Bool), Error>) in
@@ -483,6 +519,38 @@ extension DesktopPluginStore {
                     currentStorage[key] = value
                     storageMutated = true
                 }
+                let kvGetBlock: @convention(block) (String) -> JSValue? = { key in
+                    guard let ctx = JSContext.current() else { return nil }
+                    guard !key.isEmpty, let raw = currentStorage[key] else {
+                        return JSValue(nullIn: ctx)
+                    }
+                    return JSValue(object: raw, in: ctx)
+                }
+                let kvSetBlock: @convention(block) (String, String) -> String = { key, jsonValue in
+                    guard !key.isEmpty else {
+                        return "__AMBER_ERR__:storage.set: key must be a non-empty string"
+                    }
+                    var candidate = currentStorage
+                    candidate[key] = jsonValue
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.sortedKeys]
+                    guard let encoded = try? encoder.encode(candidate),
+                          encoded.count <= DesktopPluginStore.maxKVStorageBytes else {
+                        return "__AMBER_ERR__:storage.set: quota exceeded (max 1 MiB)"
+                    }
+                    currentStorage = candidate
+                    storageMutated = true
+                    return "ok"
+                }
+                let kvDeleteBlock: @convention(block) (String) -> Bool = { key in
+                    guard !key.isEmpty else { return false }
+                    let existed = currentStorage.removeValue(forKey: key) != nil
+                    if existed { storageMutated = true }
+                    return existed
+                }
+                let kvKeysBlock: @convention(block) () -> [String] = {
+                    Array(currentStorage.keys).sorted()
+                }
                 let httpFetchBlock: @convention(block) (String, String) -> String = { urlString, optionsJSON in
                     guard let url = URL(string: urlString),
                           url.scheme?.lowercased() == "https",
@@ -500,9 +568,17 @@ extension DesktopPluginStore {
                     let optionsData = Data(optionsJSON.utf8)
                     let options = (try? JSONSerialization.jsonObject(with: optionsData) as? [String: Any]) ?? [:]
                     let method = ((options["method"] as? String) ?? "GET").uppercased()
+                    let timeoutSec: TimeInterval
+                    if let rawTimeoutMs = options["timeoutMs"] as? Double, rawTimeoutMs.isFinite {
+                        timeoutSec = min(max(rawTimeoutMs / 1000.0, 1.0), 20.0)
+                    } else if let rawTimeoutMs = options["timeoutMs"] as? Int {
+                        timeoutSec = min(max(Double(rawTimeoutMs) / 1000.0, 1.0), 20.0)
+                    } else {
+                        timeoutSec = 20.0
+                    }
                     var request = URLRequest(url: url)
                     request.httpMethod = method
-                    request.timeoutInterval = 20
+                    request.timeoutInterval = timeoutSec
                     if let headers = options["headers"] as? [String: Any] {
                         for (k, v) in headers {
                             request.setValue(String(describing: v), forHTTPHeaderField: k)
@@ -516,41 +592,34 @@ extension DesktopPluginStore {
                               let data = try? JSONSerialization.data(withJSONObject: bodyObj) {
                         request.httpBody = data
                     }
-
-                    let box = SandboxHTTPBox()
-                    let semaphore = DispatchSemaphore(value: 0)
-                    let capturedRequest = request
-                    Task.detached {
-                        do {
-                            let response = try await transport.send(request: capturedRequest)
-                            box.result = .success(response)
-                        } catch {
-                            box.result = .failure(error)
-                        }
-                        semaphore.signal()
-                    }
-                    if semaphore.wait(timeout: .now() + 22) == .timedOut {
-                        return "__AMBER_ERR__:外部请求超时（20 秒）：\(host)"
-                    }
-                    switch box.result {
-                    case .success(let (data, status)):
-                        let bodyText = String(decoding: data, as: UTF8.self)
-                        let parsedJSON = (try? JSONSerialization.jsonObject(with: data)) ?? NSNull()
-                        let payload: [String: Any] = [
-                            "ok": (200...299).contains(status),
-                            "status": status,
-                            "body": bodyText,
-                            "text": bodyText,
-                            "json": parsedJSON
-                        ]
-                        if let encoded = try? DesktopPluginStore.encodeJSONObject(payload) {
-                            return encoded
-                        }
-                        return #"{"ok":false,"status":500,"body":""}"#
-                    case .failure(let error):
+                    do {
+                        return try DesktopPluginStore.performSynchronousHTTPRequest(
+                            request: request,
+                            host: host,
+                            transport: transport,
+                            allowedDomains: allowedDomains,
+                            timeoutSeconds: timeoutSec
+                        )
+                    } catch {
                         return "__AMBER_ERR__:\(error.localizedDescription)"
-                    case .none:
-                        return "__AMBER_ERR__:外部请求未返回结果：\(host)"
+                    }
+                }
+                let hostQueryBlock: @convention(block) (String, String) -> String = { method, optionsJSON in
+                    let opts = (optionsJSON.data(using: .utf8)
+                        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+                    switch method {
+                    case "catalog":
+                        return hostCatalogSnapshot
+                    case "plugins":
+                        return hostPluginsSnapshot
+                    case "executionHistory":
+                        return observabilityStore.executionHistoryJSON(currentRunID: capturedRunID, options: opts)
+                    case "metrics":
+                        return observabilityStore.metricsJSON(currentRunID: capturedRunID, options: opts)
+                    case "events":
+                        return observabilityStore.eventsJSON(options: opts)
+                    default:
+                        return "null"
                     }
                 }
                 let workspaceReadBlock: @convention(block) (String) -> String = { relativePath in
@@ -594,7 +663,12 @@ extension DesktopPluginStore {
                 context.setObject(getSettingBlock, forKeyedSubscript: "__amberGetSetting" as NSString)
                 context.setObject(getStorageBlock, forKeyedSubscript: "__amberGetStorage" as NSString)
                 context.setObject(setStorageBlock, forKeyedSubscript: "__amberSetStorage" as NSString)
+                context.setObject(kvGetBlock, forKeyedSubscript: "__amberKVGet" as NSString)
+                context.setObject(kvSetBlock, forKeyedSubscript: "__amberKVSet" as NSString)
+                context.setObject(kvDeleteBlock, forKeyedSubscript: "__amberKVDelete" as NSString)
+                context.setObject(kvKeysBlock, forKeyedSubscript: "__amberKVKeys" as NSString)
                 context.setObject(httpFetchBlock, forKeyedSubscript: "__amberHttpFetch" as NSString)
+                context.setObject(hostQueryBlock, forKeyedSubscript: "__amberHostQuery" as NSString)
                 context.setObject(workspaceReadBlock, forKeyedSubscript: "__amberWorkspaceRead" as NSString)
                 context.setObject(workspaceWriteBlock, forKeyedSubscript: "__amberWorkspaceWrite" as NSString)
 
@@ -629,6 +703,97 @@ extension DesktopPluginStore {
                         }
                     })
                 });
+                (function() {
+                    const stringify = JSON.stringify;
+                    const parse = JSON.parse;
+                    const kvGet = globalThis.__amberKVGet;
+                    const kvSet = globalThis.__amberKVSet;
+                    const kvDelete = globalThis.__amberKVDelete;
+                    const kvKeys = globalThis.__amberKVKeys;
+                    const nativeFetch = globalThis.__amberHttpFetch;
+                    const hostQuery = globalThis.__amberHostQuery;
+                    const deepFreeze = function(value) {
+                        if (value !== null && typeof value === 'object') {
+                            Object.keys(value).forEach(function(k) { deepFreeze(value[k]); });
+                            Object.freeze(value);
+                        }
+                        return value;
+                    };
+                    Object.defineProperty(globalThis, 'storage', {
+                        value: Object.freeze({
+                            get: function(key) {
+                                if (typeof key !== 'string' || !key) { return null; }
+                                const raw = kvGet(key);
+                                if (raw === null || raw === undefined) { return null; }
+                                try { return parse(raw); } catch (e) { return raw; }
+                            },
+                            set: function(key, value) {
+                                if (typeof key !== 'string' || !key) {
+                                    throw new Error('storage.set: key must be a non-empty string');
+                                }
+                                const json = stringify(value);
+                                if (typeof json !== 'string') {
+                                    throw new Error('storage.set: value must be JSON-serializable');
+                                }
+                                __amberUnwrap(kvSet(key, json));
+                            },
+                            delete: function(key) {
+                                if (typeof key !== 'string' || !key) { return false; }
+                                return Boolean(kvDelete(key));
+                            },
+                            keys: function() {
+                                return Array.from(kvKeys() || []);
+                            }
+                        }),
+                        writable: false,
+                        configurable: false,
+                        enumerable: true
+                    });
+                    Object.defineProperty(globalThis, 'http', {
+                        value: Object.freeze({
+                            fetch: function(url, options) {
+                                if (typeof url !== 'string' || !url.trim()) {
+                                    throw new Error('http.fetch: url must be a non-empty string');
+                                }
+                                const opts = options && typeof options === 'object' ? stringify(options) : '{}';
+                                return parse(__amberUnwrap(nativeFetch(url, opts)));
+                            }
+                        }),
+                        writable: false,
+                        configurable: false,
+                        enumerable: true
+                    });
+                    Object.defineProperty(globalThis, 'host', {
+                        value: Object.freeze({
+                            catalog: function() {
+                                return deepFreeze(parse(hostQuery('catalog', '{}')));
+                            },
+                            plugins: function() {
+                                return deepFreeze(parse(hostQuery('plugins', '{}')));
+                            },
+                            executionHistory: function(options) {
+                                const opts = options && typeof options === 'object' ? stringify(options) : '{}';
+                                return deepFreeze(parse(hostQuery('executionHistory', opts)));
+                            },
+                            metrics: function(options) {
+                                const opts = options && typeof options === 'object' ? stringify(options) : '{}';
+                                return deepFreeze(parse(hostQuery('metrics', opts)));
+                            },
+                            events: function(options) {
+                                const opts = options && typeof options === 'object' ? stringify(options) : '{}';
+                                return deepFreeze(parse(hostQuery('events', opts)));
+                            }
+                        }),
+                        writable: false,
+                        configurable: false,
+                        enumerable: true
+                    });
+                })();
+                delete globalThis.__amberKVGet;
+                delete globalThis.__amberKVSet;
+                delete globalThis.__amberKVDelete;
+                delete globalThis.__amberKVKeys;
+                delete globalThis.__amberHostQuery;
                 """
                 context.evaluateScript(bootstrap)
                 context.evaluateScript(plugin.scriptSource)
