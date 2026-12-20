@@ -274,9 +274,10 @@ struct ChatSubAgentPixelAvatar: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
 
     private var shouldAnimate: Bool {
-        isRunning && !reduceMotion && scenePhase != .background
+        isRunning && !reduceMotion && scenePhase == .active && !isUnderlyingSheetPresented
     }
 
     var body: some View {

@@ -325,25 +325,6 @@ final class ChatAsyncReActLoopTests: XCTestCase {
             params: IOSChatForegroundFixtures.makeParams(toolNames: []).replacingReasoningLevel(.high))
         XCTAssertEqual(simpleProvider.recordedParams.map(\.reasoningLevel), [.high], "不再对前台首轮强制降推理")
         XCTAssertEqual(simpleResult.messages.filter { $0.role == .assistant }.count, 1, "简单问题不强制二次调用")
-        let split = IOSChatForegroundFixtures.assistantMessage(parts: [
-            UIMessagePart.Text(text: "结论<amber-", metadata: nil),
-            UIMessagePart.Text(text: "continue/>", metadata: nil)
-        ])
-        XCTAssertEqual(IOSAssistantContinuationMarker.filteredMessage(split, final: false).parts
-            .compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(), "结论")
-        let tagged = "<amber-continue>梳理二人的交往|分析共同经历|整理友谊细节</amber-continue>"
-        let attributeTag = "<amber-continue stages=\"梳理两人交往|正在分析关系\"/>"
-        for marker in [tagged, attributeTag, "<amber-continue/>"] {
-            for length in 1...marker.count {
-                XCTAssertEqual(IOSAssistantContinuationMarker.filteredText("结论" + String(marker.prefix(length)), final: false),
-                               "结论", "完整或未闭合的控制标记及阶段都不能闪现在正文")
-            }
-        }
-        let attribute = IOSChatForegroundFixtures.assistantText("结论<amber-continue stages=\"梳理两人交往|正在分析关系\"/>")
-        XCTAssertTrue(IOSAssistantContinuationMarker.contains(in: attribute))
-        XCTAssertEqual(IOSAssistantContinuationMarker.stages(in: attribute), ["正在梳理两人交往", "正在分析关系"])
-        XCTAssertEqual(IOSAssistantContinuationMarker.filteredMessage(attribute, final: true).toText(), "结论")
-        XCTAssertEqual(IOSAssistantContinuationMarker.filteredText("结论<amber-continue>未闭合阶段", final: true), "结论")
         XCTAssertEqual(ChatToolStepModel.activeProgressTitle(toolName: "search_web", input: #"{"query":"刘禹锡和柳宗元"}"#),
                        "正在查找「刘禹锡和柳宗元」")
         XCTAssertEqual(ChatToolStepModel.activeProgressTitle(toolName: "scrape_web", input: #"{"url":"https://example.com/article?token=secret"}"#),
@@ -446,8 +427,6 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         let backfillProjection = cachedProjection([aUser, visibleFormerStatus, visible, laterUpdated], event: .toolResultAppended, revision: 3)
         XCTAssertTrue(try XCTUnwrap(backfillProjection.messageEntry(for: visibleID)).isAssistantContinuation,
                       "历史状态变为正文时须重新计算后续标题")
-        let plain = IOSChatForegroundFixtures.assistantText("普通流式正文")
-        XCTAssertTrue(IOSAssistantContinuationMarker.filteredMessage(plain, final: false) === plain)
         provider.send(IOSChatForegroundFixtures.assistantMessage(parts: [
             UIMessagePart.Reasoning(reasoning: "正在分析", createdAt: timestamp, finishedAt: nil, metadata: nil)
         ]))

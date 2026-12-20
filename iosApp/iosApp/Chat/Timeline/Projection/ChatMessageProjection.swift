@@ -600,20 +600,6 @@ enum ChatMessageProjector {
 
 }
 
-enum ChatInsertionAnimationPolicy {
-    static func animatedInsertionItemIDs(
-        previousItemIDs: [String],
-        rows: [ChatMessageRowModel]
-    ) -> [String] {
-        let previous = Set(previousItemIDs)
-        return rows.compactMap { row in
-            guard row.canAnimateInsertion else { return nil }
-            let itemID = "message-\(row.messageId)"
-            return previous.contains(itemID) ? nil : itemID
-        }
-    }
-}
-
 /// L1 content signatures for message parts.
 ///
 /// Tool outputs in phone automation carry 100–200 KB base64 screenshots per step

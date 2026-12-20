@@ -155,7 +155,6 @@ final class ProviderRegistryStoreTests: XCTestCase {
         XCTAssertTrue(ChatProviderConfiguration.supportsChatStreaming(provider))
         XCTAssertNil(ChatProviderConfiguration.issue(for: model, provider: provider))
         XCTAssertTrue(registry.canActivate(provider))
-        XCTAssertTrue(ProviderRouteKind.isEditablePreset(provider))
     }
 
     func testMiMoSupportsChatSelectionAndBothAuthenticationModes() {
@@ -181,7 +180,6 @@ final class ProviderRegistryStoreTests: XCTestCase {
             XCTAssertNil(ChatProviderConfiguration.issue(for: provider.models[0], provider: provider))
             XCTAssertEqual(ChatProviderConfiguration.configuredChatModels(in: [provider]).count, 1)
             XCTAssertTrue(registry.canActivate(provider))
-            XCTAssertTrue(ProviderRouteKind.isEditablePreset(provider))
 
             let missingKey = makeOpenAIProvider(
                 useResponseApi: false, apiKey: "", brand: .mimo,

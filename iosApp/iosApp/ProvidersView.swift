@@ -1,19 +1,6 @@
 import SwiftUI
 import Shared
 
-enum ProviderRouteKind: String, Hashable {
-    case openAICompatiblePreset
-    case claudePreset
-    case googleProviderPreset
-    case responseAPIPreset
-    case endpointConfirmationPreset
-
-    /// Share the runtime capability policy with chat and provider activation.
-    static func isEditablePreset(_ preset: ProviderSetting) -> Bool {
-        ChatProviderConfiguration.supportsChatStreaming(preset)
-    }
-}
-
 struct ProvidersView: View {
     @Bindable var settingsStore: SettingsStore
     let providerRegistry: ProviderRegistryStore

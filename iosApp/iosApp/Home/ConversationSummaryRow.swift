@@ -24,6 +24,8 @@ struct ConversationSummaryRow: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
     @State private var pressed = false
     /// true = 显示浓缩预览；false = 时间·条数。仅 isCurrent 且有 preview 时轮播。
     @State private var showingListPreview = false
@@ -200,6 +202,8 @@ struct ConversationSummaryRow: View, Equatable {
         .onChange(of: isCurrent) { _, _ in restartMetaCycleIfNeeded() }
         .onChange(of: listPreview) { _, _ in restartMetaCycleIfNeeded() }
         .onChange(of: reduceMotion) { _, _ in restartMetaCycleIfNeeded() }
+        .onChange(of: scenePhase) { _, _ in restartMetaCycleIfNeeded() }
+        .onChange(of: isUnderlyingSheetPresented) { _, _ in restartMetaCycleIfNeeded() }
         .onDisappear {
             metaCycleTask?.cancel()
             metaCycleTask = nil
@@ -318,7 +322,8 @@ struct ConversationSummaryRow: View, Equatable {
         metaCycleTask = nil
         showingListPreview = false
         metaOpacity = 1
-        guard isCurrent, !listPreview.isEmpty, !reduceMotion else { return }
+        guard isCurrent, !listPreview.isEmpty, !reduceMotion,
+              scenePhase == .active, !isUnderlyingSheetPresented else { return }
         metaCycleTask = Task { @MainActor in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 4_200_000_000)

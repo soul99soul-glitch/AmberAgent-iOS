@@ -367,6 +367,41 @@ enum AgentNotesWallBuilder {
 
     private nonisolated static var nullBot: SpecialistBot? { nil }
 
+    private struct LiveProjectionCacheKey: Equatable {
+        let notesStoreID: ObjectIdentifier
+        let notesRevision: Int
+        let gatewayID: ObjectIdentifier
+        let cloudDialogueCount: Int
+        let cloudDialogueSignature: Int
+        let cloudFollowupCount: Int
+        let cloudFollowupSignature: Int
+        let mainConversationId: String
+        let mainPersonaName: String
+        let specialistBotsSignature: Int
+        let minuteBucket: Int64
+    }
+
+    @MainActor
+    private static var cachedLiveProjection: (key: LiveProjectionCacheKey, value: NotesWallProjection)?
+
+    @MainActor
+    static func clearLiveProjectionCache() {
+        cachedLiveProjection = nil
+    }
+
+    private nonisolated static func cloudEventsSignature(_ events: [MacGatewayCloudDialogueEvent]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(events.count)
+        for event in events where event.kind == .proactiveMessage {
+            hasher.combine(event.id)
+            hasher.combine(event.proactiveSignalId)
+            hasher.combine(event.updatedAtMs)
+            hasher.combine(event.seq)
+            hasher.combine(event.text.utf8.count)
+        }
+        return hasher.finalize()
+    }
+
     @MainActor
     static func liveProjection(
         notesStore: AgentNotesStore = .shared,
@@ -375,12 +410,45 @@ enum AgentNotesWallBuilder {
         specialistBotStore: SpecialistBotStore = .shared
     ) -> NotesWallProjection {
         let cloudSlot = gateway.slot(for: .cloud)
-        return buildProjection(
-            notesState: notesStore.state,
-            cloudProactiveEvents: cloudSlot.cloudDialogueEvents + cloudSlot.cloudWallFollowupEvents,
-            mainConversationId: specialistBotStore.mainConversationId ?? "",
-            mainPersonaName: agentSoulStore.displayName,
-            specialistBots: specialistBotStore.bots
+        let dialogueEvents = cloudSlot.cloudDialogueEvents
+        let followupEvents = cloudSlot.cloudWallFollowupEvents
+        let mainConversationId = specialistBotStore.mainConversationId ?? ""
+        let mainPersonaName = agentSoulStore.displayName
+        let bots = specialistBotStore.bots
+        var botsHasher = Hasher()
+        botsHasher.combine(bots.count)
+        for bot in bots {
+            botsHasher.combine(bot.id)
+            botsHasher.combine(bot.name)
+            botsHasher.combine(bot.avatarEmoji)
+            botsHasher.combine(bot.conversationId)
+        }
+        let nowMs = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
+        let key = LiveProjectionCacheKey(
+            notesStoreID: ObjectIdentifier(notesStore),
+            notesRevision: notesStore.revision,
+            gatewayID: ObjectIdentifier(gateway),
+            cloudDialogueCount: dialogueEvents.count,
+            cloudDialogueSignature: cloudEventsSignature(dialogueEvents),
+            cloudFollowupCount: followupEvents.count,
+            cloudFollowupSignature: cloudEventsSignature(followupEvents),
+            mainConversationId: mainConversationId,
+            mainPersonaName: mainPersonaName,
+            specialistBotsSignature: botsHasher.finalize(),
+            minuteBucket: nowMs / 60_000
         )
+        if let cached = cachedLiveProjection, cached.key == key {
+            return cached.value
+        }
+        let built = buildProjection(
+            notesState: notesStore.state,
+            cloudProactiveEvents: dialogueEvents + followupEvents,
+            mainConversationId: mainConversationId,
+            mainPersonaName: mainPersonaName,
+            specialistBots: bots,
+            nowMs: nowMs
+        )
+        cachedLiveProjection = (key, built)
+        return built
     }
 }

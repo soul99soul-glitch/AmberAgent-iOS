@@ -28,24 +28,110 @@ enum AgentNoteMarkdownFormatter {
     private nonisolated static let bulletListPrefixRegex = try! NSRegularExpression(
         pattern: #"^\s*[-*+]\s+"#
     )
+    private nonisolated static let horizontalSpaceCollapseRegex = try! NSRegularExpression(
+        pattern: #"[ \t]{2,}"#
+    )
+    private nonisolated static let whitespaceCollapseRegex = try! NSRegularExpression(
+        pattern: #"\s{2,}"#
+    )
     private nonisolated static let escapableChars: Set<Character> = Set(#"\*`_[]()~#>"#)
+
+    private final class PreviewCacheKey: NSObject {
+        let raw: String
+        let bodyFontSizeTenth: Int
+        let isDark: Bool
+
+        init(raw: String, bodyFontSizeTenth: Int, isDark: Bool) {
+            self.raw = raw
+            self.bodyFontSizeTenth = bodyFontSizeTenth
+            self.isDark = isDark
+        }
+
+        override var hash: Int {
+            var hasher = Hasher()
+            hasher.combine(bodyFontSizeTenth)
+            hasher.combine(isDark)
+            hasher.combine(raw)
+            return hasher.finalize()
+        }
+
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? PreviewCacheKey else { return false }
+            return bodyFontSizeTenth == other.bodyFontSizeTenth
+                && isDark == other.isDark
+                && raw == other.raw
+        }
+    }
+
+    private final class PreviewCacheBox {
+        let attributed: AttributedString
+        let plain: String
+
+        init(attributed: AttributedString, plain: String) {
+            self.attributed = attributed
+            self.plain = plain
+        }
+    }
+
+    private nonisolated(unsafe) static let previewCache: NSCache<PreviewCacheKey, PreviewCacheBox> = {
+        let cache = NSCache<PreviewCacheKey, PreviewCacheBox>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    nonisolated static func clearMemoryCache() {
+        previewCache.removeAllObjects()
+    }
 
     nonisolated static func sanitizeNoteBody(_ raw: String) -> String {
         let range = NSRange(raw.startIndex..., in: raw)
         let withoutUUID = uuidRegex.stringByReplacingMatches(in: raw, range: range, withTemplate: "")
-        return withoutUUID
-            .replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+        let collapsedRange = NSRange(withoutUUID.startIndex..., in: withoutUUID)
+        return horizontalSpaceCollapseRegex
+            .stringByReplacingMatches(in: withoutUUID, range: collapsedRange, withTemplate: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Strips raw Markdown syntax into a clean single-line string for titles and equality checks.
     nonisolated static func stripMarkdownSyntax(_ raw: String) -> String {
-        let attributed = previewAttributedString(from: raw)
-        let plain = String(attributed.characters)
-        return plain
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
+        plainLine(from: previewAttributedString(from: raw))
+    }
+
+    private nonisolated static func plainLine(from attributed: AttributedString) -> String {
+        let plain = String(attributed.characters).replacingOccurrences(of: "\n", with: " ")
+        let range = NSRange(plain.startIndex..., in: plain)
+        return whitespaceCollapseRegex
+            .stringByReplacingMatches(in: plain, range: range, withTemplate: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Single-pass cached preview for note cards: sanitizes and parses Markdown once, returning
+    /// both the styled `AttributedString` and the stripped single-line plain string for title dedupe.
+    nonisolated static func cachedCardPreview(
+        from raw: String,
+        bodyFontSize: CGFloat,
+        boldColor: Color?,
+        codeBackground: Color?,
+        isDark: Bool
+    ) -> (attributed: AttributedString, plain: String) {
+        let key = PreviewCacheKey(
+            raw: raw,
+            bodyFontSizeTenth: Int((bodyFontSize * 10).rounded()),
+            isDark: isDark
+        )
+        if let cached = previewCache.object(forKey: key) {
+            return (cached.attributed, cached.plain)
+        }
+        let cleanBody = sanitizeNoteBody(raw)
+        let attributed = previewAttributedString(
+            from: cleanBody,
+            bodyFontSize: bodyFontSize,
+            boldColor: boldColor,
+            codeBackground: codeBackground
+        )
+        let plain = plainLine(from: attributed)
+        previewCache.setObject(PreviewCacheBox(attributed: attributed, plain: plain), forKey: key)
+        return (attributed, plain)
     }
 
     /// Converts Markdown note content into a clean, compact `AttributedString` preview suitable for

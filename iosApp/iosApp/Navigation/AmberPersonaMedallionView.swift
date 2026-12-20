@@ -293,7 +293,7 @@ struct AmberAgentPersonaMedallionView: View {
     }
 
     private var isAnimationPaused: Bool {
-        effectiveReduceMotion || scenePhase == .background
+        effectiveReduceMotion || isScrollPaused || scenePhase != .active
     }
 
     private var activePreset: AmberPersonaPreset {

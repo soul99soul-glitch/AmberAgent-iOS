@@ -329,57 +329,75 @@ struct GenUINativeSurfaceView: View {
         return (nil, nil)
     }
 
-    // MARK: - 23-Primitive Node Dispatcher
+    // MARK: - 23-Primitive Node Dispatcher (Concrete Recursive View — zero AnyView)
 
-    private func renderNode(id: String, depth: Int) -> AnyView {
-        guard depth <= 8, let node = surface.nodes[id], let type = node["type"]?.stringValue else {
-            return AnyView(EmptyView())
+    fileprivate struct NodeView: View {
+        let surfaceView: GenUINativeSurfaceView
+        let id: String
+        let depth: Int
+
+        var body: some View {
+            surfaceView.renderNodeBody(id: id, depth: depth)
         }
-        let data = didSeedInitialState ? localData : surface.data
-        guard GenUIFormula.condition(node["visibleWhen"], data: data, computed: evaluation.values) != false else {
-            return AnyView(EmptyView())
-        }
-        let disabled = GenUIFormula.condition(node["disabledWhen"], data: data, computed: evaluation.values) == true
-        return AnyView(component(id: id, depth: depth, node: node, type: type)
-            .modifier(GenUINodeStyle(node: node)).disabled(disabled).opacity(disabled ? 0.58 : 1))
     }
 
-    private func component(id: String, depth: Int, node: GenUIFields, type: String) -> AnyView {
+    fileprivate func renderNode(id: String, depth: Int) -> NodeView {
+        NodeView(surfaceView: self, id: id, depth: depth)
+    }
+
+    @ViewBuilder
+    private func renderNodeBody(id: String, depth: Int) -> some View {
+        if depth <= 8,
+           let node = surface.nodes[id],
+           let type = node["type"]?.stringValue {
+            let data = didSeedInitialState ? localData : surface.data
+            if GenUIFormula.condition(node["visibleWhen"], data: data, computed: evaluation.values) != false {
+                let disabled = GenUIFormula.condition(node["disabledWhen"], data: data, computed: evaluation.values) == true
+                component(id: id, depth: depth, node: node, type: type)
+                    .modifier(GenUINodeStyle(node: node))
+                    .disabled(disabled)
+                    .opacity(disabled ? 0.58 : 1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func component(id: String, depth: Int, node: GenUIFields, type: String) -> some View {
         switch type {
         case "Card":
-            return AnyView(cardView(id: id, node: node, depth: depth))
+            cardView(id: id, node: node, depth: depth)
         case "Stack":
-            return AnyView(stackView(node: node, depth: depth))
+            stackView(node: node, depth: depth)
         case "Grid":
-            return AnyView(gridView(node: node, depth: depth))
+            gridView(node: node, depth: depth)
         case "Text":
-            return AnyView(textView(node: node))
+            textView(node: node)
         case "Metric":
-            return AnyView(metricView(node: node))
+            metricView(node: node)
         case "ChartBasic":
-            return AnyView(chartBasicView(node: node))
+            chartBasicView(node: node)
         case "CompareTable":
-            return AnyView(compareTableView(node: node))
+            compareTableView(node: node)
         case "Timeline":
-            return AnyView(timelineView(node: node))
+            timelineView(node: node)
         case "Picker":
-            return AnyView(pickerView(id: id, node: node))
+            pickerView(id: id, node: node)
         case "Checklist":
-            return AnyView(checklistView(id: id, node: node))
+            checklistView(id: id, node: node)
         case "Toggle":
-            return AnyView(toggleView(id: id, node: node))
+            toggleView(id: id, node: node)
         case "Slider":
-            return AnyView(sliderView(id: id, node: node))
+            sliderView(id: id, node: node)
         case "Input":
-            return AnyView(inputView(id: id, node: node))
+            inputView(id: id, node: node)
         case "Date":
-            return AnyView(dateView(id: id, node: node))
+            dateView(id: id, node: node)
         case "Tabs":
-            return AnyView(tabsView(id: id, node: node, depth: depth))
+            tabsView(id: id, node: node, depth: depth)
         case "ActionBar":
-            return AnyView(actionBarView(id: id, node: node))
+            actionBarView(id: id, node: node)
         default:
-            return AnyView(extendedNode(id, node, depth, type))
+            extendedNode(id, node, depth, type)
         }
     }
 

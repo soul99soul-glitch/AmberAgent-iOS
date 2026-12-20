@@ -874,50 +874,7 @@ private extension View {
     }
 }
 
-// MARK: - Task Deliverable Preview Sheet & Inline View
-
-/// Single-layer deliverable conclusion preview for completed or checkpointed tasks in the Tasks panel.
-struct AmberTaskDeliverablePreviewSheet: View {
-    let item: AmberUnifiedTaskItem
-    var onOpenDestination: ((AmberUnifiedTaskItem) -> Void)? = nil
-    var onQuickDecision: ((AmberUnifiedTaskItem, AmberTaskQuickDecision) -> Void)? = nil
-
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                AmberTaskDeliverablePreviewContent(
-                    item: item,
-                    onOpenDestination: { task in
-                        dismiss()
-                        onOpenDestination?(task)
-                    },
-                    onQuickDecision: { task, decision in
-                        dismiss()
-                        onQuickDecision?(task, decision)
-                    }
-                )
-                .padding(.horizontal, 20)
-                .padding(.vertical, 16)
-            }
-            .background(AmberTheme.background.ignoresSafeArea())
-            .navigationTitle(IOSAppLocalization.string("交付结论", defaultValue: "交付结论"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(IOSAppLocalization.string("完成", defaultValue: "完成")) {
-                        dismiss()
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(AmberTheme.accent)
-                }
-            }
-        }
-        .environment(\.openURL, ChatMarkdownOpenURLPolicy.openURLAction)
-        .accessibilityIdentifier("chat.duet.tasks.deliverablePreviewSheet")
-    }
-}
+// MARK: - Task Deliverable Preview Inline View
 
 struct AmberTaskDeliverablePreviewContent: View {
     let item: AmberUnifiedTaskItem

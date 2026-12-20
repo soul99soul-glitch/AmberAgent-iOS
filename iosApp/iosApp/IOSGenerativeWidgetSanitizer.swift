@@ -16,7 +16,7 @@ struct IOSSanitizedGenerativeWidget: Equatable {
     var reason: String?
 }
 
-struct IOSGenerativeWidgetSettings: Equatable {
+struct IOSGenerativeWidgetSettings: Equatable, Hashable {
     var enabled = true
     var maxWidgetCodeChars = 12_000
     var maxWidgetHeight = 720
@@ -39,18 +39,94 @@ struct IOSGenerativeWidgetSettings: Equatable {
     #endif
 }
 
+private final class IOSGenerativeWidgetSanitizeCacheKey: NSObject {
+    let code: String
+    let maxWidgetCodeChars: Int
+
+    init(code: String, maxWidgetCodeChars: Int) {
+        self.code = code
+        self.maxWidgetCodeChars = maxWidgetCodeChars
+    }
+
+    override var hash: Int {
+        var hasher = Hasher()
+        hasher.combine(maxWidgetCodeChars)
+        hasher.combine(code)
+        return hasher.finalize()
+    }
+
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? IOSGenerativeWidgetSanitizeCacheKey else { return false }
+        return maxWidgetCodeChars == other.maxWidgetCodeChars && code == other.code
+    }
+}
+
+private final class IOSSanitizedGenerativeWidgetBox {
+    let value: IOSSanitizedGenerativeWidget
+    init(_ value: IOSSanitizedGenerativeWidget) { self.value = value }
+}
+
+private final class IOSGenerativeWidgetRegexCache: @unchecked Sendable {
+    static let shared = IOSGenerativeWidgetRegexCache()
+    private struct Key: Hashable {
+        let pattern: String
+        let options: UInt
+    }
+    private let lock = NSLock()
+    private var storage: [Key: NSRegularExpression] = [:]
+
+    func regex(pattern: String, options: NSRegularExpression.Options) -> NSRegularExpression? {
+        let key = Key(pattern: pattern, options: options.rawValue)
+        lock.lock()
+        if let cached = storage[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        guard let compiled = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
+        lock.lock()
+        if storage.count > 256 { storage.removeAll(keepingCapacity: true) }
+        storage[key] = compiled
+        lock.unlock()
+        return compiled
+    }
+}
+
 enum IOSGenerativeWidgetSanitizer {
     private static let maxTagCount = 420
     private static let maxTextChars = 10_000
+    private nonisolated(unsafe) static let resultCache: NSCache<IOSGenerativeWidgetSanitizeCacheKey, IOSSanitizedGenerativeWidgetBox> = {
+        let cache = NSCache<IOSGenerativeWidgetSanitizeCacheKey, IOSSanitizedGenerativeWidgetBox>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    static func clearMemoryCache() {
+        resultCache.removeAllObjects()
+    }
 
     static func sanitize(
         _ code: String,
         setting: IOSGenerativeWidgetSettings = IOSGenerativeWidgetSettings()
     ) -> IOSSanitizedGenerativeWidget {
+        let maxChars = max(setting.maxWidgetCodeChars, 1_000)
+        let cacheKey = IOSGenerativeWidgetSanitizeCacheKey(code: code, maxWidgetCodeChars: maxChars)
+        if let cached = resultCache.object(forKey: cacheKey) {
+            return cached.value
+        }
+        let result = computeSanitized(code, maxChars: maxChars)
+        resultCache.setObject(IOSSanitizedGenerativeWidgetBox(result), forKey: cacheKey)
+        return result
+    }
+
+    private static func computeSanitized(
+        _ code: String,
+        maxChars: Int
+    ) -> IOSSanitizedGenerativeWidget {
         if code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return IOSSanitizedGenerativeWidget(status: .empty)
         }
-        if code.count > max(setting.maxWidgetCodeChars, 1_000) {
+        if code.count > maxChars {
             return IOSSanitizedGenerativeWidget(status: .tooLarge, reason: "code length")
         }
 
@@ -171,12 +247,12 @@ enum IOSGenerativeWidgetSanitizer {
 
 extension String {
     func containsMatch(pattern: String, options: NSRegularExpression.Options = [.caseInsensitive, .dotMatchesLineSeparators]) -> Bool {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return false }
+        guard let regex = IOSGenerativeWidgetRegexCache.shared.regex(pattern: pattern, options: options) else { return false }
         return regex.firstMatch(in: self, range: NSRange(startIndex..., in: self)) != nil
     }
 
     func matchCount(pattern: String, options: NSRegularExpression.Options = [.caseInsensitive, .dotMatchesLineSeparators]) -> Int {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return 0 }
+        guard let regex = IOSGenerativeWidgetRegexCache.shared.regex(pattern: pattern, options: options) else { return 0 }
         return regex.numberOfMatches(in: self, range: NSRange(startIndex..., in: self))
     }
 
@@ -185,7 +261,7 @@ extension String {
         with replacement: String,
         options: NSRegularExpression.Options = [.caseInsensitive, .dotMatchesLineSeparators]
     ) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return self }
+        guard let regex = IOSGenerativeWidgetRegexCache.shared.regex(pattern: pattern, options: options) else { return self }
         return regex.stringByReplacingMatches(in: self, range: NSRange(startIndex..., in: self), withTemplate: replacement)
     }
 
@@ -194,7 +270,7 @@ extension String {
         options: NSRegularExpression.Options = [.caseInsensitive, .dotMatchesLineSeparators],
         transform: (NSTextCheckingResult, String) -> String
     ) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return self }
+        guard let regex = IOSGenerativeWidgetRegexCache.shared.regex(pattern: pattern, options: options) else { return self }
         let matches = regex.matches(in: self, range: NSRange(startIndex..., in: self))
         guard !matches.isEmpty else { return self }
         var output = ""

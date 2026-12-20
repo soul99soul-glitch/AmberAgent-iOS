@@ -2334,144 +2334,6 @@ final class AmberDuetTaskRedesignTests: XCTestCase {
     }
 
     @MainActor
-    func testHubActiveTaskSummaryMatchesFullSubtitleAcrossAllSourcesWithoutTaskBuilder() throws {
-        try withTaskProjectionStores { gateway, tasks, activity, _, hub in
-            let wakeDir = FileManager.default.temporaryDirectory.appendingPathComponent("HubSummaryWake.\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: wakeDir, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: wakeDir) }
-            let wake = IOSWakeTaskStore(fileURL: wakeDir.appendingPathComponent("wake.json"))
-            let now = Date()
-
-            let activeConvId = UUID().uuidString.lowercased()
-            let secondaryConvId = UUID().uuidString.lowercased()
-            let isolatedConvId = UUID().uuidString.lowercased()
-
-            let hubActive = hub.createHub(
-                title: "主工作中心",
-                memoryPolicy: .sharedWithGlobal,
-                conversationIds: [activeConvId],
-                memoryCountHint: 5,
-                makeActive: true
-            )
-            let hubLocalOnly = hub.createHub(
-                title: "本地研究",
-                memoryPolicy: .sharedWithGlobal,
-                conversationIds: [secondaryConvId],
-                documentCountHint: 2,
-                makeActive: false
-            )
-            let hubIsolated = hub.createHub(
-                title: "隔离沙箱",
-                memoryPolicy: .hubIsolated,
-                conversationIds: [isolatedConvId],
-                documentCountHint: 3,
-                makeActive: false
-            )
-            let hubOverride = hub.createHub(
-                title: "覆盖摘要",
-                memoryPolicy: .sharedWithGlobal,
-                statusSummaryOverride: "自定义副标题",
-                makeActive: false
-            )
-            hub.selectHub(hubActive.id)
-
-            // 1. Unbound running cloud work item (should attach to active shared hub as cloud running, never to isolated hub)
-            let cloudWork = MacGatewayCloudWorkItem(id: "cw-hub-1", agentId: "main", title: "云端训练",
-                state: .working, progress: "第 2 轮", updatedAtMs: 1_800_000_000_010)
-            gateway.cloudTasks = [
-                MacGatewayCloudTaskRecord(gatewayId: "gw-hub", deviceId: "dev-1",
-                    request: .init(requestId: "req-cloud-1", text: "训练", title: "云端训练"),
-                    workItemId: cloudWork.id,
-                    detail: .init(workItem: cloudWork, brief: "训练", sessionArchived: false, resultMarkdown: nil),
-                    createdAt: now, updatedAt: now)
-            ]
-
-            // 2. Cloud dialogue work item (completed, should NOT be counted as active)
-            let page = MacGatewayCloudDialogueEventsPage(
-                items: [
-                    MacGatewayCloudDialogueEvent(
-                        seq: 1, id: "ev-hub-1", kind: .taskResult, role: "assistant",
-                        text: "已全部完成，无需拍板。", topicId: "t1", workItemId: "dlg-done-1",
-                        outcome: .completed, soulRevision: nil
-                    )
-                ],
-                nextCursor: 1,
-                soulRevision: nil
-            )
-            gateway.ingestCloudDialogueEventsPage(page, requestedAfter: 0)
-
-            // 3. Local subAgent bound to hubLocalOnly (running)
-            let subLocal = tasks.startTask(
-                id: "sub-local-1",
-                kind: .subAgent,
-                title: "文献整理",
-                objective: "梳理要点",
-                metadata: ["source_conversation_id": secondaryConvId]
-            )
-            activity.reconcile([try XCTUnwrap(IOSSubAgentActivityStore.activity(subLocal))])
-
-            // 4. Local execution task bound to hubIsolated (needsAttention via retryable failed)
-            let execIso = tasks.startTask(
-                id: "exec-iso-1",
-                kind: .remoteCommand,
-                title: "隔离脚本",
-                objective: "校验",
-                metadata: ["source_conversation_id": isolatedConvId]
-            )
-            _ = tasks.updateTask(id: execIso.id, status: .failed, error: "超时", retryable: true)
-
-            // 5. Scheduled wake task bound to hubLocalOnly (scheduled, must NOT count toward running+needsAttention)
-            _ = try wake.schedule(
-                conversationID: secondaryConvId,
-                sourceRunID: "run-w",
-                origin: IOSWakeOrigin(userMessageID: "mw", userText: "定时核对"),
-                title: "定时核对",
-                prompt: "核对",
-                fireAt: now.addingTimeInterval(3600),
-                event: nil,
-                requiresForeground: false,
-                requestID: "req-wake-hub"
-            )
-
-            let prevProbe = ChatRenderProbe.enabled
-            ChatRenderProbe.enabled = true
-            ChatRenderProbe.reset()
-            defer { ChatRenderProbe.enabled = prevProbe }
-
-            let summary = AmberUnifiedTaskBuilder.hubActiveTaskSummary(
-                gateway: gateway,
-                subAgentStore: activity,
-                taskStore: tasks,
-                wakeStore: wake,
-                hubStore: hub
-            )
-            XCTAssertEqual(ChatRenderProbe.counts["task-builder"]?.values.reduce(0, +) ?? 0, 0,
-                           "轻量中心副标题路径不得调用 buildTasks")
-            XCTAssertEqual(ChatRenderProbe.counts["task-summary-parse"]?.values.reduce(0, +) ?? 0, 0,
-                           "轻量中心副标题路径不得触发 Markdown 摘要解析")
-
-            let fullGroups = AmberUnifiedTaskBuilder.buildTasks(
-                gateway: gateway,
-                subAgentStore: activity,
-                taskStore: tasks,
-                wakeStore: wake,
-                hubStore: hub
-            )
-            let fullActiveTasks = fullGroups.needsAttention + fullGroups.running
-
-            for item in [hubActive, hubLocalOnly, hubIsolated, hubOverride] {
-                let lightweightSubtitle = hub.subtitle(for: item, activeTaskSummary: summary)
-                let fullSubtitle = hub.subtitle(for: item, activeTasks: fullActiveTasks)
-                XCTAssertEqual(lightweightSubtitle, fullSubtitle, "Hub \(item.title) 轻量副标题必须与全量路径完全一致")
-            }
-            XCTAssertTrue(hub.subtitle(for: hubActive, activeTaskSummary: summary).contains("1 项云端运行中"))
-            XCTAssertTrue(hub.subtitle(for: hubLocalOnly, activeTaskSummary: summary).contains("1 项任务"))
-            XCTAssertTrue(hub.subtitle(for: hubIsolated, activeTaskSummary: summary).contains("1 项任务"))
-            XCTAssertEqual(hub.subtitle(for: hubOverride, activeTaskSummary: summary), "自定义副标题")
-        }
-    }
-
-    @MainActor
     func testDuetPanelCardsEquatableIsolatesParentRedrawsAndPreservesStoreUpdates() async throws {
         try await withTaskProjectionStoresAsync { gateway, tasks, activity, wake, hub in
             let suite = "DuetPanelEquatable.\(UUID().uuidString)"
@@ -2483,8 +2345,6 @@ final class AmberDuetTaskRedesignTests: XCTestCase {
                 try? FileManager.default.removeItem(at: dir)
             }
 
-            let conversations = IOSConversationStore(baseDirectory: dir, subagentConversationIDsProvider: { [] })
-            let otherGateway = MacGatewayStore(defaults: defaults)
             let inbox = AmberIntentInboxStore(userDefaults: defaults)
             let otherInbox = AmberIntentInboxStore(userDefaults: defaults)
 
@@ -2535,65 +2395,6 @@ final class AmberDuetTaskRedesignTests: XCTestCase {
             XCTAssertNotEqual(tasksCardA, tasksCardDifferentModalFlag)
             XCTAssertNotEqual(tasksCardA, tasksCardDifferentStore)
 
-            let hubsCardA = AmberDuetHubsCard(
-                hubStore: hub,
-                conversationStore: conversations,
-                gateway: gateway,
-                subAgentStore: activity,
-                taskStore: tasks,
-                wakeStore: wake,
-                onDismissPanel: { _ = 1 }
-            )
-            let hubsCardSameDataDifferentClosures = AmberDuetHubsCard(
-                hubStore: hub,
-                conversationStore: conversations,
-                gateway: gateway,
-                subAgentStore: activity,
-                taskStore: tasks,
-                wakeStore: wake,
-                onDismissPanel: { _ = 2 }
-            )
-            let hubsCardDifferentGateway = AmberDuetHubsCard(
-                hubStore: hub,
-                conversationStore: conversations,
-                gateway: otherGateway,
-                subAgentStore: activity,
-                taskStore: tasks,
-                wakeStore: wake
-            )
-            XCTAssertEqual(hubsCardA, hubsCardSameDataDifferentClosures)
-            XCTAssertNotEqual(hubsCardA, hubsCardDifferentGateway)
-
-            // 2. Host Hubs card with .equatable(): unrelated parent redraws must not re-run panel-hubs-body
-            //    or task-builder, while hubStore mutation must still refresh it.
-            _ = hub.createHub(title: "测试中心", makeActive: true)
-
-            struct HubsEquatableHarness: View {
-                var tick: Int
-                let hub: AmberHubStore
-                let conversations: IOSConversationStore
-                let gateway: MacGatewayStore
-                let activity: IOSSubAgentActivityStore
-                let tasks: IOSAdvancedTaskStore
-                let wake: IOSWakeTaskStore
-
-                var body: some View {
-                    VStack {
-                        Text("\(tick)")
-                        AmberDuetHubsCard(
-                            hubStore: hub,
-                            conversationStore: conversations,
-                            gateway: gateway,
-                            subAgentStore: activity,
-                            taskStore: tasks,
-                            wakeStore: wake,
-                            onDismissPanel: { _ = tick }
-                        )
-                        .equatable()
-                    }
-                }
-            }
-
             let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
             let window = UIWindow(windowScene: scene)
             window.frame = CGRect(x: 0, y: 0, width: 393, height: 520)
@@ -2602,45 +2403,12 @@ final class AmberDuetTaskRedesignTests: XCTestCase {
                 window.rootViewController = nil
             }
 
-            let host = UIHostingController(rootView: HubsEquatableHarness(
-                tick: 0, hub: hub, conversations: conversations,
-                gateway: gateway, activity: activity, tasks: tasks, wake: wake
-            ))
-            window.rootViewController = host
-            window.makeKeyAndVisible()
-            window.layoutIfNeeded()
-            try await Task.sleep(for: .milliseconds(80))
-
             let prevProbe = ChatRenderProbe.enabled
             ChatRenderProbe.enabled = true
             ChatRenderProbe.reset()
             defer { ChatRenderProbe.enabled = prevProbe }
 
-            for tick in 1...6 {
-                host.rootView = HubsEquatableHarness(
-                    tick: tick, hub: hub, conversations: conversations,
-                    gateway: gateway, activity: activity, tasks: tasks, wake: wake
-                )
-                host.view.setNeedsLayout()
-                host.view.layoutIfNeeded()
-                try await Task.sleep(for: .milliseconds(16))
-            }
-
-            XCTAssertEqual(ChatRenderProbe.counts["panel-hubs-body"]?.values.reduce(0, +) ?? 0, 0,
-                           "父视图无关重绘不得穿透 Equatable 重算中心面板卡")
-            XCTAssertEqual(ChatRenderProbe.counts["task-builder"]?.values.reduce(0, +) ?? 0, 0,
-                           "中心面板卡渲染路径不得调用全量 buildTasks")
-
-            _ = hub.createHub(title: "新增中心", makeActive: false)
-            try await Task.sleep(for: .milliseconds(100))
-            window.layoutIfNeeded()
-
-            XCTAssertGreaterThan(ChatRenderProbe.counts["panel-hubs-body"]?.values.reduce(0, +) ?? 0, 0,
-                                 "Observed hubStore 变更时中心面板卡必须正常刷新")
-            XCTAssertEqual(ChatRenderProbe.counts["task-builder"]?.values.reduce(0, +) ?? 0, 0,
-                           "中心面板卡刷新时仍应走轻量 hubActiveTaskSummary，不调用 buildTasks")
-
-            // 3. Host Tasks card with .equatable(): unrelated parent redraws must not re-run panel-tasks-body
+            // 2. Host Tasks card with .equatable(): unrelated parent redraws must not re-run panel-tasks-body
             //    or buildTasks, while subAgentStore mutation must still refresh it.
             struct TasksEquatableHarness: View {
                 var tick: Int

@@ -27,10 +27,51 @@ private final class AmberMarkdownParseResultBox {
     }
 }
 
+private final class AmberMarkdownInlineCacheKey: NSObject {
+    let source: String
+    let startOffset: Int
+    let endOffset: Int
+    let bodyFontSizeTenth: Int
+    let flattenedParagraphs: Bool
+
+    init(source: String, startOffset: Int, endOffset: Int, bodyFontSizeTenth: Int, flattenedParagraphs: Bool) {
+        self.source = source
+        self.startOffset = startOffset
+        self.endOffset = endOffset
+        self.bodyFontSizeTenth = bodyFontSizeTenth
+        self.flattenedParagraphs = flattenedParagraphs
+    }
+
+    override var hash: Int {
+        var hasher = Hasher()
+        hasher.combine(startOffset)
+        hasher.combine(endOffset)
+        hasher.combine(bodyFontSizeTenth)
+        hasher.combine(flattenedParagraphs)
+        hasher.combine(source)
+        return hasher.finalize()
+    }
+
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? AmberMarkdownInlineCacheKey else { return false }
+        return startOffset == other.startOffset
+            && endOffset == other.endOffset
+            && bodyFontSizeTenth == other.bodyFontSizeTenth
+            && flattenedParagraphs == other.flattenedParagraphs
+            && source == other.source
+    }
+}
+
+private final class AmberMarkdownAttributedBox {
+    let value: AttributedString
+    init(_ value: AttributedString) { self.value = value }
+}
+
 final class AmberMarkdownAstCache: @unchecked Sendable {
     static let shared = AmberMarkdownAstCache()
 
     private let cache = NSCache<NSString, AmberMarkdownParseResultBox>()
+    private let inlineCache = NSCache<AmberMarkdownInlineCacheKey, AmberMarkdownAttributedBox>()
     #if DEBUG
     private let metricsLock = NSLock()
     private var ffiParseCount = 0
@@ -38,10 +79,35 @@ final class AmberMarkdownAstCache: @unchecked Sendable {
 
     private init() {
         cache.countLimit = 200
+        inlineCache.countLimit = 512
     }
 
     func clearMemoryCache() {
         cache.removeAllObjects()
+        inlineCache.removeAllObjects()
+    }
+
+    fileprivate func cachedInlineAttributedString(
+        source: String,
+        startOffset: Int,
+        endOffset: Int,
+        bodyFontSize: CGFloat,
+        flattenedParagraphs: Bool = false,
+        build: () -> AttributedString
+    ) -> AttributedString {
+        let key = AmberMarkdownInlineCacheKey(
+            source: source,
+            startOffset: startOffset,
+            endOffset: endOffset,
+            bodyFontSizeTenth: Int((bodyFontSize * 10).rounded()),
+            flattenedParagraphs: flattenedParagraphs
+        )
+        if let cached = inlineCache.object(forKey: key) {
+            return cached.value
+        }
+        let built = build()
+        inlineCache.setObject(AmberMarkdownAttributedBox(built), forKey: key)
+        return built
     }
 
     func cachedResult(for markdown: String) -> AmberMarkdownParseResult? {
@@ -316,9 +382,28 @@ struct AmberMarkdownView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    // MARK: - Block Rendering
+    // MARK: - Block Rendering (Concrete Recursive Views — zero AnyView per block)
 
-    /// Renders block-level children in a VStack. Uses AnyView to avoid opaque-type-inference recursion.
+    private struct BlockNodeView: View {
+        let parent: AmberMarkdownView
+        let node: PackedAstNode
+        let source: String
+
+        var body: some View {
+            parent.renderBlockBody(node, source: source)
+        }
+    }
+
+    private struct ListItemNodeView: View {
+        let parent: AmberMarkdownView
+        let node: PackedAstNode
+        let source: String
+
+        var body: some View {
+            parent.renderListItemContentBody(node, source: source)
+        }
+    }
+
     private func blockStack(_ nodes: [PackedAstNode], source: String) -> some View {
         VStack(alignment: .leading, spacing: style == .magazine ? 16 : 8) {
             ForEach(nodes) { node in
@@ -327,74 +412,84 @@ struct AmberMarkdownView: View {
         }
     }
 
-    /// Single entry point for rendering any node. Returns AnyView to break recursive opaque-type chains.
-    private func renderBlock(_ node: PackedAstNode, source: String) -> AnyView {
+    private func renderBlock(_ node: PackedAstNode, source: String) -> BlockNodeView {
+        BlockNodeView(parent: self, node: node, source: source)
+    }
+
+    private func renderListItemContent(_ node: PackedAstNode, source: String) -> ListItemNodeView {
+        ListItemNodeView(parent: self, node: node, source: source)
+    }
+
+    @ViewBuilder
+    private func renderBlockBody(_ node: PackedAstNode, source: String) -> some View {
         switch node.type {
         case .paragraph:
-            let t = buildInlineText(node.children, source: source)
+            let t = buildInlineText(for: node, source: source)
             if style == .magazine {
-                return AnyView(
-                    t.font(.system(size: 17 * boundedScale, design: .serif))
-                        .lineSpacing(7 * boundedScale)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                )
+                t.font(.system(size: 17 * boundedScale, design: .serif))
+                    .lineSpacing(7 * boundedScale)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                t
             }
-            return AnyView(t)
 
         case .heading:
             let t = renderHeading(node, source: source)
             if style == .magazine {
                 // Extra air above headings establishes the magazine section rhythm.
-                return AnyView(t.padding(.top, 10).frame(maxWidth: .infinity, alignment: .leading))
+                t.padding(.top, 10).frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                t
             }
-            return AnyView(t)
 
         case .codeBlock:
-            return AnyView(renderCodeBlock(node, source: source))
+            renderCodeBlock(node, source: source)
 
         case .blockquote:
-            return AnyView(renderBlockquote(node, source: source))
+            renderBlockquote(node, source: source)
 
         case .listUnordered:
-            return AnyView(renderUnorderedList(node, source: source))
+            renderUnorderedList(node, source: source)
 
         case .listOrdered:
-            return AnyView(renderOrderedList(node, source: source))
+            renderOrderedList(node, source: source)
 
         case .horizontalRule:
-            return AnyView(Divider())
+            Divider()
 
         case .table:
-            return AnyView(renderTable(node, source: source))
+            renderTable(node, source: source)
 
         case .listItem:
-            return renderListItemContent(node, source: source)
+            renderListItemContent(node, source: source)
 
         case .mathBlock:
             let latex = AmberMarkdownMath.blockLatex(from: node, source: source)
-            guard !latex.isEmpty else {
-                return renderDefaultBlock(node, source: source)
-            }
-            return AnyView(
+            if latex.isEmpty {
+                renderDefaultBlock(node, source: source)
+            } else {
                 BlockMathView(
                     latex: latex,
                     color: .primary,
                     pointSize: bodyFontSize
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
-            )
+            }
 
         default:
-            return renderDefaultBlock(node, source: source)
+            renderDefaultBlock(node, source: source)
         }
     }
 
-    private func renderDefaultBlock(_ node: PackedAstNode, source: String) -> AnyView {
+    @ViewBuilder
+    private func renderDefaultBlock(_ node: PackedAstNode, source: String) -> some View {
         if node.children.isEmpty {
             let raw = sliceSource(source, start: node.startOffset, end: node.endOffset)
-            return AnyView(raw.isEmpty ? AnyView(EmptyView()) : AnyView(Text(raw).font(selectedFont.font(size: bodyFontSize))))
+            if !raw.isEmpty {
+                Text(raw).font(selectedFont.font(size: bodyFontSize))
+            }
         } else {
-            return AnyView(buildInlineText(node.children, source: source))
+            buildInlineText(for: node, source: source)
         }
     }
 
@@ -407,7 +502,7 @@ struct AmberMarkdownView: View {
             : (style == .magazine ? [26, 21, 18.5, 17, 16, 15] : ChatStreamingMarkdownTypography.baseHeadingSizes)
         let ratio = max(0.75, bodyFontSize / IOSChatFont.defaultBodyPointSize)
         let size = baseSizes[max(0, min(5, level - 1))] * ratio
-        let inlineText = buildInlineText(node.children, source: source)
+        let inlineText = buildInlineText(for: node, source: source)
         if style == .magazine {
             return inlineText.font(.system(size: size, weight: .bold, design: .serif))
         }
@@ -459,30 +554,34 @@ struct AmberMarkdownView: View {
     /// child (whose children are `.tableCell` directly) followed by zero or more
     /// `.tableRow` children (whose children are also `.tableCell` directly —
     /// cells are never wrapped in an extra row node inside `.tableHead`).
-    private func renderTable(_ node: PackedAstNode, source: String) -> AnyView {
-        var headerCells: [PackedAstNode] = []
-        var bodyRows: [[PackedAstNode]] = []
-        for child in node.children {
-            switch child.type {
-            case .tableHead:
-                headerCells = child.children.filter { $0.type == .tableCell }
-            case .tableRow:
-                bodyRows.append(child.children.filter { $0.type == .tableCell })
-            default:
-                break
+    @ViewBuilder
+    private func renderTable(_ node: PackedAstNode, source: String) -> some View {
+        let tableParts: (header: [PackedAstNode], body: [[PackedAstNode]]) = {
+            var headerCells: [PackedAstNode] = []
+            var bodyRows: [[PackedAstNode]] = []
+            for child in node.children {
+                switch child.type {
+                case .tableHead:
+                    headerCells = child.children.filter { $0.type == .tableCell }
+                case .tableRow:
+                    bodyRows.append(child.children.filter { $0.type == .tableCell })
+                default:
+                    break
+                }
             }
-        }
+            return (headerCells, bodyRows)
+        }()
+        let headerCells = tableParts.header
+        let bodyRows = tableParts.body
 
         // Malformed/empty table: fall back to the default inline-text flattening
         // rather than rendering an empty box.
-        guard !headerCells.isEmpty else {
-            return AnyView(buildInlineText(node.children, source: source))
-        }
+        if headerCells.isEmpty {
+            buildInlineText(for: node, source: source)
+        } else {
+            let columnCount = headerCells.count
+            let contentFingerprint = tableContentFingerprint(node, source: source, columnCount: columnCount)
 
-        let columnCount = headerCells.count
-        let contentFingerprint = tableContentFingerprint(node, source: source, columnCount: columnCount)
-
-        return AnyView(
             ScrollView(.horizontal, showsIndicators: false) {
                 // Subviews are emitted in row-major order (header row first); the
                 // layout maps index i to (row: i / columnCount, col: i % columnCount).
@@ -510,7 +609,7 @@ struct AmberMarkdownView: View {
             }
             // 限制在列宽内横滑；否则宽表 ideal width 会撑破外层聊天 ScrollView。
             .frame(maxWidth: .infinity, alignment: .leading)
-        )
+        }
     }
 
     /// 单元格测量只取决于：表格源文本（含每格内容与行内格式、行列数）、样式、
@@ -548,7 +647,7 @@ struct AmberMarkdownView: View {
         let cellFont = isHeader
             ? selectedFont.font(size: cellPointSize).weight(.semibold)
             : selectedFont.font(size: cellPointSize)
-        return buildInlineText(cell?.children ?? [], source: source)
+        return (cell.map { buildInlineText(for: $0, source: source) } ?? Text(""))
             .font(cellFont)
             .multilineTextAlignment(.leading)
             .padding(.horizontal, 12)
@@ -623,34 +722,50 @@ struct AmberMarkdownView: View {
         }
     }
 
-    private func renderListItemContent(_ node: PackedAstNode, source: String) -> AnyView {
+    @ViewBuilder
+    private func renderListItemContentBody(_ node: PackedAstNode, source: String) -> some View {
         let children = node.children.filter { $0.type != .taskListMarker }
         // Loose item (all paragraphs) → flatten every paragraph's inline runs into one
         // flowing Text.
         if !children.isEmpty, children.allSatisfy({ $0.type == .paragraph }) {
-            return AnyView(buildInlineText(children.flatMap(\.children), source: source))
-        }
-        // Tight item: the parser puts inline content (text/strong/emphasis/link/breaks)
-        // DIRECTLY under the listItem with no paragraph wrapper. Rendering each inline
-        // node as its own block put every fragment — and each `[1]` / `**` token — on a
-        // separate line. Coalesce consecutive inline nodes into ONE flowing Text; keep
-        // genuine block children (nested lists, code) as their own blocks.
-        let segments = listItemSegments(children)
-        if segments.count == 1, case .inline(let nodes) = segments[0] {
-            return AnyView(buildInlineText(nodes, source: source))
-        }
-        return AnyView(
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-                    switch segment {
-                    case .inline(let nodes):
-                        buildInlineText(nodes, source: source)
-                    case .block(let blockNode):
-                        renderBlock(blockNode, source: source)
+            Text(AmberMarkdownAstCache.shared.cachedInlineAttributedString(
+                source: source,
+                startOffset: node.startOffset,
+                endOffset: node.endOffset,
+                bodyFontSize: bodyFontSize,
+                flattenedParagraphs: true
+            ) {
+                buildInlineAttrString(children.flatMap(\.children), source: source)
+            })
+        } else {
+            // Tight item: the parser puts inline content (text/strong/emphasis/link/breaks)
+            // DIRECTLY under the listItem with no paragraph wrapper. Rendering each inline
+            // node as its own block put every fragment — and each `[1]` / `**` token — on a
+            // separate line. Coalesce consecutive inline nodes into ONE flowing Text; keep
+            // genuine block children (nested lists, code) as their own blocks.
+            let segments = listItemSegments(children)
+            if segments.count == 1, case .inline(let nodes) = segments[0] {
+                Text(AmberMarkdownAstCache.shared.cachedInlineAttributedString(
+                    source: source,
+                    startOffset: node.startOffset,
+                    endOffset: node.endOffset,
+                    bodyFontSize: bodyFontSize
+                ) {
+                    buildInlineAttrString(nodes, source: source)
+                })
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                        switch segment {
+                        case .inline(let nodes):
+                            buildInlineText(nodes, source: source)
+                        case .block(let blockNode):
+                            renderBlock(blockNode, source: source)
+                        }
                     }
                 }
             }
-        )
+        }
     }
 
     private enum ListItemSegment {
@@ -686,6 +801,17 @@ struct AmberMarkdownView: View {
 
     /// Build a SwiftUI `Text` by constructing an AttributedString from inline children.
     /// Avoids the deprecated `Text + Text` operator (deprecated in iOS 26).
+    private func buildInlineText(for node: PackedAstNode, source: String) -> Text {
+        Text(AmberMarkdownAstCache.shared.cachedInlineAttributedString(
+            source: source,
+            startOffset: node.startOffset,
+            endOffset: node.endOffset,
+            bodyFontSize: bodyFontSize
+        ) {
+            buildInlineAttrString(node.children, source: source)
+        })
+    }
+
     private func buildInlineText(_ nodes: [PackedAstNode], source: String) -> Text {
         Text(buildInlineAttrString(nodes, source: source))
     }

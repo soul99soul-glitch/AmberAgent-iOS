@@ -212,14 +212,6 @@ enum AmberTaskDestination: Equatable, Sendable {
     case none
 }
 
-struct AmberUnifiedTaskFollowup: Equatable, Sendable {
-    let id: String
-    let title: String
-    let reason: String?
-    let hubId: String?
-    let cloudRequestId: String?
-}
-
 /// An in-place decision or recovery action offered on a task card in `等你处理`.
 struct AmberTaskQuickDecision: Identifiable, Equatable, Sendable {
     enum Kind: String, Equatable, Sendable {
@@ -640,18 +632,6 @@ final class AmberHubStore {
         return formattedSubtitle(for: hub, runningCount: activeHubTasks.count, hasCloud: hasCloud)
     }
 
-    /// Lightweight subtitle path consuming pre-aggregated `hub + phase` stats instead of full task cards.
-    func subtitle(
-        for hub: AmberHubItem,
-        activeTaskSummary: AmberUnifiedTaskBuilder.HubActiveTaskSummary
-    ) -> String {
-        if let override = hub.statusSummaryOverride, !override.isEmpty {
-            return override
-        }
-        let stats = activeTaskSummary.activeStats(for: hub, activeHubId: activeHubId)
-        return formattedSubtitle(for: hub, runningCount: stats.count, hasCloud: stats.hasCloud)
-    }
-
     private func formattedSubtitle(
         for hub: AmberHubItem,
         runningCount: Int,
@@ -755,41 +735,6 @@ enum AmberUnifiedTaskBuilder {
             case .completed, .timedOutOrFailedTerminal, .cancelled:
                 break
             }
-        }
-    }
-
-    /// Lightweight per-Hub active (`needsAttention` + `running`) counts used by `AmberDuetHubsCard`
-    /// subtitles without constructing full `AmberUnifiedTaskItem` cards or parsing Markdown summaries.
-    struct HubActiveTaskSummary: Equatable, Sendable {
-        struct Bucket: Equatable, Sendable {
-            var count: Int = 0
-            var hasCloud: Bool = false
-
-            mutating func record(isCloud: Bool) {
-                count += 1
-                if isCloud { hasCloud = true }
-            }
-        }
-
-        var byHubId: [String: Bucket] = [:]
-        var unbound: Bucket = Bucket()
-
-        mutating func record(phase: AmberUnifiedTaskPhase, hubId: String?, isCloud: Bool) {
-            guard phase == .running || phase == .needsAttention else { return }
-            if let hubId {
-                byHubId[hubId, default: Bucket()].record(isCloud: isCloud)
-            } else {
-                unbound.record(isCloud: isCloud)
-            }
-        }
-
-        func activeStats(for hub: AmberHubItem, activeHubId: String?) -> Bucket {
-            var result = byHubId[hub.id] ?? Bucket()
-            if hub.memoryPolicy != .hubIsolated && hub.id == activeHubId {
-                result.count += unbound.count
-                result.hasCloud = result.hasCloud || unbound.hasCloud
-            }
-            return result
         }
     }
 
@@ -977,31 +922,6 @@ enum AmberUnifiedTaskBuilder {
                 excludingExternalIds: excludingExternalIds,
                 includeScheduled: includeScheduled
             )
-        }
-    }
-
-    @MainActor
-    static func hubActiveTaskSummary(
-        gateway: MacGatewayStore,
-        subAgentStore: IOSSubAgentActivityStore,
-        taskStore: IOSAdvancedTaskStore = .shared,
-        wakeStore: IOSWakeTaskStore = .shared,
-        hubStore: AmberHubStore
-    ) -> HubActiveTaskSummary {
-        ChatRenderProbe.record("task-hub-active-summary")
-        return ChatRenderProbe.measureUs("us:task-hub-active-summary") {
-            var summary = HubActiveTaskSummary()
-            enumerateTaskPhases(
-                gateway: gateway,
-                subAgentStore: subAgentStore,
-                taskStore: taskStore,
-                wakeStore: wakeStore,
-                hubStore: hubStore
-            ) { phase, isCloud, resolveHubId in
-                guard phase == .running || phase == .needsAttention else { return }
-                summary.record(phase: phase, hubId: resolveHubId(), isCloud: isCloud)
-            }
-            return summary
         }
     }
 

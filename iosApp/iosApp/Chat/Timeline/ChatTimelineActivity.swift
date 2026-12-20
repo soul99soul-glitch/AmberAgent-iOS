@@ -131,10 +131,17 @@ struct ChatTimelineActivityRowView: View {
         .task(id: activity.tracksTaskLiveness) {
             guard activity.tracksTaskLiveness else { return }
             now = ProcessInfo.processInfo.systemUptime
+            var previousTitle = activity.resolvedPresentation(at: now).title
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_SECONDS))
                 guard !Task.isCancelled else { return }
-                now = ProcessInfo.processInfo.systemUptime
+                let nextNow = ProcessInfo.processInfo.systemUptime
+                now = nextNow
+                let nextTitle = activity.resolvedPresentation(at: nextNow).title
+                if nextTitle != previousTitle {
+                    previousTitle = nextTitle
+                    ChatTimelineRowLayoutInvalidation.markRowDirty(activity.anchorMessageID)
+                }
             }
         }
     }

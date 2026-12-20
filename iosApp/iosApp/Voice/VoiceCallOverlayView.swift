@@ -55,16 +55,28 @@ private struct VoiceCompanionCycleGlyphView: View {
     let reduceMotion: Bool
 
     private static let cyclePeriodSeconds: TimeInterval = 3.6
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isSpinning = false
+
+    private var shouldAnimate: Bool {
+        !reduceMotion && scenePhase == .active
+    }
 
     var body: some View {
-        if reduceMotion {
+        if !shouldAnimate {
             glyph(degrees: 0)
         } else {
-            TimelineView(.animation) { timeline in
-                let elapsed = timeline.date.timeIntervalSinceReferenceDate
-                let progress = elapsed.truncatingRemainder(dividingBy: Self.cyclePeriodSeconds) / Self.cyclePeriodSeconds
-                glyph(degrees: progress * 360)
-            }
+            glyph(degrees: isSpinning ? 360 : 0)
+                .animation(
+                    .linear(duration: Self.cyclePeriodSeconds).repeatForever(autoreverses: false),
+                    value: isSpinning
+                )
+                .onAppear { isSpinning = true }
+                .onDisappear {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { isSpinning = false }
+                }
         }
     }
 

@@ -238,17 +238,6 @@ extension View {
     }
 }
 
-/// 分享/导出链路里的用户可读错误。
-struct IOSShareError: LocalizedError {
-    let message: String
-
-    init(_ message: String) {
-        self.message = message
-    }
-
-    var errorDescription: String? { message }
-}
-
 enum IOSConversationExportFormat: String, CaseIterable, Identifiable {
     case markdown
     case pdf

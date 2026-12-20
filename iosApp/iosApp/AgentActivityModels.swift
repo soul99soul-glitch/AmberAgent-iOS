@@ -790,22 +790,6 @@ extension AgentActivityPhase {
 }
 
 
-enum AgentActivityElapsedTimePolicy {
-    static func frozenEndDate(
-        for phase: AgentActivityPhase,
-        updatedAt: Date,
-        isStale: Bool = false
-    ) -> Date? {
-        if isStale { return updatedAt }
-        switch phase {
-        case .completed, .failed, .cancelled:
-            return updatedAt
-        case .running, .reconnecting, .waitingForUser, .stale:
-            return nil
-        }
-    }
-}
-
 enum AgentActivityCopy {
     static func text(_ key: String, languageCode: String? = nil) -> String {
         let bundle: Bundle

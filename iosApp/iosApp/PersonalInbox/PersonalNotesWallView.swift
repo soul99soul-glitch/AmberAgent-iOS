@@ -541,14 +541,15 @@ private struct FocusPostcardNoteCard: View {
         )
         let metadata = [entry.sourceBadgeLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(entry.body)
-        let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(cleanBody)
-        let previewBody = AgentNoteMarkdownFormatter.previewAttributedString(
-            from: cleanBody,
+        let preview = AgentNoteMarkdownFormatter.cachedCardPreview(
+            from: entry.body,
             bodyFontSize: 13,
             boldColor: AmberTheme.foreground,
-            codeBackground: AmberTheme.foreground.opacity(colorScheme == .dark ? 0.14 : 0.08)
+            codeBackground: AmberTheme.foreground.opacity(colorScheme == .dark ? 0.14 : 0.08),
+            isDark: colorScheme == .dark
         )
+        let strippedBody = preview.plain
+        let previewBody = preview.attributed
 
         VStack(alignment: .leading, spacing: 10) {
             Button(action: onTap) {
@@ -682,14 +683,15 @@ private struct StickyGridNoteCard: View {
         )
         let metadata = [entry.sourceBadgeLabel, relativeTime.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let cleanBody = AgentNoteMarkdownFormatter.sanitizeNoteBody(entry.body)
-        let strippedBody = AgentNoteMarkdownFormatter.stripMarkdownSyntax(cleanBody)
-        let previewBody = AgentNoteMarkdownFormatter.previewAttributedString(
-            from: cleanBody,
+        let preview = AgentNoteMarkdownFormatter.cachedCardPreview(
+            from: entry.body,
             bodyFontSize: 12.5,
             boldColor: AmberTheme.foreground,
-            codeBackground: AmberTheme.foreground.opacity(colorScheme == .dark ? 0.14 : 0.08)
+            codeBackground: AmberTheme.foreground.opacity(colorScheme == .dark ? 0.14 : 0.08),
+            isDark: colorScheme == .dark
         )
+        let strippedBody = preview.plain
+        let previewBody = preview.attributed
 
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 7) {

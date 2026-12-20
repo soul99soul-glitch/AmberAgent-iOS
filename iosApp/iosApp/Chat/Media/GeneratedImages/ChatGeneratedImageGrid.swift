@@ -251,12 +251,12 @@ struct ChatGeneratedImageDotPlaceholder: View {
     var isAnimating: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
     private let period: TimeInterval = 2.2
 
     private var isPaused: Bool {
-        reduceMotion || !isAnimating || scenePhase == .background
+        reduceMotion || !isAnimating || scenePhase != .active || isUnderlyingSheetPresented
     }
 
     var body: some View {

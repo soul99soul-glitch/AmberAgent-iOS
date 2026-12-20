@@ -178,14 +178,6 @@ final class AmberIntentInboxTests: XCTestCase {
         // 清理已忽略项：仅移除 .dismissed，保留 .accepted
         reloadedStore.clearDismissed()
         XCTAssertEqual(reloadedStore.candidates.map(\.id), [firstId])
-
-        // 验证收件箱视图可正常构造
-        let sectionView = AmberIntentInboxSectionView(
-            store: reloadedStore,
-            conversationId: "conv-main",
-            hidesWhenEmpty: false
-        )
-        XCTAssertNotNil(sectionView.body)
     }
 
     func testTodoAddRemovesCandidateCapturedBeforeTheToolCall() {

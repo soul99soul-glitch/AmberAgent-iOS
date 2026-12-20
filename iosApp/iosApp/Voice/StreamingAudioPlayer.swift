@@ -108,14 +108,19 @@ final class AVAudioStreamingPlaybackBackend: NSObject, StreamingAudioPlaybackBac
 
     private func startMeterTimer() {
         stopMeterTimer()
+        guard onOutputLevelChanged != nil else { return }
         meterTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let player = self.activePlayer, player.isPlaying else { return }
+                guard let self else { return }
+                guard let player = self.activePlayer, player.isPlaying, let callback = self.onOutputLevelChanged else {
+                    self.stopMeterTimer()
+                    return
+                }
                 player.updateMeters()
                 let db = player.averagePower(forChannel: 0)
                 // Map [-55 dB ... -6 dB] -> [0.0 ... 1.0]
                 let normalized = max(0, min(1, (db + 55.0) / 49.0))
-                self.onOutputLevelChanged?(normalized)
+                callback(normalized)
             }
         }
     }

@@ -831,9 +831,10 @@ struct ChatSubAgentActivityDetailSheet: View {
 
 private struct ActivityDurationLabel: View {
     let activity: IOSSubAgentActivity
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        if activity.canDismiss {
+        if activity.canDismiss || scenePhase != .active {
             Text(ChatSubAgentActivityDuration.text(
                 seconds: activity.elapsed(at: activity.endedAt ?? Date())
             ))

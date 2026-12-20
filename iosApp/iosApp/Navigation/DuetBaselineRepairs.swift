@@ -11,32 +11,3 @@ extension IOSSubAgentActivity {
         statusTitle
     }
 }
-
-enum RouterDestination: Hashable {
-    case search
-    case council
-    case miniApps
-    case webMount
-    case macTasks
-    case account
-    case settings
-
-    var route: Route {
-        switch self {
-        case .search:
-            return .search(initialQuery: "")
-        case .council:
-            return .council
-        case .miniApps:
-            return .miniApps
-        case .webMount:
-            return .webMount
-        case .macTasks:
-            return .macTasks
-        case .account:
-            return .account
-        case .settings:
-            return .settings
-        }
-    }
-}

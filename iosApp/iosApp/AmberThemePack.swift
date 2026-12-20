@@ -1135,6 +1135,8 @@ struct AmberDotGridOverlay: View {
     /// Brand-spec cream draft cell size (page / card / empty share this).
     var spacing: CGFloat = 18
     var radius: CGFloat = 0.7
+    /// When false (used inside scrolling rows), tiles directly without a per-frame global GeometryReader.
+    var alignToGlobalGrid: Bool = true
     static let lightAlpha: Double = 0.055
     static let darkAlpha: Double = 0.08
 
@@ -1148,17 +1150,22 @@ struct AmberDotGridOverlay: View {
             isDark: colorScheme == .dark,
             scale: displayScale
         )
-        // GeometryReader so each clip phases to the same global lattice as the page canvas.
-        GeometryReader { geo in
-            let origin = geo.frame(in: .global).origin
-            let modX = AmberCanvasGridPhase.positiveRemainder(origin.x, period: spacing)
-            let modY = AmberCanvasGridPhase.positiveRemainder(origin.y, period: spacing)
+        if alignToGlobalGrid {
+            // GeometryReader so each clip phases to the same global lattice as the page canvas.
+            GeometryReader { geo in
+                let origin = geo.frame(in: .global).origin
+                let modX = AmberCanvasGridPhase.positiveRemainder(origin.x, period: spacing)
+                let modY = AmberCanvasGridPhase.positiveRemainder(origin.y, period: spacing)
+                Image(uiImage: tile)
+                    .resizable(resizingMode: .tile)
+                    .frame(width: geo.size.width + spacing, height: geo.size.height + spacing, alignment: .topLeading)
+                    .offset(x: -modX, y: -modY)
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                    .clipped()
+            }
+        } else {
             Image(uiImage: tile)
                 .resizable(resizingMode: .tile)
-                .frame(width: geo.size.width + spacing, height: geo.size.height + spacing, alignment: .topLeading)
-                .offset(x: -modX, y: -modY)
-                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
-                .clipped()
         }
     }
 
@@ -1170,6 +1177,8 @@ struct AmberDotGridOverlay: View {
 struct AmberPaperGrainOverlay: View {
     /// Sample cell; only a subset of cells receive a fleck (hash gate).
     var cell: CGFloat = 4
+    /// When false (used inside scrolling rows), tiles directly without a per-frame global GeometryReader.
+    var alignToGlobalGrid: Bool = true
     static let lightAlpha: Double = 0.04
     static let darkAlpha: Double = 0.065
 
@@ -1183,16 +1192,21 @@ struct AmberPaperGrainOverlay: View {
             isDark: colorScheme == .dark,
             scale: displayScale
         )
-        GeometryReader { geo in
-            let origin = geo.frame(in: .global).origin
-            let modX = AmberCanvasGridPhase.positiveRemainder(origin.x, period: period)
-            let modY = AmberCanvasGridPhase.positiveRemainder(origin.y, period: period)
+        if alignToGlobalGrid {
+            GeometryReader { geo in
+                let origin = geo.frame(in: .global).origin
+                let modX = AmberCanvasGridPhase.positiveRemainder(origin.x, period: period)
+                let modY = AmberCanvasGridPhase.positiveRemainder(origin.y, period: period)
+                Image(uiImage: tile)
+                    .resizable(resizingMode: .tile)
+                    .frame(width: geo.size.width + period, height: geo.size.height + period, alignment: .topLeading)
+                    .offset(x: -modX, y: -modY)
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                    .clipped()
+            }
+        } else {
             Image(uiImage: tile)
                 .resizable(resizingMode: .tile)
-                .frame(width: geo.size.width + period, height: geo.size.height + period, alignment: .topLeading)
-                .offset(x: -modX, y: -modY)
-                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
-                .clipped()
         }
     }
 
@@ -1214,13 +1228,13 @@ struct HomeCardCanvasTexture: View {
     var body: some View {
         switch AmberThemeRuntime.shared.canvasStyle {
         case .lineGrid:
-            AmberLineGridOverlay()
+            AmberLineGridOverlay(alignToGlobalGrid: false)
                 .opacity(Self.lineGridOpacity)
         case .dotGrid:
-            AmberDotGridOverlay()
+            AmberDotGridOverlay(alignToGlobalGrid: false)
                 .opacity(Self.dotGridOpacity)
         case .paperGrain:
-            AmberPaperGrainOverlay()
+            AmberPaperGrainOverlay(alignToGlobalGrid: false)
                 .opacity(Self.paperGrainOpacity)
         case .flat:
             EmptyView()
@@ -1233,6 +1247,8 @@ struct HomeCardCanvasTexture: View {
 struct AmberLineGridOverlay: View {
     var spacing: CGFloat = 18
     var lineWidth: CGFloat = 1
+    /// When false (used inside scrolling rows), tiles directly without a per-frame global GeometryReader.
+    var alignToGlobalGrid: Bool = true
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
@@ -1244,16 +1260,21 @@ struct AmberLineGridOverlay: View {
             isDark: colorScheme == .dark,
             scale: displayScale
         )
-        GeometryReader { geo in
-            let origin = geo.frame(in: .global).origin
-            let modX = AmberCanvasGridPhase.positiveRemainder(origin.x, period: spacing)
-            let modY = AmberCanvasGridPhase.positiveRemainder(origin.y, period: spacing)
+        if alignToGlobalGrid {
+            GeometryReader { geo in
+                let origin = geo.frame(in: .global).origin
+                let modX = AmberCanvasGridPhase.positiveRemainder(origin.x, period: spacing)
+                let modY = AmberCanvasGridPhase.positiveRemainder(origin.y, period: spacing)
+                Image(uiImage: tile)
+                    .resizable(resizingMode: .tile)
+                    .frame(width: geo.size.width + spacing, height: geo.size.height + spacing, alignment: .topLeading)
+                    .offset(x: -modX, y: -modY)
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                    .clipped()
+            }
+        } else {
             Image(uiImage: tile)
                 .resizable(resizingMode: .tile)
-                .frame(width: geo.size.width + spacing, height: geo.size.height + spacing, alignment: .topLeading)
-                .offset(x: -modX, y: -modY)
-                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
-                .clipped()
         }
     }
 

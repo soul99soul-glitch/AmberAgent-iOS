@@ -483,8 +483,20 @@ actor PeerDirectSession {
 
     private func runKeepaliveLoop() async {
         while !Task.isCancelled && state == .ready {
-            let sleepMs: Int = activeRPCCount > 0 ? 250 : 1_000
-            try? await Task.sleep(for: .milliseconds(sleepMs))
+            let nowBeforeSleep = monotonicMs()
+            let isActiveBeforeSleep = activeRPCCount > 0
+            let sleepMs: Int64
+            if isActiveBeforeSleep {
+                sleepMs = 250
+            } else if let ping = outstandingPing {
+                let remainingTimeout = PeerDirectNetworkConstants.idleNoInboundTimeoutMs - (nowBeforeSleep - ping.sentMonoMs)
+                sleepMs = max(250, min(1_000, remainingTimeout))
+            } else {
+                let silentBeforeSleep = nowBeforeSleep - lastValidInboundMonoMs
+                let remainingToPing = PeerDirectNetworkConstants.idlePingIntervalMs - silentBeforeSleep
+                sleepMs = max(250, min(5_000, remainingToPing))
+            }
+            try? await Task.sleep(for: .milliseconds(Int(sleepMs)))
             guard !Task.isCancelled && state == .ready else { return }
 
             let now = monotonicMs()

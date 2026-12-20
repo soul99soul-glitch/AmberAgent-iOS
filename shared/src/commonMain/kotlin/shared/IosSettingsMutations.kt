@@ -1139,8 +1139,10 @@ object IosSettingsMutations {
         val path: String,
     )
 
+    private val BASE_URL_REGEX = Regex("^([A-Za-z][A-Za-z0-9+.-]*://([^/?#]+))([^?#]*)")
+
     private fun parseBaseUrl(value: String): ParsedBaseUrl? {
-        val match = Regex("^([A-Za-z][A-Za-z0-9+.-]*://([^/?#]+))([^?#]*)").find(value) ?: return null
+        val match = BASE_URL_REGEX.find(value) ?: return null
         val origin = match.groupValues[1].trimEnd('/')
         val host = match.groupValues[2].substringBefore(':').lowercase()
         val path = match.groupValues[3]

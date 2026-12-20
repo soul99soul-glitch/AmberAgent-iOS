@@ -25,14 +25,6 @@ enum ChatLayout {
     static let liveRenderingLODScreenFactor: CGFloat = 1.15
 }
 
-struct ChatComposerHeightPreferenceKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 struct ChatAssistantStack<Content: View>: View {
     let content: Content
 
@@ -679,6 +671,8 @@ private struct ChatActiveUserSendEntranceModifier: ViewModifier {
 
 struct ChatAssistantPendingResponseView: View {
     @State private var startedAt = Date()
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
     /// Overridable so callers with a richer phase model (e.g. Novel's quickStart streaming
     /// disclosure) can distinguish "still waiting" from "already generating" without a
     /// second bespoke placeholder view. Defaults to the original Chat/Council copy so every
@@ -697,11 +691,18 @@ struct ChatAssistantPendingResponseView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(AmberTheme.accentAmber)
 
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let elapsed = Int(max(0, context.date.timeIntervalSince(startedAt)))
+                if scenePhase != .active || isUnderlyingSheetPresented {
+                    let elapsed = Int(max(0, Date().timeIntervalSince(startedAt)))
                     Text(label(elapsed))
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(AmberTheme.foreground2)
+                } else {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let elapsed = Int(max(0, context.date.timeIntervalSince(startedAt)))
+                        Text(label(elapsed))
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(AmberTheme.foreground2)
+                    }
                 }
 
                 TypingDots()

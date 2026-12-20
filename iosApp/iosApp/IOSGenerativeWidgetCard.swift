@@ -49,25 +49,20 @@ struct IOSGenerativeWidgetCard: View {
         IOSGenerativeWidgetSettings(generativeUiSetting)
     }
 
-    private var sanitized: IOSSanitizedGenerativeWidget {
-        IOSGenerativeWidgetSanitizer.sanitize(widget.widgetCode, setting: settings)
-    }
-
-    private var canOpenExpanded: Bool {
+    private func canOpenExpanded(for sanitized: IOSSanitizedGenerativeWidget) -> Bool {
         sanitized.status == .ready &&
             (widget.complete || sanitized.html.count >= widgetMinPartialRenderChars)
     }
 
-    private var svgExport: IOSGenerativeWidgetSVGExportArtifact? {
-        IOSGenerativeWidgetSVGExport.artifact(widget: widget, sanitized: sanitized)
-    }
-
     var body: some View {
+        let currentSettings = settings
+        let currentSanitized = IOSGenerativeWidgetSanitizer.sanitize(widget.widgetCode, setting: currentSettings)
+        let currentSVGExport = IOSGenerativeWidgetSVGExport.artifact(widget: widget, sanitized: currentSanitized)
         VStack(alignment: .leading, spacing: 8) {
-            header
-            content
-            actionRow
-            if !widget.complete, sanitized.status == .ready {
+            header(svgExport: currentSVGExport)
+            content(sanitized: currentSanitized, settings: currentSettings)
+            actionRow(sanitized: currentSanitized, settings: currentSettings)
+            if !widget.complete, currentSanitized.status == .ready {
                 Text("正在生成可视化...")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(AmberTheme.accent)
@@ -139,7 +134,7 @@ struct IOSGenerativeWidgetCard: View {
     }
 
     @ViewBuilder
-    private var header: some View {
+    private func header(svgExport: IOSGenerativeWidgetSVGExportArtifact?) -> some View {
         if widget.title?.nilIfBlank != nil || svgExport != nil {
             HStack(alignment: .top, spacing: 8) {
                 if let title = widget.title?.nilIfBlank {
@@ -150,8 +145,10 @@ struct IOSGenerativeWidgetCard: View {
                         .layoutPriority(-1)
                 }
                 Spacer(minLength: 0)
-                if svgExport != nil {
-                    Button(action: beginSVGExport) {
+                if let svgExport {
+                    Button {
+                        beginSVGExport(svgExport)
+                    } label: {
                         Text("保存")
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
@@ -170,20 +167,20 @@ struct IOSGenerativeWidgetCard: View {
         }
     }
 
-    private func beginSVGExport() {
-        guard let svgExport else {
-            svgExportError = IOSGenerativeWidgetSVGExportError(message: "当前可视化没有可导出的 SVG 内容。")
-            return
-        }
+    private func beginSVGExport(_ svgExport: IOSGenerativeWidgetSVGExportArtifact) {
         svgDocument = IOSGenerativeWidgetSVGDocument(svg: svgExport.svg, filename: svgExport.filename)
         isExportingSVG = true
     }
 
     @ViewBuilder
-    private var content: some View {
+    private func content(
+        sanitized: IOSSanitizedGenerativeWidget,
+        settings: IOSGenerativeWidgetSettings
+    ) -> some View {
         switch sanitized.status {
         case .ready:
             if widget.complete || sanitized.html.count >= widgetMinPartialRenderChars {
+                let expandable = canOpenExpanded(for: sanitized)
                 IOSSafeGenerativeWidgetWebView(
                     html: sanitized.html,
                     minHeight: widgetMinHeight,
@@ -206,7 +203,7 @@ struct IOSGenerativeWidgetCard: View {
                     presentation: .inline(visible: previewVisible && sheet == nil,
                                           streaming: isStreaming && !widget.complete && sheet == nil),
                     onTap: {
-                        guard canOpenExpanded else { return }
+                        guard expandable else { return }
                         sheet = .widget(widget, sanitized.html, settings)
                     }
                 )
@@ -241,30 +238,38 @@ struct IOSGenerativeWidgetCard: View {
     }
 
     @ViewBuilder
-    private var actionRow: some View {
+    private func actionRow(
+        sanitized: IOSSanitizedGenerativeWidget,
+        settings: IOSGenerativeWidgetSettings
+    ) -> some View {
         let isRich = widget.complete &&
             (widget.renderer == "vchart" ||
              widget.renderer == "slides" ||
              widget.renderer == IOSGuizangHtmlDeckValidator.renderer) &&
             widget.specJson != nil &&
-            canOpenExpanded
+            canOpenExpanded(for: sanitized)
         if isRich || (settings.enableActions && widget.complete && !widget.actions.isEmpty) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    actionButtons(isRich: isRich, stacked: false)
+                    actionButtons(isRich: isRich, stacked: false, sanitizedHTML: sanitized.html, settings: settings)
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    actionButtons(isRich: isRich, stacked: true)
+                    actionButtons(isRich: isRich, stacked: true, sanitizedHTML: sanitized.html, settings: settings)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func actionButtons(isRich: Bool, stacked: Bool) -> some View {
+    private func actionButtons(
+        isRich: Bool,
+        stacked: Bool,
+        sanitizedHTML: String,
+        settings: IOSGenerativeWidgetSettings
+    ) -> some View {
         if isRich {
             Button {
-                sheet = .widget(widget, sanitized.html, settings)
+                sheet = .widget(widget, sanitizedHTML, settings)
             } label: {
                 Label(richButtonTitle, systemImage: "play.circle")
                     .font(.caption.weight(.semibold))
@@ -322,16 +327,15 @@ enum IOSGenerativeWidgetSVGExport {
         return IOSGenerativeWidgetSVGExportArtifact(svg: svg, filename: filename(for: widget.title))
     }
 
+    private static let svgTagRegex = try! NSRegularExpression(pattern: #"</?svg\b[^>]*>"#, options: [.caseInsensitive])
+
     static func extractSVG(from source: String) -> String? {
-        var cursor = source.startIndex
+        let matches = svgTagRegex.matches(in: source, range: NSRange(source.startIndex..., in: source))
+        guard !matches.isEmpty else { return nil }
         var start: String.Index?
         var depth = 0
-        while cursor < source.endIndex,
-              let tag = source.range(
-                of: #"</?svg\b[^>]*>"#,
-                options: [.regularExpression, .caseInsensitive],
-                range: cursor..<source.endIndex
-              ) {
+        for match in matches {
+            guard let tag = Range(match.range, in: source) else { continue }
             let text = source[tag].trimmingCharacters(in: .whitespacesAndNewlines)
             let closing = text.hasPrefix("</")
             let selfClosing = text.hasSuffix("/>")
@@ -349,7 +353,6 @@ enum IOSGenerativeWidgetSVGExport {
                 }
                 if !selfClosing { depth += 1 }
             }
-            cursor = tag.upperBound
         }
         return nil
     }
@@ -542,16 +545,13 @@ private struct IOSWidgetCodePreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var measuredHeight: CGFloat = 520
 
-    private var sanitized: IOSSanitizedGenerativeWidget {
-        IOSGenerativeWidgetSanitizer.sanitize(code)
-    }
-
     var body: some View {
+        let currentSanitized = IOSGenerativeWidgetSanitizer.sanitize(code)
         NavigationStack {
             Group {
-                if sanitized.status == .ready {
+                if currentSanitized.status == .ready {
                     IOSSafeGenerativeWidgetWebView(
-                        html: sanitized.html,
+                        html: currentSanitized.html,
                         minHeight: 240,
                         maxHeight: 1_600,
                         interactive: true,
@@ -563,7 +563,7 @@ private struct IOSWidgetCodePreviewSheet: View {
                         Image(systemName: "exclamationmark.triangle")
                             .font(.title2)
                             .foregroundStyle(AmberTheme.accentRed)
-                        Text(previewErrorText)
+                        Text(previewErrorText(for: currentSanitized.status))
                             .font(.body)
                             .foregroundStyle(.secondary)
                     }
@@ -582,8 +582,8 @@ private struct IOSWidgetCodePreviewSheet: View {
         }
     }
 
-    private var previewErrorText: String {
-        switch sanitized.status {
+    private func previewErrorText(for status: IOSGenerativeWidgetSanitizeStatus) -> String {
+        switch status {
         case .ready:
             ""
         case .empty:

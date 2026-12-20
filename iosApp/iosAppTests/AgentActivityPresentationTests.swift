@@ -753,52 +753,6 @@ final class AgentActivityPresentationTests: XCTestCase {
         ))
     }
 
-    func testElapsedTimerFreezesOnlyForTerminalPhases() {
-        let updatedAt = Date(timeIntervalSince1970: 1_120)
-
-        XCTAssertNil(
-            AgentActivityElapsedTimePolicy.frozenEndDate(
-                for: .running,
-                updatedAt: updatedAt
-            )
-        )
-        XCTAssertEqual(
-            AgentActivityElapsedTimePolicy.frozenEndDate(
-                for: .running,
-                updatedAt: updatedAt,
-                isStale: true
-            ),
-            updatedAt
-        )
-        XCTAssertNil(
-            AgentActivityElapsedTimePolicy.frozenEndDate(
-                for: .waitingForUser,
-                updatedAt: updatedAt
-            )
-        )
-        XCTAssertEqual(
-            AgentActivityElapsedTimePolicy.frozenEndDate(
-                for: .completed,
-                updatedAt: updatedAt
-            ),
-            updatedAt
-        )
-        XCTAssertEqual(
-            AgentActivityElapsedTimePolicy.frozenEndDate(
-                for: .failed,
-                updatedAt: updatedAt
-            ),
-            updatedAt
-        )
-        XCTAssertEqual(
-            AgentActivityElapsedTimePolicy.frozenEndDate(
-                for: .cancelled,
-                updatedAt: updatedAt
-            ),
-            updatedAt
-        )
-    }
-
     func testRestoreRetainsNewestActivityForEveryOwnedRun() {
         let candidates = [
             AgentActivityOwnershipCandidate(

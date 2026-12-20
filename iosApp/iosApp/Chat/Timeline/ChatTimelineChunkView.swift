@@ -43,7 +43,18 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
         hash.combine(chunk.layoutSignature)
         hash.combine(presentationSignature)
         hash.combine(hasActivityAnchor)
-        hash.combine(activity?.anchorMessageID)
+        if let activity {
+            hash.combine(true)
+            hash.combine(activity.anchorMessageID)
+            hash.combine(activity.presentation.kind)
+            hash.combine(activity.presentation.title)
+            hash.combine(activity.presentation.detail)
+            hash.combine(activity.showsThought)
+            hash.combine(activity.liveReasoningSummary)
+            hash.combine(activity.tool?.toolCallId)
+        } else {
+            hash.combine(false)
+        }
         hash.combine(delegatedAfterEntry.count)
         if !delegatedAfterEntry.isEmpty {
             for entry in chunk.entries {
@@ -59,12 +70,16 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
     }
 
     private var trackedRowIDs: [String] {
-        guard !delegatedAfterEntry.isEmpty else { return chunk.orderedMessageIDs }
         var ids = chunk.orderedMessageIDs
-        for entry in chunk.entries {
-            if let rows = delegatedAfterEntry[entry.id] {
-                for row in rows { ids.append(row.id) }
+        if !delegatedAfterEntry.isEmpty {
+            for entry in chunk.entries {
+                if let rows = delegatedAfterEntry[entry.id] {
+                    for row in rows { ids.append(row.id) }
+                }
             }
+        }
+        if let anchorID = activity?.anchorMessageID, !chunk.messageIDs.contains(anchorID) {
+            ids.append(anchorID)
         }
         return ids
     }
@@ -181,7 +196,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
         ChatTimelineChunkLayout(
             chunkID: chunk.id,
             orderedMessageIDs: trackedRowIDs,
-            tracksChunkInvalidation: activity == nil,
+            tracksChunkInvalidation: true,
             layoutSignature: chunkLayoutSignature
         ) {
             VStack(alignment: .leading, spacing: 0) {
