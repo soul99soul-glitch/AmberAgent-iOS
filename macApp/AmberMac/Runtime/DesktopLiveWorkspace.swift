@@ -72,6 +72,11 @@ import Foundation
             Task { await notifications.notifySchedule(taskName: task.name, record: record) }
             self?.cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.5)
         }
+        plugins.deliverPluginWake = { [weak self] plugin, wake in
+            guard let self else { throw CancellationError() }
+            try await self.deliverPluginWake(plugin, wake)
+        }
+        scheduler.attachPlugins(plugins)
         scheduler.startObservingSystem()
         self.scheduler = scheduler
         let triggers = DesktopScheduleTriggers(scheduler: scheduler)

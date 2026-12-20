@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import JavaScriptCore
 import Observation
+import os
 
 
 // MARK: - Installed Plugin & Precomputed UI Projection Models
@@ -13,6 +14,7 @@ struct DesktopInstalledPlugin: Identifiable, Equatable, Sendable {
     var enabled: Bool
     let isBuiltIn: Bool
     var lastSyncStatus: String?
+    var eventScripts: [String: String] = [:]
 
     func qualifiedToolName(_ toolName: String) -> String {
         "plugin__\(manifest.id)__\(toolName)"
@@ -22,7 +24,8 @@ struct DesktopInstalledPlugin: Identifiable, Equatable, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let manifestData = (try? encoder.encode(manifest)) ?? Data()
-        return DesktopObservabilityStore.packageHash(manifestJSON: manifestData, scriptSource: scriptSource)
+        let extra = eventScripts.isEmpty ? "" : String(decoding: (try? encoder.encode(eventScripts)) ?? Data(), as: UTF8.self)
+        return DesktopObservabilityStore.packageHash(manifestJSON: manifestData, scriptSource: scriptSource + extra)
     }
 }
 
@@ -249,6 +252,14 @@ final class DesktopPluginStore {
 
     var disabledCorePlugins: Set<DesktopCorePlugin> = []
     var plugins: [DesktopInstalledPlugin] = []
+    var eventStates: [String: DesktopPluginEventState] = [:]
+    var runningEvents: Set<String> = []
+    var disabledHistoryPlugins: Set<String> = []
+    @ObservationIgnored let eventWorkers = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+    @ObservationIgnored var eventRevisions: [String: Int] = [:]
+    @ObservationIgnored var history: DesktopPluginHistory?
+    @ObservationIgnored weak var eventScheduler: DesktopScheduler?
+    @ObservationIgnored var deliverPluginWake: (@MainActor (DesktopInstalledPlugin, DesktopPluginWake) async throws -> Void)?
     var calendarEvents: [DesktopPluginEventItem] = []
     var botActivities: [DesktopPluginBotActivityItem] = []
     var inspectorSnapshots: [DesktopInspectorCardSnapshot] = []
@@ -340,7 +351,11 @@ final class DesktopPluginStore {
         // The real EventKit store is only created when the host calendar plugin actually runs a tool.
         self.calendarService = calendarService ?? DesktopEventKitCalendarService()
         self.referenceDateProvider = referenceDateProvider
+        disabledHistoryPlugins = Set(defaults.stringArray(forKey: Self.disabledHistoryKey) ?? [])
 
+        if let data = defaults.data(forKey: Self.eventStateKey) {
+            eventStates = (try? JSONDecoder().decode([String: DesktopPluginEventState].self, from: data)) ?? [:]
+        }
         if let rawCore = defaults.stringArray(forKey: Self.disabledCoreKey) {
             disabledCorePlugins = Set(rawCore.compactMap(DesktopCorePlugin.init(rawValue:)))
         }
@@ -398,7 +413,7 @@ final class DesktopPluginStore {
                 guard FileManager.default.fileExists(atPath: manifestURL.path) else { continue }
                 let data = try Data(contentsOf: manifestURL)
                 let manifest = try JSONDecoder().decode(DesktopPluginManifest.self, from: data)
-                try manifest.validated()
+                try manifest.validated(installed: true)
                 guard manifest.capabilities.hostModules.isEmpty else {
                     throw DesktopRuntimeError.message("hostModules 仅供官方内置插件使用，第三方插件不能声明宿主模块。")
                 }
@@ -411,7 +426,8 @@ final class DesktopPluginStore {
                     scriptSource: script,
                     enabled: !disabledIDs.contains(manifest.id),
                     isBuiltIn: false,
-                    lastSyncStatus: nil
+                    lastSyncStatus: nil,
+                    eventScripts: try manifest.eventScripts(in: folder, mainSource: script)
                 ))
             }
 
@@ -423,6 +439,7 @@ final class DesktopPluginStore {
 
             settingsCache.removeAll()
             if plugins != loaded { plugins = loaded }
+            syncEvents()
             loadCalendarEventsFromStorage()
             loadBotActivitiesFromStorage()
 
@@ -462,6 +479,7 @@ final class DesktopPluginStore {
         updated[index].enabled = enabled
         if plugins != updated { plugins = updated }
         let plugin = updated[index]
+        syncEvents(reset: id)
         if !plugin.isBuiltIn && plugin.manifest.isV3 {
             if enabled {
                 let host = runtimeHosts[id] ?? DesktopPluginRuntimeHost(pluginID: id, store: self)
@@ -480,25 +498,34 @@ final class DesktopPluginStore {
     }
 
     @discardableResult
-    func importPlugin(from url: URL, approvePermissions: Bool = true, enabled: Bool? = nil) throws -> String {
+    func importPlugin(from url: URL, approvePermissions: Bool = true, enabled: Bool? = nil, replacingPackage: Bool = false) throws -> String {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
 
         let (manifest, scriptSource, packageRootURL) = try Self.loadAndValidateImportSource(from: url)
         let fm = FileManager.default
         let targetFolder = directory.appendingPathComponent(manifest.id, isDirectory: true)
-        try fm.createDirectory(at: targetFolder, withIntermediateDirectories: true)
-
-        if let packageRootURL,
-           packageRootURL.standardizedFileURL.path != targetFolder.standardizedFileURL.path {
-            try Self.copyPluginPackageContents(from: packageRootURL, to: targetFolder)
+        // Replace a re-imported package as a unit so obsolete JS entry points cannot survive an update.
+        let replace = replacingPackage && packageRootURL != nil && fm.fileExists(atPath: targetFolder.path)
+        let destination = replace ? directory.appendingPathComponent(".update-" + UUID().uuidString) : targetFolder
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        defer { if replace { try? fm.removeItem(at: destination) } }
+        if replace {
+            let storage = storageFileURL(pluginID: manifest.id)
+            if fm.fileExists(atPath: storage.path) {
+                try fm.copyItem(at: storage, to: destination.appendingPathComponent("storage.json"))
+            }
+        }
+        if let packageRootURL, packageRootURL.standardizedFileURL.path != destination.standardizedFileURL.path {
+            try Self.copyPluginPackageContents(from: packageRootURL, to: destination)
         } else if !scriptSource.isEmpty {
-            try Data(scriptSource.utf8).write(to: targetFolder.appendingPathComponent(manifest.main), options: .atomic)
+            try Data(scriptSource.utf8).write(to: destination.appendingPathComponent(manifest.main), options: .atomic)
         }
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try encoder.encode(manifest).write(to: targetFolder.appendingPathComponent("plugin.json"), options: .atomic)
+        try encoder.encode(manifest).write(to: destination.appendingPathComponent("plugin.json"), options: .atomic)
+        if replace { _ = try fm.replaceItemAt(targetFolder, withItemAt: destination) }
 
         if approvePermissions {
             let canonical = DesktopPluginPermissionCatalog.canonicalPermissions(for: manifest)
@@ -513,8 +540,11 @@ final class DesktopPluginStore {
             if enabled { disabled.remove(manifest.id) } else { disabled.insert(manifest.id) }
             defaults.set(disabled.sorted(), forKey: Self.disabledPluginsKey)
         }
+        // Invalidate removed and renamed keys before reload rebuilds the state from the new manifest.
+        invalidateEventRuns(for: manifest.id)
         reload()
         if let loadError { throw DesktopRuntimeError.message(loadError) }
+        syncEvents(reset: manifest.id)
         observability.recordEvent(
             kind: .plugin,
             target: manifest.id,
@@ -566,16 +596,21 @@ final class DesktopPluginStore {
             throw DesktopRuntimeError.message("hostModules 仅供官方内置插件使用，第三方插件不能声明宿主模块。")
         }
 
+        if !manifest.events.isEmpty {
+            let root = packageRootURL ?? url.deletingLastPathComponent()
+            _ = try manifest.eventScripts(in: root, mainSource: pluginScript(in: root, manifest: manifest))
+            return (manifest, scriptSource, root)
+        }
         return (manifest, scriptSource, packageRootURL)
     }
 
     static func copyPluginPackageContents(from sourceDir: URL, to targetDir: URL) throws {
         let fm = FileManager.default
-        let items = (try? fm.contentsOfDirectory(
+        let items = try fm.contentsOfDirectory(
             at: sourceDir,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
-        )) ?? []
+        )
         for item in items {
             let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             if values?.isSymbolicLink == true { continue }
@@ -616,6 +651,8 @@ final class DesktopPluginStore {
         defaults.removeObject(forKey: Self.settingsPrefix + id)
         defaults.removeObject(forKey: Self.approvedPermissionsPrefix + id)
         settingsCache.removeValue(forKey: id)
+        if disabledHistoryPlugins.remove(id) != nil { defaults.set(Array(disabledHistoryPlugins), forKey: Self.disabledHistoryKey) }
+        invalidateEventRuns(for: id)
         reload()
         observability.recordEvent(
             kind: .plugin,

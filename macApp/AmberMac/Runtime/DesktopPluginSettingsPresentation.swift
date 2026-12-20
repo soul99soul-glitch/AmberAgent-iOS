@@ -284,7 +284,7 @@ struct DesktopPluginSettingsPresentation: Equatable, Sendable {
         let uiDetail: String = if hasCustomViews {
             "命令与受控 WebView 自定义视图（amber-plugin:// 沙箱协议渲染，遵循 CSP 限制）。"
         } else if interfaces.commands.isEmpty && interfaces.workspaceViews.isEmpty && interfaces.inspectorCards.isEmpty {
-            "未声明命令或视图，仅提供工具。"
+            plugin.manifest.events.isEmpty ? "未声明命令或视图，仅提供工具。" : "未声明命令或视图。"
         } else {
             "命令、检查器卡片与工作区视图由宿主渲染，不执行动态界面代码。"
         }

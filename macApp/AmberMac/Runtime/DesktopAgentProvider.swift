@@ -38,7 +38,8 @@ import CryptoKit
         let baseURL = configuration.authMode == .grokOAuth ? IOSGrokOAuthConstants.cliProxyBaseUrl : configuration.baseURL
         let provider = try bridge.configurationWithAuth(kind: configuration.kind.rawValue, id: configuration.id.uuidString,
             name: configuration.name, baseUrl: baseURL, apiKey: request.apiKey, authMode: configuration.authMode.rawValue)
-        let declarations = DesktopToolRegistry.declarations.filter { request.toolNames.contains($0.name) } + [DesktopSubagentToolPolicy.reportDeclaration]
+        let memberTools = request.pluginScope?.declarations ?? DesktopToolRegistry.declarations.filter { request.toolNames.contains($0.name) }
+        let declarations = memberTools + [DesktopSubagentToolPolicy.reportDeclaration]
         let tools = try bridge.declarations(json: Self.schemaJSON(declarations))
         let exposure = IosToolExposureBridge(tools: tools)
         exposure.exposeToolNames(names: declarations.map(\.name))
@@ -48,12 +49,18 @@ import CryptoKit
         let user = "目标：\n\(request.objective)\n\n可用工具：\(declarations.map(\.name).joined(separator: ", "))"
         let inputJSON = try DesktopJSON.encode([DesktopMessage(role: .system, text: system), DesktopMessage(role: .user, text: user)])
         let params = try bridge.paramsFromJSON(json: DesktopJSON.encode(model)).replacingTools(exposure.visibleTools())
-        let executor = DesktopAgentExecutor(runID: UUID(), owner: request.ownerID, tasks: tasks, files: files, knowledge: knowledge,
-            mcp: mcp, declarations: declarations, exposure: exposure, sourceMessageIDs: [], collaborations: collaborations,
-            searchSettings: searchSettings, plugins: plugins)
+        let executor: any IOSToolExecutor
+        if let scope = request.pluginScope {
+            executor = DesktopPluginSubagentExecutor(scope)
+        } else {
+            executor = DesktopAgentExecutor(runID: UUID(), owner: request.ownerID, tasks: tasks, files: files, knowledge: knowledge,
+                mcp: mcp, declarations: declarations, exposure: exposure, sourceMessageIDs: [], collaborations: collaborations,
+                searchSettings: searchSettings, plugins: plugins)
+        }
         let report = DesktopSubagentReportExecutor()
         var registry = Dictionary(uniqueKeysWithValues: request.toolNames.map { ($0, executor as any IOSToolExecutor) })
         registry[DesktopSubagentToolPolicy.reportToolName] = report
+        let registeredNames = Set(registry.keys)
         let engine = IOSAgentToolEngine(provider: DesktopEngineTransport(), executors: registry,
             configuration: .init(maxSteps: request.maxSteps, honorApprovalPause: false))
         let generation = DesktopGeneration(cancellationCompletesAsynchronously: true)
@@ -66,7 +73,11 @@ import CryptoKit
                 let steps = Self.steps(messages)
                 Task { @MainActor in onSteps(steps) }
             })
-            onSteps(Self.steps(result.messages))
+            let completedSteps = Self.steps(result.messages)
+            if let scope = request.pluginScope, completedSteps.compactMap(\.tool).contains(where: { !registeredNames.contains($0) }) {
+                plugins?.observability.recordEvent(kind: .plugin, target: scope.pluginID, outcome: "background_denied")
+            }
+            onSteps(completedSteps)
             if result.wasCancelled || Task.isCancelled { generation.yield(.cancelled); return }
             let fallback = result.messages.last { $0.role == .assistant }?.parts
                 .compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n") ?? ""
@@ -576,6 +587,16 @@ extension DesktopProviderFailure {
             return classify(detail, status: status)
         }
         return classify(error.localizedDescription)
+    }
+}
+
+private final class DesktopPluginSubagentExecutor: IOSToolExecutor, Sendable {
+    let scope: DesktopPluginSubagentScope
+    init(_ scope: DesktopPluginSubagentScope) { self.scope = scope }
+
+    func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
+        do { return .filled(try await scope.execute(name, arguments)) }
+        catch { return .denied("后台工具不可用或未授权。") }
     }
 }
 
@@ -1361,6 +1382,12 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 output = try await MainActor.run { try plugins.executePluginList() }
             case "plugin_sdk":
                 output = try DesktopPluginStore.executePluginSDK()
+            case "plugin_read":
+                guard let plugins else { return .failed("插件运行时未初始化。") }
+                output = try await plugins.executePluginRead(argumentsJSON: tool.input)
+            case "plugin_trigger_control":
+                guard let plugins else { return .failed("插件运行时未初始化。") }
+                output = try await plugins.executePluginTriggerControl(argumentsJSON: tool.input)
             case "plugin_validate":
                 guard let plugins else { return .failed("插件运行时未初始化。") }
                 let workspaceDir = try await files.commandDirectory(conversationID: owner)

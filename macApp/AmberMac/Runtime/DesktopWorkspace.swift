@@ -456,6 +456,7 @@ final class DesktopWorkspace {
         var immediateAckDomains: [String] = []
         var emittedImmediateAckText: String? = nil
         var hasMainVisibleBodyArrived: Bool = false
+        var isPluginWake = false
         var autoGreetContinuityId: String? = nil
         var roundtripId: String? = nil
         var roundtripSourceDeviceName: String? = nil
@@ -652,6 +653,11 @@ final class DesktopWorkspace {
                 )
             }
         )
+        self.plugins.history = DesktopPluginHistory(storage: storage, insights: self.insights)
+        self.insights.onArchived = { [weak self] owner, checkpoint in
+            self?.plugins.dispatchHook("conversation.archived", metadata: .archived(
+                conversationId: owner.uuidString, episodeId: checkpoint.id.uuidString, messageCount: checkpoint.coveredMessageIDs.count))
+        }
         self.plugins.onStateChanged = { [weak self] in
             self?.reconcilePluginState()
         }

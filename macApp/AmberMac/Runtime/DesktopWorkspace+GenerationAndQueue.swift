@@ -490,6 +490,7 @@ extension DesktopWorkspace {
         isVoiceDelegation: Bool = false,
         transientUserPrompt: String? = nil,
         disableTools: Bool = false,
+        isPluginWake: Bool = false,
         autoGreetContinuityId: String? = nil,
         roundtripId: String? = nil,
         roundtripSourceDeviceName: String? = nil,
@@ -574,7 +575,7 @@ extension DesktopWorkspace {
             guard settings.intelligentUIEnabled,
                   !isSpecialistBotForPlanning,
                   voiceCallID == nil,
-                  autoGreetContinuityId == nil else {
+                  !isPluginWake, autoGreetContinuityId == nil else {
                 return .none
             }
             let prefersNativeUI: Bool = {
@@ -815,7 +816,7 @@ extension DesktopWorkspace {
                 token: token,
                 conversationID: conversationID,
                 title: resolvedTitle,
-                userMessageID: resolvedUserMessage?.id,
+                userMessageID: isPluginWake ? nil : resolvedUserMessage?.id,
                 initialAssistantID: replyID,
                 voiceCallID: voiceCallID,
                 run: run,
@@ -827,6 +828,7 @@ extension DesktopWorkspace {
                 lastCheckpoint: Date(),
                 immediateAckEnabled: immediateAckEnabled,
                 immediateAckDomains: immediateAckDomains,
+                isPluginWake: isPluginWake,
                 autoGreetContinuityId: autoGreetContinuityId,
                 roundtripId: roundtripId,
                 roundtripSourceDeviceName: roundtripSourceDeviceName,
@@ -840,7 +842,7 @@ extension DesktopWorkspace {
                 roundtripRepairOriginalAssistantIDs: roundtripRepairOriginalAssistantIDs
             )
             var immediateAckLaunch: (history: [DesktopMessage], latest: String)?
-            if !isSpecialistBotSession && !generativeUiRepairAttempted {
+            if !isPluginWake && !isSpecialistBotSession && !generativeUiRepairAttempted {
                 state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
                 if let latest = resolvedUserMessage, autoGreetContinuityId == nil {
                     let history = messages.filter { $0.id != latest.id && !otherOwnedIDs.contains($0.id) }
@@ -1165,7 +1167,7 @@ extension DesktopWorkspace {
                 $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
             }
             active.onVoiceReplyFinished?(finalAssistant)
-            let notify = !active.usesTools && (terminal == .complete || terminal == .failed)
+            let notify = !active.isPluginWake && !active.usesTools && (terminal == .complete || terminal == .failed)
             clearTask(token: completedToken, conversationID: conversationID)
             if let roundtripId = active.roundtripId {
                 let original = active.generativeUiRepairAttempted
@@ -1234,6 +1236,11 @@ extension DesktopWorkspace {
             }
             // stopAll can synchronously deliver the cancellation that frees a slot.
             guard !isTerminating else { return }
+            if conversationID == resolvedMainConversationID, terminal == .complete || terminal == .failed {
+                plugins.dispatchHook("after_turn", turn: .init(turnId: completedToken.uuidString,
+                    toolCallCount: turnAssistants.reduce(0) { $0 + $1.tools.count }, hadError: terminal == .failed),
+                    automatic: active.isPluginWake || active.autoGreetContinuityId != nil)
+            }
             let hasPendingSupplement = terminal == .complete && pendingSupplement
             let hasPendingNewTask = instructionQueue.contains(where: {
                 $0.kind == .newTask && $0.status == .pending
@@ -1694,6 +1701,18 @@ extension DesktopWorkspace {
         }
         conversations[index].updatedAt = Date()
         persist(conversations[index])
+        if previous == nil && !entries.isEmpty {
+            let writer = persistence
+            Task { [weak self] in
+                await writer?.value
+                guard let self, !unsavedConversationIDs.contains(conversationID),
+                      conversations.first(where: { $0.id == conversationID })?.messages.contains(where: {
+                          $0.voiceCallSummary?.callID == callID
+                      }) == true else { return }
+                plugins.dispatchHook("voice_call.ended", metadata: .ended(
+                    callId: callID, durationSec: summary.durationSeconds, turnCount: summary.turnCount))
+            }
+        }
         if let attempt, let summarize {
             generateMinutes(attempt, duration: summary.durationSeconds, entries: input, owner: conversationID, summarize: summarize)
         }
@@ -1985,6 +2004,31 @@ extension DesktopWorkspace {
             autoGreetContinuityId: continuityId
         )
         return true
+    }
+
+    func deliverPluginWake(_ plugin: DesktopInstalledPlugin, _ wake: DesktopPluginWake) async throws {
+        let name = plugin.manifest.name
+        if let spec = wake.subagent {
+            guard plugins.isCoreEnabled(.collaborations) else { throw DesktopRuntimeError.message("多模型协作已停用。") }
+            let scope = try plugins.subagentScope(plugin: plugin, spec: spec)
+            try await collaborations.runPluginSubagent(spec, wake: wake, scope: scope)
+        } else if wake.mode == "agent" {
+            await waitUntilLoaded()
+            guard let main = resolvedMainConversationID else { throw DesktopRuntimeError.message("没有可用的主对话") }
+            await loadConversation(main)?.value
+            guard !isManagingBackup, !hasBackgroundWriter(main), !mutatingBranchConversationIDs.contains(main),
+                  canStartNewTaskImmediately(in: main) else { throw DesktopRuntimeError.message("主对话正忙") }
+            let request = try requestConfiguration(conversationID: main, submission: [])
+            guard startGeneration(conversationID: main, configuration: request.0, apiKey: request.1,
+                                  taskTitle: name, transientUserPrompt: wake.prompt, disableTools: true, isPluginWake: true)
+            else { throw DesktopRuntimeError.message("主对话未能启动") }
+        } else {
+            let text = wake.summary.isEmpty ? name : wake.summary
+            try agentNotes.add(title: name, body: text, authorName: name, isMainPersona: false, sourceKind: .heartbeat)
+            if wake.mode == "notify", !(await notifications.notifyPlugin(name: name, summary: text)) {
+                plugins.observability.recordEvent(kind: .plugin, target: plugin.id, outcome: "notification_unavailable")
+            }
+        }
     }
 
     func receiveDeviceReply(_ reply: CrossDeviceReply, expected: Bool) {

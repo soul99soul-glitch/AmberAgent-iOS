@@ -202,6 +202,9 @@ enum DesktopPluginWebViewBridgeScript {
             });
             Object.defineProperty(globalThis, 'host', {
                 value: Object.freeze({
+                    history: Object.freeze(Object.fromEntries(['list_days','read_range','delta','search'].map(
+                        name => [name, (opts = {}) => deepFreeze(__amberCall('history', name, opts))]
+                    ))),
                     catalog: function() {
                         return deepFreeze(__amberCall('host', 'catalog', []));
                     },
