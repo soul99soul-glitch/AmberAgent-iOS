@@ -64,6 +64,28 @@ final class IOSSkillFileStoreTests: XCTestCase {
         )
     }
 
+    func testSkillAllowsLinkedContainerButRejectsLinkedPackageAndNestedFiles() throws {
+        let container = tempRoot()
+        let alias = container.appendingPathComponent("v")
+        let documents = tempRoot()
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: documents)
+        let store = IOSSkillFileStore(baseDirectory: alias)
+        let name = try store.createSkill(name: "hello", description: "demo", allowedTools: [])
+        let directory = try store.skillDirectoryURL(name: name)
+        let nested = directory.appendingPathComponent("assets/deep")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data("hello".utf8).write(to: nested.appendingPathComponent("data.txt"))
+        let markdown = try store.readSkillMarkdown(dirName: name)
+        let prepared = try store.prepareSkillPackage(importedFiles: ["SKILL.md": Data(markdown.utf8)], mergeExisting: true)
+        XCTAssertEqual(prepared.candidate.files["assets/deep/data.txt"], Data("hello".utf8))
+        try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("linked"), withDestinationURL: container)
+        XCTAssertThrowsError(try store.resolveSkillFile(name: name, relativePath: "linked/data.txt"))
+        try FileManager.default.createSymbolicLink(at: store.skillsDirectory.appendingPathComponent("alias"), withDestinationURL: directory)
+        XCTAssertThrowsError(try store.readSkillMarkdown(dirName: "alias"))
+    }
+
     func testSaveMarkdownRejectsNameChange() throws {
         let store = IOSSkillFileStore(baseDirectory: tempRoot())
         let name = try store.createSkill(name: "stable-skill", description: "Use when testing.", allowedTools: [])

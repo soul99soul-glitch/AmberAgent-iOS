@@ -1019,7 +1019,8 @@ enum IOSPluginValidator {
                 }
                 memberPrimitives = declared
                 inputs = tool.inputs
-                let scriptEffects = effects + (manifest.capabilities.networkDomains.isEmpty ? [] : [.networkRead])
+                // Unlike a fixed OpenAPI method, http.fetch chooses its method at runtime.
+                let scriptEffects = effects + (manifest.capabilities.networkDomains.isEmpty ? [] : [.sideEffect])
                 effect = IOSToolEffectClass.conservativeUpperBound(of: scriptEffects) ?? .pure
                 implementation = .javascript(source: source, hostTools: declared)
             } else if let command = tool.command {

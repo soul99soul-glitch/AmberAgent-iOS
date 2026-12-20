@@ -4,6 +4,42 @@ import XCTest
 
 @MainActor
 final class IOSPluginNetworkDeadlineTests: IOSRecipeIntegrationTestCase {
+    func testPluginRedirectRequiresDeclaredHTTPSHostAndAllPublicAddresses() async throws {
+        let url = try XCTUnwrap(URL(string: "https://example.com/start"))
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 302, httpVersion: nil, headerFields: nil))
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: url)
+        let loader = IOSBoundedPublicURLSessionLoader(
+            configuration: .ephemeral, maximumResponseBytes: ChatPluginExecution.maxPluginHTTPResponseBytes,
+            requiresHTTPS: true, resolveHost: { host in
+                host == "mixed.example.com" ? ["1.1.1.1", "192.168.0.1"] : ["1.1.1.1"]
+            }, allowedRedirectDomains: ["example.com"]
+        )
+        for (target, allowed) in [
+            ("https://cdn.example.com", true), ("https://mixed.example.com", false),
+            ("https://other.example.org", false), ("http://example.com", false),
+        ] {
+            let request = URLRequest(url: try XCTUnwrap(URL(string: target)))
+            let redirected = await loader.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request)
+            XCTAssertEqual(redirected != nil, allowed, target)
+        }
+    }
+
+    func testPluginFetchDeadlineReleasesJSQueueBeforeOuterWatchdog() async {
+        let bridge = IOSJsSandboxPluginBridge(
+            kvStore: nil, httpFetch: { _, _ in
+                try? await Task.sleep(for: .seconds(5))
+                return "{}"
+            }, catalogJSON: nil, deadline: Date(timeIntervalSinceNow: 0.15)
+        )
+        let result = await IOSJsSandboxEngine().evaluate(
+            code: "http.fetch('https://example.com')", timeoutMs: 2_000, pluginBridge: bridge, restrictedPluginMode: true
+        )
+        guard case .failure(let message) = result else { return XCTFail("JS fetch did not time out: \(result)") }
+        XCTAssertTrue(message.contains("timed out"), message)
+    }
+
     func testOpenAPICancellationDoesNotWaitForSystemDNS() async throws {
         let runtime = makeRuntime(root: tempRoot(), ledger: IOSRunEventLogLedger(log: IOSRunEventLog()))
         let execution = ChatPluginExecution(runtime: runtime)

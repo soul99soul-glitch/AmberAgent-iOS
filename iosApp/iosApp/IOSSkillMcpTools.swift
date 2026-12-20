@@ -810,7 +810,7 @@ struct IOSSkillMcpToolService {
             let relative = (normalized as NSString).lastPathComponent
             var files: [String: Data] = [:]
             try Self.insertSkillFile(
-                try readWorkspaceFileData(record),
+                try workspaceStore.packageFileData(for: record),
                 relativePath: relative,
                 into: &files
             )
@@ -821,7 +821,7 @@ struct IOSSkillMcpToolService {
                 if let mcpRecord = workspaceStore.fileRecord(idOrPath: mcpRelative)
                     ?? workspaceStore.fileRecord(idOrPath: "/workspace/\(mcpRelative)") {
                     try Self.insertSkillFile(
-                        try readWorkspaceFileData(mcpRecord),
+                        try workspaceStore.packageFileData(for: mcpRecord),
                         relativePath: "mcp.json",
                         into: &files
                     )
@@ -849,21 +849,12 @@ struct IOSSkillMcpToolService {
                 continue
             }
             try Self.insertSkillFile(
-                try readWorkspaceFileData(record),
+                try workspaceStore.packageFileData(for: record),
                 relativePath: relative,
                 into: &files
             )
         }
         return files
-    }
-
-    private func readWorkspaceFileData(_ record: IOSWorkspaceFileRecord) throws -> Data {
-        let url = workspaceStore.fileURL(for: record)
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw IOSSkillToolError.invalidSkillPath(record.workspacePath)
-        }
-        return try Data(contentsOf: url)
     }
 
     private func collectRegularFiles(under directory: URL, root: URL) throws -> [String: Data] {

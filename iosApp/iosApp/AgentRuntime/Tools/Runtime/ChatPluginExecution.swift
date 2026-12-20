@@ -3,7 +3,7 @@ import Foundation
 
 @MainActor
 final class ChatPluginExecution {
-    static let maxPluginHTTPResponseBytes = 512 * 1024
+    nonisolated static let maxPluginHTTPResponseBytes = 512 * 1024
 
     typealias PluginHTTPTransport = @Sendable (
         _ request: URLRequest,
@@ -449,10 +449,12 @@ final class ChatPluginExecution {
                         optionsJSON: optionsJSON,
                         allowedDomains: allowedDomains,
                         scriptDeadline: scriptDeadline,
-                        transport: customTransport
+                        transport: customTransport,
+                        hostCallState: hostCallState
                     )
                 },
-                catalogJSON: catalogJSON
+                catalogJSON: catalogJSON,
+                deadline: scriptDeadline
             )
             let result = await runtime.jsSandboxEngine.evaluate(
                 code: wrapped,
@@ -568,7 +570,7 @@ final class ChatPluginExecution {
                 "description": tool.description_,
                 "parameters": parametersValue,
                 "required": required,
-                "needsApproval": tool.needsApproval,
+                "needsApproval": tool.needsApproval || source == "mcp",
                 "source": source,
             ])
         }
@@ -579,12 +581,13 @@ final class ChatPluginExecution {
         return text
     }
 
-    private static func performPluginHTTPFetch(
+    nonisolated private static func performPluginHTTPFetch(
         rawURL: String,
         optionsJSON: String,
         allowedDomains: [String],
         scriptDeadline: Date,
         transport: PluginHTTPTransport?,
+        hostCallState: IOSPluginHostCallState,
         resolveHost: @escaping @Sendable (String) throws -> [String] = IOSSearchExecutor.resolveIPAddresses
     ) async -> String {
         func errorJSON(_ message: String) -> String {
@@ -627,6 +630,9 @@ final class ChatPluginExecution {
             for (key, value) in headers {
                 let headerName = key.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !headerName.isEmpty else { continue }
+                guard headerName.lowercased() != "host", !headerName.hasPrefix(":") else {
+                    return errorJSON("http.fetch 不允许覆盖目标主机。")
+                }
                 request.setValue(String(describing: value), forHTTPHeaderField: headerName)
             }
         }
@@ -649,11 +655,15 @@ final class ChatPluginExecution {
             request.httpBody = bodyData
         }
 
+        let writes = method != "GET" && method != "HEAD"
+        var dispatched = false
         do {
             let statusCode: Int
             let responseHeaders: [String: String]
             let responseData: Data
             if let transport {
+                if writes { hostCallState.markStarted() }
+                dispatched = true
                 let response = try await transport(request, timeoutSeconds, maxPluginHTTPResponseBytes, allowedDomains)
                 guard response.data.count <= maxPluginHTTPResponseBytes else {
                     return errorJSON("http.fetch 响应超过 \(maxPluginHTTPResponseBytes) 字节上限。")
@@ -679,6 +689,7 @@ final class ChatPluginExecution {
                 request.timeoutInterval = left
                 let configuration = URLSessionConfiguration.ephemeral
                 configuration.httpCookieStorage = nil
+                configuration.urlCredentialStorage = nil
                 configuration.urlCache = nil
                 configuration.timeoutIntervalForRequest = left
                 configuration.timeoutIntervalForResource = left
@@ -689,6 +700,8 @@ final class ChatPluginExecution {
                     resolveHost: resolveHost,
                     allowedRedirectDomains: allowedDomains
                 )
+                if writes { hostCallState.markStarted() }
+                dispatched = true
                 let (http, data) = try await loader.load(request)
                 statusCode = http.statusCode
                 var normalizedHeaders: [String: String] = [:]
@@ -720,7 +733,9 @@ final class ChatPluginExecution {
             }
             return encoded
         } catch {
-            return errorJSON("http.fetch 失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
+            let message = "http.fetch 失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+            if writes && dispatched { hostCallState.fail(message, mayHaveApplied: true) }
+            return errorJSON(message)
         }
     }
 
@@ -735,6 +750,7 @@ final class ChatPluginExecution {
         case .remote:
             return descriptor.effectClassRawValue == IOSToolEffectClass.sideEffect.rawValue
         case .javascript(_, let hostTools):
+            if descriptor.capabilityBroker?.capabilities.networkDomains.isEmpty == false { return true }
             return hostTools.contains { tool in
                 IOSCapabilityRegistry.capability(forToolName: tool)?.risk == .high
             }
@@ -962,7 +978,8 @@ final class ChatPluginExecution {
     private func pluginInvocationCapabilities(_ descriptor: IOSDynamicRecipeToolDescriptor) -> [String] {
         switch descriptor.implementation {
         case .recipe: []
-        case .javascript(_, let hostTools): hostTools.sorted()
+        case .javascript(_, let hostTools):
+            hostTools.sorted() + (descriptor.capabilityBroker?.capabilities.networkDomains ?? []).map { "网络读写：\($0)" }
         case .command(let source): [source.manifest.runtime.permissionSummary, "入口：\(source.manifest.entry)"]
         case .remote(let remote):
             switch remote.kind {

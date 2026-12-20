@@ -255,6 +255,43 @@ final class IOSExecNestedToolTests: XCTestCase {
 
     // MARK: - Approval pause / resume (JS thread stays blocked)
 
+    func testNestedPluginDeleteRequiresApproval() async throws {
+        let (workspace, root) = try makeWorkspaceStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let defaults = isolatedDefaults()
+        let settings = SettingsStore(userDefaults: defaults)
+        settings.execJavaScriptEnabled = true
+        let shared = IOSSharedSettingsStore(userDefaults: defaults)
+        let runtime = ChatToolRuntime(
+            settingsStore: settings, sharedSettings: shared, localToolExecutor: nil,
+            searchTransport: IOSExecNestedNoopSearchTransport(),
+            mcpManager: IOSMcpManager(sharedSettings: shared, configStore: .shared),
+            workspaceStore: workspace, recipeStoreBaseDirectory: root
+        )
+        let store = runtime.pluginToolService.pluginStore
+        try store.applyPlugin(files: [
+            "plugin.json": Data(#"{"id":"demo","name":"Demo","tools":[{"name":"ping","script":"scripts/ping.js"}]}"#.utf8),
+            "scripts/ping.js": Data("return true;".utf8),
+        ])
+        let ledger = IOSExecNestedRecordingLedger()
+        let adapter = ChatRunKernelAdapter(runtime: runtime, ledger: ledger, callbacks: .init())
+        let tools = ToolKt.iosToolDeclarations(names: ["exec", "plugin_delete"])
+        let code = #"{"code":"tools.plugin_delete({id:'demo'})"}"#
+        var asked = false
+        let outcome = await runExecThroughAdapter(
+            adapter: adapter, runtime: runtime, toolCall: execToolCall(input: code),
+            bridge: IosToolExposureBridge(tools: tools), providerSetting: makeProviderSetting(),
+            params: makeParams(tools: tools), runId: "nested-plugin-delete"
+        ) { prompt in
+            if case .mcp = prompt { asked = true }
+            XCTAssertTrue(store.pluginExists(id: "demo"))
+            return .deny
+        }
+        guard case .completed = outcome else { return XCTFail("exec did not resume") }
+        XCTAssertTrue(asked)
+        XCTAssertTrue(store.pluginExists(id: "demo"))
+    }
+
     func testNestedWorkspaceWritePausesForApprovalAndResumesAfterApproval() async throws {
         let ledger = IOSExecNestedRecordingLedger()
         let state = IOSExecNestedBindingState()

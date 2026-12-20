@@ -76,6 +76,7 @@ struct IOSJsSandboxPluginBridge: Sendable {
     let httpFetch: (@Sendable (String, String) async -> String)?
     /// Pre-captured immutable JSON array string for `host.catalog()`.
     let catalogJSON: String?
+    let deadline: Date
 }
 
 /// P3-c: per-evaluation availability gate for the nested `tools` bridge.
@@ -797,7 +798,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             }
             let setCall: @convention(block) (JSValue, JSValue) -> JSValue? = { keyValue, jsonValue in
                 guard let currentContext = JSContext.current() else { return nil }
-                guard let kv = bridgeBox.pluginBridge?.kvStore else {
+                guard bridgeBox.gate?.isOpen == true, let kv = bridgeBox.pluginBridge?.kvStore else {
                     return JSValue(object: "storage unavailable", in: currentContext)
                 }
                 let key = keyValue.toString() ?? ""
@@ -809,7 +810,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             }
             let deleteCall: @convention(block) (JSValue) -> JSValue? = { keyValue in
                 guard let currentContext = JSContext.current() else { return nil }
-                guard let kv = bridgeBox.pluginBridge?.kvStore else {
+                guard bridgeBox.gate?.isOpen == true, let kv = bridgeBox.pluginBridge?.kvStore else {
                     return JSValue(bool: false, in: currentContext)
                 }
                 return JSValue(bool: kv.delete(key: keyValue.toString() ?? ""), in: currentContext)
@@ -869,19 +870,23 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
         if bridge.httpFetch != nil {
             let fetchCall: @convention(block) (JSValue, JSValue) -> JSValue? = { urlValue, optionsValue in
                 guard let currentContext = JSContext.current() else { return nil }
-                guard let httpFetch = bridgeBox.pluginBridge?.httpFetch, bridgeBox.gate?.isOpen ?? true else {
+                guard let plugin = bridgeBox.pluginBridge, let httpFetch = plugin.httpFetch, bridgeBox.gate?.isOpen == true else {
                     return JSValue(object: #"{"__error":"http.fetch unavailable after script yielded or was cancelled"}"#, in: currentContext)
                 }
                 let url = urlValue.toString() ?? ""
                 let optionsJSON = optionsValue.toString() ?? "{}"
                 let semaphore = DispatchSemaphore(value: 0)
                 let resultBox = IOSJsNestedToolResultBox()
-                Task {
+                let request = Task {
                     let responseJSON = await httpFetch(url, optionsJSON)
                     resultBox.store(responseJSON)
                     semaphore.signal()
                 }
-                let output = resultBox.waitForValue(semaphore: semaphore) ?? #"{"__error":"http.fetch returned no response"}"#
+                let timeout = DispatchTime.now() + max(0, plugin.deadline.timeIntervalSinceNow)
+                guard let output = resultBox.waitForValue(semaphore: semaphore, timeout: timeout) else {
+                    request.cancel()
+                    return JSValue(object: #"{"__error":"http.fetch timed out"}"#, in: currentContext)
+                }
                 return JSValue(object: output, in: currentContext)
             }
             context.setObject(fetchCall, forKeyedSubscript: "__amberPluginHTTPFetch" as NSString)
@@ -1002,8 +1007,8 @@ private final class IOSJsNestedToolResultBox: @unchecked Sendable {
     }
 
     /// Blocks the calling (JS) thread until `store` has been called.
-    func waitForValue(semaphore: DispatchSemaphore) -> String? {
-        semaphore.wait()
+    func waitForValue(semaphore: DispatchSemaphore, timeout: DispatchTime = .distantFuture) -> String? {
+        guard semaphore.wait(timeout: timeout) == .success else { return nil }
         lock.lock()
         defer { lock.unlock() }
         return value

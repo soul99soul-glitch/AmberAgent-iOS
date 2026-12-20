@@ -826,9 +826,13 @@ struct IOSPluginToolService {
 
     func applyPreparedPluginImport(_ prepared: IOSPreparedPluginImport) async throws -> String {
         let candidate = try candidate(from: prepared.source)
+        guard candidate.preparation.base?.hash == prepared.preview.baseHash else {
+            throw IOSPluginFileStoreError.baseChanged
+        }
         let receipt = try pluginStore.applyPlugin(
             files: candidate.files,
             enable: prepared.enableAfterImport,
+            expectedBaseHash: prepared.preview.baseHash,
             expectedCandidateHash: prepared.preview.candidateHash
         )
         let snapshot = await refreshRegistry()
@@ -968,7 +972,10 @@ struct IOSPluginToolService {
     }
 
     private func deleteJSON(_ args: [String: Any]) async throws -> String {
-        let (id, hash) = try target(args)
+        // Bad directory names are removable only by exact inventory match in the store.
+        guard let raw = normalizedText(args["id"]) else { throw IOSPluginToolError.missingArgument("id") }
+        let id = IOSRecipeNames.isValidRecipeName(raw.lowercased()) ? raw.lowercased() : raw
+        let hash = normalizedText(args["expected_hash"])
         _ = try pluginStore.deletePlugin(id: id, expectedHash: hash)
         let snapshot = await refreshRegistry()
         return IOSWorkspaceStore.json([
@@ -994,12 +1001,7 @@ struct IOSPluginToolService {
             guard IOSPluginValidator.isCanonicalPackagePath(relative) else {
                 throw IOSPluginFileStoreError.invalidPath(relative)
             }
-            let url = workspaceStore.fileURL(for: record)
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard values.isRegularFile == true, values.isSymbolicLink != true else {
-                throw IOSPluginFileStoreError.invalidPath(relative)
-            }
-            files[relative] = try Data(contentsOf: url, options: [.mappedIfSafe])
+            files[relative] = try workspaceStore.packageFileData(for: record)
         }
         guard files["plugin.json"] != nil else { throw IOSPluginToolError.packageMissing }
         return files
@@ -1009,12 +1011,7 @@ struct IOSPluginToolService {
         guard let record = workspaceStore.fileRecord(idOrPath: "/workspace/\(path)") else {
             throw IOSPluginToolError.packageMissing
         }
-        let url = workspaceStore.fileURL(for: record)
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw IOSPluginFileStoreError.invalidPath(path)
-        }
-        return try Data(contentsOf: url, options: [.mappedIfSafe])
+        return try workspaceStore.packageFileData(for: record)
     }
 
     private func candidate(

@@ -177,6 +177,7 @@ struct IOSSkillFileStore {
     func readSkillMarkdown(dirName: String) throws -> String {
         let directory = try resolveSkillDirectory(name: dirName)
         let fileURL = directory.appendingPathComponent("SKILL.md")
+        guard !fileURL.isPackageSymlink else { throw IOSSkillFileStoreError.invalidSkillPackagePath("SKILL.md") }
         let filePath = fileURL.standardizedFileURL.path
         if let modified = modificationDate(atPath: filePath),
            let cached = IOSSkillFileStoreCache.shared.markdownContent(filePath: filePath, modified: modified) {
@@ -843,7 +844,12 @@ struct IOSSkillFileStore {
         guard !clean.isEmpty, !clean.contains("\0"), !clean.contains("..") else {
             throw IOSSkillFileStoreError.invalidSkillName
         }
-        let target = directory.appendingPathComponent(clean).standardizedFileURL
+        var target = directory
+        for component in clean.split(separator: "/") {
+            target.appendPathComponent(String(component))
+            guard !target.isPackageSymlink else { throw IOSSkillFileStoreError.invalidSkillPackagePath(clean) }
+        }
+        target = target.standardizedFileURL
         guard target.path.hasPrefix(directory.standardizedFileURL.path + "/")
             || target.path == directory.standardizedFileURL.path else {
             throw IOSSkillFileStoreError.invalidSkillName
@@ -928,6 +934,9 @@ struct IOSSkillFileStore {
 
         let root = skillsDirectory.standardizedFileURL
         let directory = root.appendingPathComponent(name, isDirectory: true).standardizedFileURL
+        guard !root.isPackageSymlink, !directory.isPackageSymlink else {
+            throw IOSSkillFileStoreError.invalidSkillPackagePath(name)
+        }
         guard directory.deletingLastPathComponent().path == root.path else {
             throw IOSSkillFileStoreError.invalidSkillName
         }
@@ -1010,6 +1019,14 @@ struct IOSSkillFileStore {
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "\n", with: " ")
+    }
+}
+
+extension URL {
+    // Inspect only the entry itself. An ancestor like /var may be a system alias.
+    var isPackageSymlink: Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK
     }
 }
 

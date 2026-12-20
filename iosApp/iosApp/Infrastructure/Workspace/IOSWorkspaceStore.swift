@@ -568,6 +568,14 @@ final class IOSWorkspaceStore: Equatable {
         fileURL(forWorkspacePath: record.workspacePath)
     }
 
+    /// Importers must check every directory component, including after an approval pause.
+    func packageFileData(for record: IOSWorkspaceFileRecord) throws -> Data {
+        let path = try amberShellRelativePath(record.workspacePath, allowingRoot: false)
+        let url = try amberShellURL(for: path, finalMayBeMissing: false)
+        try amberShellRequireRegularFile(at: url)
+        return try Data(contentsOf: url, options: [.mappedIfSafe])
+    }
+
     func amberShellRootEntries() throws -> [String] {
         try amberShellList(path: "/workspace")
     }

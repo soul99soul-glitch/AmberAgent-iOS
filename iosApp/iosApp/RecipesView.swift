@@ -895,6 +895,7 @@ struct PluginsView: View {
             let receipt = try store.applyPlugin(
                 files: candidate.files,
                 enable: true,
+                expectedBaseHash: candidate.preparation.base?.hash,
                 expectedCandidateHash: candidate.preparation.candidate.hash
             )
             pendingImport = nil
@@ -906,6 +907,7 @@ struct PluginsView: View {
                 )
             }
         } catch {
+            pendingImport = nil
             notice = PluginNotice(title: "导入失败", message: error.localizedDescription)
         }
     }
@@ -1202,7 +1204,7 @@ struct PluginDetailView: View {
 
     private func setEnabled(_ enabled: Bool) {
         do {
-            _ = try store.setPluginEnabled(id: pluginId, enabled: enabled)
+            _ = try store.setPluginEnabled(id: pluginId, enabled: enabled, expectedHash: plugin?.package.hash)
             Task { @MainActor in
                 _ = await IOSDynamicToolRegistry.shared.refresh()
                 load()
@@ -1215,12 +1217,13 @@ struct PluginDetailView: View {
 
     private func deletePlugin() {
         do {
-            _ = try store.deletePlugin(id: pluginId)
+            _ = try store.deletePlugin(id: pluginId, expectedHash: plugin?.package.hash)
             Task { @MainActor in
                 _ = await IOSDynamicToolRegistry.shared.refresh()
                 dismiss()
             }
         } catch {
+            load()
             notice = PluginNotice(title: "删除失败", message: error.localizedDescription)
         }
     }

@@ -67,13 +67,16 @@ private struct IOSPluginStateFile: Codable, Equatable {
 final class IOSPluginKVStore: @unchecked Sendable {
     static let maxBytes = 1024 * 1024
 
-    private let lock = NSLock()
+    // Disk stores are recreated per invocation. Serialize read-modify-write with
+    // other invocations and with removal of the owning package.
+    private let lock: NSLock
     private let fileURL: URL?
     private let fileManager: FileManager
     private var memoryValues: [String: Any] = [:]
 
     /// Disk-backed store for an installed plugin (`<base>/plugins/.data/<pluginId>.json`).
     init(baseDirectory: URL, pluginId: String, fileManager: FileManager = .default) {
+        self.lock = IOSPluginFileStore.mutationLock
         self.fileURL = baseDirectory
             .appendingPathComponent("plugins", isDirectory: true)
             .appendingPathComponent(".data", isDirectory: true)
@@ -83,14 +86,14 @@ final class IOSPluginKVStore: @unchecked Sendable {
 
     /// Ephemeral in-memory store used during `plugin_test` so candidate tests never pollute disk.
     init(ephemeral: Bool = true, fileManager: FileManager = .default) {
+        self.lock = NSLock()
         self.fileURL = nil
         self.fileManager = fileManager
     }
 
     func get(key: String) -> String? {
         lock.withLock {
-            let dict = loadLocked()
-            guard let value = dict[key] else { return nil }
+            guard let value = try? loadLocked()[key] else { return nil }
             guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]) else {
                 return nil
             }
@@ -105,9 +108,9 @@ final class IOSPluginKVStore: @unchecked Sendable {
             return "value 不是合法 JSON。"
         }
         return lock.withLock {
-            var dict = loadLocked()
-            dict[key] = parsed
             do {
+                var dict = try loadLocked()
+                dict[key] = parsed
                 try saveLocked(dict)
                 return nil
             } catch {
@@ -118,24 +121,31 @@ final class IOSPluginKVStore: @unchecked Sendable {
 
     func delete(key: String) -> Bool {
         lock.withLock {
-            var dict = loadLocked()
-            guard dict.removeValue(forKey: key) != nil else { return false }
-            try? saveLocked(dict)
-            return true
+            guard var dict = try? loadLocked(), dict.removeValue(forKey: key) != nil else { return false }
+            return (try? saveLocked(dict)) != nil
         }
     }
 
     func keys() -> [String] {
         lock.withLock {
-            loadLocked().keys.sorted()
+            (try? loadLocked().keys.sorted()) ?? []
         }
     }
 
-    private func loadLocked() -> [String: Any] {
+    private func loadLocked() throws -> [String: Any] {
         guard let fileURL else { return memoryValues }
-        guard let data = try? Data(contentsOf: fileURL),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
+        let directory = fileURL.deletingLastPathComponent()
+        let plugins = directory.deletingLastPathComponent()
+        let id = fileURL.deletingPathExtension().lastPathComponent
+        let live = plugins.appendingPathComponent(id, isDirectory: true)
+        guard !plugins.isPackageSymlink, !directory.isPackageSymlink, !fileURL.isPackageSymlink,
+              !live.isPackageSymlink, fileManager.fileExists(atPath: live.path) else {
+            throw IOSPluginFileStoreError.invalidPath(id)
+        }
+        guard fileManager.fileExists(atPath: fileURL.path) else { return [:] }
+        let data = try Data(contentsOf: fileURL)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw IOSPluginFileStoreError.invalidPath(fileURL.lastPathComponent)
         }
         return object
     }
@@ -161,7 +171,7 @@ final class IOSPluginKVStore: @unchecked Sendable {
 // MARK: - Plugin file store
 
 struct IOSPluginFileStore {
-    private static let mutationLock = NSLock()
+    fileprivate static let mutationLock = NSLock()
 
     let baseDirectory: URL
     private let fileManager: FileManager
@@ -229,6 +239,7 @@ struct IOSPluginFileStore {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
 
+        try checkPluginsDirectory()
         let candidate = try makePackage(files: files)
         if let expected = expectedCandidateHash?.trimmingCharacters(in: .whitespacesAndNewlines),
            !expected.isEmpty,
@@ -243,7 +254,7 @@ struct IOSPluginFileStore {
         }
 
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-        var state = loadStateFile()
+        var state = try loadStateFile()
         let wasEnabled = resolvedEnabled(id: candidate.manifest.id, state: state)
         let expanded = base.map { Self.permissionsExpanded(from: $0, to: candidate) } ?? true
 
@@ -273,13 +284,13 @@ struct IOSPluginFileStore {
             ".\(candidate.manifest.id)-stage-\(UUID().uuidString)",
             isDirectory: true
         )
-        try writePackage(candidate, to: staging)
         var removeStaging = true
         defer { if removeStaging { try? fileManager.removeItem(at: staging) } }
+        try writePackage(candidate, to: staging)
 
         let live = pluginDirectory(id: candidate.manifest.id)
         if itemExists(at: live) {
-            if isSymlink(at: live) {
+            if live.isPackageSymlink {
                 try fileManager.removeItem(at: live)
                 try fileManager.moveItem(at: staging, to: live)
             } else {
@@ -309,17 +320,23 @@ struct IOSPluginFileStore {
     }
 
     func readLivePlugin(id: String) throws -> IOSPluginPackage {
+        try checkPluginsDirectory()
         guard IOSRecipeNames.isValidRecipeName(id) else {
             throw IOSPluginFileStoreError.invalidPluginId
         }
-        return try makePackage(files: readPackageFiles(at: pluginDirectory(id: id)))
+        let package = try makePackage(files: readPackageFiles(at: pluginDirectory(id: id)))
+        guard package.manifest.id == id else {
+            throw IOSPluginFileStoreError.invalidManifest("清单 id 与插件目录 \(id) 不一致。")
+        }
+        return package
     }
 
     func listPluginInventory() -> IOSPluginInventory {
-        guard let names = try? fileManager.contentsOfDirectory(atPath: pluginsDirectory.path) else {
+        guard !pluginsDirectory.isPackageSymlink,
+              let names = try? fileManager.contentsOfDirectory(atPath: pluginsDirectory.path) else {
             return IOSPluginInventory(installed: [], unreadable: [])
         }
-        let state = loadStateFile()
+        let state = try? loadStateFile()
         var installed: [IOSInstalledPlugin] = []
         var unreadable: [IOSUnreadablePlugin] = []
 
@@ -336,8 +353,8 @@ struct IOSPluginFileStore {
             }
             do {
                 let package = try readLivePlugin(id: name)
-                let record = state.plugins[name]
-                let enabled = resolvedEnabled(id: name, state: state)
+                let record = state?.plugins[name]
+                let enabled = state.map { resolvedEnabled(id: name, state: $0) } ?? false
                 installed.append(IOSInstalledPlugin(
                     package: package,
                     isEnabled: enabled,
@@ -359,15 +376,15 @@ struct IOSPluginFileStore {
     }
 
     func pluginExists(id: String) -> Bool {
-        guard IOSRecipeNames.isValidRecipeName(id) else { return false }
+        guard !pluginsDirectory.isPackageSymlink, IOSRecipeNames.isValidRecipeName(id) else { return false }
         return itemExists(at: pluginDirectory(id: id))
     }
 
     func isPluginEnabled(id: String) -> Bool {
-        guard IOSRecipeNames.isValidRecipeName(id), itemExists(at: pluginDirectory(id: id)) else {
+        guard (try? readLivePlugin(id: id)) != nil, let state = try? loadStateFile() else {
             return false
         }
-        return resolvedEnabled(id: id, state: loadStateFile())
+        return resolvedEnabled(id: id, state: state)
     }
 
     @discardableResult
@@ -382,18 +399,14 @@ struct IOSPluginFileStore {
         guard IOSRecipeNames.isValidRecipeName(id) else {
             throw IOSPluginFileStoreError.invalidPluginId
         }
-        let live = pluginDirectory(id: id)
-        guard itemExists(at: live) else {
-            throw IOSPluginFileStoreError.missing
-        }
-        let liveHash = (try? readLivePlugin(id: id))?.hash ?? ""
+        let liveHash = try readLivePlugin(id: id).hash
         if let expected = expectedHash?.trimmingCharacters(in: .whitespacesAndNewlines),
            !expected.isEmpty,
            liveHash != expected {
             throw IOSPluginFileStoreError.baseChanged
         }
 
-        var state = loadStateFile()
+        var state = try loadStateFile()
         let wasEnabled = resolvedEnabled(id: id, state: state)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         let installedAt = state.plugins[id]?.installedAtMs ?? nowMs
@@ -415,11 +428,18 @@ struct IOSPluginFileStore {
         Self.mutationLock.lock()
         defer { Self.mutationLock.unlock() }
 
+        try checkPluginsDirectory()
         guard IOSRecipeNames.isValidRecipeName(id) else {
-            throw IOSPluginFileStoreError.invalidPluginId
+            // Only remove invalid names actually enumerated by the inventory.
+            // Never use them to construct state, data or legacy paths.
+            guard expectedHash == nil, listPluginInventory().unreadable.contains(where: { $0.id == id }) else {
+                throw IOSPluginFileStoreError.invalidPluginId
+            }
+            try fileManager.removeItem(at: pluginDirectory(id: id))
+            return IOSPluginLifecycleReceipt(id: id, hash: "", changed: true)
         }
         let live = pluginDirectory(id: id)
-        var state = loadStateFile()
+        var state = try loadStateFile()
         let existsOnDisk = itemExists(at: live)
         let existsInState = state.plugins[id] != nil
         guard existsOnDisk || existsInState else {
@@ -440,7 +460,9 @@ struct IOSPluginFileStore {
             try? saveStateFile(state)
         }
         // Clean up plugin KV data and any legacy hidden artifacts.
-        try? fileManager.removeItem(at: dataFileURL(id: id))
+        if !dataDirectory.isPackageSymlink {
+            try? fileManager.removeItem(at: dataFileURL(id: id))
+        }
         cleanupLegacyArtifacts(id: id)
 
         return IOSPluginLifecycleReceipt(id: id, hash: liveHash, changed: true)
@@ -553,7 +575,7 @@ struct IOSPluginFileStore {
         guard itemExists(at: directory) else {
             throw IOSPluginFileStoreError.missing
         }
-        guard !isSymlink(at: directory) else {
+        guard !directory.isPackageSymlink else {
             throw IOSPluginFileStoreError.invalidPath(directory.lastPathComponent)
         }
         var isDirectory: ObjCBool = false
@@ -597,12 +619,13 @@ struct IOSPluginFileStore {
         }
     }
 
-    private func loadStateFile() -> IOSPluginStateFile {
-        guard let data = try? Data(contentsOf: stateFileURL),
-              let decoded = try? JSONDecoder().decode(IOSPluginStateFile.self, from: data) else {
-            return IOSPluginStateFile()
-        }
-        return decoded
+    private func loadStateFile() throws -> IOSPluginStateFile {
+        // Only a missing file is a legacy installation. A failed read must not
+        // silently reactivate disabled plugins or discard their records.
+        guard !stateFileURL.isPackageSymlink else { throw IOSPluginFileStoreError.invalidPath("state.json") }
+        guard itemExists(at: stateFileURL) else { return IOSPluginStateFile() }
+        let data = try Data(contentsOf: stateFileURL)
+        return try JSONDecoder().decode(IOSPluginStateFile.self, from: data)
     }
 
     private func saveStateFile(_ state: IOSPluginStateFile) throws {
@@ -619,10 +642,11 @@ struct IOSPluginFileStore {
         }
         // Smooth migration: legacy `.disabled/<id>` marker marks disabled; existing live
         // packages without a marker (such as pre-existing `Documents/plugins/cap_radar`) stay enabled.
-        return !fileManager.fileExists(atPath: legacyDisabledDirectory.appendingPathComponent(id).path)
+        return !legacyDisabledDirectory.isPackageSymlink && !itemExists(at: legacyDisabledDirectory.appendingPathComponent(id))
     }
 
     private func cleanupLegacyDisabledMarker(id: String) {
+        guard !legacyDisabledDirectory.isPackageSymlink else { return }
         let marker = legacyDisabledDirectory.appendingPathComponent(id)
         if fileManager.fileExists(atPath: marker.path) {
             try? fileManager.removeItem(at: marker)
@@ -631,25 +655,23 @@ struct IOSPluginFileStore {
 
     private func cleanupLegacyArtifacts(id: String) {
         cleanupLegacyDisabledMarker(id: id)
-        try? fileManager.removeItem(at: pluginsDirectory.appendingPathComponent(".previous/\(id)"))
-        try? fileManager.removeItem(at: pluginsDirectory.appendingPathComponent(".metadata/\(id).json"))
-        try? fileManager.removeItem(at: pluginsDirectory.appendingPathComponent(".health/\(id).json"))
+        for name in [".previous", ".metadata", ".health"] {
+            let directory = pluginsDirectory.appendingPathComponent(name, isDirectory: true)
+            guard !directory.isPackageSymlink else { continue }
+            try? fileManager.removeItem(at: directory.appendingPathComponent(name == ".previous" ? id : "\(id).json"))
+        }
     }
 
     private func itemExists(at url: URL) -> Bool {
-        let path = url.standardizedFileURL.path
-        if fileManager.fileExists(atPath: path) { return true }
-        return (try? fileManager.attributesOfItem(atPath: path)) != nil
+        url.isPackageSymlink || fileManager.fileExists(atPath: url.path)
     }
 
-    private func isSymlink(at url: URL) -> Bool {
-        let path = url.standardizedFileURL.path
-        guard let attrs = try? fileManager.attributesOfItem(atPath: path) else { return false }
-        return (attrs[.type] as? FileAttributeType) == .typeSymbolicLink
+    private func checkPluginsDirectory() throws {
+        guard !pluginsDirectory.isPackageSymlink else { throw IOSPluginFileStoreError.invalidPath("plugins") }
     }
 
     private func isDirectoryOrSymlink(at url: URL) -> Bool {
-        if isSymlink(at: url) { return true }
+        if url.isPackageSymlink { return true }
         var isDir: ObjCBool = false
         return fileManager.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
     }
