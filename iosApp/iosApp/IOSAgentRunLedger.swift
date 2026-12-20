@@ -937,6 +937,7 @@ enum IOSToolEffectClassMapping {
             || toolName == GenUINativeSurface.renderNativeToolName
             || toolName == GenUINativeSurface.renderLiveToolName
             || toolName == AgentSoulToolCatalog.getToolName
+            || IOSMiniAppTools.reads.contains(toolName)
             || toolName == BotCollaborationToolCatalog.listToolName
             || IOSCurrentTimeToolCatalog.supportedToolNames.contains(toolName)
             || toolName == CurrentLocationTool.name
@@ -946,6 +947,7 @@ enum IOSToolEffectClassMapping {
             return .pure
         }
         if toolName == AgentSoulToolCatalog.updateToolName
+            || IOSMiniAppTools.writes.contains(toolName)
             || toolName == BotCollaborationToolCatalog.createToolName
             || toolName == BotCollaborationToolCatalog.sendMessageToolName
             || toolName == IOSMessageReactionToolCatalog.toolName

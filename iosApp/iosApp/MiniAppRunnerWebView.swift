@@ -343,6 +343,8 @@ struct MiniAppRunnerWebView: UIViewRepresentable {
               read: function() { return call('clipboard.read', {}); }
             },
             sharedStore: {
+              query: function(req) { return call('sharedStore.query', req); },
+              mutate: function(req) { return call('sharedStore.mutate', req); },
               get: function(req) { return call('sharedStore.get', req); },
               set: function(req) { return call('sharedStore.set', req); },
               remove: function(req) { return call('sharedStore.remove', req); }

@@ -9,20 +9,16 @@ extension ChatViewModel {
 
     func applyMiniAppOutputIfPresentPublic(
         to messages: [UIMessage],
-        conversationId: KotlinUuid?
+        conversationId: KotlinUuid?,
+        bots: SpecialistBotStore = .shared
     ) -> ChatMiniAppOutputApplication? {
-        applyMiniAppOutputIfPresent(to: messages, conversationId: conversationId)
-    }
-
-    /// Returns a full replaced message list when MiniApp output is applied; nil means unchanged.
-    private func applyMiniAppOutputIfPresent(
-        to messages: [UIMessage],
-        conversationId: KotlinUuid?
-    ) -> ChatMiniAppOutputApplication? {
-        guard isMiniAppRuntimeEnabled else { return nil }
+        guard isMiniAppRuntimeEnabled, let owner = conversationId?.toHexDashString(),
+              runRegistry.existingRun(for: conversationId)?.state.isOrchestratedChild != true,
+              IOSOrchestrationConfigurationCodec.orchestrationConfiguration(from: messages) == nil else { return nil }
         guard let turn = ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) else {
             return nil
         }
+        if bots.findByConversationId(owner) == nil, turn.requestedBot(in: bots) != nil { return nil }
         let currentTurn = messages.index(after: turn.currentUserIndex)..<messages.endIndex
         guard !messages[currentTurn].contains(where: { message in
             message.role == MessageRole.assistant && message.parts.contains { $0 is UIMessagePart.MiniApp }
@@ -83,12 +79,21 @@ extension ChatViewModel {
         let revisionAppId = ChatRuntimeContextBuilder.revisionAppId(in: userText)
 
         do {
+            let botId = try bots.miniAppBotId(owner)
+            let user = messages[turn.currentUserIndex]
+            if BotCollaborationCoordinator.isRelayMessage(user) {
+                guard let botId, ChatRuntimeContextBuilder.relayField(user, BotCollaborationToolCatalog.relayTargetBotIdMetadataKey) == botId
+                else { throw MiniAppFailure.denied }
+            }
             let mutation: IOSMiniAppRepository.Mutation
             if let targetAppId = revisionAppId {
+                try miniAppRepository.checkReady(targetAppId)
+                guard miniAppRepository.access(targetAppId, botId: botId) == "edit",
+                      let base = ChatRuntimeContextBuilder.revisionVersion(in: userText) else { throw MiniAppFailure.denied }
                 guard let revision = try miniAppRepository.saveRevisionMutation(
                     appId: targetAppId,
                     output: output,
-                    expectedBaseVersion: ChatRuntimeContextBuilder.revisionVersion(in: userText),
+                    expectedBaseVersion: base,
                     sourceMessageId: sourceMessageId,
                     changeNote: IOSMiniAppChatMessageFactory.revisionChangeNote(from: userText)
                 ) else {
@@ -104,7 +109,10 @@ extension ChatViewModel {
                 mutation = try miniAppRepository.saveGeneratedMutation(
                     output,
                     sourceConversationId: sourceConversationId,
-                    sourceMessageId: sourceMessageId
+                    sourceMessageId: sourceMessageId,
+                    createdFrom: turn.sourceId,
+                    botId: botId,
+                    request: userText
                 )
             }
             let record = mutation.record
@@ -185,6 +193,11 @@ extension ChatViewModel {
                     }
                 }
             )
+        } catch MiniAppFailure.replay(let record) {
+            var updated = messages
+            updated[assistantIndex] = IOSMiniAppChatMessageFactory.updatedAssistant(
+                assistant, textPartIndex: textPartIndex, statusText: "已创建小应用：\(record.title)", record: record)
+            return ChatMiniAppOutputApplication(messages: updated, resultTitle: record.title)
         } catch IOSMiniAppStoreError.notFound {
             var updated = messages
             updated[assistantIndex] = IOSMiniAppChatMessageFactory.revisionFailedAssistant(

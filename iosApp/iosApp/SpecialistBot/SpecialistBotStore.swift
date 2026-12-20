@@ -97,6 +97,7 @@ enum SpecialistBotStoreError: LocalizedError, Equatable {
 private struct PersistedSpecialistBotEnvelope: Codable {
     var version: Int = 1
     var bots: [SpecialistBot] = []
+    var retiredConversations: Set<String>?
 }
 
 /// Atomic JSON file-backed store for on-device Specialist Bots.
@@ -124,6 +125,16 @@ final class SpecialistBotStore {
 
     private nonisolated static let reservedMainNames: Set<String> = ["main", "主对话", "主化身"]
 
+    // An old task must never gain main-session privileges when its Bot is deleted.
+    private var retiredConversations = Set<String>()
+    private var directoryUnavailable = false
+
+    func miniAppBotId(_ conversationId: String) throws -> String? {
+        guard !directoryUnavailable, !conversationId.isEmpty,
+              !retiredConversations.contains(conversationId.lowercased()) else { throw MiniAppFailure.denied }
+        return findByConversationId(conversationId)?.id
+    }
+
     private(set) var bots: [SpecialistBot] = []
     private(set) var activeViewedConversationId: String?
 
@@ -145,7 +156,10 @@ final class SpecialistBotStore {
         self.defaults = userDefaults
         self.clock = clock
         self.idGenerator = idGenerator
-        self.bots = Self.loadFromDisk(at: storageURL)
+        let saved = Self.loadFromDisk(at: storageURL)
+        self.bots = saved?.bots ?? []
+        retiredConversations = saved?.retiredConversations ?? []
+        directoryUnavailable = saved == nil
     }
 
     static func defaultStorageURL() -> URL {
@@ -346,7 +360,7 @@ final class SpecialistBotStore {
             return nil
         }
         let nextList = bots.filter { $0.id != id }
-        try commit(nextList)
+        try commit(nextList, retiring: existing.conversationId)
         if let active = activeViewedConversationId,
            active.caseInsensitiveCompare(existing.conversationId) == .orderedSame {
             activeViewedConversationId = nil
@@ -464,15 +478,15 @@ final class SpecialistBotStore {
         return UUID().uuidString.lowercased()
     }
 
-    private static func loadFromDisk(at url: URL?) -> [SpecialistBot] {
+    private static func loadFromDisk(at url: URL?) -> PersistedSpecialistBotEnvelope? {
         guard let url, FileManager.default.fileExists(atPath: url.path) else {
-            return []
+            return PersistedSpecialistBotEnvelope()
         }
         do {
             let data = try Data(contentsOf: url)
-            let envelope = try JSONDecoder().decode(PersistedSpecialistBotEnvelope.self, from: data)
+            var envelope = try JSONDecoder().decode(PersistedSpecialistBotEnvelope.self, from: data)
             var seenIds = Set<String>()
-            return envelope.bots.compactMap { bot in
+            envelope.bots = envelope.bots.compactMap { bot in
                 let trimmedId = bot.id.trimmingCharacters(in: .whitespacesAndNewlines)
                 let trimmedName = bot.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 let trimmedConv = bot.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -485,19 +499,22 @@ final class SpecialistBotStore {
                 copy.unreadCount = max(0, bot.unreadCount)
                 return copy
             }
+            return envelope
         } catch {
             specialistBotLogger.warning("Failed to load specialist bots from disk: \(error.localizedDescription, privacy: .public)")
-            return []
+            return nil
         }
     }
 
-    private func commit(_ next: [SpecialistBot]) throws {
+    private func commit(_ next: [SpecialistBot], retiring conversation: String? = nil) throws {
+        var retired = retiredConversations
+        if let conversation { retired.insert(conversation.lowercased()) }
         if let url = storageURL {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             let payload: Data
             do {
-                payload = try encoder.encode(PersistedSpecialistBotEnvelope(version: 1, bots: next))
+                payload = try encoder.encode(PersistedSpecialistBotEnvelope(version: 1, bots: next, retiredConversations: retired))
             } catch {
                 throw SpecialistBotStoreError.storageWriteFailed(error.localizedDescription)
             }
@@ -513,6 +530,7 @@ final class SpecialistBotStore {
                 throw SpecialistBotStoreError.storageWriteFailed(error.localizedDescription)
             }
         }
+        retiredConversations = retired
         bots = next
     }
 

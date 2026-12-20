@@ -355,7 +355,7 @@ struct IOSMiniAppOutputParser {
     网络通过 await Amber.fetch({ url, method, headers, body, responseType }) 或 fetch("https://...")，必须声明 network 权限；fetch 会被安全桥接到 Amber.fetch。
     搜索只能通过 await Amber.search({ query, limit })，必须声明 search 权限；返回值为 {items:[{title,url,snippet,source,publishedAt?}]}。
     剪贴板写入只能用 await Amber.clipboard.copy(text)，必须声明 clipboard.copy；读取只能用 await Amber.clipboard.read()，必须声明 clipboard.read 且会弹确认。
-    持久化用 await Amber.storage.get/set/remove，提示用 await Amber.toast，主题用 await Amber.host.getTheme。
+    新应用声明 sharedStore，每条记录一个稳定键。首开、回前台和页内刷新都 await Amber.sharedStore.query({prefix:"entry.",cursor})，按 items 的 key/value/etag 展示，取 nextCursor 到空为止；精确读 query({key})。编辑用 mutate({op,key,value,ifMatch})，append 新键，patch 浅合并，upsert 替换，delete 删除；后三者传原 etag，新增 upsert 传 absent。成功后重读，冲突保留草稿提示刷新。不要初始化覆盖数据或导入样例。修订先核对原键，继续读取已有 Amber.storage.get/set/remove 或 sharedStore 原数据。提示用 await Amber.toast，主题用 await Amber.host.getTheme。
     iOS getTheme 返回 {dark,background,surface,surface2,foreground,muted,primary,primaryInk}；Android 目前仅 dark/background/foreground/primary——读扩展字段前请做存在性判断。
     宿主上下文只能通过 await Amber.host.getConversationContext({mode:"summary", maxChars:8000}) 读取最小上下文，必须声明 host.context；不要假设能拿到完整聊天历史。
     写回宿主只能通过 await Amber.host.sendToConversation({text, mode:"draft"}) 或 await Amber.host.createArtifact({title,type,content})，必须声明对应权限，且会弹确认。
@@ -416,11 +416,13 @@ struct IOSMiniAppOutputParser {
             text.contains("小应用") ||
             text.contains("小程序")
         guard mentionsMiniApp else { return false }
-        if miniAppNegationPattern.firstMatch(in: text) != nil { return false }
-        if isPresentationRequest(text), positiveMiniAppIntentPattern.firstMatch(in: text) == nil {
-            return false
+        if text.hasPrefix("修改小应用\n") {
+            return ChatRuntimeContextBuilder.revisionAppId(in: text) != nil
+                && ChatRuntimeContextBuilder.revisionVersion(in: text) != nil
         }
-        return true
+        if miniAppNegationPattern.firstMatch(in: text) != nil { return false }
+        guard normalized.range(of: #"之前|原来的|刚才|已有|上次|创建的|生成的|做的|新建的|appid|currentversion|试算|测试|核算|回执|不要新建|别新建|不要创建|别创建|do not|don't|receipt|\btest\b"#, options: .regularExpression) == nil else { return false }
+        return positiveMiniAppIntentPattern.firstMatch(in: normalized) != nil
     }
 
     static func validate(_ output: IOSMiniAppGeneratedOutput) throws {
@@ -531,21 +533,12 @@ struct IOSMiniAppOutputParser {
         return "聊天小应用"
     }
 
-    private static func isPresentationRequest(_ text: String) -> Bool {
-        let normalized = text.lowercased()
-        return presentationKeywords.contains { normalized.contains($0) }
-    }
-
     private static let categories = Set(["tool", "game", "info", "custom"])
-    private static let presentationKeywords = [
-        "ppt", "幻灯片", "演示文稿", "演示稿", "slide", "slides", "slide deck",
-        "presentation", "deck", "guizang", "guizang-ppt", "归藏", "简报",
-    ]
     private static let miniAppNegationPattern = RegexPattern(
         #"(?:不要|别|别再|不要再|不是|无需|不用|别给我|不要给我).{0,16}(?:小应用|小程序|mini\s*app|miniapp)|(?:小应用|小程序|mini\s*app|miniapp).{0,12}(?:不要|别|不需要|不用|别做|别生成)"#
     )
     private static let positiveMiniAppIntentPattern = RegexPattern(
-        #"(?:做成|做为|作为|做一个|做个|生成|创建|开发|实现|改成|转换成|变成).{0,12}(?:小应用|小程序|mini\s*app|miniapp)|(?:小应用|小程序|mini\s*app|miniapp).{0,6}(?:版|形式|形态)"#
+        #"(?:做成|做一个|做个|做一款|生成|创建|新建|开发|制作|搭建|写一个|写个|建一个|建个|实现|转换成|\b(?:create|build|make|generate)\b)[^，。！？\n]{0,40}(?:小应用|小程序|mini\s*app)"#
     )
 }
 

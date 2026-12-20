@@ -748,7 +748,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             guardStoppedNotice = notice
         }
         let emptyMiniAppResponse = job.mode == .continueModel &&
-            ChatRuntimeContextBuilder.miniAppTurnContext(in: job.displayMessages) != nil &&
+            ChatRuntimeContextBuilder.miniAppTurnContext(in: finalMessages) != nil &&
             ChatGenerationSupport.isEmptyAssistantResponse(finalMessages)
         if emptyMiniAppResponse {
             finalMessages.append(ChatGenerationSupport.emptyMiniAppResponseNotice())

@@ -420,7 +420,17 @@ struct ChatRuntimeContextBuilder {
     struct MiniAppTurnContext: Equatable {
         let currentUserIndex: Int
         let requestText: String
+        let sourceId: String
         let isContinuation: Bool
+
+        @MainActor
+        func requestedBot(in store: SpecialistBotStore) -> SpecialistBot? {
+            guard ChatRuntimeContextBuilder.revisionAppId(in: requestText) == nil else { return nil }
+            let text = requestText.filter { !$0.isWhitespace }
+            return store.list().first { bot in
+                ["让", "交给", "请", "委派给"].contains { text.contains($0 + bot.name) }
+            }
+        }
     }
 
     let sharedSettings: IOSSharedSettingsStore
@@ -1418,15 +1428,23 @@ struct ChatRuntimeContextBuilder {
 
     @MainActor
     private func buildMiniAppSectionMessage(for messages: [UIMessage]) -> UIMessage? {
-        guard miniAppRuntimeEnabled else { return nil }
-        guard let turn = Self.miniAppTurnContext(in: messages) else { return nil }
+        guard miniAppRuntimeEnabled, !isOrchestratedChild, !isScheduledWakeTurn,
+              let turn = Self.miniAppTurnContext(in: messages) else { return nil }
         let continuationInstruction = turn.isContinuation
             ? """
             上一次 MiniApp JSON 因输出上限被截断。不要续写残缺片段；请从 { 开始重新输出一个更紧凑、完整、可解析的单个 JSON 对象。
 
             """
             : ""
-        let instruction = continuationInstruction + miniAppInstruction(for: turn.requestText)
+        let request = messages[turn.currentUserIndex]
+        let relay = BotCollaborationCoordinator.isRelayMessage(request)
+        let bots = specialistBotStore ?? .shared
+        if !relay, bots.findByConversationId(conversationId) == nil, let target = turn.requestedBot(in: bots) {
+            return PromptTranscript.shared.sectionMessage(name: "miniApp",
+                text: "用户指定由专职 Bot 完成。用 bot_send_message 交给目标 \(target.id)，请求回传结果，本轮只用文字答复。")
+        }
+        let origin = relay ? "用户本次明确要求：\(turn.requestText)\n" : ""
+        let instruction = origin + continuationInstruction + miniAppInstruction(for: turn.requestText)
         return PromptTranscript.shared.sectionMessage(name: "miniApp", text: instruction)
     }
 
@@ -1436,16 +1454,51 @@ struct ChatRuntimeContextBuilder {
         return [miniAppMessage] + messages
     }
 
-    static func miniAppTurnContext(in messages: [UIMessage]) -> MiniAppTurnContext? {
+    static func generationRequest(_ message: UIMessage) -> (text: String, sourceId: String)? {
+        if BotCollaborationCoordinator.isRelayMessage(message) {
+            guard let text = relayField(message, "miniapp_request"),
+                  let id = relayField(message, "miniapp_source"), !id.isEmpty,
+                  relayField(message, BotCollaborationToolCatalog.relayTargetBotIdMetadataKey) != nil,
+                  revisionAppId(in: text) == nil,
+                  IOSMiniAppOutputParser.isExplicitMiniAppRequest(text) else { return nil }
+            return (text, id)
+        }
+        let text = realUserText(of: message)
+        guard !text.hasPrefix("[mailbox "), !text.hasPrefix("[internal:"),
+              IOSMiniAppOutputParser.isExplicitMiniAppRequest(text) else { return nil }
+        return (text, String(describing: message.id))
+    }
+
+    static func relayField(_ message: UIMessage, _ key: String) -> String? {
+        message.parts.compactMap { part -> String? in
+            guard let text = part as? UIMessagePart.Text else { return nil }
+            return IosToolOutputJsonBridge.shared.metadataString(part: text, key: key)
+        }.first
+    }
+
+    static func miniAppTurnContext(in messages: [UIMessage], delegating: Bool = false) -> MiniAppTurnContext? {
         guard let lastUserIndex = messages.lastIndex(where: { $0.role == MessageRole.user }) else {
             return nil
         }
-        let latestText = realUserText(of: messages[lastUserIndex])
+        guard !isScheduledWakeConversation(messages) else { return nil }
+        func usedTools(after index: Int) -> Bool {
+            messages[(index + 1)...].contains { message in
+                message.getTools().contains {
+                    (IOSMiniAppTools.names.contains($0.toolName) && $0.toolName != "miniapp_list")
+                        || (!delegating && ($0.toolName == BotCollaborationToolCatalog.sendMessageToolName
+                            || $0.toolName == BotCollaborationToolCatalog.createToolName))
+                }
+            }
+        }
+        guard !usedTools(after: lastUserIndex) else { return nil }
+        let latest = messages[lastUserIndex]
+        let latestText = realUserText(of: latest)
         guard !latestText.isEmpty else { return nil }
-        if IOSMiniAppOutputParser.isExplicitMiniAppRequest(latestText) {
+        if let request = generationRequest(latest) {
             return MiniAppTurnContext(
                 currentUserIndex: lastUserIndex,
-                requestText: latestText,
+                requestText: request.text,
+                sourceId: request.sourceId,
                 isContinuation: false
             )
         }
@@ -1457,9 +1510,9 @@ struct ChatRuntimeContextBuilder {
         guard let originalUserIndex = messages[earlierRange].lastIndex(where: { $0.role == MessageRole.user }) else {
             return nil
         }
-        let requestText = realUserText(of: messages[originalUserIndex])
-        guard !requestText.isEmpty,
-              IOSMiniAppOutputParser.isExplicitMiniAppRequest(requestText) else {
+        guard !BotCollaborationCoordinator.isRelayMessage(latest),
+              !usedTools(after: originalUserIndex),
+              let request = generationRequest(messages[originalUserIndex]) else {
             return nil
         }
         let responseRange = messages.index(after: originalUserIndex)..<lastUserIndex
@@ -1473,7 +1526,8 @@ struct ChatRuntimeContextBuilder {
         }
         return MiniAppTurnContext(
             currentUserIndex: lastUserIndex,
-            requestText: requestText,
+            requestText: request.text,
+            sourceId: request.sourceId,
             isContinuation: true
         )
     }
@@ -1481,7 +1535,13 @@ struct ChatRuntimeContextBuilder {
     @MainActor
     private func miniAppInstruction(for userText: String) -> String {
         if let appId = Self.revisionAppId(in: userText) {
-            guard let app = miniAppRepository.get(appId) else {
+            let botId: String?
+            do {
+                botId = try (specialistBotStore ?? .shared).miniAppBotId(conversationId ?? "")
+                try miniAppRepository.checkReady(appId)
+            } catch { return "无法读取目标小应用，请说明情况，禁止新建。" }
+            guard miniAppRepository.access(appId, botId: botId) == "edit",
+                  let app = miniAppRepository.get(appId) else {
                 return """
                 这是一个 AmberAgent MiniApp 修改请求，但目标小应用不存在或已被删除。
                 目标 appId: \(appId)

@@ -177,6 +177,7 @@ enum IOSSubAgentToolPolicy {
     ]
 
     static let deniedToolNames: Set<String> = [
+        "miniapp_bind", "miniapp_update", "miniapp_data_write",
         "workspace_file_write", "workspace_file_edit", "workspace_file_move", "workspace_artifact_delete",
         "wm_open", "wm_clear_session", "wm_click", "wm_tap", "wm_type", "wm_keys", "wm_scroll", "wm_select",
         "mcp_call", "memory_tool", "generate_image", "subagent_dispatch", "model_council_run",

@@ -48,7 +48,7 @@ final class MiniAppBridge: NSObject, WKScriptMessageHandler {
         "host.getTheme", "theme", "clipboard.copy", "clipboard.read",
         "host.updateBoardSummary", "host.getConversationContext",
         "host.sendToConversation", "host.createArtifact", "sharedStore.get",
-        "sharedStore.set", "sharedStore.remove", "eventBus.subscribe",
+        "sharedStore.set", "sharedStore.remove", "sharedStore.query", "sharedStore.mutate", "eventBus.subscribe",
         "eventBus.unsubscribe", "eventBus.publish", "fetch", "search",
         "ai.generate", "launch", "location.getCurrent", "sensor.subscribe",
         "sensor.unsubscribe",

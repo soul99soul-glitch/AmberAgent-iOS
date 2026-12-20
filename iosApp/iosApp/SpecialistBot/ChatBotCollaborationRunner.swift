@@ -82,7 +82,11 @@ final class ChatBotCollaborationRunner {
         }
         let replyText = newAssistant.flatMap { message -> String? in
             guard !ChatViewModel.isLocalGenerationError(message) else { return nil }
-            return message.plainDisplayText().trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = message.plainDisplayText().trimmingCharacters(in: .whitespacesAndNewlines)
+            if let card = message.parts.compactMap({ $0 as? UIMessagePart.MiniApp }).first {
+                return "\(text)\nappId: \(card.appId)"
+            }
+            return text
         }
         let assistantId = newAssistant.map(ChatMessageProjector.messageId(for:))
 
@@ -172,6 +176,9 @@ final class ChatBotCollaborationRunner {
             messages: storedMessages,
             conversationMemoryMode: ensured.memoryMode
         )
+        guard SpecialistBotStore.shared.findByConversationId(targetConversationId)?.id == targetBot?.id else {
+            return BotMessageTurnOutcome(succeeded: false)
+        }
         let relayMessage = Self.makeRelayUserMessage(text: messageText, metadata: metadata)
         let snapshot = storedMessages + [relayMessage]
         let didPersist = await chatViewModel.persistMessagesSnapshot(

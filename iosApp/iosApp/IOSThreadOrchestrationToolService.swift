@@ -418,6 +418,17 @@ final class IOSThreadOrchestrationToolService {
         return prefixMatches.count == 1 ? prefixMatches.first : nil
     }
 
+    // A failed edge lookup cannot be interpreted as a main conversation.
+    func miniAppParent(_ child: String) async throws -> String? {
+        try await withCheckedThrowingContinuation { continuation in
+            threadEdgeDaoProvider().edgeFor(childThreadId: child) { edge, error in
+                if let error { continuation.resume(throwing: error) }
+                else if let edge, edge.status != EdgeStatus.open { continuation.resume(throwing: MiniAppFailure.denied) }
+                else { continuation.resume(returning: edge?.parentThreadId) }
+            }
+        }
+    }
+
     func parentConversationHex(forChildHex childHex: String) async -> String? {
         guard let edge = await IOSOrchestrationPersistence.edgeFor(
             childThreadId: childHex,
@@ -612,6 +623,21 @@ final class IOSThreadOrchestrationToolService {
 
         // (b) 深度上限（父深度 >= 2 → 第 3 代拒绝）。
         let parentDepth = await IOSOrchestrationPersistence.depth(of: parentHex, threadEdgeDao: threadEdgeDao)
+        if args["miniapp_id"] != nil {
+            let repo = IOSMiniAppRepository.shared
+            await repo.hydrateAsyncIfNeeded()
+            do {
+                guard conversationId != nil, parentDepth == 0, try await miniAppParent(parentHex) == nil,
+                      sharedSettingsProvider()?.agentRuntime.miniApp.enabled == true,
+                      let id = args["miniapp_id"] as? String, id == id.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let access = repo.access(id, botId: try SpecialistBotStore.shared.miniAppBotId(parentHex)),
+                      access == "edit" || !(args["tool_scope"] as? [String] ?? []).contains("miniapp_update")
+                else { throw MiniAppFailure.denied }
+                try repo.checkReady(id)
+            } catch {
+                return Self.errorJSON(toolName: "spawn_agent", code: MiniAppFailure.code(error), reason: "无法授权目标小应用。")
+            }
+        }
         guard parentDepth < Self.maxThreadDepth else {
             return Self.errorJSON(
                 toolName: "spawn_agent",
@@ -640,7 +666,8 @@ final class IOSThreadOrchestrationToolService {
             arguments: args,
             parentRunId: parentRunId,
             allowPoolForInheritedModel: true,
-            inherited: IOSOrchestrationLaunchPolicy.hasAgentConfigurationArguments(args) ? nil : inheritedConfiguration,
+            inherited: IOSOrchestrationLaunchPolicy.hasAgentConfigurationArguments(args) || inheritedConfiguration?.miniAppId != nil
+                ? nil : inheritedConfiguration,
             sourceConversation: sourceConversation,
             includeRoleIntent: true
         )
@@ -678,7 +705,8 @@ final class IOSThreadOrchestrationToolService {
             providerSetting: providerSetting,
             params: params,
             toolExposureBridge: toolExposureBridge,
-            inherited: IOSOrchestrationLaunchPolicy.hasAgentConfigurationArguments(args) ? nil : inheritedConfiguration,
+            inherited: IOSOrchestrationLaunchPolicy.hasAgentConfigurationArguments(args) || inheritedConfiguration?.miniAppId != nil
+                ? nil : inheritedConfiguration,
             allowPoolForInheritedModel: true,
             jevPreferredModelIds: jevDecision.preferredModelIds,
             jevObservedPreferredModelIds: jevDecision.observedPreferredModelIds,
@@ -1270,6 +1298,9 @@ final class IOSThreadOrchestrationToolService {
         inFlightBootstrapCount += 1
         defer { inFlightBootstrapCount -= 1 }
 
+        if args["miniapp_id"] != nil {
+            return Self.errorJSON(toolName: "followup_task", code: "denied", reason: "不能更换子任务的小应用授权。")
+        }
         let launchResult = launchPolicy.resolveAgentLaunch(
             arguments: args,
             providerSetting: providerSetting,
@@ -1430,6 +1461,8 @@ final class IOSThreadOrchestrationToolService {
             .filter {
                 !IOSDynamicToolRegistry.isDynamicWorkflowToolName($0)
                     && !IOSPhoneControlToolCatalog.isPhoneTool(name: $0)
+                    && (!isChild || !IOSMiniAppTools.names.contains($0)
+                        || (configuration?.miniAppId != nil && $0 != "miniapp_bind"))
             }
         let fullToolNames: [String]
         if let scope = configuration?.toolScope {

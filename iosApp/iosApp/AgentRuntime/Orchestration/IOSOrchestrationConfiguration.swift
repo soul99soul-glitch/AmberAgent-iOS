@@ -83,6 +83,7 @@ struct IOSOrchestrationAgentConfiguration: Codable, Equatable, Sendable {
     let roleId: String?
     let systemPrompt: String?
     let context: String?
+    let miniAppId: String?
     let toolScope: [String]?
     let skillNames: [String]
     let skillContext: String?
@@ -96,6 +97,7 @@ struct IOSOrchestrationAgentConfiguration: Codable, Equatable, Sendable {
         roleId: String? = nil,
         systemPrompt: String? = nil,
         context: String? = nil,
+        miniAppId: String? = nil,
         toolScope: [String]? = nil,
         skillNames: [String] = [],
         skillContext: String? = nil,
@@ -108,6 +110,7 @@ struct IOSOrchestrationAgentConfiguration: Codable, Equatable, Sendable {
         self.roleId = roleId
         self.systemPrompt = systemPrompt
         self.context = context
+        self.miniAppId = miniAppId
         self.toolScope = toolScope
         self.skillNames = skillNames
         self.skillContext = skillContext
@@ -123,6 +126,7 @@ struct IOSOrchestrationAgentConfiguration: Codable, Equatable, Sendable {
             roleId: roleId,
             systemPrompt: systemPrompt,
             context: context,
+            miniAppId: miniAppId,
             toolScope: toolScope,
             skillNames: skillNames,
             skillContext: skillContext,
@@ -200,6 +204,9 @@ enum IOSOrchestrationConfigurationCodec {
             case nil:
                 sections.append("Checkpoint policy: \(checkpointPolicy)")
             }
+        }
+        if let id = configuration.miniAppId {
+            sections.append("仅可访问 appId=\(id)。" + IOSMiniAppTools.guidance)
         }
         if configuration.toolScope == nil {
             sections.append("Tool scope: inherit the parent's exposed catalog.")

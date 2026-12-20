@@ -346,15 +346,16 @@ final class BotCollaborationCoordinator {
         }
         let senderConvId = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let currentHop = Self.extractRelayHop(from: messages)
+        let creation = currentHop == 0 ? ChatRuntimeContextBuilder.miniAppTurnContext(in: messages, delegating: true) : nil
         let args = ChatToolCallParsing.jsonObject(arguments) ?? [:]
 
         switch toolName {
         case BotCollaborationToolCatalog.createToolName:
-            return await executeBotCreate(args: args, senderConversationId: senderConvId, currentHop: currentHop)
+            return await executeBotCreate(args: args, senderConversationId: senderConvId, currentHop: currentHop, creation: creation)
         case BotCollaborationToolCatalog.listToolName:
             return executeBotList()
         case BotCollaborationToolCatalog.sendMessageToolName:
-            return await executeBotSendMessage(args: args, senderConversationId: senderConvId, currentHop: currentHop)
+            return await executeBotSendMessage(args: args, senderConversationId: senderConvId, currentHop: currentHop, creation: creation)
         default:
             return Self.json([
                 "ok": false,
@@ -423,14 +424,15 @@ final class BotCollaborationCoordinator {
         targetBot: SpecialistBot?,
         message: String,
         hop: Int,
-        replyToSender: Bool
+        replyToSender: Bool,
+        creation: ChatRuntimeContextBuilder.MiniAppTurnContext?
     ) async -> BotMessageDispatchResult {
         guard let dispatcher else {
             return BotMessageDispatchResult(dispatched: false, status: "error", error: "协作调度器尚未就绪")
         }
         let sender = senderDescriptor(conversationId: senderConversationId)
         let senderBot = specialistBotStore.findByConversationId(senderConversationId)
-        let relay = buildRelayPayload(
+        var relay = buildRelayPayload(
             senderId: sender.id,
             senderName: sender.name,
             targetBotId: targetBot?.id,
@@ -438,6 +440,13 @@ final class BotCollaborationCoordinator {
             hop: hop,
             replyToSender: replyToSender
         )
+        if let creation, let targetBot, senderBot == nil, hop == 1,
+           (try? specialistBotStore.miniAppBotId(senderConversationId) == nil) == true,
+           creation.requestedBot(in: specialistBotStore).map({ $0.id == targetBot.id }) ?? true,
+           ChatRuntimeContextBuilder.revisionAppId(in: creation.requestText) == nil {
+            relay.metadata["miniapp_request"] = creation.requestText
+            relay.metadata["miniapp_source"] = creation.sourceId
+        }
         return await dispatcher.dispatchAsync(
             targetConversationId: targetConversationId,
             messageText: relay.text,
@@ -481,7 +490,8 @@ final class BotCollaborationCoordinator {
     private func executeBotCreate(
         args: [String: Any],
         senderConversationId: String,
-        currentHop: Int
+        currentHop: Int,
+        creation: ChatRuntimeContextBuilder.MiniAppTurnContext?
     ) async -> String {
         guard !senderConversationId.isEmpty else {
             return Self.json([
@@ -570,7 +580,8 @@ final class BotCollaborationCoordinator {
                     targetBot: created,
                     message: initialMessage,
                     hop: nextHop,
-                    replyToSender: false
+                    replyToSender: false,
+                    creation: creation
                 )
             } else {
                 initialDispatch = BotMessageDispatchResult(
@@ -640,7 +651,8 @@ final class BotCollaborationCoordinator {
     private func executeBotSendMessage(
         args: [String: Any],
         senderConversationId: String,
-        currentHop: Int
+        currentHop: Int,
+        creation: ChatRuntimeContextBuilder.MiniAppTurnContext?
     ) async -> String {
         let targetRaw = (args["target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let message = (args["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -719,7 +731,8 @@ final class BotCollaborationCoordinator {
             targetBot: targetBot,
             message: message,
             hop: nextHop,
-            replyToSender: canReply
+            replyToSender: canReply,
+            creation: creation
         )
 
         var payload: [String: Any] = [

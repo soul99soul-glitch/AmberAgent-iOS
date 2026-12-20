@@ -689,6 +689,9 @@ final class ChatToolRuntime {
         let isCredentialWrite = IOSSecretArgumentRedaction.carriesCredential(toolCall.toolName)
         if isCredentialWrite { return effectiveHighRiskAutoApproveEnabled }
         let toolName = toolCall.toolName
+        if IOSMiniAppTools.names.contains(toolName) {
+            return IOSMiniAppTools.writes.contains(toolName) && !needsMiniAppApproval(toolName)
+        }
         if isMcpNetworkTool(toolName) || toolName == "mcp_import_from_skill" {
             return shouldAutoApproveMcpTool()
         }
@@ -755,6 +758,9 @@ final class ChatToolRuntime {
         let redactedInput: String
         if IOSProviderConfigToolCatalog.toolNames.contains(name) {
             redactedInput = IOSProviderConfigToolCatalog.redactedArgumentsJSON(toolCall.input)
+        } else if IOSMiniAppTools.names.contains(name) {
+            let fields = ChatToolCallParsing.jsonObject(toolCall.input) ?? [:]
+            redactedInput = IOSWorkspaceStore.json(fields.filter { $0.key != "output" && $0.key != "value" })
         } else {
             redactedInput = toolCall.input
         }
@@ -1028,6 +1034,7 @@ final class ChatToolRuntime {
         .union(IOSAppleAgentToolCatalog.toolNames)
         .union(AgentSoulToolCatalog.toolNames)
         .union(BotCollaborationToolCatalog.toolNames)
+        .union(IOSMiniAppTools.names)
         .union([IOSMessageReactionToolCatalog.toolName])
         .union(IOSCurrentTimeToolCatalog.supportedToolNames)
         .union([CurrentLocationTool.name])
@@ -1342,6 +1349,8 @@ final class ChatToolRuntime {
             true
         case let name where AgentSoulToolCatalog.toolNames.contains(name):
             true
+        case let name where IOSMiniAppTools.names.contains(name):
+            sharedSettings.agentRuntime.miniApp.enabled
         case let name where BotCollaborationToolCatalog.toolNames.contains(name):
             true
         case IOSMessageReactionToolCatalog.toolName:

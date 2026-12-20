@@ -356,6 +356,42 @@ final class IOSMiniAppRepositoryTests: XCTestCase {
         XCTAssertTrue(MiniAppRunnerView.initialHtml(appId: "missing", repository: repo).contains("小应用未找到"))
     }
 
+    func testLegacyBindingAndRevisionUseOriginalKeys() throws {
+        let repo = IOSMiniAppRepository(baseDirectory: tempRoot())
+        let bots = SpecialistBotStore(storageURL: nil)
+        let bot = try bots.create(name: "沈砚", instructions: "记账")
+        var code = output(title: "Ledger A", permissions: ["storage", "sharedStore"])
+        let id = try repo.saveGenerated(code).id
+        XCTAssertThrowsError(try repo.saveGeneratedMutation(output(title: " ledger   a ")))
+        try repo.storageSet(appId: id, key: "entries", value: .array([]))
+        try repo.sharedSet(appId: id, namespace: nil, key: "entries", value: .null)
+        func tool(_ name: String, _ args: [String: Any], main: Bool = false, target: String? = nil) -> [String: Any] {
+            let input = IOSWorkspaceStore.json(args.merging(["appId": id]) { old, _ in old })
+            return ChatToolCallParsing.jsonObject(repo.performTool(name, input: input, owner: main ? "main" : bot.conversationId,
+                policy: .init(), bots: bots, delegatedId: target)) ?? [:]
+        }
+        let read = ["view": "data", "store": "storage", "key": "entries"]
+        XCTAssertEqual(tool("miniapp_read", read)["error"] as? String, "denied")
+        XCTAssertTrue(tool("miniapp_bind", ["access": "edit", "botId": bot.id], main: true)["ok"] as? Bool == true)
+        let tag = try XCTUnwrap(tool("miniapp_read", read)["etag"] as? String)
+        let write: [String: Any] = ["store": "storage", "key": "entries", "op": "upsert", "ifMatch": tag, "value": [1]]
+        XCTAssertEqual(tool("miniapp_data_write", write, target: "other")["error"] as? String, "denied")
+        let pending = try XCTUnwrap(repo.saveRevisionMutation(appId: id, output: code))
+        XCTAssertEqual(tool("miniapp_data_write", write)["error"] as? String, "busy")
+        XCTAssertTrue(try repo.rollback(pending))
+        XCTAssertEqual(tool("miniapp_data_write", write, target: id)["changed"] as? Bool, true)
+        code.html = html("new")
+        let revision: [String: Any] = ["expectedBaseVersion": 1, "output": try JSONSerialization.jsonObject(with: JSONEncoder().encode(code))]
+        XCTAssertEqual(tool("miniapp_update", revision)["version"] as? Int, 2)
+        XCTAssertEqual(tool("miniapp_update", revision)["error"] as? String, "conflict")
+        XCTAssertEqual(try repo.storageGet(appId: id, key: "entries"), .array([.number(1)]))
+        XCTAssertEqual(try repo.sharedGet(appId: id, namespace: nil, key: "entries"), .null)
+        _ = tool("miniapp_bind", ["access": "none", "botId": bot.id], main: true)
+        XCTAssertEqual(tool("miniapp_read", read, target: id)["error"] as? String, "denied")
+        try bots.delete(id: bot.id)
+        XCTAssertEqual(tool("miniapp_read", read)["error"] as? String, "denied")
+    }
+
     private func tempRoot() -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("ios-miniapp-tests-\(UUID().uuidString)", isDirectory: true)

@@ -289,9 +289,31 @@ final class IOSMiniAppRepository {
     func saveGeneratedMutation(
         _ output: IOSMiniAppGeneratedOutput,
         sourceConversationId: String? = nil,
-        sourceMessageId: String? = nil
+        sourceMessageId: String? = nil,
+        createdFrom: String? = nil,
+        botId: String? = nil,
+        request: String = ""
     ) throws -> Mutation {
         try ensureWritable()
+        let title = Self.canonicalTitle(output.title)
+        let target = Self.canonicalTitle(request)
+        if let createdFrom, let previous = state.sharedData.first(where: {
+            $0.key == "createdFrom" && $0.namespace == accessNamespace($0.lastWriterId)
+                && $0.value == .string(createdFrom)
+        }) {
+            try checkReady(previous.lastWriterId)
+            guard access(previous.lastWriterId, botId: botId) != nil,
+                  let record = get(previous.lastWriterId) else { throw MiniAppFailure.denied }
+            throw MiniAppFailure.replay(record)
+        }
+        let duplicates = state.apps.filter {
+            let name = Self.canonicalTitle($0.title)
+            return name == title || target.contains("《\(name)》") || target.contains("「\(name)」")
+                || (!name.isEmpty && target.contains(name) && !target.contains(title))
+        }
+        if !duplicates.isEmpty {
+            throw MiniAppFailure.alreadyExists(duplicates.filter { access($0.id, botId: botId) != nil })
+        }
         let appId = UUID().uuidString
         let record = try applyGenerated(
             output,
@@ -299,6 +321,8 @@ final class IOSMiniAppRepository {
             sourceMessageId: sourceMessageId,
             forcedId: appId
         )
+        if let createdFrom { putPrivate(appId, "createdFrom", .string(createdFrom)) }
+        if let botId { putPrivate(appId, "bots", .object([botId: .string("edit")])) }
         let mutation = stageConversationMutation(
             record: record,
             undo: IOSMiniAppMutationUndo(
@@ -387,7 +411,7 @@ final class IOSMiniAppRepository {
         let canRollback = state.apps.first(where: { $0.id == mutation.record.id })
             .map(IOSMiniAppRecordFingerprint.init) == mutation.committedApp
         let removedPending = removePendingConversationMutation(id: mutation.id)
-        guard canRollback || removedPending else { return false }
+        guard removedPending else { return false }
         if canRollback {
             applyUndo(mutation.undo, appId: mutation.record.id)
         }
@@ -844,6 +868,57 @@ final class IOSMiniAppRepository {
         return pruned
     }
 
+    static func canonicalTitle(_ title: String) -> String {
+        title.split(whereSeparator: \.isWhitespace).map { word in
+            String(word.map { $0.isASCII ? Character($0.lowercased()) : $0 })
+        }.joined(separator: " ")
+    }
+
+    func checkReady(_ appId: String? = nil) throws {
+        try ensureWritable()
+        if let appId {
+            guard get(appId) != nil else { throw MiniAppFailure.notFound }
+            if state.pendingConversationMutations?.contains(where: { $0.reference.appId == appId }) == true {
+                throw MiniAppFailure.busy
+            }
+        }
+    }
+
+    private func accessNamespace(_ id: String) -> String { "__bot_access__:" + id }
+
+    private func putPrivate(_ id: String, _ key: String, _ value: IOSMiniAppJSONValue) {
+        let namespace = accessNamespace(id)
+        state.sharedData.removeAll { $0.namespace == namespace && $0.key == key }
+        state.sharedData.append(.init(namespace: namespace, key: key, value: value,
+                                      lastWriterId: id, updatedAt: nowMillis()))
+    }
+
+    private func bindings(_ id: String) -> [String: IOSMiniAppJSONValue] {
+        guard case .object(let bots) = state.sharedData.first(where: {
+            $0.namespace == accessNamespace(id) && $0.key == "bots"
+        })?.value else { return [:] }
+        return bots
+    }
+
+    func access(_ id: String, botId: String?) -> String? {
+        guard let botId else { return "edit" }
+        return bindings(id)[botId]?.stringValue
+    }
+
+    func bind(_ id: String, botId: String, access: String) throws {
+        try checkReady(id)
+        guard ["edit", "data", "none"].contains(access) else { throw MiniAppFailure.invalid }
+        var bots = bindings(id)
+        bots[botId] = access == "none" ? nil : .string(access)
+        putPrivate(id, "bots", .object(bots))
+        try persistAndPublish()
+    }
+
+    func dataRows(_ id: String, store: String) -> [IOSMiniAppSharedDataRecord] {
+        let namespace = store == "storage" ? storageNamespace(id) : id
+        return state.sharedData.filter { $0.namespace == namespace }
+    }
+
     private func sharedGetUnchecked(namespace: String, key: String) throws -> IOSMiniAppJSONValue? {
         let safeKey = try validateSharedKey(key)
         return state.sharedData.first { $0.namespace == namespace && $0.key == safeKey }?.value
@@ -887,7 +962,7 @@ final class IOSMiniAppRepository {
         return normalized
     }
 
-    private func validateSharedKey(_ key: String) throws -> String {
+    func validateSharedKey(_ key: String) throws -> String {
         let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...64).contains(normalized.count),
               normalized.range(of: #"^[a-zA-Z0-9._:-]+$"#, options: .regularExpression) != nil else {

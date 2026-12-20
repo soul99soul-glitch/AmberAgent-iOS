@@ -131,7 +131,7 @@ final class ChatRunTerminalCommit {
 
         // 空回复检测(CG-C :2685-2730)。
         if ChatGenerationSupport.isEmptyAssistantResponse(final) {
-            let miniAppExpected = ChatRuntimeContextBuilder.miniAppTurnContext(in: run.displayBaseline) != nil
+            let miniAppExpected = ChatRuntimeContextBuilder.miniAppTurnContext(in: final) != nil
             final.append(miniAppExpected
                 ? ChatGenerationSupport.emptyMiniAppResponseNotice()
                 : ChatGenerationSupport.emptyResponseNotice())

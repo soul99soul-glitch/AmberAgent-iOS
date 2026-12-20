@@ -394,6 +394,23 @@ final class IOSMiniAppBridgeRuntime {
                 try audit(method: method, permission: .hostUpdateBoardSummary, summary: "Update board summary", payload: ["summary": summary])
                 try repository.updateBoardSummary(id: appId, summary: summary)
                 return .success(.bool(true))
+            case "sharedStore.query", "sharedStore.mutate":
+                try await require(.sharedStore, method: method)
+                guard params["appId"] == nil, params["namespace"] == nil, params["store"] == nil else {
+                    return .failure("denied")
+                }
+                do {
+                    let args = try JSONDecoder().decode(MiniAppFields.self, from: JSONSerialization.data(withJSONObject: params))
+                    try audit(method: method, permission: .sharedStore, summary: method, payload: params)
+                    if method == "sharedStore.query" {
+                        return .success(.object(try repository.queryData(
+                            id: appId, stores: ["sharedStore"], keysOnly: false, args: args, forPage: true
+                        )))
+                    }
+                    return .success(.object(try repository.mutateData(id: appId, store: "sharedStore", args: args, forPage: true)))
+                } catch {
+                    return .failure(MiniAppFailure.code(error))
+                }
             case "sharedStore.get":
                 try await require(.sharedStore, method: method)
                 let value = try repository.sharedGet(
@@ -749,7 +766,7 @@ final class IOSMiniAppBridgeRuntime {
         var methods = [
             "app.info", "app.capabilities", "log", "echo", "storage.get", "storage.set", "storage.remove",
             "toast", "host.getTheme", "theme", "clipboard.copy", "host.updateBoardSummary",
-            "sharedStore.get", "sharedStore.set", "sharedStore.remove", "eventBus.subscribe",
+            "sharedStore.get", "sharedStore.set", "sharedStore.remove", "sharedStore.query", "sharedStore.mutate", "eventBus.subscribe",
             "eventBus.unsubscribe", "eventBus.publish", "fetch", "search",
         ]
         if aiGenerateHandler != nil { methods.append("ai.generate") }

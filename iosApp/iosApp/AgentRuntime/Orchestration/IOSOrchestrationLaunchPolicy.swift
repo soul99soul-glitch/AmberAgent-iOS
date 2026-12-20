@@ -160,7 +160,7 @@ final class IOSOrchestrationLaunchPolicy {
         let checkpointPolicy = checkpointPolicyPresent
             ? explicitCheckpointPolicy
             : (inheritedBase?.checkpointPolicy ?? inherited?.checkpointPolicy)
-        let toolScope: [String]?
+        var toolScope: [String]?
         if toolScopeArgument.present {
             toolScope = toolScopeArgument.values
         } else if let inheritedScope = inheritedBase?.toolScope {
@@ -189,6 +189,20 @@ final class IOSOrchestrationLaunchPolicy {
             skillNames = []
         }
 
+        let target = Self.optionalTrimmedString(arguments["miniapp_id"]) ?? inheritedBase?.miniAppId
+        if let requested = toolScope {
+            let appTools = Set(requested).intersection(IOSMiniAppTools.names)
+            if !appTools.isEmpty {
+                guard target != nil, !appTools.contains("miniapp_bind"),
+                      role == nil || appTools.isSubset(of: IOSMiniAppTools.reads),
+                      savedOverride?.toolAllowlist.map({ appTools.isSubset(of: $0) }) ?? true,
+                      inheritedBase?.toolScope.map({ appTools.isSubset(of: $0) }) ?? true else {
+                    return .failure(AgentLaunchError(reason: "请指定 miniapp_id 并遵守上级与角色的工具权限。"))
+                }
+            }
+        } else if target != nil {
+            toolScope = availableToolNames.subtracting(IOSMiniAppTools.writes).sorted()
+        }
         if let toolScope {
             let unknown = toolScope.filter { !availableToolNames.contains($0) }
             if !unknown.isEmpty {
@@ -328,6 +342,7 @@ final class IOSOrchestrationLaunchPolicy {
             roleId: effectiveRoleId,
             systemPrompt: systemPrompt,
             context: context,
+            miniAppId: target,
             toolScope: toolScope,
             skillNames: normalizedSkills,
             skillContext: skillContext,
@@ -349,7 +364,14 @@ final class IOSOrchestrationLaunchPolicy {
             childHeaders = params.customHeaders
             childBodies = params.customBody
         }
-        let nonPhoneParentTools = params.tools.filter { !IOSPhoneControlToolCatalog.isPhoneTool(name: $0.name) }
+        var nonPhoneParentTools = params.tools.filter {
+            !IOSPhoneControlToolCatalog.isPhoneTool(name: $0.name) && !IOSMiniAppTools.names.contains($0.name)
+        }
+        if target != nil, let toolScope {
+            nonPhoneParentTools += (toolExposureBridge?.fullToolDeclarations() ?? params.tools).filter {
+                IOSMiniAppTools.names.contains($0.name) && toolScope.contains($0.name)
+            }
+        }
         let childParams = TextGenerationParams(
             model: childModel,
             temperature: params.temperature,
@@ -429,7 +451,7 @@ final class IOSOrchestrationLaunchPolicy {
 
     static func hasAgentConfigurationArguments(_ arguments: [String: Any]) -> Bool {
         arguments.keys.contains { key in
-            ["role_id", "system_prompt", "context", "tool_scope", "tools", "skill_names", "skills",
+            ["miniapp_id", "role_id", "system_prompt", "context", "tool_scope", "tools", "skill_names", "skills",
              "model_id", "reasoning_level"].contains(key)
         }
     }

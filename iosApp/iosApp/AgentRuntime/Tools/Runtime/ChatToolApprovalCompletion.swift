@@ -325,6 +325,8 @@ extension ChatToolRuntime {
         let audit: (capabilityId: String, actionName: String)
         if IOSEditableTool.names.contains(pending.toolCall.toolName) {
             audit = (IOSEditableTool.capability(pending.toolCall.toolName), "Amber 设置或输入框操作")
+        } else if IOSMiniAppTools.writes.contains(pending.toolCall.toolName) {
+            audit = ("ios.miniapp", pending.toolCall.toolName)
         } else if pending.toolCall.toolName == "mcp_call"
             || ToolKt.isExpandedMcpToolName(name: pending.toolCall.toolName)
             || pending.toolCall.toolName == "mcp_test"
@@ -466,8 +468,10 @@ extension ChatToolRuntime {
                     params: pending.params,
                     runId: pending.runId,
                     conversationId: pending.conversationId,
+                    baseMessages: pending.baseMessages,
                     phoneControlOverride: pending.phoneControl,
-                    egressAuthorization: egressAuthorization
+                    egressAuthorization: egressAuthorization,
+                    miniAppApproved: true
                 )
             }
         } else if pending.toolCall.toolName == "theme_pack_import" {

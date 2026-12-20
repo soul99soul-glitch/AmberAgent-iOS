@@ -717,6 +717,7 @@ extension ChatViewModel {
             mcpNetworkEnabled: mcpNetworkEnabled,
             mcpFingerprint: mcpFingerprint,
             isOrchestratedChild: state.isOrchestratedChild,
+            miniAppEnabled: snapshot.agentRuntime.miniApp.enabled,
             canCreateSpecialistBot: canCreateSpecialistBot,
             isSpecialistBot: isSpecialistBot,
             onlineDevices: onlineDevices,
@@ -808,6 +809,10 @@ extension ChatViewModel {
             if isSpecialistBot {
                 toolDeclarations.removeAll { $0.name == AgentSoulToolCatalog.updateToolName }
             }
+            if snapshot.agentRuntime.miniApp.enabled && !state.isOrchestratedChild {
+                toolDeclarations = toolDeclarations.map(IOSMiniAppTools.addTargetParameter)
+                toolDeclarations += IOSMiniAppTools.declarations.filter { !isSpecialistBot || $0.name != "miniapp_bind" }
+            }
             if !excludedToolNames.isEmpty {
                 toolDeclarations.removeAll { excludedToolNames.contains($0.name) }
             }
@@ -882,6 +887,7 @@ extension ChatViewModel {
                 IOSRelayToolCatalog.delegateToToolName,
                 VoiceCallTool.name,
             ]
+            if snapshot.agentRuntime.miniApp.enabled { residentTools.append("miniapp_list") }
             if canCreateSpecialistBot {
                 residentTools.append(BotCollaborationToolCatalog.createToolName)
             }
@@ -1305,6 +1311,7 @@ final class ChatStaticToolDeclarationCache {
         let mcpNetworkEnabled: Bool
         let mcpFingerprint: [MCPToolFingerprint]
         let isOrchestratedChild: Bool
+        let miniAppEnabled: Bool
         let canCreateSpecialistBot: Bool
         let isSpecialistBot: Bool
         let onlineDevices: [IOSPairedDeviceCapabilitiesSnapshot]

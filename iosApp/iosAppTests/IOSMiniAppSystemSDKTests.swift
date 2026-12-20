@@ -1,11 +1,125 @@
 import JavaScriptCore
 @preconcurrency import WebKit
 import XCTest
+@preconcurrency import Shared
 
 @testable import iosApp
 
 @MainActor
 final class IOSMiniAppSystemSDKTests: XCTestCase {
+    func testClosedLedgerRoundTrip() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = IOSMiniAppRepository(baseDirectory: root)
+        let workspace = IOSWorkspaceStore(baseDirectory: root)
+        let bots = SpecialistBotStore(storageURL: nil)
+        let bot = try bots.create(name: "沈砚", instructions: "维护账簿")
+        let main = UUID().uuidString.lowercased()
+        let vm = ChatViewModel(settingsStore: SettingsStore(), miniAppRepository: repo,
+                               workspaceStore: workspace, autoGenerateResponses: false)
+        let source = UIMessage.companion.user(prompt: "请让沈砚创建一个《沈砚账簿》小应用")
+        let dispatched = expectation(description: "交给沈砚")
+        var relay: UIMessage?
+        let queue = BotPerTargetDispatchQueue { target, text, metadata in
+            XCTAssertEqual(target, bot.conversationId)
+            relay = ChatBotCollaborationRunner.makeRelayUserMessage(text: text, metadata: metadata)
+            dispatched.fulfill()
+            return BotMessageTurnOutcome(succeeded: true)
+        }
+        let coordinator = BotCollaborationCoordinator(specialistBotStore: bots, dispatcher: queue)
+        _ = await coordinator.execute(toolName: "bot_send_message", arguments: #"{"target":"沈砚","message":"按约定建账"}"#,
+                                      conversationId: main, messages: [source])
+        await fulfillment(of: [dispatched], timeout: 3)
+        let messages = [try XCTUnwrap(relay)]
+        XCTAssertEqual(ChatRuntimeContextBuilder.miniAppTurnContext(in: messages)?.sourceId, String(describing: source.id))
+        let html = """
+        <!doctype html><html lang="zh"><body><button id="refresh">刷新</button><button id="one">晚餐</button>
+        <button id="all">全部</button><div id="rows"></div><div id="detail"></div><script>
+        let data=[];function show(xs){rows.textContent=xs.map(x=>x.value.item+':'+x.value.amountFen).join(',')}
+        async function read(){data=(await Amber.sharedStore.query({prefix:'entry.'})).items;show(data)}
+        one.onclick=()=>{show(data.slice(0,1));detail.textContent=data[0].value.amountFen};
+        all.onclick=()=>show(data);refresh.onclick=()=>window.ready=read();window.ready=read();
+        </script></body></html>
+        """
+        let output = IOSMiniAppGeneratedOutput(title: "沈砚账簿", description: "账本", permissions: ["sharedStore"], html: html)
+        let json = String(decoding: try JSONEncoder().encode(output), as: UTF8.self)
+        let owner = try XCTUnwrap(IOSOrchestrationLaunchPolicy.parseKotlinUuid(bot.conversationId))
+        let state = vm.runRegistry.current(for: owner).state
+        let visible = vm.makeTextGenerationParams(state: state, specialistBotStore: bots).tools
+        let catalog = try XCTUnwrap(state.toolExposureBridge).fullToolDeclarations()
+        XCTAssertTrue(visible.contains { $0.name == "miniapp_list" })
+        XCTAssertEqual(Set(catalog.map(\.name)).intersection(IOSMiniAppTools.names), IOSMiniAppTools.names.subtracting(["miniapp_bind"]))
+        XCTAssertNil(vm.applyMiniAppOutputIfPresentPublic(to: [source, .companion.assistant(prompt: json)],
+            conversationId: IOSOrchestrationLaunchPolicy.parseKotlinUuid(main), bots: bots))
+        let card = try XCTUnwrap(vm.applyMiniAppOutputIfPresentPublic(
+            to: messages + [.companion.assistant(prompt: json)], conversationId: owner, bots: bots))
+        XCTAssertTrue(card.commit())
+        XCTAssertNil(card.syncWorkspaceAfterConversationPersistence())
+        let original = try XCTUnwrap(repo.list().first)
+        let id = original.id
+        XCTAssertEqual(workspace.artifacts.count, 1)
+        let query = #"{"appId":"\#(id)","store":"sharedStore","view":"data","prefix":"entry."}"#
+        var tag = ""
+        for (i, prompt) in ["记一笔晚餐 18.90 元", "再记地铁 8 元", "把账簿小应用里那笔晚餐加上餐具费，改为 19.45 元"].enumerated() {
+            var args: [String: Any] = ["appId": id, "store": "sharedStore", "op": i == 2 ? "patch" : "append",
+                                       "key": i == 1 ? "entry.e02" : "entry.e01"]
+            if i == 2 {
+                args["ifMatch"] = tag
+                args["value"] = ["amountFen": 1945]
+            } else { args["value"] = ["item": i == 0 ? "晚餐" : "地铁", "amountFen": i == 0 ? 1890 : 800] as [String: Any] }
+            func write() -> [String: Any]? {
+                ChatToolCallParsing.jsonObject(repo.performTool("miniapp_data_write", input: IOSWorkspaceStore.json(args),
+                    owner: bot.conversationId, policy: .init(), bots: bots))
+            }
+            let receipt = try XCTUnwrap(write())
+            XCTAssertEqual(receipt["changed"] as? Bool, true)
+            if i == 0 { tag = try XCTUnwrap(receipt["etag"] as? String) }
+            if i == 1 { XCTAssertEqual(write()?["changed"] as? Bool, false) }
+            if i == 2 { XCTAssertEqual(write()?["error"] as? String, "conflict") }
+            let read = repo.performTool("miniapp_read", input: query, owner: bot.conversationId, policy: .init(), bots: bots)
+            XCTAssertEqual((ChatToolCallParsing.jsonObject(read)?["items"] as? [Any])?.count, min(i + 1, 2))
+            XCTAssertNil(vm.applyMiniAppOutputIfPresentPublic(
+                to: [.companion.user(prompt: prompt), .companion.assistant(prompt: json)], conversationId: owner, bots: bots))
+            print("ledger evidence \(id) step=\(i + 1) \(read)")
+        }
+        let cold = IOSMiniAppRepository(baseDirectory: root, deferInitialLoad: true)
+        await cold.hydrateAsyncIfNeeded()
+        XCTAssertEqual(cold.list(), [original])
+        XCTAssertEqual(cold.versions(appId: id).count, 1)
+        XCTAssertEqual(IOSWorkspaceStore(baseDirectory: root).artifacts.count, 1)
+        let mainRead = cold.performTool("miniapp_read", input: query, owner: main, policy: .init(), bots: bots)
+        XCTAssertEqual(mainRead, cold.performTool("miniapp_read", input: query, owner: bot.conversationId, policy: .init(), bots: bots))
+        XCTAssertNil(cold.grantDecision(appId: id, permission: "sharedStore"))
+        let runtime = IOSMiniAppBridgeRuntime(appId: id, repository: cold, grantHandler: { _ in true })
+        let bridge = MiniAppBridge(runtime: runtime)
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.userContentController.add(bridge, name: "amberNative")
+        config.userContentController.addUserScript(WKUserScript(source: try bootstrapSource(), injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        bridge.attach(webView: page)
+        bridge.setTrustedMainDocument(true)
+        defer { bridge.close() }
+        let loaded = expectation(description: "重新打开原应用")
+        let probe = NavigationProbe { loaded.fulfill() }
+        page.navigationDelegate = probe
+        page.loadHTMLString(original.htmlContent, baseURL: nil)
+        await fulfillment(of: [loaded], timeout: 5)
+        let shown = try await page.callAsyncJavaScript("""
+        await window.ready; const initial=rows.textContent; one.click(); const selected=rows.textContent;
+        all.click(); refresh.click(); await window.ready;
+        const total=data.reduce((n,x)=>n+x.value.amountFen,0);
+        return [initial,selected,detail.textContent,rows.textContent,String(total)]
+        """, arguments: [:], in: nil, contentWorld: .page) as? [String]
+        XCTAssertEqual(shown, ["晚餐:1945,地铁:800","晚餐:1945","1945","晚餐:1945,地铁:800","2745"])
+        print("ledger evidence cold=\(mainRead) v\(original.version) \(original.htmlHash) page=\(shown ?? [])")
+        _ = try await page.callAsyncJavaScript("return await Amber.sharedStore.mutate({op:'append',key:'probe',value:1})",
+                                              arguments: [:], in: nil, contentWorld: .page)
+        let probeRead = #"{"appId":"\#(id)","store":"sharedStore","view":"data","key":"probe"}"#
+        let value = cold.performTool("miniapp_read", input: probeRead, owner: bot.conversationId, policy: .init(), bots: bots)
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(value)?["value"] as? Int, 1)
+    }
+
     func testSystemSDKExecutesBootstrapAndSendsNormalizedBridgeRequests() throws {
         let context = try makeContext()
         context.evaluateScript("""

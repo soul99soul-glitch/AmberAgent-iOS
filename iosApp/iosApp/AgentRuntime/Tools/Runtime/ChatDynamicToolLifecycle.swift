@@ -726,6 +726,10 @@ final class ChatDynamicToolLifecycle {
             }
         }
 
+        if runtime.needsMiniAppApproval(toolName) {
+            return .waitingForApproval(.mcp(IOSMiniAppTools.approval(pending.toolCall)))
+        }
+
         let mutatingSkill = IOSSkillToolCatalog.mutatingToolNames.contains(pending.toolCall.toolName)
         if mutatingSkill,
            !runtime.effectiveGlobalAutoApproveEnabled,

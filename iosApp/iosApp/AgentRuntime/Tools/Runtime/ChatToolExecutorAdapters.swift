@@ -305,7 +305,9 @@ extension ChatToolRuntime {
                     providerSetting: providerSetting,
                     params: params,
                     runId: runId,
-                    conversationId: conversationId
+                    conversationId: conversationId,
+                    baseMessages: messages,
+                    toolExposureBridge: toolExposureBridge
                 )
                 return .filled(result)
             }
@@ -420,6 +422,7 @@ extension ChatToolRuntime {
 
         for name in AgentSoulToolCatalog.toolNames
             .union(BotCollaborationToolCatalog.toolNames)
+            .union(IOSMiniAppTools.names)
             .union([IOSMessageReactionToolCatalog.toolName])
             .union(IOSCurrentTimeToolCatalog.supportedToolNames)
             .union(PersonalTodoToolCatalog.toolNames)
@@ -435,10 +438,12 @@ extension ChatToolRuntime {
                 } else {
                     isOrchestratedChild = false
                 }
+                let needsApproval = self.needsMiniAppApproval(toolName)
                 var grant: CrossDeviceEgressAuthorization?
-                if CrossDeviceToolNames.isEgressTool(toolName, arguments: arguments) {
+                if needsApproval || CrossDeviceToolNames.isEgressTool(toolName, arguments: arguments) {
                     guard let owner = conversationId?.toHexDashString(),
-                          let request = self.egressApprovalRequest(for: call, conversationId: owner) else {
+                          let request = needsApproval ? IOSMiniAppTools.approval(call)
+                            : self.egressApprovalRequest(for: call, conversationId: owner) else {
                         if toolName == CrossDeviceToolNames.sendToDevice {
                             return .filled(IOSRelayToolService.unresolvedSendTargetErrorJSON(arguments: arguments))
                         }
@@ -457,7 +462,7 @@ extension ChatToolRuntime {
                         guard await ledger.recordToolCallFinished(runId: runId, toolCallId: call.toolCallId, outcome: "paused_for_approval"),
                               (try? await coordinator.runStore.transition(runId: runId, expected: .running, to: .awaitingPermission,
                                 inputSnapshotRef: "tool_call:\(call.toolCallId)")) == true else {
-                            return .durabilityFailure("无法保存跨设备发送的待确认状态。")
+                            return .durabilityFailure("无法保存待确认状态。")
                         }
                         let parentOwner: String?
                         if isOrchestratedChild, let svc = self.orchestrationToolService {
@@ -474,9 +479,9 @@ extension ChatToolRuntime {
                         guard (try? await coordinator.runStore.transition(runId: runId, expected: .awaitingPermission, to: .running)) == true,
                               await ledger.recordToolCallStarted(runId: runId, toolCallId: call.toolCallId, toolName: toolName,
                                 argsDigest: chatInputDigest(for: arguments), effectClass: .sideEffect) else {
-                            return .durabilityFailure("无法恢复这次跨设备发送。")
+                            return .durabilityFailure("无法恢复这次操作。")
                         }
-                        guard allow, !Task.isCancelled else { return .denied("此次跨设备发送未获准。") }
+                        guard allow, !Task.isCancelled else { return .denied("此次操作未获准。") }
                         grant = request.egressAuthorization
                     }
                 } else if CrossDeviceToolNames.requiresSingleApproval(toolName, arguments: arguments),
@@ -491,7 +496,7 @@ extension ChatToolRuntime {
                 let executionCall = grant == nil ? self.toolCall(name: toolName, input: arguments) : call
                 let result = await self.dispatchAdvancedToolCall(executionCall, providerSetting: providerSetting, params: params,
                     runId: runId, conversationId: conversationId, baseMessages: messages, egressAuthorization: grant,
-                    isOrchestratedChild: isOrchestratedChild)
+                    isOrchestratedChild: isOrchestratedChild, miniAppApproved: needsApproval)
                 if let image = CrossDeviceToolNames.imageOutputURL(toolName, output: result) {
                     return .filledParts([UIMessagePart.Text(text: result, metadata: nil), UIMessagePart.Image(url: image, metadata: nil)])
                 }
@@ -845,6 +850,7 @@ extension ChatToolRuntime {
         .union(IOSAppleAgentToolCatalog.toolNames)
         .union(AgentSoulToolCatalog.toolNames)
         .union(BotCollaborationToolCatalog.toolNames)
+        .union(IOSMiniAppTools.names)
         .union([IOSMessageReactionToolCatalog.toolName])
         .union(IOSCurrentTimeToolCatalog.supportedToolNames)
         .union([CurrentLocationTool.name])

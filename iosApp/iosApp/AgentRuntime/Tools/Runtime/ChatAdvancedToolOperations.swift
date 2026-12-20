@@ -324,7 +324,8 @@ extension ChatToolRuntime {
         execStoreScope: IOSJsStoreScope? = nil,
         phoneControlOverride: IOSPhoneControlController? = nil,
         egressAuthorization: CrossDeviceEgressAuthorization? = nil,
-        isOrchestratedChild: Bool? = nil
+        isOrchestratedChild: Bool? = nil,
+        miniAppApproved: Bool = false
     ) async -> String {
         guard isAdvancedToolEnabled(toolCall.toolName) else {
             return IOSWorkspaceStore.json([
@@ -337,6 +338,9 @@ extension ChatToolRuntime {
             ])
         }
         switch toolCall.toolName {
+        case let name where IOSMiniAppTools.names.contains(name):
+            return await executeMiniApp(toolCall, conversationId: conversationId, messages: baseMessages,
+                                        approved: miniAppApproved)
         case "phone_add_app":
             return await IOSPhoneControlToolExecutor(
                 runID: runId,
@@ -418,7 +422,7 @@ extension ChatToolRuntime {
             } else {
                 allowedMcpNames = Set(roleDefaultToolNames).intersection(expandedMcpNames)
             }
-            let mcpDeclarations = expandedMcpDeclarations.filter { allowedMcpNames.contains($0.name) }
+            var mcpDeclarations = expandedMcpDeclarations.filter { allowedMcpNames.contains($0.name) }
             var effectiveToolAllowlistOverride = roleOverride?.toolAllowlist.map { Array($0) }
             if isCustomRole, !requestedMcpNames.isEmpty {
                 effectiveToolAllowlistOverride = Array(
@@ -426,6 +430,28 @@ extension ChatToolRuntime {
                 )
             } else if !isCustomRole, roleOverride?.toolAllowlist == nil, !allowedMcpNames.isEmpty {
                 effectiveToolAllowlistOverride = roleDefaultToolNames
+            }
+            let miniAppId = args?["miniapp_id"] as? String
+            if !IOSMiniAppTools.reads.isDisjoint(with: scope) {
+                let parentTools = toolExposureBridge?.fullToolDeclarations() ?? params.tools
+                let requested = Set(scope).intersection(IOSMiniAppTools.reads)
+                guard let miniAppId, let owner = conversationId?.toHexDashString(),
+                      let service = orchestrationToolService,
+                      requested.isSubset(of: parentTools.map(\.name)),
+                      roleOverride?.toolAllowlist.map({ requested.isSubset(of: $0) }) ?? true else {
+                    return #"{"ok":false,"error":"denied"}"#
+                }
+                await IOSMiniAppRepository.shared.hydrateAsyncIfNeeded()
+                do {
+                    guard try await service.miniAppParent(owner) == nil, miniAppPolicy.miniAppEnabled,
+                          IOSMiniAppRepository.shared.access(miniAppId, botId: try SpecialistBotStore.shared.miniAppBotId(owner)) != nil
+                    else { throw MiniAppFailure.denied }
+                    try IOSMiniAppRepository.shared.checkReady(miniAppId)
+                } catch { return IOSWorkspaceStore.json(["ok": false, "error": MiniAppFailure.code(error)]) }
+                mcpDeclarations += parentTools.filter { requested.contains($0.name) }
+                let base = effectiveToolAllowlistOverride ?? (isCustomRole
+                    ? Array(IOSSubAgentToolPolicy.readOnlyParentToolNames) : roleDefaultToolNames)
+                effectiveToolAllowlistOverride = base + requested.sorted()
             }
             let skillContext: String?
             if let defaultSkillNames = roleOverride?.defaultSkillNames, !defaultSkillNames.isEmpty {
@@ -578,6 +604,7 @@ extension ChatToolRuntime {
                 parentToolExecutors: subAgentParentToolExecutors(
                     runId: runId,
                     conversationId: conversationId?.description() ?? "",
+                    miniAppId: miniAppId,
                     additionalToolNames: Set(mcpDeclarations.map(\.name))
                 ),
                 toolCallId: toolCall.toolCallId,
@@ -595,6 +622,7 @@ extension ChatToolRuntime {
                         arguments: approvedTool.arguments,
                         runId: runId,
                         conversationId: conversationId?.description() ?? "",
+                        miniAppId: miniAppId,
                         isApprovedByParent: true
                     )
                 }
@@ -779,6 +807,7 @@ extension ChatToolRuntime {
     private func subAgentParentToolExecutors(
         runId: String,
         conversationId: String,
+        miniAppId: String? = nil,
         additionalToolNames: Set<String> = []
     ) -> [String: any IOSToolExecutor] {
         // Browser-capable roles opt into this second set. The LocalToolExecutor
@@ -797,7 +826,8 @@ extension ChatToolRuntime {
                     name: toolName,
                     arguments: arguments,
                     runId: runId,
-                    conversationId: conversationId
+                    conversationId: conversationId,
+                    miniAppId: miniAppId
                 )
             } as any IOSToolExecutor)
         })
@@ -808,8 +838,15 @@ extension ChatToolRuntime {
         arguments: String,
         runId: String,
         conversationId: String,
+        miniAppId: String? = nil,
         isApprovedByParent: Bool = false
     ) async -> IOSAgentToolOutcome {
+        if let miniAppId, IOSMiniAppTools.reads.contains(name) {
+            let repo = IOSMiniAppRepository.shared
+            await repo.hydrateAsyncIfNeeded()
+            return .filled(repo.performTool(name, input: arguments, owner: conversationId, policy: miniAppPolicy,
+                                            delegatedId: miniAppId))
+        }
         guard IOSSubAgentToolPolicy.readOnlyParentToolNames.contains(name)
             || IOSSubAgentToolPolicy.browserAutomationToolNames.contains(name)
             || ToolKt.isExpandedMcpToolName(name: name) else {

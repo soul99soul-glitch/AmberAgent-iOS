@@ -307,7 +307,7 @@ final class IOSMiniAppChatMessageFactoryTests: XCTestCase {
                 UIMessage.companion.user(prompt: "请创建一个小应用"),
                 UIMessage.companion.assistant(prompt: payload),
             ],
-            conversationId: nil
+            conversationId: KotlinUuid.companion.random()
         ))
 
         XCTAssertEqual(repository.apps.count, 1)
@@ -350,7 +350,7 @@ final class IOSMiniAppChatMessageFactoryTests: XCTestCase {
                 UIMessage.companion.user(prompt: "请创建一个小应用"),
                 UIMessage.companion.assistant(prompt: payload),
             ],
-            conversationId: nil
+            conversationId: KotlinUuid.companion.random()
         ))
 
         XCTAssertTrue(workspace.artifacts.isEmpty)
@@ -383,7 +383,7 @@ final class IOSMiniAppChatMessageFactoryTests: XCTestCase {
                 UIMessage.companion.user(prompt: "请创建一个番茄钟小应用"),
                 UIMessage.companion.assistant(prompt: "我暂时无法生成。"),
             ],
-            conversationId: nil
+            conversationId: KotlinUuid.companion.random()
         ))
 
         XCTAssertEqual(application.outcome, .failed)

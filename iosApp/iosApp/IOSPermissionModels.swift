@@ -241,6 +241,9 @@ enum IOSToolApprovalPolicyResolver {
     }
 
     static func tier(forToolName toolName: String) -> IOSToolRiskTier {
+        if IOSMiniAppTools.reads.contains(toolName) { return .l0ReadOnly }
+        if toolName == "miniapp_data_write" { return .l1RoutineLocalWrite }
+        if IOSMiniAppTools.writes.contains(toolName) { return .l2HighRiskExternal }
         if let explicit = IOSCapabilityRegistry.explicitRiskTier(forToolName: toolName) {
             return explicit
         }
