@@ -81,6 +81,12 @@ enum DesktopToolRegistry {
         exaAnswerDeclaration,
         exaFindSimilarDeclaration,
         declaration("terminal_exec", "在当前会话工作区执行一条macOS shell命令；每次需要批准，返回真实退出码和输出。", properties: ["command": "string"], required: ["command"], approval: true),
+        DesktopToolDeclaration(
+            name: "exec",
+            description: "在隔离 JavaScript 环境执行同步函数体（用 return 返回 JSON）。host_tools 声明可用的 tools.<name>(args)，沿用宿主的范围和审批。",
+            parametersJSON: #"{"type":"object","properties":{"code":{"type":"string"},"host_tools":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}},"required":["code"],"additionalProperties":false}"#,
+            needsApproval: false
+        ),
         declaration("plugin_list", "列出已安装的插件、版本和启用状态；只读，免审批。", properties: [:]),
         declaration("plugins_list", "列出已安装的插件、版本和启用状态（plugin_list 跨端兼容别名）；只读，免审批。", properties: [:]),
         declaration("plugin_sdk", "查看 Amber 插件开发契约、JSON Schema 关键字（含 minItems/maxItems/minLength/maxLength/minimum/maximum/default）与全局 storage/http/host 只读观测 SDK 文档；只读，免审批。", properties: [:]),
@@ -524,7 +530,7 @@ enum DesktopToolRegistry {
         switch name {
         case "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
-             "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
+             "exec", "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
              "agent_soul_get", "bot_list", "get_time_info", CurrentLocationTool.name, "todo_list",
              GenUINativeSurface.renderNativeToolName,
              GenUINativeSurface.renderLiveToolName: return .pure

@@ -20,6 +20,7 @@ final class DesktopPluginRuntimeHost {
     private nonisolated(unsafe) var workspaceWatcherSources: [String: DispatchSourceFileSystemObject] = [:]
     /// Effect of the tool currently executing in this runtime (nil outside tool execution).
     private(set) var currentToolEffect: DesktopToolEffect?
+    private(set) var currentInvocation: DesktopPluginInvocation?
     /// Workspace the bridge resolves relative paths against.
     private(set) var currentWorkspaceDirectory: URL?
 
@@ -84,6 +85,7 @@ final class DesktopPluginRuntimeHost {
         }
         lifecycleID = UUID()
         evaluatingTool = false
+        currentInvocation = nil
         currentToolEffect = nil
         context = nil
         isLoaded = false
@@ -162,7 +164,8 @@ final class DesktopPluginRuntimeHost {
         plugin: DesktopInstalledPlugin,
         tool: DesktopPluginToolManifest,
         arguments: [String: Any],
-        workspaceDirectory: URL
+        workspaceDirectory: URL,
+        invocation: DesktopPluginInvocation = .init()
     ) async throws -> String {
         if !isLoaded || context == nil {
             try start(plugin: plugin, workspaceDirectory: workspaceDirectory)
@@ -176,19 +179,20 @@ final class DesktopPluginRuntimeHost {
                 throw DesktopRuntimeError.message("插件 \(plugin.manifest.name) 运行时已重载。")
             }
             let job = PluginToolJob(context: PluginJSContext(ctx), tool: tool, arguments: arguments)
-            return try await runTool(job, owner: owner, workspaceDirectory: workspaceDirectory)
+            return try await runTool(job, owner: owner, workspaceDirectory: workspaceDirectory, invocation: invocation)
         }
         invocationTail = Task { _ = await call.result }
         return try await withTaskCancellationHandler { try await call.value } onCancel: { call.cancel() }
     }
 
-    private func runTool(_ job: PluginToolJob, owner: UUID, workspaceDirectory: URL) async throws -> String {
+    private func runTool(_ job: PluginToolJob, owner: UUID, workspaceDirectory: URL, invocation: DesktopPluginInvocation) async throws -> String {
         let previousWorkspace = currentWorkspaceDirectory
         evaluatingTool = true
         defer {
             if lifecycleID == owner {
                 currentWorkspaceDirectory = previousWorkspace
                 currentToolEffect = nil
+                currentInvocation = nil
                 evaluatingTool = false
             }
         }
@@ -199,6 +203,7 @@ final class DesktopPluginRuntimeHost {
                 guard let self, self.lifecycleID == owner else { return false }
                 self.currentWorkspaceDirectory = workspaceDirectory
                 self.currentToolEffect = job.tool.effect
+                self.currentInvocation = invocation
                 return true
             }
             if current == true {
@@ -329,6 +334,7 @@ final class DesktopPluginRuntimeHost {
 
         let bootstrap = DesktopPluginWebViewBridgeScript.backgroundContextBootstrapJS(isV3: plugin.manifest.isV3)
         ctx.evaluateScript(bootstrap)
+        ctx.evaluateScript(DesktopPluginStore.sandboxRestrictions)
     }
 
     func registerDynamicTool(_ tool: DesktopPluginDynamicTool) {
@@ -478,10 +484,7 @@ extension DesktopPluginStore {
         let data = try Data(contentsOf: manifestURL)
         let manifest = try JSONDecoder().decode(DesktopPluginManifest.self, from: data)
         try manifest.validated()
-        let scriptURL = folder.appendingPathComponent(manifest.main)
-        let script = FileManager.default.fileExists(atPath: scriptURL.path)
-            ? try String(contentsOf: scriptURL, encoding: .utf8)
-            : ""
+        let script = try Self.pluginScript(in: folder, manifest: manifest)
         let updatedPlugin = DesktopInstalledPlugin(
             manifest: manifest,
             scriptSource: script,

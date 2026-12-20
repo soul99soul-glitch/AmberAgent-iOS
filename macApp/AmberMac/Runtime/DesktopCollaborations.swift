@@ -26,7 +26,7 @@ enum DesktopSubagentToolPolicy {
     static let readOnlyToolNames: Set<String> = ["search_web", "scrape_web", "workspace_file_read", "workspace_file_list", "plugin_list"]
     static let deniedToolNames: Set<String> = ["workspace_file_write", "workspace_artifact_delete", "terminal_exec",
         "mcp_call_tool", "memory_tool", "skill_enable", "skill_disable", "generate_image",
-        "subagent_dispatch", "model_council_run", "interrupt_agent", "plugin_install",
+        "subagent_dispatch", "model_council_run", "interrupt_agent", "plugin_install", "exec",
         "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete",
         "bot_create", "bot_list", "bot_send_message", "react_to_message"]
 

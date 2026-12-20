@@ -1,7 +1,27 @@
 import Foundation
 import JavaScriptCore
 
+typealias DesktopPluginHostCall = @Sendable (String, String) async throws -> String
+
+struct DesktopPluginInvocation: Sendable {
+    var hostCall: DesktopPluginHostCall?
+    var runID: String?
+    var catalog: [DesktopObservabilityCatalogEntry]?
+    enum Mode { case installed, candidate, exec }
+    var mode: Mode = .installed
+    var isolated: Bool { mode != .installed }
+}
+
 extension DesktopPluginStore {
+    nonisolated static let sandboxRestrictions = """
+    (function() {
+        for (const fn of [function(){}, async function(){}, function*(){}, async function*(){}]) {
+            Object.defineProperty(Object.getPrototypeOf(fn), 'constructor', { value: undefined, configurable: false, writable: false });
+        }
+        for (const key of ['eval', 'Function']) Object.defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false });
+    })();
+    """
+
     // MARK: Tool Dispatch (Agent Engine & Recipe Integration)
 
     nonisolated static func parseQualifiedToolName(_ name: String) -> (pluginID: String, toolName: String)? {
@@ -33,7 +53,8 @@ extension DesktopPluginStore {
         argumentsJSON: String,
         workspaceDirectory: URL? = nil,
         runID: String? = nil,
-        catalog: [DesktopObservabilityCatalogEntry]? = nil
+        catalog: [DesktopObservabilityCatalogEntry]? = nil,
+        hostCall: DesktopPluginHostCall? = nil
     ) async throws -> String {
         guard let parsed = Self.parseQualifiedToolName(qualifiedName) else {
             throw DesktopRuntimeError.message("无效的插件工具名称：\(qualifiedName)。")
@@ -57,18 +78,8 @@ extension DesktopPluginStore {
         let args = (try? JSONSerialization.jsonObject(with: argsData) as? [String: Any]) ?? [:]
 
         if !plugin.isBuiltIn,
-           let inputSchema = try? DesktopPluginJSONSchema.decode(jsonString: tool.parametersJSON),
-           let issue = inputSchema.validateJSONData(argsData).first {
+           let issue = try DesktopPluginJSONSchema.decode(jsonString: tool.parametersJSON).validateJSONData(argsData).first {
             throw DesktopRuntimeError.message("插件工具 \(tool.name) 参数校验失败（\(issue)）。")
-        }
-
-        let previousRunID = activeObservabilityRunID
-        let previousCatalogProvider = activeCatalogProvider
-        if let runID { activeObservabilityRunID = runID }
-        if let catalog { activeCatalogProvider = { catalog } }
-        defer {
-            activeObservabilityRunID = previousRunID
-            activeCatalogProvider = previousCatalogProvider
         }
 
         // Host-native calendar: no JavaScript can reach EventKit, so the host runs these tools itself.
@@ -231,21 +242,26 @@ extension DesktopPluginStore {
             return try await feishuMeetingCloseout(arguments: args)
         }
 
+        let invocation = DesktopPluginInvocation(hostCall: hostCall, runID: runID, catalog: catalog)
         if plugin.manifest.isV3 {
             let host = ensureRuntimeHost(for: plugin)
-            return try await host.invokeTool(
+            let result = try await host.invokeTool(
                 plugin: plugin,
                 tool: tool,
                 arguments: args,
-                workspaceDirectory: workspaceDirectory ?? self.workspaceDirectory
+                workspaceDirectory: workspaceDirectory ?? self.workspaceDirectory,
+                invocation: invocation
             )
+            try tool.validateOutput(result)
+            return result
         }
 
         return try await evaluateJSTool(
             plugin: plugin,
             tool: tool,
             argumentsData: argsData,
-            workspaceDirectory: workspaceDirectory
+            workspaceDirectory: workspaceDirectory,
+            invocation: invocation
         )
     }
 
@@ -363,6 +379,55 @@ extension DesktopPluginStore {
         writePluginStorage(pluginID: "feishu_calendar", storage: storage)
     }
 
+    // JavaScriptCore calls this synchronously on its worker queue. The executor owns
+    // authorization and runs asynchronously, so the main actor never waits on JS.
+    private final class HostResult: @unchecked Sendable {
+        var value: Result<String, Error>?
+    }
+
+    nonisolated private static func nestedCall(
+        _ name: String, arguments: String, tool: DesktopPluginToolManifest, plugin: DesktopInstalledPlugin,
+        invocation: DesktopPluginInvocation, workspace: URL, deadline: DispatchTime
+    ) throws -> String {
+        guard tool.hostTools.contains(name), let call = invocation.hostCall, DispatchTime.now() < deadline,
+              var args = try JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any] else {
+            throw DesktopRuntimeError.message("主机工具未声明、参数无效或调用已超时。")
+        }
+        let grants = plugin.manifest.capabilities
+        switch name {
+        case _ where invocation.mode == .exec && name.hasPrefix("plugin__"): break
+        case "tool_search", "tools_list", "get_time_info", "plugins_list", "plugin_sdk": break
+        case "workspace_file_list" where invocation.mode != .candidate && grants.workspaceReadPrefixes.contains("/workspace"): break
+        case "workspace_file_read", "workspace_file_write":
+            guard invocation.mode != .candidate, let raw = args["path"] as? String else {
+                throw DesktopRuntimeError.message("缺少工作区路径或试运行不允许访问文件。")
+            }
+            let write = name == "workspace_file_write"
+            let path = raw.hasPrefix("/workspace/") ? String(raw.dropFirst("/workspace/".count)) : raw
+            let prefixes = (write ? grants.workspaceWritePrefixes : grants.workspaceReadPrefixes).map {
+                $0 == "/workspace" ? "*" : ($0.hasPrefix("/workspace/") ? String($0.dropFirst("/workspace/".count)) : $0)
+            }
+            _ = try resolveAuthorizedWorkspaceFileURL(rootDirectory: workspace, relativePath: path,
+                                                       allowedPrefixes: prefixes, createParents: false)
+            args["path"] = path
+        default:
+            throw DesktopRuntimeError.message("插件不允许调用该主机工具。")
+        }
+        let input = try encodeJSONObject(args)
+        let box = HostResult()
+        let done = DispatchSemaphore(value: 0)
+        let task = Task.detached(priority: .userInitiated) {
+            do { box.value = .success(try await call(name, input)) }
+            catch { box.value = .failure(error) }
+            done.signal()
+        }
+        guard done.wait(timeout: deadline) == .success, let value = box.value else {
+            task.cancel()
+            throw DesktopRuntimeError.message("主机工具执行超时。")
+        }
+        return try value.get()
+    }
+
     private final class SandboxHTTPBox: @unchecked Sendable {
         var result: Result<DesktopPluginHTTPResponse, Error>?
     }
@@ -378,7 +443,7 @@ extension DesktopPluginStore {
         let semaphore = DispatchSemaphore(value: 0)
         let capturedRequest = request
         let domains = allowedDomains.isEmpty ? [host] : allowedDomains
-        let work = Task.detached {
+        let work = Task.detached(priority: .userInitiated) {
             do {
                 let response = try await transport.sendWithHeaders(request: capturedRequest, allowedDomains: domains)
                 box.result = .success(response)
@@ -394,20 +459,7 @@ extension DesktopPluginStore {
         }
         switch box.result {
         case .success(let response):
-            guard response.data.count <= DesktopPluginStore.maxHTTPResponseBytes else {
-                throw DesktopRuntimeError.message("外部响应超过 512 KiB 上限：\(host)")
-            }
-            let bodyText = String(decoding: response.data, as: UTF8.self)
-            let parsedJSON = (try? JSONSerialization.jsonObject(with: response.data)) ?? NSNull()
-            let payload: [String: Any] = [
-                "ok": (200...299).contains(response.status),
-                "status": response.status,
-                "headers": response.headers,
-                "body": bodyText,
-                "text": bodyText,
-                "json": parsedJSON
-            ]
-            return try Self.encodeJSONObject(payload)
+            return try pluginHTTPPayload(response, host: host)
         case .failure(let error):
             throw error
         case .none:
@@ -472,15 +524,30 @@ extension DesktopPluginStore {
         return url
     }
 
+    // Reuse the same isolated JS runtime without installing a package or using plugin KV.
+    func executeJavaScript(code: String, hostTools: [String], timeoutMs: Int, workspaceDirectory: URL,
+                           runID: String, catalog: [DesktopObservabilityCatalogEntry], hostCall: @escaping DesktopPluginHostCall) async throws -> String {
+        var tool = DesktopPluginToolManifest(name: "exec", description: "", entry: "__amberExec", parametersJSON: #"{"type":"object"}"#)
+        tool.hostTools = hostTools
+        tool.timeoutMs = timeoutMs
+        let manifest = DesktopPluginManifest(id: "exec", name: "JavaScript", version: "1", description: "",
+            capabilities: .init(workspaceReadPrefixes: ["/workspace"], workspaceWritePrefixes: ["/workspace"]), tools: [tool])
+        let program = DesktopInstalledPlugin(manifest: manifest, scriptSource: "function __amberExec(input) {\n\(code)\n}",
+                                            enabled: true, isBuiltIn: false)
+        return try await evaluateJSTool(plugin: program, tool: tool, argumentsData: Data("{}".utf8), workspaceDirectory: workspaceDirectory,
+            invocation: .init(hostCall: hostCall, runID: runID, catalog: catalog, mode: .exec))
+    }
+
     func evaluateJSTool(
         plugin: DesktopInstalledPlugin,
         tool: DesktopPluginToolManifest,
         argumentsData: Data,
-        workspaceDirectory: URL?
+        workspaceDirectory: URL?,
+        invocation: DesktopPluginInvocation
     ) async throws -> String {
-        let initialStorage = readPluginStorage(pluginID: plugin.id)
+        let initialStorage = invocation.isolated ? [:] : readPluginStorage(pluginID: plugin.id)
         var settingsMap: [String: String] = [:]
-        for field in plugin.manifest.settingsSchema where field.kind != .secret {
+        for field in plugin.manifest.settingsSchema where !invocation.isolated && field.kind != .secret {
             settingsMap[field.key] = settingValue(pluginID: plugin.id, key: field.key)
         }
         settingsMap["today"] = Self.dateFormatter.string(from: referenceDateProvider())
@@ -488,16 +555,22 @@ extension DesktopPluginStore {
         let frozenSettingsMap = settingsMap
         let transport = self.httpTransport
         let targetWorkspaceDir = workspaceDirectory ?? self.workspaceDirectory
-        let hostCatalogSnapshot = self.hostCatalogJSON()
+        let hostCatalogSnapshot = self.hostCatalogJSON(invocation.catalog)
         let hostPluginsSnapshot = self.hostPluginsJSON()
         let observabilityStore = self.observability
-        let capturedRunID = self.activeObservabilityRunID
+        let capturedRunID = invocation.runID
 
-        let (jsonString, updatedStorage, storageMutated) = try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<(String, [String: String], Bool), Error>) in
+        let timeout = min(30_000, max(1_000, tool.timeoutMs))
+        let deadline = DispatchTime.now() + .milliseconds(timeout)
+        let stream = AsyncThrowingStream<(String, [String: String], Bool, [String]), Error> { continuation in
+            let watchdog = Task {
+                do { try await Task.sleep(for: .milliseconds(timeout)) } catch { return }
+                continuation.finish(throwing: DesktopRuntimeError.message("插件工具执行超时。"))
+            }
+            continuation.onTermination = { _ in watchdog.cancel() }
             DispatchQueue.global(qos: .userInitiated).async {
                 guard let context = JSContext() else {
-                    continuation.resume(throwing: DesktopRuntimeError.message("无法初始化插件 JavaScript 沙箱。"))
+                    continuation.finish(throwing: DesktopRuntimeError.message("无法初始化插件 JavaScript 沙箱。"))
                     return
                 }
                 var jsException: String?
@@ -552,6 +625,7 @@ extension DesktopPluginStore {
                     Array(currentStorage.keys).sorted()
                 }
                 let httpFetchBlock: @convention(block) (String, String) -> String = { urlString, optionsJSON in
+                    guard !invocation.isolated, !watchdog.isCancelled, DispatchTime.now() < deadline else { return "__AMBER_ERR__:候选试运行或超时后禁止访问网络。" }
                     guard let url = URL(string: urlString),
                           url.scheme?.lowercased() == "https",
                           let host = url.host?.lowercased() else {
@@ -623,6 +697,7 @@ extension DesktopPluginStore {
                     }
                 }
                 let workspaceReadBlock: @convention(block) (String) -> String = { relativePath in
+                    guard !invocation.isolated else { return "__AMBER_ERR__:候选试运行禁止读取工作区。" }
                     do {
                         let url = try DesktopPluginStore.resolveAuthorizedWorkspaceFileURL(
                             rootDirectory: targetWorkspaceDir,
@@ -643,6 +718,7 @@ extension DesktopPluginStore {
                     }
                 }
                 let workspaceWriteBlock: @convention(block) (String, String) -> String = { relativePath, content in
+                    guard !invocation.isolated, !watchdog.isCancelled, DispatchTime.now() < deadline else { return "__AMBER_ERR__:候选试运行或超时后禁止写入工作区。" }
                     guard tool.effect == .sideEffect || tool.effect == .idempotent else {
                         return "__AMBER_ERR__:只读工具（\(tool.name)，effect=\(tool.effect.rawValue)）禁止调用 amber.workspace.write 写入工作区文件；请将工具 effect 声明为 sideEffect 或 idempotent。"
                     }
@@ -672,7 +748,26 @@ extension DesktopPluginStore {
                 context.setObject(workspaceReadBlock, forKeyedSubscript: "__amberWorkspaceRead" as NSString)
                 context.setObject(workspaceWriteBlock, forKeyedSubscript: "__amberWorkspaceWrite" as NSString)
 
+                let invoke: @convention(block) (String, String) -> String = { name, args in
+                    do {
+                        guard !watchdog.isCancelled else { throw CancellationError() }
+                        return try Self.nestedCall(name, arguments: args, tool: tool, plugin: plugin,
+                            invocation: invocation, workspace: targetWorkspaceDir, deadline: deadline)
+                    } catch { return "__AMBER_ERR__:\(error.localizedDescription)" }
+                }
+                context.setObject(invoke, forKeyedSubscript: "__amberInvoke" as NSString)
+                context.setObject(tool.hostTools, forKeyedSubscript: "__amberToolNames" as NSString)
+                var logs: [String] = []
+                let log: @convention(block) (String) -> Void = { line in
+                    if logs.count < 100 { logs.append(String(line.prefix(1000))) }
+                }
+                context.setObject(log, forKeyedSubscript: "__amberLog" as NSString)
                 let bootstrap = """
+                globalThis.console = Object.freeze({
+                    log: (...args) => __amberLog(args.join(" ")),
+                    warn: (...args) => __amberLog("[WARN] " + args.join(" ")),
+                    error: (...args) => __amberLog("[ERROR] " + args.join(" "))
+                });
                 function __amberUnwrap(raw) {
                     if (typeof raw === 'string' && raw.indexOf('__AMBER_ERR__:') === 0) {
                         throw new Error(raw.slice('__AMBER_ERR__:'.length));
@@ -706,6 +801,15 @@ extension DesktopPluginStore {
                 (function() {
                     const stringify = JSON.stringify;
                     const parse = JSON.parse;
+                    const invoke = globalThis.__amberInvoke;
+                    const tools = Object.create(null);
+                    for (const name of globalThis.__amberToolNames) {
+                        tools[name] = args => {
+                            const value = __amberUnwrap(invoke(name, stringify(args ?? {})));
+                            try { return parse(value); } catch (_) { return value; }
+                        };
+                    }
+                    Object.defineProperty(globalThis, 'tools', { value: Object.freeze(tools) });
                     const kvGet = globalThis.__amberKVGet;
                     const kvSet = globalThis.__amberKVSet;
                     const kvDelete = globalThis.__amberKVDelete;
@@ -789,6 +893,8 @@ extension DesktopPluginStore {
                         enumerable: true
                     });
                 })();
+                delete globalThis.__amberInvoke;
+                delete globalThis.__amberToolNames;
                 delete globalThis.__amberKVGet;
                 delete globalThis.__amberKVSet;
                 delete globalThis.__amberKVDelete;
@@ -796,25 +902,30 @@ extension DesktopPluginStore {
                 delete globalThis.__amberHostQuery;
                 """
                 context.evaluateScript(bootstrap)
+                context.evaluateScript(Self.sandboxRestrictions)
                 context.evaluateScript(plugin.scriptSource)
                 if let jsException {
-                    continuation.resume(throwing: DesktopRuntimeError.message("插件 \(plugin.manifest.name) 脚本加载失败：\(jsException)"))
+                    continuation.finish(throwing: DesktopRuntimeError.message("插件 \(plugin.manifest.name) 脚本加载失败：\(jsException)"))
                     return
                 }
 
                 guard let fn = context.objectForKeyedSubscript(tool.entry), !fn.isUndefined else {
-                    continuation.resume(throwing: DesktopRuntimeError.message("插件 \(plugin.manifest.name) 缺少入口函数 \(tool.entry)。"))
+                    continuation.finish(throwing: DesktopRuntimeError.message("插件 \(plugin.manifest.name) 缺少入口函数 \(tool.entry)。"))
                     return
                 }
                 guard let resultValue = fn.call(withArguments: [arguments]) else {
-                    continuation.resume(throwing: DesktopRuntimeError.message("插件工具 \(tool.name) 未返回结果。"))
+                    continuation.finish(throwing: DesktopRuntimeError.message("插件工具 \(tool.name) 未返回结果。"))
                     return
                 }
                 if let jsException {
-                    continuation.resume(throwing: DesktopRuntimeError.message("插件工具 \(tool.name) 执行异常：\(jsException)"))
+                    continuation.finish(throwing: DesktopRuntimeError.message("插件工具 \(tool.name) 执行异常：\(jsException)"))
                     return
                 }
 
+                guard !resultValue.isObject || resultValue.forProperty("then")?.isObject != true else {
+                    continuation.finish(throwing: DesktopRuntimeError.message("插件脚本必须同步返回 JSON。"))
+                    return
+                }
                 let serialized: String
                 if let json = context.objectForKeyedSubscript("JSON")?
                     .objectForKeyedSubscript("stringify")?
@@ -823,13 +934,18 @@ extension DesktopPluginStore {
                    json != "undefined" {
                     serialized = json
                 } else {
-                    serialized = resultValue.toString() ?? "{}"
+                    continuation.finish(throwing: DesktopRuntimeError.message("插件返回值无法序列化为 JSON。"))
+                    return
                 }
-                continuation.resume(returning: (serialized, currentStorage, storageMutated))
+                continuation.yield((serialized, currentStorage, storageMutated, logs))
+                continuation.finish()
             }
         }
-
-        if storageMutated {
+        var iterator = stream.makeAsyncIterator()
+        guard let (jsonString, updatedStorage, storageMutated, logs) = try await iterator.next() else { throw CancellationError() }
+        try Task.checkCancellation()
+        try tool.validateOutput(jsonString)
+        if storageMutated && !invocation.isolated {
             writePluginStorage(pluginID: plugin.id, storage: updatedStorage)
             if plugin.id == "feishu_calendar" {
                 loadCalendarEventsFromStorage()
@@ -838,6 +954,10 @@ extension DesktopPluginStore {
             rebuildProjections()
         }
 
+        if invocation.mode == .exec || (tool.scriptPath != nil && !invocation.isolated) {
+            let result = try JSONSerialization.jsonObject(with: Data(jsonString.utf8), options: .fragmentsAllowed)
+            return try Self.encodeJSONObject(["ok": true, "result": result, "logs": logs])
+        }
         return jsonString
     }
 

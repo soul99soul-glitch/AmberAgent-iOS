@@ -38,6 +38,28 @@ final class DesktopVoiceReadingTests: XCTestCase {
         XCTAssertEqual(DesktopVoiceReading.split(longSentence), [longSentence])
     }
 
+    func testClosingPunctuationDoesNotMergeSeparateSentences() {
+        let sentence = "「" + String(repeating: "月", count: 350) + "。」"
+        XCTAssertEqual(DesktopVoiceReading.split(sentence + sentence), [sentence, sentence])
+    }
+
+    func testInterruptReadingMutesRealtimeAudioBeforeTypedReply() async throws {
+        let workspace = makeWorkspace()
+        let transport = StubReadingVoiceTransport()
+        transport.handlesFullDuplexAudio = true
+        let session = DesktopVoiceCallSession(permissionChecker: StubReadingPermissionChecker(),
+            audioPipeline: StubReadingAudioPipeline(), transportFactory: { transport }, sleepPreventer: StubReadingSleepPreventer())
+        await session.startCall(workspace: workspace)
+        defer { session.endCall() }
+        XCTAssertTrue(session.sendCallText("读：" + String(repeating: "光", count: 240)))
+        for _ in 0..<60 where transport.contexts.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        transport.callbacks?.onAssistantTextDelta("光")
+        XCTAssertTrue(session.sendCallText("解释一下"))
+        XCTAssertEqual(transport.interruptions, 1)
+        XCTAssertEqual(session.reading.state, .pausedForChat)
+        XCTAssertTrue(session.isActive)
+    }
+
     func testReadingCommandsAndProgressStrings() {
         for word in ["继续念", "继续读！", "接着念。", "接着读", "继续朗读"] {
             XCTAssertEqual(DesktopVoiceReading.command(word), .resume)
@@ -84,6 +106,15 @@ final class DesktopVoiceReadingTests: XCTestCase {
         try Data("SECRET_SHOULD_NOT_LOAD".utf8).write(to: secretFile)
         let unsafeSource = DesktopVoiceReading.Source(name: "secret.md", preview: "仅预览", path: secretFile.path)
         XCTAssertEqual(unsafeSource.load(allowedRoot: allowedRoot), ["仅预览"])
+
+        let alias = uuidFolder.appendingPathComponent("alias.md")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: secretFile)
+        let linked = DesktopVoiceReading.Source(name: "alias.md", preview: "仅预览", path: alias.path)
+        XCTAssertEqual(linked.load(allowedRoot: allowedRoot), ["仅预览"])
+
+        let forged = tempDir.appendingPathComponent(uuidFolder.lastPathComponent).appendingPathComponent("story.md")
+        XCTAssertEqual(DesktopVoiceReading.Source(name: "story.md", preview: "仅预览", path: forged.path)
+            .load(allowedRoot: allowedRoot), ["仅预览"])
 
         // Traversal path inside allowedRoot MUST NOT escape
         let traversalSource = DesktopVoiceReading.Source(
@@ -303,6 +334,8 @@ private final class StubReadingVoiceTransport: VoiceCallTransport {
         contexts.append(text)
         channels.append(channel)
     }
+    var interruptions = 0
+    func interruptPlayback() { interruptions += 1 }
     func cancelCurrentTurn() {}
     func stop() {}
 }

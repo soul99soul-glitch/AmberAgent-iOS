@@ -204,6 +204,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
     var icon: String = "puzzlepiece.extension"
     var main: String = "main.js"
     var devReload: Bool = false
+    var backgroundAllowed = false
     var permissions: [String] = []
     var capabilities: DesktopPluginCapabilities = .init()
     var settingsSchema: [DesktopPluginSettingField] = []
@@ -220,7 +221,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         case schema
         case manifestVersion = "manifest_version"
         case apiVersion = "api_version"
-        case id, name, version, description, icon, main
+        case id, name, version, description, icon, main, backgroundAllowed
         case devReload = "dev_reload"
         case devReloadCamel = "devReload"
         case permissions, capabilities
@@ -271,7 +272,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         } else if decodedManifestVer == 3 {
             schema = Self.schemaV3
         } else {
-            schema = Self.schemaV2
+            schema = decodedManifestVer == 2 ? Self.schemaV2 : Self.schemaV1
         }
         id = try container.decode(String.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
@@ -279,6 +280,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         description = try container.decodeIfPresent(String.self, forKey: .description) ?? ""
         icon = try container.decodeIfPresent(String.self, forKey: .icon) ?? "puzzlepiece.extension"
         main = try container.decodeIfPresent(String.self, forKey: .main) ?? "main.js"
+        backgroundAllowed = try container.decodeIfPresent(Bool.self, forKey: .backgroundAllowed) ?? false
         devReload = try container.decodeIfPresent(Bool.self, forKey: .devReload)
             ?? (try container.decodeIfPresent(Bool.self, forKey: .devReloadCamel))
             ?? false
@@ -300,6 +302,7 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         try container.encode(description, forKey: .description)
         try container.encode(icon, forKey: .icon)
         if main != "main.js" { try container.encode(main, forKey: .main) }
+        if backgroundAllowed { try container.encode(true, forKey: .backgroundAllowed) }
         if devReload { try container.encode(devReload, forKey: .devReload) }
         if !permissions.isEmpty { try container.encode(permissions, forKey: .permissions) }
         try container.encode(capabilities, forKey: .capabilities)
@@ -347,10 +350,16 @@ struct DesktopPluginManifest: Codable, Equatable, Identifiable, Sendable {
         for perm in permissions {
             try DesktopPluginPermissionCatalog.validateToken(perm)
         }
+        if schema == Self.schemaV1 && !isV3 && tools.isEmpty {
+            throw DesktopRuntimeError.message("插件 tools 不可为空。")
+        }
         var seenTools = Set<String>()
         for tool in tools {
             guard Self.isValidIdentifier(tool.name, minLength: 1), seenTools.insert(tool.name).inserted else {
                 throw DesktopRuntimeError.message("插件工具名称无效或重复：\(tool.name)。")
+            }
+            if let script = tool.scriptPath, !Self.isValidRelativeAssetPath(script) || !script.hasPrefix("scripts/") {
+                throw DesktopRuntimeError.message("插件工具 \(tool.name) 的脚本须在 scripts/ 内。")
             }
             let inputSchema: DesktopPluginJSONSchema
             do {

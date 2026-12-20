@@ -84,18 +84,16 @@ struct DesktopVoiceReading: Equatable, Sendable {
                     .last
                     .map(String.init) ?? name
                 let root = allowedRoot.resolvingSymlinksInPath()
-                let file = root
-                    .appendingPathComponent(folder, isDirectory: true)
-                    .appendingPathComponent(sanitizedName)
-                    .resolvingSymlinksInPath()
+                let file = stored.resolvingSymlinksInPath()
+                let expected = root.appendingPathComponent(folder, isDirectory: true).appendingPathComponent(sanitizedName)
                 if UUID(uuidString: folder) != nil,
                    sanitizedName == expectedName,
-                   !sanitizedName.isEmpty,
-                   sanitizedName != ".",
-                   sanitizedName != "..",
+                   file.path == expected.path,
                    file.deletingLastPathComponent().deletingLastPathComponent().path == root.path,
+                   let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                   values.isRegularFile == true, let size = values.fileSize, size <= DesktopDocumentImport.maximumFileBytes,
                    let data = try? Data(contentsOf: file, options: .mappedIfSafe),
-                   let full = Self.decodeText(data) {
+                   let full = DesktopDocumentImport.decodeText(data) {
                     text = full
                 }
             }
@@ -145,16 +143,6 @@ struct DesktopVoiceReading: Equatable, Sendable {
             return nil
         }
 
-        private static func decodeText(_ data: Data) -> String? {
-            if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
-            if let utf16 = String(data: data, encoding: .utf16) { return utf16 }
-            let gb18030 = String.Encoding(
-                rawValue: CFStringConvertEncodingToNSStringEncoding(
-                    CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
-                )
-            )
-            return String(data: data, encoding: gb18030)
-        }
     }
 
     static func split(_ markdown: String) -> [String] {
@@ -183,12 +171,15 @@ struct DesktopVoiceReading: Equatable, Sendable {
             guard !paragraph.isEmpty else { continue }
             if !chunk.isEmpty { chunk += "\n\n" }
             var sentence = ""
+            var atBoundary = false
             for char in paragraph {
-                if let last = sentence.last, "。！？!?；;…".contains(last) || (last == "." && char.isWhitespace),
-                   !"。！？!?…」』”’）".contains(char) {
+                if (atBoundary || (sentence.last == "." && char.isWhitespace)),
+                   !"。！？!?；;…」』”’）".contains(char) {
                     add(sentence)
                     sentence = ""
+                    atBoundary = false
                 }
+                if "。！？!?；;…".contains(char) { atBoundary = true }
                 sentence.append(char)
             }
             add(sentence)

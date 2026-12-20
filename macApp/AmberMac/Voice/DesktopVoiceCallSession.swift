@@ -360,7 +360,7 @@ final class DesktopVoiceCallSession {
         guard let sentID = workspace.appendVisibleVoiceCallTextMessage(text, document: document, in: convID) else {
             return false
         }
-        if phase == .speaking {
+        if phase == .speaking || (!isRealtimeFullDuplex && (phase == .thinking || phase == .acting)) {
             interruptAndListen(startASRNatively: false)
         }
         pauseReading()
@@ -405,6 +405,10 @@ final class DesktopVoiceCallSession {
 
     func stopReading() {
         guard reading.state != .idle else { return }
+        guard reading.state == .reading else {
+            reading.apply(.stop)
+            return
+        }
         if phase == .speaking {
             interruptAndListen(startASRNatively: false)
         }
@@ -544,6 +548,7 @@ final class DesktopVoiceCallSession {
             self.updatePipelineSpeakingGate()
             if self.didBeginUserUtterance || self.reading.state != .reading {
                 self.pauseReading()
+                self.handleTTSPlaybackFinishedAll()
                 return
             }
             self.readingChunkFinished()
@@ -780,7 +785,8 @@ final class DesktopVoiceCallSession {
                 self.handleAssistantTurnCompleted()
             },
             onAssistantTurnFailed: { [weak self] message in
-                self?.handleAssistantTurnFailed(message)
+                guard let self, self.callGeneration == generation else { return }
+                self.handleAssistantTurnFailed(message)
             },
             onStatusChanged: { [weak self] line, isActing in
                 self?.handleTransportStatusChanged(line: line, isActing: isActing)
@@ -1050,6 +1056,7 @@ final class DesktopVoiceCallSession {
     }
 
     func interruptAndListen(startASRNatively: Bool = true) {
+        let wasReading = reading.state == .reading
         pauseReading()
         guard phase == .speaking || phase == .thinking || phase == .acting else { return }
         thinkingCueTask?.cancel()
@@ -1058,9 +1065,13 @@ final class DesktopVoiceCallSession {
         interruptedSettleTask = nil
 
         if isRealtimeFullDuplex {
+            if phase == .speaking || !liveAgentCaption.isEmpty || levelMeter.outputLevel > 0 {
+                transport?.interruptPlayback()
+                realtimeAssistantBuffer = ""
+            }
             phase = .interrupted
             submitTurnTask?.cancel()
-            transport?.cancelCurrentTurn()
+            if !wasReading { transport?.cancelCurrentTurn() }
             activeStatusLine = nil
             liveAgentCaption = ""
             liveUserTranscript = ""
@@ -1284,6 +1295,9 @@ final class DesktopVoiceCallSession {
 
     private func handleRealtimeUserTranscriptDelta(_ delta: String, id _: String?) {
         guard isActive, !delta.isEmpty else { return }
+        if reading.state == .reading && phase == .speaking {
+            interruptAndListen(startASRNatively: false)
+        }
         pauseReading()
         clearFallbackNotice()
         interruptedSettleTask?.cancel()
@@ -1314,6 +1328,9 @@ final class DesktopVoiceCallSession {
         }
 
         guard !resolvedText.isEmpty else { return }
+        if reading.state == .reading && phase == .speaking {
+            interruptAndListen(startASRNatively: false)
+        }
         pauseReading()
         if handleReadingCommand(resolvedText) {
             return
@@ -1609,11 +1626,13 @@ final class DesktopVoiceCallSession {
         }
         audioPipeline.onBargeInDetected = { [weak self] in
             guard let self, self.isSpeakingASRActive else { return }
-            if self.reading.state == .reading { self.pauseReading() }
+            let wasReading = self.reading.state == .reading
             self.patience.detect(at: self.uptimeProvider())
             self.asrService?.setEndpointSilenceFloor(self.activeEndpointSilenceFloorSeconds)
             if self.asrService?.usesPreRollBargeIn == true {
                 self.asrService?.notifyBargeInDetected()
+            }
+            if wasReading || self.asrService?.usesPreRollBargeIn == true {
                 self.interruptAndListen(startASRNatively: false)
             }
         }

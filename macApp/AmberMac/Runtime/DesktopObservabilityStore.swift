@@ -101,8 +101,8 @@ struct DesktopObservabilityCatalogEntry: Equatable, Sendable {
         let required = (paramsObj["required"] as? [String]) ?? []
         return [
             "name": name,
-            "description": description,
-            "parameters": paramsObj,
+            "description": DesktopObservabilityStore.publicText(description),
+            "parameters": DesktopObservabilityStore.publicSchema(paramsObj),
             "required": required,
             "needsApproval": needsApproval,
             "source": source,
@@ -122,8 +122,8 @@ struct DesktopObservabilityPluginEntry: Equatable, Sendable {
     var publicDictionary: [String: Any] {
         [
             "id": id,
-            "name": name,
-            "version": version,
+            "name": DesktopObservabilityStore.publicText(name),
+            "version": DesktopObservabilityStore.publicText(version),
             "enabled": enabled,
             "tools": tools,
             "packageHash": packageHash,
@@ -192,6 +192,11 @@ final class DesktopObservabilityStore: @unchecked Sendable {
             var verificationStatus: DesktopObservabilityVerificationStatus = isMutating ? .unverified : .notApplicable
             var verificationOf: String? = nil
 
+            if let pendingIndex = executions.lastIndex(where: {
+                $0.runID == cleanRunID && $0.status == .pending && $0.callId == callId && $0.toolName == toolName
+            }) {
+                executions.remove(at: pendingIndex)
+            }
             if !cleanRunID.isEmpty,
                (status == .succeeded || status == .failed),
                let targetIndex = findVerificationTargetIndexLocked(
@@ -401,7 +406,7 @@ final class DesktopObservabilityStore: @unchecked Sendable {
         if Self.fileReadVerifiers.contains(verifierToolName),
            case .file(let path)? = primaryKey {
             return executions.lastIndex { entry in
-                entry.runID == runID
+                entry.runID == runID && entry.status == .succeeded
                     && Self.fileMutators.contains(entry.toolName)
                     && entry.targetKey == .file(path)
             }
@@ -411,7 +416,7 @@ final class DesktopObservabilityStore: @unchecked Sendable {
         if Self.fileListVerifiers.contains(verifierToolName),
            case .directory(let dir)? = primaryKey {
             return executions.lastIndex { entry in
-                guard entry.runID == runID,
+                guard entry.runID == runID && entry.status == .succeeded,
                       Self.fileMutators.contains(entry.toolName),
                       case .file(let mutatedPath)? = entry.targetKey else { return false }
                 if dir.isEmpty { return true }
@@ -424,8 +429,11 @@ final class DesktopObservabilityStore: @unchecked Sendable {
             let candidateKeys = [primaryKey, secondaryKey].compactMap { $0 }
             guard !candidateKeys.isEmpty else { return nil }
             return executions.lastIndex { entry in
-                guard entry.runID == runID,
+                guard entry.runID == runID && entry.status == .succeeded,
                       ["plugin_validate", "plugin_import", "plugin_install"].contains(entry.toolName) else { return false }
+                if case .plugin(let id) = primaryKey, case .plugin(let earlier) = entry.targetKey {
+                    return id == earlier
+                }
                 let entryKeys = [entry.targetKey, entry.secondaryTargetKey].compactMap { $0 }
                 return candidateKeys.contains { entryKeys.contains($0) }
             }
@@ -434,7 +442,7 @@ final class DesktopObservabilityStore: @unchecked Sendable {
         // 4. plugins_list / plugin_list verifies an earlier plugin_import / plugin_install in the same run.
         if verifierToolName == "plugins_list" || verifierToolName == "plugin_list" {
             return executions.lastIndex { entry in
-                entry.runID == runID && (entry.toolName == "plugin_import" || entry.toolName == "plugin_install")
+                entry.runID == runID && entry.status == .succeeded && (entry.toolName == "plugin_import" || entry.toolName == "plugin_install")
             }
         }
 
@@ -442,7 +450,7 @@ final class DesktopObservabilityStore: @unchecked Sendable {
         if verifierToolName.hasPrefix("plugin__"),
            case .plugin(let pluginID)? = primaryKey {
             return executions.lastIndex { entry in
-                guard entry.runID == runID,
+                guard entry.runID == runID && entry.status == .succeeded,
                       entry.toolName == "plugin_import" || entry.toolName == "plugin_install" else { return false }
                 return entry.targetKey == .plugin(pluginID) || entry.secondaryTargetKey == .plugin(pluginID)
             }
@@ -491,9 +499,8 @@ final class DesktopObservabilityStore: @unchecked Sendable {
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
 
         if fileMutators.contains(toolName) || fileReadVerifiers.contains(toolName) {
-            let raw = (args["path"] as? String)
-                ?? (args["destination"] as? String)
-                ?? (args["to"] as? String)
+            let destination = (args["destination_path"] as? String) ?? (args["destination"] as? String) ?? (args["to"] as? String)
+            let raw = toolName == "file_move" ? destination : args["path"] as? String
             if let normalized = normalizeRelativePath(raw) {
                 return (.file(normalized), nil)
             }
@@ -502,7 +509,8 @@ final class DesktopObservabilityStore: @unchecked Sendable {
 
         if fileListVerifiers.contains(toolName) {
             let raw = (args["path"] as? String) ?? (args["directory"] as? String) ?? ""
-            let normalized = normalizeRelativePath(raw) ?? ""
+            if ["", ".", "./", "/workspace", "/workspace/"].contains(raw) { return (.directory(""), nil) }
+            guard let normalized = normalizeRelativePath(raw) else { return (nil, nil) }
             return (.directory(normalized), nil)
         }
 
@@ -516,9 +524,8 @@ final class DesktopObservabilityStore: @unchecked Sendable {
             let rawID = (resolvedPluginID?.trimmingCharacters(in: .whitespacesAndNewlines))
                 .flatMap { $0.isEmpty ? nil : $0 }
                 ?? ((args["id"] as? String) ?? (args["plugin_id"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawDir = (args["workspace_directory"] as? String)
-                ?? (args["path"] as? String)
-                ?? (args["archive_path"] as? String)
+            let rawDir = ["workspace_directory", "path", "archive_path"].compactMap { args[$0] as? String }
+                .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             let idKey: DesktopObservabilityTargetKey? = rawID.flatMap { $0.isEmpty ? nil : .plugin($0) }
             let dirKey: DesktopObservabilityTargetKey? = normalizePluginDirPath(rawDir).map { .pluginDir($0) }
             return (idKey ?? dirKey, idKey != nil ? dirKey : nil)
@@ -539,8 +546,9 @@ final class DesktopObservabilityStore: @unchecked Sendable {
         while trimmed.hasPrefix("./") {
             trimmed = String(trimmed.dropFirst(2))
         }
-        trimmed = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return trimmed.isEmpty ? nil : trimmed
+        guard !trimmed.hasPrefix("/"), !trimmed.split(separator: "/").contains("..") else { return nil }
+        let path = trimmed.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
+        return path.isEmpty ? nil : path
     }
 
     private static func normalizePluginDirPath(_ raw: String?) -> String? {
@@ -549,6 +557,25 @@ final class DesktopObservabilityStore: @unchecked Sendable {
             path = String(path.dropLast("/plugin.json".count))
         }
         return path.isEmpty ? nil : path
+    }
+
+    static func publicText(_ text: String) -> String {
+        let clean = DesktopHistoryRedaction.redact(text)
+        return clean.replacingOccurrences(of: #"(?i)https?://[^\s]+[?#][^\s]*"#,
+                                           with: DesktopHistoryRedaction.mask, options: .regularExpression)
+    }
+
+    // Defaults are provider metadata, not required to discover a tool. A plugin can
+    // supply a literal credential as a default even for a generically named property.
+    static func publicSchema(_ schema: [String: Any]) -> [String: Any] {
+        var result = schema
+        result.removeValue(forKey: "default")
+        if let text = schema["description"] as? String { result["description"] = publicText(text) }
+        if let properties = schema["properties"] as? [String: [String: Any]] {
+            result["properties"] = properties.mapValues(publicSchema)
+        }
+        if let items = schema["items"] as? [String: Any] { result["items"] = publicSchema(items) }
+        return result
     }
 
     static func sanitizeTarget(_ raw: String) -> String {
@@ -565,14 +592,13 @@ final class DesktopObservabilityStore: @unchecked Sendable {
         text = text.components(separatedBy: .newlines).first ?? text
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return "unknown" }
-        return String(cleaned.prefix(80))
+        return String(publicText(cleaned).prefix(80))
     }
 
     static func sanitizeIdentifier(_ raw: String, fallback: String) -> String {
-        let cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .components(separatedBy: .newlines).first ?? ""
-        return cleaned.isEmpty ? fallback : String(cleaned.prefix(80))
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-.:"))
+        guard !raw.isEmpty, raw.unicodeScalars.allSatisfy(allowed.contains), DesktopHistoryRedaction.redact(raw) == raw else { return fallback }
+        return String(raw.prefix(80))
     }
 
     static func sanitizeCode(_ raw: String?) -> String? {
@@ -641,7 +667,9 @@ final class DesktopObservabilityStore: @unchecked Sendable {
 
     private static func intValue(_ raw: Any?) -> Int? {
         if let value = raw as? Int { return value }
-        if let value = raw as? Double, value.isFinite { return Int(value) }
+        if let value = raw as? Double, value.isFinite {
+            return Int(exactly: value.rounded(.towardZero)) ?? (value.sign == .minus ? Int.min : Int.max)
+        }
         if let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() { return value.intValue }
         return nil
     }
@@ -649,7 +677,9 @@ final class DesktopObservabilityStore: @unchecked Sendable {
     private static func int64Value(_ raw: Any?) -> Int64? {
         if let value = raw as? Int64 { return value }
         if let value = raw as? Int { return Int64(value) }
-        if let value = raw as? Double, value.isFinite { return Int64(value) }
+        if let value = raw as? Double, value.isFinite {
+            return Int64(exactly: value.rounded(.towardZero)) ?? (value.sign == .minus ? Int64.min : Int64.max)
+        }
         if let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() { return value.int64Value }
         return nil
     }

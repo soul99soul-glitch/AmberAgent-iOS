@@ -463,7 +463,7 @@ enum DesktopDocumentImport {
         }
     }
 
-    private static func decodeText(_ data: Data) -> String? {
+    static func decodeText(_ data: Data) -> String? {
         if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) { return String(data: data, encoding: .utf16) }
         if data.starts(with: [0xEF, 0xBB, 0xBF]) { return String(data: data.dropFirst(3), encoding: .utf8) }
         if let text = String(data: data, encoding: .utf8) { return text }

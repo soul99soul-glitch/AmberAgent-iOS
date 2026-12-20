@@ -40,7 +40,7 @@ struct DesktopPreparedPluginInstall: Equatable, Sendable {
 
 @MainActor
 extension DesktopPluginStore {
-    func resolveWorkspacePluginSource(path rawPath: String, workspaceDirectory: URL? = nil) throws -> URL {
+    private func workspaceItem(path rawPath: String, workspaceDirectory: URL?) throws -> URL {
         let rootDirectory = workspaceDirectory ?? self.workspaceDirectory
         var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("/workspace/") {
@@ -89,6 +89,17 @@ extension DesktopPluginStore {
             throw DesktopRuntimeError.message("插件路径越出了当前会话工作区：\(rawPath)")
         }
 
+        return resolvedCurrent
+    }
+
+    func resolveWorkspacePluginSource(path rawPath: String, workspaceDirectory: URL? = nil) throws -> URL {
+        let current = try workspaceItem(path: rawPath, workspaceDirectory: workspaceDirectory)
+        let standardizedRoot = (workspaceDirectory ?? self.workspaceDirectory).resolvingSymlinksInPath()
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: current.path, isDirectory: &isDir) else {
+            throw DesktopRuntimeError.message("插件目录不存在。")
+        }
         let manifestURL: URL
         let scriptURL: URL
         if isDir.boolValue {
@@ -232,6 +243,7 @@ extension DesktopPluginStore {
                 "version": plugin.manifest.version,
                 "enabled": plugin.enabled,
                 "is_built_in": plugin.isBuiltIn,
+                "package_hash": plugin.packageHash,
                 "description": plugin.manifest.description,
                 "schema": plugin.manifest.schema,
                 "permissions": DesktopPluginPermissionCatalog.canonicalPermissions(for: plugin.manifest).sorted(),
@@ -330,16 +342,83 @@ extension DesktopPluginStore {
         return nil
     }
 
-    private func candidatePackageHash(at sourceURL: URL, manifest: DesktopPluginManifest) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let manifestData = (try? encoder.encode(manifest)) ?? Data()
-        let scriptURL = sourceURL.appendingPathComponent(manifest.main)
-        let scriptSource = (try? String(contentsOf: scriptURL, encoding: .utf8)) ?? ""
-        return DesktopObservabilityStore.packageHash(manifestJSON: manifestData, scriptSource: scriptSource)
+    static func pluginScript(in directory: URL, manifest: DesktopPluginManifest) throws -> String {
+        let root = directory.resolvingSymlinksInPath()
+        func read(_ path: String) throws -> String {
+            let url = root.appendingPathComponent(path)
+            guard url.resolvingSymlinksInPath().path == url.path,
+                  try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw DesktopRuntimeError.message("插件脚本须为包内普通文件：\(path)")
+            }
+            return try String(contentsOf: url, encoding: .utf8)
+        }
+        var source = ""
+        if FileManager.default.fileExists(atPath: root.appendingPathComponent(manifest.main).path) {
+            source = try read(manifest.main)
+        } else if manifest.tools.contains(where: { $0.scriptPath == nil }) && !manifest.isV3 {
+            throw DesktopRuntimeError.message("插件缺少入口脚本 \(manifest.main)。")
+        }
+        for tool in manifest.tools {
+            guard let script = tool.scriptPath else { continue }
+            source += "\nfunction \(tool.entry)(input) {\n\(try read(script))\n}\n"
+        }
+        return source
     }
 
-    func preparePluginImport(argumentsJSON: String, workspaceDirectory: URL? = nil) throws -> (prepared: DesktopPreparedPluginInstall, candidateHash: String, enableOnImport: Bool) {
+    // Keep the bytes shown for approval private until the decision, including V3 assets.
+    final class ImportSnapshot: Sendable {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+
+        init() throws {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+
+        deinit { try? FileManager.default.removeItem(at: directory) }
+
+        func unpack(_ url: URL) throws {
+            struct Archive: Decodable {
+                struct Member: Decodable { let path: String; let dataBase64: String }
+                let schema: String
+                let files: [Member]
+            }
+            let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            guard values.isRegularFile == true, let size = values.fileSize, size <= 2 * 1024 * 1024 else {
+                throw DesktopRuntimeError.message("插件归档须为 2 MiB 以内的文件。")
+            }
+            let archive = try JSONDecoder().decode(Archive.self, from: Data(contentsOf: url))
+            guard archive.schema == "amber.plugin.archive.v1", (1...32).contains(archive.files.count) else {
+                throw DesktopRuntimeError.message("归档版本或文件数量无效。")
+            }
+            var total = 0
+            for member in archive.files {
+                let path = member.path
+                guard DesktopPluginManifest.isValidRelativeAssetPath(path),
+                      path == path.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let data = Data(base64Encoded: member.dataBase64),
+                      data.count <= 256 * 1024, total + data.count <= 1024 * 1024 else {
+                    throw DesktopRuntimeError.message("插件归档包含无效路径或超限文件。")
+                }
+                total += data.count
+                let file = directory.appendingPathComponent(path)
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: file, options: .withoutOverwriting)
+            }
+        }
+    }
+
+    struct PreparedImport: Sendable {
+        let prepared: DesktopPreparedPluginInstall
+        let candidateHash: String
+        let enableOnImport: Bool
+        let snapshot: ImportSnapshot
+    }
+
+    private func candidate(at url: URL, manifest: DesktopPluginManifest) throws -> DesktopInstalledPlugin {
+        DesktopInstalledPlugin(manifest: manifest, scriptSource: try Self.pluginScript(in: url, manifest: manifest),
+                               enabled: true, isBuiltIn: false)
+    }
+
+    func preparePluginImport(argumentsJSON: String, workspaceDirectory: URL? = nil) throws -> PreparedImport {
         guard let data = argumentsJSON.data(using: .utf8),
               let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw DesktopRuntimeError.message("plugin_import 参数须为合法 JSON 对象。")
@@ -349,16 +428,19 @@ extension DesktopPluginStore {
         if workspacePath != nil && archivePath != nil {
             throw DesktopRuntimeError.message("plugin_import 不能同时提供 workspace_directory 与 archive_path，请只提供其中一项。")
         }
-        if archivePath != nil {
-            throw DesktopRuntimeError.message("macOS 端暂不支持归档文件导入，请传入会话工作区插件目录 workspace_directory。")
+        let snapshot = try ImportSnapshot()
+        if let archivePath {
+            try snapshot.unpack(workspaceItem(path: archivePath, workspaceDirectory: workspaceDirectory))
+        } else if let workspacePath {
+            let source = try resolveWorkspacePluginSource(path: workspacePath, workspaceDirectory: workspaceDirectory)
+            try Self.copyPluginPackageContents(from: source, to: snapshot.directory)
+        } else {
+            throw DesktopRuntimeError.message("plugin_import 需要 workspace_directory 或 archive_path。")
         }
-        guard let resolvedPath = workspacePath else {
-            throw DesktopRuntimeError.message("plugin_import 缺少必填参数 workspace_directory。")
-        }
-        let sourceURL = try resolveWorkspacePluginSource(path: resolvedPath, workspaceDirectory: workspaceDirectory)
+        let sourceURL = snapshot.directory
         let plan = try inspectPluginPackage(at: sourceURL)
         let manifest = plan.manifest
-        let hash = candidatePackageHash(at: sourceURL, manifest: manifest)
+        let hash = try candidate(at: sourceURL, manifest: manifest).packageHash
         if let expectedHash = Self.nonEmptyOptionalString(args, keys: "expected_candidate_hash", "expected_hash"),
            expectedHash.lowercased() != hash.lowercased() {
             throw DesktopRuntimeError.message("插件候选包哈希不匹配（期望 \(expectedHash)，实际 \(hash)）。")
@@ -401,16 +483,19 @@ extension DesktopPluginStore {
             versionComparison: versionComparison,
             approvalReason: approvalReason
         )
-        return (prepared, hash, enableOnImport)
+        return PreparedImport(prepared: prepared, candidateHash: hash, enableOnImport: enableOnImport, snapshot: snapshot)
     }
 
     func executePluginImport(argumentsJSON: String, workspaceDirectory: URL? = nil) throws -> String {
-        let (prepared, hash, enableOnImport) = try preparePluginImport(argumentsJSON: argumentsJSON, workspaceDirectory: workspaceDirectory)
-        let installedID = try importPlugin(from: prepared.sourceURL)
-        if !enableOnImport {
-            try? setPluginEnabled(installedID, enabled: false)
-        } else if let existing = plugins.first(where: { $0.id == installedID }), !existing.enabled {
-            try? setPluginEnabled(installedID, enabled: true)
+        try installPreparedImport(preparePluginImport(argumentsJSON: argumentsJSON, workspaceDirectory: workspaceDirectory))
+    }
+
+    func installPreparedImport(_ item: PreparedImport) throws -> String {
+        let prepared = item.prepared
+        let hash = item.candidateHash
+        let enableOnImport = item.enableOnImport
+        let installedID = try withExtendedLifetime(item.snapshot) {
+            try importPlugin(from: prepared.sourceURL, enabled: enableOnImport)
         }
         let installed = plugins.first(where: { $0.id == installedID })
         let enabled = installed?.enabled ?? enableOnImport
@@ -445,7 +530,7 @@ extension DesktopPluginStore {
         let sourceURL = try resolveWorkspacePluginSource(path: rawPath, workspaceDirectory: workspaceDirectory)
         let plan = try inspectPluginPackage(at: sourceURL)
         let manifest = plan.manifest
-        let hash = candidatePackageHash(at: sourceURL, manifest: manifest)
+        let hash = try candidate(at: sourceURL, manifest: manifest).packageHash
         return try Self.encodeJSONObject([
             "ok": true,
             "id": manifest.id,
@@ -457,7 +542,9 @@ extension DesktopPluginStore {
         ])
     }
 
-    func executePluginTest(argumentsJSON: String, workspaceDirectory: URL? = nil) async throws -> String {
+    func executePluginTest(argumentsJSON: String, workspaceDirectory: URL? = nil,
+                           runID: String? = nil, catalog: [DesktopObservabilityCatalogEntry]? = nil,
+                           hostCall: DesktopPluginHostCall? = nil) async throws -> String {
         guard let data = argumentsJSON.data(using: .utf8),
               let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw DesktopRuntimeError.message("plugin_test 参数须为合法 JSON 对象。")
@@ -473,31 +560,21 @@ extension DesktopPluginStore {
         guard let tool = manifest.tools.first(where: { $0.name == toolName }) else {
             throw DesktopRuntimeError.message("候选插件 \(manifest.id) 不包含工具 \(toolName)。")
         }
-        let scriptURL = sourceURL.appendingPathComponent(manifest.main)
-        let scriptSource = FileManager.default.fileExists(atPath: scriptURL.path)
-            ? try String(contentsOf: scriptURL, encoding: .utf8)
-            : ""
-        let hash = candidatePackageHash(at: sourceURL, manifest: manifest)
+        let ephemeralPlugin = try candidate(at: sourceURL, manifest: manifest)
+        let hash = ephemeralPlugin.packageHash
         let inputsObj = (args["inputs"] as? [String: Any]) ?? (args["arguments"] as? [String: Any]) ?? [:]
         let inputsData = try JSONSerialization.data(withJSONObject: inputsObj, options: [.sortedKeys])
-        if let inputSchema = try? DesktopPluginJSONSchema.decode(jsonString: tool.parametersJSON),
-           let issue = inputSchema.validateJSONData(inputsData).first {
+        if let issue = try DesktopPluginJSONSchema.decode(jsonString: tool.parametersJSON).validateJSONData(inputsData).first {
             throw DesktopRuntimeError.message("试运行输入不符合 input_schema（\(issue)）。")
         }
-        let ephemeralPlugin = DesktopInstalledPlugin(
-            manifest: manifest,
-            scriptSource: scriptSource,
-            enabled: true,
-            isBuiltIn: false,
-            lastSyncStatus: nil
-        )
         let rawOutput = try await evaluateJSTool(
             plugin: ephemeralPlugin,
             tool: tool,
             argumentsData: inputsData,
-            workspaceDirectory: workspaceDirectory
+            workspaceDirectory: workspaceDirectory,
+            invocation: .init(hostCall: hostCall, runID: runID, catalog: catalog, mode: .candidate)
         )
-        let parsedResult = (try? JSONSerialization.jsonObject(with: Data(rawOutput.utf8))) ?? rawOutput
+        let parsedResult = try JSONSerialization.jsonObject(with: Data(rawOutput.utf8), options: .fragmentsAllowed)
         var payload: [String: Any] = [
             "ok": true,
             "id": manifest.id,
@@ -582,14 +659,15 @@ extension DesktopPluginStore {
             "schemas": [DesktopPluginManifest.schemaV1, DesktopPluginManifest.schemaV2, DesktopPluginManifest.schemaV3],
             "workflow": [
                 "先用 tool_search / plugins_list / plugin_list 检查已有能力。",
-                "在当前会话工作区创建 <id>/plugin.json 与 <id>/main.js，调用 plugin_validate 校验并调用 plugin_test 试运行。",
-                "调用 plugin_import(workspace_directory) 一步导入并默认启用（审批通过或全自动模式下生效），或使用 plugin_install / plugin_enable / plugin_disable / plugin_delete 管理。"
+                "在工作区创建 plugin.json，声明 tools[].script 为 scripts/*.js（接收 input 并 return JSON 的同步函数体），或用 main.js 和 entry。先 plugin_validate，再用 plugin_test 离线试跑。",
+                "调用 plugin_import(workspace_directory 或 archive_path，amber.plugin.archive.v1) 一步导入并默认启用（审批通过或全自动模式下生效），或使用 plugin_install / plugin_enable / plugin_disable / plugin_delete 管理。"
             ],
             "json_schema_keywords": [
                 "type", "properties", "required", "items", "additionalProperties", "enum", "description",
                 "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "default"
             ],
             "javascript_globals": [
+                "tools": "在 tools[].host_tools 中声明，再调用 tools.<name>(args)。支持 tool_search、tools_list、get_time_info、plugins_list、plugin_sdk 和权限范围内的 workspace_file_list/read/write。候选试运行不访问工作区或网络。",
                 "storage": "插件专属持久化 KV（上限 1 MiB，无需工作区权限）：storage.get(key) / storage.set(key, value) / storage.delete(key) / storage.keys()。",
                 "http": "受控 HTTPS 请求（仅允许 capabilities.networkDomains 白名单含重定向校验，响应上限 512 KiB）：http.fetch(url, { method, headers, body, timeoutMs }) -> { ok, status, headers, text, json }。",
                 "host": [

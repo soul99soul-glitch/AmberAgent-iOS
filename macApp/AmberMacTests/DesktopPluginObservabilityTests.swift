@@ -44,6 +44,236 @@ final class DesktopPluginObservabilityTests: XCTestCase {
         return store
     }
 
+    private func writePackage(_ manifest: String, main: String) throws -> URL {
+        let folder = workspaceDirectory.appendingPathComponent("candidate")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(manifest.utf8).write(to: folder.appendingPathComponent("plugin.json"))
+        try Data(main.utf8).write(to: folder.appendingPathComponent("main.js"))
+        return folder
+    }
+
+    func testCandidateDoesNotReadOrChangeInstalledStateOrWorkspace() async throws {
+        let store = makeStore()
+        _ = try writePackage(#"{"id":"demo","name":"Demo","capabilities":{"workspaceWritePrefixes":["notes"]},"tools":[{"name":"check","effect":"sideEffect"}]}"#, main: """
+        function check() {
+            let before = storage.get("private");
+            storage.set("private", "changed");
+            let wrote = false;
+            try { wrote = amber.workspace.write("notes/change.txt", "test"); } catch (_) {}
+            return {before, wrote, after:storage.get("private"), dynamic:typeof eval};
+        }
+        """)
+        _ = try store.executePluginImport(argumentsJSON: #"{"workspace_directory":"candidate"}"#)
+        store.writePluginStorage(pluginID: "demo", storage: ["private":"existing"])
+        let result = try await store.executePluginTest(argumentsJSON: #"{"workspace_directory":"candidate","tool":"check"}"#)
+        let data = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
+        let value = try XCTUnwrap(data["result"] as? [String: Any])
+        XCTAssertTrue(value["before"] is NSNull)
+        XCTAssertEqual(value["after"] as? String, "changed")
+        XCTAssertEqual(value["wrote"] as? Bool, false)
+        XCTAssertEqual(value["dynamic"] as? String, "undefined")
+        XCTAssertEqual(store.readPluginStorage(pluginID: "demo")["private"], "existing")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workspaceDirectory.appendingPathComponent("notes/change.txt").path))
+    }
+
+    func testOutputSchemaAppliesToInstalledAndCandidateResults() async throws {
+        let store = makeStore()
+        _ = try writePackage(#"{"id":"demo","name":"Demo","tools":[{"name":"check","output_schema":{"type":"integer","minimum":2}}]}"#,
+                             main: "function check(){return 1}")
+        _ = try store.executePluginImport(argumentsJSON: #"{"workspace_directory":"candidate"}"#)
+        for trial in [false, true] {
+            do {
+                if trial {
+                    _ = try await store.executePluginTest(argumentsJSON: #"{"workspace_directory":"candidate","tool":"check"}"#)
+                } else {
+                    _ = try await store.executeTool(qualifiedName: "plugin__demo__check", argumentsJSON: "{}")
+                }
+                XCTFail("missing output_schema validation")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("minimum"))
+            }
+        }
+    }
+
+    func testDisabledImportNeverLoadsV3AndKVRespectsPermissions() async throws {
+        let store = makeStore()
+        _ = try writePackage(#"{"schema":"amber.plugin.v3","id":"demo","name":"Demo","permissions":["agent.tools"],"tools":[{"name":"check"}]}"#,
+                             main: "function onload(){ } function check(){storage.set('x', 1)}")
+        _ = try store.executePluginImport(argumentsJSON: #"{"workspace_directory":"candidate","enable":false}"#)
+        XCTAssertEqual(store.runtimeHosts["demo"]?.onloadCount ?? 0, 0)
+        try store.setPluginEnabled("demo", enabled: true)
+        do {
+            _ = try await store.executeTool(qualifiedName: "plugin__demo__check", argumentsJSON: "{}")
+            XCTFail("storage permission required")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("storage"))
+        }
+        XCTAssertTrue(store.readPluginStorage(pluginID: "demo").isEmpty)
+    }
+
+    func testDeniedWriteAndFailedImportAreNeverVerified() {
+        let store = DesktopObservabilityStore()
+        for (name, status, verifier) in [("workspace_file_write", DesktopObservabilityCallStatus.denied, "workspace_file_read"),
+                                         ("plugin_import", .failed, "plugins_list")] {
+            store.recordToolExecution(runID: "r", callId: name, toolName: name, effect: .sideEffect,
+                                      status: status, durationMs: 1, argumentsJSON: #"{"path":"notes/test"}"#)
+            let read = store.recordToolExecution(runID: "r", callId: verifier, toolName: verifier, effect: .pure,
+                                                 status: .succeeded, durationMs: 1, argumentsJSON: #"{"path":"notes/test"}"#)
+            XCTAssertNil(read.verificationOf)
+        }
+    }
+
+    func testQueuedV3InvocationsSeeOnlyTheirOwnRun() async throws {
+        let store = makeStore()
+        _ = try writePackage(#"{"schema":"amber.plugin.v3","id":"demo","name":"Demo","permissions":["agent.tools"],"tools":[{"name":"check"}]}"#,
+                             main: "function check(){return host.executionHistory().map(x=>x.callId)}")
+        _ = try store.executePluginImport(argumentsJSON: #"{"workspace_directory":"candidate"}"#)
+        let runs = ["alpha", "beta", "gamma"]
+        let tasks = runs.map { id in
+            observability.recordToolExecution(runID: id, callId: id, toolName: "plugin_sdk", effect: .pure, status: .succeeded, durationMs: 1)
+            return Task { @MainActor in
+                try await store.executeTool(qualifiedName: "plugin__demo__check", argumentsJSON: "{}", runID: id)
+            }
+        }
+        for (task, id) in zip(tasks, runs) {
+            let json = try await task.value
+            XCTAssertEqual(json, "[\"\(id)\"]")
+        }
+        let unscoped = try await store.executeTool(qualifiedName: "plugin__demo__check", argumentsJSON: "{}")
+        XCTAssertEqual(unscoped, "[]")
+    }
+
+    func testV1ArchiveScriptsAndSnapshotSurviveWorkspaceChanges() async throws {
+        let store = makeStore()
+        let manifest = #"{"id":"demo","name":"Demo","tools":[{"name":"sum","script":"scripts/sum.js","input_schema":{"type":"object","properties":{"x":{"type":"integer"}}},"output_schema":{"type":"integer"}}]}"#
+        let files = ["plugin.json": manifest, "scripts/sum.js": "return input.x + 1;"]
+        let archive = workspaceDirectory.appendingPathComponent("demo.amberplugin")
+        let members = files.map { ["path": $0.key, "dataBase64": Data($0.value.utf8).base64EncodedString()] }
+        let data = try JSONSerialization.data(withJSONObject: ["schema":"amber.plugin.archive.v1", "files":members])
+        try data.write(to: archive)
+        let item = try store.preparePluginImport(argumentsJSON: #"{"workspace_directory":"","archive_path":"demo.amberplugin"}"#)
+        XCTAssertEqual(item.prepared.manifest.schema, "amber.plugin.v1")
+        try Data("changed".utf8).write(to: archive)
+        _ = try store.installPreparedImport(item)
+        XCTAssertEqual(store.plugins.first { $0.id == "demo" }?.packageHash, item.candidateHash)
+        let value = try await store.executeTool(qualifiedName: "plugin__demo__sum", argumentsJSON: #"{"x":41}"#)
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any])
+        XCTAssertEqual(result["result"] as? Int, 42)
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        XCTAssertNotNil(result["logs"] as? [String])
+        let unsafe = members + [["path":"../out.js", "dataBase64":"YQ=="]]
+        try JSONSerialization.data(withJSONObject: ["schema":"amber.plugin.archive.v1", "files":unsafe]).write(to: archive)
+        XCTAssertThrowsError(try store.preparePluginImport(argumentsJSON: #"{"archive_path":"demo.amberplugin"}"#))
+    }
+
+    func testHTTPPolicyHonorsHTTPSAndOnlyApprovedRedirectDomains() throws {
+        let store = makeStore()
+        _ = try writePackage(#"{"schema":"amber.plugin.v3","id":"demo","name":"Demo","permissions":["http:api.example.org","http:other.example.org"]}"#, main: "")
+        _ = try store.executePluginImport(argumentsJSON: #"{"workspace_directory":"candidate"}"#)
+        store.revokePluginPermissions(pluginID: "demo")
+        store.approvePluginPermissions(pluginID: "demo", permissions: ["http:api.example.org"])
+        let plugin = try XCTUnwrap(store.plugins.first { $0.id == "demo" })
+        let (_, _, domains, _) = try store.prepareHTTPSyncBridgeCall(plugin: plugin, method: "fetch",
+            args: ["https://api.example.org/start"], activeToolEffect: .networkRead)
+        let policy = PluginRedirectPolicyDelegate(allowedDomains: domains)
+        XCTAssertTrue(policy.permits(try XCTUnwrap(URL(string: "https://sub.api.example.org/path"))))
+        for url in ["https://other.example.org", "http://api.example.org", "https://notapi.example.org"] {
+            XCTAssertFalse(policy.permits(try XCTUnwrap(URL(string: url))))
+        }
+    }
+
+    func testCatalogRedactsCredentialsWithoutChangingProviderSchema() throws {
+        let schema = #"{"type":"object","properties":{"key":{"type":"string","default":"private_value","minLength":4}}}"#
+        let entry = DesktopObservabilityCatalogEntry(name: "probe", description: "https://example.org/?token=secret",
+            parametersJSON: schema, needsApproval: false, source: "plugin")
+        let json = try XCTUnwrap(DesktopObservabilityStore.encodeJSON(entry.publicDictionary))
+        XCTAssertFalse(json.contains("private_value"))
+        XCTAssertFalse(json.contains("secret"))
+        XCTAssertTrue(json.contains("minLength"))
+        XCTAssertEqual(entry.parametersJSON, schema)
+    }
+
+    func testExtremeNumericOptionsAndSchemaBoundsDoNotTrap() throws {
+        XCTAssertThrowsError(try DesktopPluginJSONSchema.decode(jsonString: #"{"type":"string","minLength":9223372036854775808}"#))
+        XCTAssertEqual(observability.executionHistoryJSON(currentRunID: "r", options: ["limit":1e90]), "[]")
+        XCTAssertEqual(observability.eventsJSON(options: ["sinceMs":1e90]), "[]")
+    }
+
+    #if !AMBER_MAC_PREVIEW
+    func testAgentApprovesSnapshotAndDiscoversPluginWithinSameRun() async throws {
+        let store = makeStore()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials, voiceSecrets: DesktopMemoryVoiceSecretStore())
+        let tasks = DesktopAgentTasks(defaults: defaults)
+        await tasks.waitUntilLoaded()
+        tasks.autoApproveHighRisk = false
+        let owner = UUID()
+        let run = try await tasks.begin(conversationID: owner, title: "Plugin review", cancel: {})
+        let files = DesktopWorkspaceFiles(directory: workspaceDirectory, locationsFile: rootDirectory.appendingPathComponent("locations.json"))
+        let text = DesktopKMPProvider()
+        let provider = DesktopAgentProvider(text: text, tasks: tasks, files: files,
+            knowledge: DesktopKnowledgeStore(directory: rootDirectory.appendingPathComponent("knowledge")),
+            mcp: DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: credentials)),
+            collaborations: DesktopCollaborations(settings: settings, provider: text, directory: rootDirectory.appendingPathComponent("collab")),
+            searchSettings: DesktopSearchSettings(defaults: defaults), plugins: store)
+        let folder = try await files.commandDirectory(conversationID: owner).appendingPathComponent("demo")
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("scripts"), withIntermediateDirectories: true)
+        let manifest = #"{"id":"demo","name":"Demo","tools":[{"name":"check","script":"scripts/check.js","host_tools":["plugin_sdk"]}]}"#
+        try Data(manifest.utf8).write(to: folder.appendingPathComponent("plugin.json"))
+        let script = folder.appendingPathComponent("scripts/check.js")
+        try Data("return tools.plugin_sdk({}).ok && typeof tools.terminal_exec === 'undefined';".utf8).write(to: script)
+        let pending = Task { @MainActor in
+            try await provider.performRecipeTool(runID: run, owner: owner, name: "plugin_import",
+                argumentsJSON: #"{"workspace_directory":"demo","archive_path":"","expected_candidate_hash":""}"#)
+        }
+        defer { pending.cancel() }
+        for _ in 0..<200 where tasks.records.first(where: { $0.id == run })?.approval == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let approval = try XCTUnwrap(tasks.records.first(where: { $0.id == run })?.approval)
+        XCTAssertEqual(approval.name, "plugin_import")
+        try Data("return false;".utf8).write(to: script)
+        let approved = await tasks.decide(runID: run, allow: true)?.value
+        XCTAssertEqual(approved, true)
+        let installed = try await pending.value
+        XCTAssertTrue(installed.contains("plugin__demo__check"), installed)
+        let result = try await provider.performRecipeTool(runID: run, owner: owner, name: "plugin__demo__check", argumentsJSON: "{}")
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
+        XCTAssertEqual(payload["result"] as? Bool, true, result)
+        let history = observability.executionHistory(currentRunID: run.uuidString.lowercased())
+        XCTAssertEqual(history.map(\.toolName), ["plugin_import", "plugin_sdk", "plugin__demo__check"])
+        XCTAssertEqual(history.last?.verificationOf, approval.id)
+        let test = try await provider.performRecipeTool(runID: run, owner: owner, name: "plugin_test",
+            argumentsJSON: #"{"workspace_directory":"demo","tool":"check","expected_result":true}"#)
+        XCTAssertTrue(test.contains(#""expected_match":false"#), test)
+        let after = observability.executionHistory(currentRunID: run.uuidString.lowercased())
+        XCTAssertEqual(after.last?.status, .failed)
+        XCTAssertEqual(after.first?.verificationStatus, .verificationFailed)
+
+        let nested = try await provider.performRecipeTool(runID: run, owner: owner, name: "exec",
+            argumentsJSON: #"{"host_tools":["tool_search","plugin__demo__check"],"code":"const found = tools.tool_search({query:'plugin__demo__check'}); console.log('searched'); return [JSON.stringify(found).includes('plugin__demo__check'),tools.plugin__demo__check({}).result, typeof tools.terminal_exec === 'undefined'];"}"#)
+        let response = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(nested.utf8)) as? [String: Any])
+        XCTAssertEqual(response["result"] as? [Bool], [true, true, true], nested)
+        XCTAssertEqual(response["logs"] as? [String], ["searched"])
+
+        tasks.autoApprove = false
+        let write = Task { @MainActor in
+            try await provider.performRecipeTool(runID: run, owner: owner, name: "exec",
+                argumentsJSON: #"{"host_tools":["workspace_file_write"],"code":"return tools.workspace_file_write({path:'nested.txt',content:'test'});"}"#)
+        }
+        defer { write.cancel() }
+        for _ in 0..<200 where tasks.records.first(where: { $0.id == run })?.approval == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let request = try XCTUnwrap(tasks.records.first(where: { $0.id == run })?.approval)
+        XCTAssertEqual(request.name, "workspace_file_write")
+        let rejected = await tasks.decide(runID: run, allow: false)?.value
+        XCTAssertEqual(rejected, true)
+        let rejectedOutput = try await write.value
+        XCTAssertFalse(rejectedOutput.contains(#""ok":true"#))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.deletingLastPathComponent().appendingPathComponent("nested.txt").path))
+    }
+    #endif
+
     // MARK: - §2 JSON Schema Vocabulary Upgrade
 
     func testJSONSchemaValidatesConstraintKeywordsAndRejectsViolations() throws {

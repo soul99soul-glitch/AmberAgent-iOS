@@ -55,6 +55,8 @@ enum DesktopCorePlugin: String, Codable, CaseIterable, Identifiable, Sendable {
 
 struct DesktopPluginCapabilities: Codable, Equatable, Sendable {
     var networkDomains: [String]
+    var webMountActions: [String] = []
+    var localRuntimes: [String] = []
     var workspaceReadPrefixes: [String]
     var workspaceWritePrefixes: [String]
     /// Host-native modules this plugin is implemented by (for example `calendar` = macOS EventKit).
@@ -72,6 +74,8 @@ struct DesktopPluginCapabilities: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        webMountActions = try container.decodeIfPresent([String].self, forKey: .webMountActions) ?? []
+        localRuntimes = try container.decodeIfPresent([String].self, forKey: .localRuntimes) ?? []
         networkDomains = try container.decodeIfPresent([String].self, forKey: .networkDomains) ?? []
         workspaceReadPrefixes = try container.decodeIfPresent([String].self, forKey: .workspaceReadPrefixes) ?? []
         workspaceWritePrefixes = try container.decodeIfPresent([String].self, forKey: .workspaceWritePrefixes) ?? []
@@ -179,8 +183,20 @@ struct DesktopPluginToolManifest: Codable, Equatable, Identifiable, Sendable {
     var entry: String
     var parametersJSON: String
     var outputSchemaJSON: String? = nil
+    var scriptPath: String?
+    var hostTools: [String] = []
+    var timeoutMs: Int = 10_000
+
+    func validateOutput(_ json: String) throws {
+        guard let outputSchemaJSON else { return }
+        let schema = try DesktopPluginJSONSchema.decode(jsonString: outputSchemaJSON)
+        if let issue = schema.validateJSONData(Data(json.utf8)).first {
+            throw DesktopRuntimeError.message("插件工具 \(name) 返回值不符合 output_schema（\(issue)）。")
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
+        case hostTools = "host_tools", timeoutMs = "timeout_ms"
         case name, description, effect, entry, script, parametersJSON = "parameters_json", inputSchema = "input_schema", inputs, outputSchema = "output_schema", outputSchemaCamel = "outputSchema"
     }
 
@@ -215,10 +231,17 @@ struct DesktopPluginToolManifest: Codable, Equatable, Identifiable, Sendable {
         } else {
             effect = .pure
         }
+        hostTools = try container.decodeIfPresent([String].self, forKey: .hostTools) ?? []
+        timeoutMs = try container.decodeIfPresent(Int.self, forKey: .timeoutMs) ?? 10_000
         if let explicitEntry = try container.decodeIfPresent(String.self, forKey: .entry) {
             entry = explicitEntry
         } else if let script = try container.decodeIfPresent(String.self, forKey: .script) {
-            entry = script
+            if script.hasSuffix(".js") {
+                scriptPath = script
+                entry = "__amberScript_\(name)"
+            } else {
+                entry = script
+            }
         } else {
             entry = name
         }
@@ -256,7 +279,13 @@ struct DesktopPluginToolManifest: Codable, Equatable, Identifiable, Sendable {
         try container.encode(name, forKey: .name)
         try container.encode(description, forKey: .description)
         try container.encode(effect.rawValue, forKey: .effect)
-        try container.encode(entry, forKey: .entry)
+        if let scriptPath {
+            try container.encode(scriptPath, forKey: .script)
+        } else {
+            try container.encode(entry, forKey: .entry)
+        }
+        if !hostTools.isEmpty { try container.encode(hostTools, forKey: .hostTools) }
+        if timeoutMs != 10_000 { try container.encode(timeoutMs, forKey: .timeoutMs) }
         try container.encode(parametersJSON, forKey: .parametersJSON)
         if let outputSchemaJSON,
            let data = outputSchemaJSON.data(using: .utf8),

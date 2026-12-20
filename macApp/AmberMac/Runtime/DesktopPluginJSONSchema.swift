@@ -158,9 +158,8 @@ private extension DesktopPluginJSONSchema {
             guard case .number(let n)? = value,
                   n.isFinite,
                   n >= 0,
-                  n.rounded(.towardZero) == n,
-                  n <= Double(Int.max) else { return nil }
-            return Int(n)
+                  let count = Int(exactly: n) else { return nil }
+            return count
         }
 
         static func finiteNumber(_ value: DesktopRecipeJSONValue?) -> Double? {

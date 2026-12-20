@@ -91,7 +91,7 @@ struct DesktopComposer: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.plainText, .text, .utf8PlainText, .data]
+        panel.allowedContentTypes = ["md", "markdown", "txt"].compactMap { UTType(filenameExtension: $0) }
         panel.prompt = "选择"
         panel.message = "选择 Markdown（.md）或 TXT 文件在通话中分段朗读"
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -99,14 +99,18 @@ struct DesktopComposer: View {
     }
 
     private func loadCallReadingDocument(from url: URL) {
+        guard !isPickingCallDocument, let callID = workspace.voiceCall.activeCallID,
+              ["md", "markdown", "txt"].contains(url.pathExtension.lowercased()) else { return }
         isPickingCallDocument = true
         Task { @MainActor in
             defer { isPickingCallDocument = false }
             do {
                 let doc = try await DesktopDocumentImport.read(url)
+                guard workspace.voiceCall.activeCallID == callID else { return }
                 callPendingDocument = doc
             } catch {
-                workspace.recordError(error.localizedDescription, owner: workspace.selectedID)
+                guard workspace.voiceCall.activeCallID == callID else { return }
+                workspace.recordError(error.localizedDescription, owner: workspace.voiceCall.callOwnerID)
             }
         }
     }

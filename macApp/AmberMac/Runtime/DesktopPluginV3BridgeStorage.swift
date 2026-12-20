@@ -56,6 +56,7 @@ extension DesktopPluginStore {
         method: String,
         args: [Any]
     ) throws -> String {
+        try requirePermission(plugin: plugin, permission: "storage")
         var currentStorage = readPluginStorage(pluginID: plugin.id)
         switch method {
         case "get":

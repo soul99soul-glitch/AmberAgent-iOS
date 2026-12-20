@@ -131,6 +131,7 @@ enum DesktopPluginWebViewBridgeScript {
                         effect: def.effect || 'sideEffect',
                         entry: def.entry || def.name,
                         inputSchema: def.inputSchema || def.input_schema || { type: 'object', properties: {}, additionalProperties: false },
+                        outputSchema: def.outputSchema || def.output_schema,
                         writesWorkspace: Boolean(def.writesWorkspace),
                         sendsHTTP: Boolean(def.sendsHTTP)
                     }]);
@@ -455,7 +456,8 @@ extension DesktopPluginStore {
         case "kv":
             return try handleKVBridgeCall(plugin: plugin, method: method, args: args)
         case "host":
-            return try handleHostObservabilityBridgeCall(method: method, args: args)
+            return try handleHostObservabilityBridgeCall(method: method, args: args,
+                invocation: activeToolEffect == nil ? nil : runtimeHost?.currentInvocation)
         case "settings":
             return try handleSettingsBridgeCall(plugin: plugin, method: method, args: args)
         case "workspace":

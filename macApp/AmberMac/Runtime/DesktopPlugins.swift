@@ -178,10 +178,15 @@ extension DesktopPluginHTTPTransport {
     }
 }
 
-private final class PluginRedirectPolicyDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+final class PluginRedirectPolicyDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     let allowedDomains: [String]
     init(allowedDomains: [String]) {
         self.allowedDomains = allowedDomains.map { $0.lowercased() }
+    }
+
+    func permits(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        return allowedDomains.contains { !$0.isEmpty && (host == $0 || host.hasSuffix("." + $0)) }
     }
 
     func urlSession(
@@ -191,10 +196,8 @@ private final class PluginRedirectPolicyDelegate: NSObject, URLSessionTaskDelega
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let url = request.url,
-              url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(),
-              allowedDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) else {
+        guard let url = request.url, permits(url) else {
+            task.cancel()
             completionHandler(nil)
             return
         }
@@ -211,22 +214,24 @@ struct URLSessionPluginHTTPTransport: DesktopPluginHTTPTransport {
 
     func sendWithHeaders(request: URLRequest, allowedDomains: [String]) async throws -> DesktopPluginHTTPResponse {
         let delegate = PluginRedirectPolicyDelegate(allowedDomains: allowedDomains)
-        let (data, response) = try await URLSession.shared.data(for: request, delegate: delegate)
-        let httpResponse = response as? HTTPURLResponse
-        let status = httpResponse?.statusCode ?? 200
-        if let finalURL = httpResponse?.url,
-           let finalHost = finalURL.host?.lowercased() {
-            let normalizedAllowed = allowedDomains.map { $0.lowercased() }
-            guard finalURL.scheme?.lowercased() == "https",
-                  normalizedAllowed.contains(where: { finalHost == $0 || finalHost.hasSuffix("." + $0) }) else {
-                throw DesktopRuntimeError.message("重定向目标不在域名白名单内：\(finalHost)")
+        guard let url = request.url, delegate.permits(url) else {
+            throw DesktopRuntimeError.message("请求目标不在 HTTPS 域名白名单内。")
+        }
+        let (bytes, response) = try await URLSession.shared.bytes(for: request, delegate: delegate)
+        guard let http = response as? HTTPURLResponse, let final = http.url, delegate.permits(final) else {
+            throw DesktopRuntimeError.message("重定向目标不在 HTTPS 域名白名单内。")
+        }
+        let status = http.statusCode
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < DesktopPluginStore.maxHTTPResponseBytes else {
+                throw DesktopRuntimeError.message("外部响应超过 512 KiB 上限。")
             }
+            data.append(byte)
         }
         var headers: [String: String] = [:]
-        if let rawHeaders = httpResponse?.allHeaderFields {
-            for (k, v) in rawHeaders {
-                headers[String(describing: k).lowercased()] = String(describing: v)
-            }
+        for (key, value) in http.allHeaderFields {
+            headers[String(describing: key).lowercased()] = String(describing: value)
         }
         return DesktopPluginHTTPResponse(data: data, status: status, headers: headers)
     }
@@ -282,8 +287,6 @@ final class DesktopPluginStore {
     @ObservationIgnored var onConfirmRequest: ((String, String) async -> Bool)?
     @ObservationIgnored var onStateChanged: (() -> Void)?
     @ObservationIgnored var observability: DesktopObservabilityStore = .shared
-    @ObservationIgnored var activeObservabilityRunID: String?
-    @ObservationIgnored var activeCatalogProvider: (() -> [DesktopObservabilityCatalogEntry])?
 
     nonisolated static let injectedSandboxAPIs: Set<String> = [
         "amber.settings.get",
@@ -402,10 +405,7 @@ final class DesktopPluginStore {
                 guard manifest.id == name else {
                     throw DesktopRuntimeError.message("插件目录名 \(name) 与 plugin.json id \(manifest.id) 不一致。")
                 }
-                let scriptURL = folder.appendingPathComponent(manifest.main)
-                let script = FileManager.default.fileExists(atPath: scriptURL.path)
-                    ? try String(contentsOf: scriptURL, encoding: .utf8)
-                    : ""
+                let script = try Self.pluginScript(in: folder, manifest: manifest)
                 loaded.append(DesktopInstalledPlugin(
                     manifest: manifest,
                     scriptSource: script,
@@ -480,7 +480,7 @@ final class DesktopPluginStore {
     }
 
     @discardableResult
-    func importPlugin(from url: URL, approvePermissions: Bool = true) throws -> String {
+    func importPlugin(from url: URL, approvePermissions: Bool = true, enabled: Bool? = nil) throws -> String {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
 
@@ -507,7 +507,14 @@ final class DesktopPluginStore {
             defaults.set([String](), forKey: Self.approvedPermissionsPrefix + manifest.id)
         }
 
+        // Apply the requested state before reload can run V3 onload.
+        if let enabled {
+            var disabled = Set(defaults.stringArray(forKey: Self.disabledPluginsKey) ?? [])
+            if enabled { disabled.remove(manifest.id) } else { disabled.insert(manifest.id) }
+            defaults.set(disabled.sorted(), forKey: Self.disabledPluginsKey)
+        }
         reload()
+        if let loadError { throw DesktopRuntimeError.message(loadError) }
         observability.recordEvent(
             kind: .plugin,
             target: manifest.id,
@@ -1044,9 +1051,6 @@ final class DesktopPluginStore {
     // MARK: - §1.3 & §3 Host Read-Only Snapshots (Catalog & Observability)
 
     func hostCatalogEntries() -> [DesktopObservabilityCatalogEntry] {
-        if let provided = activeCatalogProvider?() {
-            return provided
-        }
         let all = DesktopToolRegistry.declarations + DesktopMCPManager.declarations + activeToolDeclarations
         return all.map { decl in
             let source: String
@@ -1067,8 +1071,8 @@ final class DesktopPluginStore {
         }
     }
 
-    func hostCatalogJSON() -> String {
-        let entries = hostCatalogEntries().map(\.publicDictionary)
+    func hostCatalogJSON(_ catalog: [DesktopObservabilityCatalogEntry]? = nil) -> String {
+        let entries = (catalog ?? hostCatalogEntries()).map(\.publicDictionary)
         return DesktopObservabilityStore.encodeJSON(entries) ?? "[]"
     }
 
@@ -1100,17 +1104,17 @@ final class DesktopPluginStore {
         return DesktopObservabilityStore.encodeJSON(entries) ?? "[]"
     }
 
-    func handleHostObservabilityBridgeCall(method: String, args: [Any]) throws -> String {
+    func handleHostObservabilityBridgeCall(method: String, args: [Any], invocation: DesktopPluginInvocation?) throws -> String {
         let options = args.first as? [String: Any]
         switch method {
         case "catalog":
-            return hostCatalogJSON()
+            return hostCatalogJSON(invocation?.catalog)
         case "plugins":
             return hostPluginsJSON()
         case "executionHistory":
-            return observability.executionHistoryJSON(currentRunID: activeObservabilityRunID, options: options)
+            return observability.executionHistoryJSON(currentRunID: invocation?.runID, options: options)
         case "metrics":
-            return observability.metricsJSON(currentRunID: activeObservabilityRunID, options: options)
+            return observability.metricsJSON(currentRunID: invocation?.runID, options: options)
         case "events":
             return observability.eventsJSON(options: options)
         default:
