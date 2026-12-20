@@ -39,7 +39,7 @@ import CryptoKit
         let provider = try bridge.configurationWithAuth(kind: configuration.kind.rawValue, id: configuration.id.uuidString,
             name: configuration.name, baseUrl: baseURL, apiKey: request.apiKey, authMode: configuration.authMode.rawValue)
         let declarations = DesktopToolRegistry.declarations.filter { request.toolNames.contains($0.name) } + [DesktopSubagentToolPolicy.reportDeclaration]
-        let tools = try bridge.declarations(json: Self.schemaJSON(declarations))
+        let tools = try bridge.declarations(json: Self.schemaJSON(model.supportsToolCall == false ? [] : declarations))
         let exposure = IosToolExposureBridge(tools: tools)
         exposure.exposeToolNames(names: declarations.map(\.name))
         let skills = request.skillNames.compactMap { name in knowledge.skills.first { $0.name == name && $0.enabled } }
@@ -54,7 +54,8 @@ import CryptoKit
         let report = DesktopSubagentReportExecutor()
         var registry = Dictionary(uniqueKeysWithValues: request.toolNames.map { ($0, executor as any IOSToolExecutor) })
         registry[DesktopSubagentToolPolicy.reportToolName] = report
-        let engine = IOSAgentToolEngine(provider: DesktopEngineTransport(), executors: registry,
+        let routes = configuration.usesMagpie ? try DesktopMagpieRoutes(configuration, key: request.apiKey) : nil
+        let engine = IOSAgentToolEngine(provider: DesktopEngineTransport(magpie: routes), executors: registry,
             configuration: .init(maxSteps: request.maxSteps, honorApprovalPause: false))
         let generation = DesktopGeneration(cancellationCompletesAsynchronously: true)
         let task = Task {
@@ -129,6 +130,7 @@ import CryptoKit
         let baseURL = configuration.authMode == .grokOAuth ? IOSGrokOAuthConstants.cliProxyBaseUrl : configuration.baseURL
         let provider = try bridge.configurationWithAuth(kind: configuration.kind.rawValue, id: configuration.id.uuidString,
             name: configuration.name, baseUrl: baseURL, apiKey: apiKey, authMode: configuration.authMode.rawValue)
+        let routes = configuration.usesMagpie ? try DesktopMagpieRoutes(configuration, key: apiKey) : nil
         var input = try bridge.agentRequestHistory(messages: bridge.messages(json: DesktopJSON.encode(messages)))
         let rawParams = try bridge.paramsFromJSON(json: DesktopJSON.encode(model))
         // Scheduled runs carry their own policy; they never see the tools that create or edit tasks.
@@ -176,7 +178,7 @@ import CryptoKit
         if !context.toolsEnabled, context.executeVoiceCall != nil {
             declarations.append(DesktopToolRegistry.voiceCallDeclaration)
         }
-        let tools = try bridge.declarations(json: Self.schemaJSON(declarations))
+        let tools = try bridge.declarations(json: Self.schemaJSON(model.supportsToolCall == false ? [] : declarations))
         let exposure = IosToolExposureBridge(tools: tools)
         if context.executeVoiceCall != nil { exposure.exposeToolNames(names: [VoiceCallTool.name]) }
         if context.toolsEnabled {
@@ -274,7 +276,7 @@ import CryptoKit
                 try Task.checkCancellation()
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id)
-                let result = await self.resume(ResumeWiring(provider: provider, params: params, exposure: exposure,
+                let result = await self.resume(ResumeWiring(provider: provider, magpie: routes, params: params, exposure: exposure,
                     executor: executor, sink: sink, ledger: ledger, runID: id,
                     promptCaching: DesktopEnginePromptCaching.appliesCaching(configuration: configuration),
                     persistTurns: persistTurns, drainSteer: context.drainSteer,
@@ -405,6 +407,7 @@ import CryptoKit
     /// 一次长程运行里不变的接线。打包成一个参数，避免 resume 变成十几个参数的递归函数。
     private struct ResumeWiring: @unchecked Sendable {
         let provider: ProviderSetting
+        let magpie: DesktopMagpieRoutes?
         var params: TextGenerationParams
         let exposure: IosToolExposureBridge
         let executor: DesktopAgentExecutor
@@ -420,7 +423,7 @@ import CryptoKit
     private func resume(_ wiring: ResumeWiring, messages: sending [UIMessage], budget: Int) async -> IOSAgentToolEngineResult {
         let executor = wiring.executor
         let registry = executor.executorRegistry()
-        var transport = DesktopEngineTransport()
+        var transport = DesktopEngineTransport(magpie: wiring.magpie)
         transport.promptCaching = wiring.promptCaching
         let engine = IOSAgentToolEngine(provider: transport, executors: registry,
             configuration: .init(maxSteps: max(0, budget), honorApprovalPause: true), ledger: wiring.ledger,
@@ -515,8 +518,12 @@ struct DesktopEngineTransport: IOSAgentTextProvider, IOSAgentStreamingProvider {
     /// Set from the model configuration of the run: the tool path must forward the same caching switch the plain
     /// chat path already honoured, or a Claude user with caching on sent no `cache_control` whenever tools ran.
     var promptCaching = false
+    var magpie: DesktopMagpieRoutes?
 
     func prepareRequest(providerSetting: ProviderSetting, params: TextGenerationParams) async throws -> (ProviderSetting, TextGenerationParams) {
+        if let magpie {
+            return (try await magpie.provider(name: providerSetting.name), params)
+        }
         // Same identity rewrite chain as iOS ChatKernelRunHost: Codex, ChatGPT SIWC, then Grok OAuth.
         var resolved = try await IOSGrokWebProviderResolver.resolved(try await IOSCodexProviderResolver.resolved(providerSetting))
         if let openAI = resolved as? ProviderSetting.OpenAI, openAI.authMode == OpenAIAuthMode.chatgptSiwc {
@@ -548,6 +555,9 @@ struct DesktopEngineTransport: IOSAgentTextProvider, IOSAgentStreamingProvider {
 
     func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {
         let (provider, params) = try await prepareRequest(providerSetting: providerSetting, params: params)
+        if let magpie, let provider = provider as? ProviderSetting.OpenAI {
+            return try await magpie.transport().generateText(providerSetting: provider, messages: messages, params: params)
+        }
         if let provider = provider as? ProviderSetting.OpenAI { return try await openAI.generateText(providerSetting: provider, messages: messages, params: params) }
         if let provider = provider as? ProviderSetting.Claude { return try await claude.generateText(providerSetting: provider, messages: messages, params: params) }
         throw DesktopRuntimeError.message("当前协议没有可用的模型调用路径。")
@@ -557,6 +567,10 @@ struct DesktopEngineTransport: IOSAgentTextProvider, IOSAgentStreamingProvider {
         onChunk: @escaping @Sendable (MessageChunk) -> Void, onComplete: @escaping @Sendable () -> Void,
         onError: @escaping @Sendable (KotlinThrowable) -> Void) -> Kotlinx_coroutines_coreJob? {
         if let provider = providerSetting as? ProviderSetting.OpenAI {
+            if let magpie {
+                return magpie.transport().streamTextCancellable(providerSetting: provider, messages: messages, params: params,
+                    onChunk: onChunk, onComplete: onComplete, onError: onError)
+            }
             return openAI.streamTextCancellable(providerSetting: provider, messages: messages, params: params,
                 onChunk: onChunk, onComplete: onComplete, onError: onError)
         }

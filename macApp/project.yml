@@ -148,7 +148,7 @@ targets:
             done
           fi
           cd "$SRCROOT/.."
-          ./gradlew ":desktop-shared:link${CONFIGURATION}FrameworkMacosArm64"
+          ./gradlew --init-script "$SRCROOT/Magpie/mac-provider.gradle" ":desktop-shared:link${CONFIGURATION}FrameworkMacosArm64"
     postBuildScripts:
       - name: Match embedded WebRTC to the shipping Mac architecture
         basedOnDependencyAnalysis: false

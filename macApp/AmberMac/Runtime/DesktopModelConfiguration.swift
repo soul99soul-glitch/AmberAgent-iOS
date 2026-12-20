@@ -422,6 +422,7 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
     var supportsVision: Bool?
     var inputModalities: [DesktopInputModality]? = nil
     var supportedReasoningLevels: [DesktopReasoningLevel]? = nil
+    var supportsToolCall: Bool? = nil
 
     var displayName: String { name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? modelID : name }
     var isCustomRoutingGroup: Bool { DesktopModelRouting.isCustomRoutingGroup(modelID: modelID) }
@@ -496,7 +497,7 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
 extension DesktopModelConfiguration {
     private enum CodingKeys: String, CodingKey {
         case id, modelID, name, enabled, contextWindowTokens, temperature, maxOutputTokens, reasoning
-        case customHeaders, customBody, supportsVision, inputModalities, supportedReasoningLevels
+        case customHeaders, customBody, supportsVision, inputModalities, supportedReasoningLevels, supportsToolCall
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -512,6 +513,7 @@ extension DesktopModelConfiguration {
         customBody = try values.decodeIfPresent(String.self, forKey: .customBody)
         supportsVision = try values.decodeIfPresent(Bool.self, forKey: .supportsVision)
         inputModalities = try values.decodeIfPresent([DesktopInputModality].self, forKey: .inputModalities)
+        supportsToolCall = try values.decodeIfPresent(Bool.self, forKey: .supportsToolCall)
         supportedReasoningLevels = try values.decodeIfPresent([DesktopReasoningLevel].self, forKey: .supportedReasoningLevels)
     }
 }

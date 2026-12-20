@@ -72,6 +72,7 @@ import Foundation
             run.installCancellation { task.cancel() }
             return run
         }
+        let routes = configuration.usesMagpie ? try DesktopMagpieRoutes(configuration, key: apiKey) : nil
         let provider = try bridge.configurationWithAuth(kind: configuration.kind.rawValue,
             id: configuration.id.uuidString, name: configuration.name,
             baseUrl: configuration.baseURL, apiKey: apiKey, authMode: configuration.authMode.rawValue)
@@ -103,7 +104,8 @@ import Foundation
         } else {
             let task = Task {
                 do {
-                    try await self.startKMP(provider: provider, messages: input, params: params, responseID: responseID, run: run)
+                    let target = try await routes?.provider(name: configuration.name) ?? provider
+                    try await self.startKMP(provider: target, messages: input, params: params, responseID: responseID, run: run, magpie: routes)
                 } catch is CancellationError { run.yield(.cancelled) }
                 catch { Self.publishFailure(error.localizedDescription, run: run) }
             }
@@ -113,7 +115,7 @@ import Foundation
     }
 
     private func startKMP(provider: ProviderSetting, messages: [UIMessage], params: TextGenerationParams,
-        responseID: UUID, run: DesktopGeneration) async throws {
+        responseID: UUID, run: DesktopGeneration, magpie: DesktopMagpieRoutes? = nil) async throws {
         let input = try await OutboundMedia.prepare(messages, model: params.model, provider: provider)
         try Task.checkCancellation()
         // Kotlin invokes these callbacks on its own threads; they must not inherit MainActor isolation.
@@ -121,10 +123,11 @@ import Foundation
         let job: Kotlinx_coroutines_coreJob
         if let value = provider as? ProviderSetting.OpenAI {
             let siwc = value.authMode == .chatgptSiwc
-            job = openAI.streamTextCancellable(providerSetting: value, messages: input, params: params,
-                onChunk: { @Sendable in accumulator.append($0) },
-                onComplete: { @Sendable in if accumulator.flushAndStop() { run.yield(.complete) } },
-                onError: { @Sendable in
+            let stream = magpie.map { $0.transport().streamTextCancellable } ?? openAI.streamTextCancellable
+            job = stream(value, input, params,
+                { @Sendable in accumulator.append($0) },
+                { @Sendable in if accumulator.flushAndStop() { run.yield(.complete) } },
+                { @Sendable in
                     _ = accumulator.flushAndStop()
                     let message = $0.message ?? ""
                     let planError = siwc ? DesktopSIWCError.planError(in: message) : nil
@@ -244,5 +247,31 @@ private final class DesktopKMPAccumulator: @unchecked Sendable {
             run.yield(.failed("无法读取服务商返回的消息，请重试。"))
             return false
         }
+    }
+}
+
+extension DesktopMagpieRoutes {
+    func provider(name: String) async throws -> ProviderSetting {
+        let node = try await DesktopMagpieGatewayRouter.shared.resolve(self).node
+        try Task.checkCancellation()
+        return try DesktopProviderBridge.shared.configurationWithAuth(kind: "openai", id: id.uuidString,
+            name: name, baseUrl: node.base, apiKey: key, authMode: "apiKey")
+    }
+
+    func transport() -> DesktopMagpieOpenAI {
+        DesktopMagpieOpenAI { @Sendable base, resume in
+            let callback = RetryCallback(resume: resume)
+            Task { @MainActor in
+                let router = DesktopMagpieGatewayRouter.shared
+                router.failed(base, id: id)
+                let next = try? await router.resolve(self, after: base).node.base
+                _ = callback.resume(next)
+            }
+        }
+    }
+
+    // Kotlin's cancellable continuation is thread-safe but the generated block lacks Sendable.
+    private struct RetryCallback: @unchecked Sendable {
+        let resume: (String?) -> KotlinUnit
     }
 }

@@ -530,7 +530,8 @@ private actor DesktopCollaborationStore {
         guard let config, let model = config.selectedModel else { throw DesktopRuntimeError.message("请为每位成员选择已启用的模型。") }
         _ = try model.validated(for: config.kind)
         let key = try settings.apiKey(for: config.id)
-        if config.authMode == .apiKey && key.isEmpty && !config.baseURL.hasPrefix("http://") {
+        if config.usesMagpie { _ = try DesktopMagpieRoutes(config, key: key) }
+        else if config.authMode == .apiKey && key.isEmpty && !config.baseURL.hasPrefix("http://") {
             throw DesktopRuntimeError.message("\(config.name) 缺少 API Key。")
         }
         guard !member.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

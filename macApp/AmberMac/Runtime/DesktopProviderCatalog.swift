@@ -10,6 +10,7 @@ struct DesktopCatalogModel: Codable, Equatable, Identifiable, Sendable {
     var inputModalities: [String]? = nil
     var metadataLabel: String? = nil
     var supportedReasoningLevels: [String]? = nil
+    var supportsToolCall: Bool? = nil
     var id: String { modelID }
 
     var displayName: String {
@@ -27,7 +28,7 @@ struct DesktopCatalogModel: Codable, Equatable, Identifiable, Sendable {
 
     var routingSortBucket: Int {
         if isCustomRoutingGroup { return 0 }
-        if isRoutingGroup { return 1 }
+        if DesktopModelRouting.isAutoRoutingGroup(modelID: modelID) { return 1 }
         return 2
     }
 
@@ -57,6 +58,8 @@ struct DesktopCatalogModel: Codable, Equatable, Identifiable, Sendable {
         if supportsVision == true {
             parts.append("图片")
         }
+        if inputModalities?.contains("video") == true { parts.append("视频") }
+        if supportsToolCall == true { parts.append("工具") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
@@ -84,8 +87,15 @@ struct DesktopCatalogModel: Codable, Equatable, Identifiable, Sendable {
 }
 
 @MainActor protocol DesktopModelCatalog {
+    func catalogResult(for configuration: DesktopProviderConfiguration, apiKey: String) async throws -> (models: [DesktopCatalogModel], route: String?)
     func models(for configuration: DesktopProviderConfiguration, apiKey: String) async throws -> [DesktopCatalogModel]
     func testConnection(for configuration: DesktopProviderConfiguration, apiKey: String) async throws
+}
+
+extension DesktopModelCatalog {
+    func catalogResult(for configuration: DesktopProviderConfiguration, apiKey: String) async throws -> (models: [DesktopCatalogModel], route: String?) {
+        (try await models(for: configuration, apiKey: apiKey), nil)
+    }
 }
 
 enum DesktopModelCatalogMerge {
@@ -100,7 +110,8 @@ enum DesktopModelCatalogMerge {
                 maxOutputTokens: item.maxOutputTokens,
                 supportsVision: item.supportsVision,
                 inputModalities: DesktopInputModality.parse(item.inputModalities),
-                supportedReasoningLevels: DesktopThinkingPolicy.parseDeclaredLevels(item.supportedReasoningLevels)
+                supportedReasoningLevels: DesktopThinkingPolicy.parseDeclaredLevels(item.supportedReasoningLevels),
+                supportsToolCall: item.supportsToolCall
             )
         }
     }
@@ -134,13 +145,14 @@ enum DesktopModelCatalogMerge {
                     guard token == request else { return }
                     status = "模型已完成最小生成请求。"
                 } else {
-                    let result = DesktopCatalogModel.sortedForDisplay(
-                        try await catalog.models(for: configuration, apiKey: apiKey)
-                    )
+                    let response = try await catalog.catalogResult(for: configuration, apiKey: apiKey)
+                    let result = DesktopCatalogModel.sortedForDisplay(response.models)
                     guard token == request else { return }
                     models = result
                     let groupCount = result.filter(\.isRoutingGroup).count
-                    if result.isEmpty {
+                    if let route = response.route {
+                        status = "已通过\(route)同步 \(result.count) 个模型。"
+                    } else if result.isEmpty {
                         status = "服务商未返回模型，可继续手填模型 ID。"
                     } else if groupCount > 0 {
                         status = "已获取 \(result.count) 个模型（含 \(groupCount) 个路由分组），选择添加后保存。"
@@ -152,7 +164,10 @@ enum DesktopModelCatalogMerge {
             } catch {
                 guard token == request else { return }
                 failed = true
-                if let siwcError = error as? DesktopSIWCError {
+                let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !key.isEmpty && error.localizedDescription.contains(key) {
+                    status = "请求失败，请核对地址与凭证。"
+                } else if let siwcError = error as? DesktopSIWCError {
                     status = siwcError.localizedDescription
                 } else if let runtimeError = error as? DesktopRuntimeError {
                     status = runtimeError.localizedDescription
@@ -161,5 +176,41 @@ enum DesktopModelCatalogMerge {
                 }
             }
         }
+    }
+}
+
+extension DesktopCatalogModel {
+    static func magpieModels(_ data: Data) throws -> [DesktopCatalogModel] {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = object["data"] as? [Any] else {
+            throw DesktopRuntimeError.message("Magpie 未返回有效的模型列表。")
+        }
+        var seen = Set<String>()
+        return sortedForDisplay(entries.compactMap { entry -> DesktopCatalogModel? in
+            guard let row = entry as? [String: Any] else { return nil }
+            func text(_ key: String) -> String? {
+                guard let value = (row[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !value.isEmpty else { return nil }
+                return value
+            }
+            func count(_ key: String) -> Int? {
+                guard let value = row[key] as? Int, value > 0, value <= Int32.max else { return nil }
+                return value
+            }
+            guard let id = text("id"), seen.insert(id).inserted else { return nil }
+            let label = text("magpie_label")
+            let input = (row["modalities"] as? [String: Any])?["input"] as? [String] ?? row["input_modalities"] as? [String]
+            let modalities = DesktopInputModality.parse(input)?.map(\.rawValue)
+            let rawLevels = row["reasoning_levels"] as? [Any] ?? row["supported_reasoning_levels"] as? [Any]
+            var levels = rawLevels?.compactMap { $0 as? String ?? ($0 as? [String: Any])?["effort"] as? String }
+            if levels?.isEmpty != false, let reasoning = row["reasoning"] as? Bool {
+                levels = reasoning ? ["auto"] : []
+            }
+            return DesktopCatalogModel(modelID: id, name: text("display_name") ?? label ?? id,
+                contextWindowTokens: count("context_length") ?? count("context_window") ?? count("max_input_tokens"),
+                maxOutputTokens: count("max_output_tokens"), supportsVision: modalities?.contains("image"),
+                inputModalities: modalities, metadataLabel: label, supportedReasoningLevels: levels,
+                supportsToolCall: row["tool_call"] as? Bool)
+        })
     }
 }
