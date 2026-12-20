@@ -1,7 +1,7 @@
 import Foundation
 
 struct VoiceReading {
-    enum State { case idle, reading, pausedForChat, completed }
+    enum State { case idle, reading, pausedForChat, pausedManually, completed }
     enum Command { case resume, repeatChunk, skip, stop }
 
     private(set) var title = ""
@@ -23,15 +23,22 @@ struct VoiceReading {
         state = .reading
     }
 
-    mutating func pause() {
-        if state == .reading { state = .pausedForChat }
+    mutating func pause(manually: Bool = false) {
+        if state == .reading { state = manually ? .pausedManually : .pausedForChat }
+    }
+
+    mutating func jump(to index: Int) {
+        guard chunks.indices.contains(index) else { return }
+        currentIndex = index
+        state = .reading
     }
 
     mutating func apply(_ command: Command) {
         guard !chunks.isEmpty else { return }
         switch command {
         case .stop: self = VoiceReading()
-        case .resume, .repeatChunk: state = .reading
+        case .resume: jump(to: state == .completed ? 0 : currentIndex)
+        case .repeatChunk: state = .reading
         case .skip:
             if currentIndex + 1 == chunks.count { state = .completed }
             else { currentIndex += 1; state = .reading }
@@ -52,7 +59,10 @@ struct VoiceReading {
         let name: String
         let preview: String
         let path: String?
-        var isText: Bool { ["md","markdown","txt"].contains((name as NSString).pathExtension.lowercased()) }
+        var isText: Bool { Self.supports(name) }
+        static func supports(_ name: String) -> Bool {
+            ["md", "markdown", "txt"].contains((name as NSString).pathExtension.lowercased())
+        }
 
         func load() -> [String] {
             var text = preview
@@ -67,7 +77,7 @@ struct VoiceReading {
                    let data = try? Data(contentsOf: file, options: .mappedIfSafe),
                    let full = DocumentAccessStore.decodeText(data) { text = full }
             }
-            return VoiceReading.split(text)
+            return VoiceReading.split(text, forLyrics: true)
         }
 
         static func attachment(in text: String) -> Source? {
@@ -81,7 +91,9 @@ struct VoiceReading {
         }
     }
 
-    static func split(_ markdown: String) -> [String] {
+    static func split(_ markdown: String, forLyrics: Bool = false) -> [String] {
+        // Keep paragraphs separately selectable. Long sentences stay intact for natural speech.
+        let maximum = forLyrics ? 64 : 600
         var text = markdown.replacingOccurrences(of: "\r\n", with: "\n")
         for (pattern, replacement) in [
             (#"(?m)^[ \t]*(?:[-*_][ \t]*){3,}$"#, ""),
@@ -99,7 +111,7 @@ struct VoiceReading {
             chunk = ""
         }
         func add(_ sentence: String) {
-            if chunk.count + sentence.count > 600 { flush() }
+            if chunk.count + sentence.count > maximum { flush() }
             chunk += sentence
         }
         for line in text.split(separator: "\n") {
@@ -116,7 +128,7 @@ struct VoiceReading {
                 sentence.append(char)
             }
             add(sentence)
-            if chunk.count >= 400 { flush() }
+            if forLyrics || chunk.count >= 400 { flush() }
         }
         flush()
         return chunks

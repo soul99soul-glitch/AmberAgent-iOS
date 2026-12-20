@@ -253,6 +253,42 @@ final class IOSVoiceTTSTests: XCTestCase {
         XCTAssertEqual(decoded, Data([0x49, 0x44, 0x33, 0x03, 0x00]))
     }
 
+    func testPauseRetainsPrefetchAndResumesWithoutReplaying() async throws {
+        let backend = MockStreamingAudioBackend()
+        let player = StreamingAudioPlayer(synthesizer: MockCloudTTSSynthesizer(delayNanoseconds: 1_000_000),
+                                          backend: backend)
+        var level: Float = 0
+        var finished = false
+        player.onOutputLevelChanged = { level = $0 }
+        player.onDidFinishAll = { finished = true }
+        player.startSession(config: .init(profile: .systemDefault(speed: 1), apiKey: nil, baseUrl: ""))
+        player.enqueue(sentence: "甲")
+        player.enqueue(sentence: "乙")
+        player.markStreamFinished()
+        player.pause()
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(backend.playedPayloads.isEmpty)
+        XCTAssertTrue(player.resume())
+        for _ in 0..<50 where backend.playedPayloads.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertGreaterThan(level, 0)
+        player.pause()
+        XCTAssertTrue(backend.isPaused)
+        XCTAssertEqual(level, 0)
+        player.playbackRate = 1.75
+        XCTAssertEqual(backend.playbackRate, 1.75)
+        XCTAssertTrue(player.resume())
+        XCTAssertFalse(backend.isPaused)
+        XCTAssertEqual(backend.playedPayloads.count, 1)
+        backend.finishCurrentChunk()
+        for _ in 0..<50 where backend.playedPayloads.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(backend.playedPayloads.map { String(decoding: $0, as: UTF8.self) }, ["audio:甲", "audio:乙"])
+        player.pause()
+        backend.finishCurrentChunk()
+        XCTAssertFalse(finished)
+        XCTAssertTrue(player.resume())
+        XCTAssertTrue(finished)
+    }
+
     func testCloudTTSPrefetchOrderingAndInterruptFadeOut() async {
         let synthesizer = MockCloudTTSSynthesizer(delayNanoseconds: 5_000_000)
         let backend = MockStreamingAudioBackend()
@@ -386,6 +422,11 @@ private final class FailingCloudTTSSynthesizer: CloudTTSSynthesizing, @unchecked
 
 @MainActor
 private final class MockStreamingAudioBackend: StreamingAudioPlaybackBackend {
+    var playbackRate: Float = 1
+    var isPaused = false
+    func pause() { isPaused = true }
+    func resume() -> Bool { isPaused = false; return true }
+
     var onFinishedChunk: (() -> Void)?
     var onOutputLevelChanged: ((Float) -> Void)?
     var playedPayloads: [Data] = []

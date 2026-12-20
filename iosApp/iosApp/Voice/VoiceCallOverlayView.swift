@@ -147,20 +147,22 @@ struct VoiceCallTalkBarView: View {
     }
 
     @ViewBuilder private var attachmentActions: some View {
-        Button(action: onPickFile) { Label("选文件（Markdown、TXT 等）", systemImage: "doc") }
         if let onTakePhoto {
-            Button(action: onTakePhoto) { Label("随手拍给它看", systemImage: "camera") }
+            Button(action: onTakePhoto) { Label("拍照", systemImage: "camera") }
         }
         if let onPickPhoto {
-            Button(action: onPickPhoto) { Label("从相册发图", systemImage: "photo.on.rectangle") }
+            Button(action: onPickPhoto) { Label("照片", systemImage: "photo.on.rectangle") }
         }
+        Button(action: onPickFile) { Label("文件", systemImage: "doc") }
     }
 
     private var callInput: some View {
         HStack(spacing: 8) {
             Menu { attachmentActions } label: {
                 Image(systemName: "plus").frame(width: 32, height: 42)
-            }.accessibilityLabel("添加附件")
+            }
+            .menuOrder(.fixed)
+            .accessibilityLabel("添加附件")
             TextField("通话中发消息", text: $draft, axis: .vertical)
                 .lineLimit(1...4).focused($keyboardFocused)
                 .onAppear { keyboardFocused = typing }
@@ -325,6 +327,7 @@ struct VoiceCallTalkBarView: View {
                         Circle().stroke(AmberTheme.borderSoft.opacity(0.75), lineWidth: 0.6)
                     }
             }
+            .menuOrder(.fixed)
             .accessibilityLabel("通话中选择文件或图片")
             .accessibilityIdentifier("chat.voiceCall.visionPicker")
 
@@ -432,10 +435,10 @@ struct VoiceCallTalkBarView: View {
         }
         guard session.showLiveTranscript else { return nil }
         if session.phase == .speaking && !session.liveAgentCaption.isEmpty {
-            return FloatingCaption(text: session.liveAgentCaption, isStatus: false, isNotice: false)
+            return FloatingCaption(text: String(session.liveAgentCaption.suffix(120)), isStatus: false, isNotice: false)
         }
         if !session.liveUserTranscript.isEmpty {
-            return FloatingCaption(text: session.liveUserTranscript, isStatus: false, isNotice: false)
+            return FloatingCaption(text: String(session.liveUserTranscript.suffix(120)), isStatus: false, isNotice: false)
         }
         return nil
     }
@@ -578,55 +581,70 @@ private struct VoiceTalkBarFiveBars: View {
 struct VoiceCallImmersiveOverlayView: View {
     let session: VoiceCallSession
     let ttsLevelMeter: VoiceAudioLevelMeter
+    let onPickFile: () -> Void
     var onTakePhoto: (() -> Void)? = nil
     var onPickPhoto: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    private let sideInset: CGFloat = 20
+    private let dockHeight: CGFloat = 60
+    private let dockInset: CGFloat = 4
     @State private var dragOffsetY: CGFloat = 0
 
     var body: some View {
         ZStack {
             AmberTheme.background
-                .ignoresSafeArea()
                 .overlay {
                     RadialGradient(
                         colors: [
-                            AmberTheme.accent.opacity(0.16),
+                            AmberTheme.accent.opacity(0.12),
                             AmberTheme.accent.opacity(0.04),
                             .clear
                         ],
-                        center: .center,
+                        center: .topLeading,
                         startRadius: 20,
                         endRadius: 340
                     )
-                    .ignoresSafeArea()
                 }
+                .overlay(alignment: .bottom) {
+                    VoiceBottomAudioGlowView(
+                        phase: session.phase, reading: session.reading.state,
+                        isMuted: session.isMuted, callMeter: session.levelMeter, ttsMeter: ttsLevelMeter
+                    )
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+                .ignoresSafeArea()
 
             VStack(spacing: 0) {
                 topBar
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, sideInset)
                     .padding(.top, 12)
+                    .contentShape(Rectangle())
+                    .gesture(collapseGesture)
 
-                Spacer(minLength: 20)
-
-                AmberVoiceOrbView(
-                    phase: session.phase,
-                    isMuted: session.isMuted,
-                    isCompanionModeActive: session.isCompanionModeActive,
-                    inputMeter: session.levelMeter,
-                    outputMeter: ttsLevelMeter,
-                    reduceMotion: reduceMotion
-                ) {
-                    handleOrbTap()
+                ZStack {
+                    if session.showLiveTranscript && (session.reading.state != .idle || !session.recentCaptions.isEmpty ||
+                        !session.liveUserTranscript.isEmpty || !session.liveAgentCaption.isEmpty) {
+                        VoiceCallLyricsView(session: session)
+                            .id(session.reading.title)
+                    } else {
+                        AmberVoiceOrbView(
+                            phase: session.phase, isMuted: session.isMuted,
+                            isCompanionModeActive: session.isCompanionModeActive,
+                            reduceMotion: reduceMotion, onTap: handleOrbTap
+                        )
+                        .disabled(session.isRealtimeFullDuplex && !canInterrupt)
+                        .transition(.opacity)
+                    }
                 }
-                .disabled(session.isRealtimeFullDuplex && !canInterrupt)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: session.showLiveTranscript)
 
-                Spacer(minLength: 20)
-
-                statusAndCaptions
+                callStatus
                     .padding(.horizontal, 24)
-
-                Spacer(minLength: 24)
+                    .padding(.bottom, 16)
 
                 if !session.isRealtimeFullDuplex && session.interruptMode == .pushToTalk {
                     pushToTalkButton
@@ -634,35 +652,26 @@ struct VoiceCallImmersiveOverlayView: View {
                 }
 
                 bottomControls
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 28)
+                    .padding(.horizontal, sideInset)
+                    .padding(.bottom, 12)
             }
         }
         .offset(y: max(0, dragOffsetY))
-        .gesture(
-            DragGesture(minimumDistance: 24)
-                .onChanged { value in
-                    if value.translation.height > 0 {
-                        dragOffsetY = value.translation.height * 0.45
-                    }
-                }
-                .onEnded { value in
-                    if value.translation.height > 90 {
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
-                            dragOffsetY = 0
-                            session.presentationMode = .inlineTalkBar
-                        }
-                    } else {
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85)) {
-                            dragOffsetY = 0
-                        }
-                    }
-                }
-        )
         .accessibilityElement(children: .contain)
         .sensoryFeedback(.start, trigger: session.readyHapticToken)
         .sensoryFeedback(.impact(weight: .medium), trigger: session.interruptedHapticToken)
         .sensoryFeedback(.error, trigger: session.errorHapticToken)
+    }
+
+    private var collapseGesture: some Gesture {
+        DragGesture(minimumDistance: 24, coordinateSpace: .global)
+            .onChanged { dragOffsetY = max(0, $0.translation.height * 0.45) }
+            .onEnded { value in
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                    dragOffsetY = 0
+                    if value.translation.height > 90 { session.presentationMode = .inlineTalkBar }
+                }
+            }
     }
 
     private var topBar: some View {
@@ -670,7 +679,7 @@ struct VoiceCallImmersiveOverlayView: View {
             AmberGlassCircleButton(
                 systemImage: "chevron.down",
                 accessibilityLabel: "收起回到聊天通话条",
-                size: 42,
+                size: 44,
                 symbolSize: 17
             ) {
                 withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
@@ -726,34 +735,37 @@ struct VoiceCallImmersiveOverlayView: View {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(AmberTheme.foreground2)
-                        .frame(width: 42, height: 42)
-                        .composerDockGlass(cornerRadius: 21)
+                        .frame(width: 44, height: 44)
+                        .glassEffect(.regular.interactive(), in: Circle())
                 }
                 .accessibilityLabel("切换通话打断模式")
+            } else {
+                Color.clear.frame(width: 44, height: 44)
             }
         }
     }
 
-    private var statusAndCaptions: some View {
+    private var callStatus: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(phaseIndicatorColor)
-                    .frame(width: 7, height: 7)
-                Text(VoiceCallBarPresentation.statusText(
-                    phase: session.phase,
-                    isMuted: session.isMuted,
-                    isCompanionModeActive: session.isCompanionModeActive,
-                    verboseMute: true
-                ))
-                    .font(.subheadline.weight(.semibold))
+            if session.reading.state == .idle {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(phaseIndicatorColor)
+                        .frame(width: 6, height: 6)
+                    Text(VoiceCallBarPresentation.statusText(
+                        phase: session.phase,
+                        isMuted: session.isMuted,
+                        isCompanionModeActive: session.isCompanionModeActive,
+                        verboseMute: true
+                    ))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(AmberTheme.foreground2)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(AmberTheme.surface.opacity(0.9), in: Capsule())
-            .overlay {
-                Capsule().stroke(AmberTheme.borderSoft, lineWidth: 0.6)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(.primary.opacity(0.055), in: Capsule())
+                .onTapGesture { if canInterrupt { handleOrbTap() } }
+                .accessibilityHint(canInterrupt ? "轻点打断" : "")
             }
 
             if let statusLine = session.activeStatusLine, !statusLine.isEmpty {
@@ -763,31 +775,6 @@ struct VoiceCallImmersiveOverlayView: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
                     .transition(.opacity)
-            }
-
-            if session.showLiveTranscript {
-                if session.phase == .speaking, !session.liveAgentCaption.isEmpty {
-                    Text(session.liveAgentCaption)
-                        .font(.body)
-                        .foregroundStyle(AmberTheme.foreground)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(3)
-                        .padding(.top, 2)
-                } else if !session.liveUserTranscript.isEmpty {
-                    Text(session.liveUserTranscript)
-                        .font(.body)
-                        .foregroundStyle(AmberTheme.foreground2)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(3)
-                        .padding(.top, 2)
-                } else if session.phase == .speaking && !VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(
-                    mode: session.interruptMode,
-                    route: session.audioRoute
-                ) {
-                    Text("轻点声波球随时打断")
-                        .font(.caption)
-                        .foregroundStyle(AmberTheme.muted)
-                }
             }
 
             if let fallback = session.fallbackNotice, !fallback.isEmpty {
@@ -818,7 +805,6 @@ struct VoiceCallImmersiveOverlayView: View {
                 .padding(.top, 4)
             }
         }
-        .frame(minHeight: 84)
     }
 
     private var pushToTalkButton: some View {
@@ -850,82 +836,160 @@ struct VoiceCallImmersiveOverlayView: View {
     }
 
     private var bottomControls: some View {
-        HStack(spacing: 12) {
-            VoiceCallControlCircle(
-                systemImage: session.isMuted ? "mic.slash.fill" : "mic.fill",
-                label: session.isMuted ? "取消静音" : "静音",
-                tint: session.isMuted ? AmberTheme.accentRed : AmberTheme.foreground2,
-                fill: session.isMuted ? AmberTheme.accentRed.opacity(0.15) : nil
-            ) {
-                AmberHaptics.trigger(.selection)
-                session.toggleMute()
-            }
-
-            if onTakePhoto != nil || onPickPhoto != nil {
-                Menu {
-                    if let onTakePhoto {
-                        Button {
-                            AmberHaptics.trigger(.selection)
-                            session.presentationMode = .inlineTalkBar
-                            onTakePhoto()
-                        } label: {
-                            Label("随手拍给它看", systemImage: "camera")
+        GlassEffectContainer(spacing: 6) {
+            VStack(spacing: 10) {
+                if session.reading.state != .idle {
+                    readingPlayer
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                HStack(spacing: 12) {
+                    HStack(spacing: 0) {
+                        Button(action: session.toggleMute) {
+                            dockLabel(session.isMuted ? "mic.slash.fill" : "mic.fill",
+                                      title: session.isMuted ? "已静音" : "静音", muted: session.isMuted)
                         }
+                        .accessibilityLabel(session.isMuted ? "取消静音" : "静音")
+
+                        Menu {
+                            if let onTakePhoto {
+                                Button("拍照", systemImage: "camera", action: onTakePhoto)
+                            }
+                            if let onPickPhoto {
+                                Button("照片", systemImage: "photo.on.rectangle", action: onPickPhoto)
+                            }
+                            Button("文件", systemImage: "doc", action: onPickFile)
+                        } label: { dockLabel("plus", title: "附件").imageScale(.large) }
+                        .menuOrder(.fixed)
+                        .accessibilityLabel("添加附件")
+
+                        Button(action: session.toggleSpeakerRoute) {
+                            dockLabel(session.audioRoute.systemImage,
+                                      title: session.audioRoute.isHeadworn ? "耳机" : session.audioRoute.title,
+                                      active: session.audioRoute == .speaker)
+                        }
+                        .accessibilityLabel(session.audioRoute.title)
+
+                        Button(action: session.toggleLiveTranscript) {
+                            dockLabel("captions.bubble", title: "字幕", active: session.showLiveTranscript)
+                        }
+                        .accessibilityLabel(session.showLiveTranscript ? "隐藏字幕" : "显示字幕")
                     }
-                    if let onPickPhoto {
-                        Button {
-                            AmberHaptics.trigger(.selection)
-                            session.presentationMode = .inlineTalkBar
-                            onPickPhoto()
-                        } label: {
-                            Label("从相册发图", systemImage: "photo.on.rectangle")
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, dockInset)
+                    .background(glassLight, in: Capsule())
+                    .glassEffect(.regular, in: Capsule())
+
+                    Button {
+                        AmberHaptics.trigger(.mediumImpact)
+                        session.endCall()
+                    } label: {
+                        Image(systemName: "phone.down.fill")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: dockHeight, height: dockHeight)
+                            .contentShape(Circle())
+                    }
+                    .glassEffect(.regular.tint(Color(red: 0.91, green: 0.19, blue: 0.22)).interactive(), in: Circle())
+                    .overlay {
+                        Circle().fill(.linearGradient(colors: [.white.opacity(0.12), .clear],
+                                                      startPoint: .top, endPoint: .center))
+                            .allowsHitTesting(false)
+                    }
+                    .accessibilityLabel("挂断")
+                }
+            }
+            .buttonStyle(.plain)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: session.reading.state == .idle)
+        }
+    }
+
+    private var glassLight: LinearGradient {
+        LinearGradient(colors: [.white.opacity(0.065), .white.opacity(0.015)],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+
+    private func dockLabel(_ symbol: String, title: String, active: Bool = false, muted: Bool = false) -> some View {
+        let ink: Color = colorScheme == .dark ? .white : .black
+        let labelColor = ink.opacity(active ? 1 : 0.82)
+        return VStack(spacing: 3) {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: symbol == "plus" ? .semibold : .medium))
+                .foregroundStyle(muted ? AmberTheme.accentRed : labelColor)
+                .frame(height: 21)
+            Text(title)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(labelColor)
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: dockHeight - 2 * dockInset)
+        .background(ink.opacity(active ? 0.12 : 0), in: Capsule())
+        .padding(.horizontal, 2)
+        .contentShape(Rectangle())
+    }
+
+    private var readingPlayer: some View {
+        let reading = session.reading
+        let playing = reading.state == .reading
+        let status = playing ? "朗读中" : reading.state == .completed ? "已读完" : "已暂停"
+        return HStack(spacing: 8) {
+            Image(systemName: "doc.text.fill")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(AmberTheme.foreground2)
+                .frame(width: 36, height: 36)
+                .background(.primary.opacity(0.08), in: .rect(cornerRadius: 10))
+                .padding(.trailing, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(reading.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("\(reading.currentIndex + 1)/\(reading.chunks.count) · \(status)")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: session.toggleReadingPlayback) {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(playing ? "暂停朗读" : reading.state == .completed ? "重新朗读" : "继续朗读")
+            if !session.isRealtimeFullDuplex {
+                Menu {
+                    Picker("播放速度", selection: Binding(get: { session.readingRate }, set: session.setReadingRate)) {
+                        ForEach([0.8, 1.0, 1.25, 1.5, 1.75, 2.0], id: \.self) { rate in
+                            Text(rateLabel(rate)).tag(rate)
                         }
                     }
                 } label: {
-                    VStack(spacing: 6) {
-                        Image(systemName: "camera.viewfinder")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(AmberTheme.foreground2)
-                            .frame(width: 58, height: 58)
-                            .composerDockGlass(cornerRadius: 29)
-                        Text("看图")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(AmberTheme.muted)
-                    }
+                    Text(rateLabel(session.readingRate))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(AmberTheme.foreground2)
+                        .frame(width: 52, height: 28)
+                        .background(.primary.opacity(0.08), in: Capsule())
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
                 }
-                .accessibilityLabel("通话中拍照或选图")
-            }
-
-            VoiceCallControlCircle(
-                systemImage: session.audioRoute.systemImage,
-                label: session.audioRoute.title,
-                tint: session.audioRoute == .speaker ? AmberTheme.accent : AmberTheme.foreground2,
-                fill: session.audioRoute == .speaker ? AmberTheme.accent.opacity(0.14) : nil
-            ) {
-                AmberHaptics.trigger(.selection)
-                session.toggleSpeakerRoute()
-            }
-
-            VoiceCallControlCircle(
-                systemImage: session.showLiveTranscript ? "captions.bubble.fill" : "captions.bubble",
-                label: session.showLiveTranscript ? "隐藏字幕" : "显示字幕",
-                tint: session.showLiveTranscript ? AmberTheme.accent : AmberTheme.muted,
-                fill: nil
-            ) {
-                AmberHaptics.trigger(.selection)
-                session.toggleLiveTranscript()
-            }
-
-            VoiceCallControlCircle(
-                systemImage: "phone.down.fill",
-                label: "挂断",
-                tint: .white,
-                fill: AmberTheme.accentRed
-            ) {
-                AmberHaptics.trigger(.mediumImpact)
-                session.endCall()
+                .menuOrder(.fixed)
+                .accessibilityLabel("播放速度")
+                .accessibilityValue(rateLabel(session.readingRate))
             }
         }
+        .foregroundStyle(AmberTheme.foreground)
+        .frame(height: 52)
+        .padding(.leading, 8)
+        .padding(.trailing, 12)
+        .background(glassLight, in: Capsule())
+        .glassEffect(.regular, in: Capsule())
+    }
+
+    private func rateLabel(_ rate: Double) -> String {
+        rate.formatted(.number.precision(.fractionLength(1...2))) + "×"
     }
 
     private var phaseIndicatorColor: Color {
@@ -959,46 +1023,67 @@ struct VoiceCallImmersiveOverlayView: View {
     }
 }
 
-// MARK: - Reactive Amber Voice Orb (Isolated Leaf View for 60/120Hz Level Updates)
+// Only this background reads the rapidly changing levels in the full-screen call.
+private struct VoiceBottomAudioGlowView: View {
+    let phase: VoiceCallPhase
+    let reading: VoiceReading.State
+    let isMuted: Bool
+    let callMeter: VoiceAudioLevelMeter
+    let ttsMeter: VoiceAudioLevelMeter
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var levels: (speech: Double, microphone: Double) {
+        guard !reduceMotion, !isMuted, reading != .pausedManually else { return (0, 0) }
+        if phase == .speaking || reading == .reading {
+            let output = max(callMeter.outputLevel, ttsMeter.outputLevel)
+            return (Double(min(1, max(0, output))).squareRoot(), 0)
+        }
+        if phase == .hearing || (phase == .listening && reading != .pausedForChat) {
+            return (0, Double(min(1, max(0, callMeter.inputLevel))).squareRoot())
+        }
+        return (0, 0)
+    }
+
+    var body: some View {
+        let (speech, microphone) = levels
+        let strength = speech + microphone * 0.7
+        let amber = Color(red: 1, green: 0.57, blue: 0.17)
+        let vermilion = Color(red: 0.93, green: 0.21, blue: 0.1)
+        let gold = colorScheme == .dark
+            ? Color(red: 1, green: 0.87, blue: 0.63)
+            : Color(red: 0.96, green: 0.69, blue: 0.3)
+
+        ZStack {
+            EllipticalGradient(colors: [amber, .clear], center: UnitPoint(x: 0.3, y: 1),
+                               endRadiusFraction: 0.92)
+                .opacity(0.06 + speech * 0.37)
+            EllipticalGradient(colors: [vermilion, .clear], center: UnitPoint(x: 0.76, y: 1),
+                               endRadiusFraction: 0.78)
+                .opacity(speech * 0.44)
+            EllipticalGradient(colors: [gold, .clear], center: .bottom, endRadiusFraction: 0.94)
+                .opacity(microphone * 0.36)
+        }
+        .frame(height: 320)
+        .scaleEffect(x: 1 + strength * 0.2, y: 0.35 + strength * 0.65, anchor: .bottom)
+        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.94), value: speech)
+        .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.96), value: microphone)
+    }
+}
 
 private struct AmberVoiceOrbView: View {
     let phase: VoiceCallPhase
     let isMuted: Bool
     let isCompanionModeActive: Bool
-    let inputMeter: VoiceAudioLevelMeter
-    let outputMeter: VoiceAudioLevelMeter
     let reduceMotion: Bool
     let onTap: () -> Void
 
-    private var activeLevel: CGFloat {
-        if phase == .reconnecting { return 0.12 }
-        if isMuted { return 0 }
-        switch phase {
-        case .listening:
-            return CGFloat(inputMeter.inputLevel)
-        case .hearing:
-            return max(0.32, CGFloat(inputMeter.inputLevel) * 1.15)
-        case .speaking:
-            return CGFloat(max(max(inputMeter.outputLevel, outputMeter.outputLevel), 0.22))
-        case .thinking, .acting:
-            return 0.18
-        case .reconnecting:
-            return 0.12
-        case .connecting, .interrupted, .failed, .idle, .ended:
-            return 0.08
-        }
-    }
-
     var body: some View {
-        let scale = reduceMotion ? 1.0 : (1.0 + activeLevel * 0.24)
-        let haloScale = reduceMotion ? 1.05 : (1.12 + activeLevel * 0.36)
-
         Button(action: onTap) {
             ZStack {
                 Circle()
                     .fill(AmberTheme.accent.opacity(isMuted ? 0.06 : 0.14))
-                    .frame(width: 212, height: 212)
-                    .scaleEffect(haloScale)
+                    .frame(width: 144, height: 144)
                     .blur(radius: 18)
 
                 Circle()
@@ -1014,12 +1099,10 @@ private struct AmberVoiceOrbView: View {
                             endRadius: 112
                         )
                     )
-                    .frame(width: 158, height: 158)
-                    .scaleEffect(scale)
+                    .frame(width: 114, height: 114)
                     .overlay {
                         Circle()
                             .stroke(.white.opacity(0.35), lineWidth: 1.0)
-                            .scaleEffect(scale)
                     }
                     .shadow(color: AmberTheme.accent.opacity(isMuted ? 0.12 : 0.36), radius: 26, y: 10)
 
@@ -1035,11 +1118,10 @@ private struct AmberVoiceOrbView: View {
                         .foregroundStyle(.white.opacity(0.95))
                 }
             }
-            .frame(width: 240, height: 240)
+            .frame(width: 164, height: 164)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .animation(reduceMotion ? nil : .interactiveSpring(response: 0.18, dampingFraction: 0.72), value: activeLevel)
         .accessibilityLabel("Amber 语音声波球，当前\(statusTitle)")
     }
 
@@ -1058,40 +1140,101 @@ private struct AmberVoiceOrbView: View {
     }
 }
 
-private struct VoiceCallControlCircle: View {
-    let systemImage: String
-    let label: String
-    let tint: Color
-    let fill: Color?
-    let action: () -> Void
+private struct VoiceCallLyricsView: View {
+    let session: VoiceCallSession
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .title) private var currentSize: CGFloat = 26
+    @ScaledMetric(relativeTo: .title2) private var surroundingSize: CGFloat = 21
+    @State private var browsing = false
+
+    private var captions: [String] {
+        var lines = session.recentCaptions
+        let live = session.phase == .speaking ? session.liveAgentCaption : session.liveUserTranscript
+        if !live.isEmpty && live != lines.last { lines.append(live) }
+        var sentences: [String] = []
+        for text in lines {
+            text.enumerateSubstrings(in: text.startIndex..., options: .bySentences) { sentence, _, _, _ in
+                if let sentence { sentences.append(sentence) }
+            }
+        }
+        return sentences
+    }
 
     var body: some View {
-        VStack(spacing: 6) {
-            Button(action: action) {
-                Group {
-                    if let fill {
-                        Image(systemName: systemImage)
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(tint)
-                            .frame(width: 58, height: 58)
-                            .background(fill, in: Circle())
-                    } else {
-                        Image(systemName: systemImage)
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(tint)
-                            .frame(width: 58, height: 58)
-                            .composerDockGlass(cornerRadius: 29)
+        let reading = session.reading
+        let isFile = reading.state != .idle
+        let lines = isFile ? reading.chunks : captions
+        let focus = isFile ? reading.currentIndex : lines.count - 1
+        GeometryReader { bounds in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 24) {
+                        ForEach(lines.indices, id: \.self) { index in
+                            let active = index == focus
+                            let line = Text(verbatim: lines[index])
+                                .font(.system(size: active ? currentSize : surroundingSize,
+                                              weight: active ? .bold : .semibold))
+                                .lineSpacing(6)
+                                .multilineTextAlignment(.leading)
+                                .foregroundStyle(AmberTheme.foreground.opacity(active ? 1 : 0.32))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            Group {
+                                if isFile {
+                                    Button {
+                                        browsing = false
+                                        session.jumpToReadingChunk(at: index)
+                                        follow(index, proxy, animated: true)
+                                    } label: { line }
+                                    .buttonStyle(.plain)
+                                    .accessibilityHint("从这一段朗读")
+                                    .accessibilityAddTraits(active ? .isSelected : [])
+                                } else {
+                                    line
+                                }
+                            }
+                            .id(index)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, bounds.size.height / 2)
+                }
+                .scrollIndicators(.hidden)
+                .onScrollPhaseChange { _, phase in
+                    if phase == .interacting { browsing = true }
+                }
+                .onChange(of: focus, initial: true) { old, next in
+                    if !browsing { follow(next, proxy, animated: old != next) }
+                }
+                .onChange(of: isFile ? nil : lines.last) {
+                    if !browsing { follow(focus, proxy, animated: true) }
+                }
+                .mask(LinearGradient(stops: [
+                    .init(color: .clear, location: 0), .init(color: .black, location: 0.13),
+                    .init(color: .black, location: 0.86), .init(color: .clear, location: 1)
+                ], startPoint: .top, endPoint: .bottom))
+                .overlay(alignment: .bottomTrailing) {
+                    if browsing {
+                        Button {
+                            browsing = false
+                            follow(focus, proxy, animated: true)
+                        } label: {
+                            Image(systemName: "waveform").frame(width: 30, height: 30)
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .accessibilityLabel("回到当前句")
+                        .padding(.trailing, 20)
                     }
                 }
-                .contentShape(Circle())
             }
-            .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.92, haptic: .selection))
-
-            Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(AmberTheme.muted)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(label)
+    }
+
+    private func follow(_ index: Int, _ proxy: ScrollViewProxy, animated: Bool) {
+        guard index >= 0 else { return }
+        withAnimation(animated && !reduceMotion ? .easeOut(duration: 0.38) : nil) {
+            proxy.scrollTo(index, anchor: .center)
+        }
     }
 }

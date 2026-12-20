@@ -800,7 +800,15 @@ final class VoiceCallSession {
     var companionEndDate: Date? { pacing.companionEnd }
     var companionRemainingMinutes: Int? { pacing.remainingCompanionMinutes() }
 
+    private(set) var recentCaptions: [String] = []
+    private func rememberCaption(_ text: String) {
+        guard !text.isEmpty, reading.state == .idle else { return }
+        recentCaptions = Array(recentCaptions.suffix(7)) + [text]
+    }
+
     private(set) var reading = VoiceReading()
+    private(set) var readingRate: Double = 1
+    @ObservationIgnored private var betweenReadingChunks = false
     @ObservationIgnored private var readingTask: Task<Void, Never>?
     @ObservationIgnored private var awaitingReadingEnd = false
 
@@ -842,8 +850,11 @@ final class VoiceCallSession {
 
     private func handleReadingCommand(_ text: String) -> Bool {
         if let command = VoiceReading.command(text), reading.state != .idle {
-            if phase == .speaking { interruptAndListen(startASRNatively: false) }
-            pauseReading()
+            if command == .resume {
+                resumeReadingPlayback()
+                return true
+            }
+            stopReadingAudio()
             reading.apply(command)
             if reading.current != nil { playReadingChunk() }
             else if !isRealtimeFullDuplex { enterListeningState() }
@@ -869,8 +880,90 @@ final class VoiceCallSession {
         reading.pause()
     }
 
-    private func loadReading(_ source: VoiceReading.Source) {
+    func toggleReadingPlayback() {
+        if reading.state == .reading { pauseReadingManually() }
+        else { resumeReadingPlayback() }
+    }
+
+    func setReadingRate(_ rate: Double) {
+        guard !isRealtimeFullDuplex, reading.state != .idle, (0.5...2).contains(rate) else { return }
+        readingRate = rate
+        ttsPlayer.updateReadingRate(rate)
+    }
+
+    func pauseReadingManually() {
+        guard isActive, reading.state == .reading else { return }
+        reading.pause(manually: true)
+        if isRealtimeFullDuplex {
+            stopReadingAudio()
+            phase = .listening
+        } else {
+            pauseReading()
+            ttsPlayer.pauseReading()
+            isTTSStillPlaying = false
+            enterListeningState()
+        }
+    }
+
+    private var canStartReading: Bool {
+        isActive && !isAudioSessionInterrupted && phase != .connecting && phase != .reconnecting &&
+            !isPushToTalkActive && !isSpeakingInteractionPrompt
+    }
+
+    func resumeReadingPlayback() {
+        guard reading.state != .idle, reading.state != .reading else { return }
+        guard canStartReading else {
+            showTransientFallbackNotice("通话恢复后再继续朗读")
+            return
+        }
+        if !isRealtimeFullDuplex && ttsPlayer.isPaused {
+            reading.apply(.resume)
+            preparePromptSpeech(interruptible: true)
+            if !ttsPlayer.resumeReading() {
+                pauseReadingManually()
+                showTransientFallbackNotice("继续播放失败，请重试或点选段落")
+            }
+        } else if betweenReadingChunks && reading.state == .pausedManually {
+            reading.apply(.resume)
+            advanceReading()
+        } else {
+            stopReadingAudio()
+            reading.apply(.resume)
+            playReadingChunk()
+        }
+    }
+
+    func jumpToReadingChunk(at index: Int) {
+        guard reading.chunks.indices.contains(index) else { return }
+        guard canStartReading else {
+            showTransientFallbackNotice("通话恢复后再选择段落")
+            return
+        }
+        stopReadingAudio()
+        reading.jump(to: index)
+        playReadingChunk()
+    }
+
+    private func stopReadingAudio() {
+        let awaitingAudio = awaitingReadingEnd
         pauseReading()
+        if isRealtimeFullDuplex {
+            if awaitingAudio || phase == .speaking || levelMeter.outputLevel > 0 {
+                if awaitingAudio { transport?.interruptReadingPlayback() }
+                else { transport?.interruptPlayback() }
+                levelMeter.outputLevel = 0
+                realtimeAssistantBuffer = ""
+                liveAgentCaption = ""
+            }
+        } else if ttsPlayer.isPaused || phase == .speaking {
+            ttsPlayer.stop()
+            isTTSStillPlaying = false
+        }
+        betweenReadingChunks = false
+    }
+
+    private func loadReading(_ source: VoiceReading.Source) {
+        stopReadingAudio()
         reading = VoiceReading()
         readingTask = Task { [weak self] in
             let chunks = await Task.detached(priority: .userInitiated) { source.load() }.value
@@ -901,21 +994,27 @@ final class VoiceCallSession {
             }
         } else {
             hasReceivedTextInCurrentTurn = false
-            speakTransientPrompt(chunk, interruptible: true) { [weak self] in self?.readingChunkFinished() }
+            speakTransientPrompt(chunk, interruptible: true, readingRate: readingRate) { [weak self] in self?.readingChunkFinished() }
         }
     }
 
     private func readingChunkFinished() {
         guard reading.state == .reading else { return }
         awaitingReadingEnd = false
+        betweenReadingChunks = true
         readingTask = Task { [weak self] in
             repeat {
                 do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
             } while self?.isRealtimeFullDuplex == true && (self?.levelMeter.outputLevel ?? 0) >= 0.015
             guard let self, !Task.isCancelled, isActive, reading.state == .reading else { return }
-            reading.apply(.skip)
-            playReadingChunk()
+            advanceReading()
         }
+    }
+
+    private func advanceReading() {
+        betweenReadingChunks = false
+        reading.apply(.skip)
+        playReadingChunk()
     }
 
     var isRealtimeFullDuplex: Bool {
@@ -1234,6 +1333,8 @@ final class VoiceCallSession {
         callEngineMode = voicePrefs.callEngineMode
         interruptMode = voicePrefs.callInterruptMode
         asrMode = voicePrefs.asrMode
+        recentCaptions = []
+        readingRate = sharedSettings.activeTtsProfile().clampedSpeed
         showLiveTranscript = voicePrefs.showLiveTranscriptInCall
         speechLanguageCode = IOSTTSPlayer.resolvedAppLanguageCode()
         errorMessage = nil
@@ -1758,6 +1859,7 @@ final class VoiceCallSession {
         if reading.state == .reading, phase == .speaking { interruptAndListen(startASRNatively: false) }
         pauseReading()
         if handleReadingCommand(trimmed) { return }
+        rememberCaption(trimmed)
         let interaction = interactionAtSpeechStart
         resetUserUtterance()
         if phase == .speaking, transport?.hasActiveDelegation == true, !hasReceivedTextInCurrentTurn {
@@ -2044,7 +2146,7 @@ final class VoiceCallSession {
         }
         pendingUserTranscript.append(delta)
         if !pendingTurnStartedDelegation { phoneCommand(pendingUserTranscript, final: false) }
-        liveUserTranscript = String(pendingUserTranscript.suffix(120))
+        liveUserTranscript = pendingUserTranscript
     }
 
     private func handleRealtimeUserTurnCompleted(_ transcript: String, id _: String?) {
@@ -2075,6 +2177,7 @@ final class VoiceCallSession {
         }
 
         noteUserInteraction()
+        rememberCaption(resolvedText)
         if existingUserMsgId == nil { turnCount += 1 }
         if let viewModel = boundViewModel, let callConversation {
             if let existingUserMsgId {
@@ -2913,17 +3016,7 @@ final class VoiceCallSession {
         }
     }
 
-    /// Speaks a short system prompt (approval announcement, reprompt, or image summary)
-    /// in cascaded mode without cancelling any underlying pending run, then returns to listening.
-    private func speakTransientPrompt(_ text: String, interruptible: Bool = false, completion: (() -> Void)? = nil) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isActive, !isRealtimeFullDuplex, !trimmed.isEmpty, !isAudioSessionInterrupted else { return }
-        let store = boundSettingsStore ?? IOSSharedSettingsStore()
-        let profile = store.activeTtsProfile()
-        let apiKey = store.resolvedTtsApiKey(for: profile)
-        let baseUrl = store.resolvedTtsBaseUrl(for: profile)
-        liveAgentCaption = String(trimmed.prefix(120))
-        let generation = callGeneration
+    private func preparePromptSpeech(interruptible: Bool) {
         asrService?.stopListening()
         resetUserUtterance()
         isSpeakingASRActive = false
@@ -2932,7 +3025,22 @@ final class VoiceCallSession {
         if interruptible { phase = .speaking }
         updatePipelineSpeakingGate()
         if interruptible { updateSpeakingASR() }
+    }
+
+    /// Speaks a short system prompt (approval announcement, reprompt, or image summary)
+    /// in cascaded mode without cancelling any underlying pending run, then returns to listening.
+    private func speakTransientPrompt(_ text: String, interruptible: Bool = false, readingRate: Double? = nil, completion: (() -> Void)? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isActive, !isRealtimeFullDuplex, !trimmed.isEmpty, !isAudioSessionInterrupted else { return }
+        let store = boundSettingsStore ?? IOSSharedSettingsStore()
+        let profile = store.activeTtsProfile()
+        let apiKey = store.resolvedTtsApiKey(for: profile)
+        let baseUrl = store.resolvedTtsBaseUrl(for: profile)
+        liveAgentCaption = trimmed
+        let generation = callGeneration
+        preparePromptSpeech(interruptible: interruptible)
         ttsPlayer.beginStreamingSession(
+            readingRate: readingRate,
             profile: profile,
             apiKey: apiKey,
             baseUrl: baseUrl,
@@ -3072,7 +3180,7 @@ final class VoiceCallSession {
             }
             let cleaned = SpeechTextNormalizer.normalizeForSpeech(delta)
             if !cleaned.isEmpty {
-                liveAgentCaption = String((liveAgentCaption + cleaned).suffix(120))
+                liveAgentCaption.append(cleaned)
             }
             return
         }
@@ -3094,7 +3202,7 @@ final class VoiceCallSession {
         }
         let cleaned = SpeechTextNormalizer.normalizeForSpeech(delta)
         if !cleaned.isEmpty {
-            liveAgentCaption = String((liveAgentCaption + cleaned).suffix(120))
+            liveAgentCaption.append(cleaned)
         }
         if !isAudioSessionInterrupted { ttsPlayer.feedStreamingDelta(delta) }
         if let notice = ttsPlayer.fallbackNotice {
@@ -3123,6 +3231,7 @@ final class VoiceCallSession {
             if awaitingReadingEnd && !isAcknowledgement && (!finalText.isEmpty || !buffered.isEmpty) {
                 readingChunkFinished()
             }
+            rememberCaption(finalText.isEmpty ? buffered : finalText)
             persistAssistantTranscript(finalText.isEmpty ? buffered : finalText)
             if isAcknowledgement {
                 realtimeAcknowledgementBuffer = ""
@@ -3140,6 +3249,7 @@ final class VoiceCallSession {
         thinkingCueTask?.cancel()
         thinkingCueTask = nil
         didAgentFinishStreamingText = true
+        rememberCaption(liveAgentCaption)
         ttsPlayer.finishStreamingSession()
         if !ttsPlayer.isSpeaking && (phase == .thinking || phase == .acting || phase == .speaking) {
             handleTTSPlaybackFinishedAll()
@@ -3276,11 +3386,13 @@ final class VoiceCallSession {
         }
         audioPipeline.onBargeInDetected = { [weak self] in
             guard let self, self.isSpeakingASRActive else { return }
-            if self.reading.state == .reading { self.pauseReading() }
+            let wasReading = self.reading.state == .reading
             self.patience.detect(at: self.uptimeProvider())
             self.asrService?.setEndpointSilenceFloor(self.activeEndpointSilenceFloorSeconds)
             if self.asrService?.usesPreRollBargeIn == true {
                 self.asrService?.notifyBargeInDetected()
+                self.interruptAndListen(startASRNatively: false)
+            } else if wasReading {
                 self.interruptAndListen(startASRNatively: false)
             }
         }
@@ -3781,6 +3893,7 @@ final class VoiceCallSession {
     ) {
         if let run = activePhoneRun { IOSPhoneControlController.shared.cancelPhoneRun(runID: run) }
         pauseReading()
+        betweenReadingChunks = false
         reading = VoiceReading()
         phoneBinding = nil
         callGeneration &+= 1

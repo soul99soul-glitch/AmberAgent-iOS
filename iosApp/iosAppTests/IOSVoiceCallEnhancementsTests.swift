@@ -2918,6 +2918,11 @@ private final class RecordingCompanionTTS: CloudTTSSynthesizing, @unchecked Send
 
 @MainActor
 private final class ImmediateCompanionAudioBackend: StreamingAudioPlaybackBackend {
+    var playbackRate: Float = 1
+    var isPaused = false
+    func pause() { isPaused = true }
+    func resume() -> Bool { isPaused = false; return true }
+
     var onFinishedChunk: (() -> Void)?
     var onOutputLevelChanged: ((Float) -> Void)?
 

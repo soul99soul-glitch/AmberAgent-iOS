@@ -2,6 +2,7 @@ import CoreLocation
 import AVFoundation
 import os
 import UIKit
+import SwiftUI
 import XCTest
 @preconcurrency import Shared
 @testable import iosApp
@@ -1579,6 +1580,120 @@ final class IOSVoiceCallSessionTests: XCTestCase {
 
     // MARK: - Helpers
 
+    func testReadingLyricsPresentation() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let profile = TtsEngineProfile(id: "lyrics", name: "Read", provider: .openaiCompatible,
+            baseUrl: "https://example.test/v1", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
+            model: "tts", voiceId: "coral", speed: 1, instructions: "", streaming: true)
+        settings.upsertTtsProfile(profile, apiKey: "test-only", activate: true)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let transport = StubVoiceCallTransport()
+        let pipeline = StubVoiceAudioPipeline()
+        let playback = StubCallAudioBackend()
+        let player = IOSTTSPlayer(cloudSynthesizer: StubCallCloudTTS(), playbackBackend: playback)
+        let session = VoiceCallSession(permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: pipeline, ttsPlayer: player,
+            asrFactory: { _ in StubVoiceASRService() }, transportFactory: { transport })
+        await session.startCall(viewModel: vm, sharedSettings: settings, agentDisplayName: "赵匡胤")
+        defer { session.endCall() }
+        session.showLiveTranscript = true
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: VoiceCallImmersiveOverlayView(
+            session: session, ttsLevelMeter: player.levelMeter, onPickFile: {}
+        ))
+        window.rootViewController = host
+        window.overrideUserInterfaceStyle = .dark
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func capture(_ name: String, region: CGRect? = nil) async throws {
+            try await Task.sleep(for: .milliseconds(650))
+            let image = UIGraphicsImageRenderer(bounds: region ?? window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        let bottom = window.bounds.maxY - window.safeAreaInsets.bottom
+        let controls = CGRect(x: 0, y: bottom - 146, width: window.bounds.width,
+                              height: 146 + window.safeAreaInsets.bottom)
+        session.toggleSpeakerRoute()
+        XCTAssertEqual(session.audioRoute, .receiver)
+        pipeline.onInputLevelChanged?(0.56)
+        try await capture("voice-listening", region: controls)
+        pipeline.onInputLevelChanged?(0)
+        session.toggleSpeakerRoute()
+        XCTAssertEqual(session.audioRoute, .speaker)
+        session.handleCommittedUserTranscript("今晚读点什么？")
+        transport.callbacks?.onAssistantTextDelta("读一段西湖的夜色吧。")
+        transport.callbacks?.onAssistantTurnCompleted()
+        XCTAssertEqual(session.recentCaptions.suffix(2), ["今晚读点什么？", "读一段西湖的夜色吧。"])
+        playback.onOutputLevelChanged?(0.42)
+        try await capture("voice-captions")
+        let text = """
+        船夫收了桨，小舟从桥下缓缓穿过。
+        云从山后升起，慢慢拂过湖面。
+        远处的渔船亮起一点灯火。
+        今夜没有风，水面像一面镜子，映着满天星斗。
+        岸边的茶楼还没打烊。
+        隔着半扇窗，有人在弹一支旧曲。
+        琴声时断时续，最后一声落在水里。
+        我问船夫，还要多久才能到岸。
+        他指了指前面那排柳树。
+        柳梢轻轻碰着船篷。
+        转过一道弯，石阶就在眼前。
+        一只猫蹲在最下面那级台阶上。
+        它望了我一眼，又转过头去。
+        船夫把缆绳系在木桩上。
+        我回头去看，湖面已经起了薄雾。
+        只有那一点灯火还在。
+        """
+        let file = SelectedDocumentReadResult(fileName: "湖上夜话.md", fileType: "text", totalBytes: Int64(text.utf8.count),
+            bytesRead: text.utf8.count, characterCount: text.count, preview: text, isTruncated: false, note: nil)
+        XCTAssertTrue(session.sendCallText("", file: file))
+        for _ in 0..<100 where session.reading.state == .idle { try await Task.sleep(for: .milliseconds(10)) }
+        session.jumpToReadingChunk(at: 2)
+        XCTAssertEqual(session.reading.currentIndex, 2)
+        XCTAssertEqual(session.reading.chunks.count, 16)
+        session.setReadingRate(1.25)
+        playback.onOutputLevelChanged?(0.08)
+        try await capture("voice-quiet", region: controls)
+        playback.onOutputLevelChanged?(0.78)
+        try await capture("voice-reading")
+        try await capture("voice-controls", region: controls)
+        session.pauseReadingManually()
+        XCTAssertEqual(player.levelMeter.outputLevel, 0)
+        try await capture("voice-paused", region: controls)
+        pipeline.currentRoute = .bluetooth
+        pipeline.onRouteChanged?(.bluetooth)
+        session.toggleMute()
+        session.toggleLiveTranscript()
+        try await capture("voice-muted-headphones", region: controls)
+    }
+
+    func testReadingManualPauseAndJumpBoundaries() {
+        var reading = VoiceReading()
+        reading.start(title: "月色", chunks: ["甲", "乙"])
+        reading.pause(manually: true)
+        reading.pause()
+        reading.jump(to: -1)
+        reading.jump(to: 2)
+        XCTAssertEqual(reading.state, .pausedManually)
+        XCTAssertNil(reading.current)
+        reading.apply(.resume)
+        XCTAssertEqual(reading.current, "甲")
+        reading.pause()
+        XCTAssertEqual(reading.state, .pausedForChat)
+        reading.jump(to: 1)
+        XCTAssertEqual(reading.current, "乙")
+        reading.apply(.skip)
+        XCTAssertEqual(reading.state, .completed)
+        reading.apply(.resume)
+        XCTAssertEqual(reading.current, "甲")
+    }
+
     func testReadingMarkdownAndBoundaries() {
         XCTAssertEqual(VoiceReading.split("# 第一章\n\n> **月光**和[星星](https://example.org)\n---\n_夜_ *风* \u{60}雨\u{60}"),
                        ["第一章\n\n月光和星星\n\n夜 风 雨"])
@@ -1638,6 +1753,20 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(750))
         XCTAssertEqual(session.reading.currentIndex, 1)
         XCTAssertTrue(transport.contexts.last?.contains("乙") == true)
+        session.setReadingRate(1.75)
+        XCTAssertEqual(session.readingRate, 1)
+        session.pauseReadingManually()
+        XCTAssertEqual(transport.playbackInterrupts, 1)
+        XCTAssertEqual(session.reading.state, .pausedManually)
+        transport.callbacks?.onAssistantTranscriptCompleted?("乙", false)
+        session.resumeReadingPlayback()
+        for _ in 0..<60 where transport.contexts.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(transport.contexts.count, 3)
+        XCTAssertTrue(transport.contexts.last?.contains("乙") == true)
+        session.jumpToReadingChunk(at: 2)
+        for _ in 0..<60 where transport.contexts.count < 4 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(transport.contexts.last?.contains("丙") == true)
+        session.jumpToReadingChunk(at: 1)
         transport.callbacks?.onUserTranscriptDelta?("u","等一下")
         XCTAssertEqual(session.reading.state, .pausedForChat)
         transport.callbacks?.onUserTurnCompleted?("u","接着读")
@@ -1658,7 +1787,7 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         let settings = makeIsolatedSettingsStore()
         let profile = TtsEngineProfile(id: "read", name: "Read", provider: .openaiCompatible,
             baseUrl: "https://example.test/v1", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
-            model: "tts", voiceId: "coral", speed: 1, instructions: "", streaming: true)
+            model: "tts", voiceId: "coral", speed: 1.25, instructions: "", streaming: true)
         settings.upsertTtsProfile(profile, apiKey: "test-only", activate: true)
         let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
         let transport = StubVoiceCallTransport()
@@ -1674,7 +1803,23 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(session.reading.chunks.count, 2)
         XCTAssertEqual(session.reading.currentIndex, 0)
         XCTAssertTrue(transport.submittedUtterances.isEmpty)
-        var finished = 0
+        XCTAssertEqual(backend.playbackRate, 1.25)
+        XCTAssertEqual(cloud.recordedRequests().first?.profile.speed, 1)
+        session.toggleReadingPlayback()
+        XCTAssertTrue(backend.isPaused)
+        XCTAssertEqual(session.phase, .listening)
+        session.setReadingRate(1.5)
+        XCTAssertEqual(backend.playbackRate, 1.5)
+        session.handleCommittedUserTranscript("继续念")
+        XCTAssertEqual(session.phase, .speaking)
+        XCTAssertFalse(backend.isPaused)
+        XCTAssertEqual(backend.playedCount, 1)
+        session.pauseReadingManually()
+        session.jumpToReadingChunk(at: 1)
+        XCTAssertEqual(backend.lastInterruptFadeOutMs, 0)
+        XCTAssertEqual(session.reading.currentIndex, 1)
+        session.jumpToReadingChunk(at: 0)
+        var finished = 1
         for _ in 0..<200 where session.reading.state != .completed {
             if backend.playedCount > finished {
                 finished += 1
@@ -1684,6 +1829,8 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         }
         XCTAssertEqual(session.reading.state, .completed)
         XCTAssertTrue(cloud.recordedRequests().last?.text.contains("第二段") == true)
+        XCTAssertEqual(backend.playbackRate, 1.5)
+        XCTAssertTrue(cloud.recordedRequests().allSatisfy { $0.profile.speed == 1 })
     }
 
     func testReadingFindsPreviousDocument() async throws {
@@ -1834,6 +1981,8 @@ private final class StubVoiceCallTransport: VoiceCallTransport {
     let transportName = "stub"
     var handlesFullDuplexAudio = false
     var beforeInjection: (() async -> Void)?
+    var playbackInterrupts = 0
+    func interruptPlayback() { playbackInterrupts += 1 }
     var contexts: [String] = []
     var channels: [CodexRealtimeContextAppendChannel?] = []
     func injectRealtimeContext(_ text: String, channel: CodexRealtimeContextAppendChannel?) async {
@@ -1882,6 +2031,11 @@ private final class RecordingMiniMaxCallTTS: CloudTTSSynthesizing, @unchecked Se
 
 @MainActor
 private final class StubCallAudioBackend: StreamingAudioPlaybackBackend {
+    var playbackRate: Float = 1
+    var isPaused = false
+    func pause() { isPaused = true }
+    func resume() -> Bool { isPaused = false; return true }
+
     var onFinishedChunk: (() -> Void)?
     var onOutputLevelChanged: ((Float) -> Void)?
     var lastInterruptFadeOutMs: Int?

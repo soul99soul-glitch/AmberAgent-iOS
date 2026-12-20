@@ -9,8 +9,39 @@ extension ChatView {
 
     func handleSelectedFileImport(_ result: Result<[URL], Error>) {
         let selectionConversationId = attachmentPickerState.fileImporterConversationId
+        let readingCallId = attachmentPickerState.readingCallId
+        attachmentPickerState.readingCallId = nil
         attachmentPickerState.fileImporterConversationId = nil
         guard selectionConversationId == currentConversationIdString else { return }
+        if let readingCallId {
+            guard readingCallId == voiceCallSession.imageHandoffCallId, let documentStore else { return }
+            guard case .success(let urls) = result, let url = urls.first,
+                  VoiceReading.Source.supports(url.lastPathComponent) else {
+                voiceCallSession.reportImageHandoffError("请选择 Markdown 或 TXT 文件")
+                return
+            }
+            attachmentPickerState.isProcessingSelectedFile = true
+            Task { @MainActor in
+                defer { attachmentPickerState.isProcessingSelectedFile = false }
+                let preview = await DocumentAccessStore.previewFileForWorkspace(
+                    url: url, fileType: UTType(filenameExtension: url.pathExtension)?.identifier ?? UTType.text.identifier,
+                    maxReadableBytes: documentStore.maxReadableBytes,
+                    maxPreviewBytes: documentStore.maxPreviewBytes,
+                    maxPreviewCharacters: documentStore.maxPreviewCharacters
+                )
+                guard selectionConversationId == currentConversationIdString,
+                      readingCallId == voiceCallSession.imageHandoffCallId else { return }
+                switch preview {
+                case .success(let file):
+                    if !voiceCallSession.sendCallText("", file: file) {
+                        voiceCallSession.reportImageHandoffError("暂时无法朗读，请稍后重新选择")
+                    }
+                case .failure(let error):
+                    voiceCallSession.reportImageHandoffError("文件读取失败：\(error.localizedDescription)")
+                }
+            }
+            return
+        }
         guard let documentStore else {
             viewModel.selectedFileContextError = IOSAppLocalization.string(
                 "文件选择器未连接。",
@@ -89,7 +120,18 @@ extension ChatView {
 
     // MARK: - Attachment panel actions
 
+    func presentReadingFileImporter() {
+        guard let callId = voiceCallSession.imageHandoffCallId, documentStore != nil,
+              !attachmentPickerState.isProcessingSelectedFile else {
+            voiceCallSession.reportImageHandoffError("暂时无法选择文件，请稍后重试")
+            return
+        }
+        presentFileImporter()
+        attachmentPickerState.readingCallId = callId
+    }
+
     func presentFileImporter() {
+        attachmentPickerState.readingCallId = nil
         guard !attachmentPickerState.isProcessingSelectedFile else {
             viewModel.selectedFileContextError = "正在读取已选文件，请完成后再选择。"
             return

@@ -13,7 +13,7 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         super.tearDown()
     }
 
-    // MARK: - Step 1: POST realtime/calls Request Construction & 9 Official Voices
+    // MARK: - Step 1: POST realtime/calls Request Construction & Voice Selection
 
     func testCreateCallNegotiatesAndCachesOnlyOnModelRejection() async throws {
         let credentials = CodexRealtimeCredentials(accessToken: "stub", accountId: "test", providerId: "test")
@@ -35,6 +35,8 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
             let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
             let session = try XCTUnwrap(body?["session"] as? [String: Any])
             XCTAssertNil(session["voice"])
+            let audio = try XCTUnwrap(session["audio"] as? [String: [String: String]])
+            XCTAssertEqual(audio["output"]?["voice"], "cove")
             XCTAssertNil(session["speech_eagerness"])
             return try XCTUnwrap(session["model"] as? String)
         }
@@ -43,8 +45,10 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         let otherEndpoint = await cache.preferred(URL(string: "https://other.invalid")!, credentials.accountId)
         XCTAssertEqual(otherAccount, 0)
         XCTAssertEqual(otherEndpoint, 0)
-        for code in [400, 404, 403, 429, 500] {
-            let failure = response(code, code == 400 || code == 404 ? "invalid_request: bad SDP" : "unsupported model")
+        for (code, message) in [(400, "invalid_request: bad SDP"), (404, "invalid_request: bad SDP"),
+                                (400, "voice session expired"), (422, "unsupported video SDP"),
+                                (403, "unsupported model"), (429, "unsupported voice"), (500, "unsupported model")] {
+            let failure = response(code, message)
             let transport = StubHTTPTransport(responses: [failure, ok])
             let denied = CodexRealtimeSignalingClient(credentialProvider: provider, httpTransport: transport, modelCache: .init())
             do {
@@ -105,7 +109,9 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         let session = try XCTUnwrap(body["session"] as? [String: Any])
         XCTAssertEqual(session["model"] as? String, "gpt-live-1.2-codex")
         XCTAssertEqual(session["instructions"] as? String, "你是 Amber，用自然口语聊天。")
-        XCTAssertNil(session["audio"], "Frameless Bidi (quicksilver=v2) session payload must omit audio")
+        let audio = try XCTUnwrap(session["audio"] as? [String: [String: String]])
+        XCTAssertEqual(audio, ["output": ["voice": "juniper"]])
+        XCTAssertNil(session["voice"])
         let delegation = try XCTUnwrap(session["delegation"] as? [String: Any])
         XCTAssertEqual(delegation["type"] as? String, "client")
         XCTAssertEqual(delegation["ack_filler"] as? Bool, true)
@@ -115,8 +121,33 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertEqual(items[1]["role"] as? String, "assistant")
     }
 
-    func testAllNineOfficialVoicesAndSettingsBackwardCompatibility() throws {
-        let expectedVoices = ["cove", "juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol"]
+    func testVoiceCatalogAndSettingsBackwardCompatibility() throws {
+        let mandarin = ["wutong", "yulan"]
+        let american = ["breeze", "ember", "juniper", "cove", "sol", "spruce", "bubbie", "maple"]
+        let legacy = american + ["arbor", "vale"]
+        let additional = ["bailin", "tanyang", "halo", "vesper", "pearl", "quartz", "ripple", "willow", "stone", "aabha"]
+        let expectedVoices = mandarin + legacy + additional
+        XCTAssertEqual(CodexRealtimeVoice.Group.allCases.flatMap(\.voices), CodexRealtimeVoice.allCases)
+        XCTAssertEqual(CodexRealtimeVoice.Group.mandarin.voices.map(\.shortLabel), ["梧桐", "玉兰"])
+        XCTAssertEqual(CodexRealtimeVoice.Group.american.voices.map(\.rawValue), american)
+        let credentials = CodexRealtimeCredentials(accessToken: "stub", accountId: "test", providerId: "test")
+        for voice in CodexRealtimeVoice.allCases {
+            let json = Data(#"{"codexRealtimeVoice":"\#(voice.rawValue)"}"#.utf8)
+            let settings = try JSONDecoder().decode(IOSVoiceSettings.self, from: json)
+            XCTAssertEqual(settings.codexRealtimeVoice, voice)
+            XCTAssertEqual(try JSONEncoder().encode(voice), Data("\"\(voice.rawValue)\"".utf8))
+            for model in CodexRealtimeConstants.modelFallbackChain {
+                let request = try CodexRealtimeWireProtocol.makeCreateCallRequest(
+                    offerSDP: "v=0", voice: voice, instructions: "test", credentials: credentials, sessionId: "id", model: model
+                )
+                let expected = model == "gpt-live-1.1-codex" && !legacy.contains(voice.rawValue) ? "cove" : voice.rawValue
+                XCTAssertEqual(try requestedVoice(request), expected)
+            }
+        }
+        let unknown = Data(#"{"codexRealtimeVoice":"future","systemSpeechSpeed":1.5}"#.utf8)
+        let preserved = try JSONDecoder().decode(IOSVoiceSettings.self, from: unknown)
+        XCTAssertEqual(preserved.codexRealtimeVoice, .cove)
+        XCTAssertEqual(preserved.systemSpeechSpeed, 1.5)
         XCTAssertEqual(CodexRealtimeVoice.allCases.map(\.rawValue), expectedVoices)
         XCTAssertEqual(CodexRealtimeVoice.defaultVoice, .cove)
 
@@ -138,6 +169,45 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertEqual(decoded.codexRealtimeVoice, .cove)
         XCTAssertEqual(decoded.systemSpeechSpeed, 1.25, accuracy: 0.001)
         XCTAssertFalse(decoded.showLiveTranscriptInCall)
+    }
+
+    private func requestedVoice(_ request: URLRequest) throws -> String? {
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        let session = try XCTUnwrap(body["session"] as? [String: Any])
+        guard let audio = session["audio"] else { return nil }
+        let output = try XCTUnwrap(audio as? [String: [String: String]])
+        return try XCTUnwrap(output["output"]?["voice"])
+    }
+
+    func testVoiceNegotiationPreservesSelectionAndFallsBackOnlyOnExplicitRejection() async throws {
+        let credentials = CodexRealtimeCredentials(accessToken: "stub", accountId: "test", providerId: "test")
+        let provider = StubCredentialProvider(result: .success(credentials))
+        func response(_ code: Int, _ body: String) -> (Data, HTTPURLResponse) {
+            (Data(body.utf8), HTTPURLResponse(url: CodexRealtimeWireProtocol.makeCreateCallURL(), statusCode: code,
+                httpVersion: nil, headerFields: ["Location": "/realtime/calls/rtc_voice"])!)
+        }
+        let ok = response(201, "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+        let cache = CodexRealtimeSignalingClient.ModelCache()
+        await cache.remember(2, for: CodexRealtimeConstants.defaultCodexBaseURL, account: "test")
+        let rejected = response(400, #"{"error":{"param":"session.audio.output.voice"}}"#)
+        let transport = StubHTTPTransport(responses: [rejected, ok, ok])
+        let client = CodexRealtimeSignalingClient(credentialProvider: provider, httpTransport: transport, modelCache: cache)
+        for _ in 0..<2 {
+            let result = try await client.createCall(offerSDP: "v=0", voice: .wutong, instructions: "test")
+            XCTAssertEqual(result.model, "gpt-live-1.2")
+        }
+        let requests = await transport.requests
+        XCTAssertEqual(try requests.map(requestedVoice), ["wutong", "wutong", "wutong"])
+
+        for fieldRejected in [true, false] {
+            let failure = response(422, fieldRejected ? "Unknown parameter: session.audio" : "Invalid voice: yulan")
+            let http = StubHTTPTransport(responses: [failure, failure, ok])
+            let attempt = CodexRealtimeSignalingClient(credentialProvider: provider, httpTransport: http, modelCache: .init())
+            let result = try await attempt.createCall(offerSDP: "v=0", voice: .yulan, instructions: "test")
+            XCTAssertEqual(result.model, "gpt-live-1.2")
+            let sent = await http.requests
+            XCTAssertEqual(try sent.map(requestedVoice), ["yulan", "yulan", fieldRejected ? nil : "cove"])
+        }
     }
 
     // MARK: - Answer SDP Unwrapping & RFC 4566 CRLF Normalization

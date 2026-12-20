@@ -692,6 +692,7 @@ protocol VoiceCallTransport: AnyObject {
     func toggleSpeakerRoute()
     /// Silence the current spoken reply without cancelling work delegated by the call.
     func interruptPlayback()
+    func interruptReadingPlayback()
     func cancelCurrentTurn()
     func stopForReconnect()
     func stop()
@@ -711,6 +712,7 @@ extension VoiceCallTransport {
     func setRemoteVolume(_ value: Double) {}
     func toggleSpeakerRoute() {}
     func interruptPlayback() {}
+    func interruptReadingPlayback() { interruptPlayback() }
     func stopForReconnect() { stop() }
 }
 

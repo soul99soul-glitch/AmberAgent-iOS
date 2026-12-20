@@ -1058,6 +1058,14 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
         isAssistantSpeaking = false
     }
 
+    func interruptReadingPlayback() {
+        // The request can already be on the wire before the first audio frame arrives.
+        playbackInterrupted = true
+        interruptPlayback()
+        // Finish the old partial now, before a jump can arm the next segment.
+        finalizePendingAssistantTranscriptIfNeeded()
+    }
+
     func cancelCurrentTurn() {
         interruptPlayback()
         if let activeDelegation { handleToolCallCancellation([activeDelegation.id]) }

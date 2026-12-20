@@ -17,6 +17,9 @@ final class VoiceAudioLevelMeter {
 protocol StreamingAudioPlaybackBackend: AnyObject {
     var onFinishedChunk: (() -> Void)? { get set }
     var onOutputLevelChanged: ((Float) -> Void)? { get set }
+    var playbackRate: Float { get set }
+    func pause()
+    func resume() -> Bool
     func play(audioData: Data) throws
     func interrupt(fadeOutMs: Int)
     func stopImmediately()
@@ -28,6 +31,22 @@ protocol StreamingAudioPlaybackBackend: AnyObject {
 final class AVAudioStreamingPlaybackBackend: NSObject, StreamingAudioPlaybackBackend, AVAudioPlayerDelegate {
     var onFinishedChunk: (() -> Void)?
     var onOutputLevelChanged: ((Float) -> Void)?
+
+    var playbackRate: Float = 1 {
+        didSet { activePlayer?.rate = playbackRate }
+    }
+
+    func pause() {
+        activePlayer?.pause()
+        stopMeterTimer()
+        onOutputLevelChanged?(0)
+    }
+
+    func resume() -> Bool {
+        guard activePlayer?.play() == true else { return false }
+        startMeterTimer()
+        return true
+    }
 
     private var activePlayer: AVAudioPlayer?
     private var meterTimer: Timer?
@@ -44,6 +63,8 @@ final class AVAudioStreamingPlaybackBackend: NSObject, StreamingAudioPlaybackBac
         player.delegate = self
         player.isMeteringEnabled = true
         player.volume = 1.0
+        player.enableRate = true
+        player.rate = playbackRate
         player.prepareToPlay()
         guard player.play() else {
             throw CloudTTSError.invalidResponse("无法启动音频播放")
@@ -160,6 +181,7 @@ final class StreamingAudioPlayer {
     private var queue: [QueuedSentence] = []
     private var nextSequence = 0
     private var sessionGeneration = 0
+    private var isPaused = false
     private var isPlayingCurrent = false
     private var isWaitingForFallbackCompletion = false
     private var streamFinished = false
@@ -190,11 +212,33 @@ final class StreamingAudioPlayer {
         }
     }
 
-    func startSession(config: SynthesisConfig) {
+    var playbackRate: Float {
+        get { backend.playbackRate }
+        set { backend.playbackRate = newValue }
+    }
+
+    func pause() {
+        guard isActiveSession, !isPaused else { return }
+        isPaused = true
+        if isPlayingCurrent { backend.pause() }
+        onOutputLevelChanged?(0)
+    }
+
+    @discardableResult
+    func resume() -> Bool {
+        guard isPaused else { return true }
+        if isPlayingCurrent && !backend.resume() { return false }
+        isPaused = false
+        playNextIfReady()
+        return true
+    }
+
+    func startSession(config: SynthesisConfig, playbackRate: Float = 1) {
         if isActiveSession {
             stop(fadeOutMs: 0)
         }
         sessionGeneration &+= 1
+        self.playbackRate = playbackRate
         self.config = config
         self.streamFinished = false
         self.isActiveSession = true
@@ -227,6 +271,7 @@ final class StreamingAudioPlayer {
         }
         queue.removeAll()
         nextSequence = 0
+        isPaused = false
         isPlayingCurrent = false
         isWaitingForFallbackCompletion = false
         streamFinished = false
@@ -289,7 +334,7 @@ final class StreamingAudioPlayer {
     }
 
     private func playNextIfReady() {
-        guard isActiveSession, !isPlayingCurrent, !isWaitingForFallbackCompletion else { return }
+        guard isActiveSession, !isPaused, !isPlayingCurrent, !isWaitingForFallbackCompletion else { return }
         guard let head = queue.first, let outcome = head.outcome else {
             checkSessionCompletion()
             return
@@ -333,7 +378,7 @@ final class StreamingAudioPlayer {
     }
 
     private func checkSessionCompletion() {
-        guard isActiveSession, streamFinished, !isPlayingCurrent, !isWaitingForFallbackCompletion, queue.isEmpty else {
+        guard isActiveSession, !isPaused, streamFinished, !isPlayingCurrent, !isWaitingForFallbackCompletion, queue.isEmpty else {
             return
         }
         isActiveSession = false

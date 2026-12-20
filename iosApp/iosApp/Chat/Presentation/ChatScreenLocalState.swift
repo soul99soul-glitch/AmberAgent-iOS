@@ -334,6 +334,7 @@ struct ChatAttachmentPickerState {
     var isPhotoPickerPresented = false
     var photoPickerItems: [PhotosPickerItem] = []
     var fileImporterConversationId: String?
+    var readingCallId: String?
     var isProcessingSelectedFile = false
     var photoSelection: ImageSelection?
 }

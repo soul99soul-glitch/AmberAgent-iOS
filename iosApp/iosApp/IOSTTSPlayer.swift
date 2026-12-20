@@ -32,6 +32,8 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     @ObservationIgnored private var isSystemStreamFinished = true
     @ObservationIgnored private var playbackActivationCancellation: OSAllocatedUnfairLock<Bool>?
 
+    private(set) var isPaused = false
+    @ObservationIgnored private var readingRate: Double?
     var isSpeaking = false
     var speakingMessageId: String?
     var lastError: String?
@@ -214,6 +216,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     /// and live full-duplex voice calls).
     func beginStreamingSession(
         onPlaybackStarted: (@MainActor () -> Void)? = nil,
+        readingRate: Double? = nil,
         profile: TtsEngineProfile,
         apiKey: String?,
         baseUrl: String,
@@ -225,6 +228,10 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         if activeStreamingConfig != nil || currentUtterance != nil {
             stop()
         }
+        // Reading applies speed at playback only, including audio synthesized ahead of time.
+        var profile = profile
+        if readingRate != nil { profile.speed = 1 }
+        self.readingRate = readingRate
         streamChunker.reset()
         self.onPlaybackStarted = onPlaybackStarted
         onFinishedAllCallback = onFinishedAll
@@ -258,7 +265,8 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
 
         if canUseCloud {
             cloudPlayer.startSession(
-                config: .init(profile: profile, apiKey: trimmedKey, baseUrl: baseUrl)
+                config: .init(profile: profile, apiKey: trimmedKey, baseUrl: baseUrl),
+                playbackRate: Float(readingRate ?? 1)
             )
         }
     }
@@ -287,10 +295,41 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
+    func updateReadingRate(_ rate: Double) {
+        guard readingRate != nil else { return }
+        readingRate = rate
+        cloudPlayer.playbackRate = Float(rate)
+    }
+
+    func pauseReading() {
+        guard readingRate != nil, !isPaused else { return }
+        isPaused = true
+        cloudPlayer.pause()
+        if currentUtterance != nil { _synthesizer?.pauseSpeaking(at: .immediate) }
+        levelMeter.outputLevel = 0
+    }
+
+    func resumeReading() -> Bool {
+        guard isPaused else { return false }
+        if currentUtterance != nil, let synth = _synthesizer, synth.isPaused {
+            guard synth.continueSpeaking() else { return false }
+            levelMeter.outputLevel = 0.42
+        }
+        isPaused = false
+        guard cloudPlayer.resume() else {
+            isPaused = true
+            return false
+        }
+        if activeStreamingConfig?.usesCloud == false { startNextSystemUtterance() }
+        return true
+    }
+
     /// Interrupts playback smoothly (50ms fade-out for cloud audio, immediate stop for system TTS).
     func interrupt(fadeOutMs: Int = 50) {
         cancelPlaybackActivation()
         activeStreamingConfig = nil
+        isPaused = false
+        readingRate = nil
         streamChunker.reset()
         onPlaybackStarted = nil
         onFinishedAllCallback = nil
@@ -342,7 +381,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func startNextSystemUtterance() {
-        guard currentUtterance == nil else { return }
+        guard !isPaused, currentUtterance == nil else { return }
         guard !pendingSystemUtterances.isEmpty else {
             if activeStreamingConfig?.usesCloud != true && isSystemStreamFinished {
                 handlePlaybackSessionCompleted()
@@ -354,7 +393,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         if let voice = AVSpeechSynthesisVoice(language: next.language) {
             utterance.voice = voice
         }
-        utterance.rate = next.rate
+        utterance.rate = readingRate.map { Self.avSpeechRate(forMultiplier: $0) } ?? next.rate
         currentUtterance = utterance
         activeSystemUtteranceCompletion = next.completion
         isSpeaking = true
@@ -363,12 +402,14 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func handlePlaybackSessionCompleted() {
-        guard activeStreamingConfig?.usesCloud == false || !cloudPlayer.isPlayingOrPending else { return }
+        guard !isPaused, activeStreamingConfig?.usesCloud == false || !cloudPlayer.isPlayingOrPending else { return }
         guard currentUtterance == nil && pendingSystemUtterances.isEmpty else { return }
         let callback = onFinishedAllCallback
         onPlaybackStarted = nil
         onFinishedAllCallback = nil
         activeStreamingConfig = nil
+        isPaused = false
+        readingRate = nil
         cancelPlaybackActivation()
         levelMeter.outputLevel = 0
         releaseAudioKeepAlive()
@@ -449,6 +490,10 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         let id = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
             guard let self, let current = self.currentUtterance, ObjectIdentifier(current) == id else { return }
+            if self.isPaused {
+                self._synthesizer?.pauseSpeaking(at: .immediate)
+                return
+            }
             self.reportPlaybackStarted()
         }
     }

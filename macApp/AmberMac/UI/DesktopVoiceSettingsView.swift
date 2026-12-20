@@ -92,8 +92,12 @@ struct DesktopVoiceSettingsView: View {
                         settings.voiceSettings = updated
                     }
                 )) {
-                    ForEach(CodexRealtimeVoice.allCases) { voice in
-                        Text(voice.desktopPickerLabel).tag(voice)
+                    ForEach(CodexRealtimeVoice.Group.allCases, id: \.self) { group in
+                        Section(group.rawValue) {
+                            ForEach(group.voices) { voice in
+                                Text(voice.pickerLabel).tag(voice)
+                            }
+                        }
                     }
                 }
 
@@ -891,22 +895,6 @@ private struct DesktopGeminiLiveInlineKeyFields: View {
 }
 
 // MARK: - Human-Readable Display Helpers
-
-private extension CodexRealtimeVoice {
-    var desktopPickerLabel: String {
-        switch self {
-        case .cove: "Cove · 沉稳自然"
-        case .juniper: "Juniper · 清亮开朗"
-        case .maple: "Maple · 温暖亲切"
-        case .spruce: "Spruce · 温和低沉"
-        case .ember: "Ember · 明亮热情"
-        case .vale: "Vale · 柔和细腻"
-        case .breeze: "Breeze · 轻快灵动"
-        case .arbor: "Arbor · 从容稳重"
-        case .sol: "Sol · 阳光清晰"
-        }
-    }
-}
 
 private extension DesktopCodexVoiceAccountSummary {
     var compactAccountLabel: String {

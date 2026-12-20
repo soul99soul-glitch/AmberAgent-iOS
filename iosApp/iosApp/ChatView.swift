@@ -375,7 +375,8 @@ struct ChatView: View {
         }
         .fileImporter(
             isPresented: $attachmentPickerState.isImportingSelectedFile,
-            allowedContentTypes: [.item],
+            allowedContentTypes: attachmentPickerState.readingCallId == nil ? [.item] : [.text] +
+                ["md", "markdown", "txt"].compactMap { UTType(filenameExtension: $0) },
             allowsMultipleSelection: false
         ) { result in
             handleSelectedFileImport(result)
@@ -599,6 +600,7 @@ struct ChatView: View {
                 VoiceCallImmersiveOverlayView(
                     session: voiceCallSession,
                     ttsLevelMeter: IOSTTSPlayer.shared.levelMeter,
+                    onPickFile: presentReadingFileImporter,
                     onTakePhoto: presentCamera,
                     onPickPhoto: presentPhotosPicker
                 )

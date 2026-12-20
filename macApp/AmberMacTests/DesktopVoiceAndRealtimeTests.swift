@@ -291,6 +291,11 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
 
     @MainActor
     final class StubPlaybackBackend: StreamingAudioPlaybackBackend {
+        var playbackRate: Float = 1
+        var isPaused = false
+        func pause() { isPaused = true }
+        func resume() -> Bool { isPaused = false; return true }
+
         var onFinishedChunk: (() -> Void)?
         var onOutputLevelChanged: ((Float) -> Void)?
         var playedChunks: [Data] = []
@@ -372,6 +377,30 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
 
     // MARK: - 1. Step 1 Wire Protocol: URL, Headers, Body, Empty Account ID Rejection
 
+    func testCreateCallSendsChatGPTVoiceIDsWithoutAPIAliasing() async throws {
+        let provider = StubCredentialProvider { _ in
+            CodexRealtimeCredentials(accessToken: "stub", accountId: "test", providerId: "test")
+        }
+        let response = try XCTUnwrap(HTTPURLResponse(url: CodexRealtimeWireProtocol.makeCreateCallURL(),
+            statusCode: 201, httpVersion: nil, headerFields: ["Location": "/realtime/calls/rtc_voice"]))
+        let answer = Data("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n".utf8)
+        let voices: [CodexRealtimeVoice] = [.wutong, .yulan, .bubbie, .bailin, .tanyang]
+        let http = StubHTTPTransport(responses: Array(repeating: (answer, response), count: voices.count))
+        let client = CodexRealtimeSignalingClient(credentialProvider: provider, httpTransport: http, modelCache: .init())
+        for voice in voices {
+            _ = try await client.createCall(offerSDP: "v=0", voice: voice, instructions: "test")
+        }
+        let requests = await http.requests
+        let sent = try requests.map { request in
+            let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
+            let session = try XCTUnwrap(body?["session"] as? [String: Any])
+            XCTAssertEqual(session["model"] as? String, "gpt-live-1.2-codex")
+            let audio = try XCTUnwrap(session["audio"] as? [String: [String: String]])
+            return try XCTUnwrap(audio["output"]?["voice"])
+        }
+        XCTAssertEqual(sent, ["wutong", "yulan", "bubbie", "bailin", "tanyang"])
+    }
+
     func testCreateCallNegotiatesAndCachesOnlyOnModelRejection() async throws {
         let credentials = CodexRealtimeCredentials(accessToken: "stub", accountId: "test", providerId: "test")
         let provider = StubCredentialProvider { _ in credentials }
@@ -392,6 +421,8 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
             let session = try XCTUnwrap(body?["session"] as? [String: Any])
             XCTAssertNil(session["voice"])
+            let audio = try XCTUnwrap(session["audio"] as? [String: [String: String]])
+            XCTAssertEqual(audio["output"]?["voice"], "cove")
             XCTAssertNil(session["speech_eagerness"])
             return try XCTUnwrap(session["model"] as? String)
         }
@@ -458,7 +489,9 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         let session = try XCTUnwrap(body["session"] as? [String: Any])
         XCTAssertEqual(session["model"] as? String, "gpt-live-1.2-codex")
         XCTAssertEqual(session["instructions"] as? String, "你是 Amber。")
-        XCTAssertNil(session["audio"], "Must omit session.audio for quicksilver=v2")
+        let audio = try XCTUnwrap(session["audio"] as? [String: [String: String]])
+        XCTAssertEqual(audio, ["output": ["voice": "juniper"]])
+        XCTAssertNil(session["voice"])
         let delegation = try XCTUnwrap(session["delegation"] as? [String: Any])
         XCTAssertEqual(delegation["type"] as? String, "client")
         XCTAssertEqual(delegation["ack_filler"] as? Bool, true)

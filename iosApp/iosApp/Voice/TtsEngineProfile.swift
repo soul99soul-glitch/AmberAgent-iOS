@@ -323,35 +323,73 @@ struct IOSGeminiLiveConfiguration: Equatable, Sendable {
     }
 }
 
-/// Official ChatGPT / Codex Realtime v3 voices (`gpt-live-1.2-codex`).
+/// ChatGPT account voices first, followed by the additional GPT-Live API voices.
 enum CodexRealtimeVoice: String, Codable, CaseIterable, Identifiable, Sendable {
-    case cove
-    case juniper
-    case maple
-    case spruce
-    case ember
-    case vale
-    case breeze
-    case arbor
-    case sol
+    case wutong, yulan
+    case breeze, ember, juniper, cove, sol, spruce, bubbie, maple
+    case arbor, vale
+    case bailin, tanyang
+    case halo, vesper, pearl, quartz, ripple, willow, stone, aabha
 
     static let defaultVoice: CodexRealtimeVoice = .cove
-
     var id: String { rawValue }
 
-    var displayName: String {
+    enum Group: String, CaseIterable {
+        case mandarin = "普通话"
+        case american = "英语（美国）"
+        case english = "英语（英国）"
+        case additional = "更多中英文音色"
+
+        var voices: [CodexRealtimeVoice] { CodexRealtimeVoice.allCases.filter { $0.group == self } }
+    }
+
+    var group: Group {
         switch self {
-        case .cove: "Cove（沉稳自然）"
-        case .juniper: "Juniper（清亮开朗）"
-        case .maple: "Maple（温暖亲切）"
-        case .spruce: "Spruce（温和低沉）"
-        case .ember: "Ember（明亮热情）"
-        case .vale: "Vale（柔和细腻）"
-        case .breeze: "Breeze（轻快灵动）"
-        case .arbor: "Arbor（从容稳重）"
-        case .sol: "Sol（阳光清晰）"
+        case .wutong, .yulan: .mandarin
+        case .breeze, .ember, .juniper, .cove, .sol, .spruce, .bubbie, .maple: .american
+        case .arbor, .vale: .english
+        case .bailin, .tanyang, .halo, .vesper, .pearl, .quartz, .ripple, .willow, .stone, .aabha: .additional
         }
     }
+
+    var requiresLive12: Bool { group == .mandarin || group == .additional }
+
+    var shortLabel: String {
+        switch self {
+        case .wutong: "梧桐"
+        case .yulan: "玉兰"
+        default: rawValue.capitalized
+        }
+    }
+
+    private var detail: String {
+        switch self {
+        case .wutong, .yulan: "普通话"
+        case .breeze: "轻快灵动"
+        case .ember: "明亮热情"
+        case .juniper: "清亮开朗"
+        case .cove: "沉稳自然"
+        case .sol: "阳光清晰"
+        case .spruce: "温和低沉"
+        case .bubbie: "美式英语"
+        case .maple: "温暖亲切"
+        case .arbor: "从容稳重"
+        case .vale: "柔和细腻"
+        case .bailin: "中文女声 · 自然"
+        case .tanyang: "中文男声 · 自然"
+        case .halo: "英式女声"
+        case .vesper: "英式男声"
+        case .pearl: "澳式女声"
+        case .quartz: "澳式女声 · 清亮"
+        case .ripple: "澳式男声"
+        case .willow: "爱尔兰女声"
+        case .stone: "爱尔兰男声"
+        case .aabha: "印式英语女声"
+        }
+    }
+
+    var displayName: String { "\(shortLabel)（\(detail)）" }
+    var pickerLabel: String { group == .additional ? "\(shortLabel) · \(detail)" : shortLabel }
 }
 
 /// Dedicated Keychain slot for Codex realtime voice authorization, isolated from chat providers.
@@ -454,7 +492,8 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         systemSpeechSpeed = try container.decodeIfPresent(Double.self, forKey: .systemSpeechSpeed) ?? 1.0
         profiles = try container.decodeIfPresent([TtsEngineProfile].self, forKey: .profiles) ?? []
         callEngineMode = try container.decodeIfPresent(IOSVoiceCallEngineMode.self, forKey: .callEngineMode) ?? .cascaded
-        codexRealtimeVoice = try container.decodeIfPresent(CodexRealtimeVoice.self, forKey: .codexRealtimeVoice) ?? .cove
+        codexRealtimeVoice = try container.decodeIfPresent(String.self, forKey: .codexRealtimeVoice)
+            .flatMap(CodexRealtimeVoice.init(rawValue:)) ?? .defaultVoice
         geminiLiveVoice = try container.decodeIfPresent(GeminiLiveVoice.self, forKey: .geminiLiveVoice) ?? .kore
         geminiLiveModel = try container.decodeIfPresent(GeminiLiveModel.self, forKey: .geminiLiveModel) ?? .standard
         callInterruptMode = try container.decodeIfPresent(IOSVoiceCallInterruptMode.self, forKey: .callInterruptMode) ?? .auto

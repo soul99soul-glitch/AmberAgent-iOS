@@ -262,20 +262,25 @@ struct TTSSettingsView: View {
                             title: "音色",
                             value: voiceSettings.codexRealtimeVoice.shortLabel
                         ) {
-                            ForEach(CodexRealtimeVoice.allCases) { voice in
-                                Button {
-                                    var updated = voiceSettings
-                                    updated.codexRealtimeVoice = voice
-                                    sharedSettings.voiceSettings = updated
-                                } label: {
-                                    if voiceSettings.codexRealtimeVoice == voice {
-                                        Label(voice.pickerLabel, systemImage: "checkmark")
-                                    } else {
-                                        Text(voice.pickerLabel)
+                            ForEach(CodexRealtimeVoice.Group.allCases, id: \.self) { group in
+                                Section(group.rawValue) {
+                                    ForEach(group.voices) { voice in
+                                        Button {
+                                            var updated = voiceSettings
+                                            updated.codexRealtimeVoice = voice
+                                            sharedSettings.voiceSettings = updated
+                                        } label: {
+                                            if voiceSettings.codexRealtimeVoice == voice {
+                                                Label(voice.pickerLabel, systemImage: "checkmark")
+                                            } else {
+                                                Text(voice.pickerLabel)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                        .menuOrder(.fixed)
 
                         TTSSettingsDivider()
 
@@ -1145,26 +1150,6 @@ private extension GeminiLiveVoice {
         case .leda: "Leda · 温和知性"
         case .zephyr: "Zephyr · 清爽自然"
         case .orus: "Orus · 笃定从容"
-        }
-    }
-}
-
-private extension CodexRealtimeVoice {
-    var shortLabel: String {
-        rawValue.capitalized
-    }
-
-    var pickerLabel: String {
-        switch self {
-        case .cove: "Cove · 沉稳自然"
-        case .juniper: "Juniper · 清亮开朗"
-        case .maple: "Maple · 温暖亲切"
-        case .spruce: "Spruce · 温和低沉"
-        case .ember: "Ember · 明亮热情"
-        case .vale: "Vale · 柔和细腻"
-        case .breeze: "Breeze · 轻快灵动"
-        case .arbor: "Arbor · 从容稳重"
-        case .sol: "Sol · 阳光清晰"
         }
     }
 }

@@ -356,6 +356,28 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         XCTAssertTrue(session.isActive)
     }
 
+    func testPauseBeforeFirstReadingFrameSilencesOnlyOldTurn() async throws {
+        let (session, vm, socket, audio, _) = try await startLiveCall()
+        defer { session.endCall() }
+        let initial = socket.sentObjects.count
+        XCTAssertTrue(session.sendCallText("朗读：" + String(repeating: "月色如水。", count: 50)))
+        for _ in 0..<100 where socket.sentObjects.count == initial { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(session.reading.state, .reading)
+        session.pauseReadingManually()
+        let frame: [String: Any] = ["serverContent": [
+            "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": "AQI="]]]]
+        ]]
+        socket.emitJSON(frame)
+        XCTAssertTrue(audio.enqueuedPCM.isEmpty)
+        socket.emitJSON(["serverContent": ["turnComplete": true]])
+        XCTAssertEqual(session.reading.state, .pausedManually)
+        session.resumeReadingPlayback()
+        await Task.yield()
+        socket.emitJSON(frame)
+        XCTAssertEqual(audio.enqueuedPCM, [Data([1, 2])])
+        XCTAssertFalse(vm.messages.isEmpty)
+    }
+
     func testManualInterruptSilencesOnlyCurrentGeminiTurnAndPreservesDelegation() async throws {
         let (session, vm, socket, audio, executor) = try await startLiveCall()
         defer { session.endCall() }

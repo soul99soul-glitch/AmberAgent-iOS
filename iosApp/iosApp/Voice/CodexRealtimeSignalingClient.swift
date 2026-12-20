@@ -68,7 +68,8 @@ enum CodexRealtimeError: LocalizedError, Equatable, Sendable {
 enum CodexRealtimeConstants {
     static let defaultCodexBaseURL = URL(string: "https://chatgpt.com/backend-api/codex")!
     static let defaultModel = "gpt-live-1.2-codex"
-    static let modelFallbackChain = [defaultModel, "gpt-live-1.2", "gpt-live-1.1-codex"]
+    static let legacyModel = "gpt-live-1.1-codex"
+    static let modelFallbackChain = [defaultModel, "gpt-live-1.2", legacyModel]
     static let alphaHeaderName = "OpenAI-Alpha"
     static let alphaHeaderValue = "quicksilver=v2"
     #if os(macOS)
@@ -245,7 +246,7 @@ enum CodexRealtimeWireProtocol {
     static func makeCreateCallRequest(
         baseURL: URL = CodexRealtimeConstants.defaultCodexBaseURL,
         offerSDP: String,
-        voice: CodexRealtimeVoice = .cove,
+        voice: CodexRealtimeVoice? = .cove,
         instructions: String,
         initialItems: [CodexRealtimeInitialItem] = [],
         credentials: CodexRealtimeCredentials,
@@ -259,7 +260,6 @@ enum CodexRealtimeWireProtocol {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/sdp, text/plain, */*", forHTTPHeaderField: "Accept")
 
-        let _ = voice
         var sessionPayload: [String: Any] = [
             "model": model,
             "instructions": instructions,
@@ -268,6 +268,11 @@ enum CodexRealtimeWireProtocol {
                 "ack_filler": true
             ]
         ]
+        if let voice {
+            let effective: CodexRealtimeVoice = model == CodexRealtimeConstants.legacyModel && voice.requiresLive12
+                ? .cove : voice
+            sessionPayload["audio"] = ["output": ["voice": effective.rawValue]]
+        }
         if !initialItems.isEmpty {
             sessionPayload["initial_items"] = initialItems.map { $0.jsonObject() }
         }
@@ -900,6 +905,22 @@ actor CodexRealtimeSignalingClient {
         }
     }
 
+    private enum VoiceRejection { case field, value }
+
+    private static func voiceRejection(_ body: String) -> VoiceRejection? {
+        guard !body.contains("sdp"), !body.contains("media"), !body.contains("video") else { return nil }
+        if body.contains("session.audio") || body.contains("output.voice") {
+            if ["unknown parameter", "unknown_parameter", "extra inputs", "extra_forbidden",
+                "unrecognized field", "unsupported parameter"].contains(where: body.contains) {
+                return .field
+            }
+        }
+        guard body.contains("voice") else { return nil }
+        let errors = ["output.voice", "invalid_voice", "voice_not_found", "unsupported_voice",
+                      "invalid voice", "unsupported voice", "unknown voice", "not supported", "not available"]
+        return errors.contains(where: body.contains) ? .value : nil
+    }
+
     // MARK: Step 1 - Create WebRTC Call
 
     func createCall(
@@ -911,13 +932,18 @@ actor CodexRealtimeSignalingClient {
     ) async throws -> CodexRealtimeCallCreationResult {
         var credentials = try await credentialProvider.resolveCredentials(forceRefresh: false)
         let models = CodexRealtimeConstants.modelFallbackChain
-        var index = await modelCache.preferred(baseURL, credentials.accountId)
+        func startingIndex(for account: String?) async -> Int {
+            let cached = await modelCache.preferred(baseURL, account)
+            return voice.requiresLive12 && models[cached] == CodexRealtimeConstants.legacyModel ? 0 : cached
+        }
+        var index = await startingIndex(for: credentials.accountId)
+        var requestVoice: CodexRealtimeVoice? = voice
         var refreshed = false
         while true {
             try Task.checkCancellation()
             let model = models[index]
             let request = try CodexRealtimeWireProtocol.makeCreateCallRequest(
-                baseURL: baseURL, offerSDP: offerSDP, voice: voice, instructions: instructions,
+                baseURL: baseURL, offerSDP: offerSDP, voice: requestVoice, instructions: instructions,
                 initialItems: initialItems, credentials: credentials, sessionId: sessionId, model: model
             )
             let (data, http) = try await httpTransport.send(request)
@@ -925,17 +951,33 @@ actor CodexRealtimeSignalingClient {
                 let previousAccount = credentials.accountId
                 credentials = try await credentialProvider.resolveCredentials(forceRefresh: true)
                 if previousAccount != credentials.accountId {
-                    index = await modelCache.preferred(baseURL, credentials.accountId)
+                    index = await startingIndex(for: credentials.accountId)
+                    requestVoice = voice
                 }
                 refreshed = true
                 continue
             }
             guard (200..<300).contains(http.statusCode) else {
+                let body = String(decoding: data, as: UTF8.self).lowercased()
+                if [400, 404, 422].contains(http.statusCode), let selected = requestVoice,
+                   let rejection = Self.voiceRejection(body) {
+                    // Preserve the selection across both 1.2 routes. Native Codex also accepts
+                    // a session without audio overrides, using the existing account preference.
+                    if model == CodexRealtimeConstants.defaultModel {
+                        index += 1
+                    } else if rejection == .field || selected == .cove ||
+                                (model == CodexRealtimeConstants.legacyModel && selected.requiresLive12) {
+                        requestVoice = nil
+                    } else {
+                        requestVoice = .cove
+                    }
+                    continue
+                }
                 if index + 1 < models.count, http.statusCode == 400 || http.statusCode == 404 {
-                    let body = String(decoding: data, as: UTF8.self).lowercased()
                     let rejection = ["model", "invalid value", "supported values", "not found",
                                      "not_found", "unsupported"]
-                    if rejection.contains(where: { body.contains($0) }) {
+                    if !body.contains("sdp"), !body.contains("media"), !body.contains("video"),
+                       rejection.contains(where: { body.contains($0) }) {
                         index += 1
                         continue
                     }
