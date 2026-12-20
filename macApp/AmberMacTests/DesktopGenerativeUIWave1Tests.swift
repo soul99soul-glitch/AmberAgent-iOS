@@ -125,7 +125,13 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
     // MARK: - 1. KMP Shared Planning & Protocol Linkage
 
     func testKMPPlannerAndPromptCatalogLinkageOnMacOS() {
-        let diagramMessages = [DesktopMessage(role: .user, text: "帮我画一个微服务架构流程图")]
+        // The shared planner reserves mandatory legacy repair for explicit route tags.
+        for text in ["帮我画一个微服务架构流程图", "帮我做一份 5 页产品发布 PPT 幻灯片"] {
+            let plan = DesktopGenerativeUiRequestPolicy.plan(enabled: true,
+                messages: [DesktopMessage(role: .user, text: text)], model: nil, hasImageGenTool: false)
+            XCTAssertFalse(plan.requirement.required)
+        }
+        let diagramMessages = [DesktopMessage(role: .user, text: "[ROUTE:diagram]\n帮我画一个微服务架构流程图")]
         let diagramPlan = DesktopGenerativeUiRequestPolicy.plan(
             enabled: true,
             messages: diagramMessages,
@@ -139,7 +145,7 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
         XCTAssertTrue(diagramPlan.basePrompt.contains("prefer render_live_widget for lightweight simulations, 3D"))
         XCTAssertTrue(diagramPlan.routePrompt.contains("Generative UI Planner"))
 
-        let slidesMessages = [DesktopMessage(role: .user, text: "帮我做一份 5 页产品发布 PPT 幻灯片")]
+        let slidesMessages = [DesktopMessage(role: .user, text: "[ROUTE:slides]\n帮我做一份 5 页产品发布 PPT 幻灯片")]
         let slidesPlan = DesktopGenerativeUiRequestPolicy.plan(
             enabled: true,
             messages: slidesMessages,
@@ -238,7 +244,7 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
 
     func testTerminalRepairGuardRetriesOnceAndRemovesNoticeOnSuccess() throws {
         let (workspace, provider) = try makeWorkspace()
-        workspace.draft = "帮我画一个订单状态流转流程图"
+        workspace.draft = "[ROUTE:diagram]\n帮我画一个订单状态流转流程图"
         workspace.send()
         XCTAssertEqual(provider.runs.count, 1)
 
@@ -269,7 +275,7 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
 
     func testTerminalRepairGuardStopsAfterSecondFailureAndMarksFailed() throws {
         let (workspace, provider) = try makeWorkspace()
-        workspace.draft = "画一个架构图"
+        workspace.draft = "[ROUTE:diagram]\n画一个架构图"
         workspace.send()
         XCTAssertEqual(provider.runs.count, 1)
 
@@ -293,7 +299,7 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
 
     func testTerminalRepairGuardDoesNotRetryOnCancel() throws {
         let (workspace, provider) = try makeWorkspace()
-        workspace.draft = "画一个系统流程图"
+        workspace.draft = "[ROUTE:diagram]\n画一个系统流程图"
         workspace.send()
         XCTAssertEqual(provider.runs.count, 1)
 
@@ -309,7 +315,7 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
         let owner = try XCTUnwrap(workspace.selectedID)
         workspace.agentTasks.toolsEnabled = true
         workspace.agentTasks.subagentsEnabled = true
-        let originalUser = "画一个仓库分拣流程图"
+        let originalUser = "[ROUTE:diagram]\n画一个仓库分拣流程图"
         let originalReply = "分拣环节包括入库、拣取和复核。"
         let concurrentUser = "另一条并发请求，解释法定假日。"
         workspace.draft = originalUser
@@ -343,7 +349,7 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
         let (workspace, provider) = try makeWorkspace()
         let owner = try XCTUnwrap(workspace.selectedID)
         workspace.agentTasks.toolsEnabled = true
-        workspace.draft = "画一个服务架构图"
+        workspace.draft = "[ROUTE:diagram]\n画一个服务架构图"
         workspace.send()
         let first = try XCTUnwrap(workspace.activeTasks(in: owner).first)
         workspace.selectSupplementTarget(first.token)
@@ -367,7 +373,7 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
     func testStopDoesNotStartRepairWhenCompletionWasAlreadyBuffered() throws {
         let (workspace, provider) = try makeWorkspace()
         let owner = try XCTUnwrap(workspace.selectedID)
-        workspace.draft = "画一个服务架构图"
+        workspace.draft = "[ROUTE:diagram]\n画一个服务架构图"
         workspace.send()
         let task = try XCTUnwrap(workspace.activeTasks(in: owner).first)
         let run = try XCTUnwrap(provider.runs.first)
@@ -385,7 +391,7 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
     func testRepairStartupFailureClearsNoticeAndPreservesOriginalAnswer() throws {
         let (workspace, provider) = try makeWorkspace()
         provider.failOnAttempt = 2
-        workspace.draft = "画一个订单状态流程图"
+        workspace.draft = "[ROUTE:diagram]\n画一个订单状态流程图"
         workspace.send()
         let original = "订单从待支付进入处理中，再进入完成。"
         workspace.apply([
@@ -440,7 +446,7 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
 
     func testRequiredWidgetMustHaveRenderableContent() throws {
         let (workspace, provider) = try makeWorkspace()
-        workspace.draft = "画一个订单状态流程图"
+        workspace.draft = "[ROUTE:diagram]\n画一个订单状态流程图"
         workspace.send()
         let oversizedSVG = "<svg width=\"100%\"><rect x=\"10\" data-label=\"\(String(repeating: "x", count: 12_000))\"/></svg>"
         let json = try DesktopJSON.encode(["title": "流程", "widget_code": oversizedSVG])

@@ -830,6 +830,7 @@ extension DesktopWorkspace {
                 autoGreetContinuityId: autoGreetContinuityId,
                 roundtripId: roundtripId,
                 roundtripSourceDeviceName: roundtripSourceDeviceName,
+                genUIPolicy: genUIPolicy,
                 generativeUiRequirement: generativeUiRequirement,
                 generativeUiRepairAttempted: generativeUiRepairAttempted,
                 generativeUiRepairNoticeID: generativeUiRepairNoticeID,
@@ -1135,8 +1136,12 @@ extension DesktopWorkspace {
 
             let terminal = resolvedTerminal
 
-            // Mac requests only advertise tool-native GenUI. Persist unsolicited fences as prose
-            // and discard tool surfaces from failed turns while keeping the underlying results.
+            // Publish at most one surface across all assistant messages owned by this turn.
+            var canPublish = active.genUIPolicy.semanticGeneration && settings.intelligentUIEnabled
+                && !conversations[index].messages.contains { message in
+                    ownedSet.contains(message.id) && (message.tools.contains { $0.genUiSurfaceJSON != nil }
+                        || message.parts.contains { $0.genUiSurfaceJSON != nil || $0.tool?.genUiSurfaceJSON != nil })
+                }
             for msgIdx in conversations[index].messages.indices {
                 let msg = conversations[index].messages[msgIdx]
                 guard msg.role == .assistant,
@@ -1144,8 +1149,10 @@ extension DesktopWorkspace {
                 let finalized = DesktopGenUIWave2Runtime.finalizeAssistantGenUIFences(
                     in: msg,
                     succeeded: terminal == .complete,
-                    enabled: false
+                    enabled: canPublish,
+                    allowLiveFence: active.genUIPolicy.liveWidgets && settings.genUILiveWidgetsEnabled
                 )
+                if finalized.parts.contains(where: { $0.genUiSurfaceJSON != nil }) { canPublish = false }
                 if finalized != msg {
                     conversations[index].messages[msgIdx] = finalized
                 }

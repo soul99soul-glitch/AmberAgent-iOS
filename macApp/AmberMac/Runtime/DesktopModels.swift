@@ -1034,7 +1034,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         return fallback
     }
 
-    private static func parseCanonicalParts(from jsonString: String, fallbackTools: [DesktopToolCall]) -> [DesktopMessageContentPart]? {
+    static func parseCanonicalParts(from jsonString: String, fallbackTools: [DesktopToolCall]) -> [DesktopMessageContentPart]? {
         guard let data = jsonString.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawParts = root["parts"] as? [[String: Any]] else {

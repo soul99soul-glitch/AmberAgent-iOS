@@ -115,7 +115,7 @@ enum DesktopSegmentedMarkdownCommitPolicy {
                 // Inside an inline-previewable whitelisted GenUI fence (e.g. single-line JSON SVG
                 // or task-ui payload), stream the trailing incomplete line live unless it might be
                 // the start of the closing fence.
-                if let genUI = activeGenUIFence, genUI.streamsInlinePreview {
+                if let genUI = activeGenUIFence, genUI.streamsInlinePreview, genUI.tag != .genui {
                     if !GenUISegmentedFenceFilter.trailingLineMayBecomeClosingFence(trailingSlice, marker: genUI.marker) {
                         committedIndex = lineContentEnd
                     }
@@ -169,7 +169,7 @@ enum DesktopSegmentedMarkdownCommitPolicy {
                 } else if var genUI = activeGenUIFence {
                     genUI.lastCompleteLineEndUTF16 = lineContentEnd.utf16Offset(in: text)
                     activeGenUIFence = genUI
-                    if genUI.streamsInlinePreview {
+                    if genUI.streamsInlinePreview && genUI.tag != .genui {
                         committedIndex = lineEnd
                         hasUncommittedContent = false
                     }
@@ -198,7 +198,7 @@ enum DesktopSegmentedMarkdownCommitPolicy {
                         lastCompleteLineEndUTF16: lineEnd.utf16Offset(in: text)
                     )
                     activeGenUIFence = genUI
-                    if genUI.streamsInlinePreview {
+                    if genUI.streamsInlinePreview && genUI.tag != .genui {
                         committedIndex = lineEnd
                         hasUncommittedContent = false
                     }

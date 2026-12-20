@@ -89,12 +89,7 @@ targets:
       - path: ../iosApp/iosApp/IOSGenerativeWidgetRenderer.swift
       - path: ../iosApp/iosApp/GenerativeUI/IOSVChartSpecValidator.swift
       - path: ../iosApp/iosApp/GenerativeUI/IOSGuizangHtmlDeckValidator.swift
-      - path: ../iosApp/iosApp/GenerativeUI/GenUISegmentedFenceFilter.swift
-      - path: ../iosApp/iosApp/GenerativeUI/GenUINativeModels.swift
-      - path: ../iosApp/iosApp/GenerativeUI/GenUINativeSurfaceView.swift
-      - path: ../iosApp/iosApp/GenerativeUI/GenUILiveSandbox.swift
       - path: ../iosApp/iosApp/GenerativeUI/GenUIMCPAppsBridge.swift
-      - path: ../iosApp/iosApp/GenerativeUI/GenUILiveSurfaceView.swift
       - path: ../iosApp/iosApp/generative-libs
         type: folder
         buildPhase: resources
@@ -250,12 +245,7 @@ targets:
       - path: ../iosApp/iosApp/IOSGenerativeWidgetRenderer.swift
       - path: ../iosApp/iosApp/GenerativeUI/IOSVChartSpecValidator.swift
       - path: ../iosApp/iosApp/GenerativeUI/IOSGuizangHtmlDeckValidator.swift
-      - path: ../iosApp/iosApp/GenerativeUI/GenUISegmentedFenceFilter.swift
-      - path: ../iosApp/iosApp/GenerativeUI/GenUINativeModels.swift
-      - path: ../iosApp/iosApp/GenerativeUI/GenUINativeSurfaceView.swift
-      - path: ../iosApp/iosApp/GenerativeUI/GenUILiveSandbox.swift
       - path: ../iosApp/iosApp/GenerativeUI/GenUIMCPAppsBridge.swift
-      - path: ../iosApp/iosApp/GenerativeUI/GenUILiveSurfaceView.swift
       - path: ../iosApp/iosApp/generative-libs
         type: folder
         buildPhase: resources

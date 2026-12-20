@@ -410,6 +410,9 @@ struct DesktopTranscript: View {
                             .modifier(DesktopRiseIn(enabled: message.id == conversation.messages.last?.id
                                 && message.state == .streaming && message.text.isEmpty))
                             .modifier(DesktopStreamingEdge(active: message.state == .streaming))
+                            .environment(\.genUIStreamingBlocks, previewBlocks(message, tools: activeTools, task: matchedTask))
+                            .environment(\.genUIInvalidateRow, GenUIRowInvalidation(heights: rowHeights, id: message.rowIdentity))
+                            .environment(\.genUITurnImages, turnImages(at: index, message: message))
                         }
                         }
                         .padding(.top, row.timestampLabel == nil && row.turnChanged ? 6 : 0)
@@ -787,6 +790,23 @@ struct DesktopTranscript: View {
         return nil
     }
 
+    private func previewBlocks(_ message: DesktopMessage, tools: [DesktopToolCall],
+                               task: DesktopWorkspace.ActiveGeneration?) -> [DesktopMessageDisplayBlock]? {
+        guard message.state == .streaming, task?.genUIPolicy.semanticGeneration == true,
+              workspace.settings.intelligentUIEnabled, message.text.contains("genui")
+                || tools.contains(where: { $0.name == GenUINativeSurface.renderNativeToolName }) else { return nil }
+        return message.streamingGenUIBlocks(message.orderedDisplayBlocks(streaming: true), active: tools)
+    }
+
+    private func turnImages(at index: Int, message: DesktopMessage) -> [DesktopMessageImage] {
+        guard message.role == .assistant, conversation.messages.indices.contains(index),
+              message.text.contains("genui") || message.parts.contains(where: { $0.genUiSurfaceJSON != nil || $0.tool?.genUiSurfaceJSON != nil })
+                || message.tools.contains(where: { $0.genUiSurfaceJSON != nil || $0.name == GenUINativeSurface.renderNativeToolName })
+        else { return [] }
+        let user = conversation.messages[...index].last { $0.role == .user }
+        return (user?.images ?? []) + message.images + message.tools.flatMap(\.images)
+    }
+
     private func resolvedActiveTools(
         for message: DesktopMessage,
         matchedTask: DesktopWorkspace.ActiveGeneration?
@@ -995,8 +1015,9 @@ private struct DesktopMessageRow: View, Equatable {
         }
     }
 
+    @Environment(\.genUIStreamingBlocks) private var previewBlocks
     private var orderedBlocks: [DesktopMessageDisplayBlock] {
-        message.orderedDisplayBlocks(streaming: message.state == .streaming)
+        previewBlocks ?? message.orderedDisplayBlocks(streaming: message.state == .streaming)
     }
 
     private var isSegmentedMode: Bool {
@@ -1612,6 +1633,8 @@ extension DesktopMessage {
 
     /// Placeholders keep reporting where they are, so positions stay real after rows above them change.
     func place(_ rowID: UUID, _ frame: CGRect) { frames[rowID] = frame }
+
+    func invalidate(_ rowID: UUID) { values.removeValue(forKey: rowID) }
 
     func height(_ rowID: UUID, layout: Layout) -> CGFloat? {
         guard let value = values[rowID], value.layout == layout else { return nil }

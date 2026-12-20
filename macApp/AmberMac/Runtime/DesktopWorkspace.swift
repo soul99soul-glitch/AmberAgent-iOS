@@ -460,6 +460,7 @@ final class DesktopWorkspace {
         var roundtripId: String? = nil
         var roundtripSourceDeviceName: String? = nil
         var toolHeadline: String? = nil
+        var genUIPolicy: DesktopGenUIRunPolicy = .disabled
         var generativeUiRequirement: DesktopGenerativeUiRequirement = .none
         var generativeUiRepairAttempted: Bool = false
         var generativeUiRepairNoticeID: UUID? = nil
