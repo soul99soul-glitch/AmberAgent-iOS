@@ -200,7 +200,10 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         XCTAssertFalse(workspace.sidebarResults.contains(where: { $0.conversationID == bot.conversationID }),
                        "Specialist bot conversation must not duplicate in regular conversation list")
 
-        // Verify system prompt isolation + shared global Core Memory
+        // Core and dynamic recall are scoped to the active agent.
+        var own = DesktopMemoryRecord(content: "校对优惠的专属提示", scope: .core, kind: .user)
+        own.assistantId = "bot:" + bot.id
+        try workspace.knowledge.saveMemory(own)
         let config = try XCTUnwrap(workspace.settings.selectedProvider)
         let botMessages = try workspace.requestMessages(
             [DesktopMessage(role: .user, text: "帮我看看上海餐饮优惠")],
@@ -213,8 +216,13 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         XCTAssertFalse(botSystem.contains("<agent-soul"), "Main persona <agent-soul> must be isolated from specialist bot")
         XCTAssertFalse(botSystem.contains("<operating-guide>"), "Main Layer 4A <operating-guide> must be isolated from specialist bot")
         XCTAssertFalse(botSystem.contains("朕乃宋太祖"))
-        XCTAssertTrue(botMessages.contains(where: { $0.text.contains("用户常住上海，偏好简洁回答") }),
-                      "Global Core Memory must be shared with specialist bot")
+        XCTAssertFalse(botMessages.contains(where: { $0.text.contains("用户常住上海，偏好简洁回答") }),
+                       "Specialist Bot must not read the main persona's core memory")
+        XCTAssertTrue(botMessages.contains(where: { $0.text.contains(own.content) }))
+        let mainMessages = try workspace.requestMessages([DesktopMessage(role: .user, text: "上海餐饮")],
+            conversationID: mainConv.id, configuration: config)
+        XCTAssertTrue(mainMessages.contains(where: { $0.text.contains("用户常住上海，偏好简洁回答") }))
+        XCTAssertFalse(mainMessages.contains(where: { $0.text.contains(own.content) }))
 
         // Switching back to main preserves preferredMainHost
         workspace.select(mainConv.id)

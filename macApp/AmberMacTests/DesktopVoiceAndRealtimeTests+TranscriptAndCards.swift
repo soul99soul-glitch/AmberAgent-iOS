@@ -16,6 +16,10 @@ extension DesktopVoiceAndRealtimeTests {
             initialConversations: [conversation]
         )
         let convID = try XCTUnwrap(workspace.selectedID)
+        let sync = try captureChatSyncQueue(workspace)
+        func queued(_ message: DesktopMessage) -> Bool {
+            sync.defaults.dictionary(forKey: sync.syncKey("chat.pending"))?[message.id.uuidString.lowercased()] != nil
+        }
         let creds = CodexRealtimeCredentials(accessToken: "tok", accountId: "acct", providerId: DesktopCodexVoiceAuthSlot.providerId)
         let okResponse = HTTPURLResponse(
             url: CodexRealtimeWireProtocol.makeCreateCallURL(),
@@ -76,6 +80,7 @@ extension DesktopVoiceAndRealtimeTests {
         }
         let assistantAfterTurn1 = (workspace.conversations.first(where: { $0.id == convID })?.messages ?? []).filter { $0.role == .assistant }
         XCTAssertEqual(assistantAfterTurn1.map(\.text), ["欢迎回家"])
+        XCTAssertTrue((userAfterTurn1 + assistantAfterTurn1).allSatisfy { $0.createdAt != nil && queued($0) })
 
         // Case C: Delegation starts mid-deltas (distinct item IDs), then turn.done(user) arrives with different turn ID -> must update in-place, no duplicate!
         ws.pushIncoming(#"{"type":"input_transcript.added","item":{"id":"u_10","text":"查一下"}}"#)
@@ -84,10 +89,17 @@ extension DesktopVoiceAndRealtimeTests {
         for _ in 0..<50 where !controlled.isWaiting {
             try await Task.sleep(for: .milliseconds(15))
         }
+        let provisional = try XCTUnwrap(workspace.selectedConversation?.messages.last { $0.isProvisionalVoiceTranscript })
+        XCTAssertFalse(queued(provisional))
+        XCTAssertNil(DesktopChatSyncMessage.upload(provisional, botID: nil, name: "Mac"))
         ws.pushIncoming(#"{"type":"turn.done","turn":{"id":"turn_u_del","role":"user","transcript":"查一下日程"}}"#)
         try await Task.sleep(for: .milliseconds(40))
         let usersAfterDelegation = (workspace.conversations.first(where: { $0.id == convID })?.messages ?? []).filter { $0.role == .user && !$0.isHiddenFromTimeline }
         XCTAssertEqual(usersAfterDelegation.map(\.text), ["我到家了", "查一下日程"])
+        let final = try XCTUnwrap(usersAfterDelegation.last)
+        XCTAssertEqual(final.id, provisional.id)
+        XCTAssertFalse(final.isProvisionalVoiceTranscript)
+        XCTAssertTrue(queued(final))
 
         controlled.complete(with: CodexRealtimeDelegationOutcome(text: "今天无会议。", producedVisibleTimelineReply: false))
         session.endCall()

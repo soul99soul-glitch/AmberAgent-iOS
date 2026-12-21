@@ -1072,7 +1072,7 @@ private struct DesktopInspectorPersonaMemoryTab: View {
 
     private var activeMemories: [DesktopMemoryRecord] {
         workspace.knowledge.memories
-            .filter { !$0.archived && !$0.deleted }
+            .filter { !$0.archived && !$0.deleted && $0.agentId == (workspace.activeSpecialistBot.map { "bot:" + $0.id } ?? "global") }
             .sorted { lhs, rhs in
                 if lhs.pinned != rhs.pinned { return lhs.pinned }
                 let lCore = lhs.scope == .core
@@ -1170,11 +1170,19 @@ private struct DesktopInspectorPersonaMemoryTab: View {
                                         record.scope == .core ? DesktopTheme.honeySoft : DesktopTheme.paperDeep,
                                         in: Capsule()
                                     )
-                                Text(record.content)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(DesktopTheme.inkSecondary)
-                                    .lineLimit(2)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(record.content)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(DesktopTheme.inkSecondary)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if let source = workspace.knowledge.sourceLabel(record) {
+                                        Text("· \(source)")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(DesktopTheme.inkTertiary)
+                                            .lineLimit(1)
+                                    }
+                                }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }

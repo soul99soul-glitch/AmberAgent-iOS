@@ -120,6 +120,7 @@ enum DesktopSpecialistBotError: LocalizedError, Equatable, Sendable {
 private struct PersistedSpecialistBotEnvelope: Codable, Sendable {
     var version: Int = 1
     var bots: [DesktopSpecialistBot] = []
+    var retiredIDs: Set<String>?
 }
 
 /// Atomic JSON file-backed store for on-device Specialist Bots.
@@ -140,7 +141,7 @@ final class DesktopSpecialistBotStore {
     private(set) var activeViewedConversationID: UUID?
 
     @ObservationIgnored private let storageFile: URL?
-    @ObservationIgnored private let loadFailure: DesktopSpecialistBotError?
+    @ObservationIgnored let loadFailure: DesktopSpecialistBotError?
     @ObservationIgnored private let clockMs: () -> Int64
     @ObservationIgnored private let idGenerator: () -> String
     @ObservationIgnored private var recordedReplyMessageIDs: [String: [String]] = [:]
@@ -155,12 +156,27 @@ final class DesktopSpecialistBotStore {
         self.idGenerator = idGenerator
         let loaded = Result { try Self.loadFromDisk(storageFile) }
         switch loaded {
-        case .success(let bots):
-            self.bots = bots
+        case .success(let envelope):
+            self.bots = envelope.bots
+            self.retiredIDs = envelope.retiredIDs ?? []
             self.loadFailure = nil
         case .failure:
             self.loadFailure = .storageFailure("原有专职 Bot 数据无法读取，原文件已保留。")
         }
+    }
+
+    @ObservationIgnored private var retiredIDs = Set<String>()
+
+    func syncedBot(id: String) throws -> DesktopSpecialistBot? {
+        if let existing = find(id: id) { return existing }
+        guard DesktopSyncText.validBot(id) else { throw DesktopCloudError.invalidResponse }
+        guard !retiredIDs.contains(id) else { return nil }
+        let conversation = DesktopChatSyncMessage.stableID("chat.bot:" + id)
+        let now = clockMs()
+        let bot = DesktopSpecialistBot(id: id, name: "同步助手 \(conversation.uuidString.prefix(6))",
+            rolePrompt: "继续本会话的专职工作。", conversationID: conversation, createdAtMs: now, updatedAtMs: now)
+        try restore(bot)
+        return bot
     }
 
     func list() -> [DesktopSpecialistBot] { bots }
@@ -388,6 +404,7 @@ final class DesktopSpecialistBotStore {
 
     private func commit(_ next: [DesktopSpecialistBot]) throws {
         if let loadFailure { throw loadFailure }
+        let retired = retiredIDs.union(bots.map(\.id)).subtracting(next.map(\.id))
         if let file = storageFile {
             let directory = file.deletingLastPathComponent()
             let fm = FileManager.default
@@ -399,7 +416,7 @@ final class DesktopSpecialistBotStore {
                 try fm.createDirectory(at: directory, withIntermediateDirectories: true)
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
-                let data = try encoder.encode(PersistedSpecialistBotEnvelope(version: 1, bots: next))
+                let data = try encoder.encode(PersistedSpecialistBotEnvelope(version: 1, bots: next, retiredIDs: retired.isEmpty ? nil : retired))
                 let tmpURL = directory.appendingPathComponent("specialist-bots-\(UUID().uuidString).tmp")
                 defer { try? fm.removeItem(at: tmpURL) }
                 fm.createFile(atPath: tmpURL.path, contents: nil)
@@ -422,6 +439,7 @@ final class DesktopSpecialistBotStore {
                 throw DesktopSpecialistBotError.storageFailure(error.localizedDescription)
             }
         }
+        retiredIDs = retired
         bots = next
     }
 
@@ -434,12 +452,12 @@ final class DesktopSpecialistBotStore {
         }
     }
 
-    private static func loadFromDisk(_ file: URL?) throws -> [DesktopSpecialistBot] {
-        guard let file, FileManager.default.fileExists(atPath: file.path) else { return [] }
+    private static func loadFromDisk(_ file: URL?) throws -> PersistedSpecialistBotEnvelope {
+        guard let file, FileManager.default.fileExists(atPath: file.path) else { return .init() }
         let data = try Data(contentsOf: file)
-        let envelope = try JSONDecoder().decode(PersistedSpecialistBotEnvelope.self, from: data)
+        var envelope = try JSONDecoder().decode(PersistedSpecialistBotEnvelope.self, from: data)
         var seenIDs = Set<String>()
-        return envelope.bots.compactMap { bot in
+        envelope.bots = envelope.bots.compactMap { bot in
             let trimmedID = bot.id.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedName = bot.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedID.isEmpty, !trimmedName.isEmpty, seenIDs.insert(trimmedID).inserted else { return nil }
@@ -448,6 +466,7 @@ final class DesktopSpecialistBotStore {
             normalized.unreadCount = max(0, bot.unreadCount)
             return normalized
         }
+        return envelope
     }
 
     // MARK: - Helpers & Prompt Builder

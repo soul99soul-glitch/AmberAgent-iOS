@@ -571,6 +571,7 @@ final class DesktopWorkspace {
             .appendingPathComponent("amber-preview-knowledge-" + UUID().uuidString, isDirectory: true))
         self.agentSoul = agentSoul ?? DesktopAgentSoulStore(knowledge: self.knowledge)
         self.specialistBots = specialistBots ?? DesktopSpecialistBotStore(storageFile: nil)
+        self.knowledge.specialistBots = self.specialistBots
         self.personalTodos = personalTodos ?? DesktopPersonalTodoStore(storageFile: nil)
         self.agentNotes = agentNotes ?? DesktopAgentNotesStore(storageFile: nil)
         self.mcp = mcp ?? DesktopMCPManager(store: DesktopMCPStore(
@@ -1428,6 +1429,11 @@ final class DesktopWorkspace {
                 }
                 committed = true
                 if let request {
+                    if let cloudSelf, cloudSelf.cloudChatSyncEnabled {
+                        let oldIDs = Set(original.messages.map(\.id))
+                        cloudSelf.chatSync.enqueue(saved.messages.filter { $0.role == .user && !oldIDs.contains($0.id) },
+                                                   owner: owner, store: cloudSelf)
+                    }
                     if branchGenerationCancelled.contains(owner) {
                         conversations[index].messages[conversations[index].messages.count - 1].state = .cancelled
                         persist(conversations[index])
@@ -1622,6 +1628,10 @@ final class DesktopWorkspace {
         return target
     }
 
+    func memoryAgentId(_ owner: UUID) -> String {
+        specialistBots.find(conversationID: owner).map { "bot:" + $0.id } ?? "global"
+    }
+
     /// History as the model sees it: compaction applied, a turn-invariant system prefix, dynamic context
     /// folded into the triggering user turn (v2) or legacy v1 format, then a deterministic budget fit.
     func requestMessages(_ history: [DesktopMessage], conversationID: UUID,
@@ -1640,6 +1650,7 @@ final class DesktopWorkspace {
                                  timeZone: TimeZone = .current,
                                  rendererVersion: DesktopPromptRendererVersion? = nil,
                                  activeProceduralRules: [DesktopProceduralRule]? = nil) throws -> [DesktopMessage] {
+        let history = history.map(\.chatContextMessage)
         let effectiveVersion = rendererVersion ?? promptRendererVersion
         let eventPrompt = transientUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         switch effectiveVersion {
@@ -1694,7 +1705,7 @@ final class DesktopWorkspace {
                                    timeZone: TimeZone,
                                    activeProceduralRules: [DesktopProceduralRule]) throws -> [DesktopMessage] {
         let model = configuration.selectedModel
-        let knowledgeEnabled = plugins.isCoreEnabled(.knowledge)
+        let knowledgeEnabled = plugins.isCoreEnabled(.knowledge) && specialistBots.loadFailure == nil
         let nowMs = Int64((now.timeIntervalSince1970 * 1_000).rounded())
         let projection = insights.projection(messages: history, conversationID: conversationID)
         let preparedHistory = projection.messages.filter { !$0.isVoiceCallSummary }
@@ -1702,14 +1713,14 @@ final class DesktopWorkspace {
         let triggeringUser = triggeringIndex.map { preparedHistory[$0] }
 
         // Audience-isolated, query-independent, deterministically ID-sorted static Core Memory snapshot.
-        let coreSnapshot = knowledgeEnabled
+        let coreSnapshot = knowledgeEnabled && specialistBots.find(conversationID: conversationID) == nil
             ? try knowledge.staticCoreMemorySnapshot(allowGlobalMemory: true, includeLocalOnly: true, now: nowMs)
             : DesktopKnowledgeStore.StaticCoreMemorySnapshot(version: 0, recordIDs: [], prompt: "")
 
         let stableSystem: String
         if let specialistBot = specialistBots.find(conversationID: conversationID) {
             // Isolation before assembly: Specialist Bot inherits ONLY Layer 1 + its own instructions
-            // (plus audience-isolated global Core Memory / enabled skills / workspace folder).
+            // (plus enabled skills / workspace folder).
             // Never inherits main `<agent-soul>`, main `settings.systemPrompt`, or main Layer 4A `<operating-guide>`.
             let botPrompt = DesktopSpecialistBotStore.buildSystemPrompt(
                 for: specialistBot,
@@ -1830,7 +1841,7 @@ final class DesktopWorkspace {
         let continuityPart = continuityContext.trimmingCharacters(in: .whitespacesAndNewlines)
         let recallPart = knowledgeEnabled && triggeringUser != nil
             ? try knowledge.requestMemoryContext(
-                query: triggeringUser?.text ?? "",
+                query: triggeringUser?.text ?? "", agentId: memoryAgentId(conversationID),
                 excludingIDs: coreSnapshot.recordIDs,
                 now: nowMs
             ).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1945,8 +1956,8 @@ final class DesktopWorkspace {
                 ASSISTANT_BUBBLE_SPLIT_PROMPT
             ]
         }
-        let memoryContext = knowledgeEnabled
-            ? try knowledge.requestMemoryContext(query: history.last(where: { $0.role == .user })?.text ?? "")
+        let memoryContext = knowledgeEnabled && specialistBots.loadFailure == nil
+            ? try knowledge.requestMemoryContext(query: history.last(where: { $0.role == .user })?.text ?? "", agentId: memoryAgentId(conversationID))
             : ""
         let voiceCallPrompt = VoiceCallRuntimeRegistry.shared.isActive(
             forConversationId: conversationID.uuidString.lowercased()

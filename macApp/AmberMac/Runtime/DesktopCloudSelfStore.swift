@@ -195,7 +195,40 @@ import Observation
         let best = max(local, remote)
         return best > 0 ? best : status?.soulRevision
     }
+    @ObservationIgnored let chatSync = DesktopChatSync()
+
+    func syncKey(_ name: String) -> String {
+        guard let connection else { return name }
+        return "\(name).\(connection.gatewayId).\(connection.deviceId)"
+    }
+
+    var cloudChatSyncEnabled: Bool {
+        access(keyPath: \.cloudChatSyncEnabled)
+        return connection != nil && defaults.bool(forKey: syncKey("cloudChatSyncEnabled"))
+    }
+
+    func setChatSync(_ enabled: Bool) {
+        guard connection != nil, enabled != cloudChatSyncEnabled else { return }
+        withMutation(keyPath: \.cloudChatSyncEnabled) {
+            defaults.set(enabled, forKey: syncKey("cloudChatSyncEnabled"))
+        }
+        if enabled { chatSync.schedule(self) } else { chatSync.stop() }
+    }
+
+    private func clearCloudSync() {
+        chatSync.stop()
+        memoryCoordinator?.detach(clearCursorForGateway: connection?.gatewayId)
+        guard connection != nil else { return }
+        for key in ["cloudChatSyncEnabled", "chat.cursor", "chat.initialLatest", "chat.pending", "chat.backfilled",
+                    "cloudFullMemorySyncEnabled", "cloudFullMemoryCursor", "cloudFullMemoryReconciled"] {
+            defaults.removeObject(forKey: syncKey(key))
+        }
+    }
+
+    var cloudFullMemorySyncEnabled: Bool { memoryCoordinator?.fullSyncEnabled ?? false }
+    func setFullMemorySync(_ enabled: Bool) { memoryCoordinator?.setFullSyncEnabled(enabled) }
     var isMemorySyncEnabled: Bool { memoryCoordinator?.isMemorySyncEnabled ?? true }
+    var hasAnyMemorySyncEnabled: Bool { isMemorySyncEnabled || cloudFullMemorySyncEnabled }
     var isMemorySyncing = false
 
     func setMemorySyncEnabled(_ enabled: Bool) {
@@ -377,6 +410,7 @@ import Observation
             }
         }
         memoryCoordinator?.onUnauthorized = onUnauthorized
+        chatSync.schedule(self)
         if autoStartDeviceToolLoop, let transport = makeDeviceToolTransport(client, connection) {
             deviceToolLoop?.attach(transport: transport)
             startPhase2Services(connection: connection, token: token)
@@ -448,6 +482,7 @@ import Observation
                 addrs: payload.addrs, port: payload.port, fingerprint: payload.fp, deviceId: response.deviceId)
             if let importKey { pins.pin(importKey.kid, forGateway: saved.gatewayId) }
             defaults.set(try? JSONEncoder().encode(saved), forKey: Self.connectionKey)
+            if connection != saved { clearCloudSync() }
             connection = saved
             install(saved, token: response.token)
             if let bootstrap = response.bootstrap {
@@ -509,6 +544,8 @@ import Observation
             status = latest
             isReachable = true
             await soulCoordinator?.reconcile(remoteRevisionHint: latest.soulRevision)
+            guard self.client === client else { return }
+            chatSync.schedule(self)
             await memoryCoordinator?.syncMemory(trigger: .statusHint, remoteRevHint: latest.memoryRev)
             await deviceToolLoop?.announceCapabilities()
             await refreshRemoteConfig()
@@ -1087,7 +1124,7 @@ import Observation
             DesktopCloudPinnedKidStore(defaults: defaults).unpin(forGateway: gatewayId)
         }
         soulCoordinator?.detach(clearPendingForGateway: revokedGatewayId)
-        memoryCoordinator?.detach(clearCursorForGateway: revokedGatewayId)
+        clearCloudSync()
         deviceToolLoop?.detach()
         defaults.removeObject(forKey: Self.connectionKey)
         dialogueSession?.invalidate()

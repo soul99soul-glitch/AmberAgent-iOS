@@ -92,6 +92,7 @@ extension DesktopWorkspace {
             stoppingConversationIDs.remove(conversationID)
             generationOrder.removeAll { $0 == conversationID }
             supplementTargets[conversationID] = nil
+            if let cloudSelf { cloudSelf.chatSync.schedule(cloudSelf) }
             scheduleReturnResultFlushIfIdle(for: conversationID)
         } else {
             generatingConversationIDs.insert(conversationID)
@@ -544,6 +545,12 @@ extension DesktopWorkspace {
         let resolvedUserMessage = triggerUserMessageID.flatMap { targetID in
             messages.first(where: { $0.id == targetID })
         } ?? messages.last(where: { $0.role == .user })
+        if let triggerUserMessageID, let cloudSelf, cloudSelf.cloudChatSyncEnabled,
+           !isPluginWake, !generativeUiRepairAttempted, roundtripId == nil {
+            var submitted = Set(instructionQueue.filter { $0.conversationID == conversationID && $0.status == .delivering }.map(\.id))
+            submitted.insert(triggerUserMessageID)
+            cloudSelf.chatSync.enqueue(messages.filter { submitted.contains($0.id) }, owner: conversationID, store: cloudSelf)
+        }
         let resolvedTitle = taskTitle ?? Self.shortTaskTitle(from: resolvedUserMessage?.text ?? "")
         let prefixIDs = messages.map(\.id)
         // Exclude uncommitted in-flight assistant/tool messages owned by other concurrent tasks in this conversation
@@ -1162,6 +1169,14 @@ extension DesktopWorkspace {
 
             conversations[index].updatedAt = Date()
             persist(conversations[index])
+            if !active.isPluginWake, active.roundtripId == nil, let cloudSelf, cloudSelf.cloudChatSyncEnabled {
+                // An accepted supplement survives a failed or cancelled assistant turn.
+                let completed = conversations[index].messages.filter {
+                    ($0.id == active.assistantID || ownedSet.contains($0.id)) &&
+                        ($0.role == .user || ($0.role == .assistant && resolvedTerminal == .complete))
+                }
+                cloudSelf.chatSync.enqueue(completed, owner: conversationID, store: cloudSelf)
+            }
             let writer = persistence
             let finalAssistant = conversations[index].messages.last {
                 $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
@@ -1524,6 +1539,7 @@ extension DesktopWorkspace {
         }
         conversations[index].updatedAt = Date()
         persist(conversations[index])
+        if let cloudSelf { cloudSelf.chatSync.enqueue([message], owner: id, store: cloudSelf) }
         return message.id
     }
 
@@ -1606,13 +1622,14 @@ extension DesktopWorkspace {
         role: DesktopMessageRole,
         text: String,
         callID: String? = nil,
+        isFinal: Bool = true,
         in conversationID: UUID
     ) -> UUID? {
         guard !isStorageReadOnlyLegacyFallback else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return nil }
-        var message = DesktopMessage(role: role, text: trimmed, state: .complete)
+        var message = DesktopMessage(role: role, text: trimmed, state: .complete, createdAt: Date())
         let convString = conversationID.uuidString.lowercased()
         message.originRef = DesktopMessageOriginRef(
             conversationId: convString,
@@ -1622,6 +1639,7 @@ extension DesktopWorkspace {
         if let callID {
             message.markVoiceCallTranscript(callID: callID)
         }
+        if !isFinal { message.markProvisionalVoiceTranscript() }
         conversations[index].messages.append(message)
         if conversations[index].messages.count == 1, role == .user {
             conversations[index].title = String(trimmed.prefix(60))
@@ -1629,11 +1647,12 @@ extension DesktopWorkspace {
         }
         conversations[index].updatedAt = Date()
         persist(conversations[index])
+        if isFinal, let cloudSelf { cloudSelf.chatSync.enqueue([message], owner: conversationID, store: cloudSelf) }
         return message.id
     }
 
     /// Updates a previously flushed real-time voice transcript bubble in-place while preserving call metadata.
-    func updateRealtimeVoiceTranscriptMessage(id messageID: UUID, text: String, in conversationID: UUID) {
+    func updateRealtimeVoiceTranscriptMessage(id messageID: UUID, text: String, isFinal: Bool = true, in conversationID: UUID) {
         guard !isStorageReadOnlyLegacyFallback else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -1641,16 +1660,19 @@ extension DesktopWorkspace {
               let msgIndex = conversations[convIndex].messages.lastIndex(where: { $0.id == messageID }) else {
             return
         }
-        guard conversations[convIndex].messages[msgIndex].text.trimmingCharacters(in: .whitespacesAndNewlines) != trimmed else {
-            return
-        }
-        conversations[convIndex].messages[msgIndex].updateTextPreservingVoiceCallMetadata(trimmed)
+        var message = conversations[convIndex].messages[msgIndex]
+        guard message.text.trimmingCharacters(in: .whitespacesAndNewlines) != trimmed ||
+              (isFinal && message.isProvisionalVoiceTranscript) else { return }
+        message.updateTextPreservingVoiceCallMetadata(trimmed)
+        if !isFinal { message.markProvisionalVoiceTranscript() }
+        conversations[convIndex].messages[msgIndex] = message
         if msgIndex == 0 && conversations[convIndex].messages[msgIndex].role == .user {
             conversations[convIndex].title = String(trimmed.prefix(60))
             persistMetadata(conversations[convIndex])
         }
         conversations[convIndex].updatedAt = Date()
         persist(conversations[convIndex])
+        if isFinal, let cloudSelf { cloudSelf.chatSync.enqueue([message], owner: conversationID, store: cloudSelf) }
     }
 
     /// Appends or updates the single call-end summary card for `callID` in the conversation timeline.
@@ -2161,7 +2183,7 @@ extension DesktopWorkspace {
             pendingTask ?? "",
         ].joined(separator: " ")
         let workingMemories: [String] = knowledge
-            .recall(query: recallQuery, limit: HandoffStore.maxWorkingMemories)
+            .recall(query: recallQuery, limit: HandoffStore.maxWorkingMemories, agentId: memoryAgentId(conversation.id))
             .map { rec in
                 let heading = (rec.topicTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let body = rec.content.trimmingCharacters(in: .whitespacesAndNewlines)

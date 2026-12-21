@@ -44,6 +44,9 @@ import Observation
         XCTAssertTrue(untouched.isEmpty)
         XCTAssertEqual(generator.ownerID, owner)
         XCTAssertFalse(generator.isRunning)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: ImageTestTextProvider(), initialConversations: [], files: files, imageGeneration: generator)
+        XCTAssertFalse(workspace.chatSyncBusy(owner))
         XCTAssertTrue(history.records.isEmpty)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: staging.path).isEmpty)
     }

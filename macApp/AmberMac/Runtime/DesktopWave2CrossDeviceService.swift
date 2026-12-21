@@ -696,7 +696,7 @@ extension DesktopCloudSelfStore {
         defer { isSyncingUnifiedData = false }
         let todosOK = await syncCloudTodos()
         guard activeCloudClient === client else { return }
-        if isMemorySyncEnabled { await syncMemoryNow() }
+        if hasAnyMemorySyncEnabled { await syncMemoryNow() }
         guard activeCloudClient === client else { return }
         await refreshRules()
         guard activeCloudClient === client else { return }
@@ -705,11 +705,11 @@ extension DesktopCloudSelfStore {
 
         var pending: [String] = []
         if !todosOK { pending.append("待办") }
-        if isMemorySyncEnabled && lastMemorySyncError != nil { pending.append("记忆") }
+        if hasAnyMemorySyncEnabled && lastMemorySyncError != nil { pending.append("记忆") }
         if rulesError != nil || isRefreshingRules || isMutatingRule { pending.append("规则") }
         if lastSoulSyncError != nil { pending.append("人设") }
         lastUnifiedSyncAt = Date()
-        let synced = isMemorySyncEnabled ? "待办、记忆、规则与人设已同步" : "待办、规则与人设已同步，记忆同步已关闭"
+        let synced = hasAnyMemorySyncEnabled ? "待办、记忆、规则与人设已同步" : "待办、规则与人设已同步，记忆同步已关闭"
         let summary = pending.isEmpty ? synced : "以下内容暂未同步：\(pending.joined(separator: "、"))"
         lastUnifiedSyncSummary = summary
         notice = .init(text: summary, isError: !pending.isEmpty)
@@ -1481,6 +1481,11 @@ extension DesktopCloudSelfStore {
         deviceEventSeq = max(response.latestSeq, fresh.map(\.seq).max() ?? 0)
         let client = activeCloudClient
         let seenTypes = Set(fresh.map(\.type))
+        if sseState != .connected {
+            if reset || seenTypes.contains("chat.sync") { chatSync.schedule(self) }
+            if cloudFullMemorySyncEnabled && (reset || seenTypes.contains("memory.sync")) { await syncMemoryNow() }
+            guard !Task.isCancelled, activeCloudClient === client else { return }
+        }
         if reset || seenTypes.contains(DeviceEventType.handoffCreated) {
             await refreshIncomingHandoffs()
         }

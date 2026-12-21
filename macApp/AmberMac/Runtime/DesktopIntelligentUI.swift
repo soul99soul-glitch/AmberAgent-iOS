@@ -461,6 +461,7 @@ extension DesktopWorkspace {
             }
             return .failure("选择未能保存，草稿已保留，请重试。")
         }
+        if let cloudSelf { cloudSelf.chatSync.enqueue([userMessage], owner: conversationID, store: cloudSelf) }
         refreshIntelligentUIReceipts(for: conversationID)
         guard let request = try? requestConfiguration(conversationID: conversationID),
               selectedID == conversationID,
@@ -470,7 +471,8 @@ extension DesktopWorkspace {
               settings.intelligentUIEnabled else {
             return .saved
         }
-        startGeneration(conversationID: conversationID, configuration: request.0, apiKey: request.1)
+        startGeneration(conversationID: conversationID, configuration: request.0, apiKey: request.1,
+                        triggerUserMessageID: userMessage.id)
         return .started
     }
 
@@ -626,6 +628,7 @@ extension DesktopWorkspace {
               conversations[durableIndex].messages.contains(where: { $0.id == userMessage.id }) else {
             return .failure("任务卡选择未能保存，请重试。")
         }
+        if let cloudSelf { cloudSelf.chatSync.enqueue([userMessage], owner: conversationID, store: cloudSelf) }
         refreshIntelligentUIReceipts(for: conversationID)
         guard let request = try? requestConfiguration(conversationID: conversationID),
               !generatingConversationIDs.contains(conversationID),
@@ -634,7 +637,8 @@ extension DesktopWorkspace {
               settings.intelligentUIEnabled else {
             return .saved
         }
-        startGeneration(conversationID: conversationID, configuration: request.0, apiKey: request.1)
+        startGeneration(conversationID: conversationID, configuration: request.0, apiKey: request.1,
+                        triggerUserMessageID: userMessage.id)
         return .started
     }
 }

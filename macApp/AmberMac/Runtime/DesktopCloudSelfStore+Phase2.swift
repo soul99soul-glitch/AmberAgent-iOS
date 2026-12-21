@@ -105,6 +105,13 @@ extension DesktopCloudSelfStore {
         sseState = newState
         switch newState {
         case .connected:
+            chatSync.schedule(self)
+            if cloudFullMemorySyncEnabled, let client {
+                Task { [weak self] in
+                    guard let self, self.client === client, cloudFullMemorySyncEnabled else { return }
+                    await syncMemoryNow()
+                }
+            }
             startLanAccelServerIfNeeded()
             phase2FeatureAvailability.sseSupported = true
             sseFallbackTimerTask?.cancel()
@@ -379,11 +386,15 @@ extension DesktopCloudSelfStore {
                 orderBy: { $0.updatedAtMs > $1.updatedAtMs }
             )
 
+        case "chat.sync":
+            chatSync.schedule(self)
+        case "memory.sync":
+            if cloudFullMemorySyncEnabled { await syncMemoryNow() }
         case "sync.hint":
             guard let hint = try? decoder.decode(DesktopSSESyncHintPayload.self, from: payloadData) else { return }
             switch hint.domain.lowercased() {
             case "soul": await syncSoulNow()
-            case "memory": if isMemorySyncEnabled { await syncMemoryNow() }
+            case "memory": if hasAnyMemorySyncEnabled { await syncMemoryNow() }
             case "todos": _ = await syncCloudTodos()
             case "rules": await refreshRules()
             case "proactive": await refreshProactiveSummary()
@@ -395,6 +406,8 @@ extension DesktopCloudSelfStore {
             _ = await activeOrchestrationCardInserter?(orchCard, conversationId)
 
         case "stream.reset":
+            chatSync.schedule(self)
+            if cloudFullMemorySyncEnabled { await syncMemoryNow() }
             guard let reset = try? decoder.decode(DesktopSSEStreamResetPayload.self, from: payloadData) else { return }
             eventStreamClient?.resetCursor(to: reset.latestEventSeq)
             if cloudFeatureAvailability.crossDeviceInboxSupported {

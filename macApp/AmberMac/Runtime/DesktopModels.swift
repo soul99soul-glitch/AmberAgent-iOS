@@ -415,6 +415,13 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         isHiddenFromTimeline = true
     }
 
+    // Delegation can flush provisional text to disk before turn.done. Backfill must also ignore it.
+    var isProvisionalVoiceTranscript: Bool { canonicalTextMetadataValue(forKey: "amber.voice_provisional") == "1" }
+
+    mutating func markProvisionalVoiceTranscript() {
+        applyCanonicalTextMetadata(["amber.voice_provisional": "1"])
+    }
+
     mutating func markVoiceCallTranscript(callID: String, timestamp: Date = Date()) {
         let trimmedCallID = callID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCallID.isEmpty else { return }
@@ -880,6 +887,30 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
             }
         }
         return nil
+    }
+
+    @MainActor private static let chatTimestamp: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS"
+        return formatter
+    }()
+
+    @MainActor mutating func markSynced(key: String, source: String, date: Date) throws {
+        let time = Self.chatTimestamp.string(from: date)
+        let metadata = [Self.remoteSourceLabelKey: source, Self.remoteResultIDKey: key]
+        let part: [String: Any] = ["type": "text", "text": text, "metadata": metadata]
+        let root: [String: Any] = ["id": id.uuidString.lowercased(), "role": role.rawValue, "createdAt": time,
+                                   "finishedAt": time, "parts": [part]]
+        canonicalJSON = String(decoding: try JSONSerialization.data(withJSONObject: root), as: UTF8.self)
+    }
+
+    var chatContextMessage: DesktopMessage {
+        guard remoteResultID?.hasPrefix("chat.sync:") == true, let source = remoteSourceLabel else { return self }
+        var copy = self
+        copy.updateTextPreservingVoiceCallMetadata("[来自 \(source)] " + text)
+        copy.estimatedTokens = nil
+        return copy
     }
 
     private mutating func applyCanonicalTextMetadata(_ entries: [String: String]) {

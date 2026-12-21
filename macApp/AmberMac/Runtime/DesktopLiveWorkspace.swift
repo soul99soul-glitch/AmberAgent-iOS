@@ -123,6 +123,10 @@ import Foundation
             knowledgeStore: knowledge,
             autoStartDeviceToolLoop: !isTestHost
         )
+        if let cloudSelf {
+            cloudSelf.chatSync.workspace = self
+            cloudSelf.chatSync.schedule(cloudSelf)
+        }
         cloudSelf?.boundPersonalTodoStore = personalTodos
         cloudSelf?.notifications = notifications
         cloudSelf?.localDialogueCoordinator = dialogueCoordinator
@@ -251,6 +255,7 @@ import Foundation
                         if cloud.sseState != .connected {
                             await cloud.refresh()
                         } else {
+                            if cloud.chatSync.needsRetry { cloud.chatSync.schedule(cloud) }
                             _ = await cloud.macCloudBridge?.pushExternalSessionsNow()
                         }
                     }

@@ -1223,6 +1223,10 @@ final class DesktopMacDialogueCoordinator {
         }
     }
 
+    var executionConversationIDs: Set<UUID> {
+        Set(state.workItems.values.compactMap(\.localConversationID))
+    }
+
     func lastLocalConversationID(for remoteKey: String) -> UUID? {
         for input in state.inputs.reversed() where (input.conversationId ?? input.topicId) == remoteKey {
             if let id = input.createdWorkItemId, let localID = state.workItems[id]?.localConversationID { return localID }

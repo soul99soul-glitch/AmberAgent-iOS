@@ -206,6 +206,10 @@ struct DesktopKnowledgeView: View {
                             Text(record.topicTitle ?? record.content).font(.system(size: 13)).lineLimit(3).foregroundStyle(.primary)
                             HStack(spacing: 8) {
                                 Text(record.scope.title + " · " + record.kind.title)
+                                if record.agentId != "global" {
+                                    Text(store.specialistBots?.find(id: String(record.agentId.dropFirst(4)))?.name ?? record.agentId)
+                                }
+                                if let source = store.sourceLabel(record) { Text("· \(source)") }
                                 if record.pinned { Label("已置顶", systemImage: "pin") }
                                 if record.localOnly { Label("仅本机", systemImage: "lock") }
                                 if record.archived { Text("已归档") }

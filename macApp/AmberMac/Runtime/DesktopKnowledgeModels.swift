@@ -43,6 +43,10 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     var memberIds: [Int] = []
     var lastReinforcedAt: Int64?
     // C-MEM-V1 sync fields (all optional on decode for lossless legacy migration).
+    var originDeviceId: String?
+    var originDeviceName: String?
+    var agentId: String { assistantId.hasPrefix("bot:") ? assistantId : "global" }
+
     var uid: String = ""
     var syncedRev: Int64 = 0
     var uploadAttempted = false
@@ -61,7 +65,7 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, content, scope, kind, assistantId, sourceConversationId, sourceMessageIds, supersedesIds,
              expiresAt, confidence, pinned, archived, createdAt, updatedAt, lastUsedAt, topicTitle, memberIds, lastReinforcedAt,
-             uid, syncedRev, uploadAttempted, dirty, localOnly, deleted, deletedConfirmedAtMs
+             originDeviceId, originDeviceName, uid, syncedRev, uploadAttempted, dirty, localOnly, deleted, deletedConfirmedAtMs
     }
 
     init(from decoder: Decoder) throws {
@@ -84,6 +88,8 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
         topicTitle = try c.decodeIfPresent(String.self, forKey: .topicTitle)
         memberIds = try c.decodeIfPresent([Int].self, forKey: .memberIds) ?? []
         lastReinforcedAt = try c.decodeIfPresent(Int64.self, forKey: .lastReinforcedAt)
+        originDeviceId = try c.decodeIfPresent(String.self, forKey: .originDeviceId)
+        originDeviceName = try c.decodeIfPresent(String.self, forKey: .originDeviceName)
         uid = try c.decodeIfPresent(String.self, forKey: .uid) ?? ""
         syncedRev = try c.decodeIfPresent(Int64.self, forKey: .syncedRev) ?? 0
         dirty = try c.decodeIfPresent(Bool.self, forKey: .dirty) ?? false

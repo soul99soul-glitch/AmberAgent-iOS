@@ -305,8 +305,11 @@ struct DesktopIntelligentUITests {
 
         // Verify direct card submission starts next turn WITHOUT clobbering composer draft or pending attachments
         workspace.draft = "这段未发送草稿不应被卡片直接提交清空"
+        let sync = try captureChatSyncQueue(workspace)
         let submitResult = await workspace.intelligentUIHost.submit(source: sourceA, definition: card)
         #expect(submitResult == .started)
+        let submitted = try #require(workspace.selectedConversation?.messages.last { $0.role == .user })
+        #expect(sync.defaults.dictionary(forKey: sync.syncKey("chat.pending"))?[submitted.id.uuidString.lowercased()] != nil)
         #expect(workspace.draft == "这段未发送草稿不应被卡片直接提交清空")
         #expect(workspace.pendingAttachments.map(\.id) == [attachment.id])
         #expect(workspace.intelligentUIHost.receipts[sourceA] != nil)

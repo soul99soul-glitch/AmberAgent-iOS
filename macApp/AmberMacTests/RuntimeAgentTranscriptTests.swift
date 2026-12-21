@@ -139,6 +139,7 @@ import XCTest
         let original = DesktopConversation()
         let (workspace, provider, storage) = try setup(original)
         provider.asynchronousCancellation = true
+        let sync = try captureChatSyncQueue(workspace)
         workspace.draft = "first tool request"; workspace.send()
         workspace.draft = "accepted follow-up"; workspace.queueInstruction()
         let context = try XCTUnwrap(provider.contexts.first ?? nil)
@@ -161,6 +162,9 @@ import XCTest
         let saved = try XCTUnwrap(storage.values.first)
         XCTAssertEqual(saved.messages.first(where: { $0.id == priorAssistant.id })?.state, .complete)
         XCTAssertEqual(saved.messages.first(where: { $0.id == queuedUser.id })?.state, .complete)
+        let queued = sync.defaults.dictionary(forKey: sync.syncKey("chat.pending"))
+        XCTAssertNotNil(queued?[queuedUser.id.uuidString.lowercased()])
+        XCTAssertNil(queued?[priorAssistant.id.uuidString.lowercased()])
         let reply = try XCTUnwrap(saved.messages.last)
         XCTAssertEqual(reply.role, .assistant)
         XCTAssertEqual(reply.state, .cancelled)

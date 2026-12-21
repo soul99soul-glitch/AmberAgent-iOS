@@ -438,13 +438,13 @@ actor DesktopCloudClient {
         return try decode(await send("PUT", "/v2/soul", rawBody: encoded))
     }
 
-    func fetchMemoryChanges(since: Int64, limit: Int = MemorySyncContract.maxChangesLimit) async throws -> MemoryChangesResponse {
+    func fetchMemoryChanges(since: Int64, limit: Int = MemorySyncContract.maxChangesLimit) async throws -> DesktopCloudMemoryChangesResponse {
         let clampedLimit = min(max(1, limit), MemorySyncContract.maxChangesLimit)
         let safeSince = max(0, since)
         return try decode(await send("GET", "/v2/memory/changes?since=\(safeSince)&limit=\(clampedLimit)"))
     }
 
-    func pushMemoryBatch(_ request: MemoryBatchRequest) async throws -> MemoryBatchResponse {
+    func pushMemoryBatch(_ request: DesktopCloudMemoryBatchRequest) async throws -> DesktopCloudMemoryBatchResponse {
         let encoded = try JSONEncoder().encode(request)
         return try decode(await send("POST", "/v2/memory/batch", rawBody: encoded))
     }

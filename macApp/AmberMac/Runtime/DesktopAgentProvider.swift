@@ -1272,7 +1272,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                         ownedArguments["sourceMessageIds"] = nil
                     }
                 }
-                output = try await knowledge.executeTool(name: tool.toolName, argumentsJSON: Self.json(ownedArguments))
+                output = try await knowledge.executeTool(name: tool.toolName, argumentsJSON: Self.json(ownedArguments),
+                                                         owner: owner, isSpecialistBot: isSpecialistBot)
                 if tool.toolName == "use_skill", let name = args["name"] as? String {
                     let allowed = await MainActor.run { knowledge.allSkills.first(where: { $0.name == name && $0.enabled })?.allowedTools ?? [] }
                     scopeLock.withLock { skillScope.apply(allowed) }

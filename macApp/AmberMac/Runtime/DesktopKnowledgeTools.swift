@@ -3,7 +3,7 @@ import Foundation
 
 extension DesktopKnowledgeStore {
     // The tool runtime owns approval; mutation methods here publish only after a durable write.
-    func executeTool(name: String, argumentsJSON: String) throws -> String {
+    func executeTool(name: String, argumentsJSON: String, owner: UUID? = nil, isSpecialistBot: Bool = false) throws -> String {
         if let loadError { throw DesktopRuntimeError.message(loadError) }
         guard let data = argumentsJSON.data(using: .utf8),
               let arguments = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -27,7 +27,11 @@ extension DesktopKnowledgeStore {
             try setSkillEnabled(skill, enabled: name == "skill_enable")
             return try Self.json(["ok": true, "name": skill, "enabled": name == "skill_enable"])
         case "memory_tool":
-            return try memoryTool(arguments)
+            let bot = specialistBots?.find(conversationID: owner)
+            guard specialistBots?.loadFailure == nil, !isSpecialistBot || bot != nil else {
+                throw DesktopRuntimeError.message("无法确认专职 Bot 的记忆归属。")
+            }
+            return try memoryTool(arguments, agentId: bot.map { "bot:" + $0.id } ?? "global")
         case "agent_soul_get", "agent_soul_update":
             let resolvedSoulStore = soulStore ?? DesktopAgentSoulStore(knowledge: self)
             return try resolvedSoulStore.executeTool(name: name, arguments: arguments)
@@ -35,13 +39,13 @@ extension DesktopKnowledgeStore {
         }
     }
 
-    private func memoryTool(_ arguments: [String: Any]) throws -> String {
+    private func memoryTool(_ arguments: [String: Any], agentId: String) throws -> String {
         let action = arguments["action"] as? String ?? "list"
         switch action {
         case "list", "search", "query":
             let limit = min(40, max(1, Self.integer(arguments["limit"]) ?? (action == "list" ? 24 : 10)))
             let query = (arguments["query"] ?? arguments["q"] ?? arguments["text"]) as? String ?? ""
-            var results = recall(query: action == "list" ? "" : query, limit: memories.count)
+            var results = recall(query: action == "list" ? "" : query, limit: memories.count, agentId: agentId)
             if let scope = arguments["scope"] as? String, scope != "all" {
                 guard let scope = DesktopMemoryScope(rawValue: scope) else { throw DesktopRuntimeError.message("无效记忆 scope。") }
                 results = results.filter { $0.scope == scope }
@@ -50,27 +54,31 @@ extension DesktopKnowledgeStore {
             return try Self.json(["ok": true, "action": action, "memories": limited.map { try Self.object($0) },
                 "count": limited.count, "total": results.count, "truncated": results.count > limited.count])
         case "read":
-            let record = try memory(arguments)
+            let record = try memory(arguments, agentId: agentId)
             return try Self.json(["ok": true, "action": action, "memory": Self.object(record)])
         case "create", "edit":
-            let original = action == "edit" ? try memory(arguments) : DesktopMemoryRecord(content: "")
+            let original = action == "edit" ? try memory(arguments, agentId: agentId) : DesktopMemoryRecord(content: "")
             var fields = try Self.object(original)
             let editable = ["content", "scope", "kind", "sourceConversationId", "sourceMessageIds", "supersedesIds", "expiresAt", "confidence", "pinned", "archived"]
             for key in editable where arguments.keys.contains(key) { fields[key] = arguments[key] }
-            let record = try JSONDecoder().decode(DesktopMemoryRecord.self, from: JSONSerialization.data(withJSONObject: fields))
+            var record = try JSONDecoder().decode(DesktopMemoryRecord.self, from: JSONSerialization.data(withJSONObject: fields))
+            if agentId != "global" { record.assistantId = agentId }
+            guard record.supersedesIds.allSatisfy({ id in memories.contains { $0.id == id && $0.agentId == agentId } }) else {
+                throw DesktopRuntimeError.message("无法引用其他化身的记忆。")
+            }
             guard record.kind != .topic else { throw DesktopRuntimeError.message("主题是聚合记录，不能通过 memory_tool 手动写入。") }
             let saved = try saveMemory(record)
             return try Self.json(["ok": true, "action": action, "memory": Self.object(saved)])
         case "delete":
-            let record = try memory(arguments)
+            let record = try memory(arguments, agentId: agentId)
             try deleteMemory(id: record.id)
             return try Self.json(["ok": true, "action": action, "id": record.id])
         default: throw DesktopRuntimeError.message("memory_tool action 须为 list/read/search/query/create/edit/delete。")
         }
     }
 
-    private func memory(_ arguments: [String: Any]) throws -> DesktopMemoryRecord {
-        guard let id = Self.integer(arguments["id"]), let record = memories.first(where: { $0.id == id }) else {
+    private func memory(_ arguments: [String: Any], agentId: String) throws -> DesktopMemoryRecord {
+        guard let id = Self.integer(arguments["id"]), let record = memories.first(where: { $0.id == id && $0.agentId == agentId }) else {
             throw DesktopRuntimeError.message("记忆 id 缺失或不存在，请先调用 memory_tool list。")
         }
         return record

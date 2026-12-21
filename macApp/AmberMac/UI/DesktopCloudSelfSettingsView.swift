@@ -99,6 +99,21 @@ struct DesktopCloudSelfSettingsView: View {
     private var advancedInnerContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             remoteConfigCard
+            if store.connection != nil {
+                card {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("云端全量同步").font(.system(size: 13, weight: .semibold))
+                        Toggle("跨端对话文字同步", isOn: Binding(get: { store.cloudChatSyncEnabled }, set: store.setChatSync))
+                        Text("首次同步最近 7 天内最多 200 条主对话和专职 Bot 消息。附件仅显示占位，关闭后保留本机消息。")
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                        Divider()
+                        Toggle("全量记忆同步与分身对账", isOn: Binding(get: { store.cloudFullMemorySyncEnabled }, set: store.setFullMemorySync))
+                        Text("对账各设备可同步的记忆，专职 Bot 单独保存。关闭后保留原有增量同步设置。")
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                        if let error = store.lastMemorySyncError { Text(error).foregroundStyle(DesktopTheme.danger) }
+                    }.font(.system(size: 12)).toggleStyle(.switch).controlSize(.small)
+                }
+            }
             unifiedSyncCard
             heartbeatCard
             importCard

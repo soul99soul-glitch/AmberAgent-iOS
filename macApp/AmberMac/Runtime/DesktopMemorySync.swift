@@ -2,9 +2,140 @@ import Foundation
 import Network
 import Observation
 import os
-@preconcurrency import GatewayCore
+@preconcurrency import enum GatewayCore.MemorySyncContract
 
 private let desktopMemorySyncLogger = Logger(subsystem: "app.amber.macos", category: "DesktopMemorySync")
+
+// MARK: - C-MEM-V1 Wire Models
+
+struct DesktopCloudSyncMemory: Codable, Equatable, Sendable {
+    var uid: String
+    var rev: Int64
+    var scope: String
+    var kind: String
+    var content: String
+    var pinned: Bool
+    var archived: Bool
+    var deleted: Bool
+    var expiresAt: Int64?
+    var confidence: Double
+    var createdAtMs: Int64
+    var updatedAtMs: Int64
+    var originDeviceId: String
+    var originDeviceName: String
+    var agentId: String
+
+    init(
+        uid: String,
+        rev: Int64 = 0,
+        scope: String,
+        kind: String,
+        content: String,
+        pinned: Bool = false,
+        archived: Bool = false,
+        deleted: Bool = false,
+        expiresAt: Int64? = nil,
+        confidence: Double = 1.0,
+        createdAtMs: Int64 = 0,
+        updatedAtMs: Int64 = 0,
+        originDeviceId: String = "",
+        originDeviceName: String = "",
+        agentId: String = "global"
+    ) {
+        self.uid = uid
+        self.rev = rev
+        self.scope = scope
+        self.kind = kind
+        self.content = content
+        self.pinned = pinned
+        self.archived = archived
+        self.deleted = deleted
+        self.expiresAt = expiresAt
+        self.confidence = confidence
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+        self.originDeviceId = originDeviceId
+        self.originDeviceName = originDeviceName
+        self.agentId = agentId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case uid, rev, scope, kind, content, pinned, archived, deleted
+        case expiresAt, confidence, createdAtMs, updatedAtMs, originDeviceId, originDeviceName, agentId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        uid = try c.decode(String.self, forKey: .uid)
+        rev = try c.decodeIfPresent(Int64.self, forKey: .rev) ?? 0
+        scope = try c.decodeIfPresent(String.self, forKey: .scope) ?? "long_term"
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "note"
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
+        expiresAt = try c.decodeIfPresent(Int64.self, forKey: .expiresAt)
+        confidence = try c.decodeIfPresent(Double.self, forKey: .confidence) ?? 1.0
+        createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? createdAtMs
+        originDeviceName = try c.decodeIfPresent(String.self, forKey: .originDeviceName) ?? ""
+        agentId = try c.decodeIfPresent(String.self, forKey: .agentId) ?? "global"
+        originDeviceId = try c.decodeIfPresent(String.self, forKey: .originDeviceId) ?? ""
+    }
+}
+
+struct DesktopCloudMemoryChangesResponse: Codable, Equatable, Sendable {
+    var items: [DesktopCloudSyncMemory]
+    var nextRev: Int64
+    var hasMore: Bool
+    var resetRequired: Bool
+
+    init(items: [DesktopCloudSyncMemory], nextRev: Int64, hasMore: Bool, resetRequired: Bool = false) {
+        self.items = items
+        self.nextRev = nextRev
+        self.hasMore = hasMore
+        self.resetRequired = resetRequired
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case items, nextRev, hasMore, resetRequired
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try c.decodeIfPresent([DesktopCloudSyncMemory].self, forKey: .items) ?? []
+        nextRev = try c.decodeIfPresent(Int64.self, forKey: .nextRev) ?? 0
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+        resetRequired = try c.decodeIfPresent(Bool.self, forKey: .resetRequired) ?? false
+    }
+}
+
+struct DesktopCloudMemoryBatchOp: Codable, Equatable, Sendable {
+    var opId: String
+    var uid: String
+    var baseRev: Int64
+    var op: String
+    var record: DesktopCloudSyncMemory?
+}
+
+struct DesktopCloudMemoryBatchRequest: Codable, Equatable, Sendable {
+    var ops: [DesktopCloudMemoryBatchOp]
+}
+
+struct DesktopCloudMemoryBatchOpResult: Codable, Equatable, Sendable {
+    var opId: String
+    var uid: String
+    var status: String
+    var rev: Int64
+    var canonicalUid: String?
+    var current: DesktopCloudSyncMemory?
+    var reason: String?
+}
+
+struct DesktopCloudMemoryBatchResponse: Codable, Equatable, Sendable {
+    var results: [DesktopCloudMemoryBatchOpResult]
+    var memoryRev: Int64
+}
 
 enum DesktopMemorySyncTrigger: String, Sendable {
     case launch
@@ -17,18 +148,18 @@ enum DesktopMemorySyncTrigger: String, Sendable {
 }
 
 protocol DesktopCloudMemorySync: Sendable {
-    func fetchMemoryChanges(since: Int64, limit: Int) async throws -> MemoryChangesResponse
-    func pushMemoryBatch(_ request: MemoryBatchRequest) async throws -> MemoryBatchResponse
+    func fetchMemoryChanges(since: Int64, limit: Int) async throws -> DesktopCloudMemoryChangesResponse
+    func pushMemoryBatch(_ request: DesktopCloudMemoryBatchRequest) async throws -> DesktopCloudMemoryBatchResponse
 }
 
 struct DesktopCloudClientMemorySync: DesktopCloudMemorySync {
     let client: DesktopCloudClient
 
-    func fetchMemoryChanges(since: Int64, limit: Int) async throws -> MemoryChangesResponse {
+    func fetchMemoryChanges(since: Int64, limit: Int) async throws -> DesktopCloudMemoryChangesResponse {
         try await client.fetchMemoryChanges(since: since, limit: limit)
     }
 
-    func pushMemoryBatch(_ request: MemoryBatchRequest) async throws -> MemoryBatchResponse {
+    func pushMemoryBatch(_ request: DesktopCloudMemoryBatchRequest) async throws -> DesktopCloudMemoryBatchResponse {
         try await client.pushMemoryBatch(request)
     }
 }
@@ -76,6 +207,26 @@ final class DesktopCloudMemoryCoordinator {
     /// Memory cloud sync switch (default ON per spec §6).
     private(set) var isMemorySyncEnabled: Bool
 
+    private(set) var fullSyncEnabled = false
+    var syncEnabled: Bool { fullSyncEnabled || isMemorySyncEnabled }
+
+    private func scoped(_ key: String) -> String { "\(key).\(gatewayId ?? "").\(deviceId)" }
+
+    func setFullSyncEnabled(_ enabled: Bool) {
+        guard gatewayId != nil, enabled != fullSyncEnabled else { return }
+        generation += 1
+        debounceTask?.cancel()
+        fullSyncEnabled = enabled
+        defaults.set(enabled, forKey: scoped("cloudFullMemorySyncEnabled"))
+        if enabled {
+            let epoch = generation
+            Task { [weak self] in
+                guard let self, generation == epoch else { return }
+                await syncMemory(trigger: .toggleEnabled, remoteRevHint: nil)
+            }
+        }
+    }
+
     private func storedSyncEnabled() -> Bool {
         guard let gatewayId, !gatewayId.isEmpty else {
             return defaults.object(forKey: Self.globalEnabledKey) as? Bool ?? true
@@ -88,22 +239,26 @@ final class DesktopCloudMemoryCoordinator {
     }
 
     func setMemorySyncEnabled(_ enabled: Bool) {
-        generation += 1
         isMemorySyncEnabled = enabled
         defaults.set(enabled, forKey: Self.globalEnabledKey)
         if let gatewayId, !gatewayId.isEmpty {
             defaults.set(enabled, forKey: Self.enabledKey(for: gatewayId))
         }
+        // A change to the incremental preference does not change an active full sync.
+        guard !fullSyncEnabled else { return }
+        generation += 1
         if enabled {
+            let epoch = generation
             Task { @MainActor [weak self] in
-                await self?.syncMemory(trigger: .toggleEnabled, remoteRevHint: nil)
+                guard let self, epoch == generation else { return }
+                await self.syncMemory(trigger: .toggleEnabled, remoteRevHint: nil)
             }
         }
     }
 
     var memoryCursor: Int64 {
         guard let gatewayId, !gatewayId.isEmpty else { return 0 }
-        return Int64(defaults.integer(forKey: Self.cursorKey(for: gatewayId)))
+        return Int64(defaults.integer(forKey: fullSyncEnabled ? scoped("cloudFullMemoryCursor") : Self.cursorKey(for: gatewayId)))
     }
 
     func attach(gatewayId: String, deviceId: String, sync: (any DesktopCloudMemorySync)?) {
@@ -113,6 +268,8 @@ final class DesktopCloudMemoryCoordinator {
         self.gatewayId = gatewayId
         self.isMemorySyncEnabled = storedSyncEnabled()
         self.deviceId = deviceId.isEmpty ? "mac" : deviceId
+        knowledgeStore.localSyncDeviceId = self.deviceId
+        fullSyncEnabled = defaults.bool(forKey: scoped("cloudFullMemorySyncEnabled"))
         self.sync = sync
         lastSyncError = nil
     }
@@ -125,6 +282,8 @@ final class DesktopCloudMemoryCoordinator {
         if let target, !target.isEmpty {
             defaults.removeObject(forKey: Self.cursorKey(for: target))
         }
+        fullSyncEnabled = false
+        knowledgeStore.localSyncDeviceId = nil
         self.gatewayId = nil
         self.isMemorySyncEnabled = storedSyncEnabled()
         self.sync = nil
@@ -139,12 +298,11 @@ final class DesktopCloudMemoryCoordinator {
         debounceTask?.cancel()
         debounceTask = nil
 
+        let generation = self.generation
         await acquireLock()
         defer { releaseLock() }
 
-        guard isMemorySyncEnabled, let sync, let gatewayId, !gatewayId.isEmpty else { return }
-
-        let generation = self.generation
+        guard generation == self.generation, syncEnabled, !Task.isCancelled, let sync, let gatewayId, !gatewayId.isEmpty else { return }
         isSyncing = true
         defer { isSyncing = false }
 
@@ -152,12 +310,20 @@ final class DesktopCloudMemoryCoordinator {
             _ = try knowledgeStore.prepareLegacyRecordsForSync()
             _ = try knowledgeStore.purgeExpiredTombstones(nowMs: nowMs)
 
+            if fullSyncEnabled && !defaults.bool(forKey: scoped("cloudFullMemoryReconciled")) {
+                try await pullAllChanges(using: sync, gatewayId: gatewayId, generation: generation, nowMs: nowMs, reconcile: true)
+                try checkActive(generation)
+                defaults.set(true, forKey: scoped("cloudFullMemoryReconciled"))
+                lastSyncError = nil
+                return
+            }
+
             // Phase 1: Push dirty batches (<= 50 ops & <= 128 KiB each).
             let pushedAny = try await pushAllDirty(using: sync, generation: generation, nowMs: nowMs)
             try checkActive(generation)
 
             // Phase 2: Steady-state shortcut on status hint when cursor is up-to-date and nothing was pushed.
-            if trigger == .statusHint, !pushedAny, let hint = remoteRevHint, hint <= memoryCursor {
+            if trigger == .statusHint, !pushedAny, let hint = remoteRevHint, hint == memoryCursor {
                 lastSyncError = nil
                 return
             }
@@ -181,7 +347,7 @@ final class DesktopCloudMemoryCoordinator {
     // MARK: - Push & Pull internals
 
     private func checkActive(_ generation: Int) throws {
-        guard generation == self.generation, isMemorySyncEnabled, !Task.isCancelled else {
+        guard generation == self.generation, syncEnabled, !Task.isCancelled else {
             throw CancellationError()
         }
     }
@@ -197,15 +363,18 @@ final class DesktopCloudMemoryCoordinator {
             try checkActive(generation)
             // MainActor edits can revoke consent or change a row during the preceding request.
             let pending = knowledgeStore.dirtyRecordsForSync().filter { row in
-                row.deleted ? !sentDeletes.contains(row.uid) : !sentUpserts.contains(row.uid)
+                guard fullSyncEnabled || row.agentId == "global" else { return false }
+                return row.deleted ? !sentDeletes.contains(row.uid) : !sentUpserts.contains(row.uid)
             }
             let oversized = pending.filter { !$0.deleted && $0.content.utf16.count > MemorySyncContract.maxContentLength }
             for record in oversized {
-                let result = MemoryBatchOpResult(opId: record.uid, uid: record.uid, status: "rejected", rev: 0, reason: "content_too_long")
+                let result = DesktopCloudMemoryBatchOpResult(opId: record.uid, uid: record.uid, status: "rejected", rev: 0, reason: "content_too_long")
                 try knowledgeStore.applySyncBatchResults([result], sentByOpId: [record.uid: record], nowMs: nowMs)
                 sentUpserts.insert(record.uid)
             }
-            guard let batch = try Self.nextBatch(pending.filter { $0.deleted || !sentUpserts.contains($0.uid) }, originDeviceId: deviceId) else { break }
+            let deviceName = fullSyncEnabled ? DesktopSyncText.device(DesktopCloudSelfStore.deviceName) : ""
+            guard let batch = try Self.nextBatch(pending.filter { $0.deleted || !sentUpserts.contains($0.uid) },
+                originDeviceId: deviceId, originDeviceName: deviceName) else { break }
             let upserts = batch.request.ops.filter { $0.op == "upsert" }
             try knowledgeStore.markUploadAttempted(for: Set(upserts.map(\.uid)))
             let resp = try await sync.pushMemoryBatch(batch.request)
@@ -224,24 +393,24 @@ final class DesktopCloudMemoryCoordinator {
         using sync: any DesktopCloudMemorySync,
         gatewayId: String,
         generation: Int,
-        nowMs: Int64
+        nowMs: Int64, reconcile: Bool = false
     ) async throws {
-        var cursor = memoryCursor
-        var resetting = false
+        var cursor = reconcile ? 0 : memoryCursor
+        var resetting = reconcile
         var cloudUids = Set<String>()
         while true {
             try checkActive(generation)
             let page = try await sync.fetchMemoryChanges(since: cursor, limit: MemorySyncContract.maxChangesLimit)
             try checkActive(generation)
-            if page.resetRequired {
-                guard cursor > 0 else { throw DesktopCloudError.invalidResponse }
+            if page.resetRequired || page.nextRev < cursor {
+                guard cursor > 0, !resetting else { throw DesktopCloudError.invalidResponse }
                 cursor = 0
                 cloudUids.removeAll()
                 resetting = true
                 continue
             }
             guard !page.hasMore || page.nextRev > cursor else { throw DesktopCloudError.invalidResponse }
-            try knowledgeStore.applyRemoteSyncChanges(page.items, nowMs: nowMs)
+            try knowledgeStore.applyRemoteSyncChanges(page.items.filter { fullSyncEnabled || $0.agentId == "global" }, nowMs: nowMs)
             if resetting { cloudUids.formUnion(page.items.map(\.uid)) }
             cursor = max(cursor, page.nextRev)
             if !resetting { setMemoryCursor(cursor, for: gatewayId) }
@@ -249,33 +418,33 @@ final class DesktopCloudMemoryCoordinator {
         }
         if resetting {
             // Keep the expired cursor until reconciliation is durable, including across process exits.
-            try knowledgeStore.markUnsyncedRecordsDirtyAfterReset(knownCloudUids: cloudUids)
+            try knowledgeStore.markUnsyncedRecordsDirtyAfterReset(knownCloudUids: cloudUids, includeBots: fullSyncEnabled)
             setMemoryCursor(cursor, for: gatewayId)
             _ = try await pushAllDirty(using: sync, generation: generation, nowMs: nowMs)
         }
     }
 
     private struct EncodedBatch {
-        let request: MemoryBatchRequest
+        let request: DesktopCloudMemoryBatchRequest
         let sentByOpId: [String: DesktopMemoryRecord]
     }
 
     private static func nextBatch(
         _ records: [DesktopMemoryRecord],
-        originDeviceId: String
+        originDeviceId: String, originDeviceName: String
     ) throws -> EncodedBatch? {
-        var currentOps: [MemoryBatchOp] = []
+        var currentOps: [DesktopCloudMemoryBatchOp] = []
         var currentSent: [String: DesktopMemoryRecord] = [:]
         var currentBytes = 32 // wrapper overhead {"ops":[]}
         let encoder = JSONEncoder()
 
         for record in records {
             let opId = UUID().uuidString.lowercased()
-            let op: MemoryBatchOp
+            let op: DesktopCloudMemoryBatchOp
             if record.deleted {
-                op = MemoryBatchOp(opId: opId, uid: record.uid, baseRev: record.syncedRev, op: "delete", record: nil)
+                op = DesktopCloudMemoryBatchOp(opId: opId, uid: record.uid, baseRev: record.syncedRev, op: "delete", record: nil)
             } else {
-                let syncRecord = SyncMemoryRecord(
+                let syncRecord = DesktopCloudSyncMemory(
                     uid: record.uid,
                     rev: record.syncedRev,
                     scope: record.scope.rawValue,
@@ -288,9 +457,9 @@ final class DesktopCloudMemoryCoordinator {
                     confidence: record.confidence,
                     createdAtMs: record.createdAt,
                     updatedAtMs: record.updatedAt,
-                    originDeviceId: originDeviceId
+                    originDeviceId: originDeviceId, originDeviceName: originDeviceName, agentId: record.agentId
                 )
-                op = MemoryBatchOp(opId: opId, uid: record.uid, baseRev: record.syncedRev, op: "upsert", record: syncRecord)
+                op = DesktopCloudMemoryBatchOp(opId: opId, uid: record.uid, baseRev: record.syncedRev, op: "upsert", record: syncRecord)
             }
             let opBytes = try encoder.encode(op).count + 2
             if !currentOps.isEmpty && (currentOps.count >= MemorySyncContract.maxBatchOps || currentBytes + opBytes > MemorySyncContract.maxBatchBytes) {
@@ -301,13 +470,13 @@ final class DesktopCloudMemoryCoordinator {
             currentBytes += opBytes
         }
         guard !currentOps.isEmpty else { return nil }
-        return EncodedBatch(request: MemoryBatchRequest(ops: currentOps), sentByOpId: currentSent)
+        return EncodedBatch(request: DesktopCloudMemoryBatchRequest(ops: currentOps), sentByOpId: currentSent)
     }
 
     // MARK: - Debounce, Lock, Network Monitor & UserDefaults
 
     private func scheduleDebouncedSync() {
-        guard isMemorySyncEnabled, sync != nil else { return }
+        guard syncEnabled, sync != nil else { return }
         debounceTask?.cancel()
         let delay = debounceDuration
         debounceTask = Task { @MainActor [weak self] in
@@ -368,6 +537,6 @@ final class DesktopCloudMemoryCoordinator {
     }
 
     private func setMemoryCursor(_ cursor: Int64, for gatewayId: String) {
-        defaults.set(Int(cursor), forKey: Self.cursorKey(for: gatewayId))
+        defaults.set(Int(cursor), forKey: fullSyncEnabled ? scoped("cloudFullMemoryCursor") : Self.cursorKey(for: gatewayId))
     }
 }

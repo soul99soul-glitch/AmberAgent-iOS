@@ -244,6 +244,39 @@ final class DesktopSqliteConversationStorageTests: XCTestCase {
         return workspace
     }
 
+    func testChatSyncDeduplicatesColdPrefixAndRollsBackFailedMerge() async throws {
+        let dir = try makeTempDir("chat-sync")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storage = ControlledStorage(dir)
+        let thread = thread()
+        _ = try await storage.disk.save(thread)
+        let workspace = try await open(storage)
+        let initial = try XCTUnwrap(workspace.selectedConversation)
+        let window = try XCTUnwrap(workspace.conversationWindows[thread.id])
+        XCTAssertTrue(window.hasOlder)
+        var replay = try XCTUnwrap(thread.messages.first)
+        replay.createdAt = Date().addingTimeInterval(3600)
+        XCTAssertFalse(initial.messages.contains { $0.id == replay.id })
+        let before = storage.writes
+        let handled = try await workspace.mergeChat([replay], key: "primary", check: {})
+        XCTAssertTrue(handled)
+        XCTAssertEqual(storage.writes, before)
+        let earlier = DesktopMessage(role: .assistant, text: "earlier", createdAt: .distantPast)
+        storage.failSave = true
+        do {
+            _ = try await workspace.mergeChat([earlier], key: "primary", check: {})
+            XCTFail("A failed write must not acknowledge the page")
+        } catch { XCTAssertEqual((error as? CocoaError)?.code, .fileWriteUnknown) }
+        XCTAssertEqual(workspace.selectedConversation, initial)
+        XCTAssertEqual(workspace.conversationWindows[thread.id], window)
+        XCTAssertFalse(workspace.chatSyncBusy(thread.id))
+        storage.failSave = false
+        let retried = try await workspace.mergeChat([earlier], key: "primary", check: {})
+        XCTAssertTrue(retried)
+        let saved = try await storage.disk.load(thread.id)
+        XCTAssertEqual(saved?.messages.map(\.id), [earlier.id] + thread.messages.map(\.id))
+    }
+
     func testFailedDeleteRestoresWindowButFailedCleanupDoesNotResurrectConversation() async throws {
         let dir = try makeTempDir("rollback")
         defer { try? FileManager.default.removeItem(at: dir) }

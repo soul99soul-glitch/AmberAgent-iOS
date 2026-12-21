@@ -1365,8 +1365,8 @@ final class DesktopVoiceCallSession {
         let trimmed = pendingUserBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let workspace = boundWorkspace, let convId = activeConversationID else { return }
         if let id = provisionalUserMessageID {
-            workspace.updateRealtimeVoiceTranscriptMessage(id: id, text: trimmed, in: convId)
-        } else if let id = workspace.appendRealtimeVoiceTranscriptMessage(role: .user, text: trimmed, callID: activeCallID, in: convId) {
+            workspace.updateRealtimeVoiceTranscriptMessage(id: id, text: trimmed, isFinal: false, in: convId)
+        } else if let id = workspace.appendRealtimeVoiceTranscriptMessage(role: .user, text: trimmed, callID: activeCallID, isFinal: false, in: convId) {
             provisionalUserMessageID = id
             turnCount += 1
         }
@@ -1378,8 +1378,8 @@ final class DesktopVoiceCallSession {
         provisionalUserMessageID = nil
         liveUserTranscript = ""
 
-        persistAssistantTranscript(realtimeAcknowledgementBuffer)
-        persistAssistantTranscript(realtimeAssistantBuffer)
+        persistAssistantTranscript(realtimeAcknowledgementBuffer, isFinal: false)
+        persistAssistantTranscript(realtimeAssistantBuffer, isFinal: false)
         realtimeAcknowledgementBuffer = ""
         realtimeAssistantBuffer = ""
         liveAgentCaption = ""
@@ -1460,11 +1460,11 @@ final class DesktopVoiceCallSession {
         }
     }
 
-    private func persistAssistantTranscript(_ text: String) {
+    private func persistAssistantTranscript(_ text: String, isFinal: Bool = true) {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let workspace = boundWorkspace, let convID = activeConversationID else { return }
         flushProvisionalUserTranscriptIfNeeded()
-        workspace.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: text, callID: activeCallID, in: convID)
+        workspace.appendRealtimeVoiceTranscriptMessage(role: .assistant, text: text, callID: activeCallID, isFinal: isFinal, in: convID)
         turnCount = max(turnCount, 1)
     }
 

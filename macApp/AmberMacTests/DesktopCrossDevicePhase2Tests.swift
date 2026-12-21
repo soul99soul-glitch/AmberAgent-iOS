@@ -1743,3 +1743,168 @@ private actor MockDeviceToolLoopTransport: DesktopCloudDeviceToolTransport {
         return 200
     }
 }
+
+@MainActor final class DesktopChatSyncTests: XCTestCase {
+    func testTerminalProjectionRedactionAndBatchLimits() throws {
+        var message = DesktopMessage(role: .assistant, text: "sk-abcdefghijklmnop\0 " + String(repeating: "🙂", count: 20_000),
+                                     state: .streaming, createdAt: Date())
+        func row() -> DesktopChatSyncMessage? { DesktopChatSyncMessage.upload(message, botID: "writer", name: "Mac") }
+        XCTAssertNil(row())
+        message.state = .complete
+        let terminal = try XCTUnwrap(row())
+        XCTAssertEqual(terminal.conversationKey, "bot:writer")
+        XCTAssertFalse(terminal.text.contains("abcdefghijklmnop") || terminal.text.contains("\0"))
+        XCTAssertLessThanOrEqual(terminal.text.utf16.count, 32_768)
+        let (body, count) = try DesktopChatSync.batch(Array(repeating: terminal, count: 55)[...])
+        XCTAssertLessThanOrEqual(body.count, 256 * 1024)
+        XCTAssertTrue((1...50).contains(count))
+        message.text = "data:image/png;base64,AAAA"
+        XCTAssertEqual(row()?.text, "")
+        XCTAssertEqual(row()?.attachmentPlaceholders.count, 1)
+        message.tools = [.init(id: "call", name: "write", status: .pending)]
+        XCTAssertNil(row())
+        message = try DesktopKMPProvider().userMessage(id: UUID(), text: "看文件",
+            attachments: [.init(name: "a.txt", mimeType: "text/plain", kind: .text, text: "file-only")])
+        XCTAssertEqual(row()?.text, "看文件")
+        XCTAssertEqual(row()?.attachmentPlaceholders.count, 1)
+    }
+
+    func testSSEBoundedPullBusyDeferralDurabilityAndUnpair() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sync-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let defaults = UserDefaults(suiteName: "sync.\(UUID())")!
+        let tokens = MemoryCloudTokens()
+        let connection = DesktopCloudConnection(gatewayId: "g", name: "Test", addrs: [], port: 1, fingerprint: "test", deviceId: "mac")
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        tokens.store(key: "cloudSelf.deviceToken", value: "local")
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let cloud = DesktopCloudSelfStore(settings: settings, searchSettings: DesktopSearchSettings(defaults: defaults),
+                                          defaults: defaults, tokens: tokens)
+        let storage = DesktopKMPConversationStorage(directory: root)
+        let local = DesktopConversation(messages: [.init(role: .user, text: "later", createdAt: Date())])
+        let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: DesktopKMPProvider(), initialConversations: [local])
+        workspace.cloudSelf = cloud
+        cloud.chatSync.workspace = workspace
+        XCTAssertFalse(cloud.cloudChatSyncEnabled)
+        XCTAssertFalse(cloud.cloudFullMemorySyncEnabled)
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let page = Data("""
+        {"items":[
+          {"seq":102,"clientMessageId":"old","conversationKey":"primary","role":"user","text":"old","attachmentPlaceholders":[],"createdAtMs":1,"originDeviceId":"p"},
+          {"seq":103,"clientMessageId":"new","conversationKey":"primary","role":"assistant","text":"early","attachmentPlaceholders":["[图片]"],"createdAtMs":\(now - 60000),"originDeviceId":"p","originDeviceName":"手机"}
+        ],"nextSeq":301,"latestSeq":301,"hasMore":false}
+        """.utf8)
+        let requests = OSAllocatedUnfairLock(initialState: [String]())
+        ApprovalStubURLProtocol.setHandler { request in
+            requests.withLock { $0.append(request.url?.query ?? request.httpMethod ?? "") }
+            if request.url?.path == "/v1/unpair" { return (200, Data("{}".utf8)) }
+            return (200, page)
+        }
+        defer { ApprovalStubURLProtocol.setHandler(nil) }
+        cloud.client = DesktopCloudClient(addrs: ["127.0.0.1"], port: 47821, fingerprint: "test", token: "test",
+                                          protocolClasses: [ApprovalStubURLProtocol.self])
+        let cursor = cloud.syncKey("chat.cursor")
+        defaults.set(true, forKey: cloud.syncKey("chat.backfilled"))
+        defaults.set(999, forKey: cursor)
+        workspace.generatingConversationIDs.insert(local.id)
+        cloud.setChatSync(true)
+        await cloud.chatSync.worker?.value
+        XCTAssertEqual(defaults.integer(forKey: cursor), 999)
+        XCTAssertEqual(workspace.selectedConversation?.messages.count, 1)
+        workspace.generatingConversationIDs.remove(local.id)
+        await cloud.handleSSEFrame(.init(id: "1", event: "chat.sync", data: "{}"))
+        await cloud.chatSync.worker?.value
+        XCTAssertTrue(requests.withLock { $0.contains("afterSeq=101&limit=200") })
+        XCTAssertEqual(defaults.integer(forKey: cursor), 301)
+        let saved = try await storage.load(local.id)
+        XCTAssertEqual(saved?.messages.map(\.text), ["early\n[图片]", "later"])
+        let item = try XCTUnwrap(saved?.messages.first)
+        XCTAssertEqual(item.chatContextMessage.text, "[来自 手机] early\n[图片]")
+        XCTAssertNil(DesktopChatSyncMessage.upload(item, botID: nil, name: "Mac"))
+        cloud.setChatSync(false)
+        XCTAssertEqual(workspace.selectedConversation?.messages.count, 2)
+        await cloud.unpair()
+        XCTAssertNil(defaults.object(forKey: cursor))
+        XCTAssertFalse(requests.withLock { $0.dropLast().contains("POST") })
+    }
+}
+
+extension DesktopChatSyncTests {
+    func testFirstSyncPostsOnlyRecentTerminalMessagesThenUsesIncrementalQueue() async throws {
+        let defaults = UserDefaults(suiteName: "chat.upload.\(UUID())")!
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let tokens = MemoryCloudTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "local")
+        let connection = DesktopCloudConnection(gatewayId: "gw", name: "test", addrs: [], port: 1, fingerprint: "fp", deviceId: "mac")
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let cloud = DesktopCloudSelfStore(settings: settings, searchSettings: DesktopSearchSettings(defaults: defaults),
+                                          defaults: defaults, tokens: tokens)
+        let now = Date()
+        var messages = (0...201).map { DesktopMessage(role: .user, text: "\($0)", createdAt: now.addingTimeInterval(Double($0 - 300))) }
+        messages.append(.init(role: .assistant, text: "stream", state: .streaming, createdAt: now))
+        messages.append(.init(role: .user, text: "expired", createdAt: now.addingTimeInterval(-8 * 86400)))
+        let local = DesktopConversation(messages: messages)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([local]),
+                                         provider: DesktopKMPProvider(), initialConversations: [local])
+        workspace.cloudSelf = cloud
+        cloud.chatSync.workspace = workspace
+        let posts = OSAllocatedUnfairLock(initialState: [[String]]())
+        ApprovalStubURLProtocol.setHandler { request in
+            guard request.url?.path == "/v2/sync/messages" else { return (404, Data()) }
+            if request.httpMethod == "GET" {
+                return (200, Data(#"{"items":[],"latestSeq":0,"nextSeq":0,"hasMore":false}"#.utf8))
+            }
+            var data = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream, data.isEmpty {
+                stream.open()
+                defer { stream.close() }
+                var bytes = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&bytes, maxLength: bytes.count)
+                    guard count > 0 else { break }
+                    data.append(bytes, count: count)
+                }
+            }
+            guard let rows = try? JSONDecoder().decode([String: [DesktopChatSyncMessage]].self, from: data)["messages"] else {
+                return (400, Data())
+            }
+            posts.withLock { $0.append(rows.map(\.text)) }
+            let results = rows.map { ["clientMessageId": $0.clientMessageId, "status": "accepted"] }
+            return (200, (try? JSONEncoder().encode(["results": results])) ?? Data())
+        }
+        defer { ApprovalStubURLProtocol.setHandler(nil) }
+        cloud.client = DesktopCloudClient(addrs: ["127.0.0.1"], port: 47821, fingerprint: "test", token: "test",
+                                          protocolClasses: [ApprovalStubURLProtocol.self])
+        cloud.setChatSync(true)
+        await cloud.chatSync.worker?.value
+        XCTAssertEqual(posts.withLock { $0.map(\.count) }, [50, 50, 50, 50])
+        XCTAssertEqual(posts.withLock { $0.flatMap { $0 } }, (2...201).map(String.init))
+        let queueKey = cloud.syncKey("chat.pending")
+        defaults.set([UUID().uuidString: local.id.uuidString, UUID().uuidString: UUID().uuidString], forKey: queueKey)
+        let reply = DesktopMessage(role: .assistant, text: "final", createdAt: now)
+        workspace.conversations[0].messages.append(reply)
+        cloud.chatSync.enqueue([reply], owner: local.id, store: cloud)
+        await cloud.chatSync.worker?.value
+        await cloud.handleSSEFrame(.init(id: "2", event: "chat.sync", data: "{}"))
+        await cloud.chatSync.worker?.value
+        XCTAssertEqual(posts.withLock { $0.count }, 5)
+        XCTAssertEqual(posts.withLock { $0.last }, ["final"])
+        XCTAssertTrue(defaults.dictionary(forKey: queueKey)?.isEmpty == true)
+    }
+}
+
+// Exercise the production queue while offline, without starting an upload.
+@MainActor func captureChatSyncQueue(_ workspace: DesktopWorkspace) throws -> DesktopCloudSelfStore {
+    let defaults = UserDefaults(suiteName: "chat.offline.\(UUID())")!
+    let tokens = MemoryCloudTokens()
+    tokens.store(key: "cloudSelf.deviceToken", value: "test")
+    let connection = DesktopCloudConnection(gatewayId: "test", name: "test", addrs: [], port: 1, fingerprint: "fp", deviceId: "mac")
+    defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+    let store = DesktopCloudSelfStore(settings: workspace.settings, searchSettings: DesktopSearchSettings(defaults: defaults),
+                                      defaults: defaults, tokens: tokens)
+    store.client = nil
+    workspace.cloudSelf = store
+    store.chatSync.workspace = workspace
+    store.setChatSync(true)
+    return store
+}
