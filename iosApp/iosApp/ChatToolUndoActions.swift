@@ -69,9 +69,10 @@ final class ChatToolUndoHandler {
         case let .memory(id, token):
             guard AmberHubStore.shared.allowsGlobalMemory(conversationId: model.currentConversationId?.toHexDashString()),
                   let entry = IOSMemoryRecordUndoStore.shared.entry(for: id), entry.token == token,
-                  !ChatMemoryContextBuilder.recordsForPrompt(records: [entry.previousRecord], runtime: model.sharedSettings.agentRuntime).isEmpty else { return nil }
+                  entry.previousRecord.syncAgentId == IOSMemoryToolExecutor.allowedAgentId(for: model.currentConversationId?.toHexDashString()),
+                  ChatMemoryContextBuilder.isMemoryScopeEnabled(entry.previousRecord.scope, runtime: model.sharedSettings.agentRuntime) else { return nil }
         case .wiki:
-            guard AmberHubStore.shared.allowsGlobalMemory(conversationId: model.currentConversationId?.toHexDashString()),
+            guard IOSMemoryToolExecutor.allowedAgentId(for: model.currentConversationId?.toHexDashString()) == "global",
                   model.sharedSettings.agentRuntime.enableLongTermMemory else { return nil }
         case let .eventKit(toolName, id, runID):
             // Only the latest user turn can offer a withdrawal. The tracker also
@@ -97,7 +98,8 @@ final class ChatToolUndoHandler {
             result = model.workspaceStore.undoLastChange(forPath: path, expectedSnapshotID: id)
         case let .memory(id, token):
             guard model.localToolExecutor?.memoryToolWritePolicy(input: #"{"action":"edit"}"#, isUserInitiated: true) == .allow else { return "记忆写入权限已关闭。" }
-            result = IOSMemoryToolExecutor.revertLastRecordMutation(memoryId: id, expectedToken: token)
+            result = IOSMemoryToolExecutor.revertLastRecordMutation(memoryId: id, expectedToken: token,
+                                                                     conversationId: model.currentConversationId?.toHexDashString())
         case let .wiki(path, previous, current):
             guard model.localToolExecutor?.memoryToolWritePolicy(input: #"{"action":"wiki_revert"}"#, isUserInitiated: true) == .allow else { return "记忆写入权限已关闭。" }
             result = IOSMemoryWikiTool.execute(args: ["action": "wiki_revert", "path": path, "revision_id": previous,

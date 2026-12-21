@@ -833,7 +833,7 @@ extension IOSChatBackgroundGenerationCoordinator {
     ) async {
         let conversationHex = job.conversationId.toHexDashString()
         let relayRunner = ChatBotCollaborationRunner.shared
-        if relayRunner.isAwaitingTurn(runId: runId) || SpecialistBotStore.shared.isSpecialistBotConversation(conversationHex) {
+        if MacGatewayStore.shared.cloudChatSyncEnabled || relayRunner.isAwaitingTurn(runId: runId) || SpecialistBotStore.shared.isSpecialistBotConversation(conversationHex) {
             let terminal = try? await runStore.snapshot(runId: runId)
             relayRunner.notifyRunTerminated(
                 runId: runId,

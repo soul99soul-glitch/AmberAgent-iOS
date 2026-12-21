@@ -776,6 +776,7 @@ struct AppShell: View {
                     Task(priority: .utility) { await client.refreshOnActivation() }
                 }
                 MacGatewayStore.shared.startForegroundCrossDeviceEventStream()
+                MacGatewayStore.shared.chatSync.schedule(.shared)
                 if !MacGatewayStore.shared.deviceEventsPollSupported {
                     Task {
                         await MacGatewayStore.shared.refreshIncomingHandoffs()
@@ -964,6 +965,9 @@ struct AppShell: View {
             await conversationStore.bootstrap()
             didBootstrapConversations = true
         }
+        let cloud = MacGatewayStore.shared
+        cloud.bindChatSync(model: chatViewModel, store: conversationStore)
+        cloud.chatSync.schedule(cloud)
         sharedSettings.repairCurrentChatModelIfNeeded(settingsStore)
         IOSAmberAppShortcuts.updateAppShortcutParameters()
         Task { @MainActor in

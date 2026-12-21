@@ -375,6 +375,11 @@ final class ChatImageToolRun {
                 terminalStatus: terminalStatus
             )
             if succeeded {
+                if let conversationId, let image = resumed.last(where: { message in
+                    message.role == .assistant && message.getTools().contains { $0.toolCallId == toolCall.toolCallId }
+                }) {
+                    MacGatewayStore.shared.chatSync.enqueue(image, in: conversationId, gateway: .shared)
+                }
                 bindings.generationSucceeded()
             }
     }

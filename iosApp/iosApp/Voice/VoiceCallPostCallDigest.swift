@@ -506,8 +506,9 @@ enum VoiceCallPostCallDigestCoordinator {
         if persistence.loadState == .notLoaded {
             persistence.load()
         }
+        let agent = SpecialistBotStore.shared.memoryAgentId(for: conversationId)
         let existingActive = IosMemoryFactory.shared.getAllRecords()
-            .filter { !$0.archived }
+            .filter { $0.syncAgentId == agent && ($0.originDeviceId ?? "").isEmpty && !$0.archived }
             .map(\.content)
 
         var existingPool = existingActive
@@ -527,7 +528,7 @@ enum VoiceCallPostCallDigestCoordinator {
                 scope: .longTerm,
                 kind: kind,
                 content: candidate.content,
-                assistantId: IosMemoryFactory.shared.LONG_TERM_MEMORY_ID,
+                assistantId: agent == "global" ? IosMemoryFactory.shared.LONG_TERM_MEMORY_ID : agent,
                 sourceConversationId: conversationId,
                 sourceMessageIds: [],
                 supersedesIds: [],

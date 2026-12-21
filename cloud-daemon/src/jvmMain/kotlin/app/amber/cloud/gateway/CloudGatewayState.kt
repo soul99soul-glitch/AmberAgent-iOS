@@ -330,6 +330,7 @@ class CloudGatewayState(
         maxRows = sseMaxRows,
         heartbeatIntervalMs = sseHeartbeatIntervalMs,
     )
+    internal val chatSyncStore = ChatSyncStore(dataDir)
     val macMergeStore = MacGatewayMergeStore(dataDir = dataDir)
     internal var dialogueEventById: ((String) -> DialogueEvent?)? = null
     val orchestrationTracker = WorkItemOrchestrationTracker(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
@@ -402,6 +403,7 @@ class CloudGatewayState(
 
     override fun close() {
         eventBus.close()
+        chatSyncStore.close()
         macMergeStore.close()
     }
 

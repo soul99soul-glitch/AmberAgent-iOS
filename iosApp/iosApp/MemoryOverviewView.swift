@@ -531,7 +531,7 @@ struct MemoryOverviewView: View {
                 MemoryDivider()
                 MemoryPresetRow(
                     title: "云端记忆同步",
-                    subtitle: "默认开启，与已配对设备同步核心与长期记忆；可对单条标为仅本机。",
+                    subtitle: "与已配对设备同步核心与长期记忆，可对单条标为仅本机。",
                     isOn: Binding(
                         get: { MacGatewayStore.shared.isCloudMemorySyncEnabled },
                         set: { MacGatewayStore.shared.setCloudMemorySyncEnabled($0) }

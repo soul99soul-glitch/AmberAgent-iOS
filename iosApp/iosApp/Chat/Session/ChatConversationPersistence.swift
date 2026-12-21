@@ -68,7 +68,13 @@ extension ChatViewModel {
         owner.messagePersistencePendingCount += 1
         let write = Task { @MainActor in
             let previous = await predecessor?.value
-            defer { owner.messagePersistencePendingCount -= 1 }
+            defer {
+                owner.messagePersistencePendingCount -= 1
+                if let id = targetConversationId, let cloud = store?.chatSyncGateway, cloud.chatSync.waitingForIdle == id,
+                   owner.messagePersistencePendingCount == 0, !self.isBusyForChatSync(id) {
+                    cloud.chatSync.resumeIfIdle(id, gateway: cloud)
+                }
+            }
             let queuedPlaceholderIds = Set(self.runRegistry.allRuns.flatMap { run in
                 run.orderedSlots.compactMap(\.queuedPlaceholderMessageId)
             })

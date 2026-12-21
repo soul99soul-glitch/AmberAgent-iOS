@@ -108,6 +108,7 @@ final class ChatEpisodeDistiller {
         let extractMemories = conversationMemoryMode == .enabled
             && extraction.episodeExtractionRuntime(for: episode.conversationId) != nil
         let safeMessages = episodeMessages.filter { message in
+            guard !IOSChatSync.isRemote(message) else { return false }
             let text = message.toText()
             return IOSContextCompactionFidelity.redactCredentials(text) == text
         }
@@ -180,8 +181,9 @@ final class ChatEpisodeDistiller {
         let sourceMessageIds = userMessages.suffix(4).map { $0.id.toHexDashString() }
 
         let previousRecords = memoryPersistence.records
+        let agent = SpecialistBotStore.shared.memoryAgentId(for: conversationId)
         var liveRecords = IosMemoryFactory.shared.snapshotRecords().filter {
-            !$0.archived && $0.kind != .topic
+            $0.syncAgentId == agent && ($0.originDeviceId ?? "").isEmpty && !$0.archived && $0.kind != .topic
         }
 
         var reinforcedIds: [Int32] = []
@@ -250,7 +252,7 @@ final class ChatEpisodeDistiller {
                     scope: scope,
                     kind: kind,
                     content: cleaned,
-                    assistantId: assistantId,
+                    assistantId: agent == "global" ? assistantId : agent,
                     sourceConversationId: conversationId,
                     sourceMessageIds: sourceMessageIds,
                     supersedesIds: [],

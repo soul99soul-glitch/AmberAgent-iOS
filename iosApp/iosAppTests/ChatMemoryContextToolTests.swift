@@ -6,6 +6,65 @@ import WebKit
 @MainActor
 final class ChatMemoryContextToolTests: ChatViewModelContextTestCase {
 
+    func testSpecialistMemoryToolScopeApprovalUndoAndV2() throws {
+        let settings = memorySettings(core: true, shortTerm: true, longTerm: true)
+        let bots = SpecialistBotStore(storageURL: nil, userDefaults: isolatedDefaults())
+        let bot = try bots.create(name: "记账", instructions: "记录支出")
+        let other = try bots.create(name: "编程", instructions: "审查代码")
+        IOSMemoryPersistence.shared.load()
+        let original = IosMemoryFactory.shared.snapshotRecords()
+        IosMemoryFactory.shared.replaceAll(records: [])
+        defer {
+            let testRows = IosMemoryFactory.shared.snapshotRecords()
+            IosMemoryFactory.shared.replaceAll(records: original)
+            IOSMemoryPersistence.shared.persist(previousRecords: testRows)
+        }
+        func tool(_ input: String, _ conversation: String?) throws -> [String: Any] {
+            try jsonObject(IOSMemoryToolExecutor.execute(input: input, runtime: settings.agentRuntime, writePolicy: .allow,
+                                                       conversationId: conversation, bots: bots))
+        }
+        let global = try tool(#"{"action":"create","scope":"core","kind":"user","content":"全局专属"}"#, nil)
+        XCTAssertEqual(global["ok"] as? Bool, true)
+        let globalID = try XCTUnwrap(IosMemoryFactory.shared.snapshotRecords().first?.id)
+        _ = try tool(#"{"action":"create","scope":"core","kind":"user","content":"专职核心"}"#, bot.conversationId)
+        _ = try tool(#"{"action":"create","scope":"long_term","kind":"user","pinned":true,"content":"专职动态"}"#, bot.conversationId)
+        let row = try XCTUnwrap(IosMemoryFactory.shared.snapshotRecords().last)
+        XCTAssertEqual(row.assistantId, "bot:\(bot.id)")
+        for (id, source) in [(globalID, bot.conversationId as String?), (row.id, nil), (row.id, other.conversationId)] {
+            for action in ["read", "edit", "delete"] {
+                let input = #"{"action":"\#(action)","id":\#(id),"content":"禁止越权"}"#
+                XCTAssertEqual(try tool(input, source)["ok"] as? Bool, false)
+                XCTAssertNil(IOSMemoryToolExecutor.approvalPreview(input: input, conversationId: source, bots: bots))
+            }
+        }
+        for action in ["wiki_read", "wiki_edit", "wiki_revert", "wiki_search"] {
+            XCTAssertEqual(try tool(#"{"action":"\#(action)","path":"index.md"}"#, bot.conversationId)["ok"] as? Bool, false)
+        }
+        XCTAssertEqual(try tool(#"{"action":"status"}"#, bot.conversationId)["visibleCount"] as? Int, 2)
+        XCTAssertEqual(try tool(#"{"action":"list"}"#, nil)["count"] as? Int, 1)
+        XCTAssertEqual(try tool(#"{"action":"search"}"#, other.conversationId)["count"] as? Int, 0)
+        var builder = ChatRuntimeContextBuilder(sharedSettings: settings, mcpTools: [], miniAppRepository: IOSMiniAppRepository(),
+            miniAppRuntimeEnabled: false, specialistBotStore: bots, conversationId: bot.conversationId)
+        builder.promptRendererVersion = .v2
+        let messages = builder.injectingRuntimeContext(into: [.companion.user(prompt: "记账")], coalesceSystemMessages: false)
+        let prefix = messages.filter { $0.role == .system }.map { $0.toText() }.joined()
+        XCTAssertTrue(prefix.contains("专职核心"))
+        XCTAssertFalse(prefix.contains("专职动态"))
+        XCTAssertFalse(prefix.contains("全局专属"))
+        XCTAssertTrue(messages.last?.toText().contains("专职动态") == true)
+        let edit = #"{"action":"edit","id":\#(row.id),"content":"新专职动态"}"#
+        let preview = try XCTUnwrap(IOSMemoryToolExecutor.approvalPreview(input: edit, conversationId: bot.conversationId, bots: bots))
+        let approved = try jsonObject(IOSMemoryToolExecutor.execute(input: edit, runtime: settings.agentRuntime,
+            writePolicy: .allow, expectedUpdatedAt: try XCTUnwrap(preview.expectedUpdatedAt), conversationId: bot.conversationId, bots: bots))
+        XCTAssertEqual(approved["ok"] as? Bool, true)
+        let token = try XCTUnwrap(approved["undo_token"] as? String)
+        XCTAssertEqual(IOSMemoryToolExecutor.revertLastRecordMutation(memoryId: Int(row.id), expectedToken: token,
+                                                                     bots: bots)["ok"] as? Bool, false)
+        XCTAssertEqual(IOSMemoryToolExecutor.revertLastRecordMutation(memoryId: Int(row.id), expectedToken: token,
+            conversationId: bot.conversationId, bots: bots)["ok"] as? Bool, true)
+        XCTAssertEqual(IosMemoryFactory.shared.snapshotRecords().last?.content, "专职动态")
+    }
+
     func testIsolatedHubBlocksRuntimeRecallIncludingOverridesAndMemoryTools() throws {
         let id = KotlinUuid.companion.random().toHexDashString()
         let hubStore = AmberHubStore.shared

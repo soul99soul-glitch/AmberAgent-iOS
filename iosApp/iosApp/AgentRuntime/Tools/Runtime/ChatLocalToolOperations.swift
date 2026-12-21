@@ -156,7 +156,8 @@ extension ChatToolRuntime {
     func executeMemoryToolCall(_ pending: ChatPendingToolApproval) -> ChatToolRuntimeResult {
         let writePolicy = memoryToolWritePolicy(input: pending.toolCall.input, isUserInitiated: false, conversationId: pending.conversationId)
         if case .needsUserAction(let reason) = writePolicy,
-           let request = ChatToolApprovalRequestBuilder.memory(for: pending.toolCall, reason: reason) {
+           let request = ChatToolApprovalRequestBuilder.memory(for: pending.toolCall, reason: reason,
+                                                              conversationId: pending.conversationId?.toHexDashString()) {
             return .waitingForApproval(.memory(request))
         }
 

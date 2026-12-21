@@ -479,6 +479,12 @@ extension MacGatewayStore {
         }
 
         switch envelope.type {
+        case "chat.sync":
+            chatSync.schedule(self)
+        case "memory.sync":
+            if cloudFullMemorySyncEnabled {
+                Task { await syncCloudMemoryIfNeeded(trigger: .statusHint, observedRev: nil) }
+            }
         case "approval.created":
             let now = Int64(Date().timeIntervalSince1970 * 1_000)
             guard var item = try? decoder.decode(IOSPendingApprovalItem.self, from: envelope.payloadData),
@@ -686,6 +692,7 @@ extension MacGatewayStore {
             _ = await inserter(card, envelope.conversationId)
 
         case "stream.reset":
+            chatSync.schedule(self)
             lastCrossDeviceInboxCursorMs = 0
             crossDeviceEventStreamReconnectRevision &+= 1
             await triggerCrossDeviceFallbackSync(includeCloudDialogue: true)

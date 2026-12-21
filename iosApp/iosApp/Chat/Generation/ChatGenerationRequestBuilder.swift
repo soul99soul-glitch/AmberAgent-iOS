@@ -335,9 +335,9 @@ extension ChatViewModel {
             conversationId: conversationId,
             isOrchestratedChild: resolvedState.isOrchestratedChild
         )
-        guard builder.allowsMainContext else { return [] }
+        guard builder.memoryAgentId != nil else { return [] }
         let coreIds: [Int32] = builder.promptRendererVersion == .v2 ? builder.staticCoreMemoryResult().ids : []
-        if let override {
+        if builder.allowsMainContext, let override {
             return Array(Set(coreIds + override.ids)).sorted()
         }
         let uploadableMessages = messages.filter { !Self.isLocalGenerationError($0) }

@@ -28,7 +28,7 @@ final class IOSMemorySyncTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
 
-        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud, loadToken: { _ in nil }, deleteToken: { _ in })
         let client = MacGatewayClient(
             addrs: ["127.0.0.1"],
             port: 47821,
@@ -53,6 +53,264 @@ final class IOSMemorySyncTests: XCTestCase {
     nonisolated private static func httpResponse(url: URL, status: Int, body: Data) -> (Data, URLResponse) {
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
         return (body, response)
+    }
+
+    func testFullMemoryStartsAtZeroAndKeepsScopedOriginsAcrossReload() async throws {
+        let (persistence, store, root, defaults, original) = try makeIsolatedContext { request, _ in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertTrue(url.query?.contains("since=0") == true)
+            let page = IOSCloudMemoryChangesResponse(items: [
+                .init(uid: "remote", rev: 1, scope: "core", kind: "user", content: "偏好绿茶",
+                      originDeviceId: "mac", originDeviceName: "Mac"),
+                .init(uid: "bot", rev: 2, scope: "long_term", kind: "note", content: "独立项目",
+                      originDeviceId: "android", originDeviceName: "Xiaomi 18", agentId: "bot:x"),
+                .init(uid: "removed", rev: 3, scope: "core", kind: "user", content: "", deleted: true)
+            ], nextRev: 3, hasMore: false)
+            return Self.httpResponse(url: url, status: 200, body: try JSONEncoder().encode(page))
+        }
+        defer {
+            IosMemoryFactory.shared.replaceAll(records: original)
+            try? FileManager.default.removeItem(at: root)
+        }
+        XCTAssertFalse(store.cloudChatSyncEnabled)
+        XCTAssertFalse(store.cloudFullMemorySyncEnabled)
+        let coordinator = IOSCloudMemorySyncCoordinator.forStore(store)
+        coordinator.setMemoryCursor(2, defaults: defaults, gatewayId: "gw-ios-test")
+        coordinator.setMemorySyncEnabled(false, defaults: defaults, gatewayId: "gw-ios-test")
+        defaults.set(true, forKey: store.syncPreference("cloudFullMemorySyncEnabled"))
+        await store.syncCloudMemoryIfNeeded(trigger: .toggleEnabled, observedRev: nil, persistence: persistence)
+        XCTAssertEqual(store.cloudMemoryCursor(), 3)
+        persistence.load()
+        XCTAssertEqual(persistence.records.map(\.syncAgentId), ["global", "bot:x"])
+        XCTAssertEqual(persistence.records.last?.originDeviceName, "Xiaomi 18")
+        XCTAssertTrue(persistence.tombstones.contains { $0.uid == "removed" && !$0.dirty })
+        let prompt = ChatMemoryContextBuilder.staticCoreMemoryResult(records: persistence.records, runtime: nil).prompt
+        XCTAssertTrue(prompt?.contains("[来自 Mac 分身] 偏好绿茶") == true)
+        XCTAssertTrue(prompt?.contains("以本机最新事实为准") == true)
+        XCTAssertTrue(persistence.dirtySyncRecords().isEmpty)
+        XCTAssertFalse(store.cloudChatSyncEnabled)
+        try persistence.applyRemoteSyncChanges([
+            .init(uid: "bot", rev: 1, scope: "long_term", kind: "note", content: "", deleted: true, agentId: "bot:x"),
+            .init(uid: "bot", rev: 4, scope: "core", kind: "note", content: "", deleted: true),
+            .init(uid: "local", rev: 5, scope: "core", kind: "user", content: "手机本地",
+                  originDeviceId: "iphone-1", originDeviceName: "iPhone")
+        ])
+        XCTAssertTrue(persistence.records.contains { $0.isBotMemory && $0.content == "独立项目" })
+        XCTAssertNil(persistence.records.last?.remoteName(currentDeviceId: nil))
+    }
+
+    func testChatBotRetirementAndTerminalPayload() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("bots.json")
+        let bots = SpecialistBotStore(storageURL: file)
+        let bot = try bots.create(name: "专职", instructions: "测试")
+        XCTAssertFalse(bots.canSyncPrimary(bot.conversationId))
+        try bots.delete(id: bot.id)
+        let reopened = SpecialistBotStore(storageURL: file)
+        XCTAssertFalse(reopened.canSyncPrimary(bot.conversationId))
+        XCTAssertNil(try reopened.syncedBot(id: bot.id))
+
+        let instant = KotlinInstant.companion.fromEpochMilliseconds(epochMilliseconds: 0)
+        let tool = UIMessagePart.Tool(toolCallId: "x", toolName: "terminal_execute", input: "private",
+            output: [UIMessagePart.Text(text: "secret", metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        let message = UIMessage(id: KotlinUuid.companion.random(), role: .assistant,
+            parts: [UIMessagePart.Text(text: "过程", metadata: nil), tool,
+                    UIMessagePart.Reasoning(reasoning: "hidden", createdAt: instant, finishedAt: instant, metadata: nil),
+                    UIMessagePart.Text(text: "最终答案", metadata: nil),
+                    UIMessagePart.Image(url: "data:image/png;base64,private", metadata: nil)],
+            annotations: [], createdAt: chatNowLocalDateTime(), finishedAt: chatNowLocalDateTime(),
+            modelId: nil, usage: nil, translation: nil)
+        let payload = try XCTUnwrap(IOSChatSync.upload(message, botId: "x"))
+        XCTAssertEqual(payload.conversationKey, "bot:x")
+        XCTAssertEqual(payload.text, "最终答案")
+        XCTAssertEqual(payload.attachmentPlaceholders, ["[图片 · 仅存于 iPhone]"])
+    }
+
+    func testChatBackfillAndReplayedPageAreTextOnlyAndIdempotent() async throws {
+        actor Requests {
+            var uploads: [Data] = []
+            func add(_ data: Data) { uploads.append(data) }
+        }
+        let calls = Requests()
+        let local = UIMessage.companion.user(prompt: "问题\n\n[文件上下文]\n来源文件：private\n内容：secret\n[/文件上下文]")
+        let localId = local.id.toHexDashString()
+        let rejected = UIMessage.companion.user(prompt: "单条拒收")
+        let rejectedId = rejected.id.toHexDashString()
+        let replyTime = Int64(Date().timeIntervalSince1970 * 1000) + 60_000
+        let (persistence, gateway, root, defaults, original) = try makeIsolatedContext { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let json: String
+            if request.httpMethod == "POST" {
+                await calls.add(try XCTUnwrap(request.httpBody))
+                json = #"{"results":[{"clientMessageId":"\#(localId)","seq":1,"status":"accepted"},{"clientMessageId":"\#(rejectedId)","seq":0,"status":"rejected"}]}"#
+            } else {
+                json = #"{"items":[{"seq":2,"originDeviceId":"mac","originDeviceName":"Mac","clientMessageId":"m","conversationKey":"primary","role":"assistant","text":"回复","attachmentPlaceholders":["[图片 · 仅存于 Mac]"],"createdAtMs":\#(replyTime)}],"nextSeq":2,"latestSeq":2,"hasMore":false}"#
+            }
+            return Self.httpResponse(url: url, status: 200, body: Data(json.utf8))
+        }
+        defer {
+            IosMemoryFactory.shared.replaceAll(records: original)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = IOSConversationStore(baseDirectory: root.appendingPathComponent("chats"))
+        await store.bootstrap()
+        let partial = UIMessage.companion.assistant(prompt: "未完成")
+        await store.saveCurrent(messages: [local, rejected, partial])
+        let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        model.conversationStore = store
+        model.reloadFromStore()
+        gateway.bindChatSync(model: model, store: store)
+        defaults.set(true, forKey: gateway.syncPreference("cloudChatSyncEnabled"))
+        await gateway.chatSync.sync(gateway)
+        await gateway.chatSync.sync(gateway)
+        let uploads = await calls.uploads
+        XCTAssertEqual(uploads.count, 1)
+        let body = String(decoding: try XCTUnwrap(uploads.first), as: UTF8.self)
+        XCTAssertTrue(body.contains("[文件 · 仅存于 iPhone]"))
+        XCTAssertFalse(body.contains("secret"))
+        XCTAssertFalse(body.contains("未完成"))
+        XCTAssertEqual(store.currentMessages.count, 4)
+        XCTAssertTrue(gateway.notice?.text.contains("拒收") == true)
+        XCTAssertEqual(store.currentMessages.prefix(3).map(\.id), [local.id, rejected.id, partial.id])
+        let incoming = try XCTUnwrap(model.messages.last)
+        XCTAssertTrue(IOSChatSync.contextMessage(incoming).toText().hasPrefix("[来自 Mac] "))
+        XCTAssertFalse(incoming.toText().contains("[来自 Mac]"))
+        XCTAssertNil(IOSChatSync.upload(incoming, botId: nil))
+        gateway.setChatSync(false)
+        XCTAssertFalse(gateway.cloudFullMemorySyncEnabled)
+        XCTAssertEqual(store.currentMessages.count, 4)
+        XCTAssertTrue(persistence.records.isEmpty)
+    }
+
+    func testInitialWindowDefersBusyRunAndMergesWithoutBreakingToolContinuation() async throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let (_, gateway, root, defaults, original) = try makeIsolatedContext { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let probe = url.query == "afterSeq=0&limit=1"
+            XCTAssertTrue(probe || url.query == "afterSeq=301&limit=200")
+            let data = probe ? #"{"items":[],"nextSeq":1,"latestSeq":501,"hasMore":true}"# :
+                #"{"items":[{"seq":302,"originDeviceId":"mac","originDeviceName":"Mac","clientMessageId":"a","conversationKey":"primary","role":"user","text":"旧","attachmentPlaceholders":[],"createdAtMs":1},{"seq":501,"originDeviceId":"mac","originDeviceName":"Mac","clientMessageId":"b","conversationKey":"primary","role":"user","text":"远端","attachmentPlaceholders":[],"createdAtMs":\#(now - 1000)}],"nextSeq":501,"latestSeq":501,"hasMore":false}"#
+            return Self.httpResponse(url: url, status: 200, body: Data(data.utf8))
+        }
+        defer {
+            gateway.chatSync.stop()
+            IosMemoryFactory.shared.replaceAll(records: original)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = IOSConversationStore(baseDirectory: root.appendingPathComponent("history"))
+        await store.bootstrap()
+        let id = try XCTUnwrap(store.currentConversation?.id)
+        let tool = UIMessagePart.Tool(toolCallId: "tool", toolName: "terminal_execute", input: "{}",
+            output: [UIMessagePart.Text(text: "raw", metadata: nil)], approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil, metadata: nil)
+        let call = UIMessage(id: KotlinUuid.companion.random(), role: .assistant, parts: [tool], annotations: [],
+            createdAt: chatLocalDateTime(Date().addingTimeInterval(-3)), finishedAt: chatNowLocalDateTime(),
+            modelId: nil, usage: nil, translation: nil)
+        let answer = UIMessage.companion.assistant(prompt: "工具续答")
+        let last = UIMessage.companion.user(prompt: "本机")
+        await store.saveCurrent(messages: [call, answer, last])
+        let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        model.conversationStore = store
+        model.reloadFromStore()
+        gateway.bindChatSync(model: model, store: store)
+        defaults.set(true, forKey: gateway.syncPreference("cloudChatSyncEnabled"))
+        defaults.set(true, forKey: gateway.syncPreference("chat.backfilled"))
+        model.currentRun.state.isLoading = true
+        await gateway.chatSync.sync(gateway)
+        XCTAssertNil(defaults.object(forKey: gateway.syncPreference("chat.cursor")))
+        XCTAssertEqual(gateway.chatSync.waitingForIdle, id)
+        XCTAssertEqual(store.currentMessages.count, 3)
+        model.currentRun.state.isLoading = false
+        model.currentRun.state.pendingAssistantRegeneration = PendingAssistantRegeneration(conversationId: id,
+            targetNodeId: KotlinUuid.companion.random(), selectedMessageId: answer.id, precedingUserId: last.id, originalTail: [answer])
+        await gateway.chatSync.sync(gateway)
+        XCTAssertNil(defaults.object(forKey: gateway.syncPreference("chat.cursor")))
+        model.currentRun.state.pendingAssistantRegeneration = nil
+        model.notifyConversationMayBeIdleForReturnResult(id)
+        for _ in 0..<100 where defaults.integer(forKey: gateway.syncPreference("chat.cursor")) == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(defaults.integer(forKey: gateway.syncPreference("chat.cursor")), 501)
+        XCTAssertEqual(model.messages.map(\.id), store.currentMessages.map(\.id))
+        XCTAssertEqual(model.messages.count, 4)
+        let remote = try XCTUnwrap(model.messages.first(where: IOSChatSync.isRemote))
+        XCTAssertEqual(model.messages.map(\.id), [call.id, answer.id, remote.id, last.id])
+        let prefixed = IOSChatSync.contextMessage(remote)
+        XCTAssertEqual(ChatRuntimeContextBuilder.realUserText(of: prefixed), "[来自 Mac] 远端")
+        XCTAssertTrue(IOSChatSync.isRemote(prefixed))
+    }
+
+    func testEditedUserImageAndMultipleTerminalBubblesUsePendingIDs() async throws {
+        let (_, gateway, root, defaults, original) = try makeIsolatedContext { _, _ in throw URLError(.notConnectedToInternet) }
+        defer {
+            gateway.chatSync.stop()
+            IosMemoryFactory.shared.replaceAll(records: original)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = IOSConversationStore(baseDirectory: root.appendingPathComponent("edited"))
+        await store.bootstrap()
+        let id = try XCTUnwrap(store.currentConversation?.id)
+        let local = UIMessage.companion.user(prompt: "original")
+        await store.saveCurrent(messages: [local])
+        let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        model.conversationStore = store
+        gateway.bindChatSync(model: model, store: store)
+        defaults.set(true, forKey: gateway.syncPreference("cloudChatSyncEnabled"))
+        let edited = UIMessage.companion.user(prompt: "编辑\u{0} Bearer abcdefghijklmnop")
+        let saved = await store.appendVariantAndTruncateAfter(messageIndex: 0, message: edited, conversationId: id)
+        XCTAssertTrue(saved)
+        let redacted = try XCTUnwrap(IOSChatSync.upload(edited, botId: nil))
+        XCTAssertFalse(redacted.text.contains("\0"))
+        XCTAssertFalse(redacted.text.contains("abcdefghijklmnop"))
+        let image = UIMessagePart.Tool(toolCallId: "im", toolName: "generate_image", input: "{}",
+            output: [UIMessagePart.Image(url: "data:image/png;base64,secret", metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        let generated = UIMessage(id: KotlinUuid.companion.random(), role: .assistant, parts: [image], annotations: [],
+            createdAt: chatNowLocalDateTime(), finishedAt: chatNowLocalDateTime(), modelId: nil, usage: nil, translation: nil)
+        let payload = try XCTUnwrap(IOSChatSync.upload(generated, botId: nil))
+        XCTAssertEqual(payload.attachmentPlaceholders, ["[图片 · 仅存于 iPhone]"])
+        XCTAssertTrue(payload.text.isEmpty)
+        let reply = UIMessage.companion.assistant(prompt: "第二段")
+        let old = UIMessage.companion.assistant(prompt: "基线")
+        gateway.chatSync.enqueueCompleted([old, generated, reply, ChatGenerationSupport.outputLimitNotice()],
+            excluding: [old.id.toHexDashString()], in: id, gateway: gateway)
+        let pending = try XCTUnwrap(defaults.dictionary(forKey: gateway.syncPreference("chat.pending")))
+        XCTAssertEqual(Set(pending.keys), Set([edited, generated, reply].map { $0.id.toHexDashString() }))
+    }
+
+    func testForgetClearsPairingAndKeepsIndependentMemoryCursors() throws {
+        let (persistence, gateway, root, defaults, original) = try makeIsolatedContext { _, _ in throw URLError(.badURL) }
+        let previousID = IOSMemoryPersistence.shared.localSyncDeviceId
+        defer {
+            IOSMemoryPersistence.shared.localSyncDeviceId = previousID
+            IosMemoryFactory.shared.replaceAll(records: original)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let id = try XCTUnwrap(gateway.connection?.gatewayId)
+        let coordinator = IOSCloudMemorySyncCoordinator.forStore(gateway)
+        coordinator.bindPersistence(persistence, store: gateway)
+        coordinator.setMemoryCursor(19, defaults: defaults, gatewayId: id)
+        let fullKey = gateway.syncPreference("cloudFullMemorySyncEnabled")
+        let chatKey = gateway.syncPreference("cloudChatSyncEnabled")
+        defaults.set(true, forKey: fullKey)
+        defaults.set(true, forKey: chatKey)
+        XCTAssertEqual(gateway.cloudMemoryCursor(), 0)
+        coordinator.setMemoryCursor(40, defaults: defaults, gatewayId: id)
+        defaults.set(false, forKey: fullKey)
+        XCTAssertEqual(gateway.cloudMemoryCursor(), 19)
+        defaults.set(true, forKey: fullKey)
+        XCTAssertEqual(gateway.cloudMemoryCursor(), 40)
+        persistence.localSyncDeviceId = "iphone-1"
+        IOSMemoryPersistence.shared.localSyncDeviceId = "iphone-1"
+        XCTAssertTrue(gateway.forgetIfRevoked(MacGatewayError.unauthorized, for: gateway.client))
+        XCTAssertNil(gateway.connection)
+        XCTAssertNil(persistence.localSyncDeviceId)
+        XCTAssertNil(IOSMemoryPersistence.shared.localSyncDeviceId)
+        XCTAssertFalse(defaults.bool(forKey: fullKey))
+        XCTAssertFalse(defaults.bool(forKey: chatKey))
+        XCTAssertFalse(coordinator.isMemorySyncEnabled(defaults: defaults, gatewayId: id))
     }
 
     func testLegacyMigrationPushAndPullRespectsI2NoLoopAndFilters() async throws {

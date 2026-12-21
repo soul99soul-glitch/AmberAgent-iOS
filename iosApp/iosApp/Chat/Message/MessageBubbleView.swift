@@ -909,7 +909,8 @@ private struct MessageBubbleStatefulContent: View {
                     if !awaitingSegmentedFirstBlock, headerPresentation.showsHeaderRow {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             if headerPresentation.showsAgentName {
-                                ChatAgentName(sourceSuffix: ChatCrossDeviceAttributionMetadata.sourceLabel(for: message))
+                                ChatAgentName(sourceSuffix: ChatCrossDeviceAttributionMetadata.sourceLabel(for: message),
+                                              syncedChat: IOSChatSync.isRemote(message))
                             }
                             if headerPresentation.showsVariantBadge {
                                 variantBadge

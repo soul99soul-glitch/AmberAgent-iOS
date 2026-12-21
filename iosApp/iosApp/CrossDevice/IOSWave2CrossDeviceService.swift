@@ -943,7 +943,7 @@ extension MacGatewayStore {
 
         let todosOK = await syncCloudTodos(todoStore: todoStore)
         guard self.client === client else { return }
-        let memoryEnabled = isCloudMemorySyncEnabled
+        let memoryEnabled = isCloudMemorySyncEnabled || cloudFullMemorySyncEnabled
         if memoryEnabled { await syncCloudMemoryIfNeeded(trigger: .manualRefresh, observedRev: nil) }
         guard self.client === client else { return }
         await boundRuleStore.syncFromGateway(syncClient: client, accept: { self.client === client })

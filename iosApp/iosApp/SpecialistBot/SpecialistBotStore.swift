@@ -233,6 +233,14 @@ final class SpecialistBotStore {
         return bots.first { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
     }
 
+    func canSyncPrimary(_ id: String) -> Bool {
+        !directoryUnavailable && !retiredConversations.contains(id.lowercased()) && findByConversationId(id) == nil
+    }
+
+    func memoryAgentId(for conversationId: String?) -> String {
+        findByConversationId(conversationId).map { "bot:\($0.id)" } ?? "global"
+    }
+
     func isSpecialistBotConversation(_ conversationId: String?) -> Bool {
         findByConversationId(conversationId) != nil
     }
@@ -250,6 +258,22 @@ final class SpecialistBotStore {
     }
 
     // MARK: - CRUD (Atomic Persist-Before-Publish)
+
+    // Chat sync carries a bot identity, never remote persona instructions.
+    func syncedBot(id: String) throws -> SpecialistBot? {
+        if let bot = findById(id) {
+            guard bot.id == id else { throw CocoaError(.fileReadCorruptFile) }
+            return bot
+        }
+        guard !directoryUnavailable, !id.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        let conversation = IOSChatSync.stableID("chat.bot:\(id)").toHexDashString()
+        guard !retiredConversations.contains(conversation) else { return nil }
+        let now = clock()
+        let bot = SpecialistBot(id: id, name: "同步助手 \(conversation.prefix(6))", instructions: "继续本会话的专职工作。",
+            conversationId: conversation, createdAtMs: now, updatedAtMs: now)
+        try commit(bots + [bot])
+        return bot
+    }
 
     @discardableResult
     func create(
@@ -508,7 +532,13 @@ final class SpecialistBotStore {
 
     private func commit(_ next: [SpecialistBot], retiring conversation: String? = nil) throws {
         var retired = retiredConversations
-        if let conversation { retired.insert(conversation.lowercased()) }
+        if let conversation {
+            retired.insert(conversation.lowercased())
+            if let deleted = findByConversationId(conversation) {
+                // A locally created bot has a random conversation ID, unlike the ID used on first pull.
+                retired.insert(IOSChatSync.stableID("chat.bot:\(deleted.id)").toHexDashString())
+            }
+        }
         if let url = storageURL {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]

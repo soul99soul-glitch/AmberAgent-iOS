@@ -358,7 +358,8 @@ class CloudContextManager(
                 } else {
                     append("<core-memory>\n")
                 }
-                coreMemories.forEach { append("- ").append(CredentialRedactor.redact(it.content)).append('\n') }
+                if (coreMemories.any { it.remoteName("cloud") != null }) appendLine(MemoryRecord.originGuidance)
+                coreMemories.forEach { append("- ").append(CredentialRedactor.redact(it.promptContent("cloud"))).append('\n') }
                 append("</core-memory>")
             }
         }
@@ -480,10 +481,14 @@ class CloudContextManager(
             if (headerOverheadTokens < remainingOptionalBudget) {
                 val chosenLines = mutableListOf<String>()
                 var usedMemTokens = headerOverheadTokens
+                var needsGuidance = coreMemories.none { it.remoteName("cloud") != null }
                 for (record in dynamicMemories) {
-                    val line = "- ${CredentialRedactor.redact(record.content)}"
+                    val remote = record.remoteName("cloud") != null
+                    val guidance = if (remote && needsGuidance) MemoryRecord.originGuidance + "\n" else ""
+                    val line = guidance + "- ${CredentialRedactor.redact(record.promptContent("cloud"))}"
                     val lineTokens = estimateTextTokens("$line\n")
                     if (usedMemTokens + lineTokens > remainingOptionalBudget) continue
+                    if (remote) needsGuidance = false
                     chosenLines += line
                     usedMemTokens += lineTokens
                 }

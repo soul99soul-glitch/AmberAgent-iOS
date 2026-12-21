@@ -113,6 +113,7 @@ fun Application.configureCloudGateway(
     }
     configureRelayRoutes(state, state.relayStore)
     configureApprovalsRoutes(state, agentApi)
+    configureChatSyncRoutes(state)
     configureTodoSyncRoutes(state, state.todoSyncStore)
     configureHealthSyncRoutes(state, state.healthSyncStore)
     configureHandoffRoutes(state, state.handoffStore)

@@ -187,6 +187,8 @@ struct MacGatewaySettingsView: View {
                     // 3. 最近跨设备活动（默认折叠，最多 5 条）
                     IOSCrossDeviceRecentActivitySection(activities: store.recentCrossDeviceActivities)
 
+                    fullSyncSection
+
                     // 4. 高级（默认折叠：同步、云端配置、手动刷新、诊断、任务、取消配对）
                     IOSCrossDeviceDisclosureCard(
                         title: L("高级"),
@@ -331,6 +333,31 @@ struct MacGatewaySettingsView: View {
         .scrollIndicators(.hidden)
         .refreshable {
             await store.refresh(role: .cloud)
+        }
+    }
+
+    private var fullSyncSection: some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "云端全量同步")
+            AmberFormGroup {
+                Toggle(isOn: Binding(get: { store.cloudChatSyncEnabled }, set: store.setChatSync)) {
+                    Text("跨端对话文字同步")
+                    Text("主对话和专职 Bot 仅同步纯文本，不同步图片、音视频或文件。首次补齐近 7 天最多 200 条。")
+                }
+                .accessibilityIdentifier("cloudChatSyncEnabled")
+                .padding()
+                Divider()
+                Toggle(isOn: Binding(get: { store.cloudFullMemorySyncEnabled }, set: store.setFullMemorySync)) {
+                    Text("全量记忆同步与分身对账")
+                    Text("首次全量对账，包含专职 Bot 和删除记录。他机记忆携带终端分身标签。标为「仅本机」的记忆不上传。")
+                }
+                .accessibilityIdentifier("cloudFullMemorySyncEnabled")
+                .padding()
+                if !store.cloudFullMemorySyncEnabled && store.isCloudMemorySyncEnabled {
+                    Text("基础记忆同步仍开启，可在「灵魂与记忆」中关闭。")
+                        .font(.footnote).foregroundStyle(AmberTheme.muted).padding(.horizontal).padding(.bottom)
+                }
+            }
         }
     }
 

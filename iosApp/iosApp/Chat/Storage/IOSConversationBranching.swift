@@ -20,7 +20,7 @@ extension IOSConversationStore {
 
     // A branch owns its read, snapshot write and current-state publication. Reject
     // competing user actions so an old numeric index is never queued for replay.
-    private func beginBranchMutation(for id: KotlinUuid) -> Bool {
+    func beginBranchMutation(for id: KotlinUuid) -> Bool {
         let key = id.toHexDashString()
         guard !branchMutationConversationIDs.contains(key), messageSnapshotWriteCounts[key, default: 0] == 0 else {
             publishMessageMutationBusy()
@@ -30,7 +30,7 @@ extension IOSConversationStore {
         return true
     }
 
-    private func finishBranchMutation(for id: KotlinUuid) {
+    func finishBranchMutation(for id: KotlinUuid) {
         branchMutationConversationIDs.remove(id.toHexDashString())
     }
 
@@ -191,6 +191,9 @@ extension IOSConversationStore {
         if currentConversation?.id == targetConversationId {
             setCurrent(persisted)
         }
+        if message.role == .user, let cloud = chatSyncGateway {
+            cloud.chatSync.enqueue(message, in: targetConversationId, gateway: cloud)
+        }
         return messageIndex
     }
 
@@ -259,7 +262,11 @@ extension IOSConversationStore {
         finishBranchMutation(for: conversationId)
         mutationReleased = true
         await refreshSummaries()
-        return acceptsImportEpoch(operationImportEpoch)
+        guard acceptsImportEpoch(operationImportEpoch) else { return false }
+        if message.role == .user, let cloud = chatSyncGateway {
+            cloud.chatSync.enqueue(message, in: conversationId, gateway: cloud)
+        }
+        return true
     }
 
     /// Remove a message from its node. If the node becomes empty it is removed

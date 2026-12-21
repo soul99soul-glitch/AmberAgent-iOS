@@ -42,22 +42,23 @@ struct ChatAssistantStack<Content: View>: View {
 
 struct ChatAgentName: View {
     var sourceSuffix: String? = nil
+    var syncedChat = false
     @Environment(\.chatAgentDisplayNameOverride) private var displayNameOverride
     private var agentName: Bool { IOSChatRenderPreferences.shared.agentName }
 
-    nonisolated static func displayLabel(base: String, sourceSuffix: String?) -> String {
+    nonisolated static func displayLabel(base: String, sourceSuffix: String?, syncedChat: Bool = false) -> String {
         let trimmedBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedBase = trimmedBase.isEmpty ? AgentSoulStore.defaultDisplayName : trimmedBase
         guard let suffix = sourceSuffix?.trimmingCharacters(in: .whitespacesAndNewlines),
               !suffix.isEmpty else {
             return resolvedBase
         }
-        return "\(resolvedBase)·\(suffix)"
+        return resolvedBase + (syncedChat ? " · " : "·") + suffix
     }
 
     var body: some View {
         if agentName {
-            Text(Self.displayLabel(base: displayNameOverride ?? AgentSoulStore.shared.displayName, sourceSuffix: sourceSuffix))
+            Text(Self.displayLabel(base: displayNameOverride ?? AgentSoulStore.shared.displayName, sourceSuffix: sourceSuffix, syncedChat: syncedChat))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(AmberTheme.muted)
                 .padding(.leading, 4)

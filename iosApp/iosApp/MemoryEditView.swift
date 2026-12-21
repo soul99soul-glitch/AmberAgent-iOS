@@ -471,7 +471,7 @@ struct MemoryEditView: View {
                 content: trimmed,
                 scope: scope.memoryScope,
                 kind: current.kind,
-                assistantId: scope.bucket,
+                assistantId: current.isBotMemory ? current.assistantId : scope.bucket,
                 sourceConversationId: current.sourceConversationId,
                 sourceMessageIds: current.sourceMessageIds,
                 supersedesIds: current.supersedesIds,
@@ -484,7 +484,9 @@ struct MemoryEditView: View {
                 lastUsedAt: current.lastUsedAt,
                 topicTitle: current.topicTitle,
                 memberIds: current.memberIds,
-                lastReinforcedAt: current.lastReinforcedAt
+                lastReinforcedAt: current.lastReinforcedAt,
+                originDeviceId: trimmed == current.content ? current.originDeviceId : nil,
+                originDeviceName: trimmed == current.content ? current.originDeviceName : nil
             )
             let previousRecords = persistence.records
             guard let saved = IosMemoryFactory.shared.updateRecord(record: updated) else {

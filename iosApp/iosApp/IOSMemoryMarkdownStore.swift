@@ -48,6 +48,7 @@ final class IOSMemoryMarkdownStore {
 
     /// Rewrite the documents only when the projected state changed.
     func syncIfChanged(records: [MemoryRecord], profile: IOSMemoryProfile? = nil) {
+        let records = records.filter { !$0.isBotMemory }
         // Only an accurate profile is shown; a stale one would contradict the records.
         let liveProfile = profile.flatMap {
             $0.coveredRecords(in: records, now: Int64(now().timeIntervalSince1970 * 1_000)) == nil ? nil : $0

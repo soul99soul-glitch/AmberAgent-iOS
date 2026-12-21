@@ -12,7 +12,10 @@ func chatInputDigest(for text: String) -> String {
 }
 
 func chatNowLocalDateTime() -> Kotlinx_datetimeLocalDateTime {
-    let now = Date()
+    chatLocalDateTime(Date())
+}
+
+func chatLocalDateTime(_ now: Date) -> Kotlinx_datetimeLocalDateTime {
     let cal = Calendar.current
     return Kotlinx_datetimeLocalDateTime(
         year: Int32(cal.component(.year, from: now)),

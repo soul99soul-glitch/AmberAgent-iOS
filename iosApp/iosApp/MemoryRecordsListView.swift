@@ -461,6 +461,14 @@ struct MemoryRecordRow: View {
 
             Button(action: onEdit) {
                 VStack(alignment: .leading, spacing: 6) {
+                    if record.isBotMemory {
+                        let bot = SpecialistBotStore.shared.findById(String(record.assistantId.dropFirst(4)))
+                        Text(verbatim: bot.map { "专职 Bot · \($0.name)" } ?? "专职 Bot · 已删除或未同步")
+                            .font(.caption).foregroundStyle(AmberTheme.muted)
+                    }
+                    if let name = record.remoteName(currentDeviceId: MacGatewayStore.shared.connection?.deviceId) {
+                        Text(verbatim: "· \(name)").font(.caption).foregroundStyle(AmberTheme.muted)
+                    }
                     if isTopic {
                         Text(record.topicTitle ?? record.content)
                             .font(.body.weight(.semibold))

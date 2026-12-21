@@ -634,7 +634,7 @@ enum IOSCrossDeviceContinuityAssembler {
         }
 
         // Extract up to 6 working memories (pinned / most recent)
-        let records = memoryRecords ?? (mode == "passive_checkpoint" ? [] : IosMemoryFactory.shared.getAllRecords())
+        let records = memoryRecords ?? (mode == "passive_checkpoint" ? [] : IosMemoryFactory.shared.getAllRecords().filter { !$0.isBotMemory })
         let workingMemories = records
             .sorted { (lhs: MemoryRecord, rhs: MemoryRecord) in
                 if lhs.pinned != rhs.pinned { return lhs.pinned && !rhs.pinned }
@@ -892,6 +892,12 @@ extension MacGatewayStore {
 
     private func handleRealtimeDeviceEvent(_ event: IOSDeviceEvent) async {
         switch event.type {
+        case "chat.sync":
+            chatSync.schedule(self)
+        case "memory.sync":
+            if cloudFullMemorySyncEnabled {
+                Task { await syncCloudMemoryIfNeeded(trigger: .statusHint, observedRev: nil) }
+            }
         case "approval.resolved":
             let resolvedId = event.payload?["id"]?.stringValue ?? event.entityId
             guard let status = event.payload?["status"]?.stringValue?.lowercased() else { return }

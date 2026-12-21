@@ -276,6 +276,7 @@ class CrossDeviceEventBus(
         }
         val payloadObj = stored.envelope.payload as? JsonObject ?: return true
         return when (stored.envelope.type) {
+            "chat.sync", "memory.sync" -> (payloadObj["originDeviceId"] as? JsonPrimitive)?.contentOrNull != device.id
             EVENT_HANDOFF_CREATED, EVENT_RELAY_CREATED -> {
                 val targetDeviceId = (payloadObj["targetDeviceId"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                 val targetPlatform = (payloadObj["targetPlatform"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }

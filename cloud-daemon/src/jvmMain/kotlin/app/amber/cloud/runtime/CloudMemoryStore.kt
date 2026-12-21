@@ -10,6 +10,7 @@ import app.amber.core.model.DEFAULT_ASSISTANT_ID
 import app.amber.core.model.MemoryKind
 import app.amber.core.model.MemoryScope
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -31,6 +32,8 @@ data class SyncMemoryDto(
     val createdAtMs: Long = 0L,
     val updatedAtMs: Long = 0L,
     val originDeviceId: String = "",
+    val originDeviceName: String = "",
+    val agentId: String = GLOBAL_MEMORY_AGENT_ID,
 )
 
 @Serializable
@@ -70,11 +73,14 @@ data class MemoryBatchOpResultDto(
 data class MemoryBatchResponseDto(
     val results: List<MemoryBatchOpResultDto>,
     val memoryRev: Long,
-)
+) {
+    // Duplicate canonicalization can change pinned/confidence without an "applied" receipt.
+    @Transient internal var revisionChanged: Boolean = false
+}
 
 @Serializable
 private data class ScopedCloudMemory(
-    val agentId: String,
+    val agentId: String = GLOBAL_MEMORY_AGENT_ID,
     val record: MemoryRecord,
     val tags: List<String> = emptyList(),
     val uid: String = "",
@@ -83,6 +89,7 @@ private data class ScopedCloudMemory(
     val deleted: Boolean = false,
     val deletedAtMs: Long? = null,
     val originDeviceId: String = "cloud",
+    val originDeviceName: String = "",
 )
 
 @Serializable
@@ -141,7 +148,10 @@ class CloudMemoryStore(
     fun listMemories(includeArchived: Boolean = false, agentId: String = GLOBAL_MEMORY_AGENT_ID): List<MemoryRecord> {
         val all = loadEnvelope().entries
             .filter { !it.deleted && it.agentId == agentId }
-            .map { it.record }
+            .map { entry ->
+                if (entry.originDeviceId == "cloud") entry.record
+                else entry.record.copy(originDeviceId = entry.originDeviceId, originDeviceName = entry.originDeviceName)
+            }
         if (includeArchived) return all
         val now = clockMs()
         return all.filter { !it.archived && (it.expiresAt?.let { expiry -> expiry > now } ?: true) }
@@ -173,6 +183,7 @@ class CloudMemoryStore(
 
         val matches = entries.withIndex().filter { (_, entry) ->
             !entry.deleted && entry.agentId == agentId && entry.record.scope == scope &&
+                (entry.originDeviceId == "cloud" || entry.originDeviceId.isBlank()) &&
                 normalizeContent(entry.record.content) == normalized
         }
         val existingIndex = (matches.firstOrNull { !it.value.record.archived }
@@ -196,7 +207,7 @@ class CloudMemoryStore(
                 uid = existingEntry.uid.ifBlank { newUid() },
                 rev = nextRev,
                 firstUnchangedRev = if (syncedChanged) null else existingEntry.firstUnchangedRev,
-                originDeviceId = if (syncedChanged) "cloud" else existingEntry.originDeviceId,
+                originDeviceId = "cloud", originDeviceName = "云端",
             )
             updated
         } else {
@@ -222,7 +233,7 @@ class CloudMemoryStore(
                         rev = nextRev,
                         deleted = false,
                         deletedAtMs = null,
-                        originDeviceId = "cloud",
+                        originDeviceId = "cloud", originDeviceName = "云端",
                     )
                 )
             }
@@ -280,6 +291,7 @@ class CloudMemoryStore(
     fun applySyncBatch(
         ops: List<MemoryBatchOpDto>,
         originDeviceId: String,
+        originDeviceName: String = "",
     ): MemoryBatchResponseDto {
         val now = clockMs()
         val loaded = loadEnvelope()
@@ -306,8 +318,13 @@ class CloudMemoryStore(
                 continue
             }
 
+            val existingIndex = entries.indexOfFirst { it.uid == uid }
+            val previous = entries.getOrNull(existingIndex)
+            val agent = op.record?.agentId ?: previous?.agentId ?: GLOBAL_MEMORY_AGENT_ID
+            val sourceName = deviceName(op.record?.originDeviceName, originDeviceName)
             // Private rows have no published revision. Both upserts and deletes must exclude them.
-            if (entries.any { it.uid == uid && (it.rev == 0L || it.agentId != GLOBAL_MEMORY_AGENT_ID) }) {
+            if ((agent != GLOBAL_MEMORY_AGENT_ID && !isBotAgent(agent)) ||
+                (previous != null && (previous.rev == 0L || previous.agentId != agent))) {
                 results.add(
                     MemoryBatchOpResultDto(
                         opId = op.opId,
@@ -322,7 +339,6 @@ class CloudMemoryStore(
 
             when (op.op.trim().lowercase()) {
                 "delete" -> {
-                    val existingIndex = entries.indexOfFirst { it.uid == uid && it.agentId == GLOBAL_MEMORY_AGENT_ID }
                     if (existingIndex < 0) {
                         results.add(
                             MemoryBatchOpResultDto(
@@ -368,7 +384,7 @@ class CloudMemoryStore(
                         firstUnchangedRev = null,
                         deleted = true,
                         deletedAtMs = now,
-                        originDeviceId = safeOrigin,
+                        originDeviceId = safeOrigin, originDeviceName = sourceName,
                     )
                     entries[existingIndex] = deletedEntry
                     mutated = true
@@ -479,7 +495,6 @@ class CloudMemoryStore(
                         continue
                     }
 
-                    val existingIndex = entries.indexOfFirst { it.uid == uid && it.agentId == GLOBAL_MEMORY_AGENT_ID }
                     val incomingConfidence = incoming.confidence.toFloat()
                     val incomingCreatedAt = incoming.createdAtMs.takeIf { it > 0L } ?: now
                     val incomingUpdatedAt = incoming.updatedAtMs.takeIf { it > 0L } ?: now
@@ -495,7 +510,7 @@ class CloudMemoryStore(
                                 content = "",
                                 deleted = true,
                                 updatedAtMs = now,
-                                originDeviceId = "cloud",
+                                originDeviceId = "cloud", agentId = agent,
                             )
                             results.add(
                                 MemoryBatchOpResultDto(
@@ -515,7 +530,10 @@ class CloudMemoryStore(
                             val norm = normalizeContent(redactedContent)
                             val dupIndex = entries.indexOfFirst {
                                 !it.deleted &&
-                                    it.agentId == GLOBAL_MEMORY_AGENT_ID &&
+                                    it.agentId == agent &&
+                                    // Pre-attribution records still support legacy canonicalization.
+                                    (it.originDeviceId == safeOrigin || (agent == GLOBAL_MEMORY_AGENT_ID &&
+                                        sourceName.isBlank() && it.originDeviceName.isBlank())) &&
                                     it.record.scope == scope &&
                                     it.rev > 0L &&
                                     normalizeContent(it.record.content) == norm
@@ -536,7 +554,7 @@ class CloudMemoryStore(
                                         ),
                                         rev = nextRev,
                                         firstUnchangedRev = null,
-                                        originDeviceId = safeOrigin,
+                                        originDeviceId = safeOrigin, originDeviceName = sourceName,
                                     ).also { entries[dupIndex] = it }
                                 } else {
                                     dup
@@ -572,13 +590,13 @@ class CloudMemoryStore(
                             updatedAt = incomingUpdatedAt,
                         )
                         val createdEntry = ScopedCloudMemory(
-                            agentId = GLOBAL_MEMORY_AGENT_ID,
+                            agentId = agent,
                             record = createdRecord,
                             uid = uid,
                             rev = nextRev,
                             deleted = false,
                             deletedAtMs = null,
-                            originDeviceId = safeOrigin,
+                            originDeviceId = safeOrigin, originDeviceName = sourceName,
                         )
                         entries.add(createdEntry)
                         mutated = true
@@ -650,7 +668,7 @@ class CloudMemoryStore(
                                 ),
                                 rev = nextRev,
                                 firstUnchangedRev = null,
-                                originDeviceId = safeOrigin,
+                                originDeviceId = safeOrigin, originDeviceName = sourceName,
                             )
                             entries[existingIndex] = updatedEntry
                             mutated = true
@@ -694,7 +712,7 @@ class CloudMemoryStore(
                                 ),
                                 rev = nextRev,
                                 firstUnchangedRev = null,
-                                originDeviceId = safeOrigin,
+                                originDeviceId = safeOrigin, originDeviceName = sourceName,
                             )
                             entries[existingIndex] = updatedEntry
                             mutated = true
@@ -746,7 +764,9 @@ class CloudMemoryStore(
                 )
             )
         }
-        return MemoryBatchResponseDto(results = results, memoryRev = memoryRev)
+        return MemoryBatchResponseDto(results = results, memoryRev = memoryRev).also {
+            it.revisionChanged = memoryRev > prunedEnvelope.memoryRev
+        }
     }
 
     @Synchronized
@@ -759,7 +779,7 @@ class CloudMemoryStore(
         stableCoreForPrompt: Boolean = false,
     ): List<MemoryRecord> {
         val local = listMemories(agentId = agentId)
-        val global = if (agentId != GLOBAL_MEMORY_AGENT_ID && memoryPolicy == AgentMemoryPolicy.SHARED_WITH_GLOBAL) {
+        val global = if (agentId != GLOBAL_MEMORY_AGENT_ID && !isBotAgent(agentId) && memoryPolicy == AgentMemoryPolicy.SHARED_WITH_GLOBAL) {
             listMemories().filter { it.scope == MemoryScope.CORE || it.kind == MemoryKind.USER || it.pinned }
         } else emptyList()
         val active = local + global
@@ -919,6 +939,8 @@ class CloudMemoryStore(
         createdAtMs = record.createdAt,
         updatedAtMs = record.updatedAt,
         originDeviceId = originDeviceId,
+        originDeviceName = if (originDeviceId == "cloud") originDeviceName.ifBlank { "云端" } else originDeviceName,
+        agentId = agentId,
     )
 
     companion object {
@@ -940,8 +962,18 @@ class CloudMemoryStore(
             MemoryKind.NOTE,
         )
 
+        fun isBotAgent(agent: String): Boolean =
+            agent.startsWith("bot:") && agent.length in 5..132 &&
+                agent.drop(4).all { it.isLetterOrDigit() || it in "-_." } && CredentialRedactor.redact(agent) == agent
+
+        fun deviceName(requested: String?, fallback: String): String {
+            fun clean(value: String) = CredentialRedactor.redact(value)
+                .filterNot { it.isISOControl() || it in "[]<>" }.trim().take(48).dropLastWhile { it.isHighSurrogate() }
+            return clean(requested.orEmpty()).ifBlank { clean(fallback) }
+        }
+
         fun isSyncEligible(agentId: String, scope: MemoryScope, kind: MemoryKind): Boolean =
-            agentId == GLOBAL_MEMORY_AGENT_ID && scope in SYNC_SCOPES && kind in SYNC_KINDS
+            (agentId == GLOBAL_MEMORY_AGENT_ID || isBotAgent(agentId)) && scope in SYNC_SCOPES && kind in SYNC_KINDS
 
         fun parseSyncScope(raw: String): MemoryScope? = when (raw.trim().lowercase()) {
             "core" -> MemoryScope.CORE

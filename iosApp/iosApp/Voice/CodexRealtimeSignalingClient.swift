@@ -1316,7 +1316,7 @@ enum CodexRealtimePromptBuilder {
         maxRecords: Int = defaultMaxMemoryRecords
     ) -> String? {
         let budget = maxChars
-        let scoped = runtime.map { ChatMemoryContextBuilder.recordsForPrompt(records: records, runtime: $0) } ?? records
+        let scoped = runtime.map { ChatMemoryContextBuilder.recordsForPrompt(records: records, runtime: $0) } ?? records.filter { !$0.isBotMemory }
         let eligible = ChatMemoryContextBuilder.hardEligible(scoped, now: now)
         guard !eligible.isEmpty else { return nil }
 
@@ -1363,13 +1363,17 @@ enum CodexRealtimePromptBuilder {
             }
 
             var addedCount = 0
+            var needsGuidance = true
             for entry in ordered {
                 guard addedCount < maxRecords else { break }
-                let cleaned = sanitizeMemorySnippet(entry.record.content, maxLength: 180)
+                let cleaned = sanitizeMemorySnippet(entry.record.promptContent(currentDeviceId: nil), maxLength: 180)
                 guard !cleaned.isEmpty else { continue }
-                let line = "- \(cleaned)"
+                let remote = entry.record.remoteName(currentDeviceId: nil) != nil
+                let guidance = remote && needsGuidance ? MemoryRecord.companion.originGuidance + "\n" : ""
+                let line = guidance + "- \(cleaned)"
                 let cost = line.count + 1
                 guard usedChars + cost <= budget else { continue }
+                if remote { needsGuidance = false }
                 lines.append(line)
                 usedChars += cost
                 addedCount += 1

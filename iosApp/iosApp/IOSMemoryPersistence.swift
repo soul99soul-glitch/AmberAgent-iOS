@@ -88,14 +88,23 @@ enum IOSMemoryToolExecutor {
     private static let listContentLimit = 500
 
     @MainActor
+    static func allowedAgentId(for conversationId: String?, bots: SpecialistBotStore = .shared) -> String? {
+        guard AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId) else { return nil }
+        let agent = bots.memoryAgentId(for: conversationId)
+        if agent == "global", let conversationId, !bots.canSyncPrimary(conversationId) { return nil }
+        return agent
+    }
+
+    @MainActor
     static func execute(
         input: String,
         runtime: AgentRuntimeSetting,
         writePolicy: IOSMemoryToolWritePolicy,
         expectedUpdatedAt: Int64? = nil,
-        conversationId: String? = nil
+        conversationId: String? = nil,
+        bots: SpecialistBotStore = .shared
     ) -> String {
-        guard AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId) else {
+        guard let agentId = allowedAgentId(for: conversationId, bots: bots) else {
             return json(["ok": false, "tool": "memory_tool", "error": "Global memory is unavailable in an isolated Hub."])
         }
         guard let args = jsonObject(input) else {
@@ -104,6 +113,9 @@ enum IOSMemoryToolExecutor {
 
         let action = action(from: args)
         if IOSMemoryWikiTool.actions.contains(action) {
+            guard agentId == "global" else {
+                return json(["ok": false, "tool": "memory_tool", "error": "Global wiki is unavailable to specialist bots."])
+            }
             var result = IOSMemoryWikiTool.execute(args: args, runtime: runtime, persistence: .shared, writePolicy: writePolicy)
             result["tool"] = "memory_tool"
             result["action"] = action
@@ -111,24 +123,25 @@ enum IOSMemoryToolExecutor {
         }
         switch action {
         case "list":
-            return list(args: args, runtime: runtime)
+            return list(agentId: agentId, args: args, runtime: runtime)
         case "read":
-            return read(args: args, runtime: runtime)
+            return read(agentId: agentId, args: args, runtime: runtime)
         case "search", "query":
-            return search(args: args, runtime: runtime, action: action)
+            return search(agentId: agentId, args: args, runtime: runtime, action: action)
         case "status":
-            return status(args: args, runtime: runtime)
+            return status(agentId: agentId, args: args, runtime: runtime)
         case "create", "add", "write":
-            return create(args: args, runtime: runtime, writePolicy: writePolicy)
+            return create(agentId: agentId, args: args, runtime: runtime, writePolicy: writePolicy)
         case "edit", "update":
             return edit(
+                agentId: agentId,
                 args: args,
                 runtime: runtime,
                 writePolicy: writePolicy,
                 expectedUpdatedAt: expectedUpdatedAt
             )
         case "delete", "remove":
-            return delete(args: args, writePolicy: writePolicy, expectedUpdatedAt: expectedUpdatedAt)
+            return delete(agentId: agentId, args: args, writePolicy: writePolicy, expectedUpdatedAt: expectedUpdatedAt)
         default:
             return json([
                 "ok": false,
@@ -153,13 +166,16 @@ enum IOSMemoryToolExecutor {
     }
 
     @MainActor
-    static func approvalPreview(input: String) -> IOSMemoryToolApprovalPreview? {
+    static func approvalPreview(input: String, conversationId: String? = nil,
+                                bots: SpecialistBotStore = .shared) -> IOSMemoryToolApprovalPreview? {
+        guard let agentId = allowedAgentId(for: conversationId, bots: bots) else { return nil }
         guard let args = jsonObject(input) else { return nil }
         let action = action(from: args)
         guard ["create", "add", "write", "edit", "update", "delete", "remove", "wiki_edit", "wiki_revert"].contains(action) else {
             return nil
         }
         if IOSMemoryWikiTool.writes.contains(action) {
+            guard agentId == "global" else { return nil }
             let rawPath = args["path"] as? String ?? "index.md"
             let resolved = try? IOSMemoryWikiNotes.resolve(rawPath)
             let wikiNotes = IOSMemoryPersistence.shared.markdownStore.wikiNotes
@@ -197,7 +213,11 @@ enum IOSMemoryToolExecutor {
 
         let targetId = int(args["id"])
         let targetRecord = targetId.flatMap { id in
-            IosMemoryFactory.shared.getAllRecords().first(where: { Int($0.id) == id })
+            IosMemoryFactory.shared.getAllRecords().first(where: { $0.syncAgentId == agentId && Int($0.id) == id })
+        }
+        if let id = targetId, targetRecord == nil,
+           IosMemoryFactory.shared.getAllRecords().contains(where: { Int($0.id) == id && $0.syncAgentId != agentId }) {
+            return nil
         }
         let requestedContent = nonEmptyString(args["content"])
         let oldContentPreview: String?
@@ -239,11 +259,11 @@ enum IOSMemoryToolExecutor {
     }
 
     @MainActor
-    private static func list(args: [String: Any], runtime: AgentRuntimeSetting) -> String {
+    private static func list(agentId: String, args: [String: Any], runtime: AgentRuntimeSetting) -> String {
         let requestedScope = (args["scope"] ?? args["type"]) as? String
         // Archived rows (superseded versions, expired or invalidated facts) are
         // history, not current memory; `read` by id still returns them.
-        let records = IosMemoryFactory.shared.getAllRecords()
+        let records = IosMemoryFactory.shared.getAllRecords().filter { $0.syncAgentId == agentId }
             .filter { !$0.archived }
             .filter { record in
                 guard isScopeEnabled(record.scope, runtime: runtime) else { return false }
@@ -285,7 +305,7 @@ enum IOSMemoryToolExecutor {
     /// `read`：按入参 id 精确返回单条记录；不存在时返回结构化错误并提示用
     /// list 查看可用记忆，不再走全量列表。
     @MainActor
-    private static func read(args: [String: Any], runtime: AgentRuntimeSetting) -> String {
+    private static func read(agentId: String, args: [String: Any], runtime: AgentRuntimeSetting) -> String {
         guard let id = int(args["id"]) else {
             return json([
                 "ok": false,
@@ -294,7 +314,7 @@ enum IOSMemoryToolExecutor {
                 "error": "read requires an id"
             ])
         }
-        guard let record = IosMemoryFactory.shared.getAllRecords().first(where: { Int($0.id) == id }) else {
+        guard let record = IosMemoryFactory.shared.getAllRecords().first(where: { $0.syncAgentId == agentId && Int($0.id) == id }) else {
             return json([
                 "ok": false,
                 "tool": "memory_tool",
@@ -320,11 +340,11 @@ enum IOSMemoryToolExecutor {
     /// 上限 20）。过滤契约与上下文召回对齐：无词元重叠时仅 pinned / core /
     /// feedback / 高置信 long_term user 记录参与。
     @MainActor
-    private static func search(args: [String: Any], runtime: AgentRuntimeSetting, action: String) -> String {
+    private static func search(agentId: String, args: [String: Any], runtime: AgentRuntimeSetting, action: String) -> String {
         let query = nonEmptyString(args["query"] ?? args["q"] ?? args["text"])
         let limit = min(max(int(args["limit"]) ?? defaultSearchLimit, 1), maxSearchLimit)
         let requestedScope = (args["scope"] ?? args["type"]) as? String
-        let records = IosMemoryFactory.shared.getAllRecords()
+        let records = IosMemoryFactory.shared.getAllRecords().filter { $0.syncAgentId == agentId }
             .filter { !$0.archived }
             .filter { record in
                 guard isScopeEnabled(record.scope, runtime: runtime) else { return false }
@@ -362,8 +382,8 @@ enum IOSMemoryToolExecutor {
     /// `status`：返回可用性摘要（各 scope 是否启用、可见/archived 记录数、
     /// 召回预算默认值），不倾倒全量 content。
     @MainActor
-    private static func status(args: [String: Any], runtime: AgentRuntimeSetting) -> String {
-        let records = IosMemoryFactory.shared.getAllRecords()
+    private static func status(agentId: String, args: [String: Any], runtime: AgentRuntimeSetting) -> String {
+        let records = IosMemoryFactory.shared.getAllRecords().filter { $0.syncAgentId == agentId }
         let recall = runtime.memoryRecall
         let scopes = [MemoryScope.core, MemoryScope.shortTerm, MemoryScope.longTerm].map { scope in
             let scopeRecords = records.filter { $0.scope == scope }
@@ -393,6 +413,7 @@ enum IOSMemoryToolExecutor {
 
     @MainActor
     private static func create(
+        agentId: String,
         args: [String: Any],
         runtime: AgentRuntimeSetting,
         writePolicy: IOSMemoryToolWritePolicy
@@ -447,7 +468,7 @@ enum IOSMemoryToolExecutor {
             scope: scope,
             kind: kind,
             content: content,
-            assistantId: bucket(for: scope),
+            assistantId: agentId == "global" ? bucket(for: scope) : agentId,
             sourceConversationId: nonEmptyString(args["sourceConversationId"]),
             sourceMessageIds: stringArray(args["sourceMessageIds"]),
             supersedesIds: supersedesIds,
@@ -479,6 +500,7 @@ enum IOSMemoryToolExecutor {
 
     @MainActor
     private static func edit(
+        agentId: String,
         args: [String: Any],
         runtime: AgentRuntimeSetting,
         writePolicy: IOSMemoryToolWritePolicy,
@@ -494,7 +516,7 @@ enum IOSMemoryToolExecutor {
             return json(["ok": false, "tool": "memory_tool", "action": "edit", "error": "id is required"])
         }
         let previousRecords = IosMemoryFactory.shared.snapshotRecords()
-        guard let existing = previousRecords.first(where: { Int($0.id) == id }) else {
+        guard let existing = previousRecords.first(where: { $0.syncAgentId == agentId && Int($0.id) == id }) else {
             IOSMemoryWriteAuditStore.shared.record(action: "edit", status: "failed", reason: "memory not found", memoryId: id)
             return json(["ok": false, "tool": "memory_tool", "action": "edit", "error": "memory not found", "id": id])
         }
@@ -577,7 +599,7 @@ enum IOSMemoryToolExecutor {
             content: content,
             scope: scope,
             kind: kind,
-            assistantId: bucket(for: scope),
+            assistantId: existing.isBotMemory ? existing.assistantId : bucket(for: scope),
             sourceConversationId: args.keys.contains("sourceConversationId")
                 ? nonEmptyString(args["sourceConversationId"])
                 : existing.sourceConversationId,
@@ -594,7 +616,9 @@ enum IOSMemoryToolExecutor {
             lastUsedAt: existing.lastUsedAt,
             topicTitle: existing.topicTitle,
             memberIds: existing.memberIds,
-            lastReinforcedAt: existing.lastReinforcedAt
+            lastReinforcedAt: existing.lastReinforcedAt,
+            originDeviceId: content == existing.content ? existing.originDeviceId : nil,
+            originDeviceName: content == existing.content ? existing.originDeviceName : nil
         )
 
         guard let saved = IosMemoryFactory.shared.updateRecord(record: updated) else {
@@ -632,6 +656,7 @@ enum IOSMemoryToolExecutor {
 
     @MainActor
     private static func delete(
+        agentId: String,
         args: [String: Any],
         writePolicy: IOSMemoryToolWritePolicy,
         expectedUpdatedAt: Int64?
@@ -646,7 +671,7 @@ enum IOSMemoryToolExecutor {
             return json(["ok": false, "tool": "memory_tool", "action": "delete", "error": "id is required"])
         }
         let previousRecords = IosMemoryFactory.shared.snapshotRecords()
-        let existing = previousRecords.first { Int($0.id) == id }
+        let existing = previousRecords.first { $0.syncAgentId == agentId && Int($0.id) == id }
         let existed = existing != nil
         guard existed else {
             IOSMemoryWriteAuditStore.shared.record(action: "delete", status: "failed", reason: "memory not found", memoryId: id)
@@ -696,9 +721,13 @@ enum IOSMemoryToolExecutor {
     static func revertLastRecordMutation(
         memoryId: Int,
         expectedToken: String? = nil,
-        persistence: IOSMemoryPersistence = .shared
+        persistence: IOSMemoryPersistence = .shared,
+        conversationId: String? = nil,
+        bots: SpecialistBotStore = .shared
     ) -> [String: Any] {
-        guard let entry = IOSMemoryRecordUndoStore.shared.entry(for: memoryId) else {
+        guard let agentId = allowedAgentId(for: conversationId, bots: bots),
+              let entry = IOSMemoryRecordUndoStore.shared.entry(for: memoryId),
+              entry.previousRecord.syncAgentId == agentId else {
             return [
                 "ok": false,
                 "id": memoryId,
@@ -710,7 +739,7 @@ enum IOSMemoryToolExecutor {
         }
         let previousRecords = IosMemoryFactory.shared.snapshotRecords()
         if entry.action == "edit" {
-            guard let live = previousRecords.first(where: { Int($0.id) == memoryId }),
+            guard let live = previousRecords.first(where: { $0.syncAgentId == agentId && Int($0.id) == memoryId }),
                   live.updatedAt == entry.resultingUpdatedAt else {
                 return [
                     "ok": false,
@@ -724,7 +753,7 @@ enum IOSMemoryToolExecutor {
                 return ["ok": false, "id": memoryId, "error": "Failed to restore edited memory."]
             }
         } else if entry.action == "delete" {
-            guard let live = previousRecords.first(where: { Int($0.id) == memoryId }),
+            guard let live = previousRecords.first(where: { $0.syncAgentId == agentId && Int($0.id) == memoryId }),
                   live.archived, live.updatedAt == entry.resultingUpdatedAt else {
                 return ["ok": false, "conflict": true, "id": memoryId, "error": "Memory changed after deletion; restore refused."]
             }
@@ -1069,7 +1098,8 @@ struct IOSMemoryProfile: Codable, Equatable {
         for record in records { byId[Int(record.id)] = record }
         var covered: [MemoryRecord] = []
         for (key, version) in sourceVersions.sorted(by: { $0.key < $1.key }) {
-            guard let id = Int(key), let record = byId[id], !record.archived,
+            guard let id = Int(key), let record = byId[id], !record.archived, !record.isBotMemory,
+                  (record.originDeviceId ?? "").isEmpty,
                   record.updatedAt == version,
                   (record.expiresAt?.int64Value ?? Int64.max) > now else { return nil }
             covered.append(record)
@@ -1094,6 +1124,11 @@ struct IOSMemoryProfile: Codable, Equatable {
 ///
 /// A write failure rolls the KMP store back to the caller-provided snapshot so
 /// memory state never claims a mutation that was not durably written.
+extension MemoryRecord {
+    var isBotMemory: Bool { assistantId.hasPrefix("bot:") }
+    var syncAgentId: String { isBotMemory ? assistantId : "global" }
+}
+
 struct IOSMemorySyncMeta: Equatable, Sendable {
     // A lost response can leave the first upload on the server before we know its revision.
     var uploadAttempted = false
@@ -1191,6 +1226,7 @@ final class IOSMemoryPersistence {
     private(set) var lastErrorMessage: String?
     private(set) var syncMetaById: [Int32: IOSMemorySyncMeta] = [:]
     private(set) var tombstones: [IOSMemoryTombstone] = []
+    @ObservationIgnored var localSyncDeviceId: String?
     @ObservationIgnored private var needsSyncPreparation = true
     @ObservationIgnored var onLocalSyncableMutation: (() -> Void)?
 
@@ -1550,7 +1586,7 @@ final class IOSMemoryPersistence {
         guard !localOnly else { return false }
         let globalBucket = (record.scope == .core && record.assistantId == IosMemoryFactory.shared.GLOBAL_MEMORY_ID)
             || (record.scope == .longTerm && record.assistantId == IosMemoryFactory.shared.LONG_TERM_MEMORY_ID)
-        return globalBucket && isShareable(scope: record.scope, kind: record.kind, content: record.content)
+        return (globalBucket || record.isBotMemory) && isShareable(scope: record.scope, kind: record.kind, content: record.content)
     }
 
     private static func isShareable(scope: MemoryScope, kind: MemoryKind, content: String) -> Bool {
@@ -1780,11 +1816,11 @@ final class IOSMemoryPersistence {
         let updatedAtMs: Int64
     }
 
-    func dirtySyncRecords() -> [PendingSyncRecord] {
+    func dirtySyncRecords(includeBots: Bool = true) -> [PendingSyncRecord] {
         let snapshot = IosMemoryFactory.shared.snapshotRecords()
         var pending: [PendingSyncRecord] = []
         for record in snapshot {
-            guard let meta = syncMetaById[record.id],
+            guard includeBots || !record.isBotMemory, let meta = syncMetaById[record.id],
                   meta.dirty,
                   !meta.uid.isEmpty,
                   Self.isSyncEligibleRecord(record, localOnly: meta.localOnly)
@@ -1800,7 +1836,7 @@ final class IOSMemoryPersistence {
                 )
             )
         }
-        for tomb in tombstones where tomb.dirty && !tomb.localOnly && !tomb.uid.isEmpty {
+        for tomb in tombstones where (includeBots || !tomb.assistantId.hasPrefix("bot:")) && tomb.dirty && !tomb.localOnly && !tomb.uid.isEmpty {
             pending.append(
                 PendingSyncRecord(
                     localId: Int32(tomb.id),
@@ -1828,6 +1864,9 @@ final class IOSMemoryPersistence {
 
         for res in results {
             guard let sent = sentByOpId[res.opId], res.uid == sent.uid else { continue }
+            if let current = res.current, let record = sent.record, current.agentId != record.syncAgentId {
+                throw URLError(.cannotParseResponse)
+            }
             let matchingLive = live.first { $0.id == sent.localId && nextMeta[$0.id]?.uid == sent.uid }
             let unchangedLive = matchingLive.flatMap { current in
                 sent.record.map { !Self.syncFieldsDiffer(current, $0) && current.updatedAt == sent.updatedAtMs }
@@ -1847,6 +1886,12 @@ final class IOSMemoryPersistence {
                     meta.syncedRev = max(meta.syncedRev, res.rev)
                     if unchangedLive {
                         meta.dirty = false
+                        // The pull cursor may skip this revision after the write acknowledgement.
+                        if let current = res.current, current.uid == sent.uid, !current.deleted,
+                           let index = live.firstIndex(where: { $0.id == sent.localId }),
+                           live[index].originDeviceId != nil && current.originDeviceId == localSyncDeviceId {
+                            live[index] = updatedRecord(live[index], from: current)
+                        }
                     }
                     nextMeta[sent.localId] = meta
                     changed = true
@@ -1863,7 +1908,7 @@ final class IOSMemoryPersistence {
                     {
                         if var targetMeta = nextMeta[existingId], !targetMeta.dirty {
                             if let current = res.current {
-                                live[existingIdx] = Self.updatedRecord(live[existingIdx], from: current)
+                                live[existingIdx] = updatedRecord(live[existingIdx], from: current)
                             }
                             targetMeta.syncedRev = max(targetMeta.syncedRev, res.rev)
                             nextMeta[existingId] = targetMeta
@@ -1872,7 +1917,7 @@ final class IOSMemoryPersistence {
                         nextMeta.removeValue(forKey: sent.localId)
                     } else {
                         if let current = res.current {
-                            live[recIdx] = Self.updatedRecord(live[recIdx], from: current)
+                            live[recIdx] = updatedRecord(live[recIdx], from: current)
                         }
                         var meta = nextMeta[sent.localId] ?? IOSMemorySyncMeta(uid: canonicalUid, syncedRev: 0, dirty: false, localOnly: false)
                         meta.uid = canonicalUid
@@ -1992,8 +2037,14 @@ final class IOSMemoryPersistence {
         nowMs: Int64,
         resolvingConflict: Bool = false
     ) {
+        guard !item.uid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, item.rev > 0,
+              item.agentId == "global" || (item.agentId.hasPrefix("bot:") && item.agentId.count > 4) else { return }
         let matchingId = metaById.first(where: { $0.value.uid == item.uid })?.key
 
+        if let matchingId {
+            guard let meta = metaById[matchingId], !meta.localOnly, meta.syncedRev <= item.rev,
+                  let row = live.first(where: { $0.id == matchingId }), row.syncAgentId == item.agentId else { return }
+        }
         if item.deleted {
             if let existingId = matchingId,
                let liveIdx = live.firstIndex(where: { $0.id == existingId })
@@ -2019,6 +2070,11 @@ final class IOSMemoryPersistence {
                 tombstones[tombIdx].syncedRev = max(tombstones[tombIdx].syncedRev, item.rev)
                 tombstones[tombIdx].dirty = false
                 tombstones[tombIdx].deletedConfirmedAtMs = tombstones[tombIdx].deletedConfirmedAtMs ?? nowMs
+            } else {
+                let id = max(Int(live.map(\.id).max() ?? 999), tombstones.map(\.id).max() ?? 999) + 1
+                tombstones.append(IOSMemoryTombstone(id: id, uid: item.uid, scope: item.scope, kind: item.kind,
+                    assistantId: item.agentId, syncedRev: item.rev, dirty: false, localOnly: false,
+                    updatedAt: item.updatedAtMs, deletedConfirmedAtMs: nowMs))
             }
             return
         }
@@ -2030,9 +2086,12 @@ final class IOSMemoryPersistence {
         if let existingId = matchingId,
            let liveIdx = live.firstIndex(where: { $0.id == existingId })
         {
-            guard let currentMeta = metaById[existingId], item.rev > currentMeta.syncedRev,
+            // A legacy cursor can already cover the content before the server supplied attribution.
+            guard let currentMeta = metaById[existingId], item.rev >= currentMeta.syncedRev,
+                  item.rev > currentMeta.syncedRev || (live[liveIdx].originDeviceId == nil && !item.originDeviceId.isEmpty
+                    && item.originDeviceId != localSyncDeviceId),
                   !currentMeta.dirty || resolvingConflict else { return }
-            live[liveIdx] = Self.updatedRecord(live[liveIdx], from: item)
+            live[liveIdx] = updatedRecord(live[liveIdx], from: item)
             var meta = metaById[existingId] ?? IOSMemorySyncMeta(uid: item.uid, syncedRev: 0, dirty: false, localOnly: false)
             meta.syncedRev = max(meta.syncedRev, item.rev)
             meta.dirty = false
@@ -2049,7 +2108,7 @@ final class IOSMemoryPersistence {
         let maxLiveId = live.map(\.id).max() ?? 999
         let maxTombId = tombstones.map { Int32(clamping: $0.id) }.max() ?? 999
         let nextId = max(max(maxLiveId, maxTombId), 999) + 1
-        let assistantId = (scope == .core) ? IosMemoryFactory.shared.GLOBAL_MEMORY_ID : IosMemoryFactory.shared.LONG_TERM_MEMORY_ID
+        let assistantId = item.agentId != "global" ? item.agentId : (scope == .core) ? IosMemoryFactory.shared.GLOBAL_MEMORY_ID : IosMemoryFactory.shared.LONG_TERM_MEMORY_ID
         let createdAt = item.createdAtMs > 0 ? item.createdAtMs : nowMs
         let updatedAt = item.updatedAtMs > 0 ? item.updatedAtMs : createdAt
 
@@ -2071,7 +2130,9 @@ final class IOSMemoryPersistence {
             lastUsedAt: nil,
             topicTitle: nil,
             memberIds: [],
-            lastReinforcedAt: nil
+            lastReinforcedAt: nil,
+            originDeviceId: item.originDeviceId == localSyncDeviceId ? nil : item.originDeviceId,
+            originDeviceName: item.originDeviceId == localSyncDeviceId ? nil : item.originDeviceName
         )
         live.append(created)
         metaById[nextId] = IOSMemorySyncMeta(
@@ -2082,10 +2143,10 @@ final class IOSMemoryPersistence {
         )
     }
 
-    private static func updatedRecord(_ existing: MemoryRecord, from remote: IOSCloudSyncMemory) -> MemoryRecord {
+    private func updatedRecord(_ existing: MemoryRecord, from remote: IOSCloudSyncMemory) -> MemoryRecord {
         let scope = memoryScopeByName(remote.scope) ?? existing.scope
         let kind = memoryKindByName(remote.kind) ?? existing.kind
-        let assistantId = (scope == existing.scope)
+        let assistantId = (existing.isBotMemory || scope == existing.scope)
             ? existing.assistantId
             : ((scope == .core) ? IosMemoryFactory.shared.GLOBAL_MEMORY_ID : IosMemoryFactory.shared.LONG_TERM_MEMORY_ID)
         return MemoryRecord(
@@ -2106,7 +2167,9 @@ final class IOSMemoryPersistence {
             lastUsedAt: existing.lastUsedAt,
             topicTitle: existing.topicTitle,
             memberIds: existing.memberIds,
-            lastReinforcedAt: existing.lastReinforcedAt
+            lastReinforcedAt: existing.lastReinforcedAt,
+            originDeviceId: remote.originDeviceId == localSyncDeviceId ? nil : remote.originDeviceId,
+            originDeviceName: remote.originDeviceId == localSyncDeviceId ? nil : remote.originDeviceName
         )
     }
 
@@ -2226,6 +2289,8 @@ private struct PersistedMemoryRecord: Codable {
     var topicTitle: String?
     var memberIds: [Int]
     var lastReinforcedAt: Int64?
+    var originDeviceId: String?
+    var originDeviceName: String?
     // C-MEM-V1 sync fields (optional on decode for lossless legacy migration).
     var uid: String?
     var syncedRev: Int64?
@@ -2254,6 +2319,8 @@ private struct PersistedMemoryRecord: Codable {
         topicTitle: String?,
         memberIds: [Int],
         lastReinforcedAt: Int64?,
+        originDeviceId: String? = nil,
+        originDeviceName: String? = nil,
         uid: String? = nil,
         syncedRev: Int64? = nil,
         uploadAttempted: Bool? = nil,
@@ -2280,6 +2347,8 @@ private struct PersistedMemoryRecord: Codable {
         self.topicTitle = topicTitle
         self.memberIds = memberIds
         self.lastReinforcedAt = lastReinforcedAt
+        self.originDeviceId = originDeviceId
+        self.originDeviceName = originDeviceName
         self.uid = uid
         self.syncedRev = syncedRev
         self.uploadAttempted = uploadAttempted
@@ -2290,6 +2359,7 @@ private struct PersistedMemoryRecord: Codable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case originDeviceId, originDeviceName
         case id, content, scope, kind, assistantId, sourceConversationId, sourceMessageIds
         case supersedesIds, expiresAt, confidence, pinned, archived, createdAt, updatedAt, lastUsedAt
         case topicTitle, memberIds, lastReinforcedAt
@@ -2303,6 +2373,8 @@ private struct PersistedMemoryRecord: Codable {
         scope = try c.decode(String.self, forKey: .scope)
         kind = try c.decode(String.self, forKey: .kind)
         assistantId = try c.decode(String.self, forKey: .assistantId)
+        originDeviceId = try c.decodeIfPresent(String.self, forKey: .originDeviceId)
+        originDeviceName = try c.decodeIfPresent(String.self, forKey: .originDeviceName)
         guard memoryScopeByName(scope) != nil else {
             throw DecodingError.dataCorruptedError(forKey: .scope, in: c, debugDescription: "Unknown memory scope")
         }
@@ -2355,6 +2427,8 @@ private struct PersistedMemoryRecord: Codable {
             topicTitle: record.topicTitle,
             memberIds: record.memberIds.map { Int(truncating: $0) },
             lastReinforcedAt: record.lastReinforcedAt?.int64Value,
+            originDeviceId: record.originDeviceId,
+            originDeviceName: record.originDeviceName,
             uid: meta?.uid.isEmpty == false ? meta?.uid : nil,
             syncedRev: meta?.syncedRev,
             uploadAttempted: meta?.uploadAttempted == true ? true : nil,
@@ -2439,7 +2513,9 @@ private struct PersistedMemoryRecord: Codable {
             lastUsedAt: lastUsedAt.map { KotlinLong(value: $0) },
             topicTitle: topicTitle,
             memberIds: exactMemberIds,
-            lastReinforcedAt: lastReinforcedAt.map { KotlinLong(value: $0) }
+            lastReinforcedAt: lastReinforcedAt.map { KotlinLong(value: $0) },
+            originDeviceId: originDeviceId,
+            originDeviceName: originDeviceName
         )
     }
 }

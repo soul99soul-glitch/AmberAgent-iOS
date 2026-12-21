@@ -618,6 +618,7 @@ final class MacGatewayStore {
     @ObservationIgnored var scopedDialogueHistories: [ObjectIdentifier: WeakScopedDialogueHistoryBox] = [:]
     var scopedDelegatedConversationIds: Set<String> = []
     var crossDeviceEventStreamReconnectRevision: Int = 0
+    @ObservationIgnored let chatSync = IOSChatSync()
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let biometricAuthenticator: any MacGatewayBiometricAuthenticating
     @ObservationIgnored let biometricApprovalGate: MacGatewayBiometricApprovalGate
@@ -1131,6 +1132,9 @@ final class MacGatewayStore {
                 guard coordinator.canCommit(epoch: epoch, identity: identity) else { return }
                 sendableDefaults.set(savedData, forKey: targetConnectionKey)
             }
+            if endpointRole == .cloud {
+                resetCloudSyncPairing(saved)
+            }
             connection = saved
             let pairedClient = MacGatewayClient(
                 addrs: saved.addrs, port: saved.port, fingerprint: saved.fingerprint, token: response.token, transport: pairingTransport
@@ -1255,6 +1259,7 @@ final class MacGatewayStore {
                     forcePull: forceSoulPull,
                     soulStore: boundSoulStore ?? .shared
                 )
+                chatSync.schedule(self)
                 await syncCloudMemoryIfNeeded(
                     trigger: .statusHint,
                     observedRev: latest.memoryRev
@@ -1743,7 +1748,19 @@ final class MacGatewayStore {
         return true
     }
 
+    private func resetCloudSyncPairing(_ pairing: MacGatewayConnection) {
+        chatSync.stop()
+        IOSCloudMemorySyncCoordinator.forStore(self).resetPairing(gatewayId: pairing.gatewayId, defaults: defaults)
+        IOSMemoryPersistence.shared.localSyncDeviceId = nil
+        let suffix = "\(pairing.gatewayId).\(pairing.deviceId)"
+        for key in ["cloudChatSyncEnabled", "cloudFullMemorySyncEnabled", "cloudFullMemoryReconciled",
+                    "cloudFullMemoryCursor", "chat.pending", "chat.cursor", "chat.backfilled"] {
+            defaults.removeObject(forKey: "\(key).\(suffix)")
+        }
+    }
+
     private func forget() {
+        if endpointRole == .cloud, let connection { resetCloudSyncPairing(connection) }
         stopCloudTaskPolling()
         let (epoch, _) = persistenceCoordinator.advance(connection: nil)
         dialogueFiles?.clear()

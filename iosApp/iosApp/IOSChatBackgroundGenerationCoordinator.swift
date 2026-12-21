@@ -723,6 +723,7 @@ final class IOSChatBackgroundGenerationCoordinator {
                 await self.resumeDetachedResponse(job: job, requestId: requestId)
                 self.activeDetachedResponseTasks.removeValue(forKey: requestId)
                 self.activeDetachedResponseJobs.removeValue(forKey: requestId)
+                MacGatewayStore.shared.chatSync.resumeIfIdle(job.conversationId, gateway: .shared)
                 self.activeDetachedResponseCompletions.removeValue(forKey: requestId)
             }
         }
@@ -1665,6 +1666,7 @@ final class IOSChatBackgroundGenerationCoordinator {
             IOSPhoneControlController.shared.revoke(runID: finishedRunId)
         }
         for job in terminatedJobs {
+            MacGatewayStore.shared.chatSync.resumeIfIdle(job.conversationId, gateway: .shared)
             publishTerminalEvent(for: job)
             guard let resumePendingTasks = onRunFinishedWithPendingTasks else {
                 continue

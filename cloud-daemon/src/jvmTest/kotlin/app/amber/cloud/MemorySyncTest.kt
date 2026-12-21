@@ -149,9 +149,16 @@ class MemorySyncTest {
             assertEquals("applied", first.results.single().status)
             assertEquals(1L, first.memoryRev)
 
+            assertEquals(first.results.single().current, store.getSyncChanges(0).items.single())
             clock.set(20_000L)
             store.upsertMemory("喜欢 无糖拿铁", kind = MemoryKind.USER)
-            assertEquals(first.results.single().current, store.getSyncChanges(0).items.single())
+            // Missing device labels on old records must not make them cloud-owned.
+            val split = store.getSyncChanges(0).items
+            assertEquals(2, split.size)
+            assertEquals(first.results.single().current, split.single { it.originDeviceId == "dev-iphone" })
+            val cloud = split.single { it.originDeviceId == "cloud" }
+            assertEquals("云端", cloud.originDeviceName)
+            assertEquals(2L, cloud.rev)
             val dup = store.applySyncBatch(
                 ops = listOf(
                     MemoryBatchOpDto(
@@ -178,17 +185,33 @@ class MemorySyncTest {
             assertEquals("uid-iphone-1", dupRes.canonicalUid)
             assertEquals(true, dupRes.current?.pinned)
             assertEquals(0.95, dupRes.current?.confidence ?: 0.0, 0.001)
-            assertEquals(2L, dup.memoryRev)
-            assertEquals(1, store.listMemories().size)
+            assertEquals(3L, dup.memoryRev)
+            assertEquals(2, store.listMemories().size)
+            assertEquals(cloud, store.getSyncChanges(0).items.single { it.uid == cloud.uid })
             val canonical = requireNotNull(dupRes.current)
             val archive = MemoryBatchOpDto("archive", canonical.uid, canonical.rev, "upsert", canonical.copy(archived = true))
-            store.applySyncBatch(listOf(archive), "dev-mac")
+            val archivedDevice = requireNotNull(store.applySyncBatch(listOf(archive), "dev-mac").results.single().current)
+            assertTrue(archivedDevice.archived)
+            assertEquals(canonical.uid, archivedDevice.uid)
+            assertEquals(1, store.listMemories().size)
+            val archiveCloud = MemoryBatchOpDto("archive-cloud", cloud.uid, cloud.rev, "upsert", cloud.copy(archived = true))
+            store.applySyncBatch(listOf(archiveCloud), "cloud")
             assertTrue(store.listMemories().isEmpty())
             store.upsertMemory("喜欢 无糖拿铁", kind = MemoryKind.USER)
-            val reactivated = store.getSyncChanges(0).items.single()
-            assertEquals(canonical.uid, reactivated.uid)
+            val after = store.getSyncChanges(0).items
+            assertEquals(2, after.size)
+            assertEquals(archivedDevice, after.single { it.uid == canonical.uid })
+            val reactivated = after.single { !it.archived }
+            assertEquals(cloud.uid, reactivated.uid)
             assertFalse(reactivated.archived)
-            assertEquals(1, store.listMemories(includeArchived = true).size)
+            assertEquals(2, store.listMemories(includeArchived = true).size)
+            // Reactivating the device's canonical UID also leaves the cloud copy untouched.
+            val restore = MemoryBatchOpDto("restore", canonical.uid, archivedDevice.rev, "upsert", canonical)
+            val restored = requireNotNull(store.applySyncBatch(listOf(restore), "dev-mac").results.single().current)
+            assertEquals(canonical.uid, restored.uid)
+            assertFalse(restored.archived)
+            assertEquals(reactivated, store.getSyncChanges(0).items.single { it.uid == cloud.uid })
+            assertEquals(2, store.listMemories().size)
         } finally {
             dir.deleteRecursively()
         }

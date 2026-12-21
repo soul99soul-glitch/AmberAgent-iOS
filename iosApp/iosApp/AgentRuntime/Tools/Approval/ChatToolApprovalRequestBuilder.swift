@@ -89,9 +89,10 @@ enum ChatToolApprovalRequestBuilder {
     @MainActor
     static func memory(
         for toolCall: UIMessagePart.Tool,
-        reason: String
+        reason: String,
+        conversationId: String? = nil
     ) -> MemoryToolApprovalRequest? {
-        guard let preview = IOSMemoryToolExecutor.approvalPreview(input: toolCall.input) else {
+        guard let preview = IOSMemoryToolExecutor.approvalPreview(input: toolCall.input, conversationId: conversationId) else {
             return nil
         }
         return MemoryToolApprovalRequest(

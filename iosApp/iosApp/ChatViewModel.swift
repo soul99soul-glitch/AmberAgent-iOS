@@ -684,9 +684,22 @@ final class ChatViewModel {
         return false
     }
 
+    func isBusyForChatSync(_ id: KotlinUuid) -> Bool {
+        if isGenerationActive(conversationId: id) || (currentConversationId == id && hasPendingUserGate) { return true }
+        guard let run = runRegistry.run(for: id) else { return false }
+        let state = run.state
+        return run.hasPendingToolApproval || state.isLoading || state.pendingAssistantRegeneration != nil
+            || state.messagePersistencePendingCount > 0 || state.pendingDeleteMessageCount > 0
+            || state.pendingMemoryApproval != nil || state.pendingSearchApproval != nil
+            || state.pendingWebMountApproval != nil || state.pendingWorkspaceApproval != nil
+            || state.pendingIshHandoffApproval != nil || state.pendingMcpApproval != nil
+            || state.pendingCouncilApproval != nil || state.pendingAskUser != nil || state.pendingRecipeApproval != nil
+    }
+
     func notifyConversationMayBeIdleForReturnResult(_ conversationId: KotlinUuid?) {
         guard let conversationId else { return }
         guard !isConversationBusyForReturnResult(conversationIdHex: conversationId.toHexDashString()) else { return }
+        if let cloud = conversationStore?.chatSyncGateway { cloud.chatSync.resumeIfIdle(conversationId, gateway: cloud) }
         onConversationMayBeIdleForReturnResult?(conversationId)
     }
 

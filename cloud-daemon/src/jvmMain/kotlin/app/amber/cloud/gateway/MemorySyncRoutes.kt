@@ -9,6 +9,8 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /** C-MEM-V1 owner-authenticated memory sync endpoints (`GET /v2/memory/changes`, `POST /v2/memory/batch`). */
 internal fun Application.configureMemorySyncRoutes(state: CloudGatewayState, memoryStore: CloudMemoryStore) {
@@ -42,7 +44,13 @@ internal fun Application.configureMemorySyncRoutes(state: CloudGatewayState, mem
             if (req.ops.size > CloudMemoryStore.MAX_BATCH_OPS) {
                 return@post call.respondGatewayError(400, "batch_too_many_ops")
             }
-            val response = memoryStore.applySyncBatch(ops = req.ops, originDeviceId = device.id)
+            val response = memoryStore.applySyncBatch(ops = req.ops, originDeviceId = device.id, originDeviceName = device.name)
+            if (response.revisionChanged) {
+                state.publishSync("memory.sync", device, buildJsonObject {
+                    put("memoryRev", response.memoryRev)
+                    put("originDeviceId", device.id)
+                })
+            }
             state.recordAudit(
                 "memory-sync-batch",
                 mapOf(

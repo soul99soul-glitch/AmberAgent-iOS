@@ -115,6 +115,7 @@ final class IOSConversationStore {
 
     private static let appMigrationRelay = IOSConversationMigrationRelay()
 
+    @ObservationIgnored weak var chatSyncGateway: MacGatewayStore?
     let artifactStore: IOSConversationArtifactStore
     let recapStore: IOSConversationRecapStore
     let intelligentUIStateStore: IOSIntelligentUIStateStore
@@ -1045,6 +1046,55 @@ final class IOSConversationStore {
         return true
     }
 
+    /// A dated sync insert is a structural edit. Reserve the same exclusive writer as a variant
+    /// switch; never run it through regeneration or append a stale snapshot over a live run.
+    func mergeSyncedMessages(_ incoming: [UIMessage], into id: KotlinUuid, model: ChatViewModel,
+                             check: () throws -> Void) async throws -> Bool {
+        let epoch = importEpoch
+        let baseline = writeBaseline(for: id)
+        guard let oldest = incoming.map(\.createdAt).min(by: { $0.compareTo(other: $1) < 0 }),
+              var conversation = await conversationForMessageMutation(id: id, operation: "同步对话") else { return false }
+        let original = conversation.currentMessages
+        var start = windowStartSeq(for: id)
+        var older = hasOlder(for: id)
+        // Extend the writable window only as far as the first backfilled message.
+        while older, let first = conversation.messageNodes.first,
+              first.currentMessage.createdAt.compareTo(other: oldest) > 0 {
+            try check()
+            let page = try await storage.loadOlderNodes(id: id, beforeSeq: start, limit: 100)
+            guard !page.nodes.isEmpty, page.firstSeq < start else { return false }
+            conversation = conversationWithNodes(conversation, nodes: page.nodes + conversation.messageNodes, preserveUpdateTime: true)
+            start = page.firstSeq
+            older = page.hasOlder
+        }
+        try check()
+        guard !model.isBusyForChatSync(id), acceptsImportEpoch(epoch),
+              writeBaseline(for: id).sequence == baseline.sequence,
+              messageSnapshotWriteCounts[sequenceKey(for: id), default: 0] == 0,
+              !isMessageMutationInProgress(for: id) else { return false }
+        let owner = model.runRegistry.run(for: id)?.state
+        if currentConversation?.id == id {
+            guard currentMessages.map(\.id) == original.map(\.id),
+                  owner == nil || owner?.messages.map(\.id) == original.map(\.id) else { return false }
+        }
+        guard beginBranchMutation(for: id) else { return false }
+        defer { finishBranchMutation(for: id) }
+        let revision = owner?.messagesMutationRevision
+        let merged = IOSChatSync.merged(conversation.currentMessages, with: incoming)
+        let updated = conversation.updateCurrentMessages(messages: merged).withUpdatedAt(updateAt: nowInstant())
+        guard let persisted = await persist(updated, ifUnchangedSince: baseline, expectedImportEpoch: epoch,
+                                            ownsBranchMutation: true, windowStartOverride: start),
+              acceptsImportEpoch(epoch), !isDeletedConversation(id) else { return false }
+        if currentConversation?.id == id { setCurrent(persisted) }
+        if let state = model.runRegistry.run(for: id)?.state, !model.isBusyForChatSync(id),
+           state !== owner || state.messagesMutationRevision == revision {
+            state.messages = persisted.currentMessages
+            if model.currentConversationId == id { model.bumpMessageRevision(reason: .branchChange) }
+        }
+        await upsertSummaryOrRefresh(for: persisted)
+        return true
+    }
+
     /// 把当前内存里的 [messages] 回填进 currentConversation（节点合并），落盘，刷新 index。
     /// 流式结束后调用一次（不在每个 chunk 调，避免写盘抖动）。
     func saveCurrent(messages: [UIMessage]) async {
@@ -1166,6 +1216,13 @@ final class IOSConversationStore {
         recordPersistedImageGenerationProjection(for: persisted, precomputedSummary: windowSummary)
         await upsertSummaryOrRefresh(for: persisted, precomputedSummary: windowSummary)
         guard acceptsImportEpoch(operationImportEpoch) else { return nil }
+        if let cloud = chatSyncGateway, cloud.cloudChatSyncEnabled {
+            // Several queued user sends can share a single durable snapshot.
+            let previous = Set(conversation.currentMessages.map(\.id))
+            for user in persisted.currentMessages where user.role == .user && !previous.contains(user.id) {
+                cloud.chatSync.enqueue(user, in: id, gateway: cloud)
+            }
+        }
         return persisted.currentMessages
     }
 
@@ -2031,6 +2088,7 @@ final class IOSConversationStore {
         expectedImportEpoch: UInt64,
         allowDuringImport: Bool = false,
         ownsBranchMutation: Bool = false,
+        windowStartOverride: Int64? = nil,
         isFullReplace: Bool = false
     ) async -> Conversation? {
         guard beginConversationWrite(
@@ -2075,7 +2133,7 @@ final class IOSConversationStore {
                 totalNodeCountByConversation[key] = Int32(saved.messageNodes.count)
                 persisted = saved
             } else {
-                let startSeq = windowStartSeqByConversation[key] ?? Int64.min
+                let startSeq = windowStartOverride ?? windowStartSeqByConversation[key] ?? Int64.min
                 let savedWindow = try await storage.saveWindow(
                     conversation: conversation,
                     windowStartSeq: startSeq

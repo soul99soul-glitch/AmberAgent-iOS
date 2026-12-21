@@ -218,7 +218,7 @@ final class IOSMemoryConsolidationCoordinator {
             ChatMemoryContextBuilder.recordsForPrompt(records: records, runtime: runtime), now: now
         )
         // Time-bound records would expire the whole profile with them.
-        .filter { ChatMemoryContextBuilder.isAlwaysEligible($0) && !$0.pinned && $0.scope != .core && $0.expiresAt == nil }
+        .filter { ($0.originDeviceId ?? "").isEmpty && ChatMemoryContextBuilder.isAlwaysEligible($0) && !$0.pinned && $0.scope != .core && $0.expiresAt == nil }
     }
 
     /// Candidate same-meaning pairs: live atomic records of one scope whose text
@@ -231,7 +231,7 @@ final class IOSMemoryConsolidationCoordinator {
         // most recent 400 bound the pairwise scan on the main actor.
         let live = Array(
             ChatMemoryContextBuilder.hardEligible(records, now: now)
-                .filter { $0.kind != .topic && !$0.pinned && $0.scope != .core }
+                .filter { !$0.isBotMemory && ($0.originDeviceId ?? "").isEmpty && $0.kind != .topic && !$0.pinned && $0.scope != .core }
                 .sorted { $0.updatedAt > $1.updatedAt }
                 .prefix(400)
         )
@@ -448,7 +448,7 @@ final class IOSMemoryConsolidationCoordinator {
         let snapshot = IosMemoryFactory.shared.snapshotRecords()
         let nowMs = Int64(now().timeIntervalSince1970 * 1_000)
         let members = snapshot.filter { record in
-            !record.archived && record.kind != .topic && record.scope != .core &&
+            !record.isBotMemory && (record.originDeviceId ?? "").isEmpty && !record.archived && record.kind != .topic && record.scope != .core &&
                 (record.expiresAt?.int64Value ?? Int64.max) > nowMs
         }
         let existingTopics = snapshot.filter { $0.kind == .topic && !$0.archived }
@@ -537,7 +537,7 @@ final class IOSMemoryConsolidationCoordinator {
         //    into the winner.
         var groups: [String: [MemoryRecord]] = [:]
         for record in current where !record.archived && record.kind != .topic {
-            let key = "\(record.scope.wireName)\u{1F}\(record.content.trimmingCharacters(in: .whitespacesAndNewlines))"
+            let key = "\(record.syncAgentId)\u{1F}\(record.originDeviceId ?? "")\u{1F}\(record.scope.wireName)\u{1F}\(record.content.trimmingCharacters(in: .whitespacesAndNewlines))"
             groups[key, default: []].append(record)
         }
         for (_, group) in groups where group.count > 1 {
@@ -583,7 +583,8 @@ final class IOSMemoryConsolidationCoordinator {
                 lastUsedAt: lastUsedAt.map { KotlinLong(value: $0) },
                 topicTitle: winner.topicTitle,
                 memberIds: winner.memberIds,
-                lastReinforcedAt: lastReinforcedAt.map { KotlinLong(value: $0) }
+                lastReinforcedAt: lastReinforcedAt.map { KotlinLong(value: $0) },
+                originDeviceId: winner.originDeviceId, originDeviceName: winner.originDeviceName
             )
             if IosMemoryFactory.shared.updateRecord(record: merged) != nil {
                 // Topic member references to a loser are remapped to the winner
@@ -638,7 +639,7 @@ final class IOSMemoryConsolidationCoordinator {
                 content: record.content,
                 scope: .longTerm,
                 kind: record.kind,
-                assistantId: IosMemoryFactory.shared.LONG_TERM_MEMORY_ID,
+                assistantId: record.isBotMemory ? record.assistantId : IosMemoryFactory.shared.LONG_TERM_MEMORY_ID,
                 sourceConversationId: record.sourceConversationId,
                 sourceMessageIds: record.sourceMessageIds,
                 supersedesIds: record.supersedesIds,

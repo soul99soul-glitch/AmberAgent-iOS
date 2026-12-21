@@ -80,6 +80,9 @@ final class ChatBotCollaborationRunner {
             msg.role == MessageRole.assistant
                 && !baselineMessageIds.contains(ChatMessageProjector.messageId(for: msg))
         }
+        if let conversationId, let id = KotlinUuid.companion.parseOrNull(uuidString: conversationId) {
+            MacGatewayStore.shared.chatSync.enqueueCompleted(messages, excluding: baselineMessageIds, in: id, gateway: .shared)
+        }
         let replyText = newAssistant.flatMap { message -> String? in
             guard !ChatViewModel.isLocalGenerationError(message) else { return nil }
             let text = message.plainDisplayText().trimmingCharacters(in: .whitespacesAndNewlines)

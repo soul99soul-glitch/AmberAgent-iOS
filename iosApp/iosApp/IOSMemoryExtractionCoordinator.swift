@@ -386,9 +386,10 @@ final class IOSMemoryExtractionCoordinator {
                 // Snapshot related records before the model call; save() uses the
                 // captured updatedAt as the CAS token so a concurrent edit turns
                 // an update into a plain add instead of clobbering the change.
-                let related = Self.relatedRecords(sources: sources, runtime: snapshot.agentRuntime, now: now())
+                let agent = SpecialistBotStore.shared.memoryAgentId(for: conversationKey)
+                let related = Self.relatedRecords(agent: agent, sources: sources, runtime: snapshot.agentRuntime, now: now())
                 let assistantContext = Self.assistantContext(conversation, ids: Array(sources.keys))
-                let taskEvidence = !snapshot.agentRuntime.enableLongTermMemory
+                let taskEvidence = agent != "global" || !snapshot.agentRuntime.enableLongTermMemory
                     ? [] : IOSAgentExperienceStore.evidence(messages: conversation.currentMessages, sourceIds: Set(sources.keys))
                 let request = try makeRequest(
                     settings: snapshot, sources: sources,
@@ -409,6 +410,7 @@ final class IOSMemoryExtractionCoordinator {
                 guard let current = try await conversations.loadConversationForOrchestration(conversationId),
                       current.memoryMode == .enabled,
                       AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationKey),
+                      SpecialistBotStore.shared.memoryAgentId(for: conversationKey) == agent,
                       Self.sourceTexts(current, ids: sourceIds) == sources else {
                     report("来源会话已变化，本次未写入；稍后重新提炼。")
                     return
@@ -487,7 +489,7 @@ final class IOSMemoryExtractionCoordinator {
     }
 
     private static func userText(_ message: UIMessage) -> String {
-        guard isUserTurn(message), !ChatRuntimeContextBuilder.isScheduledWakeConversation([message]) else { return "" }
+        guard isUserTurn(message), !IOSChatSync.isRemote(message), !ChatRuntimeContextBuilder.isScheduledWakeConversation([message]) else { return "" }
         let text = message.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }
             .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         // File previews share the text parts. Check before truncation, including
@@ -591,10 +593,10 @@ final class IOSMemoryExtractionCoordinator {
 
     /// Top-24 existing records shown to the extraction model as update targets.
     /// Topics are aggregation rows and can never be update targets.
-    private static func relatedRecords(sources: [String: String], runtime: AgentRuntimeSetting, now: Date) -> [MemoryRecord] {
+    private static func relatedRecords(agent: String, sources: [String: String], runtime: AgentRuntimeSetting, now: Date) -> [MemoryRecord] {
         let nowMs = Int64(now.timeIntervalSince1970 * 1_000)
         let eligible = IosMemoryFactory.shared.snapshotRecords().filter { record in
-            guard !record.archived, record.kind != .topic else { return false }
+            guard record.syncAgentId == agent, (record.originDeviceId ?? "").isEmpty, !record.archived, record.kind != .topic else { return false }
             if let expiresAt = record.expiresAt?.int64Value, expiresAt <= nowMs { return false }
             if record.scope == .shortTerm { return runtime.enableShortTermMemory }
             if record.scope == .longTerm { return runtime.enableLongTermMemory }
@@ -668,7 +670,8 @@ final class IOSMemoryExtractionCoordinator {
         // A verbatim restatement of a live record reinforces it instead of
         // being dropped as a duplicate.
         var liveByContent: [String: MemoryRecord] = [:]
-        for record in previous where !record.archived && record.kind != .topic &&
+        let agent = SpecialistBotStore.shared.memoryAgentId(for: conversationId)
+        for record in previous where record.syncAgentId == agent && (record.originDeviceId ?? "").isEmpty && !record.archived && record.kind != .topic &&
             (record.expiresAt?.int64Value ?? Int64.max) > nowMs {
             let key = record.content.trimmingCharacters(in: .whitespacesAndNewlines)
             if liveByContent[key] == nil { liveByContent[key] = record }
@@ -804,7 +807,8 @@ final class IOSMemoryExtractionCoordinator {
                 guard writtenContents.insert(item.content).inserted else { continue }
                 added.append(IosMemoryFactory.shared.addDetailedMemory(
                     scope: scope, kind: kind, content: item.content,
-                    assistantId: scope == .shortTerm ? IosMemoryFactory.shared.SHORT_TERM_MEMORY_ID : IosMemoryFactory.shared.LONG_TERM_MEMORY_ID,
+                    assistantId: agent != "global" ? agent : (scope == .shortTerm
+                        ? IosMemoryFactory.shared.SHORT_TERM_MEMORY_ID : IosMemoryFactory.shared.LONG_TERM_MEMORY_ID),
                     sourceConversationId: conversationId, sourceMessageIds: [item.sourceMessageId],
                     supersedesIds: [], expiresAt: item.expiresAt.map { KotlinLong(value: $0) },
                     confidence: 1, pinned: false, archived: false

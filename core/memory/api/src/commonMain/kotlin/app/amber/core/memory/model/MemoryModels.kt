@@ -102,7 +102,32 @@ data class MemoryRecord(
      * short_term → long_term promotion.
      */
     val lastReinforcedAt: Long? = null,
-)
+    val originDeviceId: String? = null,
+    val originDeviceName: String? = null,
+) {
+    // Preserve the initializer exported to existing Swift clients (no Kotlin default arguments).
+    constructor(
+        id: Int, content: String, scope: MemoryScope, kind: MemoryKind, assistantId: String,
+        sourceConversationId: String?, sourceMessageIds: List<String>, supersedesIds: List<Int>,
+        expiresAt: Long?, confidence: Float, pinned: Boolean, archived: Boolean, createdAt: Long,
+        updatedAt: Long, lastUsedAt: Long?, topicTitle: String?, memberIds: List<Int>, lastReinforcedAt: Long?,
+    ) : this(id, content, scope, kind, assistantId, sourceConversationId, sourceMessageIds, supersedesIds,
+        expiresAt, confidence, pinned, archived, createdAt, updatedAt, lastUsedAt, topicTitle, memberIds,
+        lastReinforcedAt, null, null)
+
+    fun remoteName(currentDeviceId: String?): String? {
+        if (originDeviceId.isNullOrBlank() || originDeviceId == currentDeviceId) return null
+        return originDeviceName.orEmpty().filterNot { it.isISOControl() || it in "[]<>" }
+            .trim().take(48).ifBlank { "设备" }
+    }
+
+    fun promptContent(currentDeviceId: String?): String =
+        remoteName(currentDeviceId)?.let { "[来自 $it 分身] $content" } ?: content
+
+    companion object {
+        const val originGuidance = "带 `[来自 <终端> 分身]` 的记忆来自另一台终端的分身，你可以直接记得并参考，但涉及设备本地文件/应用/设置状态或与当前设备事实有出入时，以本机最新事实为准。"
+    }
+}
 
 @Serializable
 data class MemoryCandidate(
