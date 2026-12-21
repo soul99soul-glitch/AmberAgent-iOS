@@ -59,6 +59,10 @@ import XCTest
         let (control, tasks, _, paths, conversation) = try await make()
         let key = await sessionKey(paths)
         let run = try await waitingRun(tasks, conversation: conversation, tool: "terminal_exec")
+        let cli = await control.handle(.init(action: .resolveApproval, deviceName: "amber CLI",
+            rawBody: #"{"decision":"approve"}"#, approvalId: "call-1"))
+        XCTAssertEqual(cli.status, 403)
+        XCTAssertEqual(cli.requiresLocalApproval, true)
         let refused = await control.handle(.init(action: .decide, sessionKey: key, toolCallId: "call-1", allow: true))
         XCTAssertEqual(refused.status, 403)
         XCTAssertEqual(tasks.records.first { $0.id == run }?.status, .waiting)
@@ -143,6 +147,38 @@ import XCTest
         control.stop()
         XCTAssertTrue(FileManager.default.fileExists(atPath: paths.amberSocket.path), "stop never removes a socket another server owns")
         intruder.stop()
+    }
+
+    func testLocalRuntimeStatusAndScopedEventsLeavePhoneTimelineIntact() async throws {
+        let (control, _, _, paths, _) = try await make()
+        let settings = DesktopSettings(defaults: UserDefaults(suiteName: "amber.status.\(UUID())")!,
+                                       credentials: DesktopMemoryCredentials())
+        var provider = try XCTUnwrap(settings.selectedProvider)
+        provider.modelID = "diagnostic-model"
+        try settings.saveProvider(provider, apiKey: "fixture-only")
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+                                         provider: DesktopKMPProvider(), initialConversations: [])
+        control.workspace = workspace
+        let request = try GatewayJSON.encoder().encode(AmberControl.Request(action: .runtimeStatus))
+        let data = await control.handle(request)
+        let response = try GatewayJSON.decoder().decode(AmberControl.Response.self, from: XCTUnwrap(data))
+        XCTAssertEqual(response.runtimeStatus?.model, "diagnostic-model")
+        XCTAssertEqual(response.runtimeStatus?.mcpServers, workspace.mcp.store.servers.count)
+        XCTAssertFalse(String(decoding: try XCTUnwrap(data), as: UTF8.self).contains("fixture-only"))
+
+        let coordinator = DesktopMacDialogueCoordinator(fileURL: paths.stateDir.appendingPathComponent("events.json"))
+        control.dialogue = coordinator
+        _ = try coordinator.submit(deviceId: "phone", requestId: "one", text: "手机", kind: "message")
+        let receipt = try coordinator.submit(deviceId: "amber-cli", requestId: "two", text: "本机", kind: "message").receipt
+        let id = try XCTUnwrap(receipt.workItemIds.first)
+        let local = await control.handle(.init(action: .dialogueEvents, deviceId: "amber-cli", dialogueVersion: "1", workItemId: id))
+        let phone = await control.handle(.init(action: .dialogueEvents, deviceId: "phone", dialogueVersion: "1"))
+        func messages(_ reply: AmberControl.Response) throws -> [String] {
+            let page = try JSONDecoder().decode(DesktopDialoguePage.self, from: Data(XCTUnwrap(reply.rawJSON).utf8))
+            return page.items.filter { $0.kind == "user_message" }.map(\.text)
+        }
+        XCTAssertEqual(try messages(local), ["本机"])
+        XCTAssertEqual(try messages(phone), ["手机", "本机"])
     }
 
     func testSocketRoundTripAndGarbage() async throws {
@@ -250,5 +286,30 @@ import XCTest
             XCTAssertEqual(refused.targetSummary, "\(tool): rm -rf /tmp/demo")
             XCTAssertEqual(tasks.records.first { $0.id == run }?.status, .waiting)
         }
+    }
+}
+
+@MainActor final class DesktopBackgroundModeTests: XCTestCase {
+    func testLaunchOverridesAndPreferenceAreIndependentOfClosePreference() async throws {
+        let name = "amber.background.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        func mode(_ args: [String] = [], _ environment: [String: String] = [:]) -> DesktopBackgroundMode {
+            DesktopBackgroundMode(defaults: defaults, arguments: args, environment: environment) { false }
+        }
+        XCTAssertFalse(mode().startsInBackground)
+        mode().setKeepsRunning(false)
+        XCTAssertTrue(mode(["--headless"]).startsInBackground)
+        XCTAssertTrue(mode(["--background"]).startsInBackground)
+        XCTAssertTrue(mode([], ["AMBER_HEADLESS": "1"]).startsInBackground)
+        XCTAssertFalse(mode().silentLaunch)
+        mode().setSilentLaunch(true)
+        XCTAssertTrue(mode().startsInBackground)
+        XCTAssertFalse(mode(["--show-window"]).startsInBackground)
+        let background = mode()
+        background.setKeepsRunning(false)
+        XCTAssertFalse(background.keepRunningOnClose)
+        XCTAssertTrue(background.keepsRunning)
+        XCTAssertFalse(mode(["--show-window"]).keepsRunning)
     }
 }

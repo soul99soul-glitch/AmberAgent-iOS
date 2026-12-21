@@ -10,7 +10,7 @@ public enum AmberControl {
         case decide, listSchedules, createSchedule, setScheduleEnabled, runSchedule, board, getSoul, putSoul
         case dialogueMessage, dialogueFollowup, dialogueStop, dialogueReceipt, dialogueEvents
         case dialogueMessageWithAttachments, dialogueFollowupWithAttachments
-        case pendingApprovals, resolveApproval
+        case pendingApprovals, resolveApproval, runtimeStatus
     }
 
     public struct SoulSnapshot: Codable, Sendable, Equatable, Identifiable {
@@ -275,10 +275,35 @@ public enum AmberControl {
         }
     }
 
+    /// Local diagnostics only. Never include credentials, endpoint URLs or prompt content.
+    public struct RuntimeStatus: Codable, Sendable, Equatable {
+        public let provider: String?
+        public let model: String?
+        public let magpie: String
+        public let cloudSSE: String
+        public let activePlugins: Int
+        public let mcpServers: Int
+        public let enabledSchedules: Int
+        public let menuBarOnly: Bool
+
+        public init(provider: String?, model: String?, magpie: String, cloudSSE: String,
+                    activePlugins: Int, mcpServers: Int, enabledSchedules: Int, menuBarOnly: Bool) {
+            self.provider = provider
+            self.model = model
+            self.magpie = magpie
+            self.cloudSSE = cloudSSE
+            self.activePlugins = activePlugins
+            self.mcpServers = mcpServers
+            self.enabledSchedules = enabledSchedules
+            self.menuBarOnly = menuBarOnly
+        }
+    }
+
     public struct Response: Codable, Sendable, Equatable {
         /// HTTP status the daemon returns to the phone.
         public var status: Int
         public var error: String?
+        public var runtimeStatus: RuntimeStatus?
         public var schedules: [ScheduleSummary]?
         public var schedule: ScheduleSummary?
         public var board: [BoardItem]?

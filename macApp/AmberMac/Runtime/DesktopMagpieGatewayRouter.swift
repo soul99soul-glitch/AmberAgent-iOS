@@ -142,6 +142,12 @@ private final class MagpieProbeDelegate: NSObject, URLSessionTaskDelegate {
         }
     }
 
+    func cachedStatus(for id: UUID) -> String {
+        guard let state = states[id] else { return "unknown" }
+        if let node = state.selected, state.expires > now() { return "connected (\(node.label))" }
+        return state.nodes.allSatisfy { (state.cooldown[$0.base] ?? 0) > now() } ? "unreachable" : "unknown"
+    }
+
     func invalidate() {
         epoch += 1
         states.removeAll()

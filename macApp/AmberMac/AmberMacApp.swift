@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct AmberMacApp: App {
     @NSApplicationDelegateAdaptor(AmberMacAppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @State private var workspace: DesktopWorkspace
     @State private var backgroundMode: DesktopBackgroundMode
     @State private var searchRequest = 0
@@ -22,11 +23,15 @@ struct AmberMacApp: App {
         workspace = DesktopWorkspace()
         #endif
         _workspace = State(initialValue: workspace)
-        _backgroundMode = State(initialValue: DesktopBackgroundMode { [weak workspace] in
+        let mode = DesktopBackgroundMode { [weak workspace] in
             if workspace?.cloudSelf?.hasActiveDeviceConnectors == true { return true }
             guard let scheduler = workspace?.scheduler else { return false }
             return scheduler.enabledCount > 0 || !scheduler.running.isEmpty
-        })
+        }
+        _backgroundMode = State(initialValue: mode)
+        appDelegate.backgroundMode = mode
+        appDelegate.workspace = workspace
+        workspace.gatewayControl?.backgroundMode = mode
     }
 
     var body: some Scene {
@@ -43,7 +48,14 @@ struct AmberMacApp: App {
                 .frame(minWidth: 860, minHeight: 600)
                 .tint(DesktopTheme.accent)
                 .preferredColorScheme(DesktopTheme.colorScheme(for: workspace.settings.appearance))
-                .onAppear { appDelegate.backgroundMode = backgroundMode }
+        }
+        .defaultLaunchBehavior(backgroundMode.startsInBackground ? .suppressed : .automatic)
+        .restorationBehavior(backgroundMode.startsInBackground ? .disabled : .automatic)
+        .onChange(of: backgroundMode.startsInBackground, initial: true) { _, _ in
+            appDelegate.bind(workspace: workspace) { [openWindow, backgroundMode] in
+                backgroundMode.showDockIcon()
+                openWindow(id: "main")
+            }
         }
         .defaultSize(width: 1180, height: 800)
         .windowResizability(.contentMinSize)

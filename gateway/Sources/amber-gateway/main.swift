@@ -5,6 +5,8 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 let rest = Array(arguments.dropFirst())
 
 switch arguments.first {
+case "ask", "chat", "approvals", "schedules", "board", "doctor", "start", "open", "stop":
+    exit(AmberCommand().run(arguments[0], rest))
 case "hook":
     HookCommand.run(rest)
 case "daemon":
@@ -34,7 +36,21 @@ default:
     let asked = arguments.isEmpty || ["help", "-h", "--help"].contains(arguments[0])
     if !asked { print("未知命令：\(arguments[0])\n") }
     print("""
-    用法: amber-gateway <命令>
+    用法: amber <命令> 或 amber-gateway <命令>
+
+    日常交互
+      ask [prompt] [--work-item ID] [--conversation ID] [--timeout 秒]
+          [--json] [--no-stream] [--auto-start]   省略 prompt 时读 stdin
+      chat [--conversation ID] [--auto-start]    /new /stop /approvals /exit
+      approvals [list|approve ID|deny ID|answer ID 文本] [--json]
+      schedules [list|run ID|enable ID|disable ID] [--json]
+      board [--json]              任务看板
+      doctor [--json]             本机 Runtime 与网关诊断
+      start [--headless]          启动 Amber，等待本机连接就绪
+      open                        打开主窗口
+      stop                        保存并退出 Amber
+
+    网关运维
 
       install [--dry-run] [--no-launchd] [--home DIR]
                                   安装 hooks 与 LaunchAgent

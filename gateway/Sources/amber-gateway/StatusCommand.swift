@@ -5,6 +5,7 @@ import GatewayCore
 /// Reads the daemon's persisted state directly, so it also works over SSH and while the daemon is down.
 enum StatusCommand {
     struct Report: Encodable {
+        var amber: AmberDiagnostics
         var daemonRunning: Bool
         var stateDir: String
         var health: HealthSnapshot?
@@ -16,6 +17,7 @@ enum StatusCommand {
         let paths = GatewayPaths.resolve()
         let registry = RegistryStore(url: paths.registry).load()
         let report = Report(
+            amber: AmberDiagnostics(paths: paths),
             daemonRunning: daemonRunning(paths),
             stateDir: paths.stateDir.path,
             health: registry.health,
@@ -31,6 +33,7 @@ enum StatusCommand {
         }
 
         print("daemon: \(report.daemonRunning ? "运行中" : "未运行（amber-gateway install 会注册开机自启并立即启动）")    状态目录: \(report.stateDir)")
+        report.amber.display()
         if let h = report.health {
             var parts: [String] = []
             if let bytes = h.diskFreeBytes { parts.append(String(format: "磁盘剩余 %.0f GB", Double(bytes) / 1_000_000_000)) }

@@ -12,9 +12,26 @@ import ServiceManagement
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let hasScheduledWork: @MainActor () -> Bool
 
+    private static let silentKey = "desktop.silent-launch"
+    private(set) var silentLaunch: Bool
+    let startsInBackground: Bool
+
+    func setSilentLaunch(_ value: Bool) {
+        silentLaunch = value
+        defaults.set(value, forKey: Self.silentKey)
+    }
+
     private static let keepRunningKey = "desktop.keep-running-in-menu-bar"
 
-    init(defaults: UserDefaults = .standard, hasScheduledWork: @escaping @MainActor () -> Bool) {
+    init(defaults: UserDefaults = .standard,
+         arguments: [String] = ProcessInfo.processInfo.arguments,
+         environment: [String: String] = ProcessInfo.processInfo.environment,
+         hasScheduledWork: @escaping @MainActor () -> Bool) {
+        let preference = defaults.bool(forKey: Self.silentKey)
+        silentLaunch = preference
+        startsInBackground = !arguments.contains("--show-window") &&
+            (preference || arguments.contains("--headless") || arguments.contains("--background") || environment["AMBER_HEADLESS"] == "1")
+        isMenuBarOnly = startsInBackground
         self.defaults = defaults
         self.hasScheduledWork = hasScheduledWork
         keepRunningPreference = defaults.object(forKey: Self.keepRunningKey) as? Bool
@@ -25,8 +42,8 @@ import ServiceManagement
     /// app never quits on its own just because the last task finished or switched itself off.
     private(set) var isMenuBarOnly = false
 
-    /// Default (no explicit choice): on while a task is enabled or running, or once already in the menu bar.
-    var keepsRunning: Bool { keepRunningPreference ?? (isMenuBarOnly || hasScheduledWork()) }
+    var keepRunningOnClose: Bool { keepRunningPreference ?? hasScheduledWork() }
+    var keepsRunning: Bool { isMenuBarOnly || keepRunningOnClose }
 
     func setKeepsRunning(_ value: Bool) {
         keepRunningPreference = value

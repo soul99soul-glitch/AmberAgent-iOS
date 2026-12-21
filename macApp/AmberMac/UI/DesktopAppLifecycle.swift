@@ -33,6 +33,7 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        if backgroundMode?.startsInBackground == true { backgroundMode?.enterMenuBarOnly() }
         UNUserNotificationCenter.current().delegate = self
         DesktopSystemNotificationDelivery.registerCategories()
     }
@@ -43,7 +44,9 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { backgroundMode?.showDockIcon(); openMainWindow?() }
+        if !flag || backgroundMode?.isMenuBarOnly == true {
+            openMainWindow?()
+        }
         return true
     }
 
@@ -199,6 +202,8 @@ struct DesktopWindowLifecycleView: View {
         )
             .modifier(DesktopWindowVisibilityScope())
             .task {
+                // Preview has no background scene binding.
+                guard delegate.openMainWindow == nil else { return }
                 delegate.bind(workspace: workspace) {
                     delegate.backgroundMode?.showDockIcon()
                     openWindow(id: windowID)

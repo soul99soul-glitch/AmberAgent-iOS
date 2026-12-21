@@ -14,6 +14,8 @@ import Foundation
     private var wantsToListen = false
     private var resolvedApprovalIds: [String] = []
 
+    weak var backgroundMode: DesktopBackgroundMode?
+    weak var workspace: DesktopWorkspace?
     /// The task board as the phone sees it; set by the live app (it knows the scheduled runs in flight).
     var board: (@MainActor () -> [AmberControl.BoardItem])?
     var soulStore: DesktopAgentSoulStore?
@@ -87,6 +89,22 @@ import Foundation
 
     func handle(_ request: AmberControl.Request) async -> AmberControl.Response {
         switch request.action {
+        case .runtimeStatus:
+            guard let workspace else { return .failure(503, "Runtime 尚未就绪") }
+            await scheduler?.waitUntilLoaded()
+            let provider = workspace.settings.selectedProvider
+            let model = provider?.selectedModel?.modelID
+            let magpie = provider.flatMap { $0.usesMagpie ? DesktopMagpieGatewayRouter.shared.cachedStatus(for: $0.id) : nil }
+            var response = AmberControl.Response(status: 200)
+            response.runtimeStatus = .init(
+                provider: provider?.name, model: model?.isEmpty == false ? model : nil,
+                magpie: magpie ?? "inactive", cloudSSE: String(describing: workspace.cloudSelf?.sseState ?? .stopped),
+                activePlugins: workspace.plugins.plugins.filter {
+                    $0.enabled && ($0.isBuiltIn || !$0.manifest.isV3 || workspace.plugins.runtimeHosts[$0.id]?.isLoaded == true)
+                }.count,
+                mcpServers: workspace.mcp.store.servers.count,
+                enabledSchedules: scheduler?.enabledCount ?? 0, menuBarOnly: backgroundMode?.isMenuBarOnly ?? false)
+            return response
         case .decide: return await decide(request)
         case .board:
             guard let board, let scheduler else { return .failure(503, "任务看板不可用") }
@@ -143,7 +161,7 @@ import Foundation
             }
             if let error = scheduler.runNow(id) { return .failure(409, error) }
             return AmberControl.Response(status: 200, schedule: scheduler.tasks.first { $0.id == id }.map { Self.summary($0, scheduler) })
-        case .decide, .board, .getSoul, .putSoul,
+        case .runtimeStatus, .decide, .board, .getSoul, .putSoul,
              .dialogueMessage, .dialogueFollowup, .dialogueStop, .dialogueReceipt, .dialogueEvents,
              .dialogueMessageWithAttachments, .dialogueFollowupWithAttachments,
              .pendingApprovals, .resolveApproval:

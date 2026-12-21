@@ -6,6 +6,7 @@ let package = Package(
     // macOS 15: SecPKCS12Import(kSecImportToMemoryOnly) keeps the TLS identity out of the keychain.
     platforms: [.macOS(.v15)],
     products: [
+        .executable(name: "amber", targets: ["amber-gateway"]),
         .executable(name: "amber-gateway", targets: ["amber-gateway"]),
         // Linked by the Amber Mac app (macApp/project.yml), which embeds and manages the daemon.
         .library(name: "GatewayKit", targets: ["GatewayCore", "HookIngest", "SessionWatch", "GatewayTransport", "GatewayPush"]),

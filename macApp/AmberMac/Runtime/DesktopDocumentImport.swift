@@ -135,6 +135,8 @@ enum DesktopDocumentImport {
         case "weba": return (.audio, "audio/webm")
         default: break
         }
+        // A text attachment such as TypeScript (.ts) can share a suffix with a media container.
+        if remoteType?.conforms(to: .text) == true { return nil }
         let inferred = UTType(filenameExtension: ext) ?? remoteType
         if let inferred {
             if inferred.conforms(to: .movie) || inferred.conforms(to: .video) {

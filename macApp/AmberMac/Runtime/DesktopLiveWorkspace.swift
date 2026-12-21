@@ -104,6 +104,7 @@ import Foundation
         )
         attachMacDialogue(dialogueCoordinator)
         let control = DesktopGatewayControl(tasks: tasks, reporter: reporter, scheduler: scheduler)
+        control.workspace = self
         control.board = { [weak self] in self?.boardItems() ?? [] }
         control.soulStore = agentSoul
         control.dialogue = dialogueCoordinator
@@ -122,6 +123,7 @@ import Foundation
             knowledgeStore: knowledge,
             autoStartDeviceToolLoop: !isTestHost
         )
+        cloudSelf?.boundPersonalTodoStore = personalTodos
         cloudSelf?.notifications = notifications
         cloudSelf?.localDialogueCoordinator = dialogueCoordinator
         if let cloudStore = cloudSelf {

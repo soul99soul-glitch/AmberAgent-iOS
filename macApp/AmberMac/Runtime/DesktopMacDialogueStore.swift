@@ -191,6 +191,7 @@ struct DesktopDialogueEvent: Codable, Equatable, Sendable {
 
 struct DesktopDialoguePage: Codable, Equatable, Sendable {
     var items: [DesktopDialogueEvent]
+    var preview: String?
     var nextCursor: Int64
     var soulRevision: Int64
     var schemaVersion: Int
@@ -326,6 +327,7 @@ final class DesktopMacDialogueCoordinator {
     var soulRevisionProvider: @MainActor () -> Int64
 
     /// Local execution hooks (wired by `DesktopWorkspace.attachMacDialogue`).
+    var assistantPreview: (@MainActor (String) -> String?)?
     var onStartWorkItem: (@MainActor (DesktopDialogueWorkItem) -> Void)?
     var onFollowupAccepted: (@MainActor (String) -> Void)?
     var onStopWorkItem: (@MainActor (String) -> Void)?
@@ -457,7 +459,13 @@ final class DesktopMacDialogueCoordinator {
             case .dialogueEvents:
                 let after = request.after ?? 0
                 let limit = request.limit ?? DesktopDialogueContract.maxLimit
-                let eventsPage = try page(after: after, limit: limit, legacyClient: legacyClient, supportsAttachments: supportsAttachments)
+                // Only the local CLI requests a scoped page. Phone timelines remain global and durable.
+                let scope = request.gatewayId == nil && request.deviceId == "amber-cli" ? request.workItemId : nil
+                var eventsPage = try page(after: after, limit: limit, legacyClient: legacyClient,
+                                          supportsAttachments: supportsAttachments, workItemId: scope)
+                if let scope, request.dialogueFeatures == "cli-preview", let text = assistantPreview?(scope) {
+                    eventsPage.preview = Self.redact(text)
+                }
                 return try encodeRawResponse(status: 200, payload: eventsPage)
 
             default:
@@ -750,13 +758,17 @@ final class DesktopMacDialogueCoordinator {
         return makeReceipt(for: input, replayed: true)
     }
 
-    func page(after: Int64, limit: Int, legacyClient: Bool = false, supportsAttachments: Bool = true) throws -> DesktopDialoguePage {
+    func page(after: Int64, limit: Int, legacyClient: Bool = false, supportsAttachments: Bool = true,
+              workItemId: String? = nil) throws -> DesktopDialoguePage {
         guard after >= 0, (1...DesktopDialogueContract.maxLimit).contains(limit) else {
             throw DesktopDialogueError.invalidCursor
         }
         var items: [DesktopDialogueEvent] = []
         items.reserveCapacity(min(limit, state.events.count))
+        // The initial user_message predates its new workItemId on the wire.
+        let sourceID = workItemId.flatMap { state.workItems[$0]?.sourceInputId }
         for var event in state.events where event.seq > after {
+            if let workItemId, event.workItemId != workItemId && event.id != sourceID { continue }
             if legacyClient {
                 guard DesktopDialogueContract.legacyVisibleKinds.contains(event.kind) else { continue }
                 if event.kind == "stop_requested" {

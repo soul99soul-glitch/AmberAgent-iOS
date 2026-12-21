@@ -8,6 +8,12 @@ extension DesktopWorkspace {
     /// Connects a `DesktopMacDialogueCoordinator` to this workspace's local agent runtime.
     func attachMacDialogue(_ coordinator: DesktopMacDialogueCoordinator) {
         macDialogue = coordinator
+        coordinator.assistantPreview = { [weak self] workItemId in
+            guard let self, let active = dialogueGenerations[workItemId],
+                  let last = conversations.first(where: { $0.id == active.conversationID })?.messages.last,
+                  last.role == .assistant, !last.text.isEmpty else { return nil }
+            return last.text
+        }
         coordinator.onStartWorkItem = { [weak self, weak coordinator] item in
             guard let self, let coordinator else { return }
             self.startMacDialogueWorkItem(item, coordinator: coordinator)

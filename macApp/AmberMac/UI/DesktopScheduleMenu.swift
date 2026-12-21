@@ -31,6 +31,8 @@ struct DesktopScheduleMenu: View {
             workspace.showsTaskBoard = true
             openMain()
         }
+        Toggle("启动时静默后台运行", isOn: Binding(get: { backgroundMode.silentLaunch },
+            set: { backgroundMode.setSilentLaunch($0) }))
         Toggle("暂停所有定时任务", isOn: Binding(get: { scheduler.isPaused }, set: { scheduler.isPaused = $0 }))
         Divider()
         Button("退出 Amber") { NSApp.terminate(nil) }

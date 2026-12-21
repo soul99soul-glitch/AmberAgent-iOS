@@ -926,8 +926,10 @@ struct DesktopSettingsView: View {
             }
             if let backgroundMode {
                 Section("后台运行") {
-                    Toggle("关闭窗口后继续在菜单栏运行", isOn: Binding(get: { backgroundMode.keepsRunning },
+                    Toggle("关闭窗口后继续在菜单栏运行", isOn: Binding(get: { backgroundMode.keepRunningOnClose },
                         set: { backgroundMode.setKeepsRunning($0) }))
+                    Toggle("启动时静默后台运行（不弹出主窗口）", isOn: Binding(get: { backgroundMode.silentLaunch },
+                        set: { backgroundMode.setSilentLaunch($0) }))
                     Toggle("登录时启动", isOn: Binding(get: { backgroundMode.launchAtLogin },
                         set: { backgroundMode.setLaunchAtLogin($0) }))
                     if let message = backgroundMode.loginItemMessage {
