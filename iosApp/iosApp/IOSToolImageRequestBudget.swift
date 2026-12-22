@@ -386,6 +386,10 @@ enum IOSMediaAttachmentRequestBudget {
                         return UIMessagePart.Text(text: video.historicalPlaceholderText(earlier: true), metadata: nil)
                     }
                 } else if let audio = part as? UIMessagePart.Audio {
+                    if message.role == .assistant, let clip = VoiceClip(audio) {
+                        partsChanged = true
+                        return clip.historyPart
+                    }
                     if audio.isMissingBlobPlaceholder() || isMissingLocalFile(audio.url) {
                         partsChanged = true
                         return UIMessagePart.Text(text: audio.historicalPlaceholderText(earlier: false), metadata: nil)

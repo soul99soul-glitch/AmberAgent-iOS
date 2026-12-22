@@ -1315,8 +1315,16 @@ struct CloudDialogueMessageRow: View {
                         onTapQuote?(replyTo) ?? false
                     }
                 }
-                CloudReplyCompletionText(event: event, text: text, feedback: feedback)
-                    .contextMenu { cloudMessageContextMenu }
+                Group {
+                    if let voice = event.voiceMessage {
+                        CloudVoiceRow(eventID: event.id, voice: voice, text: text) { body in
+                            CloudReplyCompletionText(event: event, text: body, feedback: feedback)
+                        }
+                    } else {
+                        CloudReplyCompletionText(event: event, text: text, feedback: feedback)
+                    }
+                }
+                .contextMenu { cloudMessageContextMenu }
                 if !reactions.isEmpty {
                     CloudMessageReactionPillsView(
                         targetCanonicalKey: targetCanonicalKey.isEmpty ? event.id : targetCanonicalKey,

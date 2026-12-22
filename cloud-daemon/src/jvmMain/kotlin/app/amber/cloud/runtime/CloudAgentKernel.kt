@@ -32,6 +32,7 @@ import app.amber.cloud.orchestration.ConnectorImStatusSink
 import app.amber.cloud.orchestration.DefaultCloudOrchestrationKernel
 import app.amber.cloud.orchestration.DialogueEvent
 import app.amber.cloud.orchestration.DialogueEventKinds
+import app.amber.cloud.orchestration.DialogueVoiceMessage
 import app.amber.cloud.orchestration.ModelRouterBrain
 import app.amber.cloud.orchestration.ModelWorkerTurnRunner
 import app.amber.cloud.orchestration.OrchestrationConfig
@@ -60,6 +61,9 @@ import app.amber.cloud.proactive.L1Outcome
 import app.amber.cloud.proactive.OpenLoopScorer
 import app.amber.cloud.proactive.OpenLoopTurnAnchor
 import app.amber.cloud.proactive.ProactiveEngine
+import app.amber.cloud.proactive.ProactiveVoices
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import app.amber.cloud.proactive.ProactiveFeedbackAction
 import app.amber.cloud.proactive.ProactiveFilePersistence
 import app.amber.cloud.proactive.ProactiveFollowupStore
@@ -654,6 +658,7 @@ class CloudAgentKernel(
                     mailConsentReceipt = decision.mailConsentReceipt,
                     historyDeviceId = decision.historyDeviceId,
                     replyTo = decision.replyTo,
+                    voiceMessage = decision.voiceMessage,
                 )
             },
             agentCoordinator = AgentRouterCoordinator(orchestrationKernel, agentRegistry, agentRouting) { text, conversationId, agentId ->
@@ -952,16 +957,18 @@ class CloudAgentKernel(
                 )
             }
         }
-        return proactiveEngine.pollAllSources(
-            targetChatId = "",
-            channel = null,
-            nowOverrideMs = nowMs,
-        ) { signal, result -> completeProactiveResult(signal, result, nowMs) }
+        return withContext(ProactiveVoices()) {
+            proactiveEngine.pollAllSources(targetChatId = "", channel = null, nowOverrideMs = nowMs) { signal, result ->
+                completeProactiveResult(signal, result, nowMs)
+            }
+        }
     }
 
     private suspend fun pollProactiveInsight(nowMs: Long, evaluationClock: () -> Long): List<ProactiveRunResult> =
-        proactiveEngine.pollSource(proactiveInsightCheckinSource, "", null, nowMs, evaluationClock) { signal, result ->
-            completeProactiveResult(signal, result, evaluationClock())
+        withContext(ProactiveVoices()) {
+            proactiveEngine.pollSource(proactiveInsightCheckinSource, "", null, nowMs, evaluationClock) { signal, result ->
+                completeProactiveResult(signal, result, evaluationClock())
+            }
         }
 
     private suspend fun completeProactiveResult(signal: ProactiveTriggerSignal, result: ProactiveRunResult, nowMs: Long): ProactiveRunResult {
@@ -978,7 +985,7 @@ class CloudAgentKernel(
     suspend fun triggerProactiveSignal(
         signal: ProactiveTriggerSignal,
         nowOverrideMs: Long? = null,
-    ): ProactiveRunResult {
+    ): ProactiveRunResult = withContext(ProactiveVoices()) {
         val evalNowMs = nowOverrideMs ?: signal.timestampEpochMs
         val res = proactiveEngine.processSignal(
             signal = signal,
@@ -994,7 +1001,7 @@ class CloudAgentKernel(
             proactiveEngine.l1Filter.releaseFailedWebhook(signal)
         }
         proactiveRunHistoryStore.recordFromResult(delivered, fallbackSignal = signal, timestampEpochMs = evalNowMs)
-        return delivered
+        delivered
     }
 
     sealed interface ProactiveFeedbackResult {
@@ -1175,6 +1182,12 @@ class CloudAgentKernel(
             kind = DialogueEventKinds.PROACTIVE_MESSAGE,
             role = "assistant",
             text = card.markdownBody.take(4_000),
+            voiceMessage = when {
+                delta.approvalToolCallId != null -> null
+                delta.wakeupId?.let(proactiveWakeupStore::get)?.asVoice == true ->
+                    DialogueVoiceMessage.from(delta.deltaSummary, pureVoice = card.markdownBody == delta.deltaSummary)
+                else -> coroutineContext[ProactiveVoices]?.bySignal?.get(signalId)
+            },
             topicId = eventId,
             workItemId = null,
             conversationId = null,
@@ -1242,7 +1255,7 @@ class CloudAgentKernel(
         val deterministicMsgId = Uuid.parse(UUID.nameUUIDFromBytes(eventId.toByteArray()).toString())
         routerIngress.recordReply(
             PRIMARY_CONVERSATION_ID.toString(),
-            "【主动提醒 · ${card.title}】\n${card.markdownBody}",
+            "【主动提醒 · ${card.title}】\n${proactiveEvent.voiceMessage?.historyText(card.markdownBody) ?: card.markdownBody}",
             messageId = deterministicMsgId,
             createPrimaryIfMissing = true,
         )

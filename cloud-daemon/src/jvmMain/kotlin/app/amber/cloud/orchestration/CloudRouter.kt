@@ -144,6 +144,7 @@ data class RouterDecision(
     val historyDeviceId: String? = null,
     val reaction: String? = null,
     val replyTo: DialogueReplyRefInput? = null,
+    val voiceMessage: DialogueVoiceMessage? = null,
 )
 
 fun interface RouterBrain {

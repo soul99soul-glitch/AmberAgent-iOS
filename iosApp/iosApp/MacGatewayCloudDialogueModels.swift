@@ -305,6 +305,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
     var sourcePaths: [String]? = nil
     var proactive: MacGatewayCloudProactiveMeta? = nil
     var replyTo: MacGatewayCloudDialogueReplyTo? = nil
+    var voiceMessage: DialogueVoiceMessage? = nil
     var attachments: [MacGatewayDialogueAttachmentMeta]? = nil
     var target: MacGatewayMessageOriginRef? = nil
     var targetConversationId: String? = nil
@@ -323,7 +324,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         case workItemId, outcome, soulRevision, conversationId
         case causedByInputId, causedByRequestId, parentRunId
         case executorKind, executorId, epoch, observedSeq, ledgerId, originLedgerId, outcomeUnknown
-        case sourceRefs, sourcePaths, proactive, replyTo, attachments
+        case sourceRefs, sourcePaths, proactive, replyTo, attachments, voiceMessage
         case target, targetConversationId, targetOriginLedgerId, targetEventId, actor, emoji, createdAtMs, updatedAtMs
         case approvalId
     }
@@ -356,6 +357,11 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         sourcePaths = try container.decodeIfPresent([String].self, forKey: .sourcePaths)
         proactive = try container.decodeIfPresent(MacGatewayCloudProactiveMeta.self, forKey: .proactive)
         replyTo = try container.decodeIfPresent(MacGatewayCloudDialogueReplyTo.self, forKey: .replyTo)
+        if let voice = try? container.decode(DialogueVoiceMessage.self, forKey: .voiceMessage),
+           voice.supported, role == "assistant" {
+            voiceMessage = voice
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = voice.transcript }
+        }
         attachments = try container.decodeIfPresent([MacGatewayDialogueAttachmentMeta].self, forKey: .attachments)
         target = try container.decodeIfPresent(MacGatewayMessageOriginRef.self, forKey: .target)
         targetConversationId = try container.decodeIfPresent(String.self, forKey: .targetConversationId)

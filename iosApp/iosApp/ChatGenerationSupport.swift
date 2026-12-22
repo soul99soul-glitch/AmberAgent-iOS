@@ -544,6 +544,7 @@ enum ChatGenerationSupport {
             if let text = part as? UIMessagePart.Text {
                 return !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
+            if let audio = part as? UIMessagePart.Audio { return VoiceClip(audio) != nil }
             return part is UIMessagePart.Tool || part is UIMessagePart.Image
         }
     }

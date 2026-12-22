@@ -29,6 +29,7 @@ data class ProactiveWakeupRecord(
     val status: String = STATUS_PENDING,
     val createdAtEpochMs: Long,
     val firedAtEpochMs: Long? = null,
+    val asVoice: Boolean = false,
 ) {
     companion object {
         const val KIND_SNOOZE = "snooze"
@@ -204,6 +205,7 @@ class ProactiveWakeupStore(
         sourceConversationId: String? = null,
         nowEpochMs: Long = System.currentTimeMillis(),
         customId: String? = null,
+        asVoice: Boolean = false,
     ): ProactiveWakeupRecord {
         require(kind in VALID_KINDS) { "非法的唤醒类型: $kind" }
         validateTriggerWindow(triggerAtEpochMs = triggerAtEpochMs, nowEpochMs = nowEpochMs)
@@ -238,6 +240,7 @@ class ProactiveWakeupStore(
             kind = kind,
             title = safeTitle,
             detail = safeDetail,
+            asVoice = asVoice,
             checkPrompt = safeCheckPrompt,
             triggerAtEpochMs = triggerAtEpochMs,
             userRequested = userRequested,

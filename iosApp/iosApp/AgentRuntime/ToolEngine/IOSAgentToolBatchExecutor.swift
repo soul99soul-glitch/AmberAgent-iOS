@@ -570,6 +570,10 @@ struct IOSAgentToolBatchExecutor {
                     input = IOSSecretArgumentRedaction.redactedArgumentsJSON(input)
                 }
                 #if os(iOS)
+                if toolPart.toolName == VoiceMessageTool.name, let audio = newOutput.first as? UIMessagePart.Audio,
+                   VoiceClip(audio) != nil {
+                    return audio
+                }
                 if IOSProviderConfigToolCatalog.toolNames.contains(toolPart.toolName) {
                     input = IOSProviderConfigToolCatalog.redactedArgumentsJSON(input)
                 }

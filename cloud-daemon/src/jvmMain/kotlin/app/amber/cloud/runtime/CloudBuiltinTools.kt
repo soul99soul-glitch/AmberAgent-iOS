@@ -511,9 +511,9 @@ internal object CloudBuiltinTools {
             toolRegistry.register(
                 CloudToolDefinition(
                     name = "proactive_wakeup_create",
-                    description = "创建一条一次性定时提醒唤醒。边界：到点只提醒/说话（0 Token）用 wakeup；到点需要执行工具或产出文件请用 schedule。支持 trigger_at（带偏移 ISO-8601；无偏移按用户当前时区解释）或 delay_minutes（二选一），触发时间须在未来 1 分钟至 90 天内。",
+                    description = "创建一条一次性定时提醒唤醒。边界：到点只提醒/说话（0 Token）用 wakeup，想用语音叫主人时设 asVoice=true，detail 写 60 秒内的自然口语，不念链接、Markdown 或代码；到点需要执行工具或产出文件请用 schedule。支持 trigger_at（带偏移 ISO-8601；无偏移按用户当前时区解释）或 delay_minutes（二选一），触发时间须在未来 1 分钟至 90 天内。",
                     parameters = app.amber.cloud.tasks.schema(
-                        "{\"title\":{\"type\":\"string\",\"maxLength\":100},\"trigger_at\":{\"type\":\"string\"},\"delay_minutes\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\",\"maxLength\":1000},\"check_prompt\":{\"type\":\"string\",\"maxLength\":2000},\"user_requested\":{\"type\":\"boolean\"}}",
+                        "{\"title\":{\"type\":\"string\",\"maxLength\":100},\"trigger_at\":{\"type\":\"string\"},\"delay_minutes\":{\"type\":\"integer\"},\"asVoice\":{\"type\":\"boolean\"},\"detail\":{\"type\":\"string\",\"maxLength\":1000},\"check_prompt\":{\"type\":\"string\",\"maxLength\":2000},\"user_requested\":{\"type\":\"boolean\"}}",
                         "title",
                     ),
                     highRisk = false,
@@ -563,6 +563,7 @@ internal object CloudBuiltinTools {
                         }
                         val created = proactiveWakeupStore.create(
                             kind = ProactiveWakeupRecord.KIND_AGENT,
+                            asVoice = (args["asVoice"] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull == true,
                             title = rawTitle,
                             detail = detail,
                             checkPrompt = checkPrompt,

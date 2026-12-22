@@ -154,7 +154,7 @@ extension ChatViewModel {
         recordRuleHits: Bool = false
     ) -> [UIMessage] {
         let state = state ?? currentRun.state
-        let uploadableMessages = messages.filter { !Self.isLocalGenerationError($0) }
+        let uploadableMessages = messages.filter { !Self.isLocalGenerationError($0) }.map(VoiceClip.history)
         // P0-a Fix A: when the current run bridge is in lazy mode, prepend the
         // tool_search discovery guidance as a standalone system fragment (the
         // builder below runs with coalesceSystemMessages: false, so fragments
@@ -853,9 +853,13 @@ extension ChatViewModel {
             VoiceCallRuntimeRegistry.shared.isActive(forConversationId: activeConversationHex)
             || VoiceCallSession.appSession.toolEpoch(for: activeConversationHex) != nil
         )
-        let extraVoiceCallTools: [Tool] = inActiveVoiceCall
+        var extraVoiceCallTools: [Tool] = inActiveVoiceCall
             ? VoiceCallSession.activeCallToolDeclarations.filter { !excludedToolNames.contains($0.name) }
             : []
+        if modelAbilities.contains(.tool), !state.isOrchestratedChild, !inActiveVoiceCall,
+           !excludedToolNames.contains(VoiceMessageTool.name) {
+            extraVoiceCallTools.append(VoiceMessageTool.declaration)
+        }
         let exposureBridge = IosToolExposureBridge(
             tools: cachedCatalog.toolDeclarations + extraGenUiTools + extraVoiceCallTools,
             recipeSearchInfo: cachedCatalog.recipeSearchInfo

@@ -892,6 +892,14 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
             }
 
             #if os(iOS)
+            if !batchResult.guardStopped, !Task.isCancelled, !batchResult.outputs.isEmpty,
+               interjections.map({ $0.revision == revision }) != false,
+               batchResult.outputs.allSatisfy({ $0.tool.toolName == VoiceMessageTool.name && $0.parts.first is UIMessagePart.Audio }),
+               let last = working.last, last.parts.contains(where: { $0 is UIMessagePart.Audio }) {
+                onAssistantMessageSnapshot?(last)
+                return IOSAgentToolEngineResult(messages: working, stepsExecuted: steps + 1,
+                                                pendingApproval: nil, hitStepLimit: false)
+            }
             // Deterministic short-circuit for unambiguous single-step phone control actions
             // after the first tool batch confirms the requested effect.
             if steps == 0, !configuration.resumesWorker, !batchResult.guardStopped, !Task.isCancelled,

@@ -227,7 +227,10 @@ object DialogueEventKinds {
     val privateAudienceOnly: Boolean = false,
     val mailConsentReceipt: String? = null,
     val historyDeviceId: String? = null,
-)
+    val voiceMessage: DialogueVoiceMessage? = null,
+) {
+    fun historyText(): String = voiceMessage?.historyText(text) ?: text
+}
 
 internal fun DialogueEvent.isVisibleTo(deviceId: String): Boolean =
     !privateAudienceOnly || audienceOwnerId == deviceId
@@ -751,6 +754,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         mailConsentReceipt: String? = null,
         historyDeviceId: String? = null,
         replyTo: DialogueReplyRefInput? = null,
+        voiceMessage: DialogueVoiceMessage? = null,
     ) = transaction {
         val authorized = replyTo?.takeIf {
             replies.size == 1 && !privateAudienceOnly && it.eventId != input.id &&
@@ -763,6 +767,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                 DialogueEvent(
                     id = "reply:${input.id}:$n",
                     replyTo = authorized,
+                    voiceMessage = voiceMessage?.takeIf { replies.size == 1 },
                     kind = DialogueEventKinds.ASSISTANT_REPLY,
                     role = "assistant",
                     text = text,
@@ -1482,6 +1487,9 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             buildList {
                 while (stmt.step()) {
                     var decoded = json.decodeFromString<DialogueEvent>(stmt.getText(1)).copy(seq = stmt.getLong(0), mailConsentReceipt = null, historyDeviceId = null)
+                    if (legacyClient && decoded.voiceMessage?.pureVoice == false) {
+                        decoded = decoded.copy(text = decoded.historyText())
+                    }
                     if (legacyClient || !supportsReplyRef) decoded = decoded.copy(replyTo = null)
                     if (legacyClient || !supportsAttachments) decoded = decoded.copy(attachments = null)
                     add(decoded)

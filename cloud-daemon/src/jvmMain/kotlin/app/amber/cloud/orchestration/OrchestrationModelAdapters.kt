@@ -87,10 +87,10 @@ class ModelRouterBrain(
 ) : RouterBrain {
     private val chatReply = Tool(
         name = "chat_reply",
-        description = "平时直接用正文回答。仅需表情或引用时单独调用一次，reply 写完整答复。轻松聊天可用 reaction 给主人本句贴一个应景 Emoji（如冬至吃饺子用 🥟），严肃或故障时省略。回到较早话题、多问并行或引用原话更清晰时才用 replyTo 填历史短号，顺接上一句不用引。短号不写进正文。",
+        description = "平时直接用正文回答。需语音、表情或引用时单独调用一次。$VOICE_GUIDANCE 纯语音省略 reply，搭配时 reply 只写简短配文，非语音时 reply 写完整答复。轻松聊天可用 reaction 给主人本句贴一个应景 Emoji（如冬至吃饺子用 🥟），严肃或故障时省略。回到较早话题、多问并行或引用原话更清晰时才用 replyTo 填历史短号，顺接上一句不用引。短号不写进正文。",
         parameters = { InputSchema.Obj(
-            properties = Json.parseToJsonElement("""{"reply":{"type":"string"},"reaction":{"type":"string"},"replyTo":{"type":"integer"}}""").jsonObject,
-            required = listOf("reply"),
+            properties = Json.parseToJsonElement("""{"voiceMessage":{"type":"string"},"reply":{"type":"string"},"reaction":{"type":"string"},"replyTo":{"type":"integer"}}""").jsonObject,
+            required = emptyList(),
             additionalProperties = false,
         ) },
         execute = { error("chat_reply is a terminal router decision") },
@@ -251,10 +251,13 @@ class ModelRouterBrain(
                 val args = terminal.second
                 fun field(name: String) = (args[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
                 val target = (args["replyTo"] as? JsonPrimitive)?.intOrNull?.let { targets.getOrNull(it - 1) }
-                val body = field("reply")?.takeIf { it.isNotBlank() } ?: text
+                val caption = field("reply")?.trim()?.takeIf { it.isNotEmpty() }
+                val voice = DialogueVoiceMessage.from(field("voiceMessage"), pureVoice = caption == null)
+                val body = caption ?: voice?.transcript ?: text
                     ?: error("chat_reply requires a non-empty reply")
                 return RouterDecision(
                     reply = body,
+                    voiceMessage = voice,
                     reaction = field("reaction")?.trim()?.takeIf(::isSingleAgentEmoji),
                     replyTo = target?.let { DialogueReplyRefInput(it.conversationId, it.originLedgerId, it.eventId) },
                 )

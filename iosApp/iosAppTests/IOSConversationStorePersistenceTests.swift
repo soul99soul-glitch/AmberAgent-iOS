@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @preconcurrency import Shared
 @testable import iosApp
 
@@ -560,4 +561,91 @@ final class IOSConversationStorePersistenceTests: IOSConversationStoreTestCase {
         )
     }
 
+}
+
+@MainActor
+final class VoiceMessageTests: IOSAgentToolEngineTestCase {
+    func testVoiceBarLayout() throws {
+        let bars = VStack(alignment: .leading, spacing: 8) {
+            ForEach([1, 14, 60], id: \.self) { seconds in
+                VoiceMessageBar(clip: VoiceClip(url: URL.temporaryDirectory.appending(path: "\(seconds).mp3"),
+                                               seconds: seconds, transcript: "你好"))
+            }
+        }.padding(12).frame(width: 320, alignment: .leading).background(Color.white)
+        let renderer = ImageRenderer(content: bars)
+        renderer.scale = 2
+        let image = try XCTUnwrap(renderer.uiImage)
+        XCTAssertGreaterThanOrEqual(image.size.height, 3 * VoiceMessageBar.barHeight + 40)
+        let attachment = XCTAttachment(image: image)
+        attachment.name = "VoiceBars"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testInteraction() {
+        var state = VoiceBarInteraction()
+        XCTAssertFalse(state.expanded)
+        state.expanded.toggle()
+        XCTAssertTrue(state.expanded)
+        XCTAssertFalse(state.observe(0))
+        XCTAssertFalse(state.heard)
+        XCTAssertTrue(state.observe(0.2))
+        XCTAssertTrue(state.heard)
+        XCTAssertFalse(state.observe(0.4))
+        state.expanded.toggle()
+        XCTAssertFalse(state.expanded)
+    }
+
+    func testLimits() throws {
+        XCTAssertNoThrow(try VoiceMessageTool.check(String(repeating: "好", count: 192), speed: 0.8))
+        XCTAssertThrowsError(try VoiceMessageTool.check(String(repeating: "好", count: 193), speed: 0.8))
+        XCTAssertEqual(try VoiceMessageTool.duration(0.25), 1)
+        XCTAssertEqual(try VoiceMessageTool.duration(60), 60)
+        for seconds in [60.001, .nan, .infinity, 0] {
+            XCTAssertThrowsError(try VoiceMessageTool.duration(seconds))
+        }
+    }
+
+    func testVoiceOnlyToolPersistsAndProjectsTranscript() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clip = VoiceClip(url: root.appending(path: "test.mp3"), seconds: 14, transcript: "想你了")
+        let name = VoiceMessageTool.name
+        let provider = ScriptedProvider([toolCallMessage(toolCallId: "voice", toolName: name, input: #"{"text":"想你了"}"#)])
+        let engine = IOSAgentToolEngine(provider: provider,
+            executors: [name: RecordingExecutor(.filledParts([try clip.part()]))], configuration: .init(maxSteps: 4))
+        let result = await engine.run(providerSetting: makeProviderSetting(),
+                                      messages: [userMessage("在吗")], params: makeParams(tools: [name]))
+        XCTAssertEqual(provider.callCount, 1)
+        let messages = result.messages
+        XCTAssertFalse(ChatGenerationSupport.isEmptyAssistantResponse(messages))
+        let store = IOSConversationStore(baseDirectory: root)
+        await store.bootstrap()
+        await store.saveCurrent(messages: messages)
+        let restarted = IOSConversationStore(baseDirectory: root)
+        await restarted.bootstrap()
+        let last = try XCTUnwrap(restarted.currentMessages.last)
+        XCTAssertEqual(last.parts.count, 1)
+        let audio = try XCTUnwrap(last.parts.first as? UIMessagePart.Audio)
+        XCTAssertEqual(VoiceClip(audio), clip)
+        XCTAssertEqual(IOSMediaAttachmentRequestBudget.apply([last]).first?.toText(), "[语音消息 14s] 想你了")
+        XCTAssertEqual(VoiceClip.history(last).toText(), "[语音消息 14s] 想你了")
+    }
+
+    func testCloudVoiceFallbackAndCache() async throws {
+        let json = #"{"seq":3,"id":"ev1","role":"assistant","kind":"assistant_reply","voiceMessage":{"version":"voice-msg-v1","maxDurationSeconds":60,"estimatedDurationSeconds":3,"transcript":"早点睡","pureVoice":true}}"#
+        let event = try JSONDecoder().decode(MacGatewayCloudDialogueEvent.self, from: Data(json.utf8))
+        let voice = try XCTUnwrap(event.voiceMessage)
+        XCTAssertTrue(voice.pureOnly(event.text))
+        XCTAssertEqual(event.text, voice.transcript)
+        let key = UUID().uuidString
+        do {
+            _ = try await VoiceMessageTool.resolve(voice.transcript, store: nil, eventID: key)
+            XCTFail("Unexpected synthesis")
+        } catch VoiceMessageTool.Failure.unavailable {}
+        XCTAssertNotEqual(VoiceMessageTool.cacheName(key), VoiceMessageTool.cacheName("other"))
+        XCTAssertEqual(VoiceMessageBar.barHeight, 44)
+        XCTAssertLessThan(VoiceMessageBar.waveWidth(1), VoiceMessageBar.waveWidth(60))
+    }
 }

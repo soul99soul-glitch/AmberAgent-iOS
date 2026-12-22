@@ -222,7 +222,7 @@ class CloudProactivePhase1Test {
         val dir = Files.createTempDirectory("proactive-p1-rest").toFile()
         val l2Client = CloudModelClient { _, _ ->
             UIMessage.assistant(
-                """{"noteworthy":true,"urgency":5,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"价格变动提醒"}"""
+                """{"noteworthy":true,"urgency":5,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"价格变动提醒","voiceMessage":"快来看，降价了。"}"""
             )
         }
         val kernel = CloudAgentKernel(dir, l2Client, masterSecretOverride = "p1-rest-secret")
@@ -240,6 +240,10 @@ class CloudProactivePhase1Test {
                 timestampEpochMs = nowMs,
             )
             assertIs<ProactiveRunResult.PushedAtL3>(kernel.triggerProactiveSignal(sig, nowOverrideMs = nowMs))
+
+            val event = kernel.orchestrationStore.dialogue.findEvent("proactive:sig_rest_01")
+            assertEquals("快来看，降价了。", event?.voiceMessage?.transcript)
+            assertEquals(false, event?.voiceMessage?.pureVoice)
 
             testApplication {
                 application { configureCloudGateway(kernel.gatewayState, agentApi = AgentCentricApi(kernel)) }

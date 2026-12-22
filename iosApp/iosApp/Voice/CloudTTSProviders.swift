@@ -328,3 +328,162 @@ final class CloudTTSClient: CloudTTSSynthesizing, @unchecked Sendable {
         return text
     }
 }
+
+import AVFoundation
+import CryptoKit
+@preconcurrency import Shared
+
+struct DialogueVoiceMessage: Codable, Equatable, Sendable {
+    let version: String
+    let transcript: String
+    let estimatedDurationSeconds: Double?
+    let maxDurationSeconds: Int
+    let audioAttachmentId: String?
+    let pureVoice: Bool?
+
+    var supported: Bool {
+        version == "voice-msg-v1" && maxDurationSeconds == 60 &&
+        !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+struct VoiceClip: Equatable, Sendable {
+    let url: URL
+    let seconds: Int
+    let transcript: String
+
+    func part() throws -> UIMessagePart.Audio {
+        let metadata: [String: Any] = ["kind": "voice_message", "durationSeconds": seconds, "transcript": transcript]
+        let record: [String: Any] = ["type": "audio", "url": url.absoluteString, "fileName": url.lastPathComponent,
+                                     "mime": "audio/mpeg", "metadata": metadata]
+        let json = try JSONSerialization.data(withJSONObject: [record])
+        guard let audio = try IosToolOutputJsonBridge.shared.decode(json: String(decoding: json, as: UTF8.self)).first as? UIMessagePart.Audio
+        else { throw CloudTTSError.emptyAudio }
+        return audio
+    }
+
+    init(url: URL, seconds: Int, transcript: String) {
+        self.url = url
+        self.seconds = seconds
+        self.transcript = transcript
+    }
+
+    init?(_ audio: UIMessagePart.Audio) {
+        let bridge = IosToolOutputJsonBridge.shared
+        guard bridge.metadataString(part: audio, key: "kind") == "voice_message",
+              let text = bridge.metadataString(part: audio, key: "transcript"),
+              let duration = bridge.metadataString(part: audio, key: "durationSeconds").flatMap(Int.init),
+              (1...60).contains(duration), let url = URL(string: audio.url) else { return nil }
+        self.init(url: url, seconds: duration, transcript: text)
+    }
+
+    var historyPart: UIMessagePart.Text {
+        UIMessagePart.Text(text: "[语音消息 \(seconds)s] \(transcript)", metadata: nil)
+    }
+
+    static func history(_ message: UIMessage) -> UIMessage {
+        guard message.role == .assistant else { return message }
+        var changed = false
+        let parts = message.parts.map { part -> UIMessagePart in
+            guard let audio = part as? UIMessagePart.Audio, let clip = VoiceClip(audio) else { return part }
+            changed = true
+            return clip.historyPart
+        }
+        guard changed else { return message }
+        return UIMessage(id: message.id, role: message.role, parts: parts, annotations: message.annotations,
+                         createdAt: message.createdAt, finishedAt: message.finishedAt, modelId: message.modelId,
+                         usage: message.usage, translation: message.translation)
+    }
+}
+
+enum VoiceMessageTool {
+    static let name = "send_voice_message"
+    static var declaration: Tool {
+        let base = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+            toolId: name, version: "1",
+            description: "想亲口叫一声、哄一哄、提醒或传达情绪，说话更自然时，发一条不超过60秒的语音。口语化，自然停顿，不念 Markdown、列表或代码。查资料、长文用文字。需要补充可随本轮写短句，语音成功即可结束，不重复原文。",
+            inputsJson: #"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#, effectClass: "sideEffect")
+        return Tool(name: base.name, description: base.description_, parameters: base.parameters,
+                    systemPrompt: base.systemPrompt, needsApproval: false, allowsAutoApproval: true,
+                    mandatoryApproval: false, execute: base.execute)
+    }
+
+    enum Failure: Error { case tooLong, unavailable }
+    static func check(_ text: String, speed: Double) throws {
+        guard !text.isEmpty else { throw Failure.unavailable }
+        guard Double(text.count) <= 240 * speed else { throw Failure.tooLong }
+    }
+
+    static func duration(_ value: Double) throws -> Int {
+        guard value.isFinite, value > 0 else { throw Failure.unavailable }
+        guard value <= 60 else { throw Failure.tooLong }
+        return Int(ceil(value))
+    }
+
+    @MainActor static func execute(_ input: String, store: IOSSharedSettingsStore) async -> IOSAgentToolOutcome {
+        struct Request: Decodable { let text: String }
+        do {
+            let request = try JSONDecoder().decode(Request.self, from: Data(input.utf8))
+            let text = request.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clip = try await resolve(text, store: store)
+            try Task.checkCancellation()
+            return .filledParts([try clip.part()])
+        } catch Failure.tooLong {
+            return .filled(#"{"error":"语音超过60秒，请精简后再发。"}"#)
+        } catch {
+            return .filled(#"{"error":"朗读服务未配置或语音合成失败，请改用文字回复。"}"#)
+        }
+    }
+
+    @MainActor private static var pending: [String: Task<VoiceClip, Error>] = [:]
+
+    @MainActor static func resolve(_ text: String, store: IOSSharedSettingsStore?, eventID: String? = nil,
+                                   attachment: String? = nil) async throws -> VoiceClip {
+        let key = eventID ?? UUID().uuidString
+        if let task = pending[key] { return try await task.value }
+        let task = Task {
+            let root = eventID == nil ? URL.applicationSupportDirectory : URL.cachesDirectory
+            let url = root.appending(path: "Attachments/Voice").appending(path: cacheName(key))
+            if eventID != nil, let cached = try? await read(url, text: text) { return cached }
+            let bytes: Data
+            if let attachment {
+                guard let client = MacGatewayStore.shared.client else { throw Failure.unavailable }
+                let item = try await client.getRelayItem(id: attachment)
+                guard MacGatewayStore.shared.client === client, item.id == attachment, let raw = item.dataBase64, let data = Data(base64Encoded: raw),
+                      data.count <= MacGatewayClient.relayMaxDecodedBytes else { throw Failure.unavailable }
+                bytes = data
+            } else {
+                guard let store else { throw Failure.unavailable }
+                let profile = store.activeTtsProfile()
+                guard profile.provider != .system else { throw Failure.unavailable }
+                try check(text, speed: profile.clampedSpeed)
+                bytes = try await CloudTTSClient().synthesize(text: text, profile: profile,
+                    apiKey: store.resolvedTtsApiKey(for: profile), resolvedBaseUrl: store.resolvedTtsBaseUrl(for: profile)).data
+            }
+            return try await read(url, text: text, saving: bytes)
+        }
+        pending[key] = task
+        defer { pending[key] = nil }
+        return try await task.value
+    }
+
+    static func cacheName(_ key: String) -> String {
+        SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined() + ".mp3"
+    }
+
+    static func read(_ url: URL, text: String, saving bytes: Data? = nil) async throws -> VoiceClip {
+        if let bytes {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: url, options: .atomic)
+        }
+        do {
+            let asset = AVURLAsset(url: url)
+            guard try await !asset.loadTracks(withMediaType: .audio).isEmpty else { throw Failure.unavailable }
+            let seconds = try await duration(asset.load(.duration).seconds)
+            return VoiceClip(url: url, seconds: seconds, transcript: text)
+        } catch {
+            if bytes != nil { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
+    }
+}

@@ -488,7 +488,13 @@ struct CloudProactiveCardView: View {
                 }
             }
 
-            Text(verbatim: model.bodyText)
+            Group {
+                if let voice = event.voiceMessage {
+                    CloudVoiceRow(eventID: event.id, voice: voice, text: model.bodyText) { Text(verbatim: $0) }
+                } else {
+                    Text(verbatim: model.bodyText)
+                }
+            }
                 .font(.subheadline)
                 .foregroundStyle(AmberTheme.foreground2)
                 .lineSpacing(3)

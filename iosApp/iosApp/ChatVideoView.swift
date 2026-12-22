@@ -417,7 +417,10 @@ struct ChatAudioDescriptor: Equatable, Identifiable, Sendable {
     let fileSizeBytes: Int64?
     let durationSeconds: Double?
 
+    let voice: VoiceClip?
+
     init(part: UIMessagePart.Audio, id: String) {
+        voice = VoiceClip(part)
         self.id = id
         self.url = part.url
         let displayName = part.displayFileName()
@@ -526,7 +529,7 @@ final class ChatAudioPlayback {
         isPlaying = false
     }
 
-    func stop() {
+    func stop(keepSession: Bool = false) {
         isPlaying = false
         currentTime = 0
         if let obs = timeObserver, let player {
@@ -543,6 +546,10 @@ final class ChatAudioPlayback {
         loadedURL = nil
         if let owner = audioOwner {
             audioOwner = nil
+            if keepSession {
+                BackgroundAudioKeepAlive.shared.resume(for: owner)
+                return
+            }
             BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }, {
@@ -569,8 +576,16 @@ struct ChatAudioAttachmentCard: View {
     }
 
     var body: some View {
+        if let clip = audio.voice {
+            VoiceMessageBar(clip: clip).id(clip.url)
+        } else {
+            attachment
+        }
+    }
+
+    private var attachment: some View {
         let playableURL = audio.playbackURL
-        HStack(spacing: 12) {
+        return HStack(spacing: 12) {
             Button {
                 if let playableURL {
                     playback.toggle(url: playableURL, fallbackDuration: audio.durationSeconds)
@@ -633,5 +648,128 @@ struct ChatAudioAttachmentCard: View {
                 .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
         )
         .onDisappear { playback.stop() }
+    }
+}
+
+struct CloudVoiceRow<Content: View>: View {
+    let eventID: String
+    let voice: DialogueVoiceMessage
+    let text: String
+    let content: (String) -> Content
+    @State private var clip: VoiceClip?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !voice.pureOnly(text) { content(text) }
+            if let clip {
+                VoiceMessageBar(clip: clip)
+            } else if failed {
+                content(voice.transcript)
+            } else {
+                Text("录一段话给你…").foregroundStyle(AmberTheme.muted)
+            }
+        }
+        .task(id: eventID) {
+            clip = nil
+            failed = false
+            let result = try? await VoiceMessageTool.resolve(voice.transcript,
+                store: MacGatewayStore.shared.boundSharedSettings, eventID: eventID, attachment: voice.audioAttachmentId)
+            guard !Task.isCancelled else { return }
+            clip = result
+            failed = result == nil
+        }
+    }
+}
+
+extension DialogueVoiceMessage {
+    func pureOnly(_ text: String) -> Bool {
+        pureVoice == true || text.trimmingCharacters(in: .whitespacesAndNewlines) == transcript
+    }
+}
+
+struct VoiceBarInteraction {
+    var expanded = false
+    var heard = false
+
+    mutating func observe(_ time: Double) -> Bool {
+        guard time > 0, !heard else { return false }
+        heard = true
+        return true
+    }
+}
+
+struct VoiceMessageBar: View {
+    let clip: VoiceClip
+    @State private var player = ChatAudioPlayback()
+    @State private var interaction = VoiceBarInteraction()
+    @State private var notice: String?
+    @MainActor private static weak var active: ChatAudioPlayback?
+    static let barHeight: CGFloat = 44
+    static func waveWidth(_ seconds: Int) -> CGFloat { 58 + 86 * sqrt(CGFloat(seconds) / 60) }
+    private var heardKey: String { "voice.heard." + clip.url.lastPathComponent }
+    private var busy: Bool { VoiceCallSession.appSession.isActive || IOSTTSPlayer.shared.isSpeaking }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Button(action: toggle) {
+                    HStack(spacing: 8) {
+                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").frame(width: 18)
+                        Canvas { context, size in
+                            let progress = player.currentTime / max(player.totalDuration, 1)
+                            let step = size.width / 28
+                            for i in 0..<28 {
+                                let level = 0.2 + 0.8 * abs(sin(Double(i + clip.seconds) * 1.73) * cos(Double(i) * 0.37))
+                                let height = size.height * level
+                                let rect = CGRect(x: CGFloat(i) * step, y: (size.height - height) / 2,
+                                                  width: step * 0.65, height: height)
+                                context.fill(Path(roundedRect: rect, cornerRadius: 2),
+                                             with: .color(AmberTheme.accent.opacity(Double(i) / 28 < progress ? 1 : 0.4)))
+                            }
+                        }
+                        .frame(maxWidth: Self.waveWidth(clip.seconds)).frame(height: 24)
+                        Text("\(clip.seconds)″").font(.subheadline.monospacedDigit()).fixedSize()
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: Self.barHeight)
+                    .background(AmberTheme.surface2, in: Capsule())
+                    .overlay(alignment: .topTrailing) {
+                        if !interaction.heard { Circle().fill(.red).frame(width: 7, height: 7) }
+                    }
+                }
+                .accessibilityLabel("\(player.isPlaying ? "暂停" : "播放")语音，\(clip.seconds)秒")
+                Button("文") { interaction.expanded.toggle() }
+                    .frame(minWidth: 40, minHeight: Self.barHeight)
+                    .accessibilityLabel(interaction.expanded ? "收起文字" : "转文字")
+            }
+            .buttonStyle(.plain).foregroundStyle(AmberTheme.accent)
+            if interaction.expanded { Text(verbatim: clip.transcript).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+            if let notice { Text(verbatim: notice).font(.caption).foregroundStyle(AmberTheme.muted) }
+        }
+        .onAppear { interaction.heard = UserDefaults.standard.bool(forKey: heardKey) }
+        .onChange(of: player.currentTime) { previous, time in
+            if interaction.observe(time) {
+                UserDefaults.standard.set(true, forKey: heardKey)
+            }
+            if previous > 0, time == 0, !player.isPlaying { player.stop(keepSession: busy) }
+        }
+        .onChange(of: busy) { _, value in
+            if value { player.stop(keepSession: true) }
+        }
+        .onDisappear { player.stop(keepSession: busy) }
+    }
+
+    private func toggle() {
+        guard !busy else { notice = "请先结束通话或朗读"; return }
+        guard let url = IOSConversationBlobResolver.isBlobURL(clip.url.absoluteString)
+            ? IOSConversationBlobResolver.resolvedFileURL(from: clip.url.absoluteString) : clip.url,
+              url.isFileURL, FileManager.default.fileExists(atPath: url.path) else {
+            notice = "音频不可用，可点「文」查看原文"
+            return
+        }
+        notice = nil
+        if Self.active !== player { Self.active?.stop(keepSession: true) }
+        Self.active = player
+        player.toggle(url: url, fallbackDuration: Double(clip.seconds))
     }
 }

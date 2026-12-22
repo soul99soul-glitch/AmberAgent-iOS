@@ -49,6 +49,9 @@ extension ChatToolRuntime {
     ) -> [String: any IOSToolExecutor] {
         var executors: [String: any IOSToolExecutor] = [:]
         let availableToolNames = Set(params.tools.map(\.name))
+        if availableToolNames.contains(VoiceMessageTool.name) {
+            executors[VoiceMessageTool.name] = voiceMessageExecutor()
+        }
         if availableToolNames.contains(VoiceCallTool.name) {
             executors[VoiceCallTool.name] = voiceCallToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
         }
@@ -907,6 +910,10 @@ extension ChatToolRuntime {
         var executors: [String: any IOSToolExecutor] = [:]
         for tool in params.tools {
             let name = tool.name
+            if name == VoiceMessageTool.name {
+                executors[name] = voiceMessageExecutor()
+                continue
+            }
             if name == VoiceCallTool.name {
                 executors[name] = voiceCallToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
                 continue
@@ -998,6 +1005,12 @@ extension ChatToolRuntime {
             )
         }
         return observedExecutors(executors, runId: runId)
+    }
+
+    private func voiceMessageExecutor() -> any IOSToolExecutor {
+        IOSClosureToolExecutor { [sharedSettings] _, input, _ in
+            await VoiceMessageTool.execute(input, store: sharedSettings)
+        }
     }
 
     private func voiceCallToolExecutor(conversationId: KotlinUuid?, epoch: Int?) -> any IOSToolExecutor {

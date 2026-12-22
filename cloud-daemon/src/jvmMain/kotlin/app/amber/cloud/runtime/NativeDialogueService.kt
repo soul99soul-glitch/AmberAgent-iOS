@@ -351,6 +351,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         mailConsentReceipt: String? = null,
         historyDeviceId: String? = null,
         replyTo: DialogueReplyRefInput? = null,
+        voiceMessage: DialogueVoiceMessage? = null,
     ) {
         triggers.mapNotNull {it.sourceMessageId?.removePrefix("native:")}.forEach {id->
             events.pending("message").firstOrNull {it.id==id}?.let {
@@ -361,7 +362,11 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                         if (work.isNotEmpty()) commentaryText(raw)
                         else OutwardTextSanitizer.sanitize(raw, kernel.router.forbiddenToolNames).takeIf(String::isNotBlank)
                     }
-                    visible.forEachIndexed { n, text ->
+                    val voice = voiceMessage?.takeIf { visible.size == 1 && work.isEmpty() }?.let { message ->
+                        DialogueVoiceMessage.from(message.transcript, message.pureVoice, kernel.router.forbiddenToolNames)
+                    }
+                    visible.forEachIndexed { n, body ->
+                        val text = voice?.historyText(body) ?: body
                         if (persistScopedReply != null) {
                             persistScopedReply.invoke(it.conversationId, "reply:${it.id}:$n", text, privateReply)
                         } else if (!privateReply) {
@@ -375,6 +380,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                         mailConsentReceipt = mailConsentReceipt,
                         historyDeviceId = historyDeviceId,
                         replyTo = replyTo,
+                        voiceMessage = voice,
                     )
                     enqueued.remove(id)
                     val state = feedback[id]

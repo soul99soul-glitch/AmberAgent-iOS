@@ -91,6 +91,7 @@ data class PendingEvidencePayload(
     val claimConfigVersion: Long? = null,
     val mailModelDestination: String? = null,
     val resolvesLoop: Boolean = true,
+    val voiceMessage: DialogueVoiceMessage? = null,
 )
 
 @Serializable
@@ -1278,6 +1279,7 @@ class OpenLoopStore(
             kind = DialogueEventKinds.PROACTIVE_MESSAGE,
             role = "assistant",
             text = safeBody,
+            voiceMessage = payload.voiceMessage?.takeUnless { payload.isPrivate },
             topicId = eventId,
             workItemId = null,
             conversationId = loop.conversationId,

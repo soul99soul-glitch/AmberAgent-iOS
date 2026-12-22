@@ -370,7 +370,7 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
                     }
                 }
                 if (event.privateAudienceOnly && event.audienceOwnerId.isNullOrBlank()) continue
-                val text = if (meta == null) event.text else "【补充进展 · ${meta.title}】\n${event.text}"
+                val text = if (meta == null) event.historyText() else "【补充进展 · ${meta.title}】\n${event.historyText()}"
                 recordScopedProjection(convId, text, messageId, event.privateAudienceOnly)
             }
             seq = page.last().seq

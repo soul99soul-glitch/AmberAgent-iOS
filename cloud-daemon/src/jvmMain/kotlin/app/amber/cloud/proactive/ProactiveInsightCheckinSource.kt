@@ -10,6 +10,8 @@ import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.soul.CloudSoulStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
+import app.amber.cloud.orchestration.DialogueVoiceMessage
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -290,6 +292,7 @@ class ProactiveInsightCheckinSource(
         @SerialName("topic_tags") val topicTags: List<String> = emptyList(),
         val title: String = "",
         val body: String = "",
+        val asVoice: Boolean = false,
         @SerialName("evidence_id") val evidenceId: String? = null,
         @SerialName("action_by_ms") val actionByMs: Long? = null,
         val impact: String? = null,
@@ -451,7 +454,7 @@ class ProactiveInsightCheckinSource(
                如果「近期已发过的洞察留言」中已经说过同一批核心事项或相同隐形标签（例如已经提醒过同一批彩排或同一场体检），除非有明确实质变化（改期、取消、地点变动或新增冲突），否则必须返回 {"should_send":false}，绝不换个措辞重复追加。
             2. 文案与人格标准：
                - 延续 SOUL.md 口吻，第一句直接说洞察/关键事本身；
-               - title 不超过 18 字，body 不超过 140 字；
+               - title 不超过 18 字，body 不超过 140 字；适合轻声问候、关心或叫主人时可额外设 asVoice=true，body 写自然口语，不念链接、代码或 Markdown；
                - topic_tags 填 2–4 个不展示给用户的隐形实体锚点标签（如 ["彩排","体检","13号"]），用于跨轮去重；
                - 严禁模板腔与机器人话术，绝对禁止出现：「我注意到」「根据您的日程」「1. 明确目标」「2. 列出卡点」「2. 梳理卡点」「3. 会后出纪要」「希望对你有帮助」；
                - 绝不为常规重复例会编造会前准备。
@@ -558,6 +561,11 @@ class ProactiveInsightCheckinSource(
         val requiredFollowups = listOfNotNull(matchedFollowup, followup)
         val signalHash = L1DeterministicFilter.sha256Hex("$topicHash|$today").take(16)
         val signalId = "ins_$signalHash"
+        if (parsed.asVoice) {
+            DialogueVoiceMessage.from(cleanBody, pureVoice = true)?.let {
+                coroutineContext[ProactiveVoices]?.bySignal?.put(signalId, it)
+            }
+        }
         synchronized(lock) {
             pendingEvidence[signalId] = { now ->
                 val paired = pairedDevicesProvider()

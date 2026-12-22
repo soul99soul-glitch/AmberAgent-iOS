@@ -271,6 +271,21 @@ final class IOSAudioVideoAttachmentsTests: XCTestCase {
                   createdAt: chatNowLocalDateTime(), finishedAt: nil, modelId: nil, usage: nil, translation: nil)
     }
 
+    func testCloudVoiceReusesAudioWithoutTTS() async throws {
+        let key = UUID().uuidString
+        let source = URL.temporaryDirectory.appending(path: key + ".m4a")
+        let cache = URL.cachesDirectory.appending(path: "Attachments/Voice").appending(path: VoiceMessageTool.cacheName(key))
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            try? FileManager.default.removeItem(at: cache)
+        }
+        try makeM4A(source)
+        let saved = try await VoiceMessageTool.read(cache, text: "晚安", saving: Data(contentsOf: source))
+        XCTAssertTrue((1...2).contains(saved.seconds))
+        let cached = try await VoiceMessageTool.resolve("晚安", store: nil, eventID: key)
+        XCTAssertEqual(cached, saved)
+    }
+
     private func makeM4A(_ url: URL) throws {
         let file = try AVAudioFile(forWriting: url, settings: [
             AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44_100, AVNumberOfChannelsKey: 2

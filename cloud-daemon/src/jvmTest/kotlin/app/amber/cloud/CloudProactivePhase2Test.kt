@@ -449,6 +449,7 @@ class CloudProactivePhase2Test {
                 args = buildJsonObject {
                     put("title", "东京本地时间提醒")
                     put("trigger_at", naiveIso)
+                    put("asVoice", true)
                     put("detail", "检查构建状态")
                     put("check_prompt", "请检查最新构建状态并总结")
                     put("user_requested", false)
@@ -564,6 +565,8 @@ class CloudProactivePhase2Test {
             val cycle1 = kernel.runProactiveCycle(nowOverrideMs = expectedNaiveMs)
             val naivePushed = cycle1.filterIsInstance<ProactiveRunResult.PushedAtL3>()
                 .single { it.l1Delta.wakeupId == naiveId }
+            val reminder = kernel.orchestrationStore.dialogue.findEvent("proactive:${naivePushed.l1Delta.signalId}")
+            assertEquals("检查构建状态", reminder?.voiceMessage?.transcript)
             assertEquals(ProactiveUrgency.NORMAL, naivePushed.restraintVerdict.urgency)
             assertEquals(1, naivePushed.restraintVerdict.tier)
             assertTrue(naivePushed.restraintVerdict.silentDelivery)

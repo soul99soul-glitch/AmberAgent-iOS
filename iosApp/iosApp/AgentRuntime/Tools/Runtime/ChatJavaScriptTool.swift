@@ -15,7 +15,7 @@ extension ChatToolRuntime {
         "send_message", "followup_task", "wait_agent", "tool_search", "ask_user",
         // Nested exec only sees a synthetic assistant message — pad-image enrich
         // cannot resolve user attachments, and image gen is a paid side effect.
-        "generate_image",
+        "generate_image", "send_voice_message",
         "theme_pack_import",
     ]).union(IOSRemoteTerminalToolCatalog.jobToolNames)
         .union(IOSPhoneControlToolCatalog.toolNames)

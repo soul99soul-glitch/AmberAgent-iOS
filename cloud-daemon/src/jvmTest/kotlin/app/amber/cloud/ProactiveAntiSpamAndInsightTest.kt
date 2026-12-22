@@ -107,7 +107,7 @@ class ProactiveAntiSpamAndInsightTest {
             assertEquals("带上车票", withTimeout(5_000) { todoPush.await() }.title)
             now.set(epochMsAt(2026, 12, 12, 23, 0))
             modelReply.complete(UIMessage.assistant(
-                """{"should_send":true,"category":"timely_care","topic_key":"慢洞察","title":"刚好想起你","body":"今天事情都办妥了，今晚早点休息。"}""",
+                """{"should_send":true,"category":"timely_care","topic_key":"慢洞察","asVoice":true,"title":"刚好想起你","body":"今天事情都办妥了，今晚早点休息。"}""",
             ))
             withTimeout(5_000) {
                 while (kernel.orchestrationStore.dialogue.page(after = 0, limit = 100).items.none {
@@ -117,6 +117,8 @@ class ProactiveAntiSpamAndInsightTest {
             val note = kernel.orchestrationStore.dialogue.page(after = 0, limit = 100).items.single {
                 it.proactive?.sourceLabel == "洞察留言"
             }
+            assertEquals("今天事情都办妥了，今晚早点休息。", note.voiceMessage?.transcript)
+            assertEquals(true, note.voiceMessage?.pureVoice)
             assertEquals("digest", note.proactive?.urgency)
             assertEquals(true, note.proactive?.silent)
         } finally {

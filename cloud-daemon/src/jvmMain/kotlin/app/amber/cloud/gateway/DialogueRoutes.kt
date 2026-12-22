@@ -4,6 +4,7 @@ import app.amber.cloud.orchestration.DIALOGUE_CONTRACT_SCHEMA_VERSION
 import app.amber.cloud.orchestration.DIALOGUE_FEATURE_ATTACHMENTS_V1
 import app.amber.cloud.orchestration.DIALOGUE_FEATURE_REACTION_V1
 import app.amber.cloud.orchestration.DIALOGUE_FEATURE_REPLY_REF_V1
+import app.amber.cloud.orchestration.VOICE_MESSAGE_VERSION
 import app.amber.cloud.orchestration.DialogueAttachmentInput
 import app.amber.cloud.orchestration.DialogueConflict
 import app.amber.cloud.orchestration.DialogueReactionConflict
@@ -52,7 +53,7 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
             ?.toSet()
             .orEmpty()
     fun ApplicationCall.negotiateDialogueFeatures(): Set<String> {
-        val supported = setOf(DIALOGUE_FEATURE_REPLY_REF_V1, DIALOGUE_FEATURE_REACTION_V1, DIALOGUE_FEATURE_ATTACHMENTS_V1)
+        val supported = setOf(DIALOGUE_FEATURE_REPLY_REF_V1, DIALOGUE_FEATURE_REACTION_V1, DIALOGUE_FEATURE_ATTACHMENTS_V1, VOICE_MESSAGE_VERSION)
         val negotiated = if (isLegacyClient()) emptySet() else requestedDialogueFeatures().intersect(supported)
         if (negotiated.isNotEmpty()) {
             response.header("X-Amber-Dialogue-Features", negotiated.sorted().joinToString(","))

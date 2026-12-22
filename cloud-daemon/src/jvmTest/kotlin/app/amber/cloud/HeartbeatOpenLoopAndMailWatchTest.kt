@@ -708,7 +708,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
             val body = if (judgeMode == "paraphrase") {
                 """{"has_substantial_delta":false,"title":"无变化","summary":"仅改写","delivery_text":"","score":8,"resolves_loop":false}"""
             } else {
-                """{"has_substantial_delta":true,"title":"版本已发布","summary":"v2.1 已正式发布","delivery_text":"查到 v2.1 已于今天上午正式发布，出处：https://example.org/release","score":16,"resolves_loop":true}"""
+                """{"has_substantial_delta":true,"title":"版本已发布","summary":"v2.1 已正式发布","voiceMessage":"等到啦，新版出了。","delivery_text":"查到 v2.1 已于今天上午正式发布，出处：https://example.org/release","score":16,"resolves_loop":true}"""
             }
             UIMessage.assistant(body).copy(usage = TokenUsage(promptTokens = 150, completionTokens = 60, totalTokens = 210))
         }
@@ -904,6 +904,9 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 assertEquals(DIALOGUE_FEATURE_REPLY_REF_V1, withFeature.headers["X-Amber-Dialogue-Features"])
                 val pageWithFeature = json.decodeFromString<DialoguePage>(withFeature.bodyAsText())
                 val proactiveEv = pageWithFeature.items.single { it.id == published.eventId }
+                assertEquals("等到啦，新版出了。", proactiveEv.voiceMessage?.transcript)
+                assertEquals(60, proactiveEv.voiceMessage?.maxDurationSeconds)
+                assertEquals("voice-msg-v1", proactiveEv.voiceMessage?.version)
                 assertEquals("evt-q1", proactiveEv.replyTo?.eventId)
                 assertEquals(convId, proactiveEv.replyTo?.conversationId)
 

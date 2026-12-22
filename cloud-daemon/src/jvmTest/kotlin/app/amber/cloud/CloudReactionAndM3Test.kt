@@ -690,6 +690,75 @@ class CloudReactionAndM3Test {
     }
 
     @Test
+    fun voice_budget_and_legacy_payload() {
+        fun voice(text: String) = DialogueVoiceMessage.from(text, pureVoice = true)
+        assertEquals(1, voice("早")?.estimatedDurationSeconds)
+        assertEquals(60, voice("好".repeat(240))?.estimatedDurationSeconds)
+        assertEquals(60, voice("hello ".repeat(140))?.estimatedDurationSeconds)
+        assertEquals(60, voice("好".repeat(120) + "hello ".repeat(70))?.estimatedDurationSeconds)
+        listOf("", "   ", "……", "🎂", "好".repeat(241), "hello ".repeat(141),
+            "好".repeat(121) + "hello ".repeat(70), "a".repeat(3000), "hi\u0000there",
+            "**加粗**", "```code```", "<think>私密</think>你好").forEach { assertNull(voice(it)) }
+        val old = json.decodeFromString<DialogueEvent>(
+            """{"id":"old","kind":"assistant_reply","role":"assistant","text":"早","topicId":"t"}"""
+        )
+        assertNull(old.voiceMessage)
+        assertEquals("早", old.historyText())
+    }
+
+    @Test
+    fun voice_native_chat_replays_pure_and_captioned_messages_and_retains_history() = runBlocking {
+        val dir = Files.createTempDirectory("native-chat-voice").toFile()
+        val prompts = mutableListOf<String>()
+        val model = object : CloudModelClient {
+            override suspend fun generateReply(messages: List<UIMessage>, tools: List<Tool>) = UIMessage.assistant("{}")
+            override suspend fun streamReply(messages: List<UIMessage>, tools: List<Tool>, onActivity: (StreamActivity) -> Unit): UIMessage {
+                check(tools.any { it.name == "chat_reply" })
+                prompts += messages.joinToString { it.toText() }
+                val args = when (prompts.size) {
+                    1 -> """{"voiceMessage":"早安呀。"}"""
+                    2 -> """{"reply":"晚安","voiceMessage":"早点睡吧。"}"""
+                    else -> """{"reply":"保留文字","voiceMessage":"   "}"""
+                }
+                return UIMessage.assistant("").copy(parts = listOf(UIMessagePart.Tool("finish", "chat_reply", args)))
+            }
+        }
+        val (state, kernel) = newTestKernel(dir, model)
+        try {
+            val (owner, _) = pairOwnerDevice(state)
+            val events = kernel.orchestrationStore.dialogue
+            suspend fun send(id: String): DialogueEvent {
+                val receipt = kernel.nativeDialogue.submit(owner, id, "发条语音吧$id")
+                kotlinx.coroutines.withTimeout(5000) {
+                    while (!events.isConsumed(receipt.eventId)) kotlinx.coroutines.delay(10)
+                    kernel.router.awaitIdle()
+                }
+                return events.page(0, 100).items.single { it.id == "reply:${receipt.eventId}:0" }
+            }
+            val pure = send("morning")
+            val mixed = send("night")
+            assertNull(send("empty").voiceMessage)
+            assertEquals(3, prompts.size)
+            assertEquals("早安呀。", pure.text)
+            assertEquals(DialogueVoiceMessage("早安呀。", 1, true), pure.voiceMessage)
+            assertEquals("晚安", mixed.text)
+            assertEquals(DialogueVoiceMessage("早点睡吧。", 1, false), mixed.voiceMessage)
+            val legacy = events.page(0, 100, legacyClient = true).items.single { it.id == mixed.id }
+            assertEquals("晚安\n[语音消息 ~1s] 早点睡吧。", legacy.text)
+            val wire = json.encodeToJsonElement(DialogueEvent.serializer(), pure).jsonObject.getValue("voiceMessage")
+            assertEquals(json.parseToJsonElement(
+                """{"version":"voice-msg-v1","transcript":"早安呀。","estimatedDurationSeconds":1,"maxDurationSeconds":60,"audioAttachmentId":null,"pureVoice":true}"""
+            ), wire)
+            assertContains(prompts[1], "[语音消息 ~1s] 早安呀。")
+            assertContains(prompts[2], "晚安\n[语音消息 ~1s] 早点睡吧。")
+        } finally {
+            shutdownKernel(kernel)
+            dir.deleteRecursively()
+        }
+        Unit
+    }
+
+    @Test
     fun native_chat_reacts_and_quotes_in_one_request_without_changing_body() = runBlocking {
         val dir = Files.createTempDirectory("native-chat-reply").toFile()
         val prompts = mutableListOf<String>()

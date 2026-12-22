@@ -20,6 +20,8 @@ import app.amber.core.model.ConversationMemoryMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import app.amber.cloud.orchestration.DialogueVoiceMessage
+import app.amber.cloud.orchestration.VOICE_GUIDANCE
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -135,6 +137,7 @@ data class PublicDeltaJudgmentDto(
     val title: String = "",
     val summary: String = "",
     @SerialName("delivery_text") val deliveryText: String = "",
+    val voiceMessage: kotlinx.serialization.json.JsonElement? = null,
     val score: Int = 12,
     @SerialName("resolves_loop") val resolvesLoop: Boolean = true,
 )
@@ -537,6 +540,10 @@ class HeartbeatDigOrchestrator(
                 if (includeConversationSummaries) loop.details.questionSummary.take(40) else fetched.sourceLabel
             },
             deliveryText = judgment.deliveryText,
+            voiceMessage = DialogueVoiceMessage.from(
+                (judgment.voiceMessage as? JsonPrimitive)?.takeIf { it.isString }?.content,
+                pureVoice = false,
+            ),
             summary = judgment.summary.ifBlank { judgment.deliveryText.take(160) },
             sourceLabel = fetched.sourceLabel.ifBlank { "公开补查" },
             factFingerprint = normalizedFingerprint,
@@ -900,7 +907,7 @@ class HeartbeatDigOrchestrator(
                     loop.conversationId,
                     outcome.event.id,
                     payload.title,
-                    outcome.event.text,
+                    outcome.event.historyText(),
                     payload.isPrivate,
                 )
                 // Run history records ONLY source type, status, and non-sensitive counts/labels (never private mail content!).
@@ -1201,6 +1208,7 @@ class HeartbeatDigOrchestrator(
                     2. $deltaRule
                     3. 同义改写、日期栏刷新、无关排序变化、证据不足一律返回 has_substantial_delta=false。
                     4. 仅输出单个 JSON 对象：
+                       $VOICE_GUIDANCE 语音作为可选字符串字段，保留 delivery_text 中的来源信息。
                        {"has_substantial_delta":true|false,"title":"不超过18字标题","summary":"<=120字摘要","delivery_text":"<=120字给主人的简洁中文补充","score":1-25,"resolves_loop":true|false}
                     5. 文案约束：
                        - 标题不超过 18 字，写具体对象；不得用「我注意到 / 你关心的」开头。
