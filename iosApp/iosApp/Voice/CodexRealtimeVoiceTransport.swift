@@ -7,6 +7,8 @@ import WebRTC
 struct CodexRealtimeAudioLevels: Equatable, Sendable {
     let inputLevel: Float
     let outputLevel: Float
+    var emittedSamples: Int = 0
+    var receivedSamples: Int = 0
 }
 
 @MainActor
@@ -579,15 +581,25 @@ final class WebRTCPeerConnectionEngine: CodexRealtimePeerConnectionEngine {
             peer.statistics { report in
                 var inputLevel: Float = 0
                 var outputLevel: Float = 0
+                var emitted = 0
+                var received = 0
                 for stat in report.statistics.values where (stat.values["kind"] as? String) == "audio" {
                     let level = (stat.values["audioLevel"] as? NSNumber)?.floatValue ?? 0
                     if stat.type == "media-source" {
                         inputLevel = max(inputLevel, min(1.0, level * 2.5))
                     } else if stat.type == "inbound-rtp" {
                         outputLevel = max(outputLevel, min(1.0, level * 2.5))
+                        if let played = stat.values["jitterBufferEmittedCount"] as? NSNumber,
+                           let total = stat.values["totalSamplesReceived"] as? NSNumber {
+                            emitted += played.intValue
+                            received += total.intValue
+                        }
                     }
                 }
-                cont.resume(returning: CodexRealtimeAudioLevels(inputLevel: inputLevel, outputLevel: outputLevel))
+                cont.resume(returning: CodexRealtimeAudioLevels(
+                    inputLevel: inputLevel, outputLevel: outputLevel,
+                    emittedSamples: emitted, receivedSamples: received
+                ))
             }
         }
     }
@@ -1384,6 +1396,9 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
                 guard let self, !self.isStopped else { return }
                 let levels = await self.peerEngine.pollAudioLevels()
                 guard !Task.isCancelled, !self.isStopped else { return }
+                if !self.playbackInterrupted {
+                    self.callbacks?.onPlaybackProgress?(levels.emittedSamples, max(0, levels.receivedSamples - levels.emittedSamples))
+                }
                 self.callbacks?.onAudioLevelsChanged?(levels.inputLevel, self.playbackInterrupted ? 0 : levels.outputLevel)
                 try? await Task.sleep(for: .milliseconds(120))
             }

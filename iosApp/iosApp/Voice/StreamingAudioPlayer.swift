@@ -188,17 +188,18 @@ final class StreamingAudioPlayer {
     private var sessionGeneration = 0
     private var isPaused = false
     private var isPlayingCurrent = false
-    private var isWaitingForFallbackCompletion = false
+    private var fallback: (sequence: Int, text: String)?
     private var streamFinished = false
     private var isActiveSession = false
 
     var onOutputLevelChanged: ((Float) -> Void)?
     var onFallbackToSystem: ((_ sentence: String, _ reason: String, _ completion: @escaping @MainActor () -> Void) -> Void)?
+    var onSentenceStarted: ((_ sequence: Int, _ text: String) -> Void)?
     var onChunkStarted: (() -> Void)?
     var onDidFinishAll: (() -> Void)?
 
     var isPlayingOrPending: Bool {
-        isActiveSession && (isPlayingCurrent || isWaitingForFallbackCompletion || !queue.isEmpty || !streamFinished)
+        isActiveSession && (isPlayingCurrent || fallback != nil || !queue.isEmpty || !streamFinished)
     }
 
     init(
@@ -243,6 +244,7 @@ final class StreamingAudioPlayer {
             stop(fadeOutMs: 0)
         }
         sessionGeneration &+= 1
+        nextSequence = 0
         self.playbackRate = playbackRate
         self.config = config
         self.streamFinished = false
@@ -278,7 +280,7 @@ final class StreamingAudioPlayer {
         nextSequence = 0
         isPaused = false
         isPlayingCurrent = false
-        isWaitingForFallbackCompletion = false
+        fallback = nil
         streamFinished = false
         isActiveSession = false
         config = nil
@@ -339,7 +341,7 @@ final class StreamingAudioPlayer {
     }
 
     private func playNextIfReady() {
-        guard isActiveSession, !isPaused, !isPlayingCurrent, !isWaitingForFallbackCompletion else { return }
+        guard isActiveSession, !isPaused, !isPlayingCurrent, fallback == nil else { return }
         guard let head = queue.first, let outcome = head.outcome else {
             checkSessionCompletion()
             return
@@ -352,26 +354,31 @@ final class StreamingAudioPlayer {
             do {
                 isPlayingCurrent = true
                 try backend.play(audioData: data)
+                onSentenceStarted?(head.sequence, head.text)
                 onChunkStarted?()
             } catch {
                 isPlayingCurrent = false
-                triggerFallback(sentence: head.text, reason: error.localizedDescription)
+                triggerFallback(sequence: head.sequence, sentence: head.text, reason: error.localizedDescription)
             }
         case .fallbackText(let sentence, let reason):
-            triggerFallback(sentence: sentence, reason: reason)
+            triggerFallback(sequence: head.sequence, sentence: sentence, reason: reason)
         }
     }
 
-    private func triggerFallback(sentence: String, reason: String) {
+    func systemFallbackDidStart() {
+        if let fallback { onSentenceStarted?(fallback.sequence, fallback.text) }
+    }
+
+    private func triggerFallback(sequence: Int, sentence: String, reason: String) {
         guard let onFallbackToSystem else {
             playNextIfReady()
             return
         }
         let gen = sessionGeneration
-        isWaitingForFallbackCompletion = true
+        fallback = (sequence, sentence)
         onFallbackToSystem(sentence, reason) { [weak self] in
             guard let self, self.sessionGeneration == gen else { return }
-            self.isWaitingForFallbackCompletion = false
+            self.fallback = nil
             self.playNextIfReady()
         }
     }
@@ -383,7 +390,7 @@ final class StreamingAudioPlayer {
     }
 
     private func checkSessionCompletion() {
-        guard isActiveSession, !isPaused, streamFinished, !isPlayingCurrent, !isWaitingForFallbackCompletion, queue.isEmpty else {
+        guard isActiveSession, !isPaused, streamFinished, !isPlayingCurrent, fallback == nil, queue.isEmpty else {
             return
         }
         isActiveSession = false

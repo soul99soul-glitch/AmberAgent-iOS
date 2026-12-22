@@ -133,7 +133,7 @@ final class IOSOrchestrationLaunchPolicy {
                 .filter {
                     !IOSPhoneControlToolCatalog.isPhoneTool(name: $0)
                         && !BotCollaborationToolCatalog.toolNames.contains($0)
-                        && $0 != IOSMessageReactionToolCatalog.toolName
+                        && $0 != IOSMessageReactionToolCatalog.toolName && $0 != IOSQuoteReply.name
                         && !PersonalTodoToolCatalog.toolNames.contains($0)
                         && $0 != LeaveNoteToolCatalog.toolName
                 }

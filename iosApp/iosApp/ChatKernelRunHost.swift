@@ -254,7 +254,13 @@ final class ChatKernelRunHost {
             ?? IOSDynamicToolRegistry.shared.currentSnapshot
         currentToolExposureBridge = bridge
         currentDynamicToolSnapshot = pinnedRecipeCatalog
+        if let conversationId, let store = dependencies.conversationStoreProvider?(),
+           store.currentConversationID == conversationId, params.tools.contains(where: { $0.name == IOSQuoteReply.name }) {
+            toolRuntime.quoteReply = IOSQuoteReply(runID: runId, conversationID: conversationId.toHexDashString(),
+                                                   revision: store.conversationSwitchedRevision, history: uploadMessages)
+        }
         uploadPreparation = ChatRunUploadPreparation(
+            quoteReply: toolRuntime.quoteReply,
             runId: runId,
             conversationId: conversationId,
             settings: runSettings ?? dependencies.sharedSettings.snapshot,
@@ -1616,6 +1622,7 @@ final class ChatKernelRunHost {
     }
 
     private func clearRunIdentity() {
+        toolRuntime.quoteReply = nil
         toolRuntime.discardPreparedThemeImport()
         preambleTask?.cancel()
         preambleTask = nil

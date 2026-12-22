@@ -2,10 +2,108 @@ import Combine
 import Shared
 import SwiftUI
 import XCTest
+@testable import SwiftStreamingMarkdown
 @testable import iosApp
 
 @MainActor
 final class ChatTimelineRowLayoutTests: ChatNativeTimelineReplayTestCase {
+    func testNextSendClearsFinalAssistantBubble() throws {
+        let defaults = UserDefaults.standard
+        let preference = IOSDisplayPreferenceKeys.replyDeliveryMode
+        let previous = defaults.object(forKey: preference)
+        defer {
+            defaults.set(previous, forKey: preference)
+            IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+            NativeChatTimelineView.trackedMessageFrameIDsForTesting = []
+            NativeChatTimelineView.onTrackedMessageFrameForTesting = nil
+        }
+        for mode in IOSChatReplyDeliveryMode.allCases {
+            defaults.set(mode.rawValue, forKey: preference)
+            IOSChatRenderPreferences.shared.syncFromDefaults(defaults)
+            let assistantID = KotlinUuid.companion.random()
+            let user = makeUserMessage("如果再多留一天，还有哪些地方适合慢慢逛？请按距离排一下。")
+            let assistantMessageID = assistantID.toHexDashString()
+            let userMessageID = user.id.toHexDashString()
+            var frames = [String: CGRect]()
+            NativeChatTimelineView.trackedMessageFrameIDsForTesting = [assistantMessageID, userMessageID]
+            NativeChatTimelineView.onTrackedMessageFrameForTesting = { frames[$0] = $1 }
+            // The next send starts a new ten-message chunk.
+            let fixture = makeFixture(exclusiveWindow: true) {
+                $0.currentConversationID = UUID().uuidString
+                $0.messages = longConversation(turns: 4) + [makeUserMessage("安排周末行程")]
+            }
+            defer { fixture.tearDown() }
+            let model = fixture.model
+            let prefix = "第一天可以沿河散步。\n<amber-split/>\n"
+            let last = String(repeating: "沿着河岸一直走，过桥后右转就能看到花园。", count: 6)
+            model.isGenerationActive = true
+            model.messages.append(makeAssistantMessage(id: assistantID, text: prefix + String(last.prefix(28)), finished: false))
+            model.send(.streamDelta)
+            pump(seconds: 0.55)
+            model.messages[model.messages.count - 1] = makeAssistantMessage(id: assistantID, text: prefix + last, finished: true)
+            model.send(.assistantStreamClosed)
+            model.isGenerationActive = false
+            model.send(.generationCompleted)
+            pump(seconds: 0.05)
+            ChatUserSendEntranceGate.arm("local-user:\(userMessageID)")
+            model.messages.append(user)
+            model.send(.userAppend)
+            pump(seconds: 0.34)
+            model.isGenerationActive = true
+            model.activity = ChatTimelineActivity(
+                anchorMessageID: userMessageID, hasAssistant: false,
+                presentation: .activity(kind: .thinking, title: "正在思考", systemImage: "sparkles", tint: .amber),
+                tool: nil, taskSlot: nil, plannedStages: [], stagePlanStartedUptime: nil,
+                liveReasoningSummary: nil, tracksTaskLiveness: false, showsThought: false
+            )
+            XCTAssertTrue(pumpUntil(timeout: 2) {
+                ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: last) != nil
+            })
+            pump(seconds: 0.35)
+            let paragraph = try XCTUnwrap(ScrollFrameProbe.paragraph(in: fixture.host.view, withPrefix: last))
+            let bubbleBottom = paragraph.convert(paragraph.bounds, to: fixture.window).maxY + ChatLayout.assistantTextPadding
+            let next = try XCTUnwrap(frames[userMessageID])
+            let row = try XCTUnwrap(frames[assistantMessageID])
+            XCTAssertEqual(next.minY - bubbleBottom, 14, accuracy: 1, mode.rawValue)
+            XCTAssertEqual(next.minY - row.maxY, 14, accuracy: 1, mode.rawValue)
+        }
+    }
+
+    func testLateAssistantTextGrowthPreservesGapToNextUserAcrossChunks() throws {
+        let state = ContentState()
+        let id = UUID().uuidString
+        var assistant = CGRect.zero
+        var next = CGRect.zero
+        let host = UIHostingController(rootView:
+            VStack(spacing: 14) {
+                ChatTimelineChunkLayout(chunkID: "chunk", orderedMessageIDs: [id]) {
+                    VStack(spacing: 0) {
+                        ChatTimelineRowLayout(messageID: id, tracksRowInvalidation: true) {
+                            ChatAssistantText { UpdatingRow(state: state) }
+                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { assistant = $0 }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                ChatUserMessageRow { ChatUserBubble(text: "下一站去哪里？") }
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { next = $0 }
+            }
+            .padding(.horizontal, 16)
+        )
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        XCTAssertTrue(pumpUntil(timeout: 1) { assistant.height > 0 && next.height > 0 })
+        let before = assistant
+        XCTAssertEqual(next.minY - before.maxY, 14, accuracy: 1)
+        // Only the mounted child changes. Neither message ID nor layout signature changes.
+        state.text = String(repeating: "沿着河岸一直走，过桥后右转就能看到花园。", count: 6)
+        XCTAssertTrue(pumpUntil(timeout: 1) { assistant.height > before.height + 50 })
+        XCTAssertEqual(next.minY - assistant.maxY, 14, accuracy: 1)
+    }
+
     private final class ContentState: ObservableObject {
         @Published var text = "一行正文"
     }

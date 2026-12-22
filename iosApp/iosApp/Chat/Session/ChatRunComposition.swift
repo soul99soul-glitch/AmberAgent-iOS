@@ -603,6 +603,18 @@ extension ChatViewModel {
                 abandonCompletionFeedback: { [weak self] runId in
                     state.completionFeedback.finishWithoutFeedback(runID: runId)
                     self?.notifyConversationMayBeIdleForReturnResult(state.conversationId)
+                },
+                expandColdStartContextMessages: { [weak self] messages in
+                    guard let self,
+                          taskSlot == nil,
+                          let store = self.conversationStore,
+                          let conversationId = state.conversationId else {
+                        return messages
+                    }
+                    return await store.activeContextMessages(
+                        for: conversationId,
+                        currentWindowMessages: messages
+                    )
                 }
         )
     }

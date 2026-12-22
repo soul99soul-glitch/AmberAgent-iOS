@@ -35,6 +35,7 @@ final class ChatToolRuntime {
     /// 未注入时两工具返回结构化「不可用」错误（照 orchestrationToolService 先例；
     /// 测试注入隔离 store）。
     let conversationStoreProvider: (() -> IOSConversationStore?)?
+    var quoteReply: IOSQuoteReply?
     var agentSoulStore: AgentSoulStore? = nil
     /// P2-a: harness 拥有的记忆污染置位回调（conversationId, toolName）。由接线方
     /// 注入持久化（storage 写 + baseline 守卫）；nil = 不置位（零行为变化）。置位
@@ -1035,7 +1036,7 @@ final class ChatToolRuntime {
         .union(AgentSoulToolCatalog.toolNames)
         .union(BotCollaborationToolCatalog.toolNames)
         .union(IOSMiniAppTools.names)
-        .union([IOSMessageReactionToolCatalog.toolName])
+        .union([IOSMessageReactionToolCatalog.toolName, IOSQuoteReply.name])
         .union(IOSCurrentTimeToolCatalog.supportedToolNames)
         .union([CurrentLocationTool.name])
         .union(PersonalTodoToolCatalog.toolNames)
@@ -1353,7 +1354,7 @@ final class ChatToolRuntime {
             sharedSettings.agentRuntime.miniApp.enabled
         case let name where BotCollaborationToolCatalog.toolNames.contains(name):
             true
-        case IOSMessageReactionToolCatalog.toolName:
+        case IOSMessageReactionToolCatalog.toolName, IOSQuoteReply.name:
             true
         case CurrentLocationTool.name:
             true

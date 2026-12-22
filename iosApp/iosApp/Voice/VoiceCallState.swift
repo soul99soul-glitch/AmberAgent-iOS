@@ -647,6 +647,8 @@ struct VoiceCallTransportCallbacks {
     var onRealtimePhaseChanged: ((VoiceCallPhase) -> Void)? = nil
     /// Optional live audio levels `(inputLevel, outputLevel)` in `0...1` for WebRTC calls.
     var onAudioLevelsChanged: ((Float, Float) -> Void)? = nil
+    /// Cumulative samples played and samples still queued on the current audio stream.
+    var onPlaybackProgress: ((_ played: Int, _ pending: Int) -> Void)? = nil
     /// Optional audio output route update for transports that own `RTCAudioSession`.
     var onAudioRouteChanged: ((VoiceAudioRoute) -> Void)? = nil
     /// Optional unexpected transport disconnection notice.

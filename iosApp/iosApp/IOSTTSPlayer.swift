@@ -26,6 +26,8 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     @ObservationIgnored private var currentAudioKeepAliveOwner: String?
     @ObservationIgnored private var streamChunker = StreamingSentenceChunker()
     @ObservationIgnored private var activeStreamingConfig: ActiveStreamingContext?
+    @ObservationIgnored private var onSentenceStarted: (@MainActor (Int, String) -> Void)?
+    @ObservationIgnored private var systemSequence = 0
     @ObservationIgnored private var onPlaybackStarted: (@MainActor () -> Void)?
     @ObservationIgnored private var onFinishedAllCallback: (@MainActor () -> Void)?
     @ObservationIgnored private weak var attachedSettingsStore: IOSSharedSettingsStore?
@@ -83,6 +85,9 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func configureDelegates() {
+        cloudPlayer.onSentenceStarted = { [weak self] sequence, text in
+            self?.onSentenceStarted?(sequence, text)
+        }
         cloudPlayer.onChunkStarted = { [weak self] in self?.reportPlaybackStarted() }
         cloudPlayer.onOutputLevelChanged = { [weak self] level in
             self?.levelMeter.outputLevel = level
@@ -216,6 +221,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     /// and live full-duplex voice calls).
     func beginStreamingSession(
         onPlaybackStarted: (@MainActor () -> Void)? = nil,
+        onSentenceStarted: (@MainActor (Int, String) -> Void)? = nil,
         readingRate: Double? = nil,
         profile: TtsEngineProfile,
         apiKey: String?,
@@ -234,6 +240,8 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         self.readingRate = readingRate
         streamChunker.reset()
         self.onPlaybackStarted = onPlaybackStarted
+        self.onSentenceStarted = onSentenceStarted
+        systemSequence = 0
         onFinishedAllCallback = onFinishedAll
         speakingMessageId = messageId
         lastError = nil
@@ -332,6 +340,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         readingRate = nil
         streamChunker.reset()
         onPlaybackStarted = nil
+        onSentenceStarted = nil
         onFinishedAllCallback = nil
         isSystemStreamFinished = true
         pendingSystemUtterances.removeAll()
@@ -353,6 +362,17 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     // MARK: - Private Playback Routing
 
     private func enqueueSentence(_ sentence: String, context: ActiveStreamingContext) {
+        // The chunker batches short sentences. Only synchronized calls need separate playback boundaries.
+        if onSentenceStarted != nil {
+            for line in VoiceLyrics.sentences(in: sentence) {
+                enqueueUtterance(line, context: context)
+            }
+        } else {
+            enqueueUtterance(sentence, context: context)
+        }
+    }
+
+    private func enqueueUtterance(_ sentence: String, context: ActiveStreamingContext) {
         let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         isSpeaking = true
@@ -406,6 +426,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         guard currentUtterance == nil && pendingSystemUtterances.isEmpty else { return }
         let callback = onFinishedAllCallback
         onPlaybackStarted = nil
+        onSentenceStarted = nil
         onFinishedAllCallback = nil
         activeStreamingConfig = nil
         isPaused = false
@@ -493,6 +514,12 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
             if self.isPaused {
                 self._synthesizer?.pauseSpeaking(at: .immediate)
                 return
+            }
+            if self.activeStreamingConfig?.usesCloud == true {
+                self.cloudPlayer.systemFallbackDidStart()
+            } else {
+                self.onSentenceStarted?(self.systemSequence, current.speechString)
+                self.systemSequence += 1
             }
             self.reportPlaybackStarted()
         }

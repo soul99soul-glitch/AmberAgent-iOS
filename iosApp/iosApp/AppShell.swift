@@ -150,13 +150,8 @@ struct AppShell: View {
                 )
             }
         )
-        // Hydrate memories asynchronously off the main thread so frame 1 is never blocked by disk I/O.
-        let memoryPersistenceSignpost = Self.coldStartSignposter.beginInterval(
-            "IOSMemoryPersistence.shared",
-            id: Self.coldStartSignposter.makeSignpostID()
-        )
-        IOSMemoryPersistence.shared.startAsyncHydrationIfNeeded()
-        Self.coldStartSignposter.endInterval("IOSMemoryPersistence.shared", memoryPersistenceSignpost)
+        // Memory hydration is deferred until right after cold-start chat history commits
+        // in `prepareRuntime()` so frame-1 history never contends for disk/CPU at launch.
         UIDevice.current.isBatteryMonitoringEnabled = true
         IOSMemoryExtractionCoordinator.shared.configure(
             settings: sharedSettingsStore, conversations: conversationStore,
@@ -877,12 +872,13 @@ struct AppShell: View {
         // 重启时把本进程正在运行的前台 run 改写为 interrupted。
         if !didRunStartupRecovery {
             didRunStartupRecovery = true
-            // 会话引导是首帧内容的唯一前置：先于其它恢复任务加载摘要并选中
-            // 最近会话，根聊天页才能不等整条 recovery 链就能落位。
-            await conversationStore.bootstrap()
+            // 会话引导是首帧内容的唯一前置：优先走二进制尾部快车道（~1–3ms），
+            // 根聊天页立刻落位，再在后台完成全量摘要与记忆水合。
+            await conversationStore.bootstrapForColdStart()
             didBootstrapConversations = true
 
             // Post-first-frame background hydrations & one-time migrations (non-blocking).
+            IOSMemoryPersistence.shared.startAsyncHydrationIfNeeded()
             Task(priority: .utility) { @MainActor in
                 await IOSWorkspaceStore.shared.hydrateAsyncIfNeeded()
             }
@@ -1439,6 +1435,8 @@ struct AppShell: View {
             rootRouter.path = [.chat]
 
         case .latestConversation:
+            await conversationStore.awaitFullSummariesLoadedIfNeeded()
+            guard pendingAppDeepLinkDestination == destination else { return }
             guard let summary = conversationStore.summaries.first else {
                 conversationStore.publishUserVisibleError(IOSUserVisibleError(
                     title: "无法打开最近对话",
@@ -1469,6 +1467,12 @@ struct AppShell: View {
             rootRouter.path = [.chat]
 
         case .conversation(let id):
+            if !conversationStore.allSummaries.contains(where: {
+                $0.id.toHexDashString().caseInsensitiveCompare(id) == .orderedSame
+            }) {
+                await conversationStore.awaitFullSummariesLoadedIfNeeded()
+                guard pendingAppDeepLinkDestination == destination else { return }
+            }
             guard let summary = conversationStore.allSummaries.first(where: {
                 $0.id.toHexDashString().caseInsensitiveCompare(id) == .orderedSame
             }) else {

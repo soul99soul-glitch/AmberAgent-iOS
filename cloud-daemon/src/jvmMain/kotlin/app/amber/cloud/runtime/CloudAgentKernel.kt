@@ -653,6 +653,7 @@ class CloudAgentKernel(
                     containsPrivateDeviceData = decision.containsPrivateDeviceData,
                     mailConsentReceipt = decision.mailConsentReceipt,
                     historyDeviceId = decision.historyDeviceId,
+                    replyTo = decision.replyTo,
                 )
             },
             agentCoordinator = AgentRouterCoordinator(orchestrationKernel, agentRegistry, agentRouting) { text, conversationId, agentId ->
@@ -660,7 +661,7 @@ class CloudAgentKernel(
                     extractExplicitMemoryIfPresent(text, conversationId, if (agentId == MAIN_AGENT_ID) GLOBAL_MEMORY_AGENT_ID else agentId)
                 }
             },
-            onTurnCompleted = { input, replies ->
+            onTurnCompleted = { input, replies, reaction ->
                 val conversation = conversationStorage.loadConversation(Uuid.parse(input.events.first().conversationId))
                 val userEvents = input.events.filter { it.kind == "user_message" }
                 val reply = conversation?.messageNodes?.lastOrNull { it.role == MessageRole.ASSISTANT }
@@ -699,6 +700,7 @@ class CloudAgentKernel(
                                     anchorEventId = nativeEventId,
                                     userText = singleNative.summaryText,
                                     assistantText = replyText,
+                                    extractedReaction = reaction,
                                     isSingleOwnerAnchor = true,
                                     hasDispatchedWork = false,
                                     hasActiveToolsOrWorkItems = false,
@@ -733,6 +735,7 @@ class CloudAgentKernel(
                 contextManager = contextManager,
                 contextWindowTokens = contextWindowTokens,
                 contextMessages = { input -> routerIngress.contextMessages(input) },
+                replyTargets = orchestrationStore.dialogue::recentReplyTargets,
                 zoneIdProvider = { timezone },
                 clockMs = clockMs,
                 isHubIsolated = { convId -> supertagStore.conversationHub(convId) != null },

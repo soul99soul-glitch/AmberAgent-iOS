@@ -4,7 +4,7 @@ import app.amber.cloud.orchestration.DEFAULT_CLOUD_ORIGIN_LEDGER_ID
 import app.amber.cloud.orchestration.DialogueEvent
 import app.amber.cloud.orchestration.DialogueEventStore
 import app.amber.cloud.orchestration.DialogueReactionTarget
-import app.amber.cloud.orchestration.MESSAGE_REACTION_WHITELIST
+import app.amber.cloud.orchestration.isSingleAgentEmoji
 
 /**
  * Agent 轮末克制气泡表情生成器（§5.2 / M3）：
@@ -83,14 +83,14 @@ class CloudAgentReactionService(
         extractedReaction: String?,
         lastEmoji: String?,
     ): String? {
-        val validExtracted = extractedReaction?.trim()?.takeIf { it in MESSAGE_REACTION_WHITELIST }
+        val validExtracted = extractedReaction?.trim()?.takeIf { isSingleAgentEmoji(it) }
         if (validExtracted != null) {
             // 禁止连续复用同一表情：模型抽取命中上一次相同表情时直接弃权，不乱换语义
             return if (validExtracted == lastEmoji) null else validExtracted
         }
         val ranked = matchBriefSocialRule(userText)
         if (ranked.isEmpty()) return null
-        return ranked.firstOrNull { it in MESSAGE_REACTION_WHITELIST && it != lastEmoji }
+        return ranked.firstOrNull { isSingleAgentEmoji(it) && it != lastEmoji }
     }
 
     internal fun shouldExcludeContext(userText: String, assistantText: String): Boolean {
@@ -152,7 +152,7 @@ class CloudAgentReactionService(
 
     companion object {
         internal const val OPTIONAL_EXTRACTION_FIELD =
-            "\n仅当这一轮的原话和答复都明确适合轻社交回应时，JSON 可附 reaction，值限 👍、🫶、🎉、❤️。其他情况省略这个字段。"
+            "\n仅当这一轮的原话和答复都明确适合轻社交回应时，JSON 可附 reaction，值为任意一个应景 Emoji。其他情况省略这个字段。"
         const val RECENT_OWNER_MESSAGE_WINDOW: Int = 5
         private const val MAX_BRIEF_SOCIAL_LENGTH: Int = 42
 

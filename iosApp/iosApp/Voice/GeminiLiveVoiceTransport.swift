@@ -572,6 +572,7 @@ final class URLSessionGeminiLiveWebSocketClient: NSObject, GeminiLiveWebSocketTr
 protocol GeminiLiveAudioEngine: AnyObject {
     var onMicPCM16kChunk: ((Data, Float) -> Void)? { get set }
     var onOutputLevelChanged: ((Float) -> Void)? { get set }
+    var onPlaybackProgress: ((Int, Int) -> Void)? { get set }
     var onRouteChanged: ((VoiceAudioRoute) -> Void)? { get set }
     var onAudioInterruptionChanged: ((Bool) -> Void)? { get set }
 
@@ -583,6 +584,10 @@ protocol GeminiLiveAudioEngine: AnyObject {
     func setRemoteVolume(_ value: Double)
     func toggleSpeakerRoute()
     func currentAudioRoute() -> VoiceAudioRoute
+}
+
+extension GeminiLiveAudioEngine {
+    var onPlaybackProgress: ((Int, Int) -> Void)? { get { nil } set {} }
 }
 
 #if os(iOS)
@@ -600,7 +605,9 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
     private var isMuted = false
     private var preferSpeaker = true
     private var remoteVolume: Float = 1.0
-    private var pendingPlaybackBuffers = 0
+    var onPlaybackProgress: ((Int, Int) -> Void)?
+    private var playedSamples = 0
+    private var pendingSamples = 0
     private var playbackGeneration = 0
     private var captureGeneration = 0
     private var routeObserver: NSObjectProtocol?
@@ -691,7 +698,8 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
         isStarted = false
         playbackGeneration &+= 1
         captureGeneration &+= 1
-        pendingPlaybackBuffers = 0
+        playedSamples = 0
+        pendingSamples = 0
         playerNode?.stop()
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
@@ -732,13 +740,16 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
         if !player.isPlaying {
             player.play()
         }
-        pendingPlaybackBuffers += 1
+        pendingSamples += sampleCount
+        onPlaybackProgress?(playedSamples, pendingSamples)
         let generation = playbackGeneration
-        player.scheduleBuffer(buffer) { @Sendable [weak self] in
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { @Sendable [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, generation == self.playbackGeneration else { return }
-                self.pendingPlaybackBuffers = max(0, self.pendingPlaybackBuffers - 1)
-                if self.pendingPlaybackBuffers == 0 {
+                self.playedSamples += sampleCount
+                self.pendingSamples -= sampleCount
+                self.onPlaybackProgress?(self.playedSamples, self.pendingSamples)
+                if self.pendingSamples == 0 {
                     self.onOutputLevelChanged?(0)
                 }
             }
@@ -747,7 +758,9 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
 
     func flushPlayback() {
         playbackGeneration &+= 1
-        pendingPlaybackBuffers = 0
+        playedSamples = 0
+        pendingSamples = 0
+        onPlaybackProgress?(0, 0)
         guard let player = playerNode else { return }
         player.stop()
         if isStarted {
@@ -1237,6 +1250,10 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             if self.outgoingAudio.count >= 100 { self.outgoingAudio.removeFirst() }
             self.outgoingAudio.append(pcm16kData)
             self.drainOutgoingAudio()
+        }
+        audioEngine.onPlaybackProgress = { [weak self] played, pending in
+            guard let self, !self.isStopped else { return }
+            self.callbacks?.onPlaybackProgress?(played, pending)
         }
         audioEngine.onOutputLevelChanged = { [weak self] level in
             guard let self, !self.isStopped else { return }

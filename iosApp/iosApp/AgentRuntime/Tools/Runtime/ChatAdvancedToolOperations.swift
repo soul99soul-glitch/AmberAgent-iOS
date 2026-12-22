@@ -664,6 +664,13 @@ extension ChatToolRuntime {
                 messages: baseMessages,
                 isOrchestratedChild: resolvedIsOrchestratedChild
             )
+        case IOSQuoteReply.name:
+            guard isOrchestratedChild == false, !Task.isCancelled, let quoteReply,
+                  let store = conversationStoreProvider?(), store.currentConversationID == conversationId else {
+                return #"{"ok":false,"error":"quote_unavailable"}"#
+            }
+            return quoteReply.select(toolCall.input, run: runId, conversation: conversationId?.toHexDashString(),
+                                     revision: store.conversationSwitchedRevision, messages: baseMessages)
         case IOSMessageReactionToolCatalog.toolName:
             return IOSMessageReactionToolService.execute(
                 arguments: toolCall.input,

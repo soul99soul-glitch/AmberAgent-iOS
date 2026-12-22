@@ -237,6 +237,20 @@ final class IOSAgentToolEngineStreamingTests: IOSAgentToolEngineTestCase {
         XCTAssertEqual(recorder.snapshot, ["先", "先分析"])
     }
 
+    @MainActor
+    func testImmediateAckDiscardsOutputLimitedResponse() async throws {
+        for reason in ["length", "max_tokens", "MAX_OUTPUT_TOKENS", "stop"] {
+            let text = reason == "stop" ? "我去问问太医院。" : "成，俺这就去跟太" + (reason == "max_tokens" ? "\n" : "")
+            let chunk = MessageChunk(id: "ack", model: "test-model", choices: [
+                UIMessageChoice(index: 0, delta: assistantText(text), message: nil, finishReason: reason)
+            ], usage: nil)
+            let step = IOSAgentProviderStep(provider: ScriptedStreamingProvider([chunk]))
+            let request = try await step.prepareStepRequest(providerSetting: makeProviderSetting(), params: makeParams(tools: []))
+            let ack = await ChatViewModel.streamImmediateAckText(step: step, request: request, prompt: "问问太医院")
+            XCTAssertEqual(ack, reason == "stop" ? text : nil, reason)
+        }
+    }
+
     func testStreamingOutputLimitIsSurfacedAsProviderFailure() async {
         let limited = MessageChunk(
             id: "limited",

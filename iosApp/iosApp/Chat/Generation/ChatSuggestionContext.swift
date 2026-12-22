@@ -114,7 +114,20 @@ struct ChatSuggestionContext: Sendable {
 }
 
 enum ChatSuggestionFilter {
-    static let maximumCount = 5
+    static let maximumCount = 4
+
+    // Match acknowledgements in full so "收到，先别发" still carries the user's instruction.
+    private static let acknowledgements: Set<String> = [
+        "好", "好的", "继续", "继续吧", "谢谢", "收到", "收到了", "明白", "明白了", "知道了",
+        "嗯", "嗯嗯", "我听着", "我在听", "我听着呢", "你继续说", "你继续说吧", "你说吧",
+        "你说得对", "我听着你继续说吧",
+        "ok", "okay", "yes", "goon", "gotit", "imlistening"
+    ]
+    private static let assistantPrefixes = [
+        "作为ai", "作为一个ai", "我来帮你", "我可以帮你", "我能帮你", "我帮你", "我来为你", "我可以为你",
+        "要我帮你", "需要我帮你", "要不要我帮你", "你希望我帮你", "我这就帮你", "以下是",
+        "as an AI", "I can help you", "let me help you", "would you like me to", "here are"
+    ].map(normalize)
 
     static func candidates(from raw: String, context: ChatSuggestionContext) -> [String] {
         guard !raw.contains("```"), !raw.contains("[NO_SUGGESTION]") else { return [] }
@@ -135,15 +148,18 @@ enum ChatSuggestionFilter {
                                                 with: "", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "\"“”「」"))
         let normalized = normalize(text)
-        let generic: Set<String> = ["好", "好的", "继续", "继续吧", "谢谢", "ok", "okay", "yes", "goon"]
-        guard !text.isEmpty, text.count <= 160, !generic.contains(normalized),
+        guard text.count <= 160,
               normalized != "nosuggestion", normalized != "null", normalized != "none",
               normalized != normalize(context.latestUserText),
               normalized != normalize(context.latestAssistantText),
               !text.contains("```"), !text.contains("<content>"),
               !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
-        let assistantPrefixes = ["assistant:", "作为ai", "作为一个ai", "我来帮你", "我可以帮你", "以下是", "as an ai", "i can help you", "here are"]
-        guard !assistantPrefixes.contains(where: { text.lowercased().hasPrefix($0) }) else { return nil }
+        let opening = text.replacingOccurrences(of: #"^(?:好的?|收到|明白了?)[，,。！!\s]+"#,
+                                                with: "", options: .regularExpression)
+        let reply = normalize(opening)
+        guard !reply.isEmpty, !acknowledgements.contains(reply),
+              opening.range(of: #"^(assistant|助手)\s*[:：]"#, options: [.regularExpression, .caseInsensitive]) == nil,
+              !assistantPrefixes.contains(where: reply.hasPrefix) else { return nil }
         return text
     }
 

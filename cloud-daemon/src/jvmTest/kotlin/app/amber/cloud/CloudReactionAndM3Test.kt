@@ -590,7 +590,7 @@ class CloudReactionAndM3Test {
         assertNotNull(first)
         assertEquals(DialogueEventKinds.MESSAGE_REACTION, first.kind)
         assertEquals("agent", first.actor)
-        assertTrue(first.emoji in MESSAGE_REACTION_WHITELIST)
+        assertEquals("🫶", first.emoji)
 
         // Retry same (turnId, target) -> rate-limited or deterministic idempotent, never creates a second event
         val retry = service.evaluateCompletedTurn(
@@ -675,6 +675,92 @@ class CloudReactionAndM3Test {
 
         store.close()
         dir.deleteRecursively()
+    }
+
+    @Test
+    fun agent_emoji_requires_one_complete_emoji_cluster() {
+        listOf("🥟", "🎂", "🫶", "🔥", "👨‍👩‍👧", "❤️‍🔥", "👍🏽", "🇨🇳", "1️⃣").forEach {
+            assertTrue(isSingleAgentEmoji(it), it)
+        }
+        listOf("", "字", "1", "#", "🇨", "🏽", "🥟🎂", "吃🥟", "🥟a", "🥟‍", "🥟🏽").forEach {
+            assertFalse(isSingleAgentEmoji(it), it)
+        }
+        assertFalse("🥟" in MESSAGE_REACTION_WHITELIST)
+        assertTrue("👎" in PROACTIVE_MESSAGE_REACTION_WHITELIST)
+    }
+
+    @Test
+    fun native_chat_reacts_and_quotes_in_one_request_without_changing_body() = runBlocking {
+        val dir = Files.createTempDirectory("native-chat-reply").toFile()
+        val prompts = mutableListOf<String>()
+        val model = object : CloudModelClient {
+            override suspend fun generateReply(messages: List<UIMessage>, tools: List<Tool>) = UIMessage.assistant("{}")
+            override suspend fun streamReply(messages: List<UIMessage>, tools: List<Tool>, onActivity: (StreamActivity) -> Unit): UIMessage {
+                check(tools.any { it.name == "chat_reply" })
+                prompts += messages.last().toText()
+                val args = if (prompts.size == 1) """{"reply":"那就包白菜馅。","reaction":"🥟","replyTo":1}"""
+                    else """{"reply":"生日快乐！","reaction":"🎂","replyTo":99}"""
+                return UIMessage.assistant("").copy(parts = listOf(UIMessagePart.Tool("finish", "chat_reply", args)))
+            }
+        }
+        val (state, kernel) = newTestKernel(dir, model)
+        try {
+            val (owner, _) = pairOwnerDevice(state)
+            val events = kernel.orchestrationStore.dialogue
+            val anchor = DialogueEvent("earlier", DialogueEventKinds.USER_MESSAGE, "user", "喜欢白菜馅", "older", originLedgerId = "import")
+            events.append(anchor)
+            events.append(anchor.copy(id = "hidden", text = "私密摘录", privateAudienceOnly = true, audienceOwnerId = owner.id))
+            events.append(anchor.copy(id = "other", text = "别的对话", conversationId = "other"))
+            suspend fun send(id: String, text: String): String {
+                val receipt = kernel.nativeDialogue.submit(owner, id, text)
+                kotlinx.coroutines.withTimeout(5000) {
+                    while (!events.isConsumed(receipt.eventId)) kotlinx.coroutines.delay(10)
+                    kernel.router.awaitIdle()
+                }
+                return receipt.eventId
+            }
+            val first = send("winter", "冬至吃饺子")
+            val second = send("birthday", "今天也过生日")
+            assertEquals(2, prompts.size)
+            assertTrue(prompts.first().contains("1 user") && prompts.first().contains(anchor.text))
+            assertFalse(prompts.first().contains("私密摘录") || prompts.first().contains("别的对话"))
+            val page = events.page(0, 100).items
+            val reply = page.single { it.id == "reply:$first:0" }
+            assertEquals("那就包白菜馅。", reply.text)
+            assertEquals(DialogueReplyTo(PRIMARY_CONVERSATION_ID.toString(), "import", anchor.id, "user", anchor.text), reply.replyTo)
+            assertNull(page.single { it.id == "reply:$second:0" }.replyTo)
+            val reaction = page.single { it.kind == DialogueEventKinds.MESSAGE_REACTION }
+            assertEquals(first, reaction.targetEventId)
+            assertEquals("🥟", reaction.emoji)
+        } finally {
+            shutdownKernel(kernel)
+            dir.deleteRecursively()
+        }
+        Unit
+    }
+
+    @Test
+    fun public_router_reply_rechecks_target_before_persisting_preview() {
+        val dir = Files.createTempDirectory("router-quote-scope").toFile()
+        try {
+            CloudOrchestrationStore(dir).use { store ->
+                val events = store.dialogue
+                val anchor = DialogueEvent("public", DialogueEventKinds.USER_MESSAGE, "user", "text", "older")
+                events.append(anchor)
+                events.append(anchor.copy(id = "private", privateAudienceOnly = true, audienceOwnerId = "owner"))
+                events.append(anchor.copy(id = "foreign", conversationId = "other"))
+                val ref = DialogueReplyRefInput(PRIMARY_CONVERSATION_ID.toString(), DEFAULT_CLOUD_ORIGIN_LEDGER_ID, anchor.id)
+                listOf(ref.copy(eventId = "private"), ref.copy(eventId = "foreign"), ref.copy(eventId = "missing"),
+                    ref.copy(originLedgerId = "wrong"), ref.copy(conversationId = "other")).forEachIndexed { i, invalid ->
+                    val input = DialogueInput("i$i", "owner", "r$i", "message", "question", "topic")
+                    events.accept(input, input.id)
+                    events.routerResult(input, listOf("answer"), replyTo = invalid)
+                    assertNull(assertNotNull(events.findEvent("reply:i$i:0")).replyTo)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test
@@ -834,7 +920,7 @@ class CloudReactionAndM3Test {
             it.kind == DialogueEventKinds.MESSAGE_REACTION && it.actor == "agent" && it.targetEventId == gratitudeReceipt.eventId
         }
         assertEquals(1, agentReactions.size)
-        assertTrue(agentReactions.single().emoji in MESSAGE_REACTION_WHITELIST)
+        assertEquals("🫶", agentReactions.single().emoji)
         // Exactly 1 streamReply call for the gratitude turn's text reply, ZERO extra calls for reaction!
         assertEquals(callsBefore + 1, streamCalls)
 

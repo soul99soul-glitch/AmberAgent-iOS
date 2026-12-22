@@ -1580,6 +1580,88 @@ final class IOSVoiceCallSessionTests: XCTestCase {
 
     // MARK: - Helpers
 
+    func testCascadedLyricsFollowActualPlaybackAndReturnToLatest() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let profile = TtsEngineProfile(id: "lyrics-call", name: "Read", provider: .openaiCompatible,
+            baseUrl: "https://example.test/v1", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
+            model: "tts", voiceId: "coral", speed: 1, instructions: "", streaming: true)
+        settings.upsertTtsProfile(profile, apiKey: "test-only", activate: true)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let transport = StubVoiceCallTransport()
+        let playback = StubCallAudioBackend()
+        let session = VoiceCallSession(permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(),
+            ttsPlayer: IOSTTSPlayer(cloudSynthesizer: StubCallCloudTTS(), playbackBackend: playback),
+            asrFactory: { _ in StubVoiceASRService() }, transportFactory: { transport })
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        session.handleCommittedUserTranscript("说三句。")
+        let lines = ["第一句来了。", "听好。", "听好。"]
+        transport.callbacks?.onAssistantTextDelta(lines.joined())
+        transport.callbacks?.onAssistantTurnCompleted()
+        XCTAssertEqual(session.lyrics.lines, ["说三句。"] + lines)
+        for index in lines.indices {
+            for _ in 0..<100 where playback.playedCount <= index { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(playback.playedCount, index + 1)
+            XCTAssertEqual(session.speakingSentenceIndex, index)
+            XCTAssertEqual(session.lyrics.focus, index + 1)
+            playback.finishCurrent()
+        }
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertNil(session.speakingSentenceIndex)
+        XCTAssertEqual(session.lyrics.focus, session.lyrics.lines.count - 1)
+    }
+
+    func testRealtimeLyricsFollowBufferThroughTranscriptCompletion() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let transport = StubVoiceCallTransport()
+        transport.handlesFullDuplexAudio = true
+        let session = VoiceCallSession(permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(), transportFactory: { transport })
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        session.callEngineMode = .geminiLive
+        let events = try XCTUnwrap(transport.callbacks)
+        let reply = "第一句。第二句。第三句。"
+        events.onAssistantTextDelta(reply)
+        events.onPlaybackProgress?(100, 300)
+        XCTAssertEqual(session.lyrics.focus, 0)
+        events.onPlaybackProgress?(210, 190)
+        XCTAssertEqual(session.lyrics.focus, 1)
+        events.onPlaybackProgress?(210, 400)
+        XCTAssertEqual(session.lyrics.focus, 1)
+        events.onAssistantTranscriptCompleted?(reply, false)
+        events.onAssistantTurnCompleted()
+        events.onRealtimePhaseChanged?(.listening)
+        XCTAssertEqual(session.phase, .speaking)
+        XCTAssertEqual(session.lyrics.focus, 1)
+        events.onPlaybackProgress?(610, 0)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertEqual(session.lyrics.focus, 2)
+        XCTAssertNil(session.speakingSentenceIndex)
+        events.onUserTranscriptDelta?(nil, "再说一遍")
+        XCTAssertEqual(session.lyrics.lines.last, "再说一遍")
+        XCTAssertEqual(session.lyrics.focus, 3)
+    }
+
+    func testLyricsReturnRequiresManualDepartureAndResetsNearFocus() {
+        func position(_ y: CGFloat, height: CGFloat = 40) -> VoiceLyricsFocus {
+            .position(of: CGRect(x: 0, y: y, width: 300, height: height), viewportHeight: 500)
+        }
+        let following = VoiceLyricsFocus.centered
+        XCTAssertEqual(following.updating(to: position(234), scrollPhase: .interacting, overflows: true), .centered)
+        XCTAssertEqual(following.updating(to: position(410), scrollPhase: .interacting, overflows: false), .centered)
+        XCTAssertEqual(following.updating(to: position(410), scrollPhase: .animating, overflows: true), .centered)
+        XCTAssertEqual(following.updating(to: position(410), scrollPhase: .idle, overflows: true), .centered)
+        let browsing = following.updating(to: position(410), scrollPhase: .interacting, overflows: true)
+        XCTAssertEqual(browsing, .below)
+        XCTAssertEqual(browsing.updating(to: position(210), scrollPhase: .decelerating, overflows: true), .centered)
+        XCTAssertEqual(browsing.updating(to: position(410), scrollPhase: .idle, overflows: false), .centered)
+        XCTAssertEqual(following.updating(to: position(50), scrollPhase: .decelerating, overflows: true), .above)
+        XCTAssertEqual(position(-100, height: 500), .centered)
+    }
+
     func testReadingLyricsPresentation() async throws {
         let settings = makeIsolatedSettingsStore()
         let profile = TtsEngineProfile(id: "lyrics", name: "Read", provider: .openaiCompatible,
@@ -1626,12 +1708,6 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         pipeline.onInputLevelChanged?(0)
         session.toggleSpeakerRoute()
         XCTAssertEqual(session.audioRoute, .speaker)
-        session.handleCommittedUserTranscript("今晚读点什么？")
-        transport.callbacks?.onAssistantTextDelta("读一段西湖的夜色吧。")
-        transport.callbacks?.onAssistantTurnCompleted()
-        XCTAssertEqual(session.recentCaptions.suffix(2), ["今晚读点什么？", "读一段西湖的夜色吧。"])
-        playback.onOutputLevelChanged?(0.42)
-        try await capture("voice-captions")
         let text = """
         船夫收了桨，小舟从桥下缓缓穿过。
         云从山后升起，慢慢拂过湖面。
@@ -1650,6 +1726,14 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         我回头去看，湖面已经起了薄雾。
         只有那一点灯火还在。
         """
+        session.handleCommittedUserTranscript("今晚读点什么？")
+        let reply = "读一段西湖的夜色吧。" + text.replacingOccurrences(of: "\n", with: "")
+        transport.callbacks?.onAssistantTextDelta(reply)
+        transport.callbacks?.onAssistantTurnCompleted()
+        XCTAssertEqual(session.recentCaptions.suffix(2), ["今晚读点什么？", reply])
+        XCTAssertEqual(session.lyrics.focus, 1)
+        playback.onOutputLevelChanged?(0.42)
+        try await capture("voice-captions")
         let file = SelectedDocumentReadResult(fileName: "湖上夜话.md", fileType: "text", totalBytes: Int64(text.utf8.count),
             bytesRead: text.utf8.count, characterCount: text.count, preview: text, isTruncated: false, note: nil)
         XCTAssertTrue(session.sendCallText("", file: file))

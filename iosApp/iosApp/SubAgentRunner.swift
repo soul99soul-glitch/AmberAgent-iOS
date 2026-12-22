@@ -187,7 +187,7 @@ enum IOSSubAgentToolPolicy {
         BotCollaborationToolCatalog.createToolName,
         BotCollaborationToolCatalog.listToolName,
         BotCollaborationToolCatalog.sendMessageToolName,
-        IOSMessageReactionToolCatalog.toolName,
+        IOSMessageReactionToolCatalog.toolName, IOSQuoteReply.name,
         PersonalTodoToolCatalog.addToolName,
         PersonalTodoToolCatalog.completeToolName,
         PersonalTodoToolCatalog.listToolName,

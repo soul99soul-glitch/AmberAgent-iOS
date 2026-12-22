@@ -1,3 +1,4 @@
+import SwiftUI
 import Foundation
 import Testing
 import XCTest
@@ -689,6 +690,76 @@ struct SpecialistBotAndReactionsTests {
 
     // MARK: - 4. Local react_to_message, Reaction Grouping & createdAtMs
 
+    @Test @MainActor func agentEmojiGraphemesAndWithdrawal() {
+        let store = IOSMessageInteractionStore(fileURL: makeTempURL("emoji.json"))
+        let user = UIMessage.companion.user(prompt: "冬至吃饺子")
+        let id = ChatMessageProjector.messageId(for: user)
+        func apply(_ input: String) -> Bool {
+            let result = IOSMessageReactionToolService.execute(arguments: input, conversationId: "chat",
+                                                               messages: [user], interactionStore: store)
+            return ChatToolCallParsing.jsonObject(result)?["ok"] as? Bool == true
+        }
+        for value in ["🥟", "🎂", "🫶", "🔥", "👨‍👩‍👧", "❤️‍🔥", "👍🏽", "🇨🇳", "1️⃣"] {
+            #expect(apply(#"{"emoji":"\#(value)"}"#))
+            #expect(store.metadata(for: id, in: "chat").reactions["agent"]?.emoji == value)
+        }
+        for value in ["饺子", "a", "1", "🥟🥟", "🥟好吃", "🇨", "🏽", "🔥\u{200D}"] {
+            #expect(!apply(#"{"emoji":"\#(value)"}"#))
+        }
+        #expect(apply("{}"))
+        #expect(store.metadata(for: id, in: "chat").reactions.isEmpty)
+        #expect(apply(#"{"emoji":"🥟"}"#))
+        #expect(apply(#"{"emoji":""}"#))
+        #expect(store.metadata(for: id, in: "chat").reactions.isEmpty)
+        var ledger = MacGatewayReactionFoldingLedger()
+        let target = MacGatewayMessageOriginRef(conversationId: "chat", originLedgerId: "cloud", eventId: id)
+        for actor in ["agent", "user"] {
+            let accepted = ledger.apply(reactionEventId: nil, target: target, actor: actor, emoji: "🥟",
+                                        seq: 1, updatedAtMs: 1, sourceLedgerId: "cloud")
+            #expect(accepted == (actor == "agent"))
+        }
+    }
+
+    @Test @MainActor func localQuoteBindsOnceAndRendersAboveAnswer() {
+        let store = IOSMessageInteractionStore(fileURL: makeTempURL("quote.json"))
+        let user = UIMessage.companion.user(prompt: "之前的问题")
+        let history = [user, UIMessage.companion.assistant(prompt: "先前的答复")]
+        let answer = UIMessage.companion.assistant(prompt: "回到你之前的问题")
+        let id = ChatMessageProjector.messageId(for: answer)
+        let quote = IOSQuoteReply(runID: "r", conversationID: "chat", revision: 1, history: history)
+        #expect(quote.index(in: history)?.contains("之前的问题") == true)
+        #expect(IOSSubAgentToolPolicy.isDenied(IOSQuoteReply.name))
+        func choose(_ key: String, run: String = "r") -> Bool {
+            quote.select(#"{"message_id":"\#(key)"}"#, run: run, conversation: "chat", revision: 1,
+                         messages: history).contains(#""ok":true"#)
+        }
+        func finish(_ revision: Int) {
+            quote.commit(run: "r", conversation: "chat", revision: revision, baseline: history,
+                         messages: history + [answer], store: store)
+        }
+        func height() -> CGFloat {
+            let view = MessageBubbleView(message: answer)
+                .environment(\.intelligentUIConversationID, "chat")
+                .environment(\.chatMessageInteractionStore, store)
+            return UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 360, height: 2000)).height
+        }
+        #expect(!choose("1", run: "other"))
+        #expect(!choose("99"))
+        #expect(choose("1"))
+        finish(2)
+        finish(1)
+        #expect(store.metadata(for: id, in: "chat").replyTo == nil)
+        let before = height()
+        #expect(choose("2"))
+        #expect(!choose("1"))
+        finish(1)
+        let ref = store.metadata(for: id, in: "chat").replyTo
+        #expect(ref?.eventId == user.id.toHexDashString())
+        #expect(ref?.originLedgerId == "local:chat")
+        #expect(ref?.preview == "之前的问题")
+        #expect(height() > before)
+    }
+
     @Test @MainActor func localReactionSkipsBotRelayMessages() {
         let store = IOSMessageInteractionStore(fileURL: makeTempURL("reactions.json"))
         let userMessage = UIMessage.companion.user(prompt: "真人消息")
@@ -759,7 +830,7 @@ struct SpecialistBotAndReactionsTests {
 
         // 4. Unsupported emoji rejected cleanly.
         let rBadEmoji = ChatToolCallParsing.jsonObject(IOSMessageReactionToolService.execute(
-            arguments: #"{"emoji":"🔥"}"#,
+            arguments: #"{"emoji":"🔥🔥"}"#,
             conversationId: convId,
             messages: messages,
             interactionStore: store

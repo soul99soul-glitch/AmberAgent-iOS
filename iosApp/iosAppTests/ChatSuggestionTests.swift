@@ -54,7 +54,21 @@ final class ChatSuggestionTests: XCTestCase {
                        ["把本轮修改列给我看看，先别提交"])
     }
 
-    func testAlternativesKeepOrderRemoveDuplicatesAndStopAtFive() {
+    func testRejectsAssistantOffersAndEmptyAgreementWhileKeepingUserChoices() {
+        let context = ChatSuggestionContext(source: source, entries: [
+            .init(role: "Assistant", text: "我可以帮你发送，或者先存为草稿。")
+        ])
+        for raw in ["我听着。", "你继续说吧", "收到！", "嗯嗯", "我听着，你继续说吧。",
+                    "好的，我帮你整理一下", "要不要我帮你发送？", "需要我帮你保存吗？", "我来为你解释",
+                    "助手：我来处理", "Assistant: Here is a draft", "Let me help you choose."] {
+            XCTAssertTrue(ChatSuggestionFilter.candidates(from: raw, context: context).isEmpty, raw)
+        }
+        let raw = "收到，先别发\n我可以帮你发送\n选第二个\n帮我存草稿\n你继续说具体步骤"
+        XCTAssertEqual(ChatSuggestionFilter.candidates(from: raw, context: context),
+                       ["收到，先别发", "选第二个", "帮我存草稿", "你继续说具体步骤"])
+    }
+
+    func testAlternativesKeepOrderRemoveDuplicatesAndStopAtFour() {
         let context = ChatSuggestionContext(source: source, entries: [
             .init(role: "User", text: "给我几个可行方案"),
             .init(role: "Assistant", text: "可以先修输入，或者先调样式，也可以暂缓修改。")
@@ -62,7 +76,7 @@ final class ChatSuggestionTests: XCTestCase {
         let raw = "好的\n1. 先修输入\n2. 先修输入！\n3. 先调样式\n4. 暂缓修改\n5. 再给个方案\n6. 先看日志\n7. 超出上限的第六条"
         XCTAssertEqual(
             ChatSuggestionFilter.candidates(from: raw, context: context),
-            ["先修输入", "先调样式", "暂缓修改", "再给个方案", "先看日志"]
+            ["先修输入", "先调样式", "暂缓修改", "再给个方案"]
         )
         XCTAssertEqual(ChatSuggestionFilter.candidates(from: "先修输入\n先调样式", context: context), ["先修输入", "先调样式"])
         XCTAssertTrue(ChatSuggestionFilter.candidates(from: "[NO_SUGGESTION]\n先修输入", context: context).isEmpty)
@@ -89,7 +103,7 @@ final class ChatSuggestionTests: XCTestCase {
         try await waitUntil { !vm.chatSuggestions.isEmpty }
         XCTAssertEqual(vm.chatSuggestions, ["把本轮修改列给我看看，先别提交"])
         XCTAssertTrue(provider.prompt.contains("不要推送"))
-        XCTAssertTrue(provider.prompt.contains("3 to 5"))
+        XCTAssertTrue(provider.prompt.contains("0 to 4"))
         XCTAssertEqual(provider.calls, 1)
         vm.generateChatSuggestions(state: vm.currentRun.state)
         XCTAssertEqual(provider.calls, 1)

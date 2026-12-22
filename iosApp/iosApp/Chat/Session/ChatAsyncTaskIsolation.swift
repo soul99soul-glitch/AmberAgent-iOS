@@ -514,7 +514,7 @@ extension ChatViewModel {
                 if let lastIdx = newGenerated.indices.last,
                    newGenerated[lastIdx].role == MessageRole.assistant,
                    newGenerated[lastIdx].getTools().isEmpty,
-                   newGenerated[lastIdx].finishedAt != nil {
+                   (newGenerated[lastIdx].finishedAt != nil || IOSChatRenderPreferences.shared.isSegmentedReplyDelivery) {
                     newGenerated.insert(keepalive, at: lastIdx)
                 } else {
                     newGenerated.append(keepalive)
@@ -956,6 +956,13 @@ extension ChatViewModel {
             return nil
         }
 
+        // A keepalive must never take live-tail ownership from an unfinished letter.
+        if IOSChatRenderPreferences.shared.isSegmentedReplyDelivery,
+           let tail = slot.generatedMessages.last, tail.role == .assistant, tail.finishedAt == nil,
+           slot.currentRoundAssistantMessageId == ChatMessageProjector.messageId(for: tail),
+           tail.parts.contains(where: { ($0 as? UIMessagePart.Text)?.text.isEmpty == false }) {
+            return nil
+        }
         slot.hasEmittedKeepaliveInCurrentSilenceWindow = true
         let keepalivePart = UIMessagePart.Text(
             text: ChatAsyncTaskSlot.keepaliveDefaultText,

@@ -423,7 +423,7 @@ extension ChatToolRuntime {
         for name in AgentSoulToolCatalog.toolNames
             .union(BotCollaborationToolCatalog.toolNames)
             .union(IOSMiniAppTools.names)
-            .union([IOSMessageReactionToolCatalog.toolName])
+            .union([IOSMessageReactionToolCatalog.toolName, IOSQuoteReply.name])
             .union(IOSCurrentTimeToolCatalog.supportedToolNames)
             .union(PersonalTodoToolCatalog.toolNames)
             .union([LeaveNoteToolCatalog.toolName])
@@ -851,7 +851,7 @@ extension ChatToolRuntime {
         .union(AgentSoulToolCatalog.toolNames)
         .union(BotCollaborationToolCatalog.toolNames)
         .union(IOSMiniAppTools.names)
-        .union([IOSMessageReactionToolCatalog.toolName])
+        .union([IOSMessageReactionToolCatalog.toolName, IOSQuoteReply.name])
         .union(IOSCurrentTimeToolCatalog.supportedToolNames)
         .union([CurrentLocationTool.name])
         .union(PersonalTodoToolCatalog.toolNames)

@@ -339,7 +339,7 @@ extension ChatViewModel {
         }
     }
 
-    /// Streams at most one concise ack line or 96 characters, cancelling early if providers ignore max_tokens.
+    /// Wait for the terminal reason before publishing. A newline can precede a length stop.
     static func streamImmediateAckText(
         step: IOSAgentProviderStep,
         request: IOSAgentProviderStep.PreparedStepRequest,
@@ -353,15 +353,17 @@ extension ChatViewModel {
                 citationTracker: nil,
                 onAssistantStage: nil,
                 onAssistantText: { text in
-                    if let early = PersonaStatusOwner.earlyStopImmediateAckChunk(from: text) {
-                        continuation.yield(early)
+                    if text.count >= 96 {
+                        continuation.yield(nil)
                         continuation.finish()
                     }
                 },
                 onAssistantReasoning: nil,
                 onAssistantMessageSnapshot: nil
             )
-            continuation.yield(chunk?.choices.first?.message?.toText())
+            if let chunk, !ChatGenerationSupport.reachedOutputLimit(chunk) {
+                continuation.yield(chunk.choices.first?.message?.toText())
+            }
             continuation.finish()
         }
         defer {

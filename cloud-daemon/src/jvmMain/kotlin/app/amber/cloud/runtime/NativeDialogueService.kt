@@ -350,6 +350,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         containsPrivateDeviceData: Boolean = false,
         mailConsentReceipt: String? = null,
         historyDeviceId: String? = null,
+        replyTo: DialogueReplyRefInput? = null,
     ) {
         triggers.mapNotNull {it.sourceMessageId?.removePrefix("native:")}.forEach {id->
             events.pending("message").firstOrNull {it.id==id}?.let {
@@ -373,6 +374,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                         privateAudienceOnly = privateReply,
                         mailConsentReceipt = mailConsentReceipt,
                         historyDeviceId = historyDeviceId,
+                        replyTo = replyTo,
                     )
                     enqueued.remove(id)
                     val state = feedback[id]

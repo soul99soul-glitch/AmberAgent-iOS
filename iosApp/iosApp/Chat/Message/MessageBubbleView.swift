@@ -922,6 +922,9 @@ private struct MessageBubbleStatefulContent: View {
                             ready: headerReady
                         ))
                     }
+                    if !awaitingSegmentedFirstBlock {
+                        LocalMessageInteractions(messageID: messageHexID, showsQuote: true, onToggle: nil)
+                    }
                     if !awaitingSegmentedFirstBlock, headerPresentation.showsVariantSwitcher {
                         variantSwitcher
                     }

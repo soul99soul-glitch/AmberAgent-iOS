@@ -222,7 +222,11 @@ final class IOSVoiceTTSTests: XCTestCase {
         let player = StreamingAudioPlayer(synthesizer: CancellingCloudTTSSynthesizer(), backend: MockStreamingAudioBackend())
         let done = XCTestExpectation(description: "Playback queue drained")
         var fallbackText: [String] = []
+        var started: [String] = []
+        player.onSentenceStarted = { started.append("\($0):\($1)") }
         player.onFallbackToSystem = { text, _, finished in
+            XCTAssertEqual(started.count, fallbackText.count)
+            player.systemFallbackDidStart()
             fallbackText.append(text)
             finished()
         }
@@ -234,6 +238,7 @@ final class IOSVoiceTTSTests: XCTestCase {
         player.markStreamFinished()
         await fulfillment(of: [done], timeout: 2)
         XCTAssertEqual(fallbackText, ["第一句", "第二句"])
+        XCTAssertEqual(started, ["0:第一句", "1:第二句"])
         XCTAssertFalse(player.isPlayingOrPending)
     }
 

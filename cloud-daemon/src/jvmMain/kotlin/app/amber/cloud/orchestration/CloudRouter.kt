@@ -142,6 +142,8 @@ data class RouterDecision(
     val completedTextTurn: Boolean = true,
     val mailConsentReceipt: String? = null,
     val historyDeviceId: String? = null,
+    val reaction: String? = null,
+    val replyTo: DialogueReplyRefInput? = null,
 )
 
 fun interface RouterBrain {
@@ -211,7 +213,7 @@ class CloudRouter(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val onReply: suspend (conversationId: String, text: String) -> Unit = { _, _ -> },
     private val agentCoordinator: AgentRouterCoordinator? = null,
-    private val onTurnCompleted: suspend (RouterTurnInput, List<String>) -> Unit = { _, _ -> },
+    private val onTurnCompleted: suspend (RouterTurnInput, List<String>, String?) -> Unit = { _, _, _ -> },
     private val onEventsHandled: suspend (List<RouterTriggerEvent>, List<String>) -> Unit = { _, _ -> },
     private val onEventsHandledWithPrivacy: (suspend (List<RouterTriggerEvent>, List<String>, RouterDecision) -> Unit)? = null,
     private val soulStore: CloudSoulStore? = null,
@@ -510,7 +512,7 @@ class CloudRouter(
         if (decision.completedTextTurn && !decision.containsPrivateDeviceData && outwardReplies.any(String::isNotBlank) &&
             decision.dispatch.isEmpty() && decision.steer.isEmpty() && decision.cancel.isEmpty() &&
             decision.proposeAgent == null && events.any { it.kind == "user_message" }) {
-            onTurnCompleted(input, outwardReplies)
+            onTurnCompleted(input, outwardReplies, decision.reaction)
         }
         events.filter { it.kind == "batch_rollup" }
             .mapNotNull { it.batchId }

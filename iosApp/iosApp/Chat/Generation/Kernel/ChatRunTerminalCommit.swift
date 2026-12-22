@@ -240,6 +240,12 @@ final class ChatRunTerminalCommit {
             bindings.bumpMessageRevision(.toolResultAppended, 1)
             _ = await bindings.persistMessages(conversationId)
         }
+        if didPersist, !miniAppFailed, let store = dependencies.conversationStoreProvider?(),
+           store.currentConversationID == conversationId {
+            toolRuntime.quoteReply?.commit(run: runId, conversation: conversationHex,
+                                           revision: store.conversationSwitchedRevision, baseline: run.displayBaseline,
+                                           messages: finalSnapshot, store: store.interactionStore)
+        }
         let terminalStatus: AgentRunStatus = didPersist
             ? (miniAppFailed ? .failed : .completed)
             : .recoveryPending

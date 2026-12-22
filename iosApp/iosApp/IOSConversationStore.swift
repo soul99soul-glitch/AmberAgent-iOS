@@ -111,6 +111,7 @@ final class IOSConversationStore {
 
     private static let defaultHotWindowMinTail: Int32 = 80
     private static let defaultHotWindowHardCap: Int32 = 400
+    private static let coldStartTailLimit: Int32 = 24
     private static let olderPageSize: Int32 = 60
 
     private static let appMigrationRelay = IOSConversationMigrationRelay()
@@ -182,6 +183,15 @@ final class IOSConversationStore {
     @ObservationIgnored private var windowStartSeqByConversation: [String: Int64] = [:]
     @ObservationIgnored private var executionLineIDs: Set<String> = []
     @ObservationIgnored private var totalNodeCountByConversation: [String: Int32] = [:]
+    @ObservationIgnored private var coldStartTailOnlyConversationIDs: Set<String> = []
+    @ObservationIgnored private var coldStartReconciliationTask: Task<Void, Never>?
+    @ObservationIgnored private var coldStartCacheRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSyncedColdStartTopID: String?
+    @ObservationIgnored private var deferredAuxiliaryHydrationStarted = false
+
+    func isColdStartTailOnly(for id: KotlinUuid) -> Bool {
+        coldStartTailOnlyConversationIDs.contains(sequenceKey(for: id))
+    }
 
     func isExecutionLine(_ id: KotlinUuid) -> Bool {
         executionLineIDs.contains(sequenceKey(for: id))
@@ -380,7 +390,8 @@ final class IOSConversationStore {
             // Isolated test stores must not read the app's production Room database.
             self.subagentConversationIDsProvider = { [] }
         }
-        startAuxiliaryMetadataHydration()
+        // Defer Home-only auxiliary JSON reads (`list-previews`, `list-icons`, `latest-image-gen`)
+        // until after first-screen chat history commits, avoiding disk contention during cold start.
         migrationRelay.onProgress = { [weak self] completed, total in
             self?.handleMigrationProgress(completed: completed, total: total)
         }
@@ -449,20 +460,353 @@ final class IOSConversationStore {
 
     // MARK: - Bootstrap
 
-    /// App 启动时调用：加载摘要列表，选最近一条作为 current；无历史则新建空会话。
+    /// Fast-lane cold-start entry point used by `AppShell.prepareRuntime()`.
+    ///
+    /// - Tier 0 (cache hit, ~1–3 ms): reads `{baseDir}/cold-start-tail-v1.bin` directly without
+    ///   opening SQLite, running PRAGMAs, or scanning all 228 summaries, commits the latest 24
+    ///   nodes immediately (`isBootstrapped = true`), then reconciles full summaries + validation
+    ///   stamp + auxiliary metadata in the background.
+    /// - Tier 1 (cache miss / corrupt): loads summaries without waiting on Home-only metadata,
+    ///   decodes only the latest 24 tail nodes (skipping full episode expansion & branch scan on
+    ///   the critical path), commits Frame 1, and warms the binary cache in the background.
+    func bootstrapForColdStart(allowNewConversationDuringImport: Bool = false) async {
+        coldStartReconciliationTask?.cancel()
+        coldStartReconciliationTask = nil
+        didLoadSummaries = false
+        isBootstrapped = false
+
+        let selectionRevision = conversationSwitchedRevision
+        let selectionUnchanged = { self.conversationSwitchedRevision == selectionRevision }
+        let startEpoch = importEpoch
+
+        // Tier 0: Direct binary tail cache hit (0 SQLite open, 0 PRAGMAs, 0 full-summary scan).
+        if let snapshot = try? await storage.readColdStartTailCache(),
+           selectionUnchanged(),
+           acceptsImportEpoch(startEpoch, allowDuringImport: allowNewConversationDuringImport),
+           !isDeletedConversation(snapshot.window.conversation.id) {
+            let conv = snapshot.window.conversation
+            let key = sequenceKey(for: conv.id)
+            recordWindow(snapshot.window)
+            cachedBranchIdentifierByConversation[key] = snapshot.branchIdentifier
+            if snapshot.window.hasOlder {
+                coldStartTailOnlyConversationIDs.insert(key)
+            } else {
+                coldStartTailOnlyConversationIDs.remove(key)
+            }
+            // Seed preliminary summary list with the cached conversation; keep `didLoadSummaries = false`
+            // so `visibleSummariesForListing()` / deep links await the background full-summary load.
+            allSummaries = [snapshot.summary]
+            summaries = [snapshot.summary]
+            summariesRevision &+= 1
+            lastSyncedColdStartTopID = key
+            setCurrentAsSwitch(conv)
+            migrationStatusText = nil
+            isBootstrapped = true
+
+            let committedSelectionRevision = conversationSwitchedRevision
+            let initialWriteSeq = writeSequences[key, default: 0]
+            coldStartReconciliationTask = Task(priority: .utility) { [weak self] in
+                await self?.reconcileColdStartSnapshotInBackground(
+                    snapshot: snapshot,
+                    selectionRevision: committedSelectionRevision,
+                    startEpoch: startEpoch,
+                    initialWriteSeq: initialWriteSeq
+                )
+            }
+            return
+        }
+
+        // Tier 1: Cache miss or corrupted cache — load summaries + 24-node tail only.
+        defer {
+            migrationStatusText = nil
+            isBootstrapped = true
+            ensureAuxiliaryMetadataHydrationStarted()
+        }
+        _ = await loadSummaryProjectionIfNeeded()
+        if storage.isReadOnlyLegacyFallback {
+            publishIOError(operation: "升级对话存储", detail: "历史对话暂以只读方式打开，下次启动会重新尝试升级。")
+        }
+        guard didLoadSummaries, selectionUnchanged() else { return }
+
+        if let first = summaries.first,
+           let tailWindow = try? await storage.loadColdStartTailWindow(
+               id: first.id,
+               limit: Self.coldStartTailLimit
+           ),
+           !isDeletedConversation(first.id),
+           acceptsImportEpoch(startEpoch, allowDuringImport: allowNewConversationDuringImport),
+           selectionUnchanged() {
+            let key = sequenceKey(for: first.id)
+            recordWindow(tailWindow)
+            if tailWindow.hasOlder {
+                coldStartTailOnlyConversationIDs.insert(key)
+            } else {
+                coldStartTailOnlyConversationIDs.remove(key)
+            }
+            setCurrentAsSwitch(tailWindow.conversation)
+            coldStartReconciliationTask = Task(priority: .utility) { [weak self] in
+                await self?.completeColdStartCacheMissFollowUp(for: first.id, startEpoch: startEpoch)
+            }
+            return
+        }
+
+        // Empty or dangling index fallback (identical to standard bootstrap).
+        await scheduleIndexMaintenance().value
+        guard didLoadSummaries, selectionUnchanged() else { return }
+        for candidate in summaries {
+            if let tailWindow = try? await storage.loadColdStartTailWindow(
+                id: candidate.id,
+                limit: Self.coldStartTailLimit
+            ),
+               !isDeletedConversation(candidate.id),
+               acceptsImportEpoch(startEpoch, allowDuringImport: allowNewConversationDuringImport),
+               selectionUnchanged() {
+                let key = sequenceKey(for: candidate.id)
+                recordWindow(tailWindow)
+                if tailWindow.hasOlder {
+                    coldStartTailOnlyConversationIDs.insert(key)
+                } else {
+                    coldStartTailOnlyConversationIDs.remove(key)
+                }
+                setCurrentAsSwitch(tailWindow.conversation)
+                coldStartReconciliationTask = Task(priority: .utility) { [weak self] in
+                    await self?.completeColdStartCacheMissFollowUp(for: candidate.id, startEpoch: startEpoch)
+                }
+                return
+            }
+            guard selectionUnchanged() else { return }
+        }
+        await newConversation(commitIf: selectionUnchanged, allowDuringImport: allowNewConversationDuringImport)
+    }
+
+    /// Ensures the full summary projection (all conversations + Room subagent filtering) has
+    /// finished loading before Home listing, deep-link routing, or startup reconciliation inspects it.
+    func awaitFullSummariesLoadedIfNeeded() async {
+        if let reconciliation = coldStartReconciliationTask, !didLoadSummaries {
+            await reconciliation.value
+        }
+        if !didLoadSummaries {
+            await refreshSummaries()
+        }
+    }
+
+    /// Waits for any in-flight cold-start background reconciliation (used by tests/diagnostics).
+    func awaitColdStartReconciliationForTesting() async {
+        await coldStartReconciliationTask?.value
+        await coldStartCacheRefreshTask?.value
+    }
+
+    private func reconcileColdStartSnapshotInBackground(
+        snapshot: ColdStartTailSnapshot,
+        selectionRevision: Int,
+        startEpoch: UInt64,
+        initialWriteSeq: UInt64
+    ) async {
+        guard !Task.isCancelled else { return }
+        let cachedID = snapshot.summary.id
+        let cachedKey = sequenceKey(for: cachedID)
+
+        await refreshSummaries()
+        guard !Task.isCancelled, acceptsImportEpoch(startEpoch) else { return }
+        if storage.isReadOnlyLegacyFallback {
+            publishIOError(operation: "升级对话存储", detail: "历史对话暂以只读方式打开，下次启动会重新尝试升级。")
+        }
+        ensureAuxiliaryMetadataHydrationStarted()
+
+        let stillIdleOnCached = {
+            self.conversationSwitchedRevision == selectionRevision
+                && self.currentConversation?.id == cachedID
+                && self.writeSequences[cachedKey, default: 0] == initialWriteSeq
+                && !self.isMessageMutationInProgress(for: cachedID)
+                && self.messageSnapshotWriteCounts[cachedKey, default: 0] == 0
+                && !self.isDeletedConversation(cachedID)
+        }
+
+        guard stillIdleOnCached() else {
+            _ = scheduleIndexMaintenance(delayNanoseconds: 2_000_000_000)
+            return
+        }
+
+        guard let topSummary = summaries.first else {
+            await scheduleIndexMaintenance().value
+            guard !Task.isCancelled, acceptsImportEpoch(startEpoch), stillIdleOnCached() else { return }
+            if let recovered = summaries.first {
+                await replaceColdStartConversation(with: recovered.id, isSameConversation: recovered.id == cachedID, startEpoch: startEpoch, guardIdle: stillIdleOnCached)
+            } else {
+                try? await storage.invalidateColdStartTailCache(ifMatchesId: nil)
+                lastSyncedColdStartTopID = nil
+                await newConversation(commitIf: stillIdleOnCached)
+            }
+            return
+        }
+
+        if topSummary.id == cachedID {
+            let stamp = try? await storage.readColdStartValidationStamp(id: cachedID)
+            guard !Task.isCancelled, acceptsImportEpoch(startEpoch) else { return }
+            if let stamp, stamp.matches(snapshot: snapshot) {
+                // Fast-lane cache is 100% authoritative — zero reload, zero UI flicker.
+                _ = scheduleIndexMaintenance(delayNanoseconds: 2_000_000_000)
+                return
+            }
+            // External or interrupted mutation detected: auto-heal silently and rebuild cache.
+            if stillIdleOnCached() {
+                await replaceColdStartConversation(
+                    with: cachedID,
+                    isSameConversation: true,
+                    startEpoch: startEpoch,
+                    guardIdle: stillIdleOnCached
+                )
+            }
+            _ = try? await storage.refreshColdStartTailCache(id: cachedID, limit: Self.coldStartTailLimit)
+        } else {
+            // Another main conversation is now top (or cached conversation was deleted externally).
+            if stillIdleOnCached() {
+                await replaceColdStartConversation(
+                    with: topSummary.id,
+                    isSameConversation: false,
+                    startEpoch: startEpoch,
+                    guardIdle: stillIdleOnCached
+                )
+            }
+            lastSyncedColdStartTopID = sequenceKey(for: topSummary.id)
+            _ = try? await storage.refreshColdStartTailCache(id: topSummary.id, limit: Self.coldStartTailLimit)
+        }
+
+        _ = scheduleIndexMaintenance(delayNanoseconds: 2_000_000_000)
+    }
+
+    private func replaceColdStartConversation(
+        with id: KotlinUuid,
+        isSameConversation: Bool,
+        startEpoch: UInt64,
+        guardIdle: () -> Bool
+    ) async {
+        guard let freshWindow = try? await storage.loadColdStartTailWindow(
+            id: id,
+            limit: Self.coldStartTailLimit
+        ) else { return }
+        let fullBranchID = try? await storage.branchIdentifier(id: id)
+        guard !Task.isCancelled,
+              acceptsImportEpoch(startEpoch),
+              !isDeletedConversation(id),
+              guardIdle() else { return }
+        let key = sequenceKey(for: id)
+        if let fullBranchID {
+            cachedBranchIdentifierByConversation[key] = fullBranchID
+        }
+        recordWindow(freshWindow)
+        if freshWindow.hasOlder {
+            coldStartTailOnlyConversationIDs.insert(key)
+        } else {
+            coldStartTailOnlyConversationIDs.remove(key)
+        }
+        if isSameConversation {
+            setCurrent(freshWindow.conversation)
+            pendingBackgroundContentConversationIds.insert(String(describing: id))
+            backgroundContentRevision &+= 1
+        } else {
+            setCurrentAsSwitch(freshWindow.conversation)
+        }
+    }
+
+    private func completeColdStartCacheMissFollowUp(for id: KotlinUuid, startEpoch: UInt64) async {
+        guard !Task.isCancelled, acceptsImportEpoch(startEpoch), !isDeletedConversation(id) else { return }
+        if let fullBranchID = try? await storage.branchIdentifier(id: id),
+           !Task.isCancelled,
+           acceptsImportEpoch(startEpoch) {
+            let key = sequenceKey(for: id)
+            cachedBranchIdentifierByConversation[key] = fullBranchID
+            if currentConversation?.id == id {
+                cachedRecapBranchIDEntry = (currentRevision, fullBranchID)
+            }
+        }
+        if !Task.isCancelled, acceptsImportEpoch(startEpoch), !isDeletedConversation(id) {
+            lastSyncedColdStartTopID = sequenceKey(for: id)
+            _ = try? await storage.refreshColdStartTailCache(id: id, limit: Self.coldStartTailLimit)
+        }
+        _ = scheduleIndexMaintenance(delayNanoseconds: 2_000_000_000)
+    }
+
+    /// When the active conversation was opened via the 24-node cold-start tail cache and still
+    /// has older persisted nodes, fetches the active hot-window prefix from SQLite off-main so
+    /// an immediate LLM send right after cold start retains complete active-episode context.
+    func activeContextMessages(
+        for id: KotlinUuid,
+        currentWindowMessages: [UIMessage]
+    ) async -> [UIMessage] {
+        let key = sequenceKey(for: id)
+        guard coldStartTailOnlyConversationIDs.contains(key),
+              hasOlderByConversation[key] == true,
+              !isDeletedConversation(id) else {
+            return currentWindowMessages
+        }
+        guard let hotWindow = try? await storage.loadHotWindow(
+            id: id,
+            minTail: Self.defaultHotWindowMinTail,
+            hardCap: Self.defaultHotWindowHardCap
+        ) else {
+            return currentWindowMessages
+        }
+        let hotMessages = hotWindow.conversation.currentMessages as? [UIMessage] ?? []
+        guard !hotMessages.isEmpty else { return currentWindowMessages }
+        if let firstCurrentID = currentWindowMessages.first?.id,
+           let overlapIndex = hotMessages.firstIndex(where: { $0.id == firstCurrentID }) {
+            guard overlapIndex > 0 else { return currentWindowMessages }
+            return Array(hotMessages.prefix(overlapIndex)) + currentWindowMessages
+        }
+        let currentIDs = Set(currentWindowMessages.map(\.id))
+        let prefix = hotMessages.filter { !currentIDs.contains($0.id) }
+        return prefix.isEmpty ? currentWindowMessages : (prefix + currentWindowMessages)
+    }
+
+    private func scheduleColdStartTailCacheRefresh(for id: KotlinUuid) {
+        let targetKey = sequenceKey(for: id)
+        let epoch = importEpoch
+        coldStartCacheRefreshTask?.cancel()
+        coldStartCacheRefreshTask = Task(priority: .utility) { [weak self] in
+            guard let self,
+                  !Task.isCancelled,
+                  self.acceptsImportEpoch(epoch),
+                  !self.isDeletedConversation(id),
+                  self.lastSyncedColdStartTopID == targetKey else { return }
+            _ = try? await self.storage.refreshColdStartTailCache(
+                id: id,
+                limit: Self.coldStartTailLimit
+            )
+        }
+    }
+
+    private func syncColdStartCacheIfTopChanged() {
+        guard didLoadSummaries else { return }
+        if let top = summaries.first {
+            let topKey = sequenceKey(for: top.id)
+            if lastSyncedColdStartTopID != topKey {
+                lastSyncedColdStartTopID = topKey
+                scheduleColdStartTailCacheRefresh(for: top.id)
+            }
+        } else if lastSyncedColdStartTopID != nil {
+            lastSyncedColdStartTopID = nil
+            coldStartCacheRefreshTask?.cancel()
+            coldStartCacheRefreshTask = Task(priority: .utility) { [weak self] in
+                try? await self?.storage.invalidateColdStartTailCache(ifMatchesId: nil)
+            }
+        }
+    }
+
+    /// App 启动时调用（保留完整热窗口语义，供导入重载与单测使用）：加载摘要列表，选最近一条作为 current；无历史则新建空会话。
     func bootstrap(allowNewConversationDuringImport: Bool = false) async {
+        coldStartReconciliationTask?.cancel()
+        coldStartReconciliationTask = nil
         didLoadSummaries = false
         isBootstrapped = false
         defer {
             migrationStatusText = nil
             isBootstrapped = true
+            ensureAuxiliaryMetadataHydrationStarted()
         }
         let selectionRevision = conversationSwitchedRevision
         let selectionUnchanged = { self.conversationSwitchedRevision == selectionRevision }
         _ = await loadSummaryProjectionIfNeeded()
-        if let hydration = metadataHydrationTask {
-            await hydration.value
-        }
         if storage.isReadOnlyLegacyFallback {
             publishIOError(operation: "升级对话存储", detail: "历史对话暂以只读方式打开，下次启动会重新尝试升级。")
         }
@@ -489,10 +833,13 @@ final class IOSConversationStore {
         await newConversation(commitIf: selectionUnchanged, allowDuringImport: allowNewConversationDuringImport)
     }
 
-    private func scheduleIndexMaintenance() -> Task<Void, Never> {
+    private func scheduleIndexMaintenance(delayNanoseconds: UInt64 = 0) -> Task<Void, Never> {
         if let indexMaintenanceTask { return indexMaintenanceTask }
         let task = Task(priority: .background) { [weak self] in
-            guard let self else { return }
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard let self, !Task.isCancelled else { return }
             do {
                 if try await storage.reconcileIndex().boolValue { await refreshSummaries() }
             } catch {
@@ -516,6 +863,7 @@ final class IOSConversationStore {
     /// 写入 LLM 浓缩预览（与标题生成同链路产出）。空串会清除该会话预览。
     /// 已删除会话的 tombstone 会拒绝迟到写入，避免 orphan key 复活。
     func setListPreview(id: KotlinUuid, preview: String) {
+        ensureAuxiliaryMetadataHydrationStarted()
         let key = sequenceKey(for: id)
         guard !deletedConversationIds.contains(key) else { return }
         if metadataHydrationTask != nil {
@@ -538,6 +886,7 @@ final class IOSConversationStore {
     }
 
     func setListIconKey(id: KotlinUuid, key: String?) {
+        ensureAuxiliaryMetadataHydrationStarted()
         let storageKey = sequenceKey(for: id)
         guard !deletedConversationIds.contains(storageKey) else { return }
         if metadataHydrationTask != nil {
@@ -631,6 +980,9 @@ final class IOSConversationStore {
                 relationRestoreError = error
             }
         }
+        coldStartReconciliationTask?.cancel()
+        coldStartReconciliationTask = nil
+        ensureAuxiliaryMetadataHydrationStarted()
         await metadataHydrationTask?.value
         deletedConversationIds.removeAll()
         writeSequences.removeAll()
@@ -638,6 +990,8 @@ final class IOSConversationStore {
         executionLineIDs.removeAll()
         hasOlderByConversation.removeAll()
         totalNodeCountByConversation.removeAll()
+        coldStartTailOnlyConversationIDs.removeAll()
+        lastSyncedColdStartTopID = nil
         cachedBranchIdentifierByConversation.removeAll()
         importEpoch &+= 1
         for id in restoredIds {
@@ -789,6 +1143,7 @@ final class IOSConversationStore {
                   acceptsImportEpoch(operationImportEpoch, allowDuringImport: allowDuringImport),
                   commitIf() else { return false }
             cachedBranchIdentifierByConversation[sequenceKey(for: id)] = fullBranchID
+            coldStartTailOnlyConversationIDs.remove(sequenceKey(for: id))
             recordWindow(loadedWindow)
             setCurrentAsSwitch(loadedWindow.conversation)
             return true
@@ -920,6 +1275,9 @@ final class IOSConversationStore {
         let freshNodes = page.nodes.filter { !existingNodeIDs.contains($0.id.toHexDashString().lowercased()) }
         windowStartSeqByConversation[key] = page.firstSeq
         hasOlderByConversation[key] = page.hasOlder
+        if !page.hasOlder {
+            coldStartTailOnlyConversationIDs.remove(key)
+        }
         guard !freshNodes.isEmpty else { return 0 }
         let updated = conversationWithNodes(current, nodes: freshNodes + current.messageNodes, preserveUpdateTime: true)
         setCurrent(updated)
@@ -1623,6 +1981,7 @@ final class IOSConversationStore {
         onDeletionCommitted: ([KotlinUuid]) -> Void = { _ in }
     ) async -> Bool {
         let operationImportEpoch = importEpoch
+        ensureAuxiliaryMetadataHydrationStarted()
         await metadataHydrationTask?.value
         let descendants: [KotlinUuid]
         do {
@@ -1698,6 +2057,7 @@ final class IOSConversationStore {
             windowStartSeqByConversation.removeValue(forKey: key)
             hasOlderByConversation.removeValue(forKey: key)
             totalNodeCountByConversation.removeValue(forKey: key)
+            coldStartTailOnlyConversationIDs.remove(key)
             cachedBranchIdentifierByConversation.removeValue(forKey: key)
             executionLineIDs.remove(key)
         }
@@ -2246,6 +2606,12 @@ final class IOSConversationStore {
         String(describing: id)
     }
 
+    private func ensureAuxiliaryMetadataHydrationStarted() {
+        guard !deferredAuxiliaryHydrationStarted else { return }
+        deferredAuxiliaryHydrationStarted = true
+        startAuxiliaryMetadataHydration()
+    }
+
     private func startAuxiliaryMetadataHydration() {
         let previewsURL = listPreviewsFileURL
         let iconsURL = listIconsFileURL
@@ -2449,7 +2815,8 @@ final class IOSConversationStore {
     }
 
     func visibleSummariesForListing() async -> [ConversationSummary] {
-        await loadSummaryProjectionIfNeeded()
+        await awaitFullSummariesLoadedIfNeeded()
+        return summaries
     }
 
     private func applySummaryVisibility() {
@@ -2457,6 +2824,7 @@ final class IOSConversationStore {
             !subagentConversationIDs.contains(subagentConversationKey(for: summary.id))
         }
         summariesRevision &+= 1
+        syncColdStartCacheIfTopChanged()
     }
 
     // MARK: - Persisted Latest Image Generation Projection (O(1) Home Resume)
@@ -2465,7 +2833,8 @@ final class IOSConversationStore {
         latest: ChatImageGenerationResumeContext?,
         scannedVersions: [String: Int64]
     ) {
-        (latestImageGenerationStore.latest?.context, latestImageGenerationStore.scannedVersions)
+        ensureAuxiliaryMetadataHydrationStarted()
+        return (latestImageGenerationStore.latest?.context, latestImageGenerationStore.scannedVersions)
     }
 
     func commitImageGenerationProjectionScan(

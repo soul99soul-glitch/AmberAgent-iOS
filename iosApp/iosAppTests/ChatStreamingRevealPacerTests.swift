@@ -38,6 +38,36 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         }
     }
 
+    func testCompletedOpeningAckRevealsFullTextAfterLosingLiveRow() async throws {
+        let text = "成，俺这就去跟太医院说一声。"
+        let firstEight = String(text.prefix(8))
+        var rendered = ""
+        var pending = false
+        func row(_ target: String, streaming: Bool, live: Bool) -> some View {
+            ChatStreamingRevealPacer(text: target, isStreaming: streaming, reduceMotion: false,
+                                     liveRenderingEnabled: live, initiallyRevealedUTF16Count: 8) { value, active in
+                let _ = (rendered = value, pending = active)
+                Text(verbatim: value)
+            }
+        }
+
+        let host = UIHostingController(rootView: row(firstEight, streaming: true, live: true))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await pump(host: host, milliseconds: 64)
+        host.rootView = row(text, streaming: true, live: false)
+        try await pump(host: host, milliseconds: 64)
+        XCTAssertEqual(rendered, firstEight)
+        XCTAssertTrue(pending)
+        host.rootView = row(text, streaming: false, live: false)
+        try await pump(host: host, milliseconds: 64)
+        XCTAssertEqual(rendered, text)
+        XCTAssertFalse(pending)
+    }
+
     func testTextAppendedAfterTableKeepsPacingThroughStreamCompletion() async throws {
         let table = """
         | 方案 | 说明 |

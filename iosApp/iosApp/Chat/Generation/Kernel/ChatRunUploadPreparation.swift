@@ -9,6 +9,7 @@ private final class JevRecallResultBox {
 
 @MainActor
 final class ChatRunUploadPreparation {
+    let quoteReply: IOSQuoteReply?
     let runId: String
     let conversationId: KotlinUuid?
     let settings: Settings
@@ -30,6 +31,7 @@ final class ChatRunUploadPreparation {
     private var recallWarmup: (userID: String?, task: Task<Void, Never>)?
 
     init(
+        quoteReply: IOSQuoteReply? = nil,
         runId: String,
         conversationId: KotlinUuid?,
         settings: Settings,
@@ -45,6 +47,7 @@ final class ChatRunUploadPreparation {
         isCurrentRun: @escaping () -> Bool,
         onPreparedUpload: @escaping @MainActor (ProviderSetting, TextGenerationParams, [UIMessage]) async throws -> Void
     ) {
+        self.quoteReply = quoteReply
         self.runId = runId
         self.conversationId = conversationId
         self.settings = settings
@@ -122,8 +125,11 @@ final class ChatRunUploadPreparation {
         }
         try Task.checkCancellation()
         guard isCurrentRun() else { return messages }
+        let expandedMessages = await bindings.expandColdStartContextMessages(messages)
+        try Task.checkCancellation()
+        guard isCurrentRun() else { return messages }
         let messages = ChatEpisodeContextSupport.activeEpisodeMessages(
-            from: messages,
+            from: expandedMessages,
             conversationId: conversationId?.toHexDashString()
         )
         let isFastFirstUpload = fastFirstRound && uploadRoundIndex == 0
@@ -329,7 +335,7 @@ final class ChatRunUploadPreparation {
             && continuityAfter == continuityBefore
 
         let memoryRecallOverride: ChatMemoryContextBuilder.RecallResult
-        let runtimeInjectedMessages: [UIMessage]
+        var runtimeInjectedMessages: [UIMessage]
         if canReuseRuntimeBaseline {
             memoryRecallOverride = fallbackMemoryRecallResult
             runtimeInjectedMessages = runtimeBaseline
@@ -349,6 +355,10 @@ final class ChatRunUploadPreparation {
                 memoryRecallOverride: memoryRecallOverride,
                 recordRuleHits: true
             )
+        }
+        if effectiveParams.tools.contains(where: { $0.name == IOSQuoteReply.name }),
+           let index = quoteReply?.index(in: projectedMessages) {
+            runtimeInjectedMessages.insert(PromptTranscript.shared.sectionMessage(name: "quoteIndex", text: index), at: 0)
         }
         let rawPreparedMessages = try await bindings.prepareImageAttachments(
             runtimeInjectedMessages,

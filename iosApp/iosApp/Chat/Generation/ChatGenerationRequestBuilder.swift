@@ -783,6 +783,7 @@ extension ChatViewModel {
                     canCreateSpecialistBot || $0.name != BotCollaborationToolCatalog.createToolName
                 })
                 toolDeclarations.append(IOSMessageReactionToolCatalog.declaration)
+                toolDeclarations.append(IOSQuoteReply.declaration)
                 toolDeclarations.append(contentsOf: PersonalTodoToolCatalog.declarations)
                 toolDeclarations.append(LeaveNoteToolCatalog.declaration)
                 toolDeclarations.append(contentsOf: IOSRelayToolCatalog.declarations(onlineDevices: onlineDevices))
@@ -873,7 +874,7 @@ extension ChatViewModel {
                 "spawn_agent",
                 BotCollaborationToolCatalog.listToolName,
                 BotCollaborationToolCatalog.sendMessageToolName,
-                IOSMessageReactionToolCatalog.toolName,
+                IOSMessageReactionToolCatalog.toolName, IOSQuoteReply.name,
                 PersonalTodoToolCatalog.addToolName,
                 PersonalTodoToolCatalog.completeToolName,
                 PersonalTodoToolCatalog.listToolName,

@@ -182,6 +182,9 @@ struct ChatGenerationBindings {
     var setProvisionalAssistant: @MainActor (UIMessage) -> Bool = { _ in false }
     var recordStreamHeartbeat: @MainActor () -> Void = {}
     var abandonCompletionFeedback: @MainActor (String) -> Void = { _ in }
+    /// Cold-start fast-lane sends hydrate the full active-episode prefix from SQLite
+    /// before prompt assembly so LLM context is never truncated to the 24-node first screen.
+    var expandColdStartContextMessages: @MainActor ([UIMessage]) async -> [UIMessage] = { $0 }
 }
 
 struct IOSGenerativeUiRequirement: Equatable {

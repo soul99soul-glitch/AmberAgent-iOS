@@ -35,6 +35,16 @@ const val DEFAULT_CLOUD_ORIGIN_LEDGER_ID: String = "cloud-main"
 val MESSAGE_REACTION_WHITELIST: Set<String> = setOf("👍", "🫶", "🎉", "❤️")
 val PROACTIVE_MESSAGE_REACTION_WHITELIST: Set<String> = setOf("👍", "👎", "🫶", "🎉", "❤️")
 
+// Java 21 Unicode properties. One grapheme alone would also accept letters and bare digits.
+private const val EMOJI_BASE = """[\p{IsEmoji}&&[^0-9#*\x{1F1E6}-\x{1F1FF}\p{IsEmoji_Modifier}]]"""
+private const val EMOJI_PART = """(?:\p{IsEmoji_Modifier_Base}\uFE0F?\p{IsEmoji_Modifier}|$EMOJI_BASE\uFE0F?)"""
+private val agentEmoji = Regex(
+    """(?:[0-9#*]\uFE0F?\u20E3|[\x{1F1E6}-\x{1F1FF}]{2}|🏴[\x{E0061}-\x{E007A}]+\x{E007F}|$EMOJI_PART(?:\u200D$EMOJI_PART)*)"""
+)
+private val singleGrapheme = Regex("""\X""")
+internal fun isSingleAgentEmoji(value: String): Boolean =
+    singleGrapheme.matches(value) && agentEmoji.matches(value)
+
 @Serializable data class DialogueReplyTo(
     val conversationId: String,
     val originLedgerId: String,
@@ -707,17 +717,52 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         }
     }
 
+    // Public native replies can be synced to other devices. Never offer private previews.
+    internal fun recentReplyTargets(input: DialogueInput): List<DialogueReplyTo> = synchronized(lock) {
+        val conversation = input.conversationId ?: PRIMARY_CONVERSATION_ID.toString()
+        db.prepare("""
+            SELECT payload FROM dialogue_events
+            WHERE seq < (SELECT seq FROM dialogue_events WHERE id=?)
+              AND COALESCE(json_extract(payload,'$.conversationId'), ?) = ?
+              AND COALESCE(json_extract(payload,'$.privateAudienceOnly'),0)=0
+              AND json_extract(payload,'$.kind') IN ('user_message','followup','assistant_reply','proactive_message','task_result')
+            ORDER BY seq DESC LIMIT 12
+        """.trimIndent()).use { stmt ->
+            stmt.bindText(1, input.id)
+            stmt.bindText(2, PRIMARY_CONVERSATION_ID.toString())
+            stmt.bindText(3, conversation)
+            buildList {
+                while (stmt.step()) {
+                    val event = json.decodeFromString<DialogueEvent>(stmt.getText(0))
+                    val preview = buildSanitizedReplyPreview(event.text)
+                    if (preview.isBlank()) continue
+                    val ledger = event.originLedgerId?.takeIf { it.isNotBlank() }
+                        ?: event.ledgerId?.takeIf { it.isNotBlank() } ?: DEFAULT_CLOUD_ORIGIN_LEDGER_ID
+                    add(DialogueReplyTo(conversation, ledger, event.id, event.role, preview))
+                }
+            }
+        }
+    }
+
     fun routerResult(
         input: DialogueInput,
         replies: List<String>,
         privateAudienceOnly: Boolean = false,
         mailConsentReceipt: String? = null,
         historyDeviceId: String? = null,
+        replyTo: DialogueReplyRefInput? = null,
     ) = transaction {
+        val authorized = replyTo?.takeIf {
+            replies.size == 1 && !privateAudienceOnly && it.eventId != input.id &&
+                findEvent(it.eventId)?.privateAudienceOnly == false
+        }?.let {
+            resolveAuthorizedReplyTo(it, input.conversationId ?: PRIMARY_CONVERSATION_ID.toString(), input.deviceId)
+        }
         replies.forEachIndexed { n, text ->
             appendEventRawLocked(
                 DialogueEvent(
                     id = "reply:${input.id}:$n",
+                    replyTo = authorized,
                     kind = DialogueEventKinds.ASSISTANT_REPLY,
                     role = "assistant",
                     text = text,
@@ -1221,7 +1266,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             latestOwnerUserEventLocked(targetConv)?.id != target.eventId ||
             hasAgentReactionInRecentOwnerMessages(targetConv, recentMessageWindow)) return@transaction null
         val cleanEmoji = chooseEmoji(latestAgentReactionEmoji(targetConv)) ?: return@transaction null
-        require(cleanEmoji in MESSAGE_REACTION_WHITELIST) { "invalid_agent_reaction_emoji" }
+        require(isSingleAgentEmoji(cleanEmoji)) { "invalid_agent_reaction_emoji" }
         val deterministicId = "reaction:agent:" + OrchestrationHash.sha256Hex(
             "$turnId\u0000$targetConv\u0000$targetLedger\u0000${targetEvent.id}"
         ).take(24)

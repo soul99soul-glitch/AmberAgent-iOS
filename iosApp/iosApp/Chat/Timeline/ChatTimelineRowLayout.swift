@@ -158,17 +158,8 @@ struct ChatTimelineChunkLayout: Layout {
     }
 
     func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        if tracksChunkInvalidation {
-            let token = ChatTimelineRowLayoutInvalidation.currentChunkToken(
-                orderedMessageIDs: orderedMessageIDs,
-                layoutSignature: layoutSignature
-            )
-            if cache.invalidationToken == token, !cache.sizes.isEmpty,
-               !orderedMessageIDs.contains(where: ChatTimelineRowLayoutInvalidation.remeasuresOnChildUpdate) {
-                return
-            }
-            cache.invalidationToken = token
-        }
+        // A row can reflow without a new message token. The enclosing chunk must
+        // negotiate its new height before placing the next chunk.
         cache.sizes.removeAll(keepingCapacity: true)
         cache.lastFiniteSize = nil
     }
@@ -248,6 +239,7 @@ struct ChatTimelineRowLayout: Layout {
     var messageID: String = "all"
     var tracksRowInvalidation: Bool = false
     var layoutSignature: Int = 0
+    var liveTailModel: ChatLiveTailModel?
 
     struct Proposal: Hashable {
         let widthKey: Int?
@@ -279,7 +271,9 @@ struct ChatTimelineRowLayout: Layout {
     }
 
     func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        if tracksRowInvalidation {
+        // Only the active streaming host reports its own line wraps. Once it
+        // finishes, a late child reflow can change height without a new token.
+        if tracksRowInvalidation, liveTailModel?.isGenerationActive == true {
             let token = ChatTimelineRowLayoutInvalidation.currentToken(
                 for: messageID,
                 layoutSignature: layoutSignature

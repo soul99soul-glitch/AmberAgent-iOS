@@ -1265,6 +1265,52 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         XCTAssertEqual(activity.resolvedPresentation(at: 10).title, "正在思考 · 对比两套方案成本")
     }
 
+    func testSegmentedLetterKeepsLiveTailAcrossKeepaliveDeadline() throws {
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let defaults = makeDefaults()
+        let viewModel = makeViewModel(defaults: defaults, sharedSettings: makeSharedSettings(defaults: defaults), store: store)
+        let state = viewModel.currentRun.state
+        let user = UIMessage.companion.user(prompt: "核查进展")
+        state.messages = [user]
+        let slot = ChatAsyncTaskSlot(conversationId: state.conversationId, inputDigest: "visible-growth",
+            anchorUserMessageId: ChatMessageProjector.messageId(for: user), phoneControlUserInitiated: false,
+            providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
+            params: IOSChatForegroundFixtures.makeParams(toolNames: []), toolExposureBridge: nil,
+            recipeCatalogSnapshot: nil, baselineMessages: [user])
+        viewModel.currentRun.registerSlot(slot)
+        let bindings = viewModel.makeGenerationBindings(state: state, taskSlot: slot)
+        let first = IOSChatForegroundFixtures.assistantText("已完成 A。\n\n")
+        func snapshot(_ text: String, reasoning: String? = nil) -> UIMessage {
+            var parts: [UIMessagePart] = [UIMessagePart.Text(text: text, metadata: nil)]
+            if let reasoning {
+                parts.append(UIMessagePart.Reasoning(reasoning: reasoning, createdAt: KotlinInstant.companion.fromEpochMilliseconds(epochMilliseconds: 0), finishedAt: nil, metadata: nil))
+            }
+            return UIMessage(id: first.id, role: first.role, parts: parts, annotations: first.annotations,
+                createdAt: first.createdAt, finishedAt: nil, modelId: first.modelId, usage: first.usage, translation: first.translation)
+        }
+        let prefs = UserDefaults.standard
+        let key = IOSDisplayPreferenceKeys.replyDeliveryMode
+        let previous = prefs.object(forKey: key)
+        prefs.set(IOSChatReplyDeliveryMode.segmentedBlocks.rawValue, forKey: key)
+        IOSChatRenderPreferences.shared.syncFromDefaults(prefs)
+        defer {
+            prefs.set(previous, forKey: key)
+            IOSChatRenderPreferences.shared.syncFromDefaults(prefs)
+        }
+        var body = ""
+        for seconds in [59, 61, 180] {
+            body += String(repeating: "长信正文🙂\n\n", count: 500)
+            XCTAssertTrue(bindings.setProvisionalAssistant(snapshot(body)))
+            slot.lastUserVisibleProgressUptime = 100
+            XCTAssertNil(viewModel.evaluateTaskKeepaliveIfNeeded(for: slot, in: state, now: 100 + Double(seconds)))
+            XCTAssertEqual(slot.lastSplicedTailID, first.id.toHexDashString())
+            XCTAssertEqual(slot.generatedMessages.last?.id, first.id)
+            XCTAssertTrue(ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: body, isStreaming: true).isEmpty)
+        }
+        XCTAssertEqual(ChatSegmentedMarkdownCommitPolicy.committedPrefix(in: body, isStreaming: false), body)
+    }
+
     func testSameIDProvisionalVisibleGrowthResetsKeepaliveButDuplicateBlankAndReasoningDoNot() throws {
         let (store, directory) = try makeStore()
         defer { try? FileManager.default.removeItem(at: directory) }

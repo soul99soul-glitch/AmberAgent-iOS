@@ -602,6 +602,8 @@ struct VoiceCallImmersiveOverlayView: View {
     private let sideInset: CGFloat = 20
     private let dockHeight: CGFloat = 60
     private let dockInset: CGFloat = 4
+    @State private var focusPosition = VoiceLyricsFocus.centered
+    @State private var returnRequest = 0
     @State private var dragOffsetY: CGFloat = 0
 
     var body: some View {
@@ -639,8 +641,14 @@ struct VoiceCallImmersiveOverlayView: View {
                 ZStack {
                     if session.showLiveTranscript && (session.reading.state != .idle || !session.recentCaptions.isEmpty ||
                         !session.liveUserTranscript.isEmpty || !session.liveAgentCaption.isEmpty) {
-                        VoiceCallLyricsView(session: session)
+                        VoiceCallLyricsView(session: session, focusPosition: $focusPosition, returnRequest: returnRequest)
                             .id(session.reading.title)
+                            .overlay(alignment: .bottomTrailing) {
+                                if session.reading.state != .idle {
+                                    returnToCurrent.padding(.trailing, 64).padding(.bottom, 8)
+                                }
+                            }
+                            .onDisappear { focusPosition = .centered }
                     } else {
                         AmberVoiceOrbView(
                             phase: session.phase, isMuted: session.isMuted,
@@ -757,6 +765,25 @@ struct VoiceCallImmersiveOverlayView: View {
         }
     }
 
+    @ViewBuilder private var returnToCurrent: some View {
+        if focusPosition != .centered {
+            Button {
+                focusPosition = .centered
+                returnRequest += 1
+            } label: {
+                Image(systemName: focusPosition == .above ? "arrow.up" : "arrow.down")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(AmberTheme.foreground)
+                    .frame(width: 36, height: 36)
+                    .glassEffect(.regular.interactive(), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("回到当前")
+        }
+    }
+
     private var callStatus: some View {
         VStack(spacing: 10) {
             if session.reading.state == .idle {
@@ -778,6 +805,9 @@ struct VoiceCallImmersiveOverlayView: View {
                 .background(.primary.opacity(0.055), in: Capsule())
                 .onTapGesture { if canInterrupt { handleOrbTap() } }
                 .accessibilityHint(canInterrupt ? "轻点打断" : "")
+                .padding(.horizontal, 54)
+                .frame(maxWidth: 248, minHeight: 36)
+                .overlay(alignment: .trailing) { returnToCurrent }
             }
 
             if let statusLine = session.activeStatusLine, !statusLine.isEmpty {
@@ -922,21 +952,22 @@ struct VoiceCallImmersiveOverlayView: View {
 
     private func dockLabel(_ symbol: String, title: String, active: Bool = false, muted: Bool = false) -> some View {
         let ink: Color = colorScheme == .dark ? .white : .black
-        let labelColor = ink.opacity(active ? 1 : 0.82)
+        let tint = muted ? AmberTheme.accentRed : AmberTheme.accent
+        let labelColor = active || muted
+            ? (colorScheme == .dark ? tint.mix(with: .white, by: 0.38) : tint)
+            : ink.opacity(0.8)
         return VStack(spacing: 3) {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: symbol == "plus" ? .semibold : .medium))
-                .foregroundStyle(muted ? AmberTheme.accentRed : labelColor)
                 .frame(height: 21)
             Text(title)
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(labelColor)
                 .lineLimit(1)
                 .fixedSize()
         }
         .frame(maxWidth: .infinity)
         .frame(height: dockHeight - 2 * dockInset)
-        .background(ink.opacity(active ? 0.12 : 0), in: Capsule())
+        .foregroundStyle(labelColor)
         .padding(.horizontal, 2)
         .contentShape(Rectangle())
     }
@@ -1152,32 +1183,44 @@ private struct AmberVoiceOrbView: View {
     }
 }
 
+enum VoiceLyricsFocus: Equatable {
+    case above, centered, below
+
+    // A long paragraph still counts as current while it spans the middle of the viewport.
+    static func position(of row: CGRect, viewportHeight: CGFloat) -> Self {
+        if row.maxY < viewportHeight * 0.4 { return .above }
+        if row.minY > viewportHeight * 0.6 { return .below }
+        return .centered
+    }
+
+    func updating(to position: Self, scrollPhase: ScrollPhase, overflows: Bool) -> Self {
+        guard overflows, position != .centered else { return .centered }
+        guard self != .centered || scrollPhase == .interacting || scrollPhase == .decelerating else {
+            return .centered
+        }
+        return position
+    }
+}
+
 private struct VoiceCallLyricsView: View {
     let session: VoiceCallSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .title) private var currentSize: CGFloat = 26
     @ScaledMetric(relativeTo: .title2) private var surroundingSize: CGFloat = 21
-    @State private var browsing = false
+    @Binding var focusPosition: VoiceLyricsFocus
+    let returnRequest: Int
+    @State private var scrollPhase = ScrollPhase.idle
+    @State private var overflows = false
 
-    private var captions: [String] {
-        var lines = session.recentCaptions
-        let live = session.phase == .speaking ? session.liveAgentCaption : session.liveUserTranscript
-        if !live.isEmpty && live != lines.last { lines.append(live) }
-        var sentences: [String] = []
-        for text in lines {
-            text.enumerateSubstrings(in: text.startIndex..., options: .bySentences) { sentence, _, _, _ in
-                if let sentence { sentences.append(sentence) }
-            }
-        }
-        return sentences
-    }
+    private var browsing: Bool { focusPosition != .centered }
 
     var body: some View {
-        let reading = session.reading
-        let isFile = reading.state != .idle
-        let lines = isFile ? reading.chunks : captions
-        let focus = isFile ? reading.currentIndex : lines.count - 1
+        let isFile = session.reading.state != .idle
+        let lyrics = session.lyrics
+        let lines = lyrics.lines
+        let focus = lyrics.focus
         GeometryReader { bounds in
+            let viewportHeight = bounds.size.height
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 24) {
@@ -1194,7 +1237,7 @@ private struct VoiceCallLyricsView: View {
                             Group {
                                 if isFile {
                                     Button {
-                                        browsing = false
+                                        focusPosition = .centered
                                         session.jumpToReadingChunk(at: index)
                                         follow(index, proxy, animated: true)
                                     } label: { line }
@@ -1205,40 +1248,49 @@ private struct VoiceCallLyricsView: View {
                                     line
                                 }
                             }
+                            .background {
+                                if active {
+                                    Color.clear.onGeometryChange(for: VoiceLyricsFocus.self) { row in
+                                        VoiceLyricsFocus.position(of: row.frame(in: .scrollView),
+                                                                  viewportHeight: viewportHeight)
+                                    } action: { position in
+                                        focusPosition = focusPosition.updating(
+                                            to: position, scrollPhase: scrollPhase, overflows: overflows
+                                        )
+                                    }
+                                }
+                            }
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: active)
                             .id(index)
                         }
                     }
+                    // Measure the text before adding the two half-screen centering insets.
+                    .onGeometryChange(for: Bool.self) { $0.size.height > viewportHeight } action: { value in
+                        overflows = value
+                        if !value { focusPosition = .centered }
+                    }
                     .padding(.horizontal, 24)
-                    .padding(.vertical, bounds.size.height / 2)
+                    .padding(.vertical, viewportHeight / 2)
                 }
                 .scrollIndicators(.hidden)
-                .onScrollPhaseChange { _, phase in
-                    if phase == .interacting { browsing = true }
+                .onScrollPhaseChange { _, phase in scrollPhase = phase }
+                .onChange(of: session.isActive) { _, active in
+                    if !active { focusPosition = .centered }
                 }
+                .onChange(of: isFile) { focusPosition = .centered }
                 .onChange(of: focus, initial: true) { old, next in
                     if !browsing { follow(next, proxy, animated: old != next) }
                 }
-                .onChange(of: isFile ? nil : lines.last) {
+                .onChange(of: returnRequest) {
+                    follow(focus, proxy, animated: true)
+                }
+                .onChange(of: !isFile && lines.indices.contains(focus) ? lines[focus] : nil) {
                     if !browsing { follow(focus, proxy, animated: true) }
                 }
                 .mask(LinearGradient(stops: [
                     .init(color: .clear, location: 0), .init(color: .black, location: 0.13),
                     .init(color: .black, location: 0.86), .init(color: .clear, location: 1)
                 ], startPoint: .top, endPoint: .bottom))
-                .overlay(alignment: .bottomTrailing) {
-                    if browsing {
-                        Button {
-                            browsing = false
-                            follow(focus, proxy, animated: true)
-                        } label: {
-                            Image(systemName: "waveform").frame(width: 30, height: 30)
-                        }
-                        .buttonStyle(.glass)
-                        .buttonBorderShape(.circle)
-                        .accessibilityLabel("回到当前句")
-                        .padding(.trailing, 20)
-                    }
-                }
             }
         }
     }

@@ -810,6 +810,7 @@ final class ChatViewModel {
         }
         let pendingMutationIds = miniAppRepository.pendingConversationMutationIds()
         guard !pendingMutationIds.isEmpty else { return }
+        await conversationStore.awaitFullSummariesLoadedIfNeeded()
 
         var references = Set<IOSMiniAppConversationReference>()
         for summary in conversationStore.summaries {

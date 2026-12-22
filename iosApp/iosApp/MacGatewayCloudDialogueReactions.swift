@@ -9,6 +9,31 @@ enum MacGatewayMessageReactionConstants {
     static let defaultCloudOriginLedgerId = "cloud-main"
     static let regularWhitelist: [String] = ["👍", "🫶", "🎉", "❤️"]
     static let proactiveWhitelist: [String] = ["👍", "👎", "🫶", "🎉", "❤️"]
+    // Menu choices belong to the user. Agent reactions are one emoji grapheme.
+    nonisolated static func isAgentEmoji(_ value: String) -> Bool {
+        guard value.count == 1 else { return false }
+        let scalars = value.unicodeScalars
+        guard let first = scalars.first else { return false }
+        if first.isASCII {
+            return first.properties.isEmoji && (value == "\(first)\u{FE0F}\u{20E3}" || value == "\(first)\u{20E3}")
+        }
+        let regional = 0x1F1E6...0x1F1FF
+        if regional.contains(Int(first.value)) {
+            return scalars.count == 2 && scalars.allSatisfy { regional.contains(Int($0.value)) }
+        }
+        if first.value == 0x1F3F4, scalars.last?.value == 0xE007F {
+            return scalars.count > 2 && scalars.dropFirst().dropLast().allSatisfy { (0xE0020...0xE007E).contains($0.value) }
+        }
+        return scalars.split(separator: "\u{200D}", omittingEmptySubsequences: false).allSatisfy { component in
+            guard let base = component.first, !base.isASCII, base.properties.isEmoji,
+                  !base.properties.isEmojiModifier else { return false }
+            var suffix = component.dropFirst()
+            if suffix.first == "\u{FE0F}" { suffix = suffix.dropFirst() }
+            return suffix.isEmpty || (base.properties.isEmojiModifierBase && suffix.count == 1
+                && suffix.first?.properties.isEmojiModifier == true)
+        }
+    }
+
     static let featuresHeader = "X-Amber-Dialogue-Features"
     static let featureReplyRefV1 = "reply-ref-v1"
     static let featureReactionV1 = "reaction-v1"
@@ -304,7 +329,11 @@ struct MacGatewayReactionFoldingLedger: Codable, Equatable, Sendable {
         if let eventKey, seenReactionEventIDs.contains(eventKey) { return false }
         let trimmedEmoji = rawEmoji?.trimmingCharacters(in: .whitespacesAndNewlines)
         let emoji: String? = (trimmedEmoji?.isEmpty == false) ? trimmedEmoji : nil
-        guard emoji.map(MacGatewayMessageReactionConstants.proactiveWhitelist.contains) ?? true else { return false }
+        if let emoji {
+            guard actor == MacGatewayMessageReactionConstants.actorAgent
+                ? MacGatewayMessageReactionConstants.isAgentEmoji(emoji)
+                : MacGatewayMessageReactionConstants.proactiveWhitelist.contains(emoji) else { return false }
+        }
         let storageKey = Self.key(target: target, actor: actor)
         if let existing = entries[storageKey] {
             if existing.sourceLedgerId == sourceLedgerId {
@@ -653,7 +682,7 @@ final class IOSMessageInteractionStore {
         in conversationId: String
     ) -> IOSLocalAgentReactionResult {
         let normalizedEmoji = emoji?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        if let normalizedEmoji, !MacGatewayMessageReactionConstants.proactiveWhitelist.contains(normalizedEmoji) {
+        if let normalizedEmoji, !MacGatewayMessageReactionConstants.isAgentEmoji(normalizedEmoji) {
             return IOSLocalAgentReactionResult(
                 applied: false,
                 changed: false,

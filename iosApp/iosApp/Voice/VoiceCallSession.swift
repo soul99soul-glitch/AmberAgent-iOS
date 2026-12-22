@@ -550,6 +550,21 @@ private final class VoiceCallTeardownHandle: @unchecked Sendable {
     }
 }
 
+struct VoiceLyrics {
+    let lines: [String]
+    let focus: Int
+
+    static func sentences(in text: String) -> [String] {
+        var result: [String] = []
+        text.enumerateSubstrings(in: text.startIndex..., options: .bySentences) { sentence, _, _, _ in
+            if let line = sentence?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
+                result.append(line)
+            }
+        }
+        return result
+    }
+}
+
 @MainActor
 @Observable
 final class VoiceCallSession {
@@ -771,7 +786,16 @@ final class VoiceCallSession {
         )
     }
 
-    var phase: VoiceCallPhase = .idle
+    var phase: VoiceCallPhase = .idle {
+        didSet {
+            if oldValue == .speaking && phase != .speaking {
+                speakingSentenceIndex = nil
+                playbackStart = nil
+                pendingAudio = false
+                awaitingPlaybackDrain = false
+            }
+        }
+    }
     /// Default to in-place composer TalkBar (Poki PR #250); user can expand to immersive Orb anytime.
     var presentationMode: VoiceCallPresentationMode = .inlineTalkBar
     var isMuted = false
@@ -781,7 +805,68 @@ final class VoiceCallSession {
     var callEngineMode: IOSVoiceCallEngineMode = .cascaded
     var showLiveTranscript = true
     var liveUserTranscript = ""
-    var liveAgentCaption = ""
+    var liveAgentCaption = "" {
+        didSet {
+            if oldValue != liveAgentCaption {
+                liveSentences = VoiceLyrics.sentences(in: liveAgentCaption)
+            }
+        }
+    }
+    @ObservationIgnored private var liveSentences: [String] = []
+    @ObservationIgnored private var spokenCharacters = 0
+    @ObservationIgnored private var playbackStart: Int?
+    @ObservationIgnored private var pendingAudio = false
+    @ObservationIgnored private var awaitingPlaybackDrain = false
+    private(set) var speakingSentenceIndex: Int?
+
+    var lyrics: VoiceLyrics {
+        if reading.state != .idle {
+            return VoiceLyrics(lines: reading.chunks, focus: reading.currentIndex)
+        }
+        let speaking = phase == .speaking
+        let live = speaking ? liveAgentCaption : liveUserTranscript
+        var history = recentCaptions
+        if !live.isEmpty && history.last == live { history.removeLast() }
+        var lines = history.flatMap(VoiceLyrics.sentences)
+        let start = lines.count
+        lines += speaking ? liveSentences : VoiceLyrics.sentences(in: live)
+        let last = lines.count - 1
+        let focus = speaking ? min(last, start + (speakingSentenceIndex ?? 0)) : last
+        return VoiceLyrics(lines: lines, focus: focus)
+    }
+
+    private func sentenceStarted(sequence: Int, text: String) {
+        guard phase == .speaking, reading.state == .idle else { return }
+        // One long sentence can span several audio chunks. Count only spoken characters
+        // so clause cuts and repeated identical lines both retain the correct position.
+        if sequence == 0 { spokenCharacters = 0 }
+        var offset = spokenCharacters
+        for (index, line) in liveSentences.enumerated() {
+            offset -= line.filter { !$0.isWhitespace }.count
+            if offset < 0 {
+                if speakingSentenceIndex != index { speakingSentenceIndex = index }
+                break
+            }
+        }
+        spokenCharacters += text.filter { !$0.isWhitespace }.count
+    }
+
+    private func updateRealtimeLyrics(played: Int, pending: Int) {
+        guard phase == .speaking, reading.state == .idle else { return }
+        if playbackStart == nil { playbackStart = played }
+        pendingAudio = pending > 0
+        if !pendingAudio && awaitingPlaybackDrain {
+            handleRealtimePhaseChanged(.listening)
+            return
+        }
+        guard !liveSentences.isEmpty else { return }
+        let elapsed = max(0, played - (playbackStart ?? played))
+        let count = liveSentences.count
+        let estimate = pending > 0 ? count * elapsed / (elapsed + pending) : count - 1
+        // New buffers can lower the fraction, but playback never moves backwards.
+        let next = min(count - 1, max(speakingSentenceIndex ?? 0, estimate))
+        if next != speakingSentenceIndex { speakingSentenceIndex = next }
+    }
     var activeStatusLine: String?
     var errorMessage: String?
     var fallbackNotice: String?
@@ -2003,6 +2088,13 @@ final class VoiceCallSession {
         }
     }
 
+    private func sentenceHandler(for generation: Int) -> @MainActor (Int, String) -> Void {
+        { [weak self] sequence, text in
+            guard let self, self.callGeneration == generation else { return }
+            self.sentenceStarted(sequence: sequence, text: text)
+        }
+    }
+
     private func beginReplySpeech() {
         let generation = callGeneration
         let store = boundSettingsStore ?? IOSSharedSettingsStore()
@@ -2015,6 +2107,7 @@ final class VoiceCallSession {
                 guard let self, self.callGeneration == generation else { return }
                 self.patience.playbackStartedAt = self.uptimeProvider()
             },
+            onSentenceStarted: sentenceHandler(for: generation),
             profile: profile,
             apiKey: apiKey,
             baseUrl: baseUrl,
@@ -2262,6 +2355,7 @@ final class VoiceCallSession {
 
     private func handleRealtimePhaseChanged(_ nextPhase: VoiceCallPhase) {
         guard isActive, phase != .reconnecting else { return }
+        if nextPhase == .listening && awaitingPlaybackDrain && pendingAudio { return }
         if phase == .speaking && nextPhase != .speaking {
             awaitingSpeechUntil = nil
             pacing.interacted(at: .now, user: false)
@@ -2692,6 +2786,10 @@ final class VoiceCallSession {
                     self.noteRealtimeSpeechOnset(inputLevel: inputLevel, outputLevel: outputLevel)
                 }
             },
+            onPlaybackProgress: { [weak self] played, pending in
+                guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
+                self.updateRealtimeLyrics(played: played, pending: pending)
+            },
             onAudioRouteChanged: { [weak self] route in
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
                 self.audioRoute = route
@@ -3040,6 +3138,7 @@ final class VoiceCallSession {
         let generation = callGeneration
         preparePromptSpeech(interruptible: interruptible)
         ttsPlayer.beginStreamingSession(
+            onSentenceStarted: readingRate == nil ? sentenceHandler(for: generation) : nil,
             readingRate: readingRate,
             profile: profile,
             apiKey: apiKey,
@@ -3242,6 +3341,12 @@ final class VoiceCallSession {
                 realtimeAssistantBuffer = ""
             }
             gracefulHangup.realtimeTurnFinished()
+            // Gemini can finish the transcript and turn while local PCM is still playing.
+            if callEngineMode == .geminiLive, pendingAudio, phase == .speaking, !isDelegationInFlight {
+                awaitingPlaybackDrain = true
+                if !finalText.isEmpty { liveAgentCaption = finalText }
+                return
+            }
             liveAgentCaption = ""
             if phase != .reconnecting { phase = isDelegationInFlight ? .acting : .listening }
             return

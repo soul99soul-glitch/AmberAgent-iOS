@@ -473,6 +473,7 @@ struct ChatToolStepModel: Identifiable {
         BotCollaborationToolCatalog.listToolName: "查看专职 Bot",
         BotCollaborationToolCatalog.sendMessageToolName: "Bot 协作传话",
         IOSMessageReactionToolCatalog.toolName: "贴表情回应",
+        IOSQuoteReply.name: "引用回复",
         VoiceCallTool.name: "语音通话",
         VoiceCompanionRequest.name: "调整语音陪伴",
         VoiceCompanionRequest.statusToolName: "查看陪伴状态",
@@ -602,6 +603,8 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在查看专职 Bot")
         case BotCollaborationToolCatalog.sendMessageToolName:
             return Self.localized("正在向专职 Bot 传话")
+        case IOSQuoteReply.name:
+            return Self.localized("正在引用回复")
         case IOSMessageReactionToolCatalog.toolName:
             return Self.localized("正在贴表情回应")
         case VoiceCallTool.name:

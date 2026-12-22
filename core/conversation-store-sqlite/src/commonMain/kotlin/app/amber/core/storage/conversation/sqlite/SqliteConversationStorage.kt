@@ -168,7 +168,14 @@ class SqliteConversationStorage(
     private var poolRef: DbPool? = null
 
     private val dbFile: ConversationFile get() = baseDir.child(ConversationSqlSchema.DB_FILENAME)
+    private val coldStartCacheFile: ConversationFile get() = baseDir.child(ColdStartTailCache.FILENAME)
     private val blobCodec = ConversationBlobCodec(baseDir)
+
+    @Volatile
+    private var cachedColdStartConversationId: String? = null
+
+    @Volatile
+    private var coldStartCacheIdLoaded: Boolean = false
 
     /** True when legacy JSON migration failed to read or verify legacy data and this session fell back to read-only JSON. */
     val isReadOnlyLegacyFallback: Boolean
@@ -372,6 +379,9 @@ class SqliteConversationStorage(
             }
 
             if (importedIds.isNotEmpty()) {
+                withContext(Dispatchers.Default) {
+                    invalidateColdStartCacheLocked()
+                }
                 pool.invalidateConversationsFully(importedIds)
             }
         }
@@ -422,6 +432,11 @@ class SqliteConversationStorage(
                 add(idText)
                 for (childId in childLineIds) add(childId.toString().lowercase())
             }
+            withContext(Dispatchers.Default) {
+                if (idsToInvalidate.any { isColdStartCachedConversationLocked(it) }) {
+                    invalidateColdStartCacheLocked()
+                }
+            }
             pool.invalidateConversationsFully(idsToInvalidate)
         }
     }
@@ -445,6 +460,11 @@ class SqliteConversationStorage(
                 }
             }
             if (updated) {
+                withContext(Dispatchers.Default) {
+                    if (isColdStartCachedConversationLocked(idText)) {
+                        syncColdStartTailCacheFromDbLocked(pool, idText)
+                    }
+                }
                 // Preserve writeCache & blobMemos; only header/summary/hot-window changed.
                 pool.invalidateMetadataMutation(idText)
             }
@@ -471,6 +491,11 @@ class SqliteConversationStorage(
                 }
             }
             if (updated) {
+                withContext(Dispatchers.Default) {
+                    if (isColdStartCachedConversationLocked(idText)) {
+                        syncColdStartTailCacheFromDbLocked(pool, idText)
+                    }
+                }
                 pool.invalidateMetadataMutation(idText)
             }
             updated
@@ -503,9 +528,209 @@ class SqliteConversationStorage(
                 }
             }
             if (changed) {
+                withContext(Dispatchers.Default) {
+                    if (isColdStartCachedConversationLocked(idText)) {
+                        syncColdStartTailCacheFromDbLocked(pool, idText)
+                    }
+                }
                 pool.invalidateMetadataMutation(idText)
             }
             changed
+        }
+    }
+
+    // ---- Cold-start fast-lane cache & tail-first API ----
+
+    /**
+     * Reads `{baseDir}/cold-start-tail-v1.bin` without opening SQLite, running PRAGMAs,
+     * or scanning all conversation summaries. Returns `null` (and cleans up corrupt files)
+     * when absent, unreadable, or checksum-invalid.
+     */
+    @Throws(Throwable::class)
+    suspend fun readColdStartTailCache(): ColdStartTailSnapshot? = withContext(Dispatchers.Default) {
+        val raw = ColdStartTailCache.read(coldStartCacheFile) ?: return@withContext null
+        val convId = raw.window.conversation.id
+        cachedColdStartConversationId = convId.toString().lowercase()
+        coldStartCacheIdLoaded = true
+        val hydrated = hydrateConversation(raw.window.conversation)
+        if (hydrated === raw.window.conversation) {
+            raw
+        } else {
+            raw.copy(window = raw.window.copy(conversation = hydrated))
+        }
+    }
+
+    /**
+     * Cache-miss fast path: loads only the latest [limit] nodes from SQLite without expanding
+     * the full active episode (which can be up to 400 nodes).
+     */
+    @Throws(Throwable::class)
+    suspend fun loadColdStartTailWindow(
+        id: Uuid,
+        limit: Int = ColdStartTailCache.DEFAULT_TAIL_LIMIT,
+    ): ConversationWindow? {
+        val pool = ensureReady()
+        val effectiveLimit = limit.coerceAtLeast(1)
+        pool.fallbackLegacyStorage?.let { legacy ->
+            val full = legacy.loadConversation(id) ?: return null
+            val tailNodes = if (full.messageNodes.size <= effectiveLimit) {
+                full.messageNodes
+            } else {
+                full.messageNodes.takeLast(effectiveLimit)
+            }
+            return ConversationWindow(
+                conversation = full.copy(messageNodes = tailNodes, newConversation = false),
+                windowStartSeq = Long.MIN_VALUE,
+                hasOlder = full.messageNodes.size > tailNodes.size,
+                totalNodeCount = full.messageNodes.size,
+            )
+        }
+        val idText = id.toString().lowercase()
+        return pool.readerMutex.withLock {
+            val epochBefore = pool.currentWriteEpoch()
+
+            data class TailLoadResult(
+                val window: ConversationWindow,
+                val warmEntries: List<Pair<String, CachedNodeWrite>>,
+            )
+
+            val loaded: TailLoadResult = withContext(Dispatchers.Default) {
+                inReadTransaction(pool.reader) {
+                    val row = readConversationMetaRow(pool.reader, pool.readerStatements, idText)
+                        ?: return@inReadTransaction null
+                    val header = row.header
+                    val isExecutionLine = row.kind == ConversationSqlSchema.KIND_EXECUTION_LINE
+                    val totalNodeCount = countMessages(pool.reader, pool.readerStatements, idText)
+                    if (totalNodeCount == 0) {
+                        val emptyWindow = ConversationWindow(
+                            conversation = header.copy(messageNodes = emptyList(), newConversation = false),
+                            windowStartSeq = Long.MIN_VALUE,
+                            hasOlder = false,
+                            totalNodeCount = 0,
+                            isExecutionLine = isExecutionLine,
+                        )
+                        return@inReadTransaction TailLoadResult(emptyWindow, emptyList())
+                    }
+
+                    val hydratedNodes = ArrayList<MessageNode>(minOf(totalNodeCount, effectiveLimit))
+                    val warmEntries = ArrayList<Pair<String, CachedNodeWrite>>(minOf(totalNodeCount, effectiveLimit))
+                    var actualStartSeq = Long.MIN_VALUE
+
+                    pool.readerStatements.use(SQL_LOAD_COLD_START_TAIL_ROWS) { stmt ->
+                        stmt.bindText(1, idText)
+                        stmt.bindInt(2, effectiveLimit)
+                        while (stmt.step()) {
+                            val nodeId = stmt.getText(0)
+                            val seq = stmt.getLong(1)
+                            val diskNode = JsonInstant.decodeFromString<MessageNode>(stmt.getText(2))
+                            val contentHash = stmt.getText(3)
+                            if (actualStartSeq == Long.MIN_VALUE) {
+                                actualStartSeq = seq
+                            }
+                            if (lazyBlobHydration) {
+                                val hydratedNode = blobCodec.hydrateLazyNode(id, diskNode)
+                                hydratedNodes += hydratedNode
+                                warmEntries += nodeId to CachedNodeWrite(hydratedNode, contentHash)
+                            } else {
+                                val resolved = blobCodec.resolveNode(id, diskNode)
+                                hydratedNodes += resolved.node
+                                if (!resolved.hadFailures) {
+                                    warmEntries += nodeId to CachedNodeWrite(resolved.node, contentHash)
+                                }
+                            }
+                        }
+                    }
+
+                    val hasOlder = if (hydratedNodes.isEmpty()) {
+                        false
+                    } else {
+                        hasMessagesBefore(pool.reader, pool.readerStatements, idText, actualStartSeq)
+                    }
+
+                    TailLoadResult(
+                        window = ConversationWindow(
+                            conversation = header.copy(messageNodes = hydratedNodes, newConversation = false),
+                            windowStartSeq = actualStartSeq,
+                            hasOlder = hasOlder,
+                            totalNodeCount = totalNodeCount,
+                            isExecutionLine = isExecutionLine,
+                        ),
+                        warmEntries = warmEntries,
+                    )
+                }
+            } ?: return@withLock null
+
+            if (loaded.warmEntries.isNotEmpty()) {
+                pool.warmWriteCacheIfEpochMatches(epochBefore, idText, loaded.warmEntries)
+            }
+            loaded.window
+        }
+    }
+
+    /**
+     * Zero-JSON-decode SQLite validation stamp for verifying whether a [ColdStartTailSnapshot]
+     * matches the current database state during background reconciliation.
+     */
+    @Throws(Throwable::class)
+    suspend fun readColdStartValidationStamp(id: Uuid): ColdStartValidationStamp? {
+        val pool = ensureReady()
+        if (pool.fallbackLegacyStorage != null) return null
+        return pool.readerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                inReadTransaction(pool.reader) {
+                    readColdStartValidationStampOnConnection(
+                        connection = pool.reader,
+                        statements = pool.readerStatements,
+                        id = id,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Writes (or refreshes) `{baseDir}/cold-start-tail-v1.bin` for [id] using the authoritative
+     * SQLite state under `writerMutex`. Returns `false` if [id] does not exist, is not a main
+     * conversation, or storage is in read-only legacy fallback mode.
+     */
+    @Throws(Throwable::class)
+    suspend fun refreshColdStartTailCache(
+        id: Uuid,
+        limit: Int = ColdStartTailCache.DEFAULT_TAIL_LIMIT,
+    ): Boolean {
+        val pool = ensureReady()
+        if (pool.fallbackLegacyStorage != null) return false
+        val idText = id.toString().lowercase()
+        val effectiveLimit = limit.coerceAtLeast(1)
+        return pool.writerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                writeColdStartTailCacheFromDbLocked(pool, idText, effectiveLimit)
+            }
+        }
+    }
+
+    /**
+     * Deletes `{baseDir}/cold-start-tail-v1.bin` unconditionally (when [ifMatchesId] is `null`)
+     * or only when it currently caches [ifMatchesId].
+     */
+    @Throws(Throwable::class)
+    suspend fun invalidateColdStartTailCache(ifMatchesId: Uuid? = null) {
+        val targetIdText = ifMatchesId?.toString()?.lowercase()
+        val existingPool = poolRef
+        if (existingPool != null) {
+            existingPool.writerMutex.withLock {
+                withContext(Dispatchers.Default) {
+                    if (targetIdText == null || isColdStartCachedConversationLocked(targetIdText)) {
+                        invalidateColdStartCacheLocked()
+                    }
+                }
+            }
+        } else {
+            withContext(Dispatchers.Default) {
+                if (targetIdText == null || isColdStartCachedConversationLocked(targetIdText)) {
+                    invalidateColdStartCacheLocked()
+                }
+            }
         }
     }
 
@@ -772,6 +997,11 @@ class SqliteConversationStorage(
             var hasOlder = false
             var isExecutionLine = false
             var totalNodeCount = 0
+            var hasImageGen = false
+            var committedNextSeq = 0L
+            var committedAssignedSeqs = LongArray(0)
+            var lastCommittedNodeId: String? = null
+            var lastCommittedContentHash: String? = null
             var deletedNodeIds: List<String> = emptyList()
             val pendingCacheUpdates = LinkedHashMap<String, CachedNodeWrite>()
             val cacheDrops = mutableSetOf<String>()
@@ -883,6 +1113,8 @@ class SqliteConversationStorage(
                         }
                         resultNodes += node
                         pendingCacheUpdates[nodeId] = cached
+                        lastCommittedNodeId = nodeId
+                        lastCommittedContentHash = existing.contentHash
                         continue
                     }
 
@@ -946,6 +1178,8 @@ class SqliteConversationStorage(
                     }
 
                     resultNodes += returnNode
+                    lastCommittedNodeId = nodeId
+                    lastCommittedContentHash = contentHash
                     if (!preparedNode.containsPlaceholder) {
                         pendingCacheUpdates[nodeId] = CachedNodeWrite(returnNode, contentHash)
                     } else {
@@ -964,7 +1198,9 @@ class SqliteConversationStorage(
 
                 // Step 6: Update `conversations` header & aggregates
                 totalNodeCount = countMessages(pool.writer, pool.writerStatements, idText)
-                val hasImageGen = hasAnyImageGenerationTool(pool.writer, pool.writerStatements, idText)
+                hasImageGen = hasAnyImageGenerationTool(pool.writer, pool.writerStatements, idText)
+                committedNextSeq = seqPlan.nextSeq
+                committedAssignedSeqs = seqPlan.assignedSeqs
                 val headerJson = SqliteRowCodec.encodeHeader(mergedConversation)
                 SqliteRowCodec.upsertConversationRow(
                     connection = pool.writer,
@@ -1008,6 +1244,65 @@ class SqliteConversationStorage(
                         val hasRemaining = hasAnyBlobRefs(pool.writer, pool.writerStatements, idText)
                         blobCodec.deleteUnreferencedBlobs(id, unreferenced - legacyRefs, hasRemaining)
                     }
+                }
+            }
+
+            // Step 8: Keep cold-start tail cache in sync when this conversation owns it.
+            if (!isExecutionLine && isColdStartCachedConversationLocked(idText)) {
+                val tailLimit = ColdStartTailCache.DEFAULT_TAIL_LIMIT
+                if (lazyBlobHydration && !anyPlaceholder && (returnedNodes.size >= tailLimit || !hasOlder)) {
+                    val synced = runCatching {
+                        val tailCount = minOf(returnedNodes.size, tailLimit)
+                        val dropCount = returnedNodes.size - tailCount
+                        val tailNodes = if (dropCount == 0) {
+                            returnedNodes
+                        } else {
+                            returnedNodes.subList(dropCount, returnedNodes.size)
+                        }
+                        val tailWindowStartSeq = if (tailNodes.isEmpty()) {
+                            Long.MIN_VALUE
+                        } else {
+                            committedAssignedSeqs[dropCount]
+                        }
+                        val tailHasOlder = if (tailNodes.isEmpty()) false else (hasOlder || dropCount > 0)
+                        val branchId = readBranchIdentifierOnConnection(pool.writer, pool.writerStatements, idText)
+                        val tailConv = mergedConversation.copy(messageNodes = tailNodes, newConversation = false)
+                        val summary = ConversationSummary(
+                            id = mergedConversation.id,
+                            title = mergedConversation.title,
+                            assistantId = mergedConversation.assistantId,
+                            createAt = mergedConversation.createAt,
+                            updateAt = mergedConversation.updateAt,
+                            isPinned = mergedConversation.isPinned,
+                            messageCount = totalNodeCount,
+                            memoryMode = mergedConversation.memoryMode,
+                            hasImageGenerationTool = hasImageGen,
+                        )
+                        ColdStartTailCache.write(
+                            coldStartCacheFile,
+                            ColdStartTailSnapshot(
+                                window = ConversationWindow(
+                                    conversation = tailConv,
+                                    windowStartSeq = tailWindowStartSeq,
+                                    hasOlder = tailHasOlder,
+                                    totalNodeCount = totalNodeCount,
+                                    isExecutionLine = false,
+                                ),
+                                summary = summary,
+                                branchIdentifier = branchId,
+                                dbNextSeq = committedNextSeq,
+                                lastNodeId = if (tailNodes.isEmpty()) null else lastCommittedNodeId,
+                                lastNodeContentHash = if (tailNodes.isEmpty()) null else lastCommittedContentHash,
+                            ),
+                        )
+                        cachedColdStartConversationId = idText
+                        coldStartCacheIdLoaded = true
+                    }.isSuccess
+                    if (!synced) {
+                        invalidateColdStartCacheLocked()
+                    }
+                } else {
+                    syncColdStartTailCacheFromDbLocked(pool, idText)
                 }
             }
 
@@ -2179,6 +2474,186 @@ class SqliteConversationStorage(
         return if (selections.isEmpty()) "main" else selections.joinToString("|")
     }
 
+    // ---- Internal cold-start cache helpers ----
+
+    private fun isColdStartCachedConversationLocked(idText: String): Boolean {
+        if (!coldStartCacheIdLoaded) {
+            cachedColdStartConversationId = ColdStartTailCache.peekConversationId(coldStartCacheFile)
+            coldStartCacheIdLoaded = true
+        }
+        return cachedColdStartConversationId == idText
+    }
+
+    private fun invalidateColdStartCacheLocked() {
+        ColdStartTailCache.delete(coldStartCacheFile)
+        cachedColdStartConversationId = null
+        coldStartCacheIdLoaded = true
+    }
+
+    private fun syncColdStartTailCacheFromDbLocked(
+        pool: DbPool,
+        idText: String,
+        limit: Int = ColdStartTailCache.DEFAULT_TAIL_LIMIT,
+    ) {
+        val ok = runCatching {
+            writeColdStartTailCacheFromDbLocked(pool, idText, limit)
+        }.getOrDefault(false)
+        if (!ok) {
+            invalidateColdStartCacheLocked()
+        }
+    }
+
+    private fun writeColdStartTailCacheFromDbLocked(
+        pool: DbPool,
+        idText: String,
+        limit: Int,
+    ): Boolean {
+        val snapshot = inReadTransaction(pool.writer) {
+            val row = readConversationMetaRow(pool.writer, pool.writerStatements, idText)
+                ?: return@inReadTransaction null
+            if (row.kind != ConversationSqlSchema.KIND_MAIN) {
+                return@inReadTransaction null
+            }
+            val header = row.header
+            val totalNodeCount = countMessages(pool.writer, pool.writerStatements, idText)
+            val hasImageGen = hasAnyImageGenerationTool(pool.writer, pool.writerStatements, idText)
+            val branchId = readBranchIdentifierOnConnection(pool.writer, pool.writerStatements, idText)
+
+            val diskNodes = ArrayList<MessageNode>(minOf(totalNodeCount, limit))
+            var actualStartSeq = Long.MIN_VALUE
+            var lastNodeId: String? = null
+            var lastNodeContentHash: String? = null
+
+            if (totalNodeCount > 0) {
+                pool.writerStatements.use(SQL_LOAD_COLD_START_TAIL_ROWS) { stmt ->
+                    stmt.bindText(1, idText)
+                    stmt.bindInt(2, limit)
+                    while (stmt.step()) {
+                        val nodeId = stmt.getText(0)
+                        val seq = stmt.getLong(1)
+                        val diskNode = JsonInstant.decodeFromString<MessageNode>(stmt.getText(2))
+                        val contentHash = stmt.getText(3)
+                        if (actualStartSeq == Long.MIN_VALUE) {
+                            actualStartSeq = seq
+                        }
+                        lastNodeId = nodeId
+                        lastNodeContentHash = contentHash
+                        diskNodes += diskNode
+                    }
+                }
+            }
+
+            val hasOlder = if (diskNodes.isEmpty()) {
+                false
+            } else {
+                hasMessagesBefore(pool.writer, pool.writerStatements, idText, actualStartSeq)
+            }
+            val tailConversation = header.copy(messageNodes = diskNodes, newConversation = false)
+            val summary = ConversationSummary(
+                id = header.id,
+                title = header.title,
+                assistantId = header.assistantId,
+                createAt = header.createAt,
+                updateAt = header.updateAt,
+                isPinned = header.isPinned,
+                messageCount = totalNodeCount,
+                memoryMode = header.memoryMode,
+                hasImageGenerationTool = hasImageGen,
+            )
+            ColdStartTailSnapshot(
+                window = ConversationWindow(
+                    conversation = tailConversation,
+                    windowStartSeq = actualStartSeq,
+                    hasOlder = hasOlder,
+                    totalNodeCount = totalNodeCount,
+                    isExecutionLine = false,
+                ),
+                summary = summary,
+                branchIdentifier = branchId,
+                dbNextSeq = row.nextSeq,
+                lastNodeId = lastNodeId,
+                lastNodeContentHash = lastNodeContentHash,
+            )
+        } ?: return false
+
+        ColdStartTailCache.write(coldStartCacheFile, snapshot)
+        cachedColdStartConversationId = idText
+        coldStartCacheIdLoaded = true
+        return true
+    }
+
+    private fun readBranchIdentifierOnConnection(
+        connection: SQLiteConnection,
+        statements: StatementCache,
+        idText: String,
+    ): String {
+        val selections = ArrayList<String>()
+        connection.withCachedStatement(statements, SQL_BRANCH_IDENTIFIER) { stmt ->
+            stmt.bindText(1, idText)
+            while (stmt.step()) {
+                selections += "${stmt.getText(0)}:${stmt.getText(1)}"
+            }
+        }
+        return if (selections.isEmpty()) "main" else selections.joinToString("|")
+    }
+
+    private fun readColdStartValidationStampOnConnection(
+        connection: SQLiteConnection,
+        statements: StatementCache,
+        id: Uuid,
+    ): ColdStartValidationStamp? {
+        val idText = id.toString().lowercase()
+        var title = ""
+        var updateAtMillis = 0L
+        var isPinned = false
+        var memoryMode = ConversationMemoryMode.ENABLED
+        var messageCount = 0
+        var nextSeq = 0L
+        var hasImageGen = false
+        var found = false
+
+        connection.withCachedStatement(statements, SQL_READ_COLD_START_VALIDATION_ROW) { stmt ->
+            stmt.bindText(1, idText)
+            if (stmt.step()) {
+                found = true
+                title = stmt.getText(0)
+                updateAtMillis = stmt.getLong(1)
+                isPinned = stmt.getInt(2) != 0
+                memoryMode = runCatching {
+                    ConversationMemoryMode.valueOf(stmt.getText(3))
+                }.getOrDefault(ConversationMemoryMode.ENABLED)
+                messageCount = stmt.getInt(4)
+                nextSeq = stmt.getLong(5)
+                hasImageGen = stmt.getInt(6) != 0
+            }
+        }
+        if (!found) return null
+
+        var lastNodeId: String? = null
+        var lastNodeContentHash: String? = null
+        if (messageCount > 0) {
+            connection.withCachedStatement(statements, SQL_READ_LAST_MESSAGE_STAMP) { stmt ->
+                stmt.bindText(1, idText)
+                if (stmt.step()) {
+                    lastNodeId = stmt.getText(0)
+                    lastNodeContentHash = stmt.getText(1)
+                }
+            }
+        }
+        return ColdStartValidationStamp(
+            conversationId = id,
+            title = title,
+            updateAtMillis = updateAtMillis,
+            isPinned = isPinned,
+            memoryMode = memoryMode,
+            messageCount = messageCount,
+            nextSeq = nextSeq,
+            hasImageGenerationTool = hasImageGen,
+            lastNodeId = lastNodeId,
+            lastNodeContentHash = lastNodeContentHash,
+        )
+    }
+
     // ---- Process-wide dual-connection pool registry (§2.1) ----
 
     private data class HotWindowCacheKey(
@@ -2462,6 +2937,30 @@ class SqliteConversationStorage(
               ORDER BY seq DESC
               LIMIT ?
             ) ORDER BY seq ASC
+        """
+
+        private const val SQL_LOAD_COLD_START_TAIL_ROWS = """
+            SELECT node_id, seq, node_json, content_hash FROM (
+              SELECT node_id, seq, node_json, content_hash
+              FROM messages
+              WHERE conversation_id = ?
+              ORDER BY seq DESC
+              LIMIT ?
+            ) ORDER BY seq ASC
+        """
+
+        private const val SQL_READ_COLD_START_VALIDATION_ROW = """
+            SELECT title, update_at, is_pinned, memory_mode, message_count, next_seq, has_image_generation_tool
+            FROM conversations
+            WHERE id = ?
+        """
+
+        private const val SQL_READ_LAST_MESSAGE_STAMP = """
+            SELECT node_id, content_hash
+            FROM messages
+            WHERE conversation_id = ?
+            ORDER BY seq DESC
+            LIMIT 1
         """
 
         private const val SQL_LOAD_OLDER_NODES = """

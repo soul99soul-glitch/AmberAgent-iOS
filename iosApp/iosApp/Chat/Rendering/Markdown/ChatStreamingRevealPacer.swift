@@ -579,8 +579,10 @@ struct ChatStreamingRevealPacer<Content: View>: View {
     var body: some View {
         let isSegmentedMode = IOSChatRenderPreferences.shared.isSegmentedReplyDelivery
         let targetText = activeTargetText
-        let activeSegmented = isSegmentedMode && (isStreaming || isActivelyPacing)
-        let activePacing = !isSegmentedMode && !reduceMotion && (isStreaming || isActivelyPacing)
+        // A completed bubble outside the live tail has no more ticks to reveal its suffix.
+        let pending = isStreaming || (liveRenderingEnabled && isActivelyPacing)
+        let activeSegmented = isSegmentedMode && pending
+        let activePacing = !isSegmentedMode && !reduceMotion && pending
         // Markdown 表格在 `ChatStreamingBlockMarkdownView` 内部已有稳定前缀 + 尾部节流分块策略；
         // 若外层再按 60fps 逐字切片并对整张 `TableView` 施加 `.frame(height: displayedHeight)` 动画，
         // 会导致数百个单元格每 16ms 触发多遍 `TableLayout` 与滚动几何反馈环（单帧卡死 200-330ms）。
@@ -696,7 +698,7 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                 if latchedCompletionRunID == nil {
                     latchedCompletionRunID = completionFeedback?.runID(forMessageID: messageID) ?? completionRunID ?? completionFeedback?.untrackedCurrentRunID()
                 }
-                if isSegmentedMode && (isStreaming || isActivelyPacing) {
+                if activeSegmented {
                     setSegmentedPacingActive(true)
                 }
                 guard isPacing, revealedUTF16Count == 0 else { return }
@@ -738,14 +740,8 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                 }
             }
             .onChange(of: liveRenderingEnabled) { _, enabled in
-                if !enabled {
-                    pacerBox.lastTickUptime = nil
-                    pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
-                    let synced = min(pacerBox.currentUTF16Count, text.utf16.count)
-                    if revealedUTF16Count != synced {
-                        revealedUTF16Count = synced
-                    }
-                } else if isSegmentedMode {
+                guard enabled else { return }
+                if isSegmentedMode {
                     let committed = pacerBox.committedSegmentedUTF16Count(for: text, isStreaming: isStreaming)
                     if revealedUTF16Count != committed {
                         revealedUTF16Count = committed
@@ -804,11 +800,20 @@ struct ChatStreamingRevealPacer<Content: View>: View {
         }
     }
 
-    /// 小步推进直到追平全文。全程同一节奏：流式结束后不提速、不一次性刷出。
+    /// 实时尾行按原节奏排空。离开尾行后，仍在生成的暂停，已完成的直接显示全文。
     private func drain() async {
         guard !Task.isCancelled else { return }
         if initiallyRevealedUTF16Count == nil {
             attachLiveTextRelay()
+        }
+        if !liveRenderingEnabled && !isStreaming && isActivelyPacing {
+            pacerBox.lastTickUptime = nil
+            pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
+            pacerBox.currentUTF16Count = text.utf16.count
+            revealedUTF16Count = pacerBox.currentUTF16Count
+            isActivelyPacing = false
+            setSegmentedPacingActive(false)
+            return
         }
         if IOSChatRenderPreferences.shared.isSegmentedReplyDelivery {
             pacerBox.lastTickUptime = nil
