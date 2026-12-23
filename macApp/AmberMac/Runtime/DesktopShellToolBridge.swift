@@ -34,9 +34,9 @@ final class DesktopShellToolBridge: @unchecked Sendable {
         }
     }
 
-    func environment(path: String, inputsJSON: String?) -> [String: String] {
-        let allowed = ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"]
-        var env = ProcessInfo.processInfo.environment.filter { allowed.contains($0.key) }
+    func environment(login: [String: String]?, inherited: [String: String], inputsJSON: String?) -> [String: String] {
+        var env = DesktopLoginEnvironment.filtered(login ?? inherited)
+        let path = login?["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = directory + ":" + path
         env["AMBER_INPUTS"] = inputsJSON ?? "{}"
         env[ShellToolRequest.endpointKey] = endpoint

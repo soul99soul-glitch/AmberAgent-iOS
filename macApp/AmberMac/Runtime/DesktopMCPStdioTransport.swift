@@ -219,16 +219,73 @@ private final class DesktopMCPReadQueue: @unchecked Sendable {
     }
 }
 
-/// Read once off the UI actor: a slow login script must not block the connection controls.
-enum DesktopLoginEnvironment {
-    static let path: Task<String?, Never> = Task.detached(priority: .userInitiated) {
-        // Reuse the bounded process-group runner so a stuck profile cannot poison every connection.
-        guard let result = try? await DesktopCommandRunner.run("printf '\\n__AMBER_PATH__%s' \"$PATH\"",
-            directory: FileManager.default.temporaryDirectory, timeout: .seconds(5)),
-              result.exitCode == 0, !result.timedOut, !result.cancelled, !result.truncated else { return nil }
-        let text = result.output
-        guard let range = text.range(of: "__AMBER_PATH__", options: .backwards) else { return nil }
-        let path = text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-        return path.isEmpty ? nil : path
+/// Share one bounded login probe. A failed attempt can be retried by the next command.
+actor DesktopLoginEnvironment {
+    static let shared = DesktopLoginEnvironment()
+    static var path: Task<String?, Never> { Task { await shared.values()?["PATH"] } }
+
+    private static let toolKeys = [
+        "PATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy", "JAVA_HOME", "SSH_AUTH_SOCK",
+        "GOPATH", "CARGO_HOME", "RUSTUP_HOME", "PYENV_ROOT", "NVM_DIR", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"
+    ]
+    private static let credentialFragments = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "KEY", "AUTH"]
+    private static let baseKeys = ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"]
+    nonisolated let inherited: [String: String]
+    private var probe: Task<[String: String]?, Never>?
+
+    init(environment: [String: String] = ProcessInfo.processInfo.environment) {
+        inherited = Self.filtered(environment)
+    }
+
+    static func filtered(_ environment: [String: String]) -> [String: String] {
+        environment.filter { baseKeys.contains($0.key) || isToolKey($0.key) }
+    }
+
+    private static func isToolKey(_ key: String) -> Bool {
+        if toolKeys.contains(key) { return true }
+        guard key.hasPrefix("HOMEBREW_") || key.hasPrefix("XDG_") else { return false }
+        let upper = key.uppercased()
+        return !credentialFragments.contains { upper.contains($0) }
+    }
+
+    func values() async -> [String: String]? {
+        if let probe { return await probe.value }
+        let attempt = Task { await readLogin() }
+        probe = attempt
+        let result = await attempt.value
+        if result == nil { probe = nil }
+        return result
+    }
+
+    private func readLogin() async -> [String: String]? {
+        // NUL delimits records even when a profile prints a banner or values contain newlines.
+        let excluded = Self.credentialFragments.map { "*" + $0 + "*" }.joined(separator: "|")
+        let command = #"""
+        builtin printf '\0__AMBER_ENV__\0'
+        for key in ${(k)parameters}; do
+            [[ ${parameters[$key]} == *export* ]] || continue
+            case "${(U)key}" in
+                \#(excluded)) [[ $key == SSH_AUTH_SOCK ]] || continue ;;
+            esac
+            case "$key" in
+                \#(Self.toolKeys.joined(separator: "|"))|HOMEBREW_*|XDG_*)
+                    builtin printf '%s=%s\0' "$key" "${(P)key}" ;;
+            esac
+        done
+        """#
+        guard let result = try? await DesktopCommandRunner.run(command, directory: FileManager.default.temporaryDirectory,
+            timeout: .seconds(5), loginEnvironment: self),
+              result.exitCode == 0, !result.timedOut, !result.cancelled, !result.truncated,
+              let marker = result.output.range(of: "\0__AMBER_ENV__\0") else { return nil }
+        var values = inherited
+        values["PATH"] = nil
+        for record in result.output[marker.upperBound...].split(separator: "\0") {
+            guard let separator = record.firstIndex(of: "=") else { continue }
+            let key = String(record[..<separator])
+            guard Self.isToolKey(key) else { continue }
+            values[key] = String(record[record.index(after: separator)...])
+        }
+        return values["PATH"]?.isEmpty == false ? values : nil
     }
 }

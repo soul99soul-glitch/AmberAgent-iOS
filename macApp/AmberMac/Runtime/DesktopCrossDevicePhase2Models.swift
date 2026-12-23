@@ -81,14 +81,18 @@ enum DesktopCrossDevicePhase2ToolNames {
 struct DesktopRemoteBlockRequest {
     let name: String
     let inputs: [String: Any]
+    let depth: Int
 
     init?(_ fields: [String: Any]) {
-        guard fields.keys.allSatisfy({ $0 == "name" || $0 == "inputs" }),
+        guard fields.keys.allSatisfy({ $0 == "name" || $0 == "inputs" || $0 == "depth" }),
+              let number = (fields["depth"] ?? 1) as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let depth = Int(exactly: number), (1...DesktopBlockStack.maxDepth).contains(depth),
               let name = fields["name"] as? String,
-              name.wholeMatch(of: /[a-z][a-z0-9_]{0,63}/) != nil,
+              name.wholeMatch(of: /[A-Za-z][A-Za-z0-9_-]{0,63}/) != nil,
               let inputs = (fields["inputs"] ?? [:]) as? [String: Any] else { return nil }
         self.name = name
         self.inputs = inputs
+        self.depth = depth
     }
 }
 

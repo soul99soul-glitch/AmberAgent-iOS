@@ -264,12 +264,17 @@ import Foundation
                    egressAuthorization?.consume(name: name, arguments: argumentsJSON, conversationId: conversationId, target: deviceId, pairingDeviceId: connection?.deviceId) != true {
                     return encodeResult(["ok": false, "status": tool == "block_run" ? "denied" : "pending_confirmation", "error": "egress_authorization_required"])
                 }
-                let rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
+                var rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
                 let authorizedClient = activeCloudClient
                 if tool == "block_run" {
                     guard DesktopRemoteBlockRequest(rawArgs) != nil else {
                         return encodeResult(["ok": false, "status": "failed", "error": "invalid_args"])
                     }
+                    let depth = DesktopBlockStack.frames.count + 1
+                    guard depth <= DesktopBlockStack.maxDepth else {
+                        return encodeResult(["ok": false, "status": "denied", "error": "depth_exceeded"])
+                    }
+                    rawArgs["depth"] = depth
                     guard authorizedClient != nil, let connection, deviceId != connection.deviceId,
                           let target = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId }),
                           target.tools.contains(tool), target.consent[tool] != false else {
@@ -312,14 +317,8 @@ import Foundation
                     )
                     if tool == "block_run", !["completed", "ok"].contains(callResponse.status) {
                         let code = callResponse.error?.code ?? callResponse.status
-                        let status: String
-                        switch code {
-                        case "device_denied", "denied": status = "denied"
-                        case "call_cancelled", "cancelled": status = "cancelled"
-                        case "durability_failure": status = "durability_failure"
-                        case "pending", "device_timeout", "outcome_unknown": status = "outcome_unknown"
-                        default: status = "failed"
-                        }
+                        let status = DesktopBlockFailure.failureStatus(for: code)
+                            ?? DesktopBlockFailure.failureStatus(for: callResponse.status) ?? "failed"
                         return encodeResult(["ok": false, "callId": callResponse.callId, "status": status,
                             "error": ["code": code, "message": callResponse.error?.message ?? "等待设备回执，请勿重复执行"]])
                     }

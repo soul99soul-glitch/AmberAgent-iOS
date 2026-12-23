@@ -51,7 +51,7 @@ struct DesktopRecipeInputType: Codable, Equatable, Sendable {
         } else {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
             self.init(try fields.decode(Kind.self, forKey: .type),
-                defaultValue: try fields.decode(DesktopRecipeJSONValue.self, forKey: .default))
+                defaultValue: try fields.decodeIfPresent(DesktopRecipeJSONValue.self, forKey: .default))
         }
     }
 

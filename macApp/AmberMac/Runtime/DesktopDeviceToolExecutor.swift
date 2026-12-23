@@ -730,10 +730,14 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             return finish("error", ["code": "invalid_args"])
         }
         let name = block.name
+        // The local executor pushes the requested block itself. Reserve only its remote ancestors.
+        let ancestors = Array(repeating: DesktopBlockStack.Frame(name: "<remote>", hash: nil), count: block.depth - 1)
         let inputs = String(decoding: data, as: UTF8.self)
         let task = Task { @MainActor in
             try Task.checkCancellation()
-            return try await runBlock(call, name, inputs)
+            return try await DesktopBlockStack.$frames.withValue(ancestors) {
+                try await runBlock(call, name, inputs)
+            }
         }
         runningBlocks[call.callId] = task
         let timeout = Task {
@@ -753,8 +757,17 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             guard let result = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else {
                 return finish("error", ["code": "outcome_unknown"])
             }
-            let failed = result["ok"] as? Bool == false || result["status"] as? String == "failed"
-            return finish(failed ? "error" : "ok", result)
+            let status = result["status"] as? String ?? ""
+            let error = result["error"] as? [String: Any]
+            let errorKey = (result["error"] as? String).flatMap { DesktopBlockFailure.failureStatus(for: $0) == nil ? nil : $0 }
+            let code = result["code"] as? String ?? error?["code"] as? String ?? errorKey
+            let failed = result["ok"] as? Bool == false || result["fatal"] as? Bool == true || status == "failed"
+                || DesktopBlockFailure.failureStatus(for: status) != nil
+                || code.flatMap(DesktopBlockFailure.failureStatus(for:)) != nil
+            guard failed else { return finish("ok", result) }
+            var failure = result
+            failure["code"] = code ?? (status.isEmpty ? "block_failed" : status)
+            return finish(status == "denied" ? "denied" : "error", failure)
         } catch is CancellationError {
             return finish("error", ["code": "call_cancelled"])
         } catch let failure as DesktopBlockFailure {
@@ -1193,7 +1206,9 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
                 "type": .string("object"),
                 "properties": .object([
                     "name": .object(["type": .string("string")]),
-                    "inputs": .object(["type": .string("object")])
+                    "inputs": .object(["type": .string("object")]),
+                    "depth": .object(["type": .string("integer"), "minimum": .int(1),
+                                      "maximum": .int(Int64(DesktopBlockStack.maxDepth))])
                 ]),
                 "required": .array([.string("name")]),
                 "additionalProperties": .bool(false)

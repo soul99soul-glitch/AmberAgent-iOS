@@ -193,6 +193,12 @@ import XCTest
         return store
     }
 
+    func testObjectInputWithoutDefaultIsRequired() throws {
+        let input = try JSONDecoder().decode(DesktopRecipeInputType.self, from: Data(#"{"type":"string"}"#.utf8))
+        XCTAssertEqual(input, .string)
+        XCTAssertNil(input.defaultValue)
+    }
+
     func testV2MorningInspectionPreservesObjectsDefaultsAndTypedTemplateValues() async throws {
         let root = temporary()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -297,7 +303,11 @@ import XCTest
             {"id":"two","tool":"recipe__nested","arguments":{}}
             """, names: ["device_call", "recipe__nested"])
         for output in [#"{"ok":false,"denied":true}"#, #"{"cancelled":true}"#, #"{"status":"outcome_unknown"}"#,
-                       #"{"status":"failed","error":{"code":"device_denied"}}"#, #"{"status":"pending"}"#] {
+                       #"{"status":"failed","error":{"code":"device_denied"}}"#, #"{"status":"pending"}"#,
+                       #"{"status":"failed","error":{"code":"device_tool_forbidden"}}"#,
+                       #"{"status":"completed","result":{"ok":false,"code":"cycle_detected"}}"#,
+                       #"{"status":"completed","result":{"fatal":true}}"#,
+                       #"{"status":"completed","result":{"error":"approval_required"}}"#] {
             let result = await store.run(name: "test_v2", inputs: [:]) { name, _ in
                 XCTAssertEqual(name, "device_call")
                 return output
@@ -305,6 +315,11 @@ import XCTest
             XCTAssertEqual(result.failedStep, "one")
             XCTAssertTrue(result.isFatal)
         }
+        let ordinary = await store.run(name: "test_v2", inputs: [:]) { name, _ in
+            name == "device_call" ? #"{"status":"completed","result":{"ok":false,"error":"not_found"}}"# : "{}"
+        }
+        XCTAssertEqual(ordinary.status, "partial")
+        XCTAssertEqual(ordinary.completedSteps, ["two"])
         for failure in [DesktopBlockFailure("cycle_detected"), DesktopBlockFailure("ledger", kind: .durability),
                         DesktopBlockFailure("outcome_unknown", kind: .unknown)] {
             let result = await store.run(name: "test_v2", inputs: [:]) { name, _ in
