@@ -944,7 +944,8 @@ enum CrossDeviceToolNames {
         if name == sendToDevice || name == handoffToDevice || name == delegateTo { return true }
         guard name == deviceCall,
               let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] else { return false }
-        return (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "mac_run_task"
+        let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return tool == "mac_run_task" || tool == "block_run"
     }
 
     static func egressApprovalReason(
@@ -980,6 +981,10 @@ enum CrossDeviceToolNames {
             return "将当前本地对话最近消息及附件接力发送到 \(targetLabel)（经云端中转），请确认目标与发送范围。"
         }
         if name == deviceCall {
+            if (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "block_run" {
+                let device = targetDeviceName ?? (args["deviceId"] as? String) ?? "目标设备"
+                return "将输入参数发送给\(device)，运行该设备上的命名积木。请确认目标设备和发送内容。"
+            }
             let device = targetDeviceName ?? (args["deviceId"] as? String) ?? "目标 Mac"
             return "将任务正文及指定附件委派给 \(device)，请确认发送范围。"
         }

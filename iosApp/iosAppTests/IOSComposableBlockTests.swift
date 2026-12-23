@@ -120,6 +120,27 @@ final class IOSComposableBlockTests: IOSRecipeIntegrationTestCase {
         XCTAssertThrowsError(try runner.resolvePlan(inputs: args))
     }
 
+    func testContinueStopsAtPendingOrNestedDeviceDenial() async throws {
+        let manifest = try IOSRecipeManifest.decode(recipe("remote", [
+            step("remote", "device_call", continuing: true), step("next", "tools_list")
+        ], [:]))
+        for response in [
+            #"{"callId":"a","status":"pending","result":null,"error":null}"#,
+            #"{"status":"completed","result":{"status":"failed","error":{"code":"device_denied","message":"拒绝执行"}}}"#
+        ] {
+            let runner = IOSRecipeRunner(manifest: manifest, artifactId: "recipe__remote",
+                catalog: { _ in .init(exists: true, minVersion: nil, effectClass: .sideEffect) },
+                executePrimitive: { tool, _ in
+                    XCTAssertEqual(tool, "device_call", "不得继续执行后续步骤")
+                    return response
+                }, ledger: nil, runId: UUID().uuidString)
+            let outcome = await runner.run(inputs: [:])
+            guard case .failed(let step, _, let completed) = outcome else { return XCTFail("\(outcome)") }
+            XCTAssertEqual(step, "remote")
+            XCTAssertTrue(completed.isEmpty)
+        }
+    }
+
     func testFourLayersThroughRealPluginAndCycleStop() async throws {
         let root = tempRoot()
         let store = makeStore(root: root)
@@ -153,7 +174,13 @@ final class IOSComposableBlockTests: IOSRecipeIntegrationTestCase {
         let root = tempRoot()
         let store = makeStore(root: root)
         try apply(store: store, json: recipe("inline", [
-            step("eval", "exec", ["code": "amber.call('recipes_list', {}).ok"])
+            step("eval", "exec", ["code": """
+                let blocked = false;
+                try { amber.call('exec', {code:'1'}) } catch (e) { blocked = String(e).includes('tool not available') }
+                blocked && !ALL_TOOLS.some(t => t.name === 'exec') && typeof tools.exec === 'undefined'
+                    && parallel([{tool:'exec', args:{code:'1'}}])[0].error.includes('tool not available')
+                    && amber.call('recipes_list', {}).ok
+                """])
         ], ["legacy": "${step.eval.output.result}"]))
         let result = try await invoke("recipe__inline", root: root)
         XCTAssertEqual((result["outputs"] as? [String: String])?["legacy"], "true", "\(result)")

@@ -554,7 +554,17 @@ final class IOSWakeScheduler {
         task.expirationHandler = { operation.cancel() }
     }
 
+    func runEventForIntent(event: String, content: String?) async -> IOSWakeExecutionReport {
+        if isForeground() { return await runDueTasks(event: event, content: content) }
+        return await runInSystemWindow(event: event, content: content)
+    }
+
     func performBackgroundWake() async -> Bool {
+        let report = await runInSystemWindow(event: nil, content: nil)
+        return !Task.isCancelled && report.failedCount == 0
+    }
+
+    private func runInSystemWindow(event: String?, content: String?) async -> IOSWakeExecutionReport {
         systemExecutionCount += 1
         defer { systemExecutionCount -= 1 }
         // Transfer existing hosts before the first suspension so their shorter
@@ -564,7 +574,7 @@ final class IOSWakeScheduler {
                 _ = chatViewModel?.adoptWakeRunBackgroundExecution(runID: runID)
             }
         }
-        let report = await runDueTasks()
+        let report = await runDueTasks(event: event, content: content)
         // A Shortcut may already be preparing a wake when iOS grants this
         // assertion. Adopt that same queue owner instead of ending the window
         // as soon as the second trigger reports "already processing".
@@ -593,7 +603,7 @@ final class IOSWakeScheduler {
                 catch { lastError = error.localizedDescription }
             }
         }
-        return !Task.isCancelled && report.failedCount == 0
+        return report
     }
 }
 

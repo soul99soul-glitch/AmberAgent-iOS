@@ -96,6 +96,36 @@ final class IOSWakeSchedulerTests: XCTestCase {
         XCTAssertEqual(restored.task(id: task.id)?.lastMessage, "用户正在运行另一个任务。")
     }
 
+    func testEventIntentHoldsBackgroundRunUntilCompletionOrCancellation() async throws {
+        for cancel in [false, true] {
+            let (store, url) = try makeStore()
+            let task = try plan(store, event: "ready")
+            let scheduler = IOSWakeScheduler(store: store, now: { self.date }, isForeground: { false },
+                startRun: { _, _ in .started })
+            let intent = IOSSignalWakeEventIntent()
+            intent.event = "ready"
+            intent.content = "资料"
+            var returned = false
+            let window = Task {
+                let report = await intent.report(to: scheduler)
+                returned = true
+                return report
+            }
+            defer { window.cancel() }
+            for _ in 0..<100 where store.task(id: task.id)?.status != .running { await Task.yield() }
+            let runID = try XCTUnwrap(store.task(id: task.id)?.executionRunID)
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(returned)
+            if cancel { window.cancel() }
+            else { await scheduler.recordRunTerminal(runID: runID, status: "completed") }
+            let report = await window.value
+            XCTAssertEqual(report.runIDs, [runID])
+            let restored = IOSWakeTaskStore(fileURL: url).task(id: task.id)
+            XCTAssertEqual(restored?.eventContent, "资料")
+            XCTAssertEqual(restored?.status, cancel ? .interrupted : .completed)
+        }
+    }
+
     func testForegroundTaskWaitsThenRunsOnceAndTerminalIsDurable() async throws {
         let (store, url) = try makeStore()
         var active = false

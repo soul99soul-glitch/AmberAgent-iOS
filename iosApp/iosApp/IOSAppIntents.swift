@@ -491,6 +491,6 @@ struct IOSSignalWakeEventIntent: AppIntent {
 
     @MainActor
     func report(to scheduler: IOSWakeScheduler) async -> IOSWakeExecutionReport {
-        await scheduler.runDueTasks(event: event, content: content)
+        await scheduler.runEventForIntent(event: event, content: content)
     }
 }

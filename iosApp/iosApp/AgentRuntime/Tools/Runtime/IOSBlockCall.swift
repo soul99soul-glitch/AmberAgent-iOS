@@ -3,6 +3,7 @@ import Foundation
 
 /// Each task owns an immutable path. Sibling calls never consume each other's depth.
 struct IOSBlockCall: Sendable {
+    static let maxDepth = 4
     @TaskLocal static var current = IOSBlockCall()
     var path: [String] = []
     var tools: IOSJsSandboxTools?
@@ -20,7 +21,7 @@ struct IOSBlockCall: Sendable {
         else { return self }
         let id = host + "/" + name
         guard !path.contains(id) else { throw Stop(code: "cycle_detected") }
-        guard path.count < 4 else { throw Stop(code: "depth_exceeded") }
+        guard path.count < Self.maxDepth else { throw Stop(code: "depth_exceeded") }
         var next = self
         next.path.append(id)
         return next
@@ -28,19 +29,30 @@ struct IOSBlockCall: Sendable {
 
     static func checkResult(_ text: String) throws {
         guard let fields = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return }
+        try checkResult(fields, original: text)
+    }
+
+    private static func checkResult(_ fields: [String: Any], original: String) throws {
         let status = fields["status"] as? String ?? ""
-        let code = fields["error_code"] as? String ?? fields["code"] as? String ?? fields["error"] as? String ?? ""
-        let message = fields["reason"] as? String ?? fields["message"] as? String ?? code
+        let error = fields["error"] as? [String: Any]
+        let code = error?["code"] as? String ?? fields["error_code"] as? String
+            ?? fields["code"] as? String ?? fields["error"] as? String ?? ""
+        let message = error?["message"] as? String ?? fields["reason"] as? String ?? fields["message"] as? String ?? code
         if fields["may_have_applied"] as? Bool == true ||
-            ["unknown_after_action", "outcome_unknown", "unknown", "running"].contains(status) {
-            throw IOSRecipePrimitiveOutcomeUnknownError(outputText: text)
+            ["pending", "unknown_after_action", "outcome_unknown", "unknown", "running"].contains(status) {
+            throw IOSRecipePrimitiveOutcomeUnknownError(outputText: original)
         }
         let blocked = ["denied", "permission_denied", "capability_denied", "approval_denied", "approval_required",
                        "cancelled", "canceled", "timeout", "timed_out", "cycle_detected", "depth_exceeded",
+                       "pending_confirmation", "device_denied", "device_timeout", "device_tool_forbidden",
+                       "call_cancelled", "call_failed", "egress_authorization_required", "ledger_failed", "forbidden", "unauthorized",
                        "ledger_write_failed", "durability_failure", "unavailable", "disabled", "blocked"]
         if fields["cancelled"] as? Bool == true || fields["denied"] as? Bool == true || fields["fatal"] as? Bool == true || fields["timed_out"] as? Bool == true
             || blocked.contains(status) || blocked.contains(code) || blocked.contains(message) {
             throw Stop(code: message.isEmpty ? status : message)
+        }
+        if status == "completed", let result = fields["result"] as? [String: Any] {
+            try checkResult(result, original: original)
         }
         if fields["ok"] as? Bool == false || status == "failed" || status == "error" ||
             (fields["ok"] == nil && !code.isEmpty) {

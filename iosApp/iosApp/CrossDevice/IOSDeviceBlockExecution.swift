@@ -19,15 +19,18 @@ extension IOSDeviceToolExecutor {
     /// that the destination consent store grants at the instant of each call.
     func runDeviceBlock(_ call: IOSDeviceCallItem, registry: IOSDynamicToolRegistry) async -> String {
         guard consentStore.blocks, call.tool == "block_run", call.requesterDeviceId?.isEmpty == false,
-              Set(call.args.keys) == ["name", "inputs"], let name = call.args["name"]?.stringValue,
-              case .object(let fields) = call.args["inputs"],
-              let snapshot = await registry.refresh() else { return IOSBlockCall.failure("denied") }
+              Set(call.args.keys).isSubset(of: ["name", "inputs", "depth"]), let name = call.args["name"]?.stringValue,
+              case .object(let fields) = call.args["inputs"] else { return IOSBlockCall.failure("denied") }
+        guard case .int(let depth) = call.args["depth"] ?? .int(1), (1...Int64(IOSBlockCall.maxDepth)).contains(depth)
+        else { return IOSBlockCall.failure("depth_exceeded") }
+        guard let snapshot = await registry.refresh() else { return IOSBlockCall.failure("denied") }
         let matches = snapshot.recipeTools.filter {
             $0.pluginId == nil && ($0.toolId == name || $0.recipeName == name)
         }
         guard matches.count == 1, let descriptor = matches.first else { return IOSBlockCall.failure("unavailable") }
         let input = IOSWorkspaceStore.json(fields.mapValues(\.jsonAny))
-        var scope = IOSBlockCall()
+        // The destination's entering() adds the current frame. Remote names are unknown.
+        var scope = IOSBlockCall(path: Array(repeating: "remote", count: Int(depth) - 1))
         scope.snapshot = snapshot
         scope.terminal = IOSBlockTerminal()
         return await executeDeviceBlock(descriptor, input: input, request: call, parent: scope)

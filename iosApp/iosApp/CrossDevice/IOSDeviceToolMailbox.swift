@@ -262,7 +262,7 @@ final class IOSDeviceToolConsentStore {
             "reminders": state.reminders,
             "health": state.health,
             "miniApps": state.miniApps,
-            "blocks": state.blocks,
+            "block_run": state.blocks,
             "screen.snapshot": state.screenSnapshot,
         ]
     }
@@ -343,7 +343,7 @@ final class IOSDeviceToolExecutor {
 
     static func consentKey(for tool: String) -> String? {
         switch tool {
-        case "block_run": "blocks"
+        case "block_run": "block_run"
         case "miniapp_list", "miniapp_read", "miniapp_data_write": "miniApps"
         case "device_status": "deviceStatus"
         case "device_clipboard_read", "device_clipboard_write": "clipboard"
@@ -380,7 +380,8 @@ final class IOSDeviceToolExecutor {
         var all: [String: CrossDeviceToolSpec] = [
             "block_run": CrossDeviceToolSpec(name: "block_run", description: "运行已在本机授权跨端的 recipe__ 或 script__，仅传名称和输入",
                 parameters: .object(["type": .string("object"), "properties": .object([
-                    "name": .object(["type": .string("string")]), "inputs": .object(["type": .string("object")])
+                    "name": .object(["type": .string("string")]), "inputs": .object(["type": .string("object")]),
+                    "depth": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(Int64(IOSBlockCall.maxDepth))])
                 ]), "required": .array([.string("name"), .string("inputs")]), "additionalProperties": .bool(false)])),
             "device_status": CrossDeviceToolSpec(
                 name: "device_status",
@@ -936,9 +937,12 @@ final class IOSDeviceToolLoop {
         let domainKey = context?.domainKey ?? "default"
         let selfId = context?.selfDeviceId ?? "self"
         let executorRef = executor
+        // Only authenticated mailbox deliveries carry a transport. Direct RPCs must supply the peer identity.
+        let mailboxOwner = relayTransport != nil && (item.tool == "block_run" || IOSMiniAppTools.names.contains(item.tool))
+            ? "cloud" : nil
         let payload = await executionArbiter.executeDeduplicated(
             domainKey: domainKey,
-            requesterDeviceId: item.requesterDeviceId,
+            requesterDeviceId: item.requesterDeviceId ?? mailboxOwner,
             executorDeviceId: selfId,
             call: item,
             isConsentAllowed: { tool in

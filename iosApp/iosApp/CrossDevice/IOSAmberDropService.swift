@@ -1208,12 +1208,18 @@ enum IOSRelayToolService {
                       let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
                     return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "缺少 deviceId 或 tool 参数"]])
                 }
-                if tool == "mac_run_task",
+                if tool == "mac_run_task" || tool == "block_run",
                    egressAuthorization?.consume(name: name, arguments: arguments, conversationId: conversationId, target: deviceId, pairingDeviceId: store.connection?.deviceId) != true {
-                    return encodeJSON(["ok": false, "status": "pending_confirmation", "error": "egress_authorization_required"])
+                    return encodeJSON(["ok": false, "status": tool == "block_run" ? "denied" : "pending_confirmation",
+                                       "error": "egress_authorization_required"])
                 }
                 let rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
-                let jsonArgs = rawArgs.mapValues(CrossDeviceJSONValue.fromAny)
+                var jsonArgs = rawArgs.mapValues(CrossDeviceJSONValue.fromAny)
+                if tool == "block_run" {
+                    let depth = IOSBlockCall.current.path.count + 1
+                    guard depth <= IOSBlockCall.maxDepth else { return IOSBlockCall.failure("depth_exceeded") }
+                    jsonArgs["depth"] = .int(Int64(depth))
+                }
 
                 // Phase 2 §4: Optional in-place orchestration card updates when local Agent executes multi-step device_call.
                 let rawOrchId = (args["orchestrationTaskId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)

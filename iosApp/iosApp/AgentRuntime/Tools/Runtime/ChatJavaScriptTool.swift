@@ -86,10 +86,11 @@ extension ChatToolRuntime {
     ) -> IOSJsSandboxTools? {
         guard let toolExposureBridge, let nestedToolRunner else { return nil }
         let visible = toolExposureBridge.visibleTools()
-        let whitelist = execNestedToolWhitelist(
+        var whitelist = execNestedToolWhitelist(
             visibleToolNames: Set(visible.map(\.name))
         )
         let scoped = IOSBlockCall.current.tools
+        if let scoped { whitelist.formIntersection(scoped.callableNames) }
         guard !whitelist.isEmpty || scoped != nil else { return nil }
         return IOSJsSandboxTools(
             availableToolNames: whitelist.sorted(),
@@ -99,7 +100,6 @@ extension ChatToolRuntime {
             },
             // P3-d: ALL_TOOLS 与白名单同一来源（同轮可见工具集），描述直接来自
             // 可见声明的 KMP description。
-            callableNames: scoped.map { Set($0.availableToolNames) },
             toolDescriptions: execToolDescriptions(from: visible, whitelist: whitelist),
             toolSchemas: execToolSchemas(from: visible, whitelist: whitelist)
         )

@@ -43,12 +43,11 @@ struct IOSJsSandboxTools: Sendable {
     init(
         availableToolNames: [String],
         hostCall: @escaping @MainActor (String, String) async -> String?,
-        callableNames: Set<String>? = nil,
         toolDescriptions: [String: String] = [:],
         toolSchemas: [String: String] = [:]
     ) {
         self.availableToolNames = availableToolNames
-        self.callableNames = callableNames ?? Set(availableToolNames)
+        self.callableNames = Set(availableToolNames)
         self.hostCall = hostCall
         self.toolDescriptions = toolDescriptions
         self.toolSchemas = toolSchemas
@@ -611,7 +610,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             let concurrency = raw.isNaN
                 ? defaultParallelConcurrency
                 : Int(min(max(raw, 1), Double(maxParallelConcurrency)))
-            let whitelist = Set(tools.availableToolNames)
+            let whitelist = tools.callableNames
             let semaphore = DispatchSemaphore(value: 0)
             let resultBox = IOSJsNestedToolResultBox()
             let batch = Task { @MainActor in
