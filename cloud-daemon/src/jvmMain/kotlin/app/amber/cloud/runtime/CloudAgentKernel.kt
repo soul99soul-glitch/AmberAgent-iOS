@@ -31,6 +31,7 @@ import app.amber.cloud.orchestration.CloudRouter
 import app.amber.cloud.orchestration.ConnectorImStatusSink
 import app.amber.cloud.orchestration.DefaultCloudOrchestrationKernel
 import app.amber.cloud.orchestration.DialogueEvent
+import app.amber.cloud.orchestration.OpenLoopStore
 import app.amber.cloud.orchestration.DialogueEventKinds
 import app.amber.cloud.orchestration.DialogueVoiceMessage
 import app.amber.cloud.orchestration.ModelRouterBrain
@@ -275,6 +276,17 @@ class CloudAgentKernel(
     val orchestrationStore = CloudOrchestrationStore(dataDir).also { store ->
         gatewayState.dialogueEventById = store.dialogue::findEvent
         store.dialogue.onEventAppended = { event ->
+            if (!event.privateAudienceOnly && event.kind == DialogueEventKinds.USER_MESSAGE &&
+                OpenLoopStore.isUserResolutionOrStopText(event.text)
+            ) {
+                store.dialogue.findById(event.id)?.let { input ->
+                    store.openLoops.stopPublicTarget(
+                        input.deviceId, input.conversationId ?: PRIMARY_CONVERSATION_ID.toString(),
+                        input.ledgerId ?: app.amber.cloud.orchestration.DEFAULT_CLOUD_ORIGIN_LEDGER_ID,
+                        input.replyTo?.eventId, input.text, event.seq, clockMs(),
+                    )
+                }
+            }
             val targetId = if (event.privateAudienceOnly) event.audienceOwnerId else null
             if (!event.privateAudienceOnly || targetId != null) {
                 gatewayState.eventBus.publish(
@@ -411,6 +423,22 @@ class CloudAgentKernel(
     val proactiveInsightCheckinSource: ProactiveInsightCheckinSource = ProactiveInsightCheckinSource(
         proactiveDir = proactiveDir,
         followupStore = proactiveFollowupStore,
+        wakeupStore = proactiveWakeupStore,
+        wakeupContext = { cue ->
+            val dialogue = orchestrationStore.dialogue
+            val input = dialogue.findById(cue.sourceEventId)
+            if (input == null || input.privateAudienceOnly || gatewayState.findDeviceById(input.deviceId) == null ||
+                logicalConversationMemoryMode(PRIMARY_CONVERSATION_ID.toString()) != ConversationMemoryMode.ENABLED
+            ) null else dialogue.selfWakeupContext(cue)
+        },
+        recentChat = { nowMs ->
+            // Owner IM turns also update the primary conversation, without necessarily writing a native event.
+            val primary = conversationStorage.listSummaries().firstOrNull { it.id == PRIMARY_CONVERSATION_ID }
+            val recent = primary != null && primary.messageCount > 0 &&
+                nowMs - primary.updateAt.toEpochMilliseconds() < ProactiveInsightCheckinSource.CHAT_SILENCE_MS
+            if (recent || primary != null && primary.memoryMode != ConversationMemoryMode.ENABLED) null
+            else orchestrationStore.dialogue.recentPrimaryChat()
+        },
         memoryStore = memoryStore,
         todoSyncStore = gatewayState.todoSyncStore,
         deviceContextStore = gatewayState.deviceContextStore,
@@ -482,6 +510,7 @@ class CloudAgentKernel(
             useMainModelForPublicDig = publicDigUseMainModel,
             searchProvider = { configurationManager?.snapshot()?.search ?: search },
             publicHttp = publicHttp,
+            persona = { soulStore.renderRolePersonaBlock(rendererVersion = promptRendererVersion()) },
             memoryModeProvider = ::logicalConversationMemoryMode,
             onPublishedProjection = { convId, eventId, title, text, isPrivate ->
                 val msgUuid = Uuid.parse(UUID.nameUUIDFromBytes(eventId.toByteArray()).toString())
@@ -660,6 +689,7 @@ class CloudAgentKernel(
                     replyTo = decision.replyTo,
                     voiceMessage = decision.voiceMessage,
                 )
+                adoptHeldStory(events, decision)
             },
             agentCoordinator = AgentRouterCoordinator(orchestrationKernel, agentRegistry, agentRouting) { text, conversationId, agentId ->
                 if (conversationStorage.loadConversation(Uuid.parse(conversationId))?.memoryMode == ConversationMemoryMode.ENABLED) {
@@ -774,7 +804,7 @@ class CloudAgentKernel(
             ?: configurationManager?.promptRendererVersion()
             ?: app.amber.core.settings.SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION
 
-    private suspend fun logicalConversationMemoryMode(id: String): ConversationMemoryMode? {
+    internal suspend fun logicalConversationMemoryMode(id: String): ConversationMemoryMode? {
         val stored = runCatching { Uuid.parse(id) }.getOrNull()?.let { conversationStorage.loadConversation(it) }
         if (stored != null) return stored.memoryMode
         // Native clients can use opaque logical conversation IDs; their normal ingress writes into the primary store.
@@ -937,12 +967,12 @@ class CloudAgentKernel(
      */
     suspend fun runProactiveCycle(nowOverrideMs: Long? = null): List<ProactiveRunResult> {
         val nowMs = nowOverrideMs ?: clockMs()
-        val results = runRegularProactiveCycle(nowMs)
         val evaluationClock = if (nowOverrideMs != null) ({ nowOverrideMs }) else clockMs
+        val results = runRegularProactiveCycle(nowMs, evaluationClock)
         return results + pollProactiveInsight(nowMs, evaluationClock)
     }
 
-    private suspend fun runRegularProactiveCycle(nowMs: Long): List<ProactiveRunResult> {
+    private suspend fun runRegularProactiveCycle(nowMs: Long, evaluationClock: () -> Long = clockMs): List<ProactiveRunResult> {
         supertagMaintenance.runDue(nowMs)
         scheduleRunner.runDue(nowMs)
         launchBoundedHeartbeatDigIfIdle(nowMs)
@@ -959,20 +989,37 @@ class CloudAgentKernel(
         }
         return withContext(ProactiveVoices()) {
             proactiveEngine.pollAllSources(targetChatId = "", channel = null, nowOverrideMs = nowMs) { signal, result ->
-                completeProactiveResult(signal, result, nowMs)
+                completeProactiveResult(signal, result, evaluationClock())
             }
         }
     }
 
     private suspend fun pollProactiveInsight(nowMs: Long, evaluationClock: () -> Long): List<ProactiveRunResult> =
         withContext(ProactiveVoices()) {
-            proactiveEngine.pollSource(proactiveInsightCheckinSource, "", null, nowMs, evaluationClock) { signal, result ->
+            val results = proactiveEngine.pollSource(proactiveInsightCheckinSource, "", null, nowMs, evaluationClock) { signal, result ->
                 completeProactiveResult(signal, result, evaluationClock())
             }
+            try {
+                tidyMemoriesIfDue(evaluationClock())
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                recordProactiveDiagnosticError("memory_tidy_error", e::class.simpleName ?: "Exception")
+            }
+            results
         }
 
     private suspend fun completeProactiveResult(signal: ProactiveTriggerSignal, result: ProactiveRunResult, nowMs: Long): ProactiveRunResult {
-        val delivered = if (result is ProactiveRunResult.PushedAtL3) deliverProactiveCardToOwner(result) else result
+        val personalKind = (signal as? ProactiveTriggerSignal.ProactiveInsightSignal)?.insightCategory?.takeIf {
+            it == ProactiveInsightCheckinSource.CATEGORY_SPONTANEOUS || it == ProactiveInsightCheckinSource.CATEGORY_SELF_WAKEUP
+        }
+        val delivered = if (result is ProactiveRunResult.PushedAtL3) {
+            deliverProactiveCardToOwner(result, nowMs, personalKind)
+        } else result
+        if (personalKind != null && delivered is ProactiveRunResult.PushedAtL3 && delivered.durablyRecorded == null) {
+            // The gate or a new chat turn won the race. Do not report a greeting that was never written.
+            return ProactiveRunResult.SuppressedAtGate(delivered.l1Delta, delivered.l2Score, delivered.restraintVerdict)
+        }
         proactiveRunHistoryStore.recordFromResult(delivered, fallbackSignal = signal, timestampEpochMs = nowMs)
         return delivered
     }
@@ -993,7 +1040,7 @@ class CloudAgentKernel(
             channel = null,
             nowOverrideMs = nowOverrideMs,
         )
-        val delivered = if (res is ProactiveRunResult.PushedAtL3) deliverProactiveCardToOwner(res) else res
+        val delivered = if (res is ProactiveRunResult.PushedAtL3) deliverProactiveCardToOwner(res, nowOverrideMs ?: clockMs()) else res
         if (signal is ProactiveTriggerSignal.WebhookInboundSignal &&
             delivered is ProactiveRunResult.PushedAtL3 && delivered.durablyRecorded == false
         ) {
@@ -1080,12 +1127,13 @@ class CloudAgentKernel(
             muteHours = clampedMute,
         ) {
             if (action == ProactiveFeedbackAction.MUTE_TOPIC) {
-                val matchingLoops = orchestrationStore.openLoops.listLoops(
-                    statuses = app.amber.cloud.orchestration.OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES,
-                ).filter { it.details.topicKey == topicKey || "mail:watch:${it.authRef}" == topicKey }
-                for (loop in matchingLoops) {
-                    orchestrationStore.openLoops.closeLoop(loop.id, app.amber.cloud.orchestration.OpenLoopRecord.STATUS_MUTED, nowEpochMs)
+                val loops = orchestrationStore.openLoops
+                val matching = loops.listLoops(OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES).filter {
+                    if (event.privateAudienceOnly) it.authRef != null && "mail:watch:${it.authRef}" == topicKey
+                    else it.authRef == null && it.details.topicKey == topicKey
                 }
+                val target = matching.singleOrNull() ?: matching.singleOrNull { it.anchorEventId == event.replyTo?.eventId }
+                if (target != null) loops.closeLoop(target.id, app.amber.cloud.orchestration.OpenLoopRecord.STATUS_MUTED, nowEpochMs)
             }
             if (action == ProactiveFeedbackAction.SNOOZE) {
                 proactiveWakeupStore.upsertSnooze(
@@ -1150,6 +1198,7 @@ class CloudAgentKernel(
         delta.topicKey.startsWith("webhook:") -> "Webhook"
         delta.topicKey.startsWith("calendar:") || delta.topicKey.startsWith("prep:event:") -> "日程"
         delta.topicKey.startsWith("prep:overdue_reminders:") || delta.topicKey.startsWith("todo:due:") -> "待办"
+        delta.topicKey == ProactiveInsightCheckinSource.CHECKIN_TOPIC -> "留言"
         delta.topicKey.startsWith("insight:") -> "洞察留言"
         delta.category == TriggerCategory.MEMORY_COMMITMENT -> "承诺提醒"
         delta.category == TriggerCategory.TASK_LIFECYCLE -> "任务更新"
@@ -1157,7 +1206,12 @@ class CloudAgentKernel(
         else -> "主动提醒"
     }.take(24)
 
-    internal suspend fun deliverProactiveCardToOwner(pushed: ProactiveRunResult.PushedAtL3): ProactiveRunResult.PushedAtL3 {
+    internal suspend fun deliverProactiveCardToOwner(
+        pushed: ProactiveRunResult.PushedAtL3,
+        nowMs: Long = clockMs(),
+        personalKind: String? = null,
+    ): ProactiveRunResult.PushedAtL3 {
+        val checkin = personalKind != null
         val card = pushed.card.copy(
             title = CredentialRedactor.redact(pushed.card.title).trim().ifBlank { "Amber 主动提醒" }.take(100),
             markdownBody = CredentialRedactor.redact(pushed.card.markdownBody),
@@ -1176,17 +1230,23 @@ class CloudAgentKernel(
             ProactiveUrgency.NORMAL -> "normal"
         }
         if (delta.requiresPrivateConversation) return pushed
+        if (checkin && (pushed.restraintVerdict.silentNoteOnly || proactiveEngine.restraintGate.quietHours.isInQuietHours(nowMs))) {
+            return pushed
+        }
         val eventId = "proactive:$signalId"
-        val proactiveEvent = DialogueEvent(
+        val candidate = DialogueEvent(
             id = eventId,
             kind = DialogueEventKinds.PROACTIVE_MESSAGE,
             role = "assistant",
             text = card.markdownBody.take(4_000),
+            omitOriginSuffix = checkin,
+            sourceKind = personalKind,
             voiceMessage = when {
-                delta.approvalToolCallId != null -> null
+                delta.approvalToolCallId != null || pushed.restraintVerdict.silentNoteOnly ||
+                    proactiveEngine.restraintGate.quietHours.isInQuietHours(nowMs) -> null
                 delta.wakeupId?.let(proactiveWakeupStore::get)?.asVoice == true ->
                     DialogueVoiceMessage.from(delta.deltaSummary, pureVoice = card.markdownBody == delta.deltaSummary)
-                else -> coroutineContext[ProactiveVoices]?.bySignal?.get(signalId)
+                else -> coroutineContext[ProactiveVoices]?.bySignal?.remove(signalId)
             },
             topicId = eventId,
             workItemId = null,
@@ -1198,16 +1258,28 @@ class CloudAgentKernel(
                 title = card.title,
                 urgency = urgencyWire,
                 silent = pushed.restraintVerdict.silentDelivery,
-                sourceLabel = resolveProactiveSourceLabel(delta),
-                actions = if (delta.approvalToolCallId != null) emptyList() else listOf("act", "snooze", "mute"),
+                sourceLabel = if (checkin) "留言" else resolveProactiveSourceLabel(delta),
+                actions = when {
+                    delta.approvalToolCallId != null -> emptyList()
+                    checkin -> listOf("mute")
+                    else -> listOf("act", "snooze", "mute")
+                },
                 checkPrompt = safeCheckPrompt,
                 wakeupId = delta.wakeupId,
                 originSignalId = delta.originSignalId,
                 expiresAtMs = delta.expiresAtEpochMs,
             ),
         )
-        try {
-            if (!orchestrationStore.dialogue.append(proactiveEvent)) return pushed
+        val proactiveEvent = try {
+            orchestrationStore.dialogue.appendProactive(
+                candidate, nowMs,
+                quietSinceMs = if (personalKind == ProactiveInsightCheckinSource.CATEGORY_SPONTANEOUS) {
+                    nowMs - ProactiveInsightCheckinSource.CHAT_SILENCE_MS
+                } else null,
+                expectedChatHeadId = if (personalKind == ProactiveInsightCheckinSource.CATEGORY_SELF_WAKEUP) {
+                    coroutineContext[ProactiveVoices]?.wakeupChatHeadId ?: return pushed
+                } else null,
+            ) ?: return pushed
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
@@ -1244,7 +1316,7 @@ class CloudAgentKernel(
                     put("markdownBody", redactContinuityText(card.markdownBody).take(1_200))
                     put("category", delta.category.name)
                     put("urgency", urgencyWire)
-                    put("sourceLabel", resolveProactiveSourceLabel(delta))
+                    put("sourceLabel", candidate.proactive?.sourceLabel)
                     put("topicKey", safeTopicKey)
                     delta.wakeupId?.let { put("wakeupId", it) }
                 },
@@ -1255,14 +1327,15 @@ class CloudAgentKernel(
         val deterministicMsgId = Uuid.parse(UUID.nameUUIDFromBytes(eventId.toByteArray()).toString())
         routerIngress.recordReply(
             PRIMARY_CONVERSATION_ID.toString(),
-            "【主动提醒 · ${card.title}】\n${proactiveEvent.voiceMessage?.historyText(card.markdownBody) ?: card.markdownBody}",
+            if (checkin) proactiveEvent.historyText()
+            else "【主动提醒 · ${card.title}】\n${proactiveEvent.voiceMessage?.historyText(card.markdownBody) ?: card.markdownBody}",
             messageId = deterministicMsgId,
             createPrimaryIfMissing = true,
         )
 
         // 3. Dispatch outbound card to IM connectors and push gateways ONLY when not silentNoteOnly (Q6 解耦)
         if (!pushed.restraintVerdict.silentNoteOnly) {
-            if (!delta.includesNotificationContext) for ((kind, connector) in connectors) {
+            if (!checkin && !delta.includesNotificationContext) for ((kind, connector) in connectors) {
                 val ownerChatId = ownerBinding.getOwnerDirectChatId(kind.wireName) ?: continue
                 val outbound = OutboundMessage(
                     channel = kind,
@@ -1285,7 +1358,7 @@ class CloudAgentKernel(
                 }
             }
 
-            val hidePreview = delta.includesNotificationContext || proactiveEngine.restraintGate.statusSnapshot(clockMs()).pushHidePreview
+            val hidePreview = checkin || delta.includesNotificationContext || proactiveEngine.restraintGate.statusSnapshot(clockMs()).pushHidePreview
             gatewayState.sendToPairedAppleDevices(
                 "proactive-push-failed",
                 urgent = pushed.restraintVerdict.urgency == ProactiveUrgency.URGENT,
@@ -1756,6 +1829,8 @@ class CloudAgentKernel(
             proactiveWebhookStore = proactiveWebhookStore,
             proactiveWakeupStore = proactiveWakeupStore,
             proactiveZoneIdProvider = { proactiveEngine.restraintGate.budgetConfig.zoneId },
+            proactiveClockMs = clockMs,
+            dialogue = orchestrationStore.dialogue,
         )
     }
 }

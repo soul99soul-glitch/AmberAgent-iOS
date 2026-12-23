@@ -809,6 +809,85 @@ class CloudReactionAndM3Test {
     }
 
     @Test
+    fun native_chat_reply_after_reads_persists_voice_quote_reaction_and_replays_sse() = runBlocking {
+        val dir = Files.createTempDirectory("native-chat-answer-after-reads").toFile()
+        val declared = mutableListOf<Set<String>>()
+        val receipts = mutableListOf<String>()
+        val model = object : CloudModelClient {
+            override suspend fun generateReply(messages: List<UIMessage>, tools: List<Tool>) = UIMessage.assistant("{}")
+            override suspend fun streamReply(
+                messages: List<UIMessage>, tools: List<Tool>, onActivity: (StreamActivity) -> Unit,
+            ): UIMessage {
+                declared += tools.map { it.name }.toSet()
+                val call = declared.size
+                val receipt = messages.last().getTools().singleOrNull()?.output?.singleOrNull() as? UIMessagePart.Text
+                if (receipt != null) receipts += receipt.text
+                val args = when (call) {
+                    4 -> """{"reply":"那就选白菜。","voiceMessage":"白菜馅，咱们说定啦。","reaction":"🥟","replyTo":1}"""
+                    6 -> """{"voiceMessage":"来，听我慢慢说。"}"""
+                    8 -> """{"reply":"这句保留。","voiceMessage":"刚用agent_soul_get看过了。"}"""
+                    else -> null
+                }
+                val tool = if (args == null) UIMessagePart.Tool("read-$call", "agent_soul_get", "{}")
+                    else UIMessagePart.Tool("finish-$call", "chat_reply", args)
+                return UIMessage.assistant("").copy(parts = listOf(tool))
+            }
+        }
+        val (state, kernel) = newTestKernel(dir, model)
+        try {
+            val (owner, _) = pairOwnerDevice(state)
+            val dialogue = kernel.orchestrationStore.dialogue
+            val anchor = DialogueEvent("earlier", DialogueEventKinds.USER_MESSAGE, "user", "喜欢白菜馅", "older")
+            dialogue.append(anchor)
+            val cursor = state.eventBus.latestEventSeq()
+            suspend fun send(id: String, text: String): DialogueEvent {
+                val receipt = kernel.nativeDialogue.submit(owner, id, text)
+                kotlinx.coroutines.withTimeout(5_000) {
+                    while (!dialogue.isConsumed(receipt.eventId)) kotlinx.coroutines.delay(10)
+                    kernel.router.awaitIdle()
+                }
+                return assertNotNull(dialogue.findEvent("reply:${receipt.eventId}:0"))
+            }
+            val mixed = send("three-reads", "冬至吃饺子")
+            assertEquals(4, declared.size)
+            assertTrue(declared.take(3).all { "agent_soul_get" in it && "chat_reply" in it })
+            assertEquals(setOf("chat_reply"), declared.last())
+            assertEquals(3, receipts.size)
+            assertTrue(receipts.all { json.parseToJsonElement(it).jsonObject["ok"]?.jsonPrimitive?.boolean == true })
+            assertEquals("那就选白菜。", mixed.text)
+            assertEquals("白菜馅，咱们说定啦。", mixed.voiceMessage?.transcript)
+            assertEquals(false, mixed.voiceMessage?.pureVoice)
+            assertEquals(anchor.id, mixed.replyTo?.eventId)
+            assertEquals(anchor.text, mixed.replyTo?.preview)
+            val reaction = dialogue.page(0, 100).items.single { it.kind == DialogueEventKinds.MESSAGE_REACTION }
+            assertEquals("🥟", reaction.emoji)
+            assertEquals(mixed.causedByInputId, reaction.targetEventId)
+            val replay = assertIs<EventReplayResult.Events>(state.eventBus.replayAfter(owner, cursor))
+            for (event in listOf(mixed, reaction)) {
+                val entry = replay.events.single { it.envelope.eventId == "dialogue_event:${event.id}:${event.seq}" }
+                assertEquals(CrossDeviceEventBus.EVENT_DIALOGUE_EVENT, entry.envelope.type)
+                assertEquals(event.id, entry.envelope.payload.jsonObject.getValue("dialogueEventId").jsonPrimitive.content)
+            }
+            val pure = send("one-read", "再给我说两句")
+            assertEquals(6, declared.size)
+            assertTrue("chat_reply" in declared.last())
+            assertEquals(true, pure.voiceMessage?.pureVoice)
+            assertEquals("来，听我慢慢说。", pure.text)
+            val sanitized = send("redacted", "还想听")
+            assertEquals("这句保留。", sanitized.text)
+            assertNull(sanitized.voiceMessage)
+            val history = kernel.conversationStorage.loadConversation(PRIMARY_CONVERSATION_ID)!!.currentMessages
+                .joinToString { it.toText() }
+            assertContains(history, "白菜馅，咱们说定啦。")
+            assertContains(history, "来，听我慢慢说。")
+            assertFalse("agent_soul_get" in history)
+        } finally {
+            shutdownKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun public_router_reply_rechecks_target_before_persisting_preview() {
         val dir = Files.createTempDirectory("router-quote-scope").toFile()
         try {

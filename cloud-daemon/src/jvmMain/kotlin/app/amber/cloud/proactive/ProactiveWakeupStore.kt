@@ -11,6 +11,10 @@ import java.time.ZoneId
 import java.util.UUID
 import kotlin.math.abs
 
+/** A private cue for a future decision. Never use it as a reminder body. */
+@Serializable
+data class SelfWakeupNote(val note: String, val topicKey: String?, val sourceEventId: String)
+
 /**
  * 主动自唤醒记录（snooze / agent / commitment 共用，冻结契约 §4.2）。
  * 持久化于 `dataDir/proactive/wakeups.json`（0600 原子写）。
@@ -30,6 +34,7 @@ data class ProactiveWakeupRecord(
     val createdAtEpochMs: Long,
     val firedAtEpochMs: Long? = null,
     val asVoice: Boolean = false,
+    val selfNote: SelfWakeupNote? = null,
 ) {
     companion object {
         const val KIND_SNOOZE = "snooze"
@@ -83,6 +88,11 @@ class ProactiveWakeupStore(
         .filter { it.status == ProactiveWakeupRecord.STATUS_PENDING }
         .sortedBy { it.triggerAtEpochMs }
 
+    /** Keep cancellation accessible, without returning a model's private cue to devices or tools. */
+    fun listForOwner(): List<ProactiveWakeupRecord> = listPending().map {
+        if (it.selfNote == null) it else it.copy(selfNote = null)
+    }
+
     @Synchronized
     fun listAll(): List<ProactiveWakeupRecord> = records.values.toList()
 
@@ -117,6 +127,20 @@ class ProactiveWakeupStore(
                 (nowEpochMs - record.createdAtEpochMs) in 0L..createdWithinMs &&
                 abs(record.triggerAtEpochMs - dueAtEpochMs) <= triggerToleranceMs
         }
+    }
+
+    /** Consume the one-shot decision before inference, including a decision to stay silent. */
+    @Synchronized
+    internal fun takeDueSelfWakeup(nowMs: Long): ProactiveWakeupRecord? {
+        val due = records.values.filter {
+            it.selfNote != null && it.status == ProactiveWakeupRecord.STATUS_PENDING && it.triggerAtEpochMs <= nowMs
+        }.minByOrNull { it.triggerAtEpochMs } ?: return null
+        val expired = nowMs - due.triggerAtEpochMs > OVERDUE_LIMIT_MS
+        saveChanges(listOf(due.copy(
+            status = if (expired) ProactiveWakeupRecord.STATUS_EXPIRED else ProactiveWakeupRecord.STATUS_FIRED,
+            firedAtEpochMs = nowMs, selfNote = null,
+        )))
+        return due.takeUnless { expired }
     }
 
     @Synchronized
@@ -206,9 +230,14 @@ class ProactiveWakeupStore(
         nowEpochMs: Long = System.currentTimeMillis(),
         customId: String? = null,
         asVoice: Boolean = false,
+        selfNote: SelfWakeupNote? = null,
     ): ProactiveWakeupRecord {
         require(kind in VALID_KINDS) { "非法的唤醒类型: $kind" }
         validateTriggerWindow(triggerAtEpochMs = triggerAtEpochMs, nowEpochMs = nowEpochMs)
+        if (selfNote != null) {
+            require(kind == ProactiveWakeupRecord.KIND_AGENT && !userRequested && !sourceConversationId.isNullOrBlank())
+            require(!hasRecentAgentWakeupNear(sourceConversationId, triggerAtEpochMs, nowEpochMs)) { "已有相近的回访或提醒" }
+        }
         val id = customId?.trim()?.takeIf { it.isNotEmpty() }
             ?: ("wk" + UUID.randomUUID().toString().replace("-", "").take(10))
         require(ID_REGEX.matches(id)) { "非法的唤醒 id" }
@@ -241,6 +270,7 @@ class ProactiveWakeupStore(
             title = safeTitle,
             detail = safeDetail,
             asVoice = asVoice,
+            selfNote = selfNote,
             checkPrompt = safeCheckPrompt,
             triggerAtEpochMs = triggerAtEpochMs,
             userRequested = userRequested,
@@ -267,6 +297,7 @@ class ProactiveWakeupStore(
         val due = mutableListOf<ProactiveWakeupRecord>()
         val expired = mutableListOf<ProactiveWakeupRecord>()
         for (record in listPending()) {
+            if (record.selfNote != null) continue // Reviewed by the background insight scan, never announced verbatim.
             if (record.triggerAtEpochMs > nowEpochMs) break
             val overdueMs = nowEpochMs - record.triggerAtEpochMs
             if (overdueMs > overdueLimitMs) {
@@ -302,7 +333,7 @@ class ProactiveWakeupStore(
     fun cancel(id: String): Boolean {
         val existing = records[id] ?: return false
         if (existing.status != ProactiveWakeupRecord.STATUS_PENDING || id in processing) return false
-        saveChanges(listOf(existing.copy(status = ProactiveWakeupRecord.STATUS_CANCELLED)))
+        saveChanges(listOf(existing.copy(status = ProactiveWakeupRecord.STATUS_CANCELLED, selfNote = null)))
         return true
     }
 

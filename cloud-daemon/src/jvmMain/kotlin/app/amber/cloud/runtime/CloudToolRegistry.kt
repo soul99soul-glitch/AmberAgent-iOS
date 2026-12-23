@@ -200,7 +200,9 @@ class CloudToolRegistry(
         recipeDepth: Int = 0,
     ): Boolean {
         if (recipeDepth != 0) return false
-        if (scope == ExecutionScope.MAIN_AGENT && principal is CloudPrincipal.OwnerUser) return true
+        if (scope == ExecutionScope.MAIN_AGENT && principal is CloudPrincipal.OwnerUser) {
+            return def.name != "schedule_self_wakeup" || principal.channelId == "app"
+        }
         // Phase 2 §4.2 (D7): allow cloud Workers to invoke explicitly delegated cross-device tools (e.g. device_call).
         if (def.allowWorkerOwnerDelegated && scope == ExecutionScope.SUBAGENT && principal is CloudPrincipal.Worker) {
             return true

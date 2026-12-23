@@ -18,6 +18,8 @@ import app.amber.cloud.gateway.configureCloudGateway
 import app.amber.cloud.orchestration.DialogueEvent
 import app.amber.cloud.orchestration.DialogueEventKinds
 import app.amber.cloud.orchestration.DialoguePage
+import app.amber.cloud.orchestration.DialogueVoiceMessage
+import app.amber.cloud.orchestration.forProactiveDelivery
 import app.amber.cloud.orchestration.RouterBrain
 import app.amber.cloud.orchestration.RouterDecision
 import app.amber.cloud.orchestration.WorkerSettlementReport
@@ -214,6 +216,58 @@ class CloudProactivePhase1Test {
             }
         } finally {
             closeKernel(kernel)
+        }
+    }
+
+    @Test
+    fun proactiveVoiceGuardsApplyToBothCaptionAndSpeech() {
+        val voice = assertNotNull(DialogueVoiceMessage.from("有新进展啦。", pureVoice = false))
+        val caption = "已经发布，见 https://www.example.org/news"
+        assertEquals(voice, voice.forProactiveDelivery(caption, allowed = true))
+        assertNull(voice.forProactiveDelivery(caption, allowed = false))
+        assertNull(voice.forProactiveDelivery("$caption https://example.org/more", allowed = true))
+        assertNull(voice.forProactiveDelivery("https://example.org/?id=1&lang=zh", allowed = true))
+        for (invalid in listOf("见 example.org", "*标题*", "`code`", "说".repeat(241))) {
+            assertNull(voice.copy(transcript = invalid).forProactiveDelivery("有进展", allowed = true))
+        }
+    }
+
+    @Test
+    fun proactiveVoiceUsesOnlyEligibleDeliveriesForCooldown() = runBlocking {
+        val dir = Files.createTempDirectory("proactive-voice").toFile()
+        val t = epochMsAt(2026, 11, 26, 10, 0)
+        val l2 = CloudModelClient { messages, _ ->
+            val prompt = messages.first().toText()
+            assertTrue("\"voiceMessage\"" in prompt && "\"pureVoice\"" in prompt)
+            UIMessage.assistant(
+                """{"noteworthy":true,"urgency":5,"importance":4,"actionable":true,"recommended_channel":"im_direct","summary":"快递到了","voiceMessage":"包裹到啦，回家顺路拿一下。","pure_voice":true}"""
+            )
+        }
+        val kernel = CloudAgentKernel(dir, l2, masterSecretOverride = "proactive-voice", clockMs = { t })
+        try {
+            suspend fun deliver(id: String, at: Long, text: String = "快递已到站"): DialogueEvent {
+                val signal = ProactiveTriggerSignal.EdgeNodeSensorSignal(
+                    signalId = id, nodeId = "node", eventKind = "pickup", deduplicationKey = id,
+                    summaryText = text, topicKey = "edge:$id", timestampEpochMs = at,
+                )
+                val pushed = assertIs<ProactiveRunResult.PushedAtL3>(kernel.triggerProactiveSignal(signal, at))
+                assertFalse(pushed.restraintVerdict.silentDelivery)
+                return assertNotNull(kernel.orchestrationStore.dialogue.findEvent("proactive:$id"))
+            }
+
+            val structured = deliver("links", t, "[取件码](https://example.org/pickup) [地图](https://example.org/map)")
+            assertNull(structured.voiceMessage)
+            assertTrue("取件码" in structured.text)
+            val first = deliver("first", t + 60_000)
+            assertEquals("包裹到啦，回家顺路拿一下。", first.voiceMessage?.transcript)
+            assertEquals(true, first.voiceMessage?.pureVoice)
+            val next = deliver("next", t + 3_600_000)
+            assertNull(next.voiceMessage)
+            assertTrue("快递已到站" in next.text)
+            assertEquals(true, deliver("tomorrow", t + 86_400_000 + 60_000).voiceMessage?.pureVoice)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
         }
     }
 

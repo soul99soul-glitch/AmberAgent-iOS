@@ -87,7 +87,7 @@ class ModelRouterBrain(
 ) : RouterBrain {
     private val chatReply = Tool(
         name = "chat_reply",
-        description = "平时直接用正文回答。需语音、表情或引用时单独调用一次。$VOICE_GUIDANCE 纯语音省略 reply，搭配时 reply 只写简短配文，非语音时 reply 写完整答复。轻松聊天可用 reaction 给主人本句贴一个应景 Emoji（如冬至吃饺子用 🥟），严肃或故障时省略。回到较早话题、多问并行或引用原话更清晰时才用 replyTo 填历史短号，顺接上一句不用引。短号不写进正文。",
+        description = "平时直接用正文回答。需语音、表情或引用时单独调用一次作为最终答复，也可以先用其他工具，拿到结果后再调用。$VOICE_GUIDANCE 纯语音省略 reply，搭配时 reply 只写简短配文，非语音时 reply 写完整答复。轻松聊天可用 reaction 给主人本句贴一个应景 Emoji（如冬至吃饺子用 🥟），严肃或故障时省略。回到较早话题、多问并行或引用原话更清晰时才用 replyTo 填历史短号，顺接上一句不用引。短号不写进正文。",
         parameters = { InputSchema.Obj(
             properties = Json.parseToJsonElement("""{"voiceMessage":{"type":"string"},"reply":{"type":"string"},"reaction":{"type":"string"},"replyTo":{"type":"integer"}}""").jsonObject,
             required = emptyList(),
@@ -129,13 +129,8 @@ class ModelRouterBrain(
                 turnPrivacyState.markPrivateHistoryAccessed(historyDevice)
             }
         }
-        fun availableInTurn(name: String): Boolean {
-            if (name == "device_tool_invoke") return directPrivateOwnerTurn
-            if (hubIsolated && name in globalContextTools) return false
-            return ownerOnlyTurn || name !in CloudRouter.WAKEUP_TOOL_NAMES
-        }
-        val tools = registry.declaredTools(ExecutionScope.MAIN_AGENT, ownerPrincipal).filter { availableInTurn(it.name) }
         val history = contextMessages(input)
+        val offeredEvidenceId = input.offeredEvidenceId
         val messages = history.toMutableList()
         if (messages.isEmpty()) messages += UIMessage.system(systemPrompt)
         if (history.none { it.role != MessageRole.SYSTEM } || input.activeTasks.isNotEmpty() || input.events.any { it.kind != "user_message" }) {
@@ -150,9 +145,19 @@ class ModelRouterBrain(
             }
         }
         val chat = input.nativeOwnerInput?.takeIf {
-            nativePrivateOwnerTurn && !input.containsPrivateDeviceData && input.activeTasks.isEmpty() &&
-                it.kind == "message" && messages.lastOrNull()?.role == MessageRole.USER
+            nativePrivateOwnerTurn && input.events.size == 1 && !input.containsPrivateDeviceData && input.activeTasks.isEmpty() &&
+                it.kind == "message" && it.workItemId == null && it.parentRunId == null &&
+                (it.executorKind == null || it.executorKind == "cloud") && messages.lastOrNull()?.role == MessageRole.USER
         }
+        fun availableInTurn(name: String): Boolean {
+            if (name == "device_tool_invoke") return directPrivateOwnerTurn
+            if (name == "schedule_self_wakeup") {
+                return chat != null && logicalConversation == PRIMARY_CONVERSATION_ID.toString() && !turnPrivacyState.usedPrivateDeviceData
+            }
+            if (hubIsolated && name in globalContextTools) return false
+            return ownerOnlyTurn || name !in CloudRouter.WAKEUP_TOOL_NAMES
+        }
+        val tools = registry.declaredTools(ExecutionScope.MAIN_AGENT, ownerPrincipal).filter { availableInTurn(it.name) }
         val targets = chat?.let(replyTargets).orEmpty()
         if (targets.isNotEmpty()) {
             val index = buildString {
@@ -201,7 +206,7 @@ class ModelRouterBrain(
                 historyDeviceId = turnPrivacyState.historyDeviceId,
             )
         } else {
-            RouterDecision(reply, dispatch, steer, proposal, cancel)
+            RouterDecision(reply, dispatch, steer, proposal, cancel, offeredEvidenceId = offeredEvidenceId)
         }
         // The initial request and maxReadSteps follow-ups may read tools.
         var step = 0
@@ -211,10 +216,11 @@ class ModelRouterBrain(
                 contextMessages(input).firstOrNull { it.role == MessageRole.SYSTEM }?.let { messages[0] = it }
             }
             // Once the model sees private evidence, only further reads of the same source may leave this turn.
+            val canChatReply = chat != null && !turnPrivacyState.usedPrivateDeviceData
             val declared = when {
-                synthesisOnly -> emptyList()
+                synthesisOnly -> if (canChatReply) listOf(chatReply) else emptyList()
                 turnPrivacyState.usedPrivateDeviceData -> tools.filter { it.name == "device_tool_invoke" }
-                chat != null && step == 0 -> tools + chatReply
+                canChatReply -> tools + chatReply
                 else -> tools
             }
             val receipt = if (turnPrivacyState.usedPrivateMailSource.get()) mailReceipt() else null
@@ -231,6 +237,25 @@ class ModelRouterBrain(
             }
             val calls = answer.getTools()
             val text = answer.toText().takeIf { it.isNotBlank() }
+            // A standalone chat_reply is a final answer, including when no more tool execution is allowed.
+            val terminal = calls.singleOrNull()?.takeIf { it.toolName == chatReply.name && canChatReply }
+            if (terminal != null) {
+                val args = toolArgs(terminal)
+                fun field(name: String) = (args[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                val target = (args["replyTo"] as? JsonPrimitive)?.intOrNull?.let { targets.getOrNull(it - 1) }
+                val caption = field("reply")?.trim()?.takeIf { it.isNotEmpty() }
+                val voice = DialogueVoiceMessage.from(
+                    field("voiceMessage"), pureVoice = caption == null, forbiddenTools = registry.registeredToolNames() + chatReply.name,
+                )
+                val body = caption ?: voice?.transcript ?: text
+                    ?: error("chat_reply requires a non-empty reply")
+                return decision().copy(
+                    reply = body,
+                    voiceMessage = voice,
+                    reaction = field("reaction")?.trim()?.takeIf(::isSingleAgentEmoji),
+                    replyTo = target?.let { DialogueReplyRefInput(it.conversationId, it.originLedgerId, it.eventId) },
+                )
+            }
             if (synthesisOnly) {
                 // Never execute a fabricated call or reuse a pre-receipt progress message.
                 reply = text
@@ -239,29 +264,7 @@ class ModelRouterBrain(
             reply = text ?: reply
             if (calls.isEmpty()) return decision()
             var needsFollowup = false
-            val parsedCalls = calls.map { call ->
-                val args = runCatching { json.parseToJsonElement(call.input.ifBlank { "{}" }).jsonObject }
-                    .getOrDefault(JsonObject(emptyMap()))
-                call to args
-            }
-            val terminal = parsedCalls.singleOrNull()?.takeIf {
-                it.first.toolName == chatReply.name && chatReply in declared
-            }
-            if (terminal != null) {
-                val args = terminal.second
-                fun field(name: String) = (args[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                val target = (args["replyTo"] as? JsonPrimitive)?.intOrNull?.let { targets.getOrNull(it - 1) }
-                val caption = field("reply")?.trim()?.takeIf { it.isNotEmpty() }
-                val voice = DialogueVoiceMessage.from(field("voiceMessage"), pureVoice = caption == null)
-                val body = caption ?: voice?.transcript ?: text
-                    ?: error("chat_reply requires a non-empty reply")
-                return RouterDecision(
-                    reply = body,
-                    voiceMessage = voice,
-                    reaction = field("reaction")?.trim()?.takeIf(::isSingleAgentEmoji),
-                    replyTo = target?.let { DialogueReplyRefInput(it.conversationId, it.originLedgerId, it.eventId) },
-                )
-            }
+            val parsedCalls = calls.map { call -> call to toolArgs(call) }
             fun deviceTool(call: UIMessagePart.Tool, args: JsonObject): String? =
                 if (call.toolName == "device_tool_invoke") (args["tool"] as? JsonPrimitive)?.content?.trim() else null
 
@@ -301,6 +304,7 @@ class ModelRouterBrain(
                                 nativePrivateOwnerTurn = nativePrivateOwnerTurn,
                                 isHubIsolated = hubIsolated,
                                 turnPrivacyState = turnPrivacyState,
+                                nativeInputId = chat?.id,
                             )
                         ) {
                             registry.executeGate(call.toolName, args, ExecutionScope.MAIN_AGENT, principal = ownerPrincipal).toString()
@@ -320,6 +324,10 @@ class ModelRouterBrain(
             step++
         }
     }
+
+    private fun toolArgs(call: UIMessagePart.Tool): JsonObject =
+        runCatching { json.parseToJsonElement(call.input.ifBlank { "{}" }).jsonObject }
+            .getOrDefault(JsonObject(emptyMap()))
 
     private fun fitRouterRequest(messages: List<UIMessage>, declared: List<Tool>): List<UIMessage> {
         val toolTokens = contextManager.estimateToolSchemaTokens(declared)
@@ -366,8 +374,10 @@ class ModelRouterBrain(
 
         const val DEFAULT_ROUTER_SYSTEM_PROMPT = """你是云端主对话协调层，负责对话交流、派单与汇报。按本轮提供的角色与用户自然交流：
 - 主人要求到点提醒、查看或取消提醒时，直接使用 proactive_wakeup_create、proactive_wakeup_list 或 proactive_wakeup_cancel；
+- 在主聊中，若日后想再关心这件事，可用 schedule_self_wakeup 给自己留一条简短 note，选 delayMinutes 或 triggerAtIso，可附 asVoice、topicKey。到时再决定要不要说，不向主人许诺或汇报便签；
 - 其他需要实际执行的工作一律用 dispatch_work 派给后台 Worker，不要自己伪造执行结果；
 - 保持当前形象人设口吻，按问题需要完整作答；
+- 公开事件的持续跟进须等后台确认登记后才能说已安排。主人没有委托时，不要在答复结尾主动许诺跟进；
 - 简单问题直接给实质答案，不先生成通用确认；后台任务有状态反馈时不重复确认。阶段交流只报告新发现、阶段变化、阻塞或需要用户决定的事项，不重复说“继续查”“还在看”；
 - 对外回复中不要提及内部工具名、原始参数或推理过程。"""
     }

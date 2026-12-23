@@ -2,6 +2,7 @@ package app.amber.cloud.runtime
 
 import app.amber.cloud.agents.AgentMemoryPolicy
 import app.amber.cloud.agents.GLOBAL_MEMORY_AGENT_ID
+import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.proactive.ProactiveFilePersistence
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.security.PlaceholderCredentialException
@@ -98,6 +99,7 @@ private data class CloudMemoryEnvelope(
     val memoryRev: Long = 0L,
     val tombstoneWatermarkRev: Long = 0L,
     val entries: List<ScopedCloudMemory> = emptyList(),
+    val lastTidyDay: Long? = null,
 )
 
 /**
@@ -116,6 +118,7 @@ class CloudMemoryStore(
     private val memoriesFile = File(memoryDir, "memories.json")
     private val scopedMemoriesFile = File(memoryDir, "agent-memories.json")
     private val soulFile = File(memoryDir, "SOUL.md")
+    private var lastTidyScanMs: Long? = null
 
     init {
         ProactiveFilePersistence.ensureOwnerOnlyDir(memoryDir)
@@ -155,6 +158,101 @@ class CloudMemoryStore(
         if (includeArchived) return all
         val now = clockMs()
         return all.filter { !it.archived && (it.expiresAt?.let { expiry -> expiry > now } ?: true) }
+    }
+
+    /** Background models only see published, non-sensitive memories in the shared scope. */
+    private fun ScopedCloudMemory.safeForReflection(): Boolean =
+        !deleted && rev > 0 && agentId == GLOBAL_MEMORY_AGENT_ID && !record.archived &&
+            isSyncEligible(agentId, record.scope, record.kind) &&
+            safeMemoryText(record.content) && tags.all(::safeMemoryText) &&
+            record.sourceConversationId?.let(::safeMemoryText) != false
+
+    @Synchronized
+    internal fun listReflectionMemories(): List<MemoryRecord> {
+        val now = clockMs()
+        return loadEnvelope().entries.filter { it.safeForReflection() && (it.record.expiresAt ?: Long.MAX_VALUE) > now }
+            .map { entry ->
+                if (entry.originDeviceId == "cloud") entry.record
+                else entry.record.copy(originDeviceId = entry.originDeviceId, originDeviceName = entry.originDeviceName)
+            }
+    }
+
+    private fun CloudMemoryEnvelope.tidyInput(nowMs: Long): MemoryTidyInput? {
+        val editable = entries.filter {
+            !it.record.pinned && it.originDeviceId == "cloud" && it.record.remoteName("cloud") == null &&
+                it.record.scope == MemoryScope.LONG_TERM &&
+                (it.record.sourceConversationId == null || it.record.sourceConversationId == PRIMARY_CONVERSATION_ID.toString()) &&
+                it.safeForReflection()
+        }
+        val notes = editable.asSequence().filter { RAPPORT_TAG !in it.tags }.map { it.record }
+            .filter { it.updatedAt in (nowMs - 14L * 86_400_000)..nowMs && it.content.length in 1..400 }
+            .sortedByDescending { it.updatedAt }.take(12).toList()
+        if (notes.size < 3) return null
+        val rapport = editable.singleOrNull { RAPPORT_TAG in it.tags }?.record
+        return MemoryTidyInput(memoryRev, notes, rapport)
+    }
+
+    @Synchronized
+    internal fun prepareTidy(nowMs: Long, day: Long, intervalMs: Long): MemoryTidyInput? {
+        if (lastTidyScanMs?.let { nowMs - it < intervalMs } == true) return null
+        lastTidyScanMs = nowMs
+        val current = loadEnvelope()
+        if (current.lastTidyDay?.let { it >= day } == true) return null
+        return current.tidyInput(nowMs)
+    }
+
+    /** Claim the local day after budget reservation. Restart or a model declining the task cannot spend twice. */
+    @Synchronized
+    internal fun claimTidy(input: MemoryTidyInput, nowMs: Long, day: Long): Boolean {
+        val current = loadEnvelope()
+        if (current.lastTidyDay?.let { it >= day } == true || current.tidyInput(nowMs) != input) return false
+        persistEnvelope(current.copy(lastTidyDay = day))
+        return true
+    }
+
+    /** Apply the entire proposal to the original snapshot, or nothing if it changed during inference. */
+    @Synchronized
+    internal fun applyTidy(input: MemoryTidyInput, proposal: MemoryTidyProposal, nowMs: Long, day: Long): Long? {
+        val current = loadEnvelope()
+        if (current.lastTidyDay != day || current.tidyInput(nowMs) != input) return null
+        val archive = proposal.archiveIds(input.notes, nowMs, day)
+        // Legacy imports can contain colliding numeric IDs. Never apply an ambiguous proposal.
+        if (current.entries.count { it.record.id in archive } != archive.size) return null
+        var rev = current.memoryRev
+        val entries = current.entries.toMutableList()
+        for ((index, entry) in entries.withIndex()) {
+            if (entry.record.id !in archive) continue
+            entries[index] = entry.copy(
+                record = entry.record.copy(archived = true, updatedAt = nowMs),
+                rev = ++rev, firstUnchangedRev = null,
+            )
+        }
+        val text = proposal.rapport?.trim()?.takeIf { it.length in 1..240 && safeMemoryText(it) }
+        if (text != null && entries.none { !it.deleted && normalizeContent(it.record.content) == normalizeContent(text) }) {
+            val index = entries.indexOfFirst { RAPPORT_TAG in it.tags }
+            if (index < 0) {
+                val record = MemoryRecord(
+                    id = (entries.maxOfOrNull { it.record.id } ?: 0) + 1, content = text,
+                    scope = MemoryScope.LONG_TERM, kind = MemoryKind.NOTE, assistantId = DEFAULT_ASSISTANT_ID.toString(),
+                    createdAt = nowMs, updatedAt = nowMs,
+                )
+                entries.add(ScopedCloudMemory(
+                    agentId = GLOBAL_MEMORY_AGENT_ID, record = record, tags = listOf(RAPPORT_TAG),
+                    uid = newUid(), rev = ++rev, originDeviceName = "云端",
+                ))
+            } else if (input.rapport != null && entries[index].record == input.rapport &&
+                entries[index].originDeviceId == "cloud" && entries[index].safeForReflection()
+            ) {
+                val old = entries[index]
+                entries[index] = old.copy(
+                    record = old.record.copy(content = text, updatedAt = nowMs),
+                    rev = ++rev, firstUnchangedRev = null,
+                )
+            }
+        }
+        if (rev == current.memoryRev) return null
+        persistEnvelope(current.copy(entries = entries, memoryRev = rev))
+        return rev
     }
 
     @Synchronized
@@ -203,7 +301,10 @@ class CloudMemoryStore(
             )
             entries[existingIndex] = existingEntry.copy(
                 record = updated,
-                tags = tags.map(CredentialRedactor::redact),
+                // Reinforcement must not silently strip the privacy or ownership marker.
+                tags = (tags.map(CredentialRedactor::redact) + existingEntry.tags.filter {
+                    it == RAPPORT_TAG || !safeMemoryText(it)
+                }).distinct(),
                 uid = existingEntry.uid.ifBlank { newUid() },
                 rev = nextRev,
                 firstUnchangedRev = if (syncedChanged) null else existingEntry.firstUnchangedRev,
@@ -755,14 +856,7 @@ class CloudMemoryStore(
         }
 
         if (mutated) {
-            persistEnvelope(
-                CloudMemoryEnvelope(
-                    schemaVersion = CURRENT_SCHEMA_VERSION,
-                    memoryRev = memoryRev,
-                    tombstoneWatermarkRev = tombstoneWatermarkRev,
-                    entries = entries,
-                )
-            )
+            persistEnvelope(prunedEnvelope.copy(memoryRev = memoryRev, entries = entries))
         }
         return MemoryBatchResponseDto(results = results, memoryRev = memoryRev).also {
             it.revisionChanged = memoryRev > prunedEnvelope.memoryRev
@@ -951,6 +1045,14 @@ class CloudMemoryStore(
         const val TOMBSTONE_RETENTION_MS: Long = 90L * 24 * 60 * 60 * 1_000L
 
         private const val CURRENT_SCHEMA_VERSION = 3
+        private const val RAPPORT_TAG = "cloud:recent_rapport"
+        private val PRIVATE_MEMORY = Regex(
+            """private|sensitive|untrusted_device_data|私密|隐私|敏感|凭据|密钥|口令|令牌|助记词|私钥|credential|passphrase|bearer|token|cookie""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        internal fun safeMemoryText(text: String): Boolean =
+            !PRIVATE_MEMORY.containsMatchIn(text) && !DeviceToolInvokeExecutor.isSensitiveMemoryText(text)
 
         private val SYNC_SCOPES = setOf(MemoryScope.CORE, MemoryScope.LONG_TERM)
         private val SYNC_KINDS = setOf(

@@ -75,6 +75,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CloudProactivePhase2Test {
@@ -468,6 +469,8 @@ class CloudProactivePhase2Test {
                 toolName = "proactive_wakeup_create",
                 args = buildJsonObject {
                     put("title", "UTC 偏移时间提醒")
+                    put("asVoice", true)
+                    put("detail", "检查构建状态")
                     put("trigger_at", offsetIso)
                     put("user_requested", true)
                 },
@@ -565,8 +568,9 @@ class CloudProactivePhase2Test {
             val cycle1 = kernel.runProactiveCycle(nowOverrideMs = expectedNaiveMs)
             val naivePushed = cycle1.filterIsInstance<ProactiveRunResult.PushedAtL3>()
                 .single { it.l1Delta.wakeupId == naiveId }
-            val reminder = kernel.orchestrationStore.dialogue.findEvent("proactive:${naivePushed.l1Delta.signalId}")
-            assertEquals("检查构建状态", reminder?.voiceMessage?.transcript)
+            val reminder = assertNotNull(kernel.orchestrationStore.dialogue.findEvent("proactive:${naivePushed.l1Delta.signalId}"))
+            assertEquals("检查构建状态", reminder.text)
+            assertNull(reminder.voiceMessage)
             assertEquals(ProactiveUrgency.NORMAL, naivePushed.restraintVerdict.urgency)
             assertEquals(1, naivePushed.restraintVerdict.tier)
             assertTrue(naivePushed.restraintVerdict.silentDelivery)
@@ -576,6 +580,8 @@ class CloudProactivePhase2Test {
             val cycle2 = kernel.runProactiveCycle(nowOverrideMs = expectedOffsetMs)
             val offsetPushed = cycle2.filterIsInstance<ProactiveRunResult.PushedAtL3>()
                 .single { it.l1Delta.wakeupId == offsetId }
+            val spoken = kernel.orchestrationStore.dialogue.findEvent("proactive:${offsetPushed.l1Delta.signalId}")
+            assertEquals("检查构建状态", spoken?.voiceMessage?.transcript)
             assertEquals(ProactiveUrgency.URGENT, offsetPushed.restraintVerdict.urgency)
             assertEquals(3, offsetPushed.restraintVerdict.tier)
             assertFalse(offsetPushed.restraintVerdict.silentDelivery)
@@ -1092,13 +1098,14 @@ class CloudProactivePhase2Test {
                 val state = kernel.gatewayState
                 val executor = state.pairDevice(state.issuePairingTicket(), "linux", "executor")
                     as CloudGatewayState.PairResult.Success
+                assertEquals(30, kernel.proactiveEngine.restraintGate.heartbeatConfig.intervalMinutes)
                 val untrusted = client.patch("/v2/proactive/restraint") {
                     bearerAuth(executor.token)
                     contentType(ContentType.Application.Json)
-                    setBody("""{"heartbeatIntervalMinutes":30}""")
+                    setBody("""{"heartbeatIntervalMinutes":60}""")
                 }
                 assertEquals(403, untrusted.status.value)
-                assertEquals(0, kernel.proactiveEngine.restraintGate.heartbeatConfig.intervalMinutes)
+                assertEquals(30, kernel.proactiveEngine.restraintGate.heartbeatConfig.intervalMinutes)
                 assertEquals(403, client.post("/v2/proactive/mail-watches") {
                     bearerAuth(executor.token)
                 }.status.value)

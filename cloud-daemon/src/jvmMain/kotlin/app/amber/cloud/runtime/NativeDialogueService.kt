@@ -362,7 +362,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                         if (work.isNotEmpty()) commentaryText(raw)
                         else OutwardTextSanitizer.sanitize(raw, kernel.router.forbiddenToolNames).takeIf(String::isNotBlank)
                     }
-                    val voice = voiceMessage?.takeIf { visible.size == 1 && work.isEmpty() }?.let { message ->
+                    val voice = voiceMessage?.takeIf { !privateReply && visible.size == 1 && work.isEmpty() }?.let { message ->
                         DialogueVoiceMessage.from(message.transcript, message.pureVoice, kernel.router.forbiddenToolNames)
                     }
                     visible.forEachIndexed { n, body ->

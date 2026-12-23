@@ -30,6 +30,7 @@ import app.amber.cloud.proactive.SilentDiscoveryNote
 import app.amber.cloud.proactive.readBoundedBody
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.security.CredentialRedactor
+import app.amber.core.model.ConversationMemoryMode
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -101,6 +102,8 @@ data class ProactiveSummaryResponseDto(
     val openLoopsCount: Int = 0,
     val mailWatches: List<MailWatchSummaryDto> = emptyList(),
     val silentNotes: List<SilentDiscoveryNote> = emptyList(),
+    val activeStorylinesCount: Int = 0,
+    val storylines: List<StorylineDto> = emptyList(),
 )
 
 private fun MailWatchRecord.toSummaryDto(): MailWatchSummaryDto = MailWatchSummaryDto(
@@ -126,6 +129,7 @@ private val JSON_INTEGER = Regex("""-?(0|[1-9][0-9]*)""")
  * 主动自动化 v2 REST API 与个人签名入站 Webhook 端点：
  * - `POST /v2/triggers/webhook/{id}`（独立 HMAC-SHA256 / Bearer 恒定时间验签，无需配对设备 token）
  * - `GET  /v2/proactive/summary`
+ * - `GET/POST /v2/proactive/storylines`, `DELETE /v2/proactive/storylines/{id}`, `POST /v2/proactive/storylines/{id}/mute`
  * - `POST /v2/proactive/monitors`, `PATCH /v2/proactive/monitors/{id}`, `DELETE /v2/proactive/monitors/{id}`
  * - `POST /v2/proactive/webhooks`, `PATCH /v2/proactive/webhooks/{id}`, `DELETE /v2/proactive/webhooks/{id}`
  * - `PATCH /v2/proactive/restraint`
@@ -159,6 +163,29 @@ internal fun Application.configureProactiveRoutes(
 
     suspend fun ApplicationCall.authenticateOwnerDevice(requireManagement: Boolean = false): PairedDevice? =
         authenticateGatewayDevice(state, requireManagement = requireManagement, corruptedMessage = "device_registry_unavailable", redactError = true)
+
+    fun publicNotes(activeLoops: List<OpenLoopRecord>): List<SilentDiscoveryNote> {
+        val topics = activeLoops.filter { it.isPublicMainLoop() }.map { it.details.topicKey }.toSet()
+        return kernel.proactiveEngine.restraintGate.listSilentDiscoveries(100)
+            .filter { !it.isPrivate && (!it.topicKey.startsWith("openloop:") || it.topicKey in topics) }
+            .take(20)
+    }
+
+    suspend fun ApplicationCall.stopStoryline(mute: Boolean) {
+        val device = authenticateOwnerDevice(requireManagement = true) ?: return
+        val id = parameters["id"].orEmpty()
+        val store = kernel.orchestrationStore.openLoops
+        val loop = store.getLoop(id)
+        val target = if (mute) OpenLoopRecord.STATUS_MUTED else OpenLoopRecord.STATUS_REVOKED
+        if (loop == null || loop.details.story == null || !loop.isPublicMainLoop() || loop.ownerId != device.id ||
+            !store.closeLoop(id, target, kernel.clockMs())
+        ) return respondError(404, "storyline_not_found")
+        state.recordAudit("proactive-storyline-$target", mapOf("device" to device.id, "loopId" to id))
+        respondGatewayJson(JsonObject.serializer(), buildJsonObject {
+            put("id", id)
+            put(if (mute) "muted" else "deleted", true)
+        })
+    }
 
     routing {
         // -----------------------------------------------------------------
@@ -271,6 +298,8 @@ internal fun Application.configureProactiveRoutes(
             val activeLoops = kernel.orchestrationStore.openLoops.listLoops(
                 statuses = OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES,
             )
+            val currentLoops = activeLoops.filter { it.expiresAtMs > nowMs }
+            val storylines = currentLoops.mapNotNull { it.storyline(device.id, compact = true) }
             val watches = kernel.orchestrationStore.openLoops.listMailWatches(includeInactive = false)
                 .filter { it.ownerId == device.id }
                 .map { it.toSummaryDto() }
@@ -279,13 +308,51 @@ internal fun Application.configureProactiveRoutes(
                 webhooks = kernel.proactiveWebhookStore.list(),
                 restraint = kernel.proactiveEngine.restraintGate.statusSnapshot(nowMs),
                 recentRuns = kernel.proactiveRunHistoryStore.recent(20),
-                wakeups = kernel.proactiveWakeupStore.listPending(),
+                wakeups = kernel.proactiveWakeupStore.listForOwner(),
                 openLoopsCount = activeLoops.count { it.kind != OpenLoopRecord.KIND_MAIL_WATCH || it.ownerId == device.id },
                 mailWatches = watches,
-                silentNotes = kernel.proactiveEngine.restraintGate.listSilentDiscoveries(20).filterNot { it.isPrivate },
+                silentNotes = publicNotes(currentLoops),
+                activeStorylinesCount = storylines.size,
+                storylines = storylines,
             )
             call.respondJson(200, json.encodeToString(ProactiveSummaryResponseDto.serializer(), dto))
         }
+
+        get("/v2/proactive/storylines") {
+            val device = call.authenticateOwnerDevice() ?: return@get
+            val nowMs = kernel.clockMs()
+            val store = kernel.orchestrationStore.openLoops
+            val active = store.listLoops(OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES).filter { it.expiresAtMs > nowMs }
+            val facts = store.listDeliveredFacts(nowMs).mapNotNull { it.deliveredFact(store.getLoop(it.loopId)) }
+            call.respondGatewayJson(StorylineSyncDto.serializer(), StorylineSyncDto(
+                storylines = active.mapNotNull { it.storyline(device.id) },
+                deliveredFacts = facts,
+                silentNotes = publicNotes(active),
+            ))
+        }
+
+        post("/v2/proactive/storylines") {
+            val device = call.authenticateOwnerDevice(requireManagement = true) ?: return@post
+            val raw = call.readBoundedGatewayUtf8(16 * 1024, "invalid_storyline", "storyline_too_large") ?: return@post
+            val memory = kernel.conversationStorage.loadConversation(PRIMARY_CONVERSATION_ID)?.memoryMode
+            if (memory != null && memory != ConversationMemoryMode.ENABLED) return@post call.respondError(403, "memory_disabled")
+            val loop = try {
+                val body = json.parseToJsonElement(raw) as? JsonObject ?: return@post call.respondError(400, "invalid_storyline")
+                val localDevice = body["localDeviceId"] as? JsonPrimitive
+                if (localDevice?.isString != true) return@post call.respondError(400, "invalid_storyline")
+                if (localDevice.content != device.id) return@post call.respondError(403, "device_mismatch")
+                kernel.orchestrationStore.openLoops.uploadStory(body, device.id, kernel.clockMs())
+            } catch (_: IllegalArgumentException) {
+                return@post call.respondError(400, "invalid_storyline")
+            } ?: return@post call.respondError(409, "storyline_unavailable")
+            state.recordAudit("proactive-storyline-upsert", mapOf("device" to device.id, "loopId" to loop.id))
+            call.respondGatewayJson(JsonObject.serializer(), buildJsonObject {
+                put("storyline", json.encodeToJsonElement(StorylineDto.serializer(), checkNotNull(loop.storyline(device.id))))
+            })
+        }
+
+        delete("/v2/proactive/storylines/{id}") { call.stopStoryline(mute = false) }
+        post("/v2/proactive/storylines/{id}/mute") { call.stopStoryline(mute = true) }
 
         get("/v2/proactive/mail-watches") {
             val device = call.authenticateOwnerDevice() ?: return@get
@@ -366,9 +433,8 @@ internal fun Application.configureProactiveRoutes(
             val device = call.authenticateOwnerDevice() ?: return@delete
             val id = call.parameters["id"]?.let { URLDecoder.decode(it, StandardCharsets.UTF_8) }?.trim().orEmpty()
             val loop = kernel.orchestrationStore.openLoops.getLoop(id)
-            val closed = if (loop != null && (loop.kind != OpenLoopRecord.KIND_MAIL_WATCH || loop.ownerId == device.id)) {
+            val closed = loop?.ownerId == device.id && loop.status != OpenLoopRecord.STATUS_REVOKED &&
                 kernel.orchestrationStore.openLoops.closeLoop(id, OpenLoopRecord.STATUS_MUTED, kernel.clockMs())
-            } else false
             if (!closed) {
                 call.respondError(404, "open_loop_not_found")
             } else {
@@ -493,6 +559,13 @@ internal fun Application.configureProactiveRoutes(
             if (action == null) {
                 call.respondError(400, "invalid_action")
                 return@post
+            }
+            val topic = event?.proactive?.topicKey
+            if (action == ProactiveFeedbackAction.MUTE_TOPIC && topic?.startsWith("openloop:") == true) {
+                val loops = kernel.orchestrationStore.openLoops.listLoops(OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES)
+                if (loops.any { it.details.topicKey == topic && it.details.story != null && it.ownerId != device.id }) {
+                    return@post call.respondError(404, "signal_not_found")
+                }
             }
             val snoozeMinutes = (body["snoozeMinutes"]?.jsonPrimitive?.intOrNull
                 ?: body["snooze_minutes"]?.jsonPrimitive?.intOrNull

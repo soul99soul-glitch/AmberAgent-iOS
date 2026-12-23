@@ -243,11 +243,22 @@ class CloudQ6ProactiveDecoupleAndDecisionTest {
             kernel.heartbeatDigOrchestrator.publicFetcherOverride = {
                 PublicEvidenceFetchResult("公开搜索", "https://example.org/eu-vote", "eu-vote", "v1", "EU council approved final text", "EU council approved final text")
             }
-            val nightOutcome = assertIs<HeartbeatTickOutcome.Published>(kernel.runHeartbeatDigTick(now.get()))
+            val nightOutcome = assertIs<HeartbeatTickOutcome.Saved>(kernel.runHeartbeatDigTick(now.get()))
+            assertEquals("silent_note", nightOutcome.mode)
             assertEquals(nightLoop.id, nightOutcome.loopId)
-            val nightEvent = assertNotNull(kernel.orchestrationStore.dialogue.findEvent(nightOutcome.eventId))
-            assertEquals(true, nightEvent.proactive?.silent, "免打扰时段心跳发现必须落盘为静默便签")
-            assertEquals("digest", nightEvent.proactive?.urgency)
+            val saved = assertNotNull(kernel.orchestrationStore.openLoops.getLoop(nightLoop.id))
+            assertEquals(OpenLoopRecord.STATUS_ACTIVE, saved.status)
+            assertTrue(saved.details.deliveredFactKeys.isEmpty())
+            val signal = gate.listSilentDiscoveries().single().signalId
+            val dialogue = kernel.orchestrationStore.dialogue
+            assertNull(dialogue.findEvent("proactive:$signal"))
+            assertTrue(dialogue.projectionEventsAfter(0).none { it.kind == DialogueEventKinds.PROACTIVE_MESSAGE })
+            val next = app.amber.cloud.orchestration.DialogueInput(
+                "after-note", "owner", "after", "message", "最近怎么样", "after",
+            )
+            assertTrue(dialogue.append(DialogueEvent(next.id, DialogueEventKinds.USER_MESSAGE, "user", next.text, next.topicId)))
+            assertTrue(dialogue.recentReplyTargets(next).none { it.eventId == "proactive:$signal" })
+            assertTrue(kernel.conversationStorage.loadConversation(PRIMARY_CONVERSATION_ID)!!.messageNodes.isEmpty())
             assertTrue(capturedPushes.isEmpty(), "免打扰时段严禁触发 APNs 强推送")
             assertEquals(0, gate.statusSnapshot(now.get()).pushesToday, "静默落盘不得扣减强推日额")
             assertEquals(0, gate.statusSnapshot(now.get()).heartbeatDeliveriesToday)

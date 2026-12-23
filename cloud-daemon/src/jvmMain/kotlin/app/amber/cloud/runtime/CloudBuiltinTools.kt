@@ -10,6 +10,10 @@ import app.amber.cloud.gateway.HealthSummaryQueryResponseDto
 import app.amber.cloud.gateway.HealthSyncStore
 import app.amber.cloud.gateway.PairedDevice
 import app.amber.cloud.orchestration.RouterTurnAuthContext
+import app.amber.cloud.orchestration.DialogueEventStore
+import app.amber.cloud.proactive.SelfWakeupNote
+import app.amber.core.model.ConversationMemoryMode
+import kotlinx.serialization.json.JsonPrimitive
 import app.amber.cloud.proactive.ProactiveMonitorRecord
 import app.amber.cloud.proactive.ProactiveMonitorStore
 import app.amber.cloud.proactive.ProactiveWakeupRecord
@@ -64,6 +68,7 @@ internal object CloudBuiltinTools {
         proactiveWakeupStore: ProactiveWakeupStore? = null,
         proactiveZoneIdProvider: () -> ZoneId = { ZoneId.of("Asia/Shanghai") },
         proactiveClockMs: () -> Long = { System.currentTimeMillis() },
+        dialogue: DialogueEventStore? = null,
     ) {
         toolRegistry.register(
             CloudToolDefinition(
@@ -508,6 +513,33 @@ internal object CloudBuiltinTools {
         }
 
         if (proactiveWakeupStore != null) {
+            if (dialogue != null) toolRegistry.register(
+                CloudToolDefinition(
+                    name = "schedule_self_wakeup",
+                    description = "给未来的自己留一条回看便签。到时看近况再决定是否开口，不承诺、不向对方汇报便签。不是用户定时提醒。只写简短线索，不放原话、私密设备内容或凭据。delayMinutes 与 triggerAtIso 二选一，1 分钟至 90 天。topicKey 可填对方会提到的自然话题词，asVoice 仅为倾向。",
+                    parameters = app.amber.cloud.tasks.schema(
+                        """{"note":{"type":"string","maxLength":200},"delayMinutes":{"type":"integer","minimum":1},
+                        "triggerAtIso":{"type":"string"},"topicKey":{"type":"string","maxLength":64},"asVoice":{"type":"boolean"}}""",
+                        "note",
+                    ),
+                    highRisk = false, effect = ToolEffect.SIDE_EFFECT, ownerOnly = true,
+                ) { args ->
+                    val auth = currentCoroutineContext()[RouterTurnAuthContext]
+                    val input = auth?.nativeInputId?.let(dialogue::findById)
+                    val primary = PRIMARY_CONVERSATION_ID.toString()
+                    if (auth == null || input == null || !auth.ownerAuthorized || !auth.nativePrivateOwnerTurn ||
+                        !auth.directPrivateOwnerTurn || auth.isHubIsolated || auth.turnPrivacyState?.usedPrivateDeviceData != false ||
+                        auth.conversationId != primary || (input.conversationId ?: primary) != primary ||
+                        input.privateAudienceOnly || input.kind != "message" || input.workItemId != null || input.parentRunId != null ||
+                        conversationStorage.loadConversation(PRIMARY_CONVERSATION_ID)?.memoryMode != ConversationMemoryMode.ENABLED
+                    ) {
+                        buildJsonObject { put("ok", false); put("error", "self_wakeup_unavailable") }
+                    } else {
+                        scheduleSelfWakeup(args, input.id, proactiveWakeupStore, proactiveClockMs(), proactiveZoneIdProvider())
+                    }
+                }
+            )
+
             toolRegistry.register(
                 CloudToolDefinition(
                     name = "proactive_wakeup_create",
@@ -594,7 +626,7 @@ internal object CloudBuiltinTools {
                     effect = ToolEffect.PURE,
                     ownerOnly = true,
                 ) {
-                    val pending = proactiveWakeupStore.listPending()
+                    val pending = proactiveWakeupStore.listForOwner()
                     buildJsonObject {
                         put("ok", true)
                         put(
@@ -845,6 +877,42 @@ internal object CloudBuiltinTools {
                 }
             }
         )
+    }
+
+    private fun scheduleSelfWakeup(
+        args: JsonObject, sourceId: String, store: ProactiveWakeupStore, now: Long, zone: ZoneId,
+    ): JsonObject = try {
+        fun field(name: String): JsonPrimitive? = args[name]?.takeUnless { it is JsonNull }?.let {
+            require(it is JsonPrimitive) { "$name 格式无效" }
+            it
+        }
+        fun text(name: String, limit: Int): String? = field(name)?.let {
+            require(it.isString && it.content.trim().length in 1..limit &&
+                CloudMemoryStore.safeMemoryText(it.content)) { "$name 需要简短、非敏感的文字" }
+            it.content.trim()
+        }
+        val note = requireNotNull(text("note", 200)) { "缺少 note" }
+        val delay = field("delayMinutes")
+        val iso = text("triggerAtIso", 64)
+        require((delay == null) != (iso == null)) { "delayMinutes 与 triggerAtIso 只能二选一" }
+        val due = if (iso != null) parseIsoTriggerAtEpochMs(iso, zone) else {
+            val minutes = delay?.takeUnless { it.isString }?.longOrNull
+            require(minutes != null && minutes in 1..MAX_WAKEUP_DELAY_MINUTES) { "delayMinutes 须为 1 分钟至 90 天内的整数" }
+            now + minutes * 60_000
+        }
+        val voice = field("asVoice")?.let {
+            require(!it.isString && it.booleanOrNull != null) { "asVoice 必须为布尔值" }
+            it.booleanOrNull == true
+        } ?: false
+        val saved = store.create(
+            kind = ProactiveWakeupRecord.KIND_AGENT, title = "稍后回访",
+            triggerAtEpochMs = due, nowEpochMs = now, asVoice = voice,
+            sourceConversationId = PRIMARY_CONVERSATION_ID.toString(),
+            selfNote = SelfWakeupNote(note, text("topicKey", 64), sourceId),
+        )
+        buildJsonObject { put("ok", true); put("id", saved.id); put("triggerAtEpochMs", due) }
+    } catch (e: IllegalArgumentException) {
+        buildJsonObject { put("ok", false); put("error", e.message ?: "便签无效") }
     }
 
     private const val MAX_WAKEUP_DELAY_MINUTES = 90L * 24L * 60L

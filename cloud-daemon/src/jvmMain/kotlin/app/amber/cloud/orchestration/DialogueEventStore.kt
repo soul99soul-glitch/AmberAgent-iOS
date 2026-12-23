@@ -5,6 +5,8 @@ import androidx.sqlite.execSQL
 import app.amber.cloud.channel.ChannelKind
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.security.CredentialRedactor
+import app.amber.cloud.proactive.DeviceContextPrepTriggerSource
+import app.amber.cloud.proactive.SelfWakeupNote
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -228,6 +230,11 @@ object DialogueEventKinds {
     val mailConsentReceipt: String? = null,
     val historyDeviceId: String? = null,
     val voiceMessage: DialogueVoiceMessage? = null,
+    val omitOriginSuffix: Boolean = false,
+    val sourceKind: String? = null,
+    val localDeviceId: String? = null,
+    val localConversationId: String? = null,
+    val localAnchorMessageId: String? = null,
 ) {
     fun historyText(): String = voiceMessage?.historyText(text) ?: text
 }
@@ -371,7 +378,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         """.trimIndent())
     }
 
-    private fun <T> transaction(block: () -> T): T {
+    internal fun <T> transaction(block: () -> T): T {
         val committedEvents: List<DialogueEvent>
         val result = synchronized(lock) {
             pendingPostCommitEvents.clear()
@@ -932,6 +939,72 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         } ?: return false
         pendingPostCommitEvents.add(stamped.copy(seq = insertedSeq))
         return true
+    }
+
+    /** Only owner turns following the original message can supersede a self-reminder. */
+    internal fun selfWakeupContext(cue: SelfWakeupNote): List<DialogueEvent>? = synchronized(lock) {
+        val anchor = findEvent(cue.sourceEventId) ?: return@synchronized null
+        val primary = PRIMARY_CONVERSATION_ID.toString()
+        if (anchor.privateAudienceOnly || (anchor.conversationId ?: primary) != primary) return@synchronized null
+        val terms = DeviceContextPrepTriggerSource.tokenizeQueryTerms(cue.topicKey ?: cue.note)
+        val alreadyDiscussed = hasInterveningOwnerInputLocked(primary, anchor.seq, includePrivate = false) { event ->
+            event.replyTo?.eventId == anchor.id || DeviceContextPrepTriggerSource.isRelevantMemory(event.text, terms)
+        }
+        if (alreadyDiscussed) null else recentPrimaryChat()
+    }
+
+    /** Only the primary cloud conversation sets the rhythm of an unsolicited greeting. */
+    internal fun recentPrimaryChat(): List<DialogueEvent> = synchronized(lock) {
+        db.prepare("""
+            SELECT payload FROM dialogue_events
+            WHERE COALESCE(json_extract(payload,'$.conversationId'), ?) = ?
+              AND json_extract(payload,'$.kind') IN ('user_message','followup','assistant_reply','proactive_message')
+            ORDER BY seq DESC LIMIT 2
+        """.trimIndent()).use { stmt ->
+            stmt.bindText(1, PRIMARY_CONVERSATION_ID.toString())
+            stmt.bindText(2, PRIMARY_CONVERSATION_ID.toString())
+            buildList {
+                while (stmt.step()) add(json.decodeFromString<DialogueEvent>(stmt.getText(0)))
+            }
+        }
+    }
+
+    internal fun allowProactiveVoice(conversationId: String, nowMs: Long): Boolean = synchronized(lock) {
+        db.prepare("""
+            SELECT 1 FROM dialogue_events
+            WHERE json_extract(payload,'$.kind')='proactive_message'
+              AND json_extract(payload,'$.voiceMessage') IS NOT NULL
+              AND json_extract(payload,'$.createdAtMs') > ?
+              AND COALESCE(json_extract(payload,'$.conversationId'), ?) = ?
+            LIMIT 1
+        """.trimIndent()).use {
+            it.bindLong(1, nowMs - 86_400_000L)
+            it.bindText(2, PRIMARY_CONVERSATION_ID.toString())
+            it.bindText(3, conversationId)
+            !it.step()
+        }
+    }
+
+    internal fun appendProactive(
+        event: DialogueEvent,
+        nowMs: Long,
+        quietSinceMs: Long? = null,
+        expectedChatHeadId: String? = null,
+    ): DialogueEvent? = transaction {
+        if (expectedChatHeadId != null && recentPrimaryChat().firstOrNull()?.id != expectedChatHeadId) {
+            return@transaction null
+        }
+        if (quietSinceMs != null && recentPrimaryChat().any { (it.createdAtMs ?: Long.MIN_VALUE) > quietSinceMs }) {
+            return@transaction null
+        }
+        val stored = event.copy(
+            createdAtMs = nowMs,
+            voiceMessage = event.voiceMessage?.forProactiveDelivery(
+                event.text, !event.privateAudienceOnly && event.proactive?.silent != true &&
+                    allowProactiveVoice(event.conversationId ?: PRIMARY_CONVERSATION_ID.toString(), nowMs),
+            ),
+        )
+        if (appendEventRawLocked(stored)) findEventLocked(stored.id) else null
     }
 
     fun append(event: DialogueEvent): Boolean = transaction {

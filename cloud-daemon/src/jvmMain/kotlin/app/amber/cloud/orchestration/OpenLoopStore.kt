@@ -22,6 +22,7 @@ data class OpenLoopDetails(
     val seenFingerprints: List<String> = emptyList(),
     val deliveredFactKeys: List<String> = emptyList(),
     val topicKey: String = "",
+    val story: OpenLoopStory? = null,
 )
 
 @Serializable
@@ -90,7 +91,15 @@ data class PendingEvidencePayload(
     val gapNotice: String? = null,
     val claimConfigVersion: Long? = null,
     val mailModelDestination: String? = null,
-    val resolvesLoop: Boolean = true,
+    val resolvesLoop: Boolean = false,
+    val deliveryMode: String = "push",
+    val adoptedByEventId: String? = null,
+    val publishedAtMs: Long? = null,
+    val fetchedAtMs: Long? = null,
+    val access: String? = null,
+    val state: String? = null,
+    val timeSensitive: Boolean = false,
+    val nextMilestoneAtMs: Long? = null,
     val voiceMessage: DialogueVoiceMessage? = null,
 )
 
@@ -177,6 +186,7 @@ data class MailDeltaCandidateItem(
 
 sealed interface OpenLoopCommitOutcome {
     data class Published(val event: DialogueEvent, val loop: OpenLoopRecord) : OpenLoopCommitOutcome
+    data class Saved(val mode: String) : OpenLoopCommitOutcome
     data class AlreadyPublished(val eventId: String) : OpenLoopCommitOutcome
     data class Aborted(val reason: String) : OpenLoopCommitOutcome
     data class DeferredForUnrelatedTurn(val evidenceId: String, val latestSeq: Long) : OpenLoopCommitOutcome
@@ -293,17 +303,7 @@ class OpenLoopStore(
         }
     }
 
-    private fun <T> transaction(block: () -> T): T = synchronized(lock) {
-        db.execSQL("BEGIN IMMEDIATE")
-        try {
-            val result = block()
-            db.execSQL("COMMIT")
-            result
-        } catch (t: Throwable) {
-            db.execSQL("ROLLBACK")
-            throw t
-        }
-    }
+    private fun <T> transaction(block: () -> T): T = dialogue.transaction(block)
 
     /**
      * 计算 §4.1 优先级分值：`(10 - c)/10 * (s/3) * 0.5^(hoursSinceChat / 72)`。
@@ -341,6 +341,8 @@ class OpenLoopStore(
         sourceHeadSeq: Long = 0L,
         nowMs: Long = System.currentTimeMillis(),
         existingLoopId: String? = null,
+        story: OpenLoopStory? = null,
+        confirmation: String? = null,
     ): OpenLoopRecord? = transaction {
         expireStaleLocked(nowMs)
         if (sourceHeadSeq > 0 && (dialogue.latestOwnerUserEventLocked(conversationId)?.seq ?: 0L) > sourceHeadSeq) {
@@ -349,8 +351,19 @@ class OpenLoopStore(
         if (dialogue.findEvent(anchorEventId)?.privateAudienceOnly == true) return@transaction null
         val c = completeness.coerceIn(0, 10)
         val s = stakes.coerceIn(1, 3)
+        if (existingLoopId != null) {
+            val existing = getLoopLocked(existingLoopId) ?: return@transaction null
+            if (existing.kind != OpenLoopRecord.KIND_LATENT || existing.ownerId != ownerId ||
+                existing.conversationId != conversationId || existing.originLedgerId != originLedgerId ||
+                existing.status !in ACTIVE_OR_OBSERVING_STATUSES || story == null && existing.details.story != null
+            ) return@transaction null
+        }
         val cleanIntent = intent.trim().take(64)
         val isNewsFollowup = cleanIntent == INTENT_NEWS_FOLLOWUP
+        if (story != null) return@transaction upsertStoryLocked(
+            ownerId, conversationId, originLedgerId, anchorEventId, anchorPreview, questionSummary,
+            answerSummary, cleanIntent, c, s, searchQuery, sourceHeadSeq, nowMs, existingLoopId, story, confirmation,
+        )
         if (c >= 7 && !isNewsFollowup) {
             if (existingLoopId != null) {
                 val prev = getLoopLocked(existingLoopId)
@@ -511,6 +524,112 @@ class OpenLoopStore(
         record
     }
 
+    private fun upsertStoryLocked(
+        owner: String, conversation: String, ledger: String, anchor: String, preview: String,
+        question: String, answer: String, intent: String, completeness: Int, stakes: Int,
+        query: String?, head: Long, now: Long, existingId: String?, incoming: OpenLoopStory, confirmation: String?,
+    ): OpenLoopRecord? {
+        val local = incoming.origin == "local"
+        if (incoming.origin !in setOf("local", "cloud") || incoming.mode !in setOf("observe", "probe", "active", "explicit") ||
+            owner.isBlank() || conversation.isBlank() || anchor.isBlank() || incoming.subjectKey.isBlank() ||
+            incoming.facet.isBlank() || query.isNullOrBlank()) return null
+        if (local && (owner != incoming.localDeviceId || incoming.localConversationId.isNullOrBlank() ||
+                incoming.localAnchorMessageId.isNullOrBlank())) return null
+        val subject = incoming.subjectKey.storyLine().lowercase()
+        val facet = incoming.facet.storyLine()
+        val scope = listLoopsByStatusLocked(ACTIVE_OR_OBSERVING_STATUSES).filter {
+            it.kind == OpenLoopRecord.KIND_LATENT && it.ownerId == owner &&
+                it.conversationId == conversation && it.originLedgerId == ledger &&
+                (it.details.story?.origin ?: "cloud") == incoming.origin &&
+                (!local || it.details.story?.localConversationId == incoming.localConversationId)
+        }
+        // The same signal can be extracted twice with different phrasing.
+        scope.firstOrNull { it.details.story?.lastSignalEventId == anchor }?.let { return it }
+        val previous = if (existingId != null) scope.find { it.id == existingId } ?: return null else
+            scope.firstOrNull { it.details.story?.let { old ->
+                old.subjectKey == subject && old.facet.equals(facet, ignoreCase = true)
+            } == true }
+        if (previous != null && head > 0 && head < previous.sourceHeadSeq) return null
+        val old = previous?.details?.story
+        if (previous?.anchorEventId == anchor) return previous
+        // Retried uploads must not resurrect stopped cards.
+        if (db.prepare("SELECT 1 FROM open_loops WHERE owner_id=? AND anchor_event_id=? AND kind='latent' AND status NOT IN ('active','observing') LIMIT 1").use {
+                it.bindText(1, owner)
+                it.bindText(2, anchor)
+                it.step()
+            }) return null
+        if (previous == null && countActiveOrObservingLocked() >= MAX_ACTIVE_OR_OBSERVING_LOOPS) return null
+        val mode = when {
+            incoming.mode == "explicit" || old?.promisedToWatch == true -> "explicit"
+            previous != null -> "active"
+            else -> incoming.mode
+        }
+        val observing = mode == "observe"
+        val id = previous?.id ?: "loop_" + UUID.randomUUID().toString().replace("-", "").take(12)
+        val expires = now + if (observing) OBSERVING_LIFETIME_MS else MAX_LATENT_LIFETIME_MS
+        val milestone = (incoming.nextMilestoneAtMs ?: old?.nextMilestoneAtMs)?.takeIf { it > now && it < expires }
+        val attempts = previous?.attempts ?: 0
+        val maxAttempts = when (mode) {
+            "observe" -> 0
+            "probe" -> 2
+            else -> 3
+        }
+        val nextCheck = when {
+            observing || attempts >= maxAttempts -> null
+            milestone != null -> milestone
+            mode == "probe" -> now + 48L * 3_600_000L
+            else -> minOf(previous?.nextCheckAtMs ?: Long.MAX_VALUE, now + NEWS_FIRST_CHECK_DELAY_MS)
+        }
+        // Cloud extraction is advisory. It cannot acknowledge a pending fact on the user's behalf.
+        val pending = if (previous == null) emptyList() else listPendingEvidence(id, now, deliveryMode = null)
+        val unconfirmed = pending.map { factIdentity(it.payload.summary) }.toSet()
+        val incomingFacts = if (local) incoming.knownFacts else incoming.knownFacts.filterNot { factIdentity(it) in unconfirmed }
+        val story = OpenLoopStory(
+            subjectKey = old?.subjectKey ?: subject,
+            facet = old?.facet ?: facet,
+            mode = mode,
+            state = incoming.state.storyLine().ifBlank { old?.state ?: answer.storyLine() },
+            knownFacts = compactFacts(old?.knownFacts.orEmpty() + incomingFacts),
+            lastSignalEventId = anchor,
+            nextMilestoneAtMs = milestone,
+            promisedToWatch = mode == "explicit",
+            origin = incoming.origin,
+            localDeviceId = incoming.localDeviceId.takeIf { local },
+            localConversationId = incoming.localConversationId.takeIf { local },
+            localAnchorMessageId = incoming.localAnchorMessageId.takeIf { local },
+        )
+        val record = OpenLoopRecord(
+            id = id, ownerId = owner, conversationId = conversation, originLedgerId = ledger,
+            anchorEventId = anchor, anchorPreview = if (local) "" else DialogueEventStore.buildSanitizedReplyPreview(preview),
+            status = if (observing) OpenLoopRecord.STATUS_OBSERVING else OpenLoopRecord.STATUS_ACTIVE,
+            version = (previous?.version ?: 0L) + 1, completeness = completeness, stakes = stakes,
+            sourceHeadSeq = if (head > 0) head else dialogue.latestOwnerUserEventLocked(conversation)?.seq ?: 0,
+            nextCheckAtMs = nextCheck, expiresAtMs = expires, attempts = attempts, maxAttempts = maxAttempts,
+            lastRelevantChatAtMs = now, lastCheckedAtMs = previous?.lastCheckedAtMs,
+            createdAtMs = previous?.createdAtMs ?: now, updatedAtMs = now,
+            details = (previous?.details ?: OpenLoopDetails(topicKey = "openloop:$id")).copy(
+                questionSummary = question.storyLine(), answerSummary = answer.storyLine(),
+                intent = intent, searchQuery = query.storyLine(240), targetUrl = null, story = story,
+            ),
+        )
+        if (previous == null) insertLoopLocked(record) else {
+            updateLoopLocked(record)
+            // The local card is itself the device's receipt for facts already shown there.
+            if (local) pending.filter {
+                story.knownFacts.any { known -> factIdentity(known) == factIdentity(it.payload.summary) }
+            }.forEach { markEvidenceStatusLocked(it.id, PendingLoopEvidence.STATUS_DISCARDED) }
+        }
+        // An acknowledgement and its promise become visible together, only after COMMIT.
+        if (!local && story.promisedToWatch && old?.promisedToWatch != true && !confirmation.isNullOrBlank()) {
+            dialogue.appendEventInActiveTransactionLocked(DialogueEvent(
+                id = "watch:$id", kind = DialogueEventKinds.ASSISTANT_REPLY, role = "assistant",
+                text = confirmation.storyLine(), topicId = id, conversationId = conversation,
+                ledgerId = ledger, causedByInputId = anchor, replyTo = record.toReplyTo(), createdAtMs = now,
+            ))
+        }
+        return record
+    }
+
     /**
      * 显式创建限定 Gmail 跟进授权（§2.5、§3、§4.1）：
      * - 绑定 owner、conversationId、pairedDeviceId、accountBinding、窄筛选与到期日（默认 72h，上限 7d）；
@@ -649,7 +768,11 @@ class OpenLoopStore(
         if (conversationId == null) items else items.filter { it.conversationId == conversationId }
     }
 
-    fun listPendingEvidence(loopId: String? = null, nowMs: Long = System.currentTimeMillis()): List<PendingLoopEvidence> = synchronized(lock) {
+    fun listPendingEvidence(
+        loopId: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        deliveryMode: String? = "push",
+    ): List<PendingLoopEvidence> = synchronized(lock) {
         val sql = if (loopId != null) {
             "SELECT * FROM open_loop_evidence WHERE loop_id=? AND status='pending' AND expires_at_ms>? ORDER BY created_at_ms ASC"
         } else {
@@ -660,9 +783,60 @@ class OpenLoopStore(
             if (loopId != null) stmt.bindText(idx++, loopId)
             stmt.bindLong(idx, nowMs)
             buildList {
-                while (stmt.step()) add(readEvidenceRow(stmt))
+                while (stmt.step()) {
+                    val row = readEvidenceRow(stmt)
+                    if (deliveryMode == null || row.payload.deliveryMode == deliveryMode) add(row)
+                }
             }
         }
+    }
+
+    fun listDeliveredFacts(nowMs: Long): List<PendingLoopEvidence> = synchronized(lock) {
+        db.prepare("""
+            SELECT e.* FROM open_loop_evidence e JOIN open_loops l ON l.id=e.loop_id
+            WHERE e.status='delivered' AND e.source_kind='public' AND e.expires_at_ms>?
+              AND l.status NOT IN ('revoked','muted') AND l.kind='latent'
+            ORDER BY e.created_at_ms DESC LIMIT 100
+        """.trimIndent()).use { stmt ->
+            stmt.bindLong(1, nowMs)
+            buildList {
+                while (stmt.step()) {
+                    val row = readEvidenceRow(stmt)
+                    if (!row.payload.isPrivate) add(row)
+                }
+            }
+        }
+    }
+
+    internal fun adoptHeldEvidence(evidenceId: String, eventId: String, nowMs: Long): Boolean = transaction {
+        val held = db.prepare("SELECT * FROM open_loop_evidence WHERE id=? AND status='pending' AND expires_at_ms>?").use {
+            it.bindText(1, evidenceId)
+            it.bindLong(2, nowMs)
+            if (it.step()) readEvidenceRow(it) else null
+        } ?: return@transaction false
+        val loop = getLoopLocked(held.loopId) ?: return@transaction false
+        val reply = dialogue.findEvent(eventId) ?: return@transaction false
+        if (held.payload.deliveryMode != "hold_for_chat" || held.payload.isPrivate ||
+            loop.kind != OpenLoopRecord.KIND_LATENT || loop.status !in ACTIVE_OR_OBSERVING_STATUSES + OpenLoopRecord.STATUS_EXPIRED ||
+            reply.kind != DialogueEventKinds.ASSISTANT_REPLY || reply.privateAudienceOnly ||
+            (reply.conversationId ?: PRIMARY_CONVERSATION_ID.toString()) != loop.conversationId) return@transaction false
+        val input = reply.causedByInputId?.let(dialogue::findById) ?: return@transaction false
+        if (input.deviceId != loop.ownerId || input.privateAudienceOnly || input.kind != "message" ||
+            !reply.id.startsWith("reply:${input.id}:") || !reply.mentionsHeldFact(held.payload.summary)) return@transaction false
+        saveEvidenceLocked(held.copy(
+            status = PendingLoopEvidence.STATUS_DELIVERED, createdAtMs = nowMs, expiresAtMs = nowMs + FACT_RETENTION_MS,
+            payload = held.payload.copy(adoptedByEventId = eventId),
+        ))
+        updateLoopLocked(loop.copy(
+            version = loop.version + 1, updatedAtMs = nowMs,
+            status = if (held.payload.resolvesLoop) OpenLoopRecord.STATUS_RESOLVED else loop.status,
+            nextCheckAtMs = loop.nextCheckAtMs.takeUnless { held.payload.resolvesLoop },
+            details = loop.details.copy(
+                deliveredFactKeys = (loop.details.deliveredFactKeys + held.factKey).distinct().takeLast(MAX_FACT_FINGERPRINTS),
+                story = loop.details.story?.let { it.withProgress(null, it.nextMilestoneAtMs, held.payload.summary) },
+            ),
+        ))
+        true
     }
 
     /**
@@ -673,11 +847,13 @@ class OpenLoopStore(
         nowMs: Long,
         mailSpreadIntervalMs: Long = 0L,
         includePublicLoops: Boolean = true,
+        pairedDeviceIds: Set<String>? = null,
     ): OpenLoopRecord? = transaction {
         expireStaleLocked(nowMs)
         val candidates = listLoopsByStatusLocked(setOf(OpenLoopRecord.STATUS_ACTIVE))
             .filter { loop ->
                 (includePublicLoops || loop.kind == OpenLoopRecord.KIND_MAIL_WATCH) &&
+                    (loop.details.story?.origin != "local" || pairedDeviceIds == null || loop.ownerId in pairedDeviceIds) &&
                     (loop.kind != OpenLoopRecord.KIND_MAIL_WATCH ||
                         loop.authRef?.let(::getMailWatchLocked)?.status == MailWatchRecord.STATUS_ACTIVE) &&
                     loop.expiresAtMs > nowMs &&
@@ -726,7 +902,7 @@ class OpenLoopStore(
         val claimed = loop.copy(
             version = loop.version + 1,
             attempts = loop.attempts + 1,
-            nextCheckAtMs = nowMs + LOW_COMPLETENESS_RETRY_GAP_MS,
+            nextCheckAtMs = loop.followUpAt(nowMs),
             lastCheckedAtMs = nowMs,
             updatedAtMs = nowMs,
         )
@@ -743,6 +919,7 @@ class OpenLoopStore(
         nowMs: Long,
         newFingerprint: String? = null,
         resolved: Boolean = false,
+        state: String? = null,
         nextCheckOverrideMs: Long? = null,
     ): OpenLoopRecord? = transaction {
         val current = getLoopLocked(loopId) ?: return@transaction null
@@ -758,15 +935,14 @@ class OpenLoopStore(
         val exhausted = current.kind == OpenLoopRecord.KIND_LATENT && nextAttempts >= current.maxAttempts
         val nextStatus = when {
             resolved -> OpenLoopRecord.STATUS_RESOLVED
-            exhausted -> OpenLoopRecord.STATUS_EXPIRED
+            exhausted && current.details.story == null -> OpenLoopRecord.STATUS_EXPIRED
             else -> OpenLoopRecord.STATUS_ACTIVE
         }
         val nextCheck = when {
-            nextStatus != OpenLoopRecord.STATUS_ACTIVE -> null
-            nextCheckOverrideMs != null -> nextCheckOverrideMs
+            nextStatus != OpenLoopRecord.STATUS_ACTIVE || exhausted -> null
+            nextCheckOverrideMs != null && nextCheckOverrideMs > nowMs -> nextCheckOverrideMs
             current.kind == OpenLoopRecord.KIND_MAIL_WATCH -> nowMs
-            current.completeness <= 3 -> nowMs + LOW_COMPLETENESS_RETRY_GAP_MS
-            else -> null
+            else -> current.followUpAt(nowMs)
         }
         val updated = current.copy(
             status = nextStatus,
@@ -775,10 +951,85 @@ class OpenLoopStore(
             nextCheckAtMs = nextCheck,
             lastCheckedAtMs = nowMs,
             updatedAtMs = nowMs,
-            details = current.details.copy(seenFingerprints = nextFingerprints),
+            details = current.details.copy(
+                seenFingerprints = nextFingerprints,
+                story = current.details.story?.withProgress(state, nextCheckOverrideMs),
+            ),
         )
         updateLoopLocked(updated)
         updated
+    }
+
+    /** Use the same owner/ledger and quote rules at admission, scoring and the final publish check. */
+    internal fun publicTarget(
+        ownerId: String, conversationId: String, ledger: String, quote: String?, text: String,
+        allowImplicit: Boolean = false, nowMs: Long = System.currentTimeMillis(),
+    ): OpenLoopRecord? = synchronized(lock) {
+        val held = if (allowImplicit) listPendingEvidence(nowMs = nowMs, deliveryMode = "hold_for_chat")
+            .filter { it.conversationId == conversationId }.mapNotNull { getLoopLocked(it.loopId) }
+            .filter { it.status == OpenLoopRecord.STATUS_EXPIRED }.distinctBy { it.id } else emptyList()
+        val scope = (listLoopsByStatusLocked(ACTIVE_OR_OBSERVING_STATUSES) + held).filter {
+            it.conversationId == conversationId && it.ownerId == ownerId && it.originLedgerId == ledger
+        }
+        val candidates = scope.filter { it.kind == OpenLoopRecord.KIND_LATENT }
+        val signals = SIGNAL.findAll(text).map { it.value }.distinct().take(2).toList()
+        if (quote == null && signals.size > 1) return@synchronized null
+        val signal = signals.singleOrNull()
+        val ref = quote ?: signal?.let { "proactive:$it" }
+        if (ref != null) {
+            val event = dialogue.findEvent(ref)
+            if (event?.privateAudienceOnly == true) return@synchronized null
+            val key = event?.proactive?.topicKey
+            if (event == null && signal != null && quote == null) {
+                val pending = listPendingEvidence(nowMs = nowMs, deliveryMode = null)
+                    .singleOrNull { !it.payload.isPrivate && it.payload.signalId == signal }
+                return@synchronized candidates.singleOrNull { it.id == pending?.loopId }
+            }
+            return@synchronized candidates.singleOrNull {
+                if (key != null) it.details.topicKey == key else it.anchorEventId == ref || ref == "watch:${it.id}"
+            }
+        }
+        val explicit = candidates.filter { it.id in text || it.details.topicKey.isNotEmpty() && it.details.topicKey in text }
+        if (explicit.isNotEmpty() || "openloop:" in text || "loop_" in text) return@synchronized explicit.singleOrNull()
+        val subject = RESOLUTION_OR_STOP_REGEX.replace(text, "").trim('，', '。', '！', ',', '.', ' ', '了', '吧', '的')
+        val matches = candidates.filter { loop ->
+            val story = loop.details.story
+            listOfNotNull(story?.subjectKey, story?.facet, loop.details.questionSummary, loop.details.searchQuery).any {
+                it.length >= 2 && (text.contains(it, true) || subject.length >= 2 && it.contains(subject, true))
+            }
+        }
+        if (matches.isNotEmpty()) return@synchronized matches.singleOrNull()
+        candidates.singleOrNull()?.takeIf {
+            allowImplicit && scope.size == 1 && (GENERIC_STOP.matches(subject) || !isUserResolutionOrStopText(text))
+        }
+    }
+
+    internal fun stopPublicTarget(
+        ownerId: String, conversationId: String, ledger: String, quote: String?, text: String,
+        headSeq: Long, nowMs: Long,
+    ): Boolean = transaction {
+        val target = publicTarget(ownerId, conversationId, ledger, quote, text, allowImplicit = true, nowMs = nowMs)
+            ?: return@transaction false
+        if (target.sourceHeadSeq > headSeq || headSeq > 0 && alreadyStoppedLocked(conversationId, headSeq)) return@transaction false
+        stopLocked(target, headSeq, nowMs)
+        true
+    }
+
+    private fun alreadyStoppedLocked(conversation: String, seq: Long) =
+        db.prepare("""SELECT 1 FROM open_loops WHERE conversation_id=? AND source_head_seq=? AND status='resolved' AND kind='latent'
+            AND json_extract(record_json,'$.searchQuery') IS NULL AND json_extract(record_json,'$.targetUrl') IS NULL LIMIT 1""").use {
+            it.bindText(1, conversation)
+            it.bindLong(2, seq)
+            it.step()
+        }
+
+    private fun stopLocked(loop: OpenLoopRecord, seq: Long, nowMs: Long) {
+        updateLoopLocked(loop.copy(
+            status = OpenLoopRecord.STATUS_RESOLVED, version = loop.version + 1, sourceHeadSeq = seq,
+            nextCheckAtMs = null, updatedAtMs = nowMs,
+            details = loop.details.copy(searchQuery = null, targetUrl = null),
+        ))
+        discardEvidenceForLoopLocked(loop.id)
     }
 
     fun closeLoop(
@@ -794,7 +1045,8 @@ class OpenLoopStore(
             return@transaction false
         }
         if (current.status == targetStatus) return@transaction false
-        val scrubBody = targetStatus in setOf(OpenLoopRecord.STATUS_REVOKED, OpenLoopRecord.STATUS_EXPIRED)
+        val scrubBody = targetStatus in setOf(OpenLoopRecord.STATUS_REVOKED, OpenLoopRecord.STATUS_EXPIRED) ||
+            (current.kind == OpenLoopRecord.KIND_LATENT && targetStatus == OpenLoopRecord.STATUS_MUTED)
         val updated = current.copy(
             status = targetStatus,
             version = current.version + 1L,
@@ -802,7 +1054,8 @@ class OpenLoopStore(
             nextCheckAtMs = null,
             updatedAtMs = nowMs,
             details = if (scrubBody) {
-                current.details.copy(questionSummary = "", answerSummary = "", searchQuery = null, targetUrl = null)
+                current.details.copy(questionSummary = "", answerSummary = "", searchQuery = null, targetUrl = null,
+                    story = if (targetStatus == OpenLoopRecord.STATUS_REVOKED) null else current.details.story)
             } else {
                 current.details
             },
@@ -846,7 +1099,7 @@ class OpenLoopStore(
                         anchorPreview = "",
                         nextCheckAtMs = null,
                         updatedAtMs = nowMs,
-                        details = loop.details.copy(questionSummary = "", answerSummary = "", searchQuery = null, targetUrl = null),
+                        details = loop.details.copy(questionSummary = "", answerSummary = "", searchQuery = null, targetUrl = null, story = null),
                     )
                 )
                 discardEvidenceForLoopLocked(loop.id)
@@ -1076,6 +1329,8 @@ class OpenLoopStore(
         expiresAtMs: Long,
         nowMs: Long = System.currentTimeMillis(),
     ): PendingLoopEvidence = transaction {
+        val loop = requireNotNull(getLoopLocked(loopId))
+        require(loop.status == OpenLoopRecord.STATUS_ACTIVE && loop.conversationId == conversationId && loop.sourceKind == sourceKind)
         val id = "ev_" + OrchestrationHash.sha256Hex("$loopId|$factKey|$factVersion").take(16)
         val record = PendingLoopEvidence(
             id = id,
@@ -1085,10 +1340,18 @@ class OpenLoopStore(
             factVersion = factVersion,
             sourceKind = sourceKind,
             status = PendingLoopEvidence.STATUS_PENDING,
-            expiresAtMs = expiresAtMs,
+            expiresAtMs = minOf(expiresAtMs, nowMs + payload.lifetimeMs()),
             createdAtMs = nowMs,
             payload = payload,
         )
+        saveEvidenceLocked(record)
+        record
+    }
+
+    private fun PendingEvidencePayload.lifetimeMs() =
+        if (timeSensitive) PUBLIC_OPEN_LOOP_EXPIRY_MS else FACT_RETENTION_MS
+
+    private fun saveEvidenceLocked(record: PendingLoopEvidence) {
         db.prepare(
             """
             INSERT OR REPLACE INTO open_loop_evidence(
@@ -1108,7 +1371,6 @@ class OpenLoopStore(
             stmt.bindText(10, json.encodeToString(record.payload))
             stmt.step()
         }
-        record
     }
 
     /**
@@ -1140,6 +1402,9 @@ class OpenLoopStore(
         expireStaleLocked(nowMs)
         val loop = getLoopLocked(loopId)
             ?: return@transaction OpenLoopCommitOutcome.Aborted("loop_not_found")
+        if (loop.status == OpenLoopRecord.STATUS_RESOLVED && loop.sourceHeadSeq > expectedSourceHeadSeq) {
+            return@transaction OpenLoopCommitOutcome.Aborted("user_resolved_before_publish")
+        }
         if (loop.status != OpenLoopRecord.STATUS_ACTIVE || loop.expiresAtMs <= nowMs) {
             evidenceId?.let { markEvidenceStatusLocked(it, PendingLoopEvidence.STATUS_DISCARDED) }
             return@transaction OpenLoopCommitOutcome.Aborted("loop_inactive_or_expired")
@@ -1167,60 +1432,51 @@ class OpenLoopStore(
             return@transaction OpenLoopCommitOutcome.Aborted("config_or_auth_revoked")
         }
 
+        val savedId = evidenceId ?: ("ev_" + OrchestrationHash.sha256Hex("${loop.id}|$factKey|$factVersion").take(16))
+        val prior = evidenceId?.let { listPendingEvidence(loop.id, nowMs).find { it.id == evidenceId } }
+        if (evidenceId != null && (prior == null || prior.payload != payload)) {
+            return@transaction OpenLoopCommitOutcome.Aborted("stale_evidence")
+        }
+        val evidence = prior ?: PendingLoopEvidence(
+            savedId, loop.id, loop.conversationId, factKey, factVersion, loop.sourceKind,
+            PendingLoopEvidence.STATUS_PENDING, minOf(evidenceExpiresAtMs, loop.expiresAtMs), nowMs, payload,
+        )
         // Re-check source head in dialogue_events inside the exact commit transaction.
         val latestUser = dialogue.latestOwnerUserEventLocked(loop.conversationId)
         val latestSeq = latestUser?.seq ?: 0L
         if (latestSeq > expectedSourceHeadSeq) {
-            val stopped = dialogue.hasInterveningOwnerInputLocked(
-                loop.conversationId, expectedSourceHeadSeq, includePrivate = payload.isPrivate,
+            val stopped = watch == null && dialogue.hasInterveningOwnerInputLocked(
+                loop.conversationId, expectedSourceHeadSeq, includePrivate = false,
             ) { event ->
-                val target = event.replyTo?.eventId
-                (target == null || target == loop.anchorEventId) && isUserResolutionOrStopText(event.text)
+                if (!isUserResolutionOrStopText(event.text)) return@hasInterveningOwnerInputLocked false
+                val input = dialogue.findById(event.id)
+                val seq = dialogue.findEvent(event.id)?.seq ?: return@hasInterveningOwnerInputLocked false
+                !alreadyStoppedLocked(loop.conversationId, seq) && publicTarget(
+                    input?.deviceId ?: loop.ownerId, loop.conversationId,
+                    event.ledgerId ?: DEFAULT_CLOUD_ORIGIN_LEDGER_ID, event.replyTo?.eventId, event.text, true, nowMs,
+                )?.id == loop.id
             }
             if (stopped) {
-                updateLoopLocked(
-                    loop.copy(
-                        status = OpenLoopRecord.STATUS_RESOLVED,
-                        version = loop.version + 1L,
-                        sourceHeadSeq = latestSeq,
-                        nextCheckAtMs = null,
-                        updatedAtMs = nowMs,
-                    )
-                )
-                discardEvidenceForLoopLocked(loop.id)
-                if (watch != null && watch.status == MailWatchRecord.STATUS_ACTIVE) {
-                    updateMailWatchLocked(
-                        watch.copy(
-                            status = MailWatchRecord.STATUS_COMPLETED,
-                            version = watch.version + 1L,
-                            pendingNextPageToken = null,
-                            updatedAtMs = nowMs,
-                        )
-                    )
-                }
+                stopLocked(loop, latestSeq, nowMs)
                 return@transaction OpenLoopCommitOutcome.Aborted("user_resolved_before_publish")
             }
-            // User chatted about an unrelated topic B: preserve bounded pending evidence for next re-evaluation against A.
-            val savedId = evidenceId ?: ("ev_" + OrchestrationHash.sha256Hex("${loop.id}|$factKey|$factVersion").take(16))
-            db.prepare(
-                """
-                INSERT OR REPLACE INTO open_loop_evidence(
-                    id, loop_id, conversation_id, fact_key, fact_version, source_kind, status, expires_at_ms, created_at_ms, payload_json
-                ) VALUES(?,?,?,?,?,?,?,?,?,?)
-                """.trimIndent()
-            ).use { stmt ->
-                stmt.bindText(1, savedId)
-                stmt.bindText(2, loop.id)
-                stmt.bindText(3, loop.conversationId)
-                stmt.bindText(4, factKey)
-                stmt.bindText(5, factVersion)
-                stmt.bindText(6, loop.sourceKind)
-                stmt.bindText(7, PendingLoopEvidence.STATUS_PENDING)
-                stmt.bindLong(8, minOf(evidenceExpiresAtMs, loop.expiresAtMs))
-                stmt.bindLong(9, nowMs)
-                stmt.bindText(10, json.encodeToString(payload))
-                stmt.step()
-            }
+        }
+        val story = loop.details.story
+        val local = story?.origin == "local"
+        val anchor = if (local) null else dialogue.resolveAuthorizedReplyTo(
+            DialogueReplyRefInput(loop.conversationId, loop.originLedgerId, loop.anchorEventId),
+            expectedConversationId = loop.conversationId,
+            viewerDeviceId = loop.ownerId,
+        )
+        if (!local && (anchor?.role != "user" || !payload.isPrivate && dialogue.findEvent(loop.anchorEventId)?.privateAudienceOnly == true)) {
+            evidenceId?.let { markEvidenceStatusLocked(it, PendingLoopEvidence.STATUS_DISCARDED) }
+            return@transaction OpenLoopCommitOutcome.Aborted("anchor_unavailable")
+        }
+        if (payload.isPrivate != (watch != null) || payload.deliveryMode !in setOf("push", "hold_for_chat", "silent_note") ||
+            (payload.isPrivate && payload.deliveryMode != "push")) return@transaction OpenLoopCommitOutcome.Aborted("invalid_delivery_scope")
+        if (latestSeq > expectedSourceHeadSeq && payload.deliveryMode == "push") {
+            // A busy turn can defer delivery, never extend its original expiry.
+            if (prior == null) saveEvidenceLocked(evidence)
             updateLoopLocked(
                 loop.copy(
                     version = loop.version + 1L,
@@ -1240,32 +1496,40 @@ class OpenLoopStore(
             return@transaction OpenLoopCommitOutcome.DeferredForUnrelatedTurn(evidenceId, latestSeq)
         }
 
-        val anchor = dialogue.resolveAuthorizedReplyTo(
-            DialogueReplyRefInput(loop.conversationId, loop.originLedgerId, loop.anchorEventId),
-            expectedConversationId = loop.conversationId,
-            viewerDeviceId = loop.ownerId,
-        )
-        if (anchor?.role != "user" || (!payload.isPrivate && dialogue.findEvent(loop.anchorEventId)?.privateAudienceOnly == true)) {
-            evidenceId?.let { markEvidenceStatusLocked(it, PendingLoopEvidence.STATUS_DISCARDED) }
-            return@transaction OpenLoopCommitOutcome.Aborted("anchor_unavailable")
-        }
-
         val eventId = "proactive:${payload.signalId}"
         if (dialogue.hasEvent(eventId)) {
             evidenceId?.let { markEvidenceStatusLocked(it, PendingLoopEvidence.STATUS_DELIVERED) }
             return@transaction OpenLoopCommitOutcome.AlreadyPublished(eventId)
         }
 
-        // Single consuming gate evaluation right before durable SQLite event write (§4.3.5).
-        val gateVerdict = consumeGateOnce()
+        val held = payload.deliveryMode == "hold_for_chat"
+        val gateVerdict = if (held) null else consumeGateOnce()
             ?: return@transaction OpenLoopCommitOutcome.Aborted("restraint_gate_suppressed")
-
+        val nextFingerprints = (loop.details.seenFingerprints.filterNot { it == payload.factFingerprint } + payload.factFingerprint)
+            .takeLast(MAX_FACT_FINGERPRINTS)
+        val nextCheck = if (loop.attempts < loop.maxAttempts) loop.followUpAt(nowMs, payload.nextMilestoneAtMs) else null
+        if (held || (!payload.isPrivate && gateVerdict?.silentNoteOnly == true)) {
+            // A newer decision replaces the unsent version of this story, even during quiet hours.
+            discardEvidenceForLoopLocked(loop.id)
+            if (held) {
+                saveEvidenceLocked(evidence.copy(expiresAtMs = nowMs + payload.lifetimeMs()))
+            }
+            updateLoopLocked(loop.copy(
+                version = loop.version + 1, nextCheckAtMs = nextCheck, updatedAtMs = nowMs,
+                details = loop.details.copy(
+                    seenFingerprints = nextFingerprints,
+                    story = story?.withProgress(payload.state, payload.nextMilestoneAtMs),
+                ),
+            ))
+            return@transaction OpenLoopCommitOutcome.Saved(if (held) "hold_for_chat" else "silent_note")
+        }
+        checkNotNull(gateVerdict)
         val topicKey = loop.details.topicKey.ifBlank {
             if (payload.isPrivate) "mail:watch:${loop.authRef ?: loop.id}" else "openloop:${loop.id}"
         }
         val safeTitle = CredentialRedactor.redact(payload.title).trim().ifBlank { "补充进展" }.take(100)
         val safeBody = CredentialRedactor.redact(payload.deliveryText).trim().take(4_000)
-        val resolvedSourceLabel = if (payload.isPrivate) {
+        val resolvedSourceLabel = if (payload.isPrivate || story != null) {
             payload.sourceLabel
         } else {
             when (loop.details.intent) {
@@ -1279,7 +1543,17 @@ class OpenLoopStore(
             kind = DialogueEventKinds.PROACTIVE_MESSAGE,
             role = "assistant",
             text = safeBody,
-            voiceMessage = payload.voiceMessage?.takeUnless { payload.isPrivate },
+            createdAtMs = nowMs,
+            sourceRefs = payload.sourceUrl?.takeUnless { payload.isPrivate }?.let(::listOf),
+            omitOriginSuffix = !payload.isPrivate,
+            sourceKind = if (payload.isPrivate) null else "open_loop_storyline",
+            localDeviceId = story?.localDeviceId,
+            localConversationId = story?.localConversationId,
+            localAnchorMessageId = story?.localAnchorMessageId,
+            voiceMessage = payload.voiceMessage?.forProactiveDelivery(
+                safeBody, !payload.isPrivate && !gateVerdict.silentDelivery &&
+                    dialogue.allowProactiveVoice(loop.conversationId, nowMs),
+            ),
             topicId = eventId,
             workItemId = null,
             conversationId = loop.conversationId,
@@ -1309,13 +1583,11 @@ class OpenLoopStore(
             return@transaction OpenLoopCommitOutcome.AlreadyPublished(eventId)
         }
 
-        val nextFingerprints = (loop.details.seenFingerprints.filterNot { it == payload.factFingerprint } + payload.factFingerprint)
-            .takeLast(MAX_FACT_FINGERPRINTS)
         val nextDelivered = (loop.details.deliveredFactKeys + factKey).distinct().takeLast(MAX_FACT_FINGERPRINTS)
         val nextAttempts = if (loop.kind == OpenLoopRecord.KIND_MAIL_WATCH) loop.attempts + 1 else loop.attempts
         val nextLoopStatus = when {
             resolveLoopOnPublish || loop.kind == OpenLoopRecord.KIND_MAIL_WATCH -> OpenLoopRecord.STATUS_RESOLVED
-            nextAttempts >= loop.maxAttempts -> OpenLoopRecord.STATUS_EXPIRED
+            nextAttempts >= loop.maxAttempts && story == null -> OpenLoopRecord.STATUS_EXPIRED
             else -> OpenLoopRecord.STATUS_ACTIVE
         }
         val updatedLoop = loop.copy(
@@ -1323,36 +1595,24 @@ class OpenLoopStore(
             attempts = nextAttempts,
             version = loop.version + 1L,
             sourceHeadSeq = maxOf(loop.sourceHeadSeq, latestSeq),
-            nextCheckAtMs = if (nextLoopStatus == OpenLoopRecord.STATUS_ACTIVE) nowMs + LOW_COMPLETENESS_RETRY_GAP_MS else null,
+            nextCheckAtMs = nextCheck.takeIf { nextLoopStatus == OpenLoopRecord.STATUS_ACTIVE },
             lastCheckedAtMs = nowMs,
             updatedAtMs = nowMs,
             details = loop.details.copy(
                 seenFingerprints = nextFingerprints,
                 deliveredFactKeys = nextDelivered,
+                story = story?.withProgress(payload.state, payload.nextMilestoneAtMs, payload.summary),
             ),
         )
         updateLoopLocked(updatedLoop)
 
-        val resolvedEvId = evidenceId ?: ("ev_" + OrchestrationHash.sha256Hex("${loop.id}|$factKey|$factVersion").take(16))
-        db.prepare(
-            """
-            INSERT OR REPLACE INTO open_loop_evidence(
-                id, loop_id, conversation_id, fact_key, fact_version, source_kind, status, expires_at_ms, created_at_ms, payload_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?)
-            """.trimIndent()
-        ).use { stmt ->
-            stmt.bindText(1, resolvedEvId)
-            stmt.bindText(2, loop.id)
-            stmt.bindText(3, loop.conversationId)
-            stmt.bindText(4, factKey)
-            stmt.bindText(5, factVersion)
-            stmt.bindText(6, loop.sourceKind)
-            stmt.bindText(7, PendingLoopEvidence.STATUS_DELIVERED)
-            stmt.bindLong(8, minOf(evidenceExpiresAtMs, loop.expiresAtMs))
-            stmt.bindLong(9, nowMs)
-            stmt.bindText(10, json.encodeToString(payload))
-            stmt.step()
-        }
+        discardEvidenceForLoopLocked(loop.id)
+        saveEvidenceLocked(evidence.copy(
+            status = PendingLoopEvidence.STATUS_DELIVERED,
+            expiresAtMs = if (payload.isPrivate) evidence.expiresAtMs else nowMs + FACT_RETENTION_MS,
+            createdAtMs = nowMs,
+            payload = payload.copy(voiceMessage = event.voiceMessage, adoptedByEventId = eventId),
+        ))
 
         if (watch != null && watch.status == MailWatchRecord.STATUS_ACTIVE) {
             updateMailWatchLocked(
@@ -1417,11 +1677,12 @@ class OpenLoopStore(
                 details = loop.details.copy(questionSummary = "", answerSummary = "", searchQuery = null, targetUrl = null),
             )
         )
-        discardEvidenceForLoopLocked(loop.id)
+        discardEvidenceForLoopLocked(loop.id, preserveHeld = true)
     }
 
-    private fun discardEvidenceForLoopLocked(loopId: String) {
-        db.prepare("DELETE FROM open_loop_evidence WHERE loop_id=? AND status='pending'").use { stmt ->
+    private fun discardEvidenceForLoopLocked(loopId: String, preserveHeld: Boolean = false) {
+        val filter = if (preserveHeld) " AND COALESCE(json_extract(payload_json,'$.deliveryMode'),'push')!='hold_for_chat'" else ""
+        db.prepare("DELETE FROM open_loop_evidence WHERE loop_id=? AND status='pending'$filter").use { stmt ->
             stmt.bindText(1, loopId)
             stmt.step()
         }
@@ -1702,6 +1963,7 @@ class OpenLoopStore(
     )
 
     companion object {
+        const val FACT_RETENTION_MS = 14L * 86_400_000
         const val MAX_ACTIVE_OR_OBSERVING_LOOPS = 20
         const val MAX_FACT_FINGERPRINTS = 32
         const val MAX_SUMMARY_CHARS = 120
@@ -1723,8 +1985,10 @@ class OpenLoopStore(
             OpenLoopRecord.STATUS_OBSERVING,
         )
 
+        private val SIGNAL = Regex("""(?<![a-zA-Z0-9_])hb_[a-zA-Z0-9_-]+""")
+        private val GENERIC_STOP = Regex("""[\s，。！,.!?、我已經经这个那件事了就行吧啦好你再也都]*""")
         private val RESOLUTION_OR_STOP_REGEX = Regex(
-            pattern = """(解决了|已解决|我看到了|已经看到|不用再查|别再查|别查了|不用跟进|不再跟进|取消跟进|算了不用|已经搞定|搞定了|没事了|不用管了|\b(?:solved|resolved|never\s*mind|stop\s+checking|no\s+need\s+to\s+check|cancel\s+(?:the\s+)?(?:watch|follow[- ]?up)|i\s+saw\s+it)\b)""",
+            pattern = """(解决了|已解决|我看到了|已经看到|不用再查|别再跟了|不用再跟|别再盯|别盯了|停止跟进|停止关注|取消关注|不用盯了|别再查|别查了|不用跟进|不再跟进|取消跟进|算了不用|已经搞定|搞定了|没事了|不用管了|\b(?:solved|resolved|never\s*mind|stop\s+checking|no\s+need\s+to\s+check|cancel\s+(?:the\s+)?(?:watch|follow[- ]?up)|i\s+saw\s+it)\b)""",
             option = RegexOption.IGNORE_CASE,
         )
 

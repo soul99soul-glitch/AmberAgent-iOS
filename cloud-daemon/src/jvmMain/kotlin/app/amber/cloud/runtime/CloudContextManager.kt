@@ -338,6 +338,7 @@ class CloudContextManager(
         rendererVersion: PromptRendererVersion = SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION,
         strictBudget: Boolean = true,
         includeCheckpoint: Boolean = true,
+        storylineMemo: String? = null,
     ): List<UIMessage> {
         // Static Core Memory guardrails: deterministic id ordering, deduplicated against Layer 5 recall,
         // explicitly framed as untrusted data.
@@ -521,6 +522,9 @@ class CloudContextManager(
                     }
                     if (fittedConnectedDevices != null) {
                         add(fittedConnectedDevices)
+                    }
+                    if (!storylineMemo.isNullOrBlank() && estimateTextTokens("$storylineMemo\n\n") <= remainingOptionalBudget) {
+                        add(storylineMemo)
                     }
                     if (currentTimeTag != null) {
                         add(currentTimeTag)

@@ -251,6 +251,16 @@ class HeartbeatOpenLoopAndMailWatchTest {
             val evidence = prompts.single().substringAfter("<untrusted_evidence>").substringBefore("</untrusted_evidence>").trim()
             assertTrue(evidence.length <= 1500)
             assertTrue("exa" in evidence)
+            val rows = json.parseToJsonElement(evidence).jsonObject.getValue("evidence").jsonArray
+            assertEquals(3, rows.size)
+            rows.forEachIndexed { index, row ->
+                val fields = row.jsonObject
+                assertEquals("$origin/page${index + 1}", fields.getValue("url").jsonPrimitive.content)
+                assertEquals("127.0.0.1", fields.getValue("publisher").jsonPrimitive.content)
+                assertEquals(now.toString(), fields.getValue("fetchedAtMs").jsonPrimitive.content)
+                assertEquals(if (index == 0) "首条网页正文" else "", fields.getValue("text").jsonPrimitive.content)
+                assertEquals(if (index == 0) "excerpt" else "search_snippet", fields.getValue("access").jsonPrimitive.content)
+            }
             for (i in 1..3) {
                 for (field in listOf("标题$i", "$origin/page$i", "2026-12-0$i", "摘要$i")) {
                     assertTrue(field in evidence, "missing $field")
@@ -304,10 +314,12 @@ class HeartbeatOpenLoopAndMailWatchTest {
             val published = assertIs<HeartbeatTickOutcome.Published>(kernel.runHeartbeatDigTick(nowMs))
             assertEquals(listOf(384), model.recordedMaxTokens)
             assertEquals(1, model.callCount.get())
-            assertEquals(
-                "出处：https://example.org/releases/2.1\n<untrusted_evidence>\n公开公告确认 2.1 版已发布\n</untrusted_evidence>",
-                userPrompts.single(),
-            )
+            val prompt = userPrompts.single()
+            assertFalse("原问题摘要占位" in prompt || "此前回答摘要占位" in prompt || "原对话占位" in prompt)
+            val publicJson = prompt.removePrefix("<untrusted_evidence>\n").removeSuffix("\n</untrusted_evidence>")
+            val row = json.parseToJsonElement(publicJson).jsonObject.getValue("evidence").jsonArray.single().jsonObject
+            assertEquals("https://example.org/releases/2.1", row.getValue("url").jsonPrimitive.content)
+            assertEquals("公开公告确认 2.1 版已发布", row.getValue("snippet").jsonPrimitive.content)
             assertEquals("公开公告", kernel.orchestrationStore.dialogue.findEvent(published.eventId)?.proactive?.title)
             val budget = kernel.proactiveEngine.restraintGate.statusSnapshot(nowMs)
             assertEquals(1, budget.heartbeatDigsToday)
@@ -428,7 +440,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
                 quietHours = QuietHoursConfig(zoneId = shanghai),
                 budgetConfig = InterruptionBudgetConfig(zoneId = shanghai),
                 persistenceFile = gateFile,
-                heartbeatSeed = HeartbeatConfig(), // default 0
+                heartbeatSeed = HeartbeatConfig(intervalMinutes = 0),
             ),
         )
         val kernel = CloudAgentKernel(
@@ -444,7 +456,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
             testApplication {
                 application { configureCloudGateway(kernel.gatewayState, agentApi = AgentCentricApi(kernel)) }
 
-                // 1. Fresh install default interval == 0 (disabled)
+                // 1. Explicitly disabled seed stays disabled until a valid PATCH
                 val s0 = json.parseToJsonElement(
                     client.get("/v2/proactive/summary") { bearerAuth(ios.token) }.bodyAsText()
                 ).jsonObject["restraint"]!!.jsonObject
@@ -708,7 +720,7 @@ class HeartbeatOpenLoopAndMailWatchTest {
             val body = if (judgeMode == "paraphrase") {
                 """{"has_substantial_delta":false,"title":"无变化","summary":"仅改写","delivery_text":"","score":8,"resolves_loop":false}"""
             } else {
-                """{"has_substantial_delta":true,"title":"版本已发布","summary":"v2.1 已正式发布","voiceMessage":"等到啦，新版出了。","delivery_text":"查到 v2.1 已于今天上午正式发布，出处：https://example.org/release","score":16,"resolves_loop":true}"""
+                """{"has_substantial_delta":true,"title":"版本已发布","summary":"v2.1 已正式发布","voiceMessage":"等到啦，新版出了。","delivery_text":"查到 v2.1 已于今天上午正式发布，出处：https://example.org/release","score":22,"resolves_loop":true}"""
             }
             UIMessage.assistant(body).copy(usage = TokenUsage(promptTokens = 150, completionTokens = 60, totalTokens = 210))
         }
@@ -2015,6 +2027,9 @@ class HeartbeatOpenLoopAndMailWatchTest {
             judgeDelta = false
             assertIs<HeartbeatTickOutcome.NoDeltaSilent>(kernel.runHeartbeatDigTick(now.get()))
             assertEquals(fetchesBeforeObservingTick + 1, fetchCount)
+            val afterFirst = assertNotNull(openLoops.getLoop(newsActive.id))
+            assertEquals(now.get() + OpenLoopStore.LOW_COMPLETENESS_RETRY_GAP_MS, afterFirst.nextCheckAtMs)
+            assertNull(openLoops.selectNextDueLoop(now.get() + 60_000))
             val newsPrompt = capturedSystemPrompts.last()
             assertTrue(newsPrompt.contains("有后续"))
             assertTrue(newsPrompt.contains("新事实一句 + 出处"))

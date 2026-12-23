@@ -114,6 +114,9 @@ data class RouterTurnInput(
     val nativeOwnerInput: DialogueInput? = null,
 ) {
     val containsPrivateDeviceData: Boolean get() = nativeOwnerInput?.privateAudienceOnly == true
+
+    // Per-turn only. Set by the host when the memo actually fits in the dynamic prompt.
+    internal var offeredEvidenceId: String? = null
 }
 
 internal class RouterTurnAuthContext(
@@ -123,6 +126,7 @@ internal class RouterTurnAuthContext(
     val nativePrivateOwnerTurn: Boolean = ownerAuthorized,
     val isHubIsolated: Boolean = false,
     val turnPrivacyState: app.amber.cloud.runtime.TurnPrivacyState? = null,
+    val nativeInputId: String? = null,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<RouterTurnAuthContext>
 }
@@ -145,6 +149,8 @@ data class RouterDecision(
     val reaction: String? = null,
     val replyTo: DialogueReplyRefInput? = null,
     val voiceMessage: DialogueVoiceMessage? = null,
+    // Freeze the offer with the plan for native replay. Never parsed from model output.
+    internal val offeredEvidenceId: String? = null,
 )
 
 fun interface RouterBrain {
@@ -225,7 +231,7 @@ class CloudRouter(
     val routerTools: CloudToolRegistry = CloudToolRegistry().also { registerRouterTools(it);RouterControlSchemas.apply(it) }
 
     val forbiddenToolNames: Set<String>
-        get() = executionToolNames + kernel.toolRegistry.registeredToolNames() + routerTools.registeredToolNames()
+        get() = executionToolNames + kernel.toolRegistry.registeredToolNames() + routerTools.registeredToolNames() + "chat_reply"
 
     private val running = AtomicBoolean(false)
     private val nativeTurns = ConcurrentHashMap<String, Job>()
@@ -782,7 +788,9 @@ class CloudRouter(
     }
 
     companion object {
-        internal val WAKEUP_TOOL_NAMES = setOf("proactive_wakeup_create", "proactive_wakeup_list", "proactive_wakeup_cancel")
+        internal val WAKEUP_TOOL_NAMES = setOf(
+            "proactive_wakeup_create", "proactive_wakeup_list", "proactive_wakeup_cancel", "schedule_self_wakeup",
+        )
 
         private val sharedRouterTools = setOf(
             "device_context_read",

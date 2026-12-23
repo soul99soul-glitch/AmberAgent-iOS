@@ -11,6 +11,9 @@ import app.amber.cloud.gateway.PushSender
 import app.amber.cloud.gateway.SyncTodoItem
 import app.amber.cloud.gateway.TodoSyncStore
 import app.amber.cloud.gateway.configureCloudGateway
+import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
+import app.amber.cloud.orchestration.DialogueEvent
+import app.amber.cloud.orchestration.DialogueEventKinds
 import app.amber.cloud.proactive.CloudProactiveL2Judge
 import app.amber.cloud.proactive.DeviceContextPrepTriggerSource
 import app.amber.cloud.proactive.HeartbeatTickOutcome
@@ -58,6 +61,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ProactiveAntiSpamAndInsightTest {
@@ -117,8 +121,8 @@ class ProactiveAntiSpamAndInsightTest {
             val note = kernel.orchestrationStore.dialogue.page(after = 0, limit = 100).items.single {
                 it.proactive?.sourceLabel == "洞察留言"
             }
-            assertEquals("今天事情都办妥了，今晚早点休息。", note.voiceMessage?.transcript)
-            assertEquals(true, note.voiceMessage?.pureVoice)
+            assertEquals("今天事情都办妥了，今晚早点休息。", note.text)
+            assertNull(note.voiceMessage)
             assertEquals("digest", note.proactive?.urgency)
             assertEquals(true, note.proactive?.silent)
         } finally {
@@ -168,6 +172,134 @@ class ProactiveAntiSpamAndInsightTest {
         ): UIMessage {
             check(maxOutputTokens == 512 && tools.isEmpty())
             return reply(messages, tools)
+        }
+    }
+
+    @Test
+    fun spontaneousVoiceReachesChatOnceAfterSilenceAndRespectsMuteAcrossRestart() = runBlocking {
+        val dir = Files.createTempDirectory("insight-spontaneous").toFile()
+        val morning = epochMsAt(2026, 12, 12, 9, 0)
+        val hour = 3_600_000L
+        var now = morning
+        val prompts = mutableListOf<List<UIMessage>>()
+        val body = "早啊，刚才突然有点想你，就想留两句话在这儿。你醒了慢慢听，今天也不用急着赶路，先给自己一点时间。"
+        val model = insightModel { messages, _ ->
+            prompts += messages
+            UIMessage.assistant("""{"should_send":true,"category":"spontaneous_checkin","body":"$body","as_voice":true}""")
+        }
+        fun open() = CloudAgentKernel(dir, model, masterSecretOverride = "checkin-test", clockMs = { now })
+        var kernel = open()
+        val pushes = CopyOnWriteArrayList<PushMessagePayload>()
+        try {
+            pairIosWithPush(kernel)
+            kernel.gatewayState.pushSender = PushSender { payload -> pushes.add(payload); Result.success(Unit) }
+            val dialogue = kernel.orchestrationStore.dialogue
+            dialogue.append(DialogueEvent("private", DialogueEventKinds.USER_MESSAGE, "user", "私密邮件内容", "mail",
+                createdAtMs = morning - 13 * hour, privateAudienceOnly = true, audienceOwnerId = "phone"))
+            dialogue.append(DialogueEvent("evening", DialogueEventKinds.USER_MESSAGE, "user", "今天聊得很开心", "chat",
+                createdAtMs = morning - 12 * hour, conversationId = PRIMARY_CONVERSATION_ID.toString()))
+            // No calendar, memory, notification, follow-up or task. Quiet hours still mean no check-in.
+            now = epochMsAt(2026, 12, 12, 4, 0)
+            assertTrue(kernel.runProactiveCycle(now).isEmpty())
+            assertTrue(prompts.isEmpty())
+            now = morning
+            val result = assertIs<ProactiveRunResult.PushedAtL3>(kernel.runProactiveCycle(now).single())
+            assertEquals(true, result.durablyRecorded)
+            assertFalse(result.restraintVerdict.silentNoteOnly)
+            assertFalse(result.restraintVerdict.silentDelivery)
+            assertTrue("spontaneous_checkin" in prompts.single().first().toText())
+            assertTrue("\"as_voice\"" in prompts.single().first().toText())
+            assertTrue("2026-12-12T09:00" in prompts.single().last().toText())
+            assertTrue("今天聊得很开心" in prompts.single().last().toText())
+            assertFalse("私密邮件内容" in prompts.single().last().toText())
+            val event = dialogue.page(0, 50).items.single { it.kind == DialogueEventKinds.PROACTIVE_MESSAGE }
+            assertEquals("spontaneous_checkin", event.sourceKind)
+            assertTrue(event.omitOriginSuffix)
+            val voice = assertNotNull(event.voiceMessage)
+            assertTrue(voice.pureVoice)
+            assertTrue(voice.estimatedDurationSeconds in 10..30)
+            assertEquals(body, voice.transcript)
+            assertTrue(kernel.conversationStorage.loadConversation(PRIMARY_CONVERSATION_ID)!!.currentMessages.single().toText().contains(body))
+            assertEquals(1, pushes.size)
+            assertEquals("点击查看提醒详情", pushes.single().body)
+            assertTrue(kernel.proactiveEngine.restraintGate.listSilentDiscoveries().isEmpty())
+            now += 10 * hour
+            assertTrue(kernel.runProactiveCycle(now).isEmpty())
+            closeKernel(kernel)
+            kernel = open()
+            assertTrue(kernel.runProactiveCycle(now + hour).isEmpty())
+            kernel.applyProactiveFeedback(event.proactive!!.signalId, ProactiveFeedbackAction.MUTE_TOPIC, nowEpochMs = now)
+            now = morning + 24 * hour
+            assertTrue(kernel.runProactiveCycle(now).isEmpty())
+            assertEquals(1, prompts.size)
+        } finally {
+            closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recentReplyBlocksGreetingsAndDecliningDoesNotTriggerRepeatedRequests() = runBlocking {
+        val dir = Files.createTempDirectory("insight-leave-space").toFile()
+        val morning = epochMsAt(2026, 12, 12, 9, 0)
+        val hour = 3_600_000L
+        var calls = 0
+        val kernel = CloudAgentKernel(dir, insightModel { _, _ ->
+            calls++
+            UIMessage.assistant(if (calls == 1) """{"should_send":false}""" else
+                """{"should_send":true,"category":"spontaneous_checkin","body":"忽然想起上次聊天，忍不住笑了。","as_voice":false}""")
+        }, masterSecretOverride = "checkin-no", clockMs = { morning })
+        try {
+            val dialogue = kernel.orchestrationStore.dialogue
+            dialogue.append(DialogueEvent("old", DialogueEventKinds.USER_MESSAGE, "user", "上次的话题", "chat", createdAtMs = morning - 10 * hour))
+            dialogue.append(DialogueEvent("recent", DialogueEventKinds.ASSISTANT_REPLY, "assistant", "先歇会儿吧", "chat", createdAtMs = morning - hour))
+            assertTrue(kernel.runProactiveCycle(morning).isEmpty())
+            assertEquals(0, calls)
+            assertTrue(kernel.runProactiveCycle(morning + 7 * hour).isEmpty())
+            assertTrue(kernel.runProactiveCycle(morning + 12 * hour).isEmpty())
+            assertEquals(1, calls)
+            assertEquals(0, kernel.proactiveEngine.restraintGate.statusSnapshot(morning + 12 * hour).pushesToday)
+            val later = morning + 31 * hour
+            assertIs<ProactiveRunResult.PushedAtL3>(kernel.runProactiveCycle(later).single())
+            val event = dialogue.page(0, 50).items.single { it.proactive != null }
+            assertTrue(event.omitOriginSuffix)
+            assertNull(event.voiceMessage)
+            assertEquals("忽然想起上次聊天，忍不住笑了。", event.text)
+        } finally { closeKernel(kernel); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun unsolicitedDraftExpiresIfChatResumesOrQuietHoursBeginDuringInference() = runBlocking {
+        for (change in listOf("chat", "quiet", "stale", "no_evidence")) {
+            val dir = Files.createTempDirectory("insight-draft").toFile()
+            val start = epochMsAt(2026, 12, 12, if (change == "stale") 14 else 22, 58)
+            var now = start
+            var calls = 0
+            lateinit var kernel: CloudAgentKernel
+            val model = insightModel { _, _ ->
+                calls++
+                when (change) {
+                    "chat" -> kernel.orchestrationStore.dialogue.append(
+                        DialogueEvent("new", DialogueEventKinds.USER_MESSAGE, "user", "在吗", "chat", createdAtMs = start + 1),
+                    )
+                    "quiet" -> now = start + 120_000
+                    "stale" -> now = start + 16 * 60_000
+                }
+                val category = if (change == "no_evidence") "cross_source" else "spontaneous_checkin"
+                UIMessage.assistant("""{"should_send":true,"category":"$category","body":"有点想你，就来留句话。","as_voice":false}""")
+            }
+            kernel = CloudAgentKernel(dir, model, masterSecretOverride = "checkin-race", clockMs = { now })
+            try {
+                val dialogue = kernel.orchestrationStore.dialogue
+                dialogue.append(DialogueEvent("last", DialogueEventKinds.USER_MESSAGE, "user", "回头聊", "chat",
+                    createdAtMs = start - 8 * 3_600_000L))
+                assertTrue(kernel.runProactiveCycle().isEmpty(), change)
+                assertEquals(1, calls)
+                assertTrue(dialogue.page(0, 50).items.none { it.proactive != null }, change)
+                val gate = kernel.proactiveEngine.restraintGate
+                assertEquals(0, gate.statusSnapshot(now).pushesToday, change)
+                assertTrue(gate.listSilentDiscoveries().isEmpty(), change)
+            } finally { closeKernel(kernel); dir.deleteRecursively() }
         }
     }
 
@@ -254,7 +386,7 @@ class ProactiveAntiSpamAndInsightTest {
                 assertTrue(tools.isEmpty())
                 assertTrue(messages.last().toText().contains("项目评审改期"))
                 if (mode == "revoked") revoke()
-                UIMessage.assistant("""{"should_send":true,"category":"cross_source","topic_key":"评审变更","title":"评审提前了","body":"评审提前一小时，记得确认能否参加。","impact":"schedule_change","evidence_id":"$id","action_by_ms":$by}""")
+                UIMessage.assistant("""{"should_send":true,"category":"cross_source","topic_key":"评审变更","title":"评审提前了","body":"评审提前一小时，记得确认能否参加。","voiceMessage":"评审提早啦，记得确认一下。","pureVoice":true,"impact":"schedule_change","evidence_id":"$id","action_by_ms":$by}""")
             }, masterSecretOverride = "notice-test", clockMs = { now })
             try {
                 val state = kernel.gatewayState
@@ -279,6 +411,14 @@ class ProactiveAntiSpamAndInsightTest {
                 assertTrue(pushed.l1Delta.includesNotificationContext)
                 assertEquals(mode == "quiet", pushed.restraintVerdict.silentNoteOnly)
                 assertEquals(mode != "active", events.single().proactive?.silent)
+                val voice = events.single().voiceMessage
+                if (mode == "active") {
+                    assertEquals("评审提早啦，记得确认一下。", voice?.transcript)
+                    assertEquals(true, voice?.pureVoice)
+                } else {
+                    assertNull(voice)
+                    assertEquals("评审提前一小时，记得确认能否参加。", events.single().text)
+                }
                 assertEquals(if (mode == "quiet") "digest" else "normal", events.single().proactive?.urgency)
                 assertEquals(when (mode) { "active" -> 2; "quiet" -> 0; else -> 1 }, pushes.size)
                 for (push in pushes) {

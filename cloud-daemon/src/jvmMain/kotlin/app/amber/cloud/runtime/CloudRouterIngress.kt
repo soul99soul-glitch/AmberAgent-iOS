@@ -287,7 +287,10 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
             pairedDevices = runCatching { kernel.gatewayState.loadDevicesStrict() }.getOrDefault(emptyList()),
             nowEpochMs = kernel.clockMs(),
         )
-        kernel.contextManager.prepareRequestMessages(
+        val memo = input.nativeOwnerInput?.takeIf {
+            ownerOnly && !hubIsolated && input.activeTasks.isEmpty() && history.lastOrNull()?.id?.toString() == it.id
+        }?.let { kernel.storylineMemo(it) }
+        val prepared = kernel.contextManager.prepareRequestMessages(
             systemPrompt = kernel.soulStore.renderRouterSystemPrompt(
                 routerInstructions = ModelRouterBrain.DEFAULT_ROUTER_SYSTEM_PROMPT,
                 activeRules = activeRules,
@@ -302,7 +305,14 @@ internal class CloudRouterIngress(private val kernel: CloudAgentKernel) : Channe
             tools = routerDeclaredTools,
             extraTailTokens = routerBatchExtraTokens,
             rendererVersion = rendererVersion,
+            storylineMemo = memo?.text,
         )
+        input.offeredEvidenceId = memo?.takeIf { offer ->
+            prepared.lastOrNull()?.parts?.any { part ->
+                part is UIMessagePart.Text && part.metadata == cloudDynamicEnvelopeMetadata && offer.text in part.text
+            } == true
+        }?.evidenceId
+        prepared
     }
 
     suspend fun recordReply(
