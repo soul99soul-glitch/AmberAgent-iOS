@@ -1,4 +1,6 @@
 import AVFoundation
+import CryptoKit
+import SwiftUI
 @preconcurrency import Shared
 import Foundation
 import os
@@ -2053,5 +2055,224 @@ extension DesktopChatSyncTests {
         XCTAssertEqual(calls.withLock { $0 }, 2)
         session.invalidate()
         reopened.invalidate()
+    }
+}
+
+@MainActor
+final class DesktopCloudStorylineTests: XCTestCase {
+    private let connection = DesktopCloudConnection(gatewayId: UUID().uuidString, name: "Test",
+        addrs: [], port: 1, fingerprint: "test", deviceId: "mac")
+    private let client = DesktopCloudClient(addrs: ["127.0.0.1"], port: 47821, fingerprint: "test",
+        token: "test", protocolClasses: [ApprovalStubURLProtocol.self])
+
+    func testCloudSystemVoiceWithoutAttachmentHasPlayableAudioAndNoDuplicateText() async throws {
+        let session = DesktopCloudDialogueSession(client: client, connection: connection)
+        let suite = "amber.story.voice.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { session.invalidate(); defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials(),
+                                       voiceSecrets: DesktopMemoryVoiceSecretStore())
+        session.voiceSettings = settings
+        XCTAssertEqual(settings.activeTtsProfile().provider, .system)
+        let event = DesktopCloudDialogueEvent(id: "morning", kind: "proactive_message", text: "早上好", seq: 1,
+            voiceMessage: .init(version: "voice-msg-v1", transcript: "早上好", estimatedDurationSeconds: 3,
+                                maxDurationSeconds: 60, audioAttachmentId: nil, pureVoice: true),
+            sourceKind: "spontaneous_checkin")
+        XCTAssertEqual(session.displayBody(event), "")
+        await session.prepareVoice(event)
+        let clip = try XCTUnwrap(session.voiceClips[event.id])
+        defer { try? FileManager.default.removeItem(at: clip.url) }
+        XCTAssertEqual(session.displayBody(event), "")
+        XCTAssertEqual(clip.transcript, "早上好")
+        XCTAssertGreaterThan(try AVAudioFile(forReading: clip.url).length, 0)
+        XCTAssertTrue((1...60).contains(clip.seconds))
+    }
+
+    func testSSEGapPullsMissingHeartbeatBeforeAdvancingCursorAndDeduplicates() async throws {
+        let session = DesktopCloudDialogueSession(client: client, connection: connection)
+        defer { session.invalidate(); ApprovalStubURLProtocol.setHandler(nil) }
+        session.select(DesktopCloudDialogueProjection.primaryConversationID)
+        let requests = OSAllocatedUnfairLock(initialState: [String]())
+        ApprovalStubURLProtocol.setHandler { request in
+            let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "after" }?.value ?? ""
+            requests.withLock { $0.append(after) }
+            switch after {
+            case "1": return (200, Data(#"{"items":[{"kind":"proactive_message","id":"heartbeat","seq":2,"text":"新进展","proactive":{"signalId":"s"}}],"nextCursor":2}"#.utf8))
+            case "2": return (200, Data(#"{"items":[{"kind":"assistant_reply","id":"reply","seq":3,"text":"回答"}],"nextCursor":3}"#.utf8))
+            default: return (400, Data())
+            }
+        }
+        var proactiveArrivals = 0
+        session.onProactiveMessage = { proactiveArrivals += 1 }
+        session.applySSEDialogueEvent(.init(id: "first", kind: "user_message", text: "问题", seq: 1))
+        let reply = DesktopCloudDialogueEvent(id: "reply", kind: "assistant_reply", text: "回答", seq: 3)
+        session.applySSEDialogueEvent(reply)
+        session.applySSEDialogueEvent(reply)
+        XCTAssertEqual(session.projection.cursor, 1)
+        let deadline = Date().addingTimeInterval(3)
+        while session.needsCatchUp && Date() < deadline { await Task.yield() }
+        XCTAssertFalse(session.needsCatchUp)
+        session.applySSEDialogueEvent(reply)
+        XCTAssertEqual(session.projection.cursor, 3)
+        XCTAssertEqual(proactiveArrivals, 1)
+        XCTAssertEqual(session.projection.messages.map(\.id), ["first", "heartbeat", "reply"])
+        XCTAssertEqual(requests.withLock { $0 }, ["1", "2"])
+    }
+
+    func testPrimaryGapRefreshPreservesOtherScopeAndDoesNotReplayPastApprovals() async throws {
+        let session = DesktopCloudDialogueSession(client: client, connection: connection)
+        defer { session.invalidate(); ApprovalStubURLProtocol.setHandler(nil) }
+        session.select("other")
+        session.draft = "本机草稿"
+        ApprovalStubURLProtocol.setHandler { _ in
+            (200, Data(#"""
+            {"items":[
+              {"kind":"approval","id":"old","seq":1,"text":"","approvalId":"past"},
+              {"kind":"proactive_message","id":"heartbeat","seq":2,"text":"新进展","proactive":{"signalId":"s"}},
+              {"kind":"approval","id":"new","seq":3,"text":"","approvalId":"present"}
+            ],"nextCursor":3}
+            """#.utf8))
+        }
+        var approvals: [String] = []
+        session.onApprovalEvent = { id, _ in approvals.append(id) }
+        session.applySSEDialogueEvent(.init(id: "new", kind: "approval", text: "", seq: 3, approvalId: "present"))
+        let deadline = Date().addingTimeInterval(3)
+        while session.proactiveCards.isEmpty && Date() < deadline { await Task.yield() }
+        XCTAssertEqual(session.proactiveCards.map(\.signalId), ["s"])
+        XCTAssertEqual(approvals, ["present"])
+        XCTAssertEqual(session.conversationID, "other")
+        XCTAssertEqual(session.projection.cursor, 0)
+        XCTAssertEqual(session.draft, "本机草稿")
+    }
+
+    func testLegacyDigestNeverLeaksViaChatOrQuoteAndSilentDeliveryRemains() throws {
+        let owner = DesktopCloudDialogueProjection.primaryConversationID
+        let page = try JSONDecoder().decode(DesktopCloudDialoguePage.self, from: Data("""
+        {"items":[
+          {"kind":"proactive_message","id":"dirty","seq":1,"text":"旧便签","proactive":{"signalId":"a","category":"OPEN_LOOP","urgency":"digest","silent":true}},
+          {"kind":"proactive_message","id":"quiet","seq":2,"text":"静默投递","sourceKind":"open_loop_storyline","proactive":{"signalId":"b","category":"OPEN_LOOP","urgency":"normal","silent":true}},
+          {"kind":"assistant_reply","id":"reply","seq":3,"text":"结果","replyTo":{"conversationId":"\(owner)","originLedgerId":"cloud-main","eventId":"dirty","preview":"旧便签"}}
+        ],"nextCursor":3}
+        """.utf8))
+        var projection = DesktopCloudDialogueProjection()
+        projection.apply(page, conversationID: owner)
+        XCTAssertEqual(projection.messages.map(\.id), ["quiet", "reply"])
+        XCTAssertNil(projection.messages.last?.replyTo)
+        XCTAssertEqual(projection.proactiveCards.map(\.signalId), ["b"])
+        // A v1 on-disk cache can already contain both the bad event and a quoted preview.
+        let session = DesktopCloudDialogueSession(client: client, connection: connection)
+        defer { session.invalidate() }
+        var cached = DesktopCloudDialogueProjection()
+        cached.cursor = page.nextCursor
+        cached.messages = page.items.map { item in
+            var event = item
+            event.conversationId = owner
+            return event
+        }
+        let digest = SHA256.hash(data: Data(owner.utf8)).map { String(format: "%02x", $0) }.joined()
+        try FileManager.default.createDirectory(at: session.cacheDirectory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(cached).write(to: session.cacheDirectory.appendingPathComponent(digest + ".json"))
+        session.select(owner)
+        XCTAssertEqual(session.projection.messages.map(\.id), ["quiet", "reply"])
+        XCTAssertNil(session.projection.messages.last?.replyTo)
+        XCTAssertEqual(page.items[1].displayName("赵匡胤"), "赵匡胤")
+        XCTAssertEqual(page.items[2].displayName("赵匡胤"), "赵匡胤·云端")
+        var voice = try JSONDecoder().decode(DesktopCloudDialogueEvent.self, from: Data(#"""
+        {"id":"v","kind":"proactive_message","text":"配文","seq":4,"sourceKind":"spontaneous_checkin",
+         "voiceMessage":{"version":"voice-msg-v1","maxDurationSeconds":60,"pureVoice":false,"transcript":"早安"}}
+        """#.utf8))
+        XCTAssertEqual(voice.displayName("赵匡胤"), "赵匡胤")
+        XCTAssertEqual(voice.body(hasClip: true), "配文")
+        voice.sourceKind = nil
+        voice.omitOriginSuffix = true
+        XCTAssertEqual(voice.displayName("赵匡胤"), "赵匡胤")
+        let ordinary = DesktopCloudDialogueEvent(id: "t", kind: "task_result", text: "结果", seq: 5,
+            omitOriginSuffix: true, sourceKind: "open_loop_storyline")
+        XCTAssertEqual(ordinary.displayName("赵匡胤"), "赵匡胤·云端")
+    }
+
+    func testStorylineTransportWallLocalQuoteAndTransientFacts() async throws {
+        let suite = "amber.story.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite); ApprovalStubURLProtocol.setHandler(nil) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let tokens = MemoryCloudTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test")
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let store = DesktopCloudSelfStore(settings: settings, searchSettings: DesktopSearchSettings(defaults: defaults),
+                                          defaults: defaults, tokens: tokens)
+        store.client = client
+        let user = DesktopMessage(role: .user, text: "用户原话留本机")
+        let owner = DesktopConversation(messages: [user])
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
+                                          provider: DesktopKMPProvider())
+        workspace.cloudSelf = store
+        let request = try DesktopCloudStorylineRequest(subject: "公开主题", facet: "进度", knownFact: "尚未发布",
+            deviceID: connection.deviceId, conversationID: owner.id, anchor: user)
+        let encoded = try JSONEncoder().encode(request)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains(user.text))
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(Set(fields.keys), ["subjectKey","facet","questionSummary","searchQuery","knownFacts","mode",
+                                          "localDeviceId","localConversationId","localAnchorMessageId"])
+        XCTAssertThrowsError(try DesktopCloudStorylineRequest(subject: user.text, facet: "进度", knownFact: "",
+            deviceID: connection.deviceId, conversationID: owner.id, anchor: user))
+        XCTAssertThrowsError(try DesktopCloudStorylineRequest(subject: "公开主题", facet: "进度", knownFact: "sk-abcdefghijklmnop",
+            deviceID: connection.deviceId, conversationID: owner.id, anchor: user))
+        let line = #"{"id":"line","subjectKey":"公开主题","facet":"进度","state":"在路上","canManage":true}"#
+        let note = #"{"signalId":"note","topicKey":"t","title":"消息","summary":"便签","recordedAtEpochMs":1}"#
+        let paths = OSAllocatedUnfairLock(initialState: [String]())
+        ApprovalStubURLProtocol.setHandler { request in
+            let path = "\(request.httpMethod!) \(request.url!.path)"
+            paths.withLock { $0.append(path) }
+            let body: String
+            switch path {
+            case "GET /v2/proactive/summary":
+                body = #"{"activeStorylinesCount":1,"storylines":[\#(line)],"silentNotes":[\#(note),{"signalId":"private","topicKey":"t","title":"私密","summary":"隐私","recordedAtEpochMs":2,"isPrivate":true}]}"#
+            case "POST /v2/proactive/storylines": body = #"{"storyline":\#(line)}"#
+            case "GET /v2/proactive/storylines":
+                body = #"{"storylines":[\#(line)],"silentNotes":[\#(note)],"deliveredFacts":[{"storylineId":"line","subjectKey":"公开主题","facet":"进度","eventId":"e","summary":"新进展已送达","sourceLabel":"发布方","fetchedAtMs":1}]}"#
+            case "POST /v2/proactive/storylines/line/mute": body = #"{"id":"line","muted":true}"#
+            case "DELETE /v2/proactive/storylines/line": body = #"{"id":"line","deleted":true}"#
+            default: return (404, Data())
+            }
+            return (200, Data(body.utf8))
+        }
+        try await store.createStoryline(request, source: connection)
+        XCTAssertEqual(store.proactiveSummary?.activeStorylinesCount, 1)
+        XCTAssertEqual(store.proactiveSummary?.silentNotes.count, 2)
+        XCTAssertEqual(store.proactiveCards.map(\.signalId), ["note"])
+        XCTAssertEqual(workspace.notesWallUnreadCount, 1)
+        let saved = try XCTUnwrap(store.storylines.first)
+        XCTAssertEqual(saved.currentState, "在路上")
+        let shelf = DesktopStorylineShelf(store: store).frame(width: 420).padding()
+        let image = try XCTUnwrap(ImageRenderer(content: shelf).nsImage)
+        XCTAssertGreaterThan(image.size.height, 0)
+        let snapshot = XCTAttachment(image: image)
+        snapshot.name = "StorylineShelf"
+        snapshot.lifetime = .keepAlways
+        add(snapshot)
+        var event = DesktopCloudDialogueEvent(id: "event", kind: "proactive_message", text: "新进展", seq: 1,
+            localDeviceId: connection.deviceId, localConversationId: request.localConversationId,
+            localAnchorMessageId: request.localAnchorMessageId)
+        let quote = await workspace.localStorylineQuote(for: event)
+        XCTAssertEqual(quote?.preview, user.text)
+        event.localDeviceId = "other"
+        let foreign = await workspace.localStorylineQuote(for: event)
+        XCTAssertNil(foreign)
+        var config = try XCTUnwrap(settings.selectedProvider)
+        config.modelID = "test-model"
+        let messages = try workspace.requestMessages(owner.messages, conversationID: owner.id,
+                                                     configuration: config, rendererVersion: .v2)
+        XCTAssertTrue(messages.contains { $0.role == .user && $0.text.contains("新进展已送达") })
+        XCTAssertFalse(messages.contains { $0.role == .system && $0.text.contains("新进展已送达") })
+        XCTAssertEqual(owner.messages.first?.text, user.text)
+        try await store.stopStoryline(saved, delete: false)
+        XCTAssertTrue(store.storylines.isEmpty)
+        XCTAssertTrue(store.storylinePage?.deliveredFacts.isEmpty == true)
+        await store.refreshProactiveSummary()
+        try await store.stopStoryline(saved, delete: true)
+        XCTAssertTrue(paths.withLock { $0.contains("POST /v2/proactive/storylines/line/mute") })
+        XCTAssertEqual(paths.withLock { $0.last }, "DELETE /v2/proactive/storylines/line")
     }
 }

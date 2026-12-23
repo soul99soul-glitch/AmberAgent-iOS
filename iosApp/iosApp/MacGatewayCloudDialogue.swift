@@ -955,6 +955,8 @@ final class ScopedCloudDialogueHistory {
     private var events: [MacGatewayCloudDialogueEvent] = []
     private var liveArrivalDates: [MacGatewayMessageOriginRef: Date] = [:]
     @ObservationIgnored private var caughtUp = false
+    @ObservationIgnored private var lastStreamedSeq: Int64 = 0
+    private(set) var gapRevision = 0
 
     @ObservationIgnored private(set) var cursor: Int64 = 0
 
@@ -1012,6 +1014,7 @@ final class ScopedCloudDialogueHistory {
         self.scope = scope
         cursor = 0
         caughtUp = false
+        lastStreamedSeq = 0
         liveArrivalDates = [:]
         reactions = MacGatewayReactionFoldingLedger()
         features = MacGatewayDialogueFeatureSupport()
@@ -1033,7 +1036,7 @@ final class ScopedCloudDialogueHistory {
         var updated = events
         var updatedReactions = reactions
         var seen = Set(events.map(\.timelineOrigin))
-        for event in page.items where event.conversationId == expected.conversationId {
+        for event in store.removeLegacyNotes(from: page.items) where event.conversationId == expected.conversationId {
             guard !event.privateAudienceOnly || event.audienceOwnerId == expected.deviceId else { continue }
             if event.kind == .messageReaction, let target = event.resolvedReactionTarget(),
                target.conversationId == expected.conversationId, let actor = event.actor {
@@ -1050,6 +1053,9 @@ final class ScopedCloudDialogueHistory {
                     // Only events observed after catch-up get a live arrival time.
                     if caughtUp, event.timelineDate == nil {
                         liveArrivalDates[event.timelineOrigin] = observedAt
+                    }
+                    if caughtUp, event.kind == .proactiveMessage, store.cloudCompletionFeedback.isForegroundVisible {
+                        store.cloudDialogueEntranceEventIds.insert(event.id)
                     }
                     updated.append(MacGatewayStore.cloudDialogueDisplayEvent(event))
                     store.finishScopedDialogueTurn(event, conversationId: expected.conversationId)
@@ -1076,6 +1082,10 @@ final class ScopedCloudDialogueHistory {
             return
         }
         guard !event.privateAudienceOnly || event.audienceOwnerId == expected.deviceId else { return }
+        let seen = max(cursor, lastStreamedSeq)
+        if caughtUp, event.seq > seen, event.seq - seen > 1 { gapRevision &+= 1 }
+        lastStreamedSeq = max(lastStreamedSeq, event.seq)
+        guard let event = store.removeLegacyNotes(from: [event]).first else { return }
         if event.kind == .messageReaction, let target = event.resolvedReactionTarget(),
            target.conversationId.caseInsensitiveCompare(expected.conversationId) == .orderedSame,
            let actor = event.actor {
@@ -1099,6 +1109,9 @@ final class ScopedCloudDialogueHistory {
             guard !events.contains(where: { $0.timelineOrigin == origin }) else { return }
             if event.timelineDate == nil {
                 liveArrivalDates[origin] = Date()
+            }
+            if event.kind == .proactiveMessage, store.cloudCompletionFeedback.isForegroundVisible {
+                store.cloudDialogueEntranceEventIds.insert(event.id)
             }
             var updated = events
             updated.append(MacGatewayStore.cloudDialogueDisplayEvent(event))
@@ -1133,6 +1146,7 @@ struct ScopedCloudDialoguePolling: ViewModifier {
         let isEligible: Bool
         let isSSEConnected: Bool
         let sseReconnectRevision: Int
+        let gapRevision: Int
     }
 
     static func shouldRunPeriodicFallbackPolling(
@@ -1150,7 +1164,8 @@ struct ScopedCloudDialoguePolling: ViewModifier {
             scope: active,
             isEligible: isEligible,
             isSSEConnected: isSSEConnected,
-            sseReconnectRevision: store.crossDeviceEventStreamReconnectRevision
+            sseReconnectRevision: store.crossDeviceEventStreamReconnectRevision,
+            gapRevision: history.gapRevision
         )
         content
             .onAppear { updateScopedSubscription(active) }

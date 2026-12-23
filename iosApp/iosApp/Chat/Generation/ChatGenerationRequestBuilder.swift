@@ -78,7 +78,9 @@ extension ChatViewModel {
         let baseParams = makeTextGenerationParams(
             includePhoneControlTools: allowPhoneControl,
             state: targetRun.state,
-            excludedToolNames: excludedTools
+            excludedToolNames: excludedTools,
+            reasoningAnchor: anchorUserMessageId,
+            adaptReasoning: transientInternalUserPrompt == nil && voiceCallId == nil && roundtripReplyContext == nil
         )
         let params = suppressTools ? baseParams.replacingTools([]) : baseParams
 
@@ -151,7 +153,9 @@ extension ChatViewModel {
         mcpEnabledOverride: Bool? = nil,
         state: ChatConversationRunState? = nil,
         memoryRecallOverride: ChatMemoryContextBuilder.RecallResult? = nil,
-        recordRuleHits: Bool = false
+        recordRuleHits: Bool = false,
+        gateway: MacGatewayStore = .shared,
+        rendererVersion: PromptRendererVersion = IOSPromptRendererSettings.currentVersion()
     ) -> [UIMessage] {
         let state = state ?? currentRun.state
         let uploadableMessages = messages.filter { !Self.isLocalGenerationError($0) }.map(VoiceClip.history)
@@ -162,7 +166,6 @@ extension ChatViewModel {
         // until" tool_search exposes them. The bridge is assembled by
         // makeTextGenerationParams() before this runs — messages are only
         // injected inside a started run, after the bridge exists.
-        let rendererVersion = IOSPromptRendererSettings.currentVersion()
         var uploadableWithGuidance = uploadableMessages
         var isHandoffOpenTurn = false
         let conversationIdHex = state.conversationId?.toHexDashString()
@@ -243,6 +246,26 @@ extension ChatViewModel {
             || visibleBridgeNames.contains("search_web")
         let isWakeTurn = ChatRuntimeContextBuilder.isScheduledWakeConversation(uploadableMessages)
 
+        var destinations: String?
+        if isMainSession, !isHandoffOpenTurn, !isWakeTurn, currentModelAbilities.contains(.tool) {
+            let canRoute = [IOSRelayToolCatalog.deviceListToolName, IOSRelayToolCatalog.deviceCallToolName,
+                            IOSRelayToolCatalog.sendToDeviceToolName, IOSRelayToolCatalog.delegateToToolName]
+                .allSatisfy(visibleBridgeNames.contains)
+            var guidance = [String]()
+            if canRoute, gateway.connection != nil {
+                guidance.append("本机" + ChatTurnGuidance.phone + ChatTurnGuidance.routing)
+                destinations = gateway.chatDestinations
+                if rendererVersion == .v1, let destinations { guidance.append(destinations) }
+            }
+            if fullBridgeNames.contains("miniapp_list") || fullBridgeNames.contains("plugins_list") {
+                guidance.append(ChatTurnGuidance.maintenance)
+            }
+            if !guidance.isEmpty {
+                uploadableWithGuidance.insert(PromptTranscript.shared.sectionMessage(
+                    name: "turnGuidance", text: guidance.joined(separator: "\n")), at: 0)
+            }
+        }
+
         var capabilityDomains: [String] = []
         if !fullBridgeNames.isEmpty {
             if fullBridgeNames.contains(where: { IOSShortcutAuthoringToolCatalog.toolNames.contains($0) }) {
@@ -255,7 +278,7 @@ extension ChatViewModel {
                 capabilityDomains.append("媒体")
             }
             if fullBridgeNames.contains(IOSRelayToolCatalog.deviceListToolName)
-                && (MacGatewayStore.shared.connection != nil || !MacGatewayStore.shared.effectivePairedDevicesCapabilities.isEmpty) {
+                && (gateway.connection != nil || !gateway.effectivePairedDevicesCapabilities.isEmpty) {
                 capabilityDomains.append("跨端")
             }
             if sharedSettings.isCapabilityGateEnabled(.workspace)
@@ -289,7 +312,8 @@ extension ChatViewModel {
             includeChatMediaModule: hasChatMediaActive,
             includeShortcutAuthoringModule: hasShortcutActive,
             includeWorkspacePolicyModule: hasWorkspaceActive,
-            isScheduledWakeTurn: isWakeTurn
+            isScheduledWakeTurn: isWakeTurn,
+            dynamicActiveDeviceContext: destinations
         ).injectingRuntimeContext(
             into: uploadableWithGuidance,
             coalesceSystemMessages: false,
@@ -566,7 +590,9 @@ extension ChatViewModel {
         includePhoneControlTools: Bool = false,
         state: ChatConversationRunState? = nil,
         excludedToolNames: Set<String> = [],
-        specialistBotStore: SpecialistBotStore = .shared
+        specialistBotStore: SpecialistBotStore = .shared,
+        reasoningAnchor: String? = nil,
+        adaptReasoning: Bool = true
     ) -> TextGenerationParams {
         let state = state ?? currentRun.state
         let conversationIdHex = state.conversationId?.toHexDashString()
@@ -925,10 +951,10 @@ extension ChatViewModel {
             exposureBridge.exposeToolNames(names: PromptTranscript.shared.currentToolNames(messages: messages))
         }
         state.toolExposureBridge = exposureBridge
-        // Real params: temperature/topP from Assistant, maxTokens from
-        // resolveSessionDefaults (Assistant → group default), reasoningLevel
-        // resolved, custom headers/bodies merged for the iOS generation runtime.
-        let resolvedReasoningLevel = modelAbilities.contains(.reasoning) ? resolved.reasoningLevel : ReasoningLevel.off
+        let resolvedReasoningLevel = snapshot.chatReasoningLevel(
+            model: model, fallback: resolved.reasoningLevel, messages: messages, anchor: reasoningAnchor,
+            adapt: adaptReasoning && !isSpecialistBot && !state.isOrchestratedChild
+        )
         return TextGenerationParams(
             model: model,
             temperature: assistant.temperature.map { KotlinFloat(value: Float(truncating: $0)) },

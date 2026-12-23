@@ -363,6 +363,7 @@ final class MacGatewayStore {
     var isCloudMainDialogueSelected = false
     var cloudDialogueConversationId: String? = nil
     var cloudDialogueCursor: Int64 = 0
+    @ObservationIgnored var legacySilentOrigins = Set<MacGatewayMessageOriginRef>()
     var cloudDialogueEvents: [MacGatewayCloudDialogueEvent] = []
     var cloudWallFollowupEvents: [MacGatewayCloudDialogueEvent] = []
     var cloudDialogueTrimmedInputEventIds: Set<String> = []

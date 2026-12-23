@@ -182,7 +182,7 @@ struct DesktopWorkspaceView: View {
         )) {
             if let store = workspace.cloudSelf, let session = store.dialogueSession {
                 DesktopCloudDialogueView(
-                    store: store, session: session, agentDisplayName: workspace.agentSoul.displayName,
+                    workspace: workspace, store: store, session: session, agentDisplayName: workspace.agentSoul.displayName,
                     specialistBots: workspace.specialistBots.bots, onSelectBot: workspace.selectSpecialistBot
                 )
                 .id(ObjectIdentifier(session))

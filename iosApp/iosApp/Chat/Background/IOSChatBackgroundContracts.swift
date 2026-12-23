@@ -163,6 +163,8 @@ struct IOSChatBackgroundHandoff {
     /// Immutable conversation baseline for this run's merge and terminal report.
     /// Nil restores legacy payloads using their display checkpoint; an empty array is explicit.
     var runDisplayBaseline: [UIMessage]? = nil
+    /// A live foreground lease failed or expired. Never replay this trigger on restore.
+    var checkCloudOnStart = false
 }
 
 enum IOSChatBackgroundHandoffMode: String {

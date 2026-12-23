@@ -417,6 +417,7 @@ struct CloudProactiveCardView: View {
 
     @State private var pixelHelpers: IOSProactivePixelHelperStore?
     @State private var inFlightAction: CloudProactiveCardAction?
+    @State private var localQuote: MacGatewayCloudDialogueReplyTo?
     @State private var completedAction: CloudProactiveCardAction?
     @State private var feedbackMessage: String?
     @State private var isErrorFeedback = false
@@ -480,11 +481,15 @@ struct CloudProactiveCardView: View {
     var body: some View {
         let model = presentation
         VStack(alignment: .leading, spacing: 11) {
-            headerSection(model)
+            if event.assistantSourceSuffix == nil || event.voiceMessage != nil {
+                ChatAgentName(sourceSuffix: event.assistantSourceSuffix)
+            } else {
+                headerSection(model)
+            }
 
-            if let replyTo = event.replyTo {
+            if let replyTo = localQuote ?? event.replyTo {
                 CloudReplyToReferenceCard(replyTo: replyTo) {
-                    onTapQuote?(replyTo) ?? false
+                    localQuote == nil && (onTapQuote?(replyTo) ?? false)
                 }
             }
 
@@ -551,6 +556,18 @@ struct CloudProactiveCardView: View {
                     }
                 }
             }
+        }
+        .task(id: event.timelineOrigin) {
+            localQuote = nil
+            guard let anchor = event.localAnchorMessageId else { return }
+            let slot = MacGatewayStore.shared.slot(for: .cloud)
+            guard let client = slot.client, let device = slot.connection?.deviceId,
+                  let conversations = slot.chatSync.conversations else { return }
+            let quote = await event.localQuote(deviceID: device) {
+                try await conversations.storylineAnchor(in: $0, messageID: anchor)
+            }
+            guard !Task.isCancelled, slot.client === client else { return }
+            localQuote = quote
         }
         .animation(.easeInOut(duration: 0.22), value: isHighlighted)
         .accessibilityElement(children: .contain)

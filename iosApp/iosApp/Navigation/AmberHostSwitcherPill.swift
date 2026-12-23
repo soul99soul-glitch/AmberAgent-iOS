@@ -1308,7 +1308,7 @@ struct CloudDialogueMessageRow: View {
         } else {
             ChatAssistantStack {
                 if event.role == "assistant", !isAssistantContinuation {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) { ChatAgentName() }
+                    HStack(alignment: .firstTextBaseline, spacing: 6) { ChatAgentName(sourceSuffix: event.assistantSourceSuffix) }
                 }
                 if let replyTo = event.replyTo {
                     CloudReplyToReferenceCard(replyTo: replyTo) {

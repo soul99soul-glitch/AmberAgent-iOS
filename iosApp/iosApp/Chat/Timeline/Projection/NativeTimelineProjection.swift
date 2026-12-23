@@ -441,6 +441,7 @@ struct NativeTimelineMessageFacts {
     let effectiveRole: MessageRole
     // An empty label belongs to the local assistant. nil in the grouping pass means no prior heading.
     let assistantSource: String
+    let remoteResultKey: String?
     let isGlobalStatusOnly: Bool
     let contentObservesGenerationState: Bool
     let contentHasVisibleBodyText: Bool
@@ -495,6 +496,7 @@ struct NativeTimelineMessageFacts {
         let hasTextMetadata = identity.hasNonNilTopLevelTextMetadata
         if hasTextMetadata {
             self.assistantSource = rawRole == .assistant ? (ChatCrossDeviceAttributionMetadata.sourceLabel(for: message) ?? "") : ""
+            self.remoteResultKey = self.assistantSource.isEmpty ? nil : ChatCrossDeviceAttributionMetadata.dedupeKey(for: message)
             let mailboxKind: String? = rawRole == MessageRole.user
                 ? IosMailboxMessageBridge.shared.kind(message: message)
                 : nil
@@ -531,6 +533,7 @@ struct NativeTimelineMessageFacts {
             self.effectiveRole = effectiveRole
         } else {
             self.assistantSource = ""
+            self.remoteResultKey = nil
             self.isVisibleInTimeline = !protocolOnly
             self.isSubAgentResult = false
             self.mailboxSender = nil
@@ -731,12 +734,14 @@ struct NativeTimelineEntry: Identifiable, Equatable {
     var isTaskLive: Bool = false
     var contentObservesGenerationState: Bool? = nil
     var contentHasVisibleBodyText: Bool? = nil
+    var hasSettledVoiceReply = false
     var displayTexts: [Int: String] = [:]
     var mailboxSender: String? = nil
     var mailboxPixelNickname: String? = nil
     var mailboxReportReference: IOSSubAgentOutputProjection.ReportReference? = nil
     var voiceCallCard: VoiceCallSummaryCardModel?
     var crossDeviceCard: CrossDeviceCard? = nil
+    var remoteResultKey: String? = nil
     var executionCard: ChatExecutionCardPayload? = nil
     var executionCardConclusionText: String? = nil
     var botRelayCard: ChatBotRelayCardModel? = nil
@@ -1208,9 +1213,11 @@ enum NativeTimelineProjector {
             isTaskLive: liveTaskTailIDs.contains(messageID),
             contentObservesGenerationState: tailFacts.contentObservesGenerationState,
             contentHasVisibleBodyText: tailFacts.contentHasVisibleBodyText,
+            hasSettledVoiceReply: tailFacts.identity.hasVoiceClip && !tailFacts.hasPendingTurnTool,
             displayTexts: tailFacts.displayTexts,
             voiceCallCard: tailFacts.voiceCallCard,
             crossDeviceCard: tailFacts.crossDeviceCard,
+            remoteResultKey: tailFacts.remoteResultKey,
             executionCard: tailFacts.executionCard,
             executionCardConclusionText: tailFacts.executionCardConclusionText,
             botRelayCard: tailFacts.botRelayCard,
@@ -2135,12 +2142,14 @@ enum NativeTimelineProjector {
             isTaskLive: isTaskLive,
             contentObservesGenerationState: facts.contentObservesGenerationState,
             contentHasVisibleBodyText: facts.contentHasVisibleBodyText,
+            hasSettledVoiceReply: facts.identity.hasVoiceClip && !facts.hasPendingTurnTool,
             displayTexts: facts.displayTexts,
             mailboxSender: facts.mailboxSender,
             mailboxPixelNickname: facts.mailboxPixelNickname,
             mailboxReportReference: facts.mailboxReportReference,
             voiceCallCard: facts.voiceCallCard,
             crossDeviceCard: facts.crossDeviceCard,
+            remoteResultKey: facts.remoteResultKey,
             executionCard: facts.executionCard,
             executionCardConclusionText: facts.executionCardConclusionText,
             botRelayCard: facts.botRelayCard,

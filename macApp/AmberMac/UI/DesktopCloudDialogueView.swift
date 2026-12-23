@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct DesktopCloudDialogueView: View {
+    let workspace: DesktopWorkspace
     let store: DesktopCloudSelfStore
     @Bindable var session: DesktopCloudDialogueSession
     var agentDisplayName: String = DesktopAgentSoulStore.defaultDisplayName
@@ -67,15 +68,15 @@ struct DesktopCloudDialogueView: View {
                         LazyVStack(alignment: .leading, spacing: 12) {
                             ForEach(session.projection.messages, id: \.origin) { event in
                                 let clip = event.voice == nil ? nil : session.voiceClips[event.id]
-                                let body = event.body(hasClip: clip != nil)
+                                let body = session.displayBody(event)
                                 let assistantBubbles = event.isUser ? [] : splitExplicitAssistantBubbles(text: body)
                                 VStack(alignment: .leading, spacing: 6) {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
-                                            Text(event.isUser ? "你" : agentDisplayName)
+                                            Text(event.displayName(agentDisplayName))
                                                 .font(.caption.bold())
                                                 .foregroundStyle(.secondary)
-                                            if event.kind == "proactive_message" {
+                                            if event.kind == "proactive_message" && !event.usesPersonaName {
                                                 Text("主动跟进")
                                                     .font(.system(size: 10, weight: .semibold))
                                                     .foregroundStyle(DesktopTheme.accentInk)
@@ -90,7 +91,9 @@ struct DesktopCloudDialogueView: View {
                                                     .foregroundStyle(.tertiary)
                                             }
                                         }
-                                        if let ref = event.replyTo, session.projection.features.replyRef {
+                                        if event.localAnchorMessageId != nil && event.localDeviceId == store.connection?.deviceId {
+                                            DesktopLocalStorylineQuote(workspace: workspace, event: event)
+                                        } else if let ref = event.replyTo, session.projection.features.replyRef {
                                             Button {
                                                 guard !ref.unavailable, !ref.preview.isEmpty else { return }
                                                 if session.projection.messages.contains(where: { $0.origin == ref.originRef }) {
@@ -111,8 +114,13 @@ struct DesktopCloudDialogueView: View {
                                             DesktopVoiceBubble(clip: clip) {
                                                 Text(clip.transcript).textSelection(.enabled)
                                             }
+                                            .transition(reduceMotion ? .identity : .opacity)
+                                        } else if event.voice != nil && !session.failedVoice.contains(event.id) {
+                                            ProgressView().controlSize(.small).frame(height: 42)
+                                                .accessibilityLabel("正在准备语音")
                                         }
                                     }
+                                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: clip)
                                     .task(id: event.id) { await session.prepareVoice(event) }
                                     .padding(10)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -199,7 +207,7 @@ struct DesktopCloudDialogueView: View {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(3)) } catch { break }
                 // §2.2: Stop 3s dialogue polling while SSE is connected (`dialogue.event` pushes live).
-                if store.sseState != .connected {
+                if store.sseState != .connected || session.needsCatchUp {
                     await session.refresh()
                 }
             }

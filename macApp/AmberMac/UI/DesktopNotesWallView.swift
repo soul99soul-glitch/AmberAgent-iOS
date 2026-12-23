@@ -24,11 +24,14 @@ struct DesktopNotesWallView: View {
             header
             Rectangle().fill(DesktopTheme.hairline).frame(height: 1)
 
-            if current.isEmpty {
+            if current.isEmpty && workspace.cloudSelf?.storylines.isEmpty != false {
                 emptyState
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
+                        if let cloud = workspace.cloudSelf, !cloud.storylines.isEmpty {
+                            DesktopStorylineShelf(store: cloud)
+                        }
                         if let focus = current.focusNote {
                             FocusPostcardView(
                                 entry: focus,
@@ -73,6 +76,7 @@ struct DesktopNotesWallView: View {
         }
         .background(DesktopTheme.paper)
         .task(id: workspace.cloudSelf?.dialogueSession.map(ObjectIdentifier.init)) {
+            await workspace.cloudSelf?.refreshProactiveSummary()
             await workspace.cloudSelf?.dialogueSession?.refreshProactiveCards()
         }
         .sheet(isPresented: Binding(
@@ -451,7 +455,7 @@ private struct DesktopNoteDetailSheet: View {
                             DesktopMarkdown(text: clip.transcript, fontFamily: fontFamily, fontSize: fontSize, maxWidth: 540)
                         }
                     }
-                    let body = event?.body(hasClip: clip != nil) ?? entry.body
+                    let body = event.flatMap { session?.displayBody($0) } ?? entry.body
                     if !body.isEmpty && body != entry.title {
                         DesktopMarkdown(
                             text: body,

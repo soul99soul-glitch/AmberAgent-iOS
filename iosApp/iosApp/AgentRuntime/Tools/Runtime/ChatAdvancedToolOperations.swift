@@ -149,6 +149,9 @@ extension ChatToolRuntime {
             let rawTarget = optStr("target")?.lowercased()
             let label = rawTarget == "mac" ? "Mac" : (rawTarget == "cloud" ? "Amber 云端" : target)
             lines.append("执行终端：\(label)")
+            if args["ifBackgroundExpires"] as? Bool == true {
+                lines.append("仅在后台保活失败时接力，附公开检索次数")
+            }
             if let task = optStr("task") {
                 lines.append("任务内容：\(String(task.prefix(160)))")
             }

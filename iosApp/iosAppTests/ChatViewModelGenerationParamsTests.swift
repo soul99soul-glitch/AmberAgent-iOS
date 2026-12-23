@@ -86,6 +86,94 @@ final class ChatViewModelGenerationParamsTests: XCTestCase {
         XCTAssertEqual(savedProvider.models.count, modelIds.count)
     }
 
+    private func automaticChatModel() throws -> (IOSSharedSettingsStore, ChatViewModel) {
+        let settings = IOSSharedSettingsStore(userDefaults: isolatedDefaults())
+        let provider = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Fixture", apiKey: "", baseUrl: "https://example.invalid/v1",
+            modelName: "Claude", modelId: "claude-sonnet-4-6"
+        ))
+        let model = try XCTUnwrap(provider.models.first)
+        settings.setCurrentAssistantChatModelId(model.id.toHexDashString())
+        settings.updateCurrentAssistantReasoningLevel(.auto_)
+        XCTAssertEqual(settings.snapshot.getCurrentAssistant().reasoningLevel, .auto_)
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: isolatedDefaults()),
+            sharedSettings: settings, localToolExecutor: localToolExecutor(), autoGenerateResponses: false)
+        return (settings, viewModel)
+    }
+
+    func testOnlyAutomaticReasoningFollowsTheAnchoredQuestion() throws {
+        let (settings, chat) = try automaticChatModel()
+        let short = UIMessage.companion.user(prompt: "你好呀！")
+        let complex = UIMessage.companion.user(prompt: "分析日志，排查崩溃并制定修复计划")
+        let original = settings.snapshot
+        chat.messages = [short, complex]
+        XCTAssertEqual(chat.textGenerationParamsForTesting().reasoningLevel, .high)
+        let earlier = chat.makeTextGenerationParams(reasoningAnchor: short.id.toHexDashString())
+        XCTAssertEqual(earlier.reasoningLevel, .low)
+        chat.messages = ChatRuntimeContextBuilder.foldingDynamicEnvelope(into: [short], sections: [complex.toText()])
+        XCTAssertEqual(chat.textGenerationParamsForTesting().reasoningLevel, .low)
+        XCTAssertTrue(settings.snapshot === original)
+        XCTAssertEqual(settings.snapshot.getCurrentAssistant().reasoningLevel, .auto_)
+
+        for level in [ReasoningLevel.high, .medium, .low, .off] {
+            settings.updateCurrentAssistantReasoningLevel(level)
+            for question in [short, complex] {
+                chat.messages = [question]
+                XCTAssertEqual(chat.textGenerationParamsForTesting().reasoningLevel, level)
+            }
+        }
+        XCTAssertNil(ChatTurnGuidance.automaticLevel(for: "继续", supported: ["low", "high"], name: { $0 }))
+        XCTAssertNil(ChatTurnGuidance.automaticLevel(for: "你好", supported: ["high"], name: { $0 }))
+        XCTAssertEqual(ChatTurnGuidance.automaticLevel(for: "收到", supported: ["off", "auto"], name: { $0 }), "off")
+    }
+
+    func testMainPromptChoosesOnlineDevicesAndMaintainsExistingToolsInPlace() throws {
+        let (_, chat) = try automaticChatModel()
+        let user = UIMessage.companion.user(prompt: "今天也记了一笔")
+        chat.messages = [user]
+        _ = chat.textGenerationParamsForTesting()
+        let gateway = MacGatewayStore(defaults: isolatedDefaults())
+        let client = MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "fp", token: "fixture",
+                                      transport: { _, _ in throw MacGatewayError.unreachable })
+        gateway.configureForTesting(connection: .init(gatewayId: "g", name: "cloud", addrs: ["example.invalid"],
+                                                       port: 443, fingerprint: "fp", deviceId: "self"), client: client)
+        gateway.pairedDevicesCapabilities = [
+            .init(deviceId: "desk", deviceName: "untrusted name", platform: "macos", protocol: "device-tool/1",
+                  appVersion: "", tools: ["mac_run_task"], consent: [:], live: true, updatedAtMs: 1)
+        ]
+        func prompt(_ version: PromptRendererVersion = .v2) -> [UIMessage] {
+            chat.messagesByInjectingRuntimeContext([user], recordRuleHits: true, gateway: gateway, rendererVersion: version)
+        }
+        let legacy = prompt(.v1).filter { $0.role == .system }.map { $0.toText() }.joined()
+        XCTAssertTrue(legacy.contains("原地更新") && legacy.contains("耗时联网调研") && legacy.contains("本地文件"))
+        let upload = prompt()
+        let system = upload.filter { $0.role == .system }.map { $0.toText() }.joined()
+        let all = upload.map { $0.toText() }.joined()
+        XCTAssertTrue(system.contains("自主调度") && system.contains("私密本机数据不上云"))
+        XCTAssertTrue(system.contains("原地更新") && system.contains("不重复新建"))
+        XCTAssertTrue(all.contains("手机操控") && all.contains("本地文件") && all.contains("耗时联网调研"))
+        XCTAssertTrue(all.contains("device_call") && all.contains("delegate_to") && all.contains("send_to_device"))
+        XCTAssertFalse(all.contains("untrusted name"))
+        gateway.pairedDevicesCapabilities[0].live = false
+        gateway.pairedDevicesCapabilities[0].pushReachable = true
+        let offline = prompt()
+        XCTAssertFalse(offline.map { $0.toText() }.joined().contains(ChatTurnGuidance.desktop))
+        XCTAssertEqual(offline.filter { $0.role == .system }.map { $0.toText() }.joined(), system)
+        gateway.peerDirectReadyDeviceIds = ["desk"]
+        gateway.isReachable = false
+        XCTAssertTrue(prompt().map { $0.toText() }.joined().contains(ChatTurnGuidance.desktop))
+        let direct = try XCTUnwrap(gateway.chatDestinations)
+        XCTAssertTrue(direct.contains("device_call") && direct.contains("仅可直连"))
+        XCTAssertFalse(direct.contains("send_to_device") || direct.contains("delegate_to"))
+        gateway.peerDirectReadyDeviceIds = []
+        XCTAssertNil(gateway.chatDestinations)
+        gateway.isReachable = true
+        gateway.pairedDevicesCapabilities[0].live = true
+        _ = chat.makeTextGenerationParams(excludedToolNames: ChatRoundtripReplyContext.excludedToolNames)
+        XCTAssertFalse(prompt().map { $0.toText() }.joined().contains("自主调度"))
+        XCTAssertEqual(chat.messages.map { $0.toText() }, [user.toText()])
+    }
+
     func testDeepSeekFlashAliasLowReasoningPersistsAndReachesGenerationParams() throws {
         let defaults = isolatedDefaults()
         let sharedSettings = makeDeepSeekFlashSettings(defaults: defaults)
@@ -167,6 +255,16 @@ final class ChatViewModelGenerationParamsTests: XCTestCase {
         XCTAssertTrue(restoredParams.model.abilities.contains(.reasoning), "The provider reads generation-model abilities before writing thinking fields")
         XCTAssertTrue(try XCTUnwrap(restored.snapshot.getCurrentChatModel()).abilities.isEmpty)
         XCTAssertEqual(restored.snapshot.getCurrentAssistant().reasoningLevel, .auto_, "Resolving runtime defaults must preserve the saved AUTO choice")
+
+        restoredViewModel.messages = [.companion.user(prompt: "晚安")]
+        XCTAssertEqual(restoredViewModel.textGenerationParamsForTesting().reasoningLevel, .low)
+        // A per-model manual choice can predate the assistant's global AUTO setting.
+        assistants[index]["rememberedReasoningLevelsByModelId"] = [model.id.description(): "max"]
+        fields["assistants"] = assistants
+        let savedMax = String(decoding: try JSONSerialization.data(withJSONObject: fields), as: UTF8.self)
+        XCTAssertTrue(restored.restoreSnapshot(try IosSettingsJsonBridge.shared.decode(json: savedMax)))
+        XCTAssertEqual(restored.currentAssistantReasoningLevel(), .max)
+        XCTAssertEqual(restoredViewModel.textGenerationParamsForTesting().reasoningLevel, .max)
 
         restored.updateCurrentAssistantReasoningLevel(.low)
         let lowReloaded = IOSSharedSettingsStore(userDefaults: defaults)
@@ -413,15 +511,25 @@ final class ChatViewModelGenerationParamsTests: XCTestCase {
             sharedSettings: sharedSettings,
             autoGenerateResponses: false
         )
-        let upload = viewModel.preparedUploadMessagesForTesting([
-            UIMessage.companion.user(prompt: "hello")
-        ])
-        let soulTexts = upload
-            .filter { $0.role == MessageRole.system }
-            .map { $0.toText() }
-            .filter { $0.contains("SOUL_CANARY_UNIQUE") }
-        XCTAssertEqual(soulTexts.count, 1)
-        XCTAssertTrue(soulTexts[0].contains("<agents_md>"))
+        for version in [PromptRendererVersion.v1, .v2] {
+            let upload = viewModel.messagesByInjectingRuntimeContext(
+                [UIMessage.companion.user(prompt: "hello")], rendererVersion: version
+            )
+            let soulTexts = upload
+                .filter { $0.role == MessageRole.system }
+                .map { $0.toText() }
+                .filter { $0.contains("SOUL_CANARY_UNIQUE") }
+            XCTAssertEqual(soulTexts.count, 1)
+            guard let soul = soulTexts.first else { continue }
+            if version == .v1 {
+                XCTAssertTrue(soul.contains("<agents_md>"))
+                XCTAssertTrue(soul.contains("</agents_md>"))
+            } else {
+                XCTAssertTrue(soul.contains("<agent-soul is_default=\"false\""))
+                XCTAssertTrue(soul.contains("</agent-soul>"))
+                XCTAssertFalse(soul.contains("<agents_md>"))
+            }
+        }
         XCTAssertFalse(viewModel.messages.contains { $0.toText().contains("SOUL_CANARY_UNIQUE") })
 
         let child = IOSThreadOrchestrationToolService.childUploadMessages(

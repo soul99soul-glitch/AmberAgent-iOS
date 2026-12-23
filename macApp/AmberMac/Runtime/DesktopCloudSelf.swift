@@ -116,8 +116,12 @@ struct DesktopCloudProactiveSummary: Codable, Equatable, Sendable {
     var openLoopsCount: Int = 0
     var mailWatches: [DesktopCloudMailWatchSummary] = []
 
+    var activeStorylinesCount = 0
+    var storylines: [DesktopCloudStoryline] = []
+    var silentNotes: [DesktopCloudSilentNote] = []
+
     private enum CodingKeys: String, CodingKey {
-        case restraint, openLoopsCount, mailWatches
+        case restraint, openLoopsCount, mailWatches, activeStorylinesCount, storylines, silentNotes
     }
 
     init(from decoder: Decoder) throws {
@@ -125,6 +129,9 @@ struct DesktopCloudProactiveSummary: Codable, Equatable, Sendable {
         restraint = try c.decodeIfPresent(DesktopCloudRestraintSnapshot.self, forKey: .restraint) ?? DesktopCloudRestraintSnapshot()
         openLoopsCount = try c.decodeIfPresent(Int.self, forKey: .openLoopsCount) ?? 0
         mailWatches = try c.decodeIfPresent([DesktopCloudMailWatchSummary].self, forKey: .mailWatches) ?? []
+        storylines = try c.decodeIfPresent([DesktopCloudStoryline].self, forKey: .storylines) ?? []
+        activeStorylinesCount = try c.decodeIfPresent(Int.self, forKey: .activeStorylinesCount) ?? storylines.count
+        silentNotes = try c.decodeIfPresent([DesktopCloudSilentNote].self, forKey: .silentNotes) ?? []
     }
 
     init() {}

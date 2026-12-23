@@ -42,6 +42,18 @@ import Observation
     private(set) var remoteConfigError: String?
     private(set) var dialogueSession: DesktopCloudDialogueSession?
     private(set) var proactiveSummary: DesktopCloudProactiveSummary?
+    private(set) var storylinePage: DesktopCloudStorylinePage?
+    @ObservationIgnored private var proactiveGeneration = 0
+
+    var storylines: [DesktopCloudStoryline] { storylinePage?.storylines ?? proactiveSummary?.storylines ?? [] }
+
+    var proactiveCards: [DesktopProactiveCard] {
+        let notes = (storylinePage?.silentNotes ?? []) + (proactiveSummary?.silentNotes ?? [])
+        var seen = Set<String>()
+        return ((dialogueSession?.proactiveCards ?? []) + notes.compactMap(\.card))
+            .filter { seen.insert($0.signalId).inserted }
+    }
+
     private(set) var isUpdatingHeartbeat = false
     private(set) var heartbeatError: String?
     private(set) var isImporting = false
@@ -242,6 +254,13 @@ import Observation
         await memoryCoordinator.syncMemory(trigger: .manualRefresh, remoteRevHint: nil)
     }
 
+    var chatDestinations: String? {
+        guard let connection, client != nil, isReachable == true || sseState == .connected else { return nil }
+        let peers = pairedDevicesCapabilities.filter { $0.live && $0.deviceId != connection.deviceId }
+        let canDelegate = remoteConfig.map { $0.model.keyConfigured || $0.model.siwcConfigured } ?? true
+        return ChatTurnGuidance.destinations(cloud: canDelegate, relay: true, peerPlatforms: peers.map(\.platform))
+    }
+
     var hasActiveDeviceConnectors: Bool {
         connection != nil && deviceToolConsent.anyEnabled && (deviceToolLoop?.isRunning == true)
     }
@@ -349,6 +368,12 @@ import Observation
         let dialogue = DesktopCloudDialogueSession(client: client, connection: connection)
         dialogue.voiceSettings = settings
         dialogue.onRevoked = { [weak self] in _ = self?.handleWave2Error(DesktopCloudError.unauthorized, for: client) }
+        dialogue.onProactiveMessage = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.client === client else { return }
+                await self.refreshProactiveSummary()
+            }
+        }
         dialogue.onApprovalEvent = { [weak self] id, resolved in
             guard let self, self.client === client else { return }
             if resolved {
@@ -386,6 +411,7 @@ import Observation
         lastLivePresencePushAt = nil
         lastLivePresenceState = nil
         proactiveSummary = nil
+        storylinePage = nil
         heartbeatError = nil
         isUpdatingHeartbeat = false
         self.client = client
@@ -581,15 +607,64 @@ import Observation
 
     func refreshProactiveSummary() async {
         guard let client else { return }
+        proactiveGeneration += 1
+        let generation = proactiveGeneration
         do {
             let summary = try await client.fetchProactiveSummary()
-            guard self.client === client else { return }
-            proactiveSummary = summary
+            guard self.client === client, generation == proactiveGeneration else { return }
+            if summary != proactiveSummary { proactiveSummary = summary }
             heartbeatError = nil
         } catch is CancellationError {
+            return
         } catch {
-            guard self.client === client else { return }
-            if !forgetIfRevoked(error) { heartbeatError = error.localizedDescription }
+            guard self.client === client, generation == proactiveGeneration else { return }
+            if forgetIfRevoked(error) { return }
+            heartbeatError = error.localizedDescription
+        }
+        do {
+            let page = try await client.fetchStorylines()
+            guard self.client === client, generation == proactiveGeneration else { return }
+            if page != storylinePage { storylinePage = page }
+        } catch {
+            // Older hosts expose only /summary. Keep their notes and heartbeat controls usable.
+            _ = handleWave2Error(error, for: client)
+        }
+    }
+
+    func createStoryline(_ request: DesktopCloudStorylineRequest, source: DesktopCloudConnection) async throws {
+        guard let client, connection == source, request.localDeviceId == source.deviceId
+        else { throw DesktopCloudError.server("配对已变更，请重新选择原消息。") }
+        do {
+            let saved = try await client.createStoryline(request)
+            guard self.client === client else { throw CancellationError() }
+            var page = storylinePage ?? .init(storylines: storylines, deliveredFacts: [], silentNotes: [])
+            page.storylines.removeAll { $0.id == saved.id }
+            page.storylines.insert(saved, at: 0)
+            storylinePage = page
+            await refreshProactiveSummary()
+        } catch {
+            _ = handleWave2Error(error, for: client)
+            throw error
+        }
+    }
+
+    func stopStoryline(_ line: DesktopCloudStoryline, delete: Bool) async throws {
+        guard let client, line.canManage == true, storylines.contains(line)
+        else { throw DesktopCloudError.server("这件事已变更，请刷新后再试。") }
+        do {
+            try await client.stopStoryline(id: line.id, delete: delete)
+            guard self.client === client else { throw CancellationError() }
+            proactiveGeneration += 1
+            if var summary = proactiveSummary {
+                summary.storylines.removeAll { $0.id == line.id }
+                summary.activeStorylinesCount = max(0, summary.activeStorylinesCount - 1)
+                proactiveSummary = summary
+            }
+            storylinePage?.storylines.removeAll { $0.id == line.id }
+            storylinePage?.deliveredFacts.removeAll { $0.storylineId == line.id }
+        } catch {
+            _ = handleWave2Error(error, for: client)
+            throw error
         }
     }
 
@@ -1131,6 +1206,7 @@ import Observation
         dialogueSession?.invalidate()
         dialogueSession = nil
         proactiveSummary = nil
+        storylinePage = nil
         heartbeatError = nil
         isUpdatingHeartbeat = false
         connection = nil

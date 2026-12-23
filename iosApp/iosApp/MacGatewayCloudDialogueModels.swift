@@ -313,6 +313,11 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
     var proactive: MacGatewayCloudProactiveMeta? = nil
     var replyTo: MacGatewayCloudDialogueReplyTo? = nil
     var voiceMessage: DialogueVoiceMessage? = nil
+    var omitOriginSuffix: Bool? = nil
+    var sourceKind: String? = nil
+    var localDeviceId: String? = nil
+    var localConversationId: String? = nil
+    var localAnchorMessageId: String? = nil
     var attachments: [MacGatewayDialogueAttachmentMeta]? = nil
     var target: MacGatewayMessageOriginRef? = nil
     var targetConversationId: String? = nil
@@ -334,6 +339,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         case causedByInputId, causedByRequestId, parentRunId
         case executorKind, executorId, epoch, observedSeq, ledgerId, originLedgerId, outcomeUnknown
         case sourceRefs, sourcePaths, proactive, replyTo, attachments, voiceMessage
+        case omitOriginSuffix, sourceKind, localDeviceId, localConversationId, localAnchorMessageId
         case target, targetConversationId, targetOriginLedgerId, targetEventId, actor, emoji, createdAtMs, updatedAtMs
         case approvalId, approvalDenied
     }
@@ -371,8 +377,13 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         sourcePaths = try container.decodeIfPresent([String].self, forKey: .sourcePaths)
         proactive = try container.decodeIfPresent(MacGatewayCloudProactiveMeta.self, forKey: .proactive)
         replyTo = try container.decodeIfPresent(MacGatewayCloudDialogueReplyTo.self, forKey: .replyTo)
+        omitOriginSuffix = try container.decodeIfPresent(Bool.self, forKey: .omitOriginSuffix)
+        sourceKind = try container.decodeIfPresent(String.self, forKey: .sourceKind)
+        localDeviceId = try container.decodeIfPresent(String.self, forKey: .localDeviceId)
+        localConversationId = try container.decodeIfPresent(String.self, forKey: .localConversationId)
+        localAnchorMessageId = try container.decodeIfPresent(String.self, forKey: .localAnchorMessageId)
         if let voice = try? container.decode(DialogueVoiceMessage.self, forKey: .voiceMessage),
-           voice.supported, role == "assistant" {
+           voice.supported, role == "assistant" || kind == .proactiveMessage {
             voiceMessage = voice
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = voice.transcript }
         }
@@ -476,14 +487,27 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         privateAudienceOnly || (kind == .proactiveMessage && ["OPEN_LOOP", "MAIL_WATCH"].contains(proactive?.category ?? ""))
     }
 
+    var assistantSourceSuffix: String? {
+        if kind == .proactiveMessage,
+           omitOriginSuffix == true || sourceKind == "open_loop_storyline" || sourceKind == "spontaneous_checkin" {
+            return nil
+        }
+        return MacGatewayEndpointRole.cloud.assistantSourceSuffix
+    }
+
+    var isLegacySilentNote: Bool {
+        kind == .proactiveMessage && !privateAudienceOnly && proactive?.category == "OPEN_LOOP"
+            && proactive?.urgency.lowercased() == "digest" && proactive?.silent == true
+    }
+
     var isWallEligibleFollowup: Bool {
-        kind == .proactiveMessage && proactive?.category == "OPEN_LOOP" && !privateAudienceOnly
+        kind == .proactiveMessage && proactive?.category == "OPEN_LOOP" && !privateAudienceOnly && !isLegacySilentNote
     }
 
     var timelineOrigin: MacGatewayMessageOriginRef { resolvedOriginRef() }
 
     var supportsMessageInteraction: Bool {
-        [.userMessage, .followup, .assistantReply, .taskResult, .proactiveMessage].contains(kind)
+        !isLegacySilentNote && [.userMessage, .followup, .assistantReply, .taskResult, .proactiveMessage].contains(kind)
     }
 
     func resolvedOriginRef(

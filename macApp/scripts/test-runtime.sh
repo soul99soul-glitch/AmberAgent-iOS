@@ -15,7 +15,7 @@ for source in "$project_dir"/AmberMac/Runtime/*.swift; do
   cp "$source" "$test_dir/Sources/AmberMac/"
 done
 cp "$project_dir/AmberMac/UI/DesktopMarkdownParser.swift" "$test_dir/Sources/AmberMac/"
-cp "$project_dir/../iosApp/iosApp/PersonaStatusOwner.swift" "$test_dir/Sources/AmberMac/"
+cp "$project_dir/../iosApp/iosApp/ChatTurnGuidance.swift" "$project_dir/../iosApp/iosApp/PersonaStatusOwner.swift" "$test_dir/Sources/AmberMac/"
 cp "$project_dir/../iosApp/iosApp/IOSCodexOAuthClient.swift" "$test_dir/Sources/AmberMac/"
 cp "$project_dir/../iosApp/iosApp/IOSImageGenerationModels.swift" "$test_dir/Sources/AmberMac/"
 cp "$project_dir/../iosApp/iosApp/IOSImageGenerationRepository.swift" "$test_dir/Sources/AmberMac/"

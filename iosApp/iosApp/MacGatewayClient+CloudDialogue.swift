@@ -64,7 +64,10 @@ extension MacGatewayClient {
             throw MacGatewayError.server(validationError)
         }
         if request.attachments?.isEmpty == false { try await requireDialogueAttachments() }
-        let legacyRequest: MacGatewayCloudDialogueInputRequest? = request.conversationId != nil && request.replyTo == nil && (request.attachments ?? []).isEmpty
+        // An automatic handoff must never fall back to an unscoped cloud conversation.
+        let legacyRequest: MacGatewayCloudDialogueInputRequest? = request.conversationId != nil
+            && !request.requestId.hasPrefix(IOSChatCloudContinuation.requestPrefix)
+            && request.replyTo == nil && (request.attachments ?? []).isEmpty
             ? MacGatewayCloudDialogueInputRequest(requestId: request.requestId, text: request.text, conversationId: nil)
             : nil
         return try await sendDialogueWithLegacyFallback(

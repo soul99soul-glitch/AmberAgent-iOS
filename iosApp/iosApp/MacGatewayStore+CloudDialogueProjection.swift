@@ -338,7 +338,7 @@ extension MacGatewayStore {
         cloudDialogueEvents.filter { event in
             switch event.kind {
             case .userMessage, .followup, .assistantReply, .taskResult, .stopRequested, .proactiveMessage:
-                !event.isEmptyAssistantReply
+                !event.isEmptyAssistantReply && !event.isLegacySilentNote
             case .messageReaction, .stopTooLate, .processEvent, .inputConsumed, .inputCancelled, .unknown:
                 false
             }
@@ -710,7 +710,7 @@ extension MacGatewayStore {
         return openTag + body + closeTag
     }
 
-    nonisolated private static func escapeUntrustedCloudDigestText(_ raw: String) -> String {
+    nonisolated static func escapeUntrustedCloudDigestText(_ raw: String) -> String {
         let singleLine = raw
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
@@ -802,8 +802,10 @@ extension MacGatewayStore {
         nowMs: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
     ) -> MacGatewayCloudDialoguePersistedEnvelope {
         var copy = source
+        let silentOrigins = Set((source.events + (source.wallFollowups ?? [])).filter(\.isLegacySilentNote).map(\.timelineOrigin))
         copy.events = source.events.filter { !$0.requiresConversationScope }.map { raw in
             var event = cloudDialogueDisplayEvent(raw)
+            if let quote = event.replyTo, silentOrigins.contains(quote.originRef) { event.replyTo = nil }
             event.text = IOSContextCompactionFidelity.redactCredentials(event.text)
             return event
         }
@@ -817,6 +819,7 @@ extension MacGatewayStore {
                 let signalKey = resolvedProactiveSignalKey(for: raw)
                 guard !signalKey.isEmpty else { continue }
                 var event = cloudDialogueDisplayEvent(raw)
+                if let quote = event.replyTo, silentOrigins.contains(quote.originRef) { event.replyTo = nil }
                 event.text = IOSContextCompactionFidelity.redactCredentials(event.text)
                 dedupedBySignal[signalKey] = event
             }
@@ -1074,6 +1077,7 @@ extension MacGatewayStore {
         cloudDialogueConversationId = Self.nonEmptyTrimmed(normalized.conversationId)
         cloudDialogueInitialHistoryThroughSeq = nil
         cloudDialogueCursor = normalized.cursor
+        legacySilentOrigins = Set((envelope.events + (envelope.wallFollowups ?? [])).filter(\.isLegacySilentNote).map(\.timelineOrigin))
         cloudDialogueEvents = normalized.events
         cloudWallFollowupEvents = normalized.wallFollowups ?? []
         cloudDialogueTrimmedInputEventIds = normalized.trimmedInputEventIds ?? []
@@ -1567,6 +1571,7 @@ extension MacGatewayStore {
         isCloudMainDialogueSelected = false
         cloudDialogueConversationId = nil
         cloudDialogueCursor = 0
+        legacySilentOrigins.removeAll()
         cloudDialogueEvents = []
         cloudWallFollowupEvents = []
         cloudDialogueTrimmedInputEventIds = []

@@ -861,6 +861,9 @@ struct ChatRuntimeContextBuilder {
                !digest.isEmpty {
                 dynamicSections.append(digest)
             }
+            if let context = CloudProactiveStore.shared.feed?.context {
+                dynamicSections.append(context)
+            }
             let recentEpisodes = ChatEpisodeContextSupport.recentEpisodesPrompt(
                 conversationId: conversationId,
                 isOrchestratedChild: isOrchestratedChild
@@ -992,15 +995,12 @@ struct ChatRuntimeContextBuilder {
     private func messagesByInjectingPairedCloudDigest(_ messages: [UIMessage]) -> [UIMessage] {
         guard allowsMainContext else { return messages }
         let gateway = MacGatewayStore.shared
-        guard gateway.connection != nil,
-              let digest = MacGatewayStore.buildPairedCloudRecentDigest(
-                  cloudTasks: gateway.cloudTasks,
-                  progressByWorkItem: gateway.cloudDialogueProgressByWorkItem,
-                  maxChars: 400
-              ),
-              !digest.isEmpty else {
-            return messages
-        }
+        guard gateway.connection != nil else { return messages }
+        let recent = MacGatewayStore.buildPairedCloudRecentDigest(
+            cloudTasks: gateway.cloudTasks, progressByWorkItem: gateway.cloudDialogueProgressByWorkItem, maxChars: 400
+        )
+        let digest = [recent, CloudProactiveStore.shared.feed?.context].compactMap { $0 }.joined(separator: "\n")
+        guard !digest.isEmpty else { return messages }
         var prepared = messages
         let insertionIndex = prepared.firstIndex { $0.role != MessageRole.system } ?? prepared.endIndex
         prepared.insert(

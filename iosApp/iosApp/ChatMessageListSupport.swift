@@ -3,6 +3,11 @@ import UIKit
 import Shared
 import SwiftStreamingMarkdown
 
+extension EnvironmentValues {
+    /// Children resolved asynchronously (e.g. cloud speech) inherit a live row's one-shot entrance.
+    @Entry var chatLiveEntranceKey: String? = nil
+}
+
 enum ChatLayout {
     static let assistantPartSpacing: CGFloat = 9
     static let assistantTextPadding: CGFloat = 14
@@ -307,6 +312,7 @@ private struct ChatActiveLiveEntranceModifier: ViewModifier {
         let metrics = MarkdownEntranceMotion.metrics(isHidden: isHidden, reduceMotion: reduceMotion)
 
         content
+            .environment(\.chatLiveEntranceKey, armedLive ? key : nil)
             .opacity(metrics.opacity)
             .scaleEffect(metrics.scale, anchor: .topLeading)
             .offset(y: metrics.offsetY)

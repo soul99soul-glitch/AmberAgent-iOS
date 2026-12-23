@@ -57,7 +57,7 @@ extension IOSChatBackgroundGenerationCoordinator {
         }
     }
 
-    func handle(_ backgroundTask: IOSChatBackgroundExecution) async {
+    func handle(_ backgroundTask: IOSChatBackgroundExecution, checkCloudOnStart: Bool = false) async {
         let mappedRunId = taskMap()[backgroundTask.identifier]
         // 先标记“系统已经把这一轮交回来了”，再做 payload 解码。冷启动扫尾
         // 可能和 handler 同时被调度；只要 handler 已经到达这里，就不能把它误判
@@ -139,6 +139,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             backgroundTask.setTaskCompleted(success: false)
 
             Task { @MainActor in
+                let ownedPhone = IOSPhoneControlController.shared.handoffState(runID: job.runId) != nil
                 IOSPhoneControlController.shared.revoke(runID: job.runId)
                 guard runState.finalizeTerminal(as: .expiration) else { return }
                 IOSBackgroundLifecycleLog.record(
@@ -147,6 +148,9 @@ extension IOSChatBackgroundGenerationCoordinator {
                 )
                 switch claim {
                 case .persistFailure:
+                    if !ownedPhone, !reportsPhoneWorkProgress, await self.continueInCloudIfEligible(
+                        job: job, execution: backgroundTask, runState: runState, fromForeground: false
+                    ) { return }
                     let didPause = await self.persistExpirationPause(
                         job: job,
                         requestId: backgroundTask.identifier
@@ -163,6 +167,10 @@ extension IOSChatBackgroundGenerationCoordinator {
             }
         }
 
+        if checkCloudOnStart, !reportsPhoneWorkProgress, await continueInCloudIfEligible(
+            job: job, execution: backgroundTask, runState: runState, fromForeground: true
+        ) { return }
+        guard runState.allowsRunningPresentation else { return }
         scheduleSubAgentTimeout(job: job, execution: backgroundTask, runState: runState)
 
         let requestProvider: ProviderSetting
@@ -185,6 +193,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             return
         }
 
+        guard runState.allowsRunningPresentation else { return }
         let runningPresentation = job.mode == .singleToolOnly
             ? AgentActivityPresentation.runningTool(toolName: "generate_image")
             : AgentActivityPresentation.response(

@@ -21,7 +21,14 @@ struct IOSSearchToolOutput {
             }), seen.insert(url).inserted else { return nil }
             return ["id": url, "url": url, "title": result.title, "sourceURL": result.url]
         }
-        let part = UIMessagePart.Text(text: text, metadata: nil)
+        var part = UIMessagePart.Text(text: text, metadata: nil)
+        // Prove that this exact query completed a public search without parsing localized
+        // result prose or forwarding any result, hidden envelope, or local chat context.
+        if let query, !results.isEmpty {
+            part = IosToolOutputJsonBridge.shared.mergeTextMetadata(part: part, updates: [
+                IOSChatCloudContinuation.searchDigestKey: chatInputDigest(for: query)
+            ])
+        }
         if !images.isEmpty,
            let data = try? JSONSerialization.data(withJSONObject: images),
            let json = String(data: data, encoding: .utf8) {

@@ -86,6 +86,52 @@ final class DesktopCloudSelfTests: XCTestCase {
 
     // MARK: pairing link parsing
 
+    @MainActor
+    func testMainChatSuggestsOnlyLiveRoutesAndReusesExistingTools() throws {
+        let (cloud, _, defaults) = makePairedStore()
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let user = DesktopMessage(role: .user, text: "又记了一笔")
+        let owner = DesktopConversation(messages: [user])
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
+            provider: DesktopKMPProvider(), initialConversations: [owner])
+        workspace.cloudSelf = cloud
+        let config = DesktopProviderConfiguration(name: "Test", kind: .openAI, baseURL: "https://example.invalid",
+                                                   modelID: "o3")
+        let peer = DesktopCloudClient.PairedDeviceCapabilitiesSnapshot(
+            deviceId: "other", deviceName: "untrusted peer", platform: "android", protocol: "device-tool/1",
+            appVersion: "", tools: ["device_status"], consent: [:], live: true, updatedAtMs: 1)
+        cloud.pairedDevicesCapabilities = [peer]
+        XCTAssertNil(cloud.chatDestinations)
+        cloud.sseState = .connected
+        func request(_ version: DesktopPromptRendererVersion, interactive: Bool = true) throws -> [DesktopMessage] {
+            try workspace.requestMessages([user], conversationID: owner.id, configuration: config, toolsEnabled: true,
+                                          interactiveToolsAllowed: interactive, rendererVersion: version)
+        }
+        for version in [DesktopPromptRendererVersion.v1, .v2] {
+            let upload = try request(version)
+            let prompt = upload.map(\.text).joined()
+            let system = upload.filter { $0.role == .system }.map(\.text).joined()
+            XCTAssertTrue(system.contains("自主调度") && system.contains("私密本机数据不上云"))
+            XCTAssertTrue(system.contains("原地更新") && system.contains("不重复新建"))
+            XCTAssertTrue(system.contains("本地文件") && system.contains("脚本"))
+            XCTAssertTrue(prompt.contains("耗时联网调研") && prompt.contains("delegate_to"))
+            XCTAssertTrue(prompt.contains("手机操控") && prompt.contains("device_call") && prompt.contains("send_to_device"))
+            XCTAssertFalse(prompt.contains("untrusted peer"))
+            XCTAssertFalse(try request(version, interactive: false).map(\.text).joined().contains("自主调度"))
+        }
+        let online = try request(.v2)
+        let inbound = try workspace.requestMessages([user], conversationID: owner.id, configuration: config,
+            roundtripSystemPrompt: "来自另一台设备", toolsEnabled: true, rendererVersion: .v2)
+        XCTAssertEqual(inbound.first?.text, online.first?.text)
+        XCTAssertFalse(inbound.map(\.text).joined().contains("当前在线可选"))
+        cloud.pairedDevicesCapabilities[0].live = false
+        cloud.pairedDevicesCapabilities[0].pushReachable = true
+        let offline = try request(.v2)
+        XCTAssertEqual(online.first?.text, offline.first?.text)
+        XCTAssertFalse(offline.map(\.text).joined().contains("手机操控"))
+        XCTAssertEqual(workspace.selectedConversation?.messages.first?.text, user.text)
+    }
+
     func testHeartbeatBudgetEditsRequireAChangedIntegerWithinTheSelectedLimit() {
         XCTAssertNil(DesktopHeartbeatBudgetRow.editedValue("", current: 8, range: 0...48))
         XCTAssertNil(DesktopHeartbeatBudgetRow.editedValue("8", current: 8, range: 0...48))

@@ -222,6 +222,15 @@ struct NativeTimelineDelegatedPlacement {
             else { leading.append(contentsOf: rows) }
         }
         var remaining = sortedRows[...]
+        // A completed continuation can already be in this page as a locally persisted
+        // task_result. Keep the remote row until that exact work item is visible.
+        if sortedRows.contains(where: { $0.continuationResultKey != nil }) {
+            let local = Set(entries.compactMap { $0.remoteResultKey ?? $0.crossDeviceCard?.cardId })
+            remaining = sortedRows.filter { row in
+                guard let key = row.continuationResultKey else { return true }
+                return !local.contains(key)
+            }[...]
+        }
         // The previous hidden message is exclusive. The first loaded message is inclusive.
         if let boundary = hiddenThrough ?? pageStart {
             while let row = remaining.first {

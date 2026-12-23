@@ -74,6 +74,7 @@ final class BackgroundGenerationKeepAlive {
         /// True after a system request was handed to BGTaskScheduler. This is diagnostic
         /// state only; execution is protected only after `systemTask` is adopted.
         var didSubmitSystemTask: Bool
+        var systemSubmissionFailed = false
         var progressTotalUnitCount: Int64?
         var progressCompletedUnitCount: Int64
         /// BG handler 挂起在这里等 `end`；nil 表示系统还没调度到这一轮。
@@ -670,6 +671,8 @@ final class BackgroundGenerationKeepAlive {
 
     private func submitContinuedTask(_ leaseId: String, title: String, subtitle: String) {
         guard isApplicationForeground() else {
+            // The scheduler cannot accept a new request in the background.
+            markSubmissionUnavailable(leaseId)
             IOSBackgroundLifecycleLog.record(
                 "keepAliveSubmitSkippedBackground(\(leaseId))",
                 detail: snapshotDetail
@@ -698,6 +701,7 @@ final class BackgroundGenerationKeepAlive {
             guard registered else {
                 // 未注册的 request 在真机会触发 Objective-C assertion；不能交给
                 // Swift do/catch。短窗口已经在 begin 中拿到，保留它即可。
+                markSubmissionUnavailable(leaseId)
                 NSLog("[AmberKeepAlive] registration refused for \(taskIdentifier)")
                 return
             }
@@ -716,9 +720,11 @@ final class BackgroundGenerationKeepAlive {
         do {
             try submitTaskRequest(request)
             leases[leaseId]?.didSubmitSystemTask = true
+            leases[leaseId]?.systemSubmissionFailed = false
             cancelSystemSubmitRetry(for: leaseId)
             IOSBackgroundLifecycleLog.record("keepAliveSubmitted(\(leaseId))", detail: snapshotDetail)
         } catch {
+            markSubmissionUnavailable(leaseId)
             NSLog("[AmberKeepAlive] submit failed for \(taskIdentifier): \(error)")
             IOSBackgroundLifecycleLog.record("keepAliveSubmitFailed(\(leaseId))", detail: snapshotDetail)
             // One resubmit while the UIKit short window is still alive — Code=1 is
@@ -1014,6 +1020,30 @@ final class BackgroundGenerationKeepAlive {
         }
     }
 
+    private func markSubmissionUnavailable(_ leaseId: String) {
+        leases[leaseId]?.systemSubmissionFailed = true
+        guard !isApplicationForeground() else { return }
+        // Do not re-enter an owner while it is still installing its lease.
+        Task { @MainActor [weak self] in self?.expireUncoveredFailedSubmissions() }
+    }
+
+    func hasUncoveredFailedSubmission(_ id: String) -> Bool {
+        guard let lease = leases[id], lease.systemSubmissionFailed,
+              !lease.didSubmitSystemTask, lease.systemTask == nil, lease.uiTaskId == .invalid else { return false }
+        return !lease.audioLegEligible || (!audioKeepAlive.isStartingOrActive && !locationKeepAlive.isActive)
+    }
+
+    /// When UIKit refused the short window as well there will be no expiration
+    /// callback. Notify the owner on background entry, after checking all legs.
+    func expireUncoveredFailedSubmissions() {
+        guard !isApplicationForeground() else { return }
+        for id in Array(leases.keys) where hasUncoveredFailedSubmission(id) {
+            guard let lease = removeLease(id) else { continue }
+            syncAudioKeepAlive()
+            lease.onExpire?()
+        }
+    }
+
     private func installForegroundObserverIfNeeded() {
         guard !didInstallForegroundObserver else { return }
         didInstallForegroundObserver = true
@@ -1040,6 +1070,7 @@ final class BackgroundGenerationKeepAlive {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.syncAudioKeepAlive()
+                self?.expireUncoveredFailedSubmissions()
                 let phone = IOSPhoneControlController.shared
                 if self === BackgroundGenerationKeepAlive.shared, let run = phone.ownerRunID {
                     phone.requestIslandCollapseIfEligible(runID: run, trigger: "background")
@@ -1055,6 +1086,7 @@ final class BackgroundGenerationKeepAlive {
                     // audio-held; a lease that still owes a system task (e.g. a
                     // foreground submit refused earlier) gets it submitted.
                     self?.markAudioHeldLeases()
+                    self?.expireUncoveredFailedSubmissions()
                     self?.resubmitSystemTasksAfterForeground()
                 }
             }

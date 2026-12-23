@@ -331,6 +331,8 @@ final class CloudTTSClient: CloudTTSSynthesizing, @unchecked Sendable {
 
 import AVFoundation
 import CryptoKit
+import NaturalLanguage
+import os
 @preconcurrency import Shared
 
 struct DialogueVoiceMessage: Codable, Equatable, Sendable {
@@ -444,7 +446,9 @@ enum VoiceMessageTool {
         let task = Task {
             let root = eventID == nil ? URL.applicationSupportDirectory : URL.cachesDirectory
             let url = root.appending(path: "Attachments/Voice").appending(path: cacheName(key))
+            let systemURL = url.deletingPathExtension().appendingPathExtension("caf")
             if eventID != nil, let cached = try? await read(url, text: text) { return cached }
+            if eventID != nil, attachment == nil, let cached = try? await read(systemURL, text: text) { return cached }
             let bytes: Data
             if let attachment {
                 guard let client = MacGatewayStore.shared.client else { throw Failure.unavailable }
@@ -455,8 +459,20 @@ enum VoiceMessageTool {
             } else {
                 guard let store else { throw Failure.unavailable }
                 let profile = store.activeTtsProfile()
-                guard profile.provider != .system else { throw Failure.unavailable }
                 try check(text, speed: profile.clampedSpeed)
+                if profile.provider == .system {
+                    guard eventID != nil else { throw Failure.unavailable }
+                    #if os(iOS)
+                    let language = IOSTTSPlayer.resolvedAppLanguageCode()
+                    let rate = IOSTTSPlayer.avSpeechRate(forMultiplier: profile.clampedSpeed)
+                    let voiceID: String? = nil
+                    #else
+                    let language = DesktopSpeechPlayer.resolvedAppLanguageCode()
+                    let rate = Float(store.speechRate)
+                    let voiceID = store.speechVoiceIdentifier.isEmpty ? nil : store.speechVoiceIdentifier
+                    #endif
+                    return try await systemClip(text, at: systemURL, language: language, voiceID: voiceID, rate: rate)
+                }
                 bytes = try await CloudTTSClient().synthesize(text: text, profile: profile,
                     apiKey: store.resolvedTtsApiKey(for: profile), resolvedBaseUrl: store.resolvedTtsBaseUrl(for: profile)).data
             }
@@ -469,6 +485,54 @@ enum VoiceMessageTool {
 
     static func cacheName(_ key: String) -> String {
         SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined() + ".mp3"
+    }
+
+    // Cloud voice events may carry only a transcript. Render it locally without starting playback.
+    private static func systemClip(_ text: String, at url: URL, language: String, voiceID: String?, rate: Float) async throws -> VoiceClip {
+        let temporary = URL.temporaryDirectory.appending(path: "\(UUID()).caf")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let synthesizer = AVSpeechSynthesizer()
+        defer { withExtendedLifetime(synthesizer) {} }
+        let utterance = AVSpeechUtterance(string: text)
+        let preferred = voiceID.flatMap { AVSpeechSynthesisVoice(identifier: $0) } ?? AVSpeechSynthesisVoice(language: language)
+        // A system voice with a different script can return a nearly silent, valid audio file.
+        if let detected = NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue,
+           preferred?.language.split(separator: "-").first != detected.split(separator: "-").first {
+            utterance.voice = AVSpeechSynthesisVoice(language: detected)
+        } else {
+            utterance.voice = preferred
+        }
+        guard utterance.voice != nil else { throw Failure.unavailable }
+        utterance.rate = rate
+        let writer = OSAllocatedUnfairLock(uncheckedState: (file: Optional<AVAudioFile>.none, finished: false))
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            synthesizer.write(utterance) { @Sendable buffer in
+                writer.withLockUnchecked { state in
+                    guard !state.finished else { return }
+                    do {
+                        guard let pcm = buffer as? AVAudioPCMBuffer else { throw Failure.unavailable }
+                        // AVSpeechSynthesizer sends an empty or one-frame end marker.
+                        if pcm.frameLength > 1 {
+                            if state.file == nil {
+                                state.file = try AVAudioFile(forWriting: temporary, settings: pcm.format.settings,
+                                    commonFormat: pcm.format.commonFormat, interleaved: pcm.format.isInterleaved)
+                            }
+                            try state.file?.write(from: pcm)
+                            return
+                        }
+                        guard state.file != nil else { throw Failure.unavailable }
+                        state.file = nil
+                        state.finished = true
+                        continuation.resume()
+                    } catch {
+                        state.file = nil
+                        state.finished = true
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
+        return try await read(url, text: text, saving: Data(contentsOf: temporary, options: .mappedIfSafe))
     }
 
     static func read(_ url: URL, text: String, saving bytes: Data? = nil) async throws -> VoiceClip {

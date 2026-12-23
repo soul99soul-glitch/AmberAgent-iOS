@@ -13,7 +13,7 @@ find "$project_dir/AmberMac" -name '*.swift' | while read -r f; do
   cp "$f" "$work/Sources/AmberSnapshot/"
 done
 # Shared iOS sources the Preview target compiles (keep in sync with project.yml AmberMacPreview).
-for f in IOSCodexOAuthClient.swift IOSImageGenerationModels.swift IOSImageGenerationRepository.swift Chat/Media/ChatGeneratedImageURL.swift \
+for f in ChatTurnGuidance.swift IOSCodexOAuthClient.swift IOSImageGenerationModels.swift IOSImageGenerationRepository.swift Chat/Media/ChatGeneratedImageURL.swift \
   IOSMcpClient.swift IOSCredentialRedactor.swift IOSWebDAVClient.swift IOSSyncBackupError.swift Infrastructure/Networking/IOSPublicURLPolicy.swift IOSWebMountPublicDNS.swift \
   IOSIntelligentUIProtocol.swift IOSIntelligentUIComponents.swift IOSIntelligentUIStudy.swift IOSIntelligentUIStateStore.swift IOSIntelligentUIStreamingPreview.swift \
   IOSIntelligentUIComponentView.swift IOSIntelligentUIStudyView.swift IOSIntelligentUIStreamingPreviewView.swift; do

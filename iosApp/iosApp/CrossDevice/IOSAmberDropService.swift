@@ -667,13 +667,14 @@ enum IOSRelayToolCatalog {
     nonisolated static var delegateToDeclaration: Tool {
         makeTool(
             name: delegateToToolName,
-            description: "仅用于将一项后台任务委派给 Amber 云端（target=\"cloud\"）执行，完成后把执行结果写回当前本机对话。给 Mac 或其他已配对设备发消息或交代任务必须使用 send_to_device。",
+            description: "云端已配对在线时，多轮检索、长文整理、复杂分析等公开长任务可直接委派给 Amber 云端（target=\"cloud\"），结果自动回到本对话。选择先在本机做时，可用 ifBackgroundExpires 预留公开目标。手机操控、相册、日历、提醒及依赖本机私密资料的任务留在本机。给 Mac 或其他已配对设备发消息或交代任务必须使用 send_to_device。",
             schema: """
             {
               "type": "object",
               "properties": {
                 "target": { "type": "string", "enum": ["cloud"], "description": "目标执行端：仅支持 cloud（Amber 云端）" },
-                "task": { "type": "string", "description": "要交给 Amber 云端执行的完整任务描述" }
+                "task": { "type": "string", "description": "可交给云端的任务目标，勿复制聊天原话、凭据或私密内容" },
+                "ifBackgroundExpires": { "type": "boolean", "description": "仅限独立的公开任务。true 时本机继续执行，仅在后台保活失效时自动交棒，默认立即委派。" }
               },
               "required": ["target", "task"],
               "additionalProperties": false
@@ -1661,6 +1662,26 @@ enum IOSRelayToolService {
                         "error": "egress_authorization_required",
                         "message": "需要确认目标端与任务内容后，才能委派到远端执行。"
                     ])
+                }
+                if args["ifBackgroundExpires"] != nil {
+                    guard let deferred = try? JSONDecoder().decode(
+                        IOSChatCloudContinuation.Option.self, from: Data(arguments.utf8)
+                    ) else {
+                        return encodeJSON(["ok": false, "error": "invalid_args"])
+                    }
+                    if deferred.ifBackgroundExpires {
+                        guard let connection = store.connection, store.isReachable == true,
+                              let conversationId, IOSChatCloudContinuation.acceptableGoal(task) else {
+                            return encodeJSON(["ok": false, "message": "暂时无法预留云端接力，请在本机继续。"])
+                        }
+                        // The one-use grant above authorizes exactly this task. The run ledger
+                        // retains the receipt. No network submission takes place at this point.
+                        return encodeJSON([
+                            "ok": true, "status": "background_standby", "task": task,
+                            "binding": IOSChatCloudContinuation.binding(connection, conversationId),
+                            "message": "尚未派发，请在本机继续。仅在后台保活失败时尝试交棒。"
+                        ])
+                    }
                 }
                 let targetLabel = "云端"
                 let execResult: Result<DelegateExecutionOutcome, Error>

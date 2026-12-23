@@ -21,6 +21,45 @@ final class DesktopThinkingLevelTests: XCTestCase {
         }
     }
 
+    func testAutomaticEffortUsesOnlyTheCurrentQuestionAndPreservesFixedLevels() throws {
+        let suite = "amber.thinking.turn.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        var model = DesktopModelConfiguration(modelID: "claude-sonnet-4-6")
+        model.reasoning = .auto
+        let provider = CapturingProvider()
+        let config = DesktopProviderConfiguration(name: "Claude", kind: .claude,
+            baseURL: "https://example.invalid", models: [model], selectedModelID: model.id)
+        try settings.saveProvider(config, apiKey: "fixture")
+        let owner = DesktopConversation(messages: [DesktopMessage(role: .user, text: "排查代码崩溃")])
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
+            provider: provider, initialConversations: [owner])
+        let quick = "早上好呀！"
+        let deep = "分析同步故障，定位原因并给出修复方案"
+        func effort(_ text: String) throws -> DesktopReasoningLevel? {
+            try workspace.requestConfiguration(chatText: text).0.selectedModel?.reasoning
+        }
+        XCTAssertEqual(try effort(quick), .low)
+        XCTAssertEqual(try effort(deep), .high)
+        XCTAssertEqual(try effort("继续"), .auto)
+        XCTAssertEqual(try effort("帮我写一个备份脚本"), .high)
+        XCTAssertEqual(try effort("你好，帮我调试一下"), .high)
+        XCTAssertEqual(try effort(String(repeating: "一个项目的完整需求", count: 40)), .high)
+        XCTAssertEqual(try workspace.requestConfiguration().0.selectedModel?.reasoning, .auto)
+        for fixed in [DesktopReasoningLevel.high, .medium, .low, .off] {
+            workspace.setThinkingLevel(fixed)
+            XCTAssertEqual(try effort(quick), fixed)
+            XCTAssertEqual(try effort(deep), fixed)
+        }
+        workspace.setThinkingLevel(.auto)
+        workspace.draft = quick
+        workspace.send()
+        XCTAssertEqual(provider.configurations.last?.selectedModel?.reasoning, .low)
+        XCTAssertEqual(settings.selectedProvider?.selectedModel?.reasoning, .auto)
+        XCTAssertEqual(workspace.selectedThinkingLevel, .auto)
+    }
+
     func testSupportedLevelsMatchProviderCapabilitiesAndHideUnsupportedModels() {
         XCTAssertEqual(
             DesktopThinkingPolicy.supportedLevels(modelID: "o3", kind: .openAI),

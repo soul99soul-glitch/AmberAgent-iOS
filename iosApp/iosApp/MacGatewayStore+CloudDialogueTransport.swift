@@ -604,9 +604,22 @@ extension MacGatewayStore {
         }
     }
 
+    // Keep only the origin keys across HTTP pages. A reply preview may arrive on
+    // a later page, after the obsolete digest itself has already been dropped.
+    func removeLegacyNotes(from items: [MacGatewayCloudDialogueEvent]) -> [MacGatewayCloudDialogueEvent] {
+        for event in items where event.isLegacySilentNote { legacySilentOrigins.insert(event.timelineOrigin) }
+        guard !legacySilentOrigins.isEmpty else { return items }
+        return items.compactMap { raw in
+            guard !raw.isLegacySilentNote else { return nil }
+            var event = raw
+            if let quote = event.replyTo, legacySilentOrigins.contains(quote.originRef) { event.replyTo = nil }
+            return event
+        }
+    }
+
     func restoreHistoricalInteractions(_ page: MacGatewayCloudDialogueEventsPage, through cursor: Int64) {
         let indices = Dictionary(cloudDialogueEvents.indices.map { (cloudDialogueEvents[$0].timelineOrigin, $0) }, uniquingKeysWith: { _, newer in newer })
-        for event in page.items where event.seq <= cursor && !event.requiresConversationScope {
+        for event in removeLegacyNotes(from: page.items) where event.seq <= cursor && !event.requiresConversationScope {
             if event.kind == .messageReaction, let target = event.resolvedReactionTarget(), let actor = event.actor {
                 cloudDialogueReactionLedger.apply(reactionEventId: event.id, target: target, actor: actor,
                     emoji: event.emoji, seq: event.seq, updatedAtMs: event.updatedAtMs ?? 0,
@@ -741,10 +754,11 @@ extension MacGatewayStore {
         _ page: MacGatewayCloudDialogueEventsPage,
         requestedAfter: Int64,
         limit: Int = 100,
-        skipSoulSync: Bool = false
+        skipSoulSync: Bool = false,
+        advanceCursor: Bool = true
     ) -> Bool {
         // The time a backlog is downloaded cannot date its historical turns.
-        if cloudDialogueInitialHistoryThroughSeq == nil, page.items.count < limit {
+        if advanceCursor, cloudDialogueInitialHistoryThroughSeq == nil, page.items.count < limit {
             cloudDialogueInitialHistoryThroughSeq = max(requestedAfter, page.items.map(\.seq).max() ?? requestedAfter)
         }
         var dismissedSet = Set<String>()
@@ -771,7 +785,7 @@ extension MacGatewayStore {
         )
         var didMutateWallFollowups = false
         let now = Date()
-        let sortedIncoming = page.items.sorted { lhs, rhs in
+        let sortedIncoming = removeLegacyNotes(from: page.items).sorted { lhs, rhs in
             lhs.seq != rhs.seq ? lhs.seq < rhs.seq : lhs.id < rhs.id
         }.map(Self.cloudDialogueDisplayEvent)
         let previousCursor = cloudDialogueCursor
@@ -910,8 +924,8 @@ extension MacGatewayStore {
             )
             updateCloudSuggestionTrigger(event)
             if event.seq > previousCursor, previousCursor > 0 || expectsFirstReply,
-               cloudCompletionFeedback.isForegroundVisible, event.role == "assistant",
-               event.kind == .assistantReply || event.kind == .taskResult {
+               cloudCompletionFeedback.isForegroundVisible,
+               event.kind == .proactiveMessage || (event.role == "assistant" && (event.kind == .assistantReply || event.kind == .taskResult)) {
                 cloudDialogueEntranceEventIds.insert(event.id)
             }
             // Initial history and unseen older events are not new reply completions.
@@ -923,6 +937,14 @@ extension MacGatewayStore {
             }
             writeBackUnifiedDelegatedResultIfNeeded(for: event)
         }
+        if isLivePollBatch, self === MacGatewayStore.shared.slot(for: .cloud),
+           sortedIncoming.contains(where: { $0.seq > previousCursor && $0.sourceKind == "open_loop_storyline" }),
+           let client {
+            Task { @MainActor [weak self] in
+                guard self?.client === client else { return }
+                await CloudProactiveStore.shared.refreshStorylines()
+            }
+        }
         if newlyAcceptedEvents.contains(where: { $0.approvalId != nil && $0.id.hasPrefix("approval-pending:") }), let client {
             Task { @MainActor in
                 guard self.client === client else { return }
@@ -931,7 +953,7 @@ extension MacGatewayStore {
         }
         let maxSeenSeq = page.items.map(\.seq).max() ?? requestedAfter
         let nextCursor = max(cloudDialogueCursor, max(page.nextCursor, maxSeenSeq))
-        let cursorChanged = nextCursor != cloudDialogueCursor
+        let cursorChanged = advanceCursor && nextCursor != cloudDialogueCursor
         if cursorChanged {
             cloudDialogueCursor = nextCursor
         }

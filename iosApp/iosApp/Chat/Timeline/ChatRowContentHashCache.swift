@@ -16,6 +16,7 @@ struct ChatMessageContentIdentity {
     let metadataEpoch: UInt64
     let hasNonNilMetadata: Bool
     let hasNonNilTopLevelTextMetadata: Bool
+    let hasVoiceClip: Bool
     typealias Metadata = [String: Kotlinx_serialization_jsonJsonElement]
 
     private struct PartMetadataSlice {
@@ -93,6 +94,7 @@ struct ChatMessageContentIdentity {
         slices.reserveCapacity(topParts.count)
         var anyMetadata = false
         var anyTopTextMetadata = false
+        var voice = false
         for (idx, part) in topParts.enumerated() {
             let slice: PartMetadataSlice
             if idx < previousSlices.count, previousSlices[idx].part === part {
@@ -102,11 +104,16 @@ struct ChatMessageContentIdentity {
             }
             if slice.hasNonNilMetadata { anyMetadata = true }
             if slice.isTopLevelTextWithMetadata { anyTopTextMetadata = true }
+            // Successful send_voice_message calls become top-level audio in applyToolOutputs.
+            if slice.hasNonNilMetadata, let audio = part as? UIMessagePart.Audio, VoiceClip(audio) != nil {
+                voice = true
+            }
             slices.append(slice)
         }
         self.partSlices = slices
         self.hasNonNilMetadata = anyMetadata
         self.hasNonNilTopLevelTextMetadata = anyTopTextMetadata
+        self.hasVoiceClip = voice
     }
 
     init(reusingMetadataFrom previous: ChatMessageContentIdentity, message: UIMessage) {
