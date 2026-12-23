@@ -1,5 +1,7 @@
 import XCTest
 import SwiftUI
+import UIKit
+import AVFoundation
 @preconcurrency import Shared
 @testable import iosApp
 
@@ -565,6 +567,130 @@ final class IOSConversationStorePersistenceTests: IOSConversationStoreTestCase {
 
 @MainActor
 final class VoiceMessageTests: IOSAgentToolEngineTestCase {
+    func testVoiceReceiptReplacesRecordingButKeepsPendingWorkAndApproval() throws {
+        let clip = VoiceClip(url: URL.temporaryDirectory.appending(path: "reply.mp3"), seconds: 20, transcript: "晚安")
+        let audio = try clip.part()
+        let user = userMessage("再发一条")
+        func pending(_ name: String) -> UIMessagePart.Tool {
+            UIMessagePart.Tool(toolCallId: name, toolName: name, input: "{}", output: [],
+                               approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        }
+        let recording = pending(VoiceMessageTool.name)
+        let search = pending("web_search")
+        func entry(_ parts: [UIMessagePart]) throws -> NativeTimelineEntry {
+            let message = IOSChatForegroundFixtures.assistantMessage(parts: parts)
+            let id = ChatMessageProjector.messageId(for: message)
+            let projection = NativeTimelineProjector.build(messages: [user, message], event: .toolResultAppended,
+                isGenerationActive: true, streamedMessageIDs: [id], liveTaskTailIDs: [id])
+            return try XCTUnwrap(projection.messageEntry(for: id))
+        }
+        func status(_ row: NativeTimelineEntry, _ kind: ChatActivityIslandState.Kind, tool: UIMessagePart.Tool?) -> Bool {
+            let activity = ChatTimelineActivity(anchorMessageID: row.messageId ?? row.id, hasAssistant: true,
+                presentation: .activity(kind: kind, title: "录一段话给你…", systemImage: "mic", tint: .amber),
+                tool: tool, taskSlot: nil, plannedStages: [], stagePlanStartedUptime: nil,
+                liveReasoningSummary: nil, tracksTaskLiveness: false, showsThought: false)
+            return activity.shouldDisplayBelow(row)
+        }
+        XCTAssertTrue(try entry([recording]).isGlobalStatusOnly)
+        let row = try entry([audio])
+        XCTAssertFalse(row.isGlobalStatusOnly)
+        XCTAssertFalse(row.isAwaitingSegmentedFirstBlock)
+        XCTAssertFalse(row.isAssistantContinuation)
+        XCTAssertFalse(status(row, .tool, tool: recording))
+        XCTAssertFalse(status(row, .generating, tool: nil))
+        XCTAssertFalse(status(row, .thinking, tool: nil))
+        XCTAssertTrue(status(row, .awaitingUser, tool: nil))
+        XCTAssertTrue(status(row, .tool, tool: search))
+        XCTAssertTrue(status(try entry([audio, search]), .tool, tool: recording))
+        let captioned = try entry([UIMessagePart.Text(text: "听听看", metadata: nil), audio])
+        XCTAssertFalse(status(captioned, .tool, tool: recording))
+        XCTAssertFalse(captioned.isAwaitingSegmentedFirstBlock)
+    }
+
+    func testVoiceBarFadesOnceWithoutRestartingSegmentedHeader() async throws {
+        let suite = "VoiceEntrance-\(UUID().uuidString)"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        preferences.set(IOSChatReplyDeliveryMode.segmentedBlocks.rawValue, forKey: IOSDisplayPreferenceKeys.replyDeliveryMode)
+        preferences.set(true, forKey: IOSDisplayPreferenceKeys.agentName)
+        IOSChatRenderPreferences.shared.syncFromDefaults(preferences)
+        defer { IOSChatRenderPreferences.shared.syncFromDefaults(.standard) }
+        let clip = VoiceClip(url: URL.temporaryDirectory.appending(path: "bar.mp3"), seconds: 20, transcript: "晚安")
+        let message = IOSChatForegroundFixtures.assistantMessage(parts: [try clip.part()])
+        let id = ChatMessageProjector.messageId(for: message)
+        let host = UIHostingController(rootView: MessageBubbleView(message: message, isGenerating: true,
+            isChatGenerationActive: true, isLastMessage: true, hasEverStreamed: true)
+            .frame(width: 345, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+            .environment(\.scenePhase, .active))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let key = "\(id):voice:bar.mp3"
+        for _ in 0..<50 where !ChatLiveEntranceRegistry.hasRevealed(key) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(ChatLiveEntranceRegistry.hasRevealed(key))
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed("\(id):segmented-header"))
+        XCTAssertGreaterThan(host.sizeThatFits(in: CGSize(width: 345, height: 500)).height,
+                             VoiceMessageBar.barHeight + ChatLayout.assistantPartSpacing)
+    }
+
+    func testProactiveVoiceKeepsOnlyDistinctCaption() throws {
+        let json = #"{"seq":3,"id":"ev1","kind":"proactive_message","text":"听听看","voiceMessage":{"version":"voice-msg-v1","maxDurationSeconds":60,"estimatedDurationSeconds":3,"transcript":"早点睡","pureVoice":false}}"#
+        let event = try JSONDecoder().decode(MacGatewayCloudDialogueEvent.self, from: Data(json.utf8))
+        let voice = try XCTUnwrap(event.voiceMessage)
+        XCTAssertFalse(voice.pureOnly(event.text))
+        XCTAssertTrue(voice.pureOnly("  早点睡\n"))
+        XCTAssertTrue(voice.pureOnly("  "))
+    }
+
+    func testCloudVoiceUsesSystemClipWithoutAttachmentOrPaidProvider() async throws {
+        let eventID = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: eventID))
+        defer { defaults.removePersistentDomain(forName: eventID) }
+        let store = IOSSharedSettingsStore(userDefaults: defaults, loadCredential: { _ in nil },
+                                          storeCredential: { _, _ in false }, deleteCredential: { _ in false })
+        XCTAssertEqual(store.activeTtsProfile().provider, .system)
+        let voice = DialogueVoiceMessage(version: "voice-msg-v1", transcript: "今晚早点休息。", estimatedDurationSeconds: 2,
+                                         maxDurationSeconds: 60, audioAttachmentId: nil, pureVoice: true)
+        XCTAssertTrue(voice.pureOnly("不重复显示"))
+        let clip = try await VoiceMessageTool.resolve(voice.transcript, store: store, eventID: eventID)
+        defer { try? FileManager.default.removeItem(at: clip.url) }
+        XCTAssertTrue((1...60).contains(clip.seconds))
+        XCTAssertEqual(clip.transcript, voice.transcript)
+        let file = try AVAudioFile(forReading: clip.url)
+        XCTAssertGreaterThan(Double(file.length) / file.fileFormat.sampleRate, 0.25)
+        let cached = try await VoiceMessageTool.resolve(voice.transcript, store: nil, eventID: eventID)
+        XCTAssertEqual(cached, clip)
+
+        let liveKey = "cloud-entry:\(eventID)"
+        let historyKey = "history-entry:\(eventID)"
+        let row = CloudVoiceRow(eventID: eventID, voice: voice, text: "不重复显示") { text in
+            XCTFail("纯语音不得重复显示文字")
+            return Text(verbatim: text)
+        }
+        let host = UIHostingController(rootView: VStack {
+            row.chatLiveEntrance(key: historyKey, isLive: false)
+            row.chatLiveEntrance(key: liveKey, isLive: true)
+        }.environment(\.scenePhase, .active))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let suffix = ":voice:\(clip.url.lastPathComponent)"
+        for _ in 0..<50 where !ChatLiveEntranceRegistry.hasRevealed(liveKey + suffix) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(ChatLiveEntranceRegistry.hasRevealed(liveKey + suffix))
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(historyKey + suffix))
+        XCTAssertFalse(ChatLiveEntranceRegistry.hasRevealed(suffix))
+    }
+
     func testVoiceBarLayout() throws {
         let bars = VStack(alignment: .leading, spacing: 8) {
             ForEach([1, 14, 60], id: \.self) { seconds in

@@ -666,34 +666,38 @@ struct CloudVoiceRow<Content: View>: View {
     let text: String
     let content: (String) -> Content
     @State private var clip: VoiceClip?
-    @State private var failed = false
+    @State private var resolvedEventID: String?
+    @Environment(\.markdownLayoutInvalidationID) private var rowID
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if !voice.pureOnly(text) { content(text) }
-            if let clip {
-                VoiceMessageBar(clip: clip)
-            } else if failed {
-                content(voice.transcript)
-            } else {
+            if resolvedEventID != eventID {
                 Text("录一段话给你…").foregroundStyle(AmberTheme.muted)
+                    .frame(minHeight: VoiceMessageBar.barHeight)
+                    .transition(.identity)
+            } else if let clip {
+                VoiceMessageBar(clip: clip).id(clip.url)
+            } else {
+                content(voice.transcript)
             }
         }
         .task(id: eventID) {
-            clip = nil
-            failed = false
+            guard resolvedEventID != eventID else { return }
             let result = try? await VoiceMessageTool.resolve(voice.transcript,
                 store: MacGatewayStore.shared.boundSharedSettings, eventID: eventID, attachment: voice.audioAttachmentId)
             guard !Task.isCancelled else { return }
+            if let rowID { ChatTimelineRowLayoutInvalidation.markRowDirty(rowID) }
             clip = result
-            failed = result == nil
+            resolvedEventID = eventID
         }
     }
 }
 
 extension DialogueVoiceMessage {
     func pureOnly(_ text: String) -> Bool {
-        pureVoice == true || text.trimmingCharacters(in: .whitespacesAndNewlines) == transcript
+        let caption = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return pureVoice == true || caption.isEmpty || caption == transcript.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -838,6 +842,7 @@ struct VoiceMessageBar: View {
     @State private var player = ChatAudioPlayback()
     @Environment(\.markdownLayoutInvalidationID) private var rowID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.chatLiveEntranceKey) private var entranceKey
     @State private var interaction = VoiceBarInteraction()
     @State private var notice: String?
     @MainActor static weak var active: ChatAudioPlayback?
@@ -903,6 +908,7 @@ struct VoiceMessageBar: View {
             }
             if let notice { Text(verbatim: notice).font(.caption).foregroundStyle(AmberTheme.muted) }
         }
+        .chatLiveEntrance(key: "\(entranceKey ?? ""):voice:\(clip.url.lastPathComponent)", isLive: entranceKey != nil)
         .onAppear {
             interaction.heard = UserDefaults.standard.bool(forKey: heardKey)
             player.onFirstProgress = { seconds in

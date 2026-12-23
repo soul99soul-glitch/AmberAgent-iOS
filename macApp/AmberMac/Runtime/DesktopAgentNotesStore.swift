@@ -75,7 +75,7 @@ struct DesktopProactiveCard: Codable, Equatable, Identifiable, Sendable {
     var feedbackState: String? = nil
 
     static func fromDialogueEvent(_ event: DesktopCloudDialogueEvent) -> DesktopProactiveCard? {
-        guard event.kind == "proactive_message",
+        guard event.kind == "proactive_message", !event.isLegacySilentNote,
               let proactive = event.proactive,
               !proactive.signalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil

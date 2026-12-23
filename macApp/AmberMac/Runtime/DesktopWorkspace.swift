@@ -297,13 +297,13 @@ final class DesktopWorkspace {
 
     var notesWallUnreadCount: Int {
         DesktopNotesWallBuilder.unreadCount(notesState: agentNotes.state,
-            cloudCards: cloudSelf?.dialogueSession?.proactiveCards ?? [])
+            cloudCards: cloudSelf?.proactiveCards ?? [])
     }
 
     func notesWallProjection() -> DesktopNotesWallProjection {
         DesktopNotesWallBuilder.build(
             notesState: agentNotes.state,
-            cloudCards: cloudSelf?.dialogueSession?.proactiveCards ?? [],
+            cloudCards: cloudSelf?.proactiveCards ?? [],
             mainConversationId: resolvedMainConversationID,
             mainPersonaName: agentSoul.displayName,
             specialistBots: specialistBots.bots
@@ -1273,7 +1273,7 @@ final class DesktopWorkspace {
             recordError("这条回复之前没有用户消息，无法重新生成。", owner: conversation.id); return nil
         }
         do {
-            let request = try requestConfiguration(submission: user.mediaForValidation)
+            let request = try requestConfiguration(submission: user.mediaForValidation, chatText: user.text)
             return mutateBranch(messageID: messageID, request: request) { conversation, windowStartSeq, responseID in
                 try await self.storage.regenerateInWindow(conversation, windowStartSeq: windowStartSeq, messageID: messageID, responseID: responseID)
             }
@@ -1290,7 +1290,7 @@ final class DesktopWorkspace {
             recordError("消息内容不能为空。", owner: selectedID); completion?(false); return nil
         }
         do {
-            let request = try requestConfiguration(submission: message.mediaForValidation)
+            let request = try requestConfiguration(submission: message.mediaForValidation, chatText: text)
             return mutateBranch(messageID: messageID, request: request, completion: completion) { conversation, windowStartSeq, responseID in
                 try await self.storage.editMessageInWindow(conversation, windowStartSeq: windowStartSeq, messageID: messageID,
                     textPartIndex: message.editableTextPartIndex ?? 0, text: text, responseID: responseID)
@@ -1457,14 +1457,17 @@ final class DesktopWorkspace {
     }
 
     func requestConfiguration(_ auxiliary: DesktopAuxiliaryModelTask? = nil,
-        conversationID: UUID? = nil, submission: [DesktopMessageAttachment]? = nil) throws -> (DesktopProviderConfiguration, String) {
+        conversationID: UUID? = nil, submission: [DesktopMessageAttachment]? = nil,
+        chatText: String? = nil) throws -> (DesktopProviderConfiguration, String) {
         guard !isStorageReadOnlyLegacyFallback else { throw DesktopRuntimeError.message(Self.readOnlyMessage) }
         let configuration: DesktopProviderConfiguration?
+        var userText: String?
         if let auxiliary { configuration = settings.configuration(for: auxiliary) }
         else {
             let owner = conversationID ?? selectedID
             // A branch or a queued request owns its attachments independently of the live draft.
             let media = submission ?? (owner == selectedID ? pendingAttachments.map(DesktopMessageAttachment.init) : [])
+            if media.isEmpty { userText = chatText }
             let hasImages = media.contains { $0.kind == .image }
                 || (!media.contains { $0.kind == .video || $0.kind == .audio }
                     && conversations.first(where: { $0.id == owner })?.messages.contains(where: { !$0.images.isEmpty }) == true)
@@ -1475,10 +1478,10 @@ final class DesktopWorkspace {
             )
         }
         guard let config = configuration else { throw DesktopRuntimeError.message("请先在设置中添加并选择服务商。") }
-        return try validatedRequest(config)
+        return try validatedRequest(config, chatText: userText)
     }
 
-    func validatedRequest(_ config: DesktopProviderConfiguration) throws -> (DesktopProviderConfiguration, String) {
+    func validatedRequest(_ config: DesktopProviderConfiguration, chatText: String? = nil) throws -> (DesktopProviderConfiguration, String) {
         if !config.usesMagpie { try DesktopSettings.validateEndpoint(config.baseURL) }
         guard !config.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopRuntimeError.message("请先在服务商设置中填写 Model ID。")
@@ -1492,7 +1495,12 @@ final class DesktopWorkspace {
         if let model = resolved.selectedModel,
            let index = resolved.models.firstIndex(where: { $0.id == model.id }) {
             let supported = DesktopThinkingPolicy.supportedLevels(for: model, provider: resolved)
-            resolved.models[index].reasoning = DesktopThinkingPolicy.coercedLevel(model.reasoning, supported: supported)
+            if model.reasoning == .auto, let chatText,
+               let level = ChatTurnGuidance.automaticLevel(for: chatText, supported: supported, name: { $0.rawValue }) {
+                resolved.models[index].reasoning = level
+            } else {
+                resolved.models[index].reasoning = DesktopThinkingPolicy.coercedLevel(model.reasoning, supported: supported)
+            }
         }
         return (resolved, key)
     }
@@ -1659,6 +1667,19 @@ final class DesktopWorkspace {
                                  rendererVersion: DesktopPromptRendererVersion? = nil,
                                  activeProceduralRules: [DesktopProceduralRule]? = nil) throws -> [DesktopMessage] {
         let history = history.map { $0.voiceHistoryMessage.chatContextMessage }
+        let delivered = transientUserPrompt.isEmpty && specialistBots.loadFailure == nil
+            && specialistBots.find(conversationID: conversationID) == nil
+            ? cloudSelf?.storylinePage?.deliveredContext ?? "" : ""
+        let interactive = (toolsEnabled ?? agentTasks.toolsEnabled) && interactiveToolsAllowed != false
+            && configuration.selectedModel?.supportsToolCall != false
+            && specialistBots.loadFailure == nil && specialistBots.find(conversationID: conversationID) == nil
+        let localTurn = interactive && transientUserPrompt.isEmpty && roundtripSystemPrompt.isEmpty && generativeUiRetryPrompt.isEmpty
+        let destinations = localTurn ? cloudSelf?.chatDestinations : nil
+        let mainToolGuidance = interactive ? [
+            cloudSelf?.connection == nil ? "" : "本机 " + ChatTurnGuidance.desktop + ChatTurnGuidance.routing,
+            ChatTurnGuidance.maintenance
+        ].filter { !$0.isEmpty }.joined(separator: "\n") : ""
+        let continuityContext = [continuityContext, delivered, destinations ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
         let effectiveVersion = rendererVersion ?? promptRendererVersion
         let eventPrompt = transientUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         switch effectiveVersion {
@@ -1669,6 +1690,7 @@ final class DesktopWorkspace {
                 conversationID: conversationID,
                 configuration: configuration,
                 continuityContext: continuityContext,
+                mainToolGuidance: mainToolGuidance,
                 roundtripSystemPrompt: roundtripSystemPrompt,
                 generativeUiRetryPrompt: generativeUiRetryPrompt,
                 genUIPolicy: genUIPolicy,
@@ -1681,6 +1703,7 @@ final class DesktopWorkspace {
                 conversationID: conversationID,
                 configuration: configuration,
                 continuityContext: continuityContext,
+                mainToolGuidance: mainToolGuidance,
                 roundtripSystemPrompt: roundtripSystemPrompt,
                 eventPrompt: eventPrompt,
                 generativeUiRetryPrompt: generativeUiRetryPrompt,
@@ -1700,6 +1723,7 @@ final class DesktopWorkspace {
     private func requestMessagesV2(_ history: [DesktopMessage], conversationID: UUID,
                                    configuration: DesktopProviderConfiguration,
                                    continuityContext: String,
+                                   mainToolGuidance: String,
                                    roundtripSystemPrompt: String,
                                    eventPrompt: String,
                                    generativeUiRetryPrompt: String,
@@ -1762,7 +1786,7 @@ final class DesktopWorkspace {
                 hostImmediateAckEnabled: hostImmediateAckEnabled
             )
             // Layer 4B: Session-stable conditional capability modules (zero bloat in casual chat)
-            var layer4BModules: [String] = []
+            var layer4BModules: [String] = mainToolGuidance.isEmpty ? [] : [mainToolGuidance]
             if subagentsEnabled && plugins.isCoreEnabled(.collaborations) {
                 layer4BModules.append(DesktopSoulPromptV2Catalog.delegationModule.trimmingCharacters(in: .newlines))
             }
@@ -1917,6 +1941,7 @@ final class DesktopWorkspace {
     private func requestMessagesV1(_ history: [DesktopMessage], conversationID: UUID,
                                    configuration: DesktopProviderConfiguration,
                                    continuityContext: String,
+                                   mainToolGuidance: String,
                                    roundtripSystemPrompt: String,
                                    generativeUiRetryPrompt: String = "",
                                    genUIPolicy: DesktopGenUIRunPolicy,
@@ -1956,6 +1981,7 @@ final class DesktopWorkspace {
                 enableLiveWidgets: settings.genUILiveWidgetsEnabled
             )
             mainSessionPrompts = [
+                mainToolGuidance,
                 DesktopIntelligentUIRequestPolicy.systemPrompt(
                     enabled: settings.intelligentUIEnabled && !genUIPolicy.semanticGeneration
                 ),

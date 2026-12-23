@@ -324,7 +324,7 @@ struct CloudProactiveCenterView: View {
         store: CloudProactiveStore? = nil,
         gatewayStore: MacGatewayStore = .shared
     ) {
-        self._store = StateObject(wrappedValue: store ?? CloudProactiveStore(gatewayStore: gatewayStore))
+        self._store = StateObject(wrappedValue: store ?? (gatewayStore === MacGatewayStore.shared ? .shared : CloudProactiveStore(gatewayStore: gatewayStore)))
         self.gatewayStore = gatewayStore
     }
 
@@ -344,7 +344,7 @@ struct CloudProactiveCenterView: View {
         .tint(AmberTheme.accent)
         .task(id: gatewayStore.slot(for: .cloud).connection) {
             pendingWatchRevocation = nil
-            await store.refreshSummary()
+            await reload()
         }
         .task(id: gatewayStore.slot(for: .cloud).shareCalendarUpcomingEnabled) {
             await refreshRoutineMeetingCandidates()
@@ -420,7 +420,7 @@ struct CloudProactiveCenterView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button {
-                Task { await store.refreshSummary() }
+                Task { await reload() }
             } label: {
                 if store.isLoading {
                     ProgressView()
@@ -449,6 +449,7 @@ struct CloudProactiveCenterView: View {
                     deviceContextGentleNotice
                 }
 
+                if !store.storylines.isEmpty { storylineSection }
                 if let summary = store.summary {
                     let snapshot = CloudProactiveCenterPresentation.makeSnapshot(
                         summary: summary,
@@ -468,7 +469,7 @@ struct CloudProactiveCenterView: View {
                         activeMailWatchesSection(summary.mailWatches)
                     }
 
-                    if pendingWakeups.isEmpty && summary.monitors.isEmpty && summary.mailWatches.isEmpty {
+                    if store.storylines.isEmpty && pendingWakeups.isEmpty && summary.monitors.isEmpty && summary.mailWatches.isEmpty {
                         proactiveHomeQuietEmptyCard
                     }
 
@@ -486,7 +487,7 @@ struct CloudProactiveCenterView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 48)
-                } else {
+                } else if store.storylines.isEmpty {
                     emptyUnloadedCard
                 }
             }
@@ -494,8 +495,43 @@ struct CloudProactiveCenterView: View {
         }
         .scrollIndicators(.hidden)
         .refreshable {
-            await store.refreshSummary()
+            await reload()
             await refreshRoutineMeetingCandidates()
+        }
+    }
+
+    private func reload() async {
+        await store.refreshSummary()
+        await store.refreshStorylines(showError: true)
+    }
+
+    private var storylineSection: some View {
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "替你挂着的事")
+            AmberFormGroup {
+                ForEach(Array(store.storylines.enumerated()), id: \.element.id) { index, line in
+                    if index > 0 { MacGatewayRowDivider() }
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: line.displayTitle)
+                                .font(.body.weight(.medium)).lineLimit(2)
+                            Text(verbatim: line.currentState).font(.caption).foregroundStyle(AmberTheme.muted).lineLimit(2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if line.canManage == true {
+                            Menu {
+                                Button("停止跟进") { Task { await store.stopStoryline(line, delete: false) } }
+                                Button("删除", role: .destructive) { Task { await store.stopStoryline(line, delete: true) } }
+                            } label: {
+                                Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel("管理跟进")
+                            .disabled(store.busyStorylines.contains(line.id))
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                }
+            }
         }
     }
 

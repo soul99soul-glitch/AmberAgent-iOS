@@ -523,6 +523,14 @@ enum UnifiedDelegatedTimelineRow: Identifiable, Equatable {
         }
     }
 
+    var continuationResultKey: String? {
+        guard case let .turn(run, _, _) = self, run.isBackgroundContinuation,
+              run.badge == .completed || run.badge == .failed,
+              let conversation = run.conversationId, let request = run.requestId else { return nil }
+        return UnifiedDelegationResultKey.make(role: .cloud, conversationId: conversation,
+                                              requestId: request, workItemId: run.workItemId)
+    }
+
     private var sequence: Int64 {
         switch self {
         case let .turn(run, _, _): run.sortSeq
@@ -560,6 +568,10 @@ enum UnifiedDelegatedTimelineRow: Identifiable, Equatable {
                     (event.causedByRequestId != nil && event.causedByRequestId == run.requestId) ||
                     (event.workItemId != nil && event.workItemId == run.workItemId)
                 )
+            }
+            if owningTurn?.isBackgroundContinuation == true {
+                if event.kind == .userMessage { continue }
+                if event.kind == .taskResult, owningTurn?.resultText != nil { continue }
             }
             result.append(.event(event, history.timelineDate(for: event) ?? owningTurn?.timelineDate))
         }
@@ -699,38 +711,40 @@ struct UnifiedDelegatedTimelineRowView: View, @MainActor Equatable {
                 switch row {
                 case let .turn(run, attached, animate):
                     let targetSlot = store.slot(for: run.endpointRole)
-                    UnifiedDelegatedTimelineTurnView(
-                        run: run,
-                        shouldAnimateResultEntrance: animate,
-                        onRecheckPending: {
-                            performAction { try await targetSlot.recheckPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId).get() }
-                        },
-                        onCancelPending: {
-                            performAction {
-                                guard await targetSlot.cancelPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId) else {
-                                    throw MacGatewayError.server(macGatewayL("未能确认取消，请重新核对 \(run.endpointRole.displayName) 状态"))
+                    if !run.isBackgroundContinuation || !attached.contains(where: { $0.isUnifiedDelegationTerminal }) {
+                        UnifiedDelegatedTimelineTurnView(
+                            run: run,
+                            shouldAnimateResultEntrance: animate,
+                            onRecheckPending: {
+                                performAction { try await targetSlot.recheckPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId).get() }
+                            },
+                            onCancelPending: {
+                                performAction {
+                                    guard await targetSlot.cancelPendingMacSubmission(requestId: run.requestId, workItemId: run.workItemId) else {
+                                        throw MacGatewayError.server(macGatewayL("未能确认取消，请重新核对 \(run.endpointRole.displayName) 状态"))
+                                    }
                                 }
+                            },
+                            onRecheckUnknown: {
+                                if let id = run.workItemId { performAction { _ = try await targetSlot.recheckOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
+                            },
+                            onRetryUnknown: {
+                                if let id = run.workItemId { performAction { _ = try await targetSlot.retryOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
+                            },
+                            onAbandonUnknown: {
+                                if let id = run.workItemId { _ = targetSlot.abandonOutcomeUnknownCloudWorkItem(workItemId: id) }
+                            },
+                            onFollowup: {
+                                if let id = run.workItemId { onFollowup(id, run.endpointRole) }
+                            },
+                            onStop: {
+                                if let id = run.workItemId { performAction { _ = try await targetSlot.stopCloudWorkItem(workItemId: id).get() } }
+                            },
+                            onOpenApproval: {
+                                if let approval = run.pendingApproval { onOpenApproval(approval) }
                             }
-                        },
-                        onRecheckUnknown: {
-                            if let id = run.workItemId { performAction { _ = try await targetSlot.recheckOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
-                        },
-                        onRetryUnknown: {
-                            if let id = run.workItemId { performAction { _ = try await targetSlot.retryOutcomeUnknownCloudWorkItem(workItemId: id).get() } }
-                        },
-                        onAbandonUnknown: {
-                            if let id = run.workItemId { _ = targetSlot.abandonOutcomeUnknownCloudWorkItem(workItemId: id) }
-                        },
-                        onFollowup: {
-                            if let id = run.workItemId { onFollowup(id, run.endpointRole) }
-                        },
-                        onStop: {
-                            if let id = run.workItemId { performAction { _ = try await targetSlot.stopCloudWorkItem(workItemId: id).get() } }
-                        },
-                        onOpenApproval: {
-                            if let approval = run.pendingApproval { onOpenApproval(approval) }
-                        }
-                    )
+                        )
+                    }
                     // The delegated turn already presents this request's own prompt.
                     ForEach(attached, id: \.timelineOrigin) { event in
                         scopedRow(event, store: targetSlot)
@@ -848,11 +862,13 @@ private struct UnifiedDelegatedTimelineTurnView: View {
     var body: some View {
         let userEntranceKey = run.requestId.map { "unified-user:\($0)" }
         VStack(alignment: .leading, spacing: 0) {
-            ChatUserMessageRow {
-                ChatUserBubble(text: run.promptText)
+            if !run.isBackgroundContinuation {
+                ChatUserMessageRow {
+                    ChatUserBubble(text: run.promptText)
+                }
+                .chatUserSendEntrance(key: userEntranceKey)
+                .padding(.top, 14)
             }
-            .chatUserSendEntrance(key: userEntranceKey)
-            .padding(.top, 14)
 
             ChatAssistantStack {
                 ChatAgentName(sourceSuffix: run.endpointRole.assistantSourceSuffix)
@@ -906,7 +922,9 @@ private struct UnifiedDelegatedTimelineTurnView: View {
                 } else {
                     HStack(alignment: .center, spacing: 8) {
                         AmberCloudTaskProgressRowView(
-                            headline: run.statusLine,
+                            headline: run.isBackgroundContinuation && isLiveProgress
+                                ? (run.isBusy ? "正把这件事交到云端…" : "切到云端继续替你盯着，锁屏也不怕断")
+                                : run.statusLine,
                             isLive: isLiveProgress,
                             outcome: progressOutcome
                         )

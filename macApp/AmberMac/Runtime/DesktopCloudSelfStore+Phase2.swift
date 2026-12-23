@@ -414,6 +414,10 @@ extension DesktopCloudSelfStore {
                 _ = await pollCrossDeviceInboxOnce()
             }
             await dialogueSession?.refresh()
+            if dialogueSession?.conversationID != DesktopCloudDialogueProjection.primaryConversationID {
+                await dialogueSession?.refreshProactiveCards()
+            }
+            await refreshProactiveSummary()
 
         default:
             break

@@ -54,6 +54,19 @@ struct ChatTimelineActivityStructuralKey: Equatable, Hashable {
     let anchorMessageID: String
     let isGeneratingKind: Bool
     let currentRoundAssistantMessageID: String?
+    let needsStatusAfterVoice: Bool
+
+    @MainActor
+    func shouldDisplayBelow(_ entry: NativeTimelineEntry) -> Bool {
+        if entry.role == .user { return true }
+        // The final audio snapshot can arrive before the tool/turn status clears.
+        if entry.hasSettledVoiceReply {
+            return needsStatusAfterVoice || entry.assistantTurn?.progress?.hasPendingToolCall == true
+        }
+        if !entry.hasVisibleBodyText || entry.isAwaitingSegmentedFirstBlock { return true }
+        guard isGeneratingKind else { return true }
+        return currentRoundAssistantMessageID.map { $0 != entry.messageId } ?? false
+    }
 }
 
 /// Fine-grained observable carrier owned per chunk host so only the 1-line
@@ -184,18 +197,25 @@ struct ChatTimelineActivity: Equatable {
 
     @MainActor
     var structuralKey: ChatTimelineActivityStructuralKey {
-        ChatTimelineActivityStructuralKey(
+        structuralKey(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    @MainActor
+    private func structuralKey(at uptime: TimeInterval) -> ChatTimelineActivityStructuralKey {
+        let state = resolvedPresentation(at: uptime)
+        let activeTool = taskSlot?.activeToolName ?? tool?.toolName
+        return ChatTimelineActivityStructuralKey(
             anchorMessageID: anchorMessageID,
-            isGeneratingKind: resolvedPresentation(at: ProcessInfo.processInfo.systemUptime).kind == .generating,
-            currentRoundAssistantMessageID: taskSlot?.currentRoundAssistantMessageId
+            isGeneratingKind: state.kind == .generating,
+            currentRoundAssistantMessageID: taskSlot?.currentRoundAssistantMessageId,
+            needsStatusAfterVoice: state.tint == .red || state.kind == .awaitingUser || state.kind == .image ||
+                (state.kind == .tool && activeTool != nil && activeTool != VoiceMessageTool.name)
         )
     }
 
     @MainActor
     func shouldDisplayBelow(_ entry: NativeTimelineEntry, at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        if entry.role == MessageRole.user || !entry.hasVisibleBodyText || entry.isAwaitingSegmentedFirstBlock { return true }
-        guard resolvedPresentation(at: uptime).kind == .generating else { return true }
-        return taskSlot.map { $0.currentRoundAssistantMessageId != entry.messageId } ?? false
+        structuralKey(at: uptime).shouldDisplayBelow(entry)
     }
 }
 

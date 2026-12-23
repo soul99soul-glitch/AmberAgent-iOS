@@ -158,6 +158,25 @@ extension IOSChatBackgroundGenerationCoordinator {
             return
         }
 
+        // Process loss after journaling the cloud request but before closing the
+        // local run must not yield a second, retryable local failure bubble.
+        let cloud = continuationGateway ?? MacGatewayStore.shared
+        await cloud.initialPayloadHydrationTask?.value
+        guard activeBackgroundTasks[requestId] == nil, taskMap()[requestId] == mappedRunId else { return }
+        let continuationID = IOSChatCloudContinuation.requestID(for: mappedRunId)
+        if cloud.cloudDialogueSubmissions.contains(where: {
+            $0.requestId == continuationID && $0.conversationId == job.conversationId.toHexDashString()
+                && $0.isUnifiedDelegation && !$0.isConfirmedNotExecuted
+        }) {
+            if await recordRun(mappedRunId, status: .interrupted, conversationId: job.conversationId,
+                               interruptedReason: "cloud_continuation") {
+                finish(runId: mappedRunId, requestId: requestId)
+            } else {
+                releaseRuntimeOwnership(requestId: requestId)
+            }
+            return
+        }
+
         // 没有可重放的 cursor；把 handoff 快照收口为一次明确的可重试
         // 失败；durable 终态成功后才摘除 request owner。
         _ = await persistExpirationFailure(

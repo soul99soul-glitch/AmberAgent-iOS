@@ -325,6 +325,7 @@ struct DesktopTranscript: View {
                             ] ?? [:],
                             onToggleSupplement: { if let taskToken { workspace.toggleSupplementTarget(taskToken) } },
                             onStopTask: { if let taskToken { workspace.stopTask(taskToken) } else { workspace.stop(message.id) } },
+                            watchStore: specialistBot == nil && message.role == .user && !message.text.isEmpty ? workspace.cloudSelf : nil,
                             onReply: { workspace.startReply(to: message, in: conversation.id) },
                             onToggleReaction: { emoji in workspace.toggleUserReaction(emoji: emoji, on: message.id, in: conversation.id) },
                             onTapQuote: { replyTo in
@@ -886,6 +887,8 @@ private struct DesktopMessageRow: View, Equatable {
     let animatedReactionSequences: [String: Int64]
     let onToggleSupplement: () -> Void
     let onStopTask: () -> Void
+    let watchStore: DesktopCloudSelfStore?
+    @State private var watchSource: DesktopCloudConnection?
     let onReply: () -> Void
     let onToggleReaction: (String) -> Void
     let onTapQuote: (DesktopReplyTo) -> Bool
@@ -916,6 +919,7 @@ private struct DesktopMessageRow: View, Equatable {
          assistantDisplayName: String? = nil, specialistEmoji: String? = nil,
          collaborations: DesktopCollaborations? = nil, animatedReactionSequences: [String: Int64] = [:],
          onToggleSupplement: @escaping () -> Void = {}, onStopTask: @escaping () -> Void = {},
+         watchStore: DesktopCloudSelfStore? = nil,
          onReply: @escaping () -> Void = {},
          onToggleReaction: @escaping (String) -> Void = { _ in },
          onTapQuote: @escaping (DesktopReplyTo) -> Bool = { _ in false },
@@ -940,6 +944,7 @@ private struct DesktopMessageRow: View, Equatable {
         self.animatedReactionSequences = animatedReactionSequences
         self.onToggleSupplement = onToggleSupplement
         self.onStopTask = onStopTask
+        self.watchStore = watchStore
         self.onReply = onReply
         self.onToggleReaction = onToggleReaction
         self.onTapQuote = onTapQuote
@@ -963,6 +968,7 @@ private struct DesktopMessageRow: View, Equatable {
                 && lhs.isTaskStopping == rhs.isTaskStopping
                 && lhs.assistantDisplayName == rhs.assistantDisplayName
                 && lhs.specialistEmoji == rhs.specialistEmoji
+                && lhs.watchStore === rhs.watchStore
                 && lhs.collaborations === rhs.collaborations
                 && lhs.animatedReactionSequences == rhs.animatedReactionSequences
                 && lhs.settings === rhs.settings && lhs.speech === rhs.speech && lhs.shelf === rhs.shelf
@@ -1239,6 +1245,11 @@ private struct DesktopMessageRow: View, Equatable {
             segmentedSettleTask = nil
         }
         .contextMenu { messageActions }
+        .sheet(isPresented: Binding(get: { watchSource != nil }, set: { if !$0 { watchSource = nil } })) {
+            if let watchStore, let source = watchSource {
+                DesktopWatchPublicTopicSheet(store: watchStore, connection: source, owner: conversationID, anchor: message)
+            }
+        }
         .alert("无法朗读", isPresented: Binding(get: { speechError != nil }, set: { if !$0 { speechError = nil } })) {
             Button("好", role: .cancel) { speechError = nil }
         } message: { Text(speechError ?? "") }
@@ -1462,7 +1473,10 @@ private struct DesktopMessageRow: View, Equatable {
             })
     }
 
-    private var messageActions: some View {
+    @ViewBuilder private var messageActions: some View {
+        if let source = watchStore?.connection {
+            Button("跟进公开动态…", systemImage: "binoculars") { watchSource = source }
+        }
         DesktopMessageActionItems(message: message, speech: speech, mutationsDisabled: mutationsDisabled,
             isPinned: pinnedMessage != nil,
             onTogglePin: {

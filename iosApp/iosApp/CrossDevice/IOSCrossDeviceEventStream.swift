@@ -643,13 +643,26 @@ extension MacGatewayStore {
             guard let dialogueEvent = try? decoder.decode(MacGatewayCloudDialogueEvent.self, from: envelope.payloadData) else { return }
             markScopedConversationDelegated(dialogueEvent.conversationId ?? envelope.conversationId)
             routeStreamedScopedDialogueEvent(dialogueEvent)
+            // A private event is visible only through the scoped reader. It cannot
+            // establish a public cursor, even when the two sequences are adjacent.
+            guard !dialogueEvent.privateAudienceOnly else { return }
+            while dialogueEvent.seq > cloudDialogueCursor, dialogueEvent.seq - cloudDialogueCursor > 1 {
+                let previous = cloudDialogueCursor
+                _ = await pollCloudDialogueEvents(reconcileSubmissions: false)
+                guard self.client === streamClient, crossDeviceEventStreamGeneration == generation,
+                      !Task.isCancelled else { return }
+                if cloudDialogueCursor <= previous { break }
+                if cloudDialogueCursor >= dialogueEvent.seq { return }
+            }
+            // Keep the live bubble if HTTP failed, but leave the gap recoverable.
             let nextCursor = max(cloudDialogueCursor, dialogueEvent.seq)
             let page = MacGatewayCloudDialogueEventsPage(
                 items: [dialogueEvent],
                 nextCursor: nextCursor,
                 conversationId: cloudDialogueConversationId ?? envelope.conversationId
             )
-            if ingestCloudDialogueEventsPage(page, requestedAfter: cloudDialogueCursor, limit: 100, skipSoulSync: false) {
+            if ingestCloudDialogueEventsPage(page, requestedAfter: cloudDialogueCursor,
+                                               advanceCursor: nextCursor - cloudDialogueCursor <= 1) {
                 persistCloudDialogueState()
                 notifyWatchRemoteStateChanged()
             }
@@ -732,6 +745,9 @@ extension MacGatewayStore {
             await boundRuleStore.syncFromGateway(syncClient: client, accept: { self.client === client })
         case "proactive":
             _ = await pollCloudDialogueEvents(reconcileSubmissions: false)
+            if self === MacGatewayStore.shared.slot(for: .cloud), self.client === client {
+                await CloudProactiveStore.shared.refreshStorylines()
+            }
         default:
             break
         }

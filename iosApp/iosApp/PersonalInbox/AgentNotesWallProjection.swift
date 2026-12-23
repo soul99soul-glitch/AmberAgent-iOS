@@ -153,6 +153,7 @@ enum AgentNotesWallBuilder {
     static func buildProjection(
         notesState: AgentNotesState,
         cloudProactiveEvents: [MacGatewayCloudDialogueEvent] = [],
+        silentNotes: [CloudSilentNote] = [],
         cloudProactiveFeedbackBySignalId: [String: CloudProactiveFeedbackAction] = [:],
         mainConversationId: String = "",
         mainPersonaName: String = AgentSoulStore.defaultDisplayName,
@@ -222,7 +223,7 @@ enum AgentNotesWallBuilder {
         // 2. Cloud Proactive cards projected directly onto the wall (deduplicated by signalId, latest wins).
         var latestBySignalId: [String: MacGatewayCloudDialogueEvent] = [:]
         var orderedSignalIds: [String] = []
-        for event in cloudProactiveEvents where event.kind == .proactiveMessage {
+        for event in cloudProactiveEvents where event.kind == .proactiveMessage && !event.isLegacySilentNote {
             let signalId = event.proactiveSignalId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
                 ?? event.id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !signalId.isEmpty else { continue }
@@ -295,6 +296,21 @@ enum AgentNotesWallBuilder {
                     cloudEvent: event
                 )
             )
+        }
+
+        // Silent notes have no dialogue event, reaction target or unread alert.
+        var seen = Set(orderedSignalIds)
+        for note in silentNotes.sorted(by: { $0.recordedAtEpochMs > $1.recordedAtEpochMs }) {
+            let id = note.signalId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, note.isPrivate != true, !archivedCloudSet.contains(id),
+                  cloudProactiveFeedbackBySignalId[id] != .dismiss, cloudProactiveFeedbackBySignalId[id] != .muteTopic,
+                  seen.insert(id).inserted else { continue }
+            allEntries.append(NotesWallEntry(
+                id: "cloud:\(id)", rawId: id, isCloudCard: true, authorBotId: nil, authorName: resolvedMainName,
+                authorAvatarEmoji: nil, isMainPersona: true, title: note.title, body: note.summary,
+                createdAtMs: note.recordedAtEpochMs, conversationId: validMainConvId,
+                pinned: pinnedCloudSet.contains(id), read: true, sourceKind: .cloudProactive, cloudEvent: nil
+            ))
         }
 
         let sorted = allEntries.sorted { lhs, rhs in
@@ -375,6 +391,7 @@ enum AgentNotesWallBuilder {
         let cloudDialogueSignature: Int
         let cloudFollowupCount: Int
         let cloudFollowupSignature: Int
+        let silentNotes: [CloudSilentNote]
         let mainConversationId: String
         let mainPersonaName: String
         let specialistBotsSignature: Int
@@ -412,6 +429,7 @@ enum AgentNotesWallBuilder {
         let cloudSlot = gateway.slot(for: .cloud)
         let dialogueEvents = cloudSlot.cloudDialogueEvents
         let followupEvents = cloudSlot.cloudWallFollowupEvents
+        let silentNotes = gateway === MacGatewayStore.shared ? CloudProactiveStore.shared.silentNotes : []
         let mainConversationId = specialistBotStore.mainConversationId ?? ""
         let mainPersonaName = agentSoulStore.displayName
         let bots = specialistBotStore.bots
@@ -432,6 +450,7 @@ enum AgentNotesWallBuilder {
             cloudDialogueSignature: cloudEventsSignature(dialogueEvents),
             cloudFollowupCount: followupEvents.count,
             cloudFollowupSignature: cloudEventsSignature(followupEvents),
+            silentNotes: silentNotes,
             mainConversationId: mainConversationId,
             mainPersonaName: mainPersonaName,
             specialistBotsSignature: botsHasher.finalize(),
@@ -443,6 +462,7 @@ enum AgentNotesWallBuilder {
         let built = buildProjection(
             notesState: notesStore.state,
             cloudProactiveEvents: dialogueEvents + followupEvents,
+            silentNotes: silentNotes,
             mainConversationId: mainConversationId,
             mainPersonaName: mainPersonaName,
             specialistBots: bots,

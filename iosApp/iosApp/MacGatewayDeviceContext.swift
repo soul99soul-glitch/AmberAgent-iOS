@@ -316,6 +316,9 @@ extension MacGatewayStore {
             await refreshRelayInbox()
             await resumePendingRoundtripsIfNeeded()
             await pollCloudDialogueCatchUp()
+            if self === MacGatewayStore.shared.slot(for: .cloud), self.client === client {
+                await CloudProactiveStore.shared.refreshStorylines()
+            }
         }
     }
 

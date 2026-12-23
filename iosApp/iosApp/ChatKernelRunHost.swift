@@ -327,7 +327,7 @@ final class ChatKernelRunHost {
         // Preserve the user's raw choice before AUTO is resolved to a model default.
         // Actual phone activity is checked by the engine at each request boundary.
         phoneAutomaticReasoning = (phoneControlClaimEligible || phoneControlClaimed)
-            && runSettings?.getCurrentAssistant().reasoningLevel == .auto_
+            && runSettings?.chatReasoningChoice(model: params.model) == .auto_
         // Phone loops switch to total=-1 upon lazy claim; ordinary turns keep the 4-stage bar.
         backgroundExecution.updateProgress(
             runId,
@@ -843,7 +843,8 @@ final class ChatKernelRunHost {
     @discardableResult
     func handoffCurrentGenerationToBackground(
         conversationStore: IOSConversationStore?,
-        honorKeepAliveLease: Bool = false
+        honorKeepAliveLease: Bool = false,
+        leaseExpired: Bool = false
     ) -> Bool {
         if honorKeepAliveLease && bindings.hasLiveVoiceConsumer() { return false }
         // This host owns the roundtrip terminal callback. The detached worker has no return address.
@@ -864,7 +865,7 @@ final class ChatKernelRunHost {
             return false
         }
         guard canHandoffActiveTool,
-              let handoff = ChatRunBackgroundHandoffBuilder.displaySnapshot(
+              var handoff = ChatRunBackgroundHandoffBuilder.displaySnapshot(
                   backgroundHandoff,
                   messages: bindings.getMessages(),
                   baseline: displayBaseline
@@ -879,6 +880,8 @@ final class ChatKernelRunHost {
         }
         guard !(handoff.providerSetting is ProviderSetting.Google) else { return false }
 
+        handoff.checkCloudOnStart = leaseExpired || (honorKeepAliveLease
+            && backgroundExecution.hasUncoveredFailedSubmission(runId))
         let didStart = backgroundExecution.transfer(runId) { [self] in
 #if DEBUG
             if let override = backgroundStartOverrideForTesting {
@@ -1698,7 +1701,8 @@ final class ChatKernelRunHost {
               currentRunId == runId,
               (applicationState ?? UIApplication.shared.applicationState) != .active else { return }
         if handoffCurrentGenerationToBackground(
-            conversationStore: pendingBackgroundConversationStore
+            conversationStore: pendingBackgroundConversationStore ?? toolRuntime.conversationStoreProvider?(),
+            leaseExpired: true
         ) {
             return
         }

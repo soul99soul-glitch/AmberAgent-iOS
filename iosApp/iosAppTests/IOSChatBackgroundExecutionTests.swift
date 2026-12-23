@@ -98,7 +98,8 @@ final class IOSChatBackgroundExecutionTests: XCTestCase {
     }
 
     private func makeRun(
-        timeoutSeconds: TimeInterval = 60,
+        timeoutSeconds: TimeInterval? = 60,
+        cloudObjective: String? = nil,
         modelId: String? = nil,
         reasoningLevel: ReasoningLevel = .off,
         phoneAutomaticReasoning: Bool = false,
@@ -129,14 +130,17 @@ final class IOSChatBackgroundExecutionTests: XCTestCase {
             annotations: [], createdAt: Kotlinx_datetimeLocalDateTime(
                 year: 2026, month: 9, day: 15, hour: 0, minute: 0, second: 0, nanosecond: 0),
             finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+        let turn = cloudObjective.map { [UIMessage.companion.user(prompt: $0)] } ?? []
+        var fullToolNames = ["tools_list", "workspace_file_read"]
+        if cloudObjective != nil { fullToolNames.append(CrossDeviceToolNames.delegateTo) }
         let handoff = IOSChatBackgroundHandoff(runId: id,
             startedAt: Int64(Date().timeIntervalSince1970 * 1000), inputDigest: id,
             conversationId: conversationId, providerId: setting.id.toHexDashString(), providerSetting: setting,
             params: TextGenerationParams(model: model, temperature: nil, topP: nil, maxTokens: nil,
                 tools: ToolKt.iosToolDeclarations(names: ["tools_list"]), reasoningLevel: reasoningLevel, customHeaders: [], customBody: []),
-            uploadMessages: [systemMessage], displayMessages: [], mode: mode,
+            uploadMessages: [systemMessage] + turn, displayMessages: turn, mode: mode,
             responseId: responseId, generativeUiRequirement: .none, generativeUiFallbackAttempted: false,
-            fullToolNames: ["tools_list", "workspace_file_read"], subAgentTimeoutSeconds: timeoutSeconds,
+            fullToolNames: fullToolNames, subAgentTimeoutSeconds: timeoutSeconds,
             phoneAutomaticReasoning: phoneAutomaticReasoning)
         let recorded = try await IOSDurableRunStore().startChatRun(runId: id,
             startedAt: handoff.startedAt, inputDigest: id, conversationId: conversationId.toHexDashString())
@@ -345,6 +349,58 @@ final class IOSChatBackgroundExecutionTests: XCTestCase {
         XCTAssertTrue(messages?.flatMap(\.parts).contains {
             ($0 as? UIMessagePart.Text)?.text == "finished \(second.handoff.params.model.modelId)"
         } == true)
+    }
+
+    func testUIKitExpirationTransfersApprovedPublicGoalOnceThroughUnifiedCloudTimeline() async throws {
+        let assertions = Assertions()
+        let keepAlive = assertions.keepAlive(audioEnabled: false, foreground: false)
+        let provider = Provider()
+        let recorder = IOSChatCloudContinuationTests.Recorder()
+        let gateway = MacGatewayStore(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)),
+                                      isApplicationInBackground: { true })
+        let connection = MacGatewayConnection(gatewayId: "g", name: "Cloud", addrs: ["example.invalid"],
+                                              port: 443, fingerprint: "fp", deviceId: "i", role: .cloud)
+        gateway.configureForTesting(connection: connection,
+            client: MacGatewayClient(addrs: connection.addrs, port: 443, fingerprint: "fp", token: "fixture",
+                                      transport: { request, _ in try await recorder.response(for: request) }))
+        let coordinator = IOSChatBackgroundGenerationCoordinator(keepAlive: keepAlive, provider: provider,
+                                                                  continuationGateway: gateway)
+        let run = try await makeRun(timeoutSeconds: nil, cloudObjective: "查查月球探测进展，整理一篇长文")
+        defer {
+            gateway.stopCloudDialoguePolling()
+            coordinator.cancelJobs(conversationId: run.handoff.conversationId)
+            try? FileManager.default.removeItem(at: run.directory)
+        }
+
+        let name = CrossDeviceToolNames.delegateTo
+        let arguments = #"{"target":"cloud","task":"整理月球探测公开进展","ifBackgroundExpires":true}"#
+        let owner = run.handoff.conversationId.toHexDashString()
+        let grant = CrossDeviceEgressAuthorization(name: name, arguments: arguments, conversationId: owner,
+            target: connection.gatewayId, pairingDeviceId: connection.deviceId)
+        let started = await coordinator.toolLedger.recordToolCallStarted(runId: run.handoff.runId,
+            toolCallId: "reserve", toolName: name, argsDigest: chatInputDigest(for: arguments), effectClass: .sideEffect)
+        XCTAssertTrue(started)
+        let receipt = await IOSRelayToolService.execute(name: name, arguments: arguments, conversationId: owner,
+                                                        store: gateway, egressAuthorization: grant)
+        let committed = await coordinator.toolLedger.recordToolCallTerminal(runId: run.handoff.runId,
+            toolCallId: "reserve", outcome: "completed", resultPayload: IosToolOutputJsonBridge.shared.encode(
+                parts: [UIMessagePart.Text(text: receipt, metadata: nil)]))
+        XCTAssertTrue(committed)
+        start(run, on: coordinator)
+        try await waitUntil { await provider.hasStarted(run.handoff.params.model.modelId) }
+        XCTAssertTrue(gateway.cloudDialogueSubmissions.isEmpty)
+        let expire = try XCTUnwrap(assertions.expirations.first)
+        expire()
+        expire()
+        try await waitUntil { coordinator.activeJobCount == 0 }
+        let posts = await recorder.bodies
+        XCTAssertEqual(posts.count, 1)
+        XCTAssertEqual(posts.first?.text, "整理月球探测公开进展")
+        XCTAssertEqual(posts.first?.conversationId, owner)
+        XCTAssertEqual(gateway.cloudDialogueSubmissions.first?.receipt?.workItemIds, ["work"])
+        XCTAssertTrue(keepAlive.activeLeaseIds.isEmpty)
+        let calls = await provider.callCount
+        XCTAssertEqual(calls, 1, "A cloud-owned run must never restart the local model")
     }
 
     func testQueuedSystemAssertionDoesNotDelayStartingChildOrFailItAtUIKitExpiration() async throws {

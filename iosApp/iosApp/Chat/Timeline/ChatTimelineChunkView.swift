@@ -176,9 +176,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
         // from chunk layout invalidation; live text updates are isolated in `ChatTimelineLiveActivityRowLeaf`.
         if let key = activityStructuralKey {
             hash.combine(true)
-            hash.combine(key.anchorMessageID)
-            hash.combine(key.isGeneratingKind)
-            hash.combine(key.currentRoundAssistantMessageID)
+            hash.combine(key)
         } else {
             hash.combine(false)
         }
@@ -398,8 +396,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                         }
                     }
                     .padding(.top, suppressesEntryTopSpacing ? 0 : topSpacing)
-                    if let key = activityStructuralKey, activityHere, !statusReplacesEntry, shouldDisplayActivityBelow(entry, key: key) {
-                        // 仅当当前轮气泡正在吐正文时收起进度行（防流式结束 28pt 下坠）；工具执行与次轮思考仍展示在首轮气泡下方。
+                    if let key = activityStructuralKey, activityHere, !statusReplacesEntry, key.shouldDisplayBelow(entry) {
                         let isAfterUserMessage = entry.role == MessageRole.user
                         let showHeaderOnActivity = isAfterUserMessage || (awaitingSegmentedFirstBlock && !entry.isAssistantContinuation)
                         let activityTopSpacing: CGFloat = isAfterUserMessage
@@ -417,17 +414,6 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
             }
             .scrollTargetLayout()
         }
-    }
-
-    private func shouldDisplayActivityBelow(
-        _ entry: NativeTimelineEntry,
-        key: ChatTimelineActivityStructuralKey
-    ) -> Bool {
-        if entry.role == MessageRole.user || !entry.hasVisibleBodyText || entry.isAwaitingSegmentedFirstBlock {
-            return true
-        }
-        guard key.isGeneratingKind else { return true }
-        return key.currentRoundAssistantMessageID.map { $0 != entry.messageId } ?? false
     }
 
     @ViewBuilder

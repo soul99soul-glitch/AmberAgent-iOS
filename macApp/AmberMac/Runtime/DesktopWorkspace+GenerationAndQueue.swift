@@ -158,7 +158,7 @@ extension DesktopWorkspace {
         let currentAnchors = composerSend ? selectedID.flatMap { attachmentDraftAnchors[$0] } ?? [:] : [:]
         guard !text.isEmpty || !currentAttachments.isEmpty else { return }
         do {
-            let request = try requestConfiguration(submission: composerSend ? nil : [])
+            let request = try requestConfiguration(submission: composerSend ? nil : [], chatText: composerSend ? text : nil)
             if selectedID == nil { createConversation() }
             guard let id = selectedID, let index = conversations.firstIndex(where: { $0.id == id }) else { return }
             let pendingReply = composerSend ? pendingReplyDrafts[id] : nil
@@ -380,8 +380,11 @@ extension DesktopWorkspace {
             }
             if !pendingSupplements.isEmpty {
                 do {
-                    let request = try requestConfiguration(conversationID: owner)
                     let messages = try pendingSupplements.map(queuedMessage)
+                    let request = try requestConfiguration(
+                        conversationID: owner, submission: pendingSupplements.flatMap(\.attachments),
+                        chatText: messages.map(\.text).joined(separator: "\n")
+                    )
                     let ids = Set(pendingSupplements.map(\.id))
                     for queueIndex in instructionQueue.indices where ids.contains(instructionQueue[queueIndex].id) {
                         instructionQueue[queueIndex].status = .delivering
@@ -413,8 +416,11 @@ extension DesktopWorkspace {
         }
         guard !pending.isEmpty else { return }
         do {
-            let request = try requestConfiguration(conversationID: owner)
             let messages = try pending.map(queuedMessage)
+            let request = try requestConfiguration(
+                conversationID: owner, submission: pending.flatMap(\.attachments),
+                chatText: messages.map(\.text).joined(separator: "\n")
+            )
             let ids = Set(pending.map(\.id))
             for queueIndex in instructionQueue.indices where ids.contains(instructionQueue[queueIndex].id) {
                 instructionQueue[queueIndex].status = .delivering
@@ -446,7 +452,7 @@ extension DesktopWorkspace {
             let owner = item.conversationID
             guard let convIndex = conversations.firstIndex(where: { $0.id == owner }) else { break }
             do {
-                let request = try requestConfiguration(conversationID: owner, submission: item.attachments)
+                let request = try requestConfiguration(conversationID: owner, submission: item.attachments, chatText: item.text)
                 let userMessage = try queuedMessage(item)
                 instructionQueue[queueIndex].status = .delivering
                 conversations[convIndex].messages.append(userMessage)

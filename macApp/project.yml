@@ -44,6 +44,7 @@ targets:
             subpath: Contents/Library/LaunchAgents
       - path: ../iosApp/iosApp/IOSGeminiProvider.swift
       - path: ../iosApp/iosApp/IOSAntigravityOAuthClient.swift
+      - path: ../iosApp/iosApp/ChatTurnGuidance.swift
       - path: ../iosApp/iosApp/PersonaStatusOwner.swift
       - path: ../iosApp/iosApp/SubAgentPixelSpriteLibrary.swift
       - path: ../iosApp/iosApp/IOSCodexOAuthClient.swift
@@ -220,6 +221,7 @@ targets:
       - path: Preview
         excludes:
           - Info.plist
+      - path: ../iosApp/iosApp/ChatTurnGuidance.swift
       - path: ../iosApp/iosApp/PersonaStatusOwner.swift
       - path: ../iosApp/iosApp/SubAgentPixelSpriteLibrary.swift
       - path: ../iosApp/iosApp/IOSCodexOAuthClient.swift

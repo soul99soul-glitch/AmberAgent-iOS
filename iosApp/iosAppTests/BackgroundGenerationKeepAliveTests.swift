@@ -21,6 +21,7 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
         var expirationHandlers: [() -> Void] = []
 
         var nextTaskId: Int = 1
+        var refusesUIKitTask = false
         var registrationResult = true
         var submitError: Error?
         /// Fail the first N submit attempts, then succeed.
@@ -42,6 +43,7 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
                     begunNames.append(name)
                     events.append("begin")
                     expirationHandlers.append(expiration)
+                    if refusesUIKitTask { return .invalid }
                     let identifier = UIBackgroundTaskIdentifier(rawValue: nextTaskId)
                     nextTaskId += 1
                     return identifier
@@ -619,6 +621,35 @@ final class BackgroundGenerationKeepAliveTests: XCTestCase {
     }
 
     // MARK: - 降级路径
+
+    func testNoAssertionWhenAlreadyInBackgroundDoesNotNeedAnotherNotification() async {
+        let spy = SystemSpy()
+        spy.refusesUIKitTask = true
+        let keepAlive = spy.makeKeepAlive(isApplicationForeground: { false })
+        let expired = expectation(description: "No short window and cannot submit")
+        keepAlive.begin("missing", title: "Amber", subtitle: "", onExpire: { expired.fulfill() })
+        await fulfillment(of: [expired], timeout: 1)
+        XCTAssertFalse(keepAlive.holdsLease("missing"))
+        XCTAssertTrue(spy.submittedRequests.isEmpty)
+    }
+
+    func testBackgroundSubmissionFailureWithoutUIKitNotifiesOwnerOnlyOnce() {
+        let spy = SystemSpy()
+        spy.refusesUIKitTask = true
+        spy.submitError = SubmitFailure()
+        var foreground = true
+        let keepAlive = spy.makeKeepAlive(isApplicationForeground: { foreground })
+        var expirations = 0
+        keepAlive.begin("lost", title: "Amber", subtitle: "", onExpire: { expirations += 1 })
+        keepAlive.expireUncoveredFailedSubmissions()
+        XCTAssertEqual(expirations, 0)
+        foreground = false
+        keepAlive.expireUncoveredFailedSubmissions()
+        keepAlive.expireUncoveredFailedSubmissions()
+        spy.expirationHandlers.first?()
+        XCTAssertEqual(expirations, 1)
+        XCTAssertFalse(keepAlive.holdsLease("lost"))
+    }
 
     func testSubmitFailureKeepsLeaseSoUITaskStillCovers() {
         let spy = SystemSpy()

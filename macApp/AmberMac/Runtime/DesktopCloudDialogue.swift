@@ -17,7 +17,8 @@ struct DesktopCloudDialogueEvent: Codable, Equatable, Sendable {
 
     func body(hasClip: Bool) -> String {
         guard let voice else { return text }
-        let spokenOnly = voice.pureVoice == true || text.isEmpty || text == voice.transcript
+        let caption = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spokenOnly = voice.pureVoice == true || caption.isEmpty || caption == voice.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         if hasClip { return spokenOnly ? "" : text }
         if spokenOnly { return voice.transcript }
         return text.contains(voice.transcript) ? text : text + "\n" + voice.transcript
@@ -50,6 +51,27 @@ struct DesktopCloudDialogueEvent: Codable, Equatable, Sendable {
         var originSignalId: String? = nil
     }
     var proactive: Proactive?
+    var privateAudienceOnly: Bool?
+    var omitOriginSuffix: Bool?
+    var sourceKind: String?
+    var localDeviceId: String?
+    var localConversationId: String?
+    var localAnchorMessageId: String?
+
+    var isLegacySilentNote: Bool {
+        kind == "proactive_message" && privateAudienceOnly != true && proactive?.category == "OPEN_LOOP"
+            && proactive?.urgency?.lowercased() == "digest" && proactive?.silent == true
+    }
+
+    var usesPersonaName: Bool {
+        kind == "proactive_message" &&
+            (omitOriginSuffix == true || sourceKind == "open_loop_storyline" || sourceKind == "spontaneous_checkin")
+    }
+
+    func displayName(_ persona: String) -> String {
+        if isUser { return "你" }
+        return usesPersonaName ? persona : persona + "·云端"
+    }
 
     var origin: DesktopMessageOriginRef? {
         guard let conversationId else { return nil }
@@ -95,6 +117,24 @@ struct DesktopCloudDialogueProjection: Codable, Sendable {
     var features = DesktopDialogueFeatureSupport()
     /// Older cached projections discarded server creation times. Re-read that scope once.
     var timestampVersion: Int? = 1
+    private var silentOrigins: Set<DesktopMessageOriginRef>?
+
+    // Keep only identifiers, so a later reply cannot reintroduce an old digest via its preview.
+    mutating func removeSilentNotes() {
+        for event in messages where event.isLegacySilentNote {
+            if let origin = event.origin {
+                if silentOrigins == nil { silentOrigins = [] }
+                silentOrigins?.insert(origin)
+            }
+        }
+        guard let silentOrigins else { return }
+        messages.removeAll { $0.isLegacySilentNote }
+        for index in messages.indices {
+            if let target = messages[index].replyTo?.originRef, silentOrigins.contains(target) {
+                messages[index].replyTo = nil
+            }
+        }
+    }
 
     var proactiveCards: [DesktopProactiveCard] {
         var seen = Set<String>()
@@ -127,6 +167,7 @@ struct DesktopCloudDialogueProjection: Codable, Sendable {
                 messages.append(event)
             }
         }
+        removeSilentNotes()
         if messages.count > 200 { messages.removeFirst(messages.count - 200) }
         cursor = max(cursor, page.nextCursor)
     }
@@ -202,9 +243,15 @@ extension DesktopCloudClient {
     weak var voiceSettings: DesktopSettings?
     private(set) var voiceClips: [String: VoiceClip] = [:]
     @ObservationIgnored private var requestedVoice = Set<String>()
+    private(set) var failedVoice = Set<String>()
+
+    func displayBody(_ event: DesktopCloudDialogueEvent) -> String {
+        // Don't flash the transcript before a pure voice clip has finished resolving.
+        event.body(hasClip: !failedVoice.contains(event.id))
+    }
 
     func prepareVoice(_ event: DesktopCloudDialogueEvent) async {
-        guard active, let voice = event.voice, !event.id.isEmpty,
+        guard active, !event.isLegacySilentNote, let voice = event.voice, !event.id.isEmpty,
               requestedVoice.insert(event.id).inserted else { return }
         let key = cacheDirectory.lastPathComponent + "/" + event.id
         let attachment = voice.audioAttachmentId?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -212,7 +259,8 @@ extension DesktopCloudClient {
             try await VoiceMessageTool.resolve(voice.transcript, store: voiceSettings, eventID: key,
                                                attachment: attachment?.isEmpty == false ? attachment : nil)
         }
-        guard active, let clip else { return }
+        guard active else { return }
+        guard let clip else { failedVoice.insert(event.id); return }
         voiceClips[event.id] = clip
     }
 
@@ -220,6 +268,7 @@ extension DesktopCloudClient {
         primaryNotesProjection.messages.first { $0.id == id && $0.voice != nil }
     }
     var onRevoked: (() -> Void)?
+    var onProactiveMessage: (() -> Void)?
     var awaitInitialSoul: (@MainActor () async -> Void)?
     var onSoulRevision: (@MainActor (Int64) async -> Void)?
     var onApprovalEvent: (@MainActor (String, Bool) -> Void)?
@@ -228,6 +277,20 @@ extension DesktopCloudClient {
     private var discoveryCursor: Int64 = 0
     private var primaryNotesProjection = DesktopCloudDialogueProjection()
     private var refreshingPrimaryNotes = false
+    private var gapTargets: [String: Int64] = [:]
+    var needsCatchUp: Bool { gapTargets[conversationID] != nil }
+
+    // A second SSE can arrive while the preceding HTTP page is in flight.
+    private func shouldContinue(_ page: DesktopCloudDialoguePage, id: String, after: Int64, target: Int64?) -> Bool {
+        if let latest = gapTargets[id] {
+            if page.nextCursor >= latest {
+                gapTargets[id] = nil
+            } else if page.nextCursor > after || latest != target {
+                return true
+            }
+        }
+        return page.items.count >= 100 && page.nextCursor > after
+    }
     private static let cacheWriter = DispatchQueue(label: "amber.cloud-dialogue.cache", qos: .utility)
     @ObservationIgnored private var pendingCacheWrites: [String: (UUID, DesktopCloudDialogueProjection, DispatchWorkItem)] = [:]
 
@@ -252,6 +315,8 @@ extension DesktopCloudClient {
         active = false
         voiceClips.removeAll()
         requestedVoice.removeAll()
+        failedVoice.removeAll()
+        gapTargets.removeAll()
         historicalConversations = [:]
         for (_, _, write) in pendingCacheWrites.values { write.cancel() }
         pendingCacheWrites.removeAll()
@@ -282,8 +347,9 @@ extension DesktopCloudClient {
 
     private func cachedProjection(_ id: String) -> DesktopCloudDialogueProjection {
         if let (_, pending, _) = pendingCacheWrites[id] { return pending }
-        guard let cached = try? JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: Data(contentsOf: file(id))),
+        guard var cached = try? JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: Data(contentsOf: file(id))),
               cached.timestampVersion == 1 else { return .init() }
+        cached.removeSilentNotes()
         return cached
     }
 
@@ -306,7 +372,12 @@ extension DesktopCloudClient {
             }
         }
         if conversationID == id { projection = new }
-        if id == DesktopCloudDialogueProjection.primaryConversationID { primaryNotesProjection = new }
+        if id == DesktopCloudDialogueProjection.primaryConversationID {
+            primaryNotesProjection = new
+            if new.messages.contains(where: { $0.seq > previous && $0.kind == "proactive_message" }) {
+                onProactiveMessage?()
+            }
+        }
         pendingCacheWrites[id]?.2.cancel()
         let token = UUID()
         let directory = cacheDirectory, destination = file(id)
@@ -373,6 +444,7 @@ extension DesktopCloudClient {
         do {
             while !Task.isCancelled {
                 let previous = projection.cursor
+                let target = gapTargets[id]
                 let (page, features) = try await client.dialoguePage(conversationID: id, after: previous)
                 guard active, selectionVersion == version, !Task.isCancelled else { return }
                 var next = projection
@@ -393,8 +465,12 @@ extension DesktopCloudClient {
                 }
                 refreshError = nil
                 verified = true
-                if page.items.count < 100 || page.nextCursor <= previous {
-                    if let revision = page.soulRevision { await onSoulRevision?(revision) }
+                if !shouldContinue(page, id: id, after: previous, target: target) {
+                    if let revision = page.soulRevision {
+                        await onSoulRevision?(revision)
+                        guard active, selectionVersion == version else { return }
+                        if gapTargets[id] != nil && gapTargets[id] != target { continue }
+                    }
                     break
                 }
             }
@@ -412,19 +488,19 @@ extension DesktopCloudClient {
         refreshingPrimaryNotes = true
         defer { refreshingPrimaryNotes = false }
         do {
-            let version = selectionVersion
             var next = primaryNotesProjection
             while !Task.isCancelled {
                 let previous = next.cursor
+                let target = gapTargets[id]
                 let (page, features) = try await client.dialoguePage(conversationID: id, after: previous)
-                guard active, selectionVersion == version, !Task.isCancelled else { return }
+                guard active, conversationID != id, !Task.isCancelled else { return }
                 if previous > 0, next.features != features {
                     next = .init()
                     continue
                 }
                 next.features = features
                 next.apply(page, conversationID: id)
-                if page.items.count < 100 || page.nextCursor <= previous { break }
+                if !shouldContinue(page, id: id, after: previous, target: target) { break }
             }
             if !Task.isCancelled,
                next.cursor != primaryNotesProjection.cursor || next.features != primaryNotesProjection.features {
@@ -435,10 +511,30 @@ extension DesktopCloudClient {
         }
     }
 
-    /// §2.2: Applies a single `dialogue.event` pushed over SSE `/v2/events/stream` without polling.
+    /// Apply contiguous events immediately. Only the scoped REST feed can prove a gap is complete.
     func applySSEDialogueEvent(_ event: DesktopCloudDialogueEvent) {
         guard active else { return }
         let targetConvId = event.conversationId ?? DesktopCloudDialogueProjection.primaryConversationID
+        let selected = targetConvId == conversationID
+        if selected || targetConvId == DesktopCloudDialogueProjection.primaryConversationID {
+            let cursor = selected ? projection.cursor : primaryNotesProjection.cursor
+            guard event.seq > cursor else { return }
+            if event.seq - cursor > 1 || (selected ? refreshing : refreshingPrimaryNotes) {
+                if !selected, let approvalID = event.approvalId {
+                    // Notes-only pagination must not replay historical approval side effects.
+                    onApprovalEvent?(approvalID, event.id.hasPrefix("approval-resolved:"))
+                }
+                gapTargets[targetConvId] = max(gapTargets[targetConvId] ?? 0, event.seq)
+                Task { [weak self] in
+                    guard let self, self.gapTargets[targetConvId] != nil else { return }
+                    if self.conversationID == targetConvId { await self.refresh() }
+                    else if targetConvId == DesktopCloudDialogueProjection.primaryConversationID {
+                        await self.refreshProactiveCards()
+                    }
+                }
+                return
+            }
+        }
         if event.voice != nil, targetConvId == conversationID || targetConvId == DesktopCloudDialogueProjection.primaryConversationID,
            ["assistant_reply", "task_result", "proactive_message"].contains(event.kind) {
             Task { [weak self] in await self?.prepareVoice(event) }

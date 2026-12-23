@@ -406,6 +406,9 @@ struct CloudProactiveSummary: Codable, Equatable, Sendable {
     var wakeups: [CloudProactiveWakeupRecord] = []
     var openLoopsCount: Int = 0
     var mailWatches: [CloudProactiveMailWatchSummary] = []
+    var activeStorylinesCount = 0
+    var storylines: [CloudStoryline] = []
+    var silentNotes: [CloudSilentNote] = []
 
     init(
         monitors: [CloudProactiveMonitorRecord] = [],
@@ -427,6 +430,7 @@ struct CloudProactiveSummary: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case monitors, webhooks, restraint, recentRuns, wakeups, openLoopsCount, mailWatches
+        case activeStorylinesCount, storylines, silentNotes
     }
 
     init(from decoder: Decoder) throws {
@@ -438,6 +442,9 @@ struct CloudProactiveSummary: Codable, Equatable, Sendable {
         recentRuns = try container.decodeIfPresent([CloudProactiveRunHistoryEntry].self, forKey: .recentRuns) ?? []
         wakeups = try container.decodeIfPresent([CloudProactiveWakeupRecord].self, forKey: .wakeups) ?? []
         openLoopsCount = try container.decodeIfPresent(Int.self, forKey: .openLoopsCount) ?? 0
+        storylines = try container.decodeIfPresent([CloudStoryline].self, forKey: .storylines) ?? []
+        activeStorylinesCount = try container.decodeIfPresent(Int.self, forKey: .activeStorylinesCount) ?? storylines.count
+        silentNotes = try container.decodeIfPresent([CloudSilentNote].self, forKey: .silentNotes) ?? []
         mailWatches = try container.decodeIfPresent([CloudProactiveMailWatchSummary].self, forKey: .mailWatches) ?? []
     }
 }
@@ -595,6 +602,25 @@ extension MacGatewayClient {
             throw MacGatewayError.server("invalid_wakeup_id")
         }
         return encoded
+    }
+
+    func fetchStorylines() async throws -> CloudStorylineFeed {
+        try decode(await send("GET", "/v2/proactive/storylines"))
+    }
+
+    func createStoryline(_ request: CloudStorylineRequest) async throws -> CloudStoryline {
+        struct Receipt: Decodable { let storyline: CloudStoryline }
+        let data = try await sendData("POST", "/v2/proactive/storylines", bodyData: JSONEncoder().encode(request))
+        let receipt: Receipt = try decode(data)
+        guard !receipt.storyline.id.isEmpty else { throw MacGatewayError.invalidResponse }
+        return receipt.storyline
+    }
+
+    func stopStoryline(id: String, delete: Bool) async throws {
+        struct Receipt: Decodable { let id: String; let deleted: Bool?; let muted: Bool? }
+        let path = "/v2/proactive/storylines/" + (try Self.encodeProactivePathSegment(id))
+        let result: Receipt = try decode(await send(delete ? "DELETE" : "POST", delete ? path : path + "/mute"))
+        guard result.id == id, (delete ? result.deleted : result.muted) == true else { throw MacGatewayError.invalidResponse }
     }
 
     func fetchProactiveSummary() async throws -> CloudProactiveSummary {
@@ -780,6 +806,59 @@ final class CloudProactiveStore: ObservableObject {
 
     @Published private var cachedSummary: CloudProactiveSummary?
     private weak var summaryClient: MacGatewayClient?
+    @Published private var cachedFeed: CloudStorylineFeed?
+    private weak var feedClient: MacGatewayClient?
+    private var feedRevision = 0
+    @Published private(set) var busyStorylines = Set<String>()
+
+    var feed: CloudStorylineFeed? {
+        guard let feedClient, feedClient === clientProvider() else { return nil }
+        return cachedFeed
+    }
+
+    var storylines: [CloudStoryline] { feed?.storylines ?? summary?.storylines ?? [] }
+    var silentNotes: [CloudSilentNote] { (feed?.silentNotes ?? []) + (summary?.silentNotes ?? []) }
+
+    func refreshStorylines(showError: Bool = false) async {
+        guard let client = clientProvider() else { return }
+        feedRevision &+= 1
+        let revision = feedRevision
+        do {
+            let updated = try await client.fetchStorylines()
+            guard revision == feedRevision, clientProvider() === client else { return }
+            let changed = feed != updated
+            feedClient = client
+            if changed { cachedFeed = updated }
+        } catch MacGatewayError.notFound {
+            if revision == feedRevision, clientProvider() === client, cachedFeed != nil { cachedFeed = nil }
+        } catch {
+            if showError, revision == feedRevision, clientProvider() === client, !Task.isCancelled { recordError(error) }
+        }
+    }
+
+    func stopStoryline(_ line: CloudStoryline, delete: Bool) async {
+        guard let client = requireClient(), line.canManage == true, storylines.contains(line),
+              busyStorylines.insert(line.id).inserted else { return }
+        defer { busyStorylines.remove(line.id) }
+        do {
+            try await client.stopStoryline(id: line.id, delete: delete)
+            guard clientProvider() === client else { return }
+            feedRevision &+= 1
+            if var updated = feed {
+                updated.storylines.removeAll { $0.id == line.id }
+                updated.deliveredFacts.removeAll { $0.storylineId == line.id }
+                cachedFeed = updated
+            }
+            if var updated = summary {
+                updated.storylines.removeAll { $0.id == line.id }
+                updated.activeStorylinesCount = max(0, updated.activeStorylinesCount - 1)
+                summary = updated
+            }
+            clearErrorIfNeeded()
+        } catch {
+            if clientProvider() === client { recordError(error) }
+        }
+    }
     private weak var loadingClient: MacGatewayClient?
 
     private(set) var summary: CloudProactiveSummary? {

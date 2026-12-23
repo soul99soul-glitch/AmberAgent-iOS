@@ -150,6 +150,7 @@ private struct PersonalNotesWallContent: View {
             if proactiveStore.summary == nil {
                 await proactiveStore.refreshSummary()
             }
+            if gateway === MacGatewayStore.shared { await proactiveStore.refreshStorylines() }
             await cloudSlot.pollCloudDialogueCatchUp()
         }
         .sheet(isPresented: Binding(

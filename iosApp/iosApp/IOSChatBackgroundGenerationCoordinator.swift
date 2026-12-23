@@ -224,6 +224,7 @@ final class IOSChatBackgroundGenerationCoordinator {
     private(set) lazy var toolLedger: IOSAgentRunLedgering = IOSAgentRunLedger(dao: db.agentRuntimeDao())
 
     let keepAlive: BackgroundGenerationKeepAlive
+    let continuationGateway: MacGatewayStore?
     let provider: any IOSAgentTextProvider
 #if DEBUG
     var registerRequestOverrideForTesting: ((String) -> Bool)?
@@ -235,13 +236,16 @@ final class IOSChatBackgroundGenerationCoordinator {
 
     private init() {
         self.keepAlive = .shared
+        self.continuationGateway = nil
         self.provider = IOSChatBackgroundProvider()
         self.registersPersistedTasksOnStart = true
     }
 
     /// Injected executions do not register the App singleton's persisted jobs.
-    init(keepAlive: BackgroundGenerationKeepAlive, provider: any IOSAgentTextProvider) {
+    init(keepAlive: BackgroundGenerationKeepAlive, provider: any IOSAgentTextProvider,
+         continuationGateway: MacGatewayStore? = nil) {
         self.keepAlive = keepAlive
+        self.continuationGateway = continuationGateway
         self.provider = provider
         self.registersPersistedTasksOnStart = false
     }
@@ -567,13 +571,14 @@ final class IOSChatBackgroundGenerationCoordinator {
             saveMiniAppIfPresent: saveMiniAppIfPresent
         )
         remember(runId: handoff.runId, requestId: requestId)
-        startLocalExecution(requestId: requestId, subtitle: handoff.params.model.displayName)
+        startLocalExecution(requestId: requestId, subtitle: handoff.params.model.displayName,
+                            checkCloudOnStart: handoff.checkCloudOnStart)
         return true
     }
 
     /// Like the foreground kernel, child runs start while the App owns them.
     /// KeepAlive alone chooses audio or continued-processing execution rights.
-    func startLocalExecution(requestId: String, subtitle: String) {
+    func startLocalExecution(requestId: String, subtitle: String, checkCloudOnStart: Bool = false) {
         let execution = IOSChatBackgroundExecution(
             identifier: requestId, keepAlive: keepAlive,
             leaseId: chatBackgroundAudioLeaseId(for: requestId)
@@ -595,7 +600,7 @@ final class IOSChatBackgroundGenerationCoordinator {
         }
         Task { @MainActor [weak self] in
             guard let self, self.activeBackgroundTasks[requestId] === execution else { return }
-            await self.handle(execution)
+            await self.handle(execution, checkCloudOnStart: checkCloudOnStart)
         }
     }
 
