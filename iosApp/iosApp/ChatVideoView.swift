@@ -689,8 +689,18 @@ extension DialogueVoiceMessage {
 }
 
 struct VoiceBarInteraction {
-    var expanded = false
+    private(set) var expanded = false
     var heard = false
+
+    var transcriptLabel: String { expanded ? "收起文字" : "转文字" }
+    var transcriptSymbol: String { expanded ? "captions.bubble.fill" : "captions.bubble" }
+
+    mutating func toggleTranscript(rowID: String?) {
+        if let rowID, !rowID.isEmpty {
+            ChatTimelineRowLayoutInvalidation.markRowDirty(rowID, remeasureOnChildUpdate: true)
+        }
+        expanded.toggle()
+    }
 
     mutating func observe(_ time: Double) -> Bool {
         guard time > 0, !heard else { return false }
@@ -702,6 +712,8 @@ struct VoiceBarInteraction {
 struct VoiceMessageBar: View {
     let clip: VoiceClip
     @State private var player = ChatAudioPlayback()
+    @Environment(\.markdownLayoutInvalidationID) private var rowID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var interaction = VoiceBarInteraction()
     @State private var notice: String?
     @MainActor private static weak var active: ChatAudioPlayback?
@@ -710,7 +722,14 @@ struct VoiceMessageBar: View {
     private var heardKey: String { "voice.heard." + clip.url.lastPathComponent }
     private var busy: Bool { VoiceCallSession.appSession.isActive || IOSTTSPlayer.shared.isSpeaking }
 
+    #if DEBUG
+    static var onToggleAvailableForTesting: ((String?, @escaping () -> Void) -> Void)?
+    #endif
+
     var body: some View {
+        #if DEBUG
+        let _ = Self.onToggleAvailableForTesting?(rowID, toggleTranscript)
+        #endif
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
                 Button(action: toggle) {
@@ -738,12 +757,30 @@ struct VoiceMessageBar: View {
                     }
                 }
                 .accessibilityLabel("\(player.isPlaying ? "暂停" : "播放")语音，\(clip.seconds)秒")
-                Button("文") { interaction.expanded.toggle() }
-                    .frame(minWidth: 40, minHeight: Self.barHeight)
-                    .accessibilityLabel(interaction.expanded ? "收起文字" : "转文字")
+                Button(action: toggleTranscript) {
+                    Image(systemName: interaction.transcriptSymbol)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(interaction.expanded ? AmberTheme.accent : AmberTheme.muted)
+                        .frame(width: 28, height: 28)
+                        .background(AmberTheme.accent.opacity(interaction.expanded ? 0.12 : 0.05),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .frame(width: Self.barHeight, height: Self.barHeight)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(Text(verbatim: interaction.transcriptLabel))
             }
             .buttonStyle(.plain).foregroundStyle(AmberTheme.accent)
-            if interaction.expanded { Text(verbatim: clip.transcript).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+            .contextMenu {
+                Button(action: toggleTranscript) {
+                    Label(interaction.transcriptLabel, systemImage: interaction.transcriptSymbol)
+                }
+            }
+            if interaction.expanded {
+                ChatAssistantText {
+                    Text(verbatim: clip.transcript).textSelection(.enabled)
+                }
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+            }
             if let notice { Text(verbatim: notice).font(.caption).foregroundStyle(AmberTheme.muted) }
         }
         .onAppear { interaction.heard = UserDefaults.standard.bool(forKey: heardKey) }
@@ -759,12 +796,18 @@ struct VoiceMessageBar: View {
         .onDisappear { player.stop(keepSession: busy) }
     }
 
+    private func toggleTranscript() {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84)) {
+            interaction.toggleTranscript(rowID: rowID)
+        }
+    }
+
     private func toggle() {
         guard !busy else { notice = "请先结束通话或朗读"; return }
         guard let url = IOSConversationBlobResolver.isBlobURL(clip.url.absoluteString)
             ? IOSConversationBlobResolver.resolvedFileURL(from: clip.url.absoluteString) : clip.url,
               url.isFileURL, FileManager.default.fileExists(atPath: url.path) else {
-            notice = "音频不可用，可点「文」查看原文"
+            notice = "音频不可用，可转文字查看原文"
             return
         }
         notice = nil

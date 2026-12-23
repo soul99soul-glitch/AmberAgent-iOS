@@ -177,6 +177,49 @@ final class ChatTimelineRowLayoutTests: ChatNativeTimelineReplayTestCase {
         XCTAssertEqual(host.sizeThatFits(in: proposal), long)
     }
 
+    func testVoiceTranscriptMovesNextRowAndCollapsesInPlace() throws {
+        let clip = VoiceClip(url: URL.temporaryDirectory.appending(path: "sample.mp3"), seconds: 12,
+                             transcript: String(repeating: "明天早上一起去河边走走吧。", count: 5))
+        let voice = UIMessage(id: KotlinUuid.companion.random(), role: .assistant, parts: [try clip.part()],
+            annotations: [], createdAt: chatNowLocalDateTime(), finishedAt: chatNowLocalDateTime(),
+            modelId: nil, usage: nil, translation: nil)
+        let next = makeAssistantMessage(text: "我在桥边等你。", finished: true)
+        let id = voice.id.toHexDashString()
+        let nextID = next.id.toHexDashString()
+        var toggle: (() -> Void)?
+        VoiceMessageBar.onToggleAvailableForTesting = { row, action in
+            if row == id { toggle = action }
+        }
+        defer { VoiceMessageBar.onToggleAvailableForTesting = nil }
+        let fixture = makeFixture(exclusiveWindow: true) {
+            $0.currentConversationID = UUID().uuidString
+            $0.messages = [makeUserMessage("明天去哪儿？"), voice, next]
+        }
+        defer { fixture.tearDown() }
+        let layout = ChatTimelineRowLayoutInvalidation.self
+        XCTAssertTrue(pumpUntil(timeout: 2) { toggle != nil && layout.placedRowBounds[nextID] != nil })
+        pump(seconds: 0.45)
+        let collapsed = try XCTUnwrap(layout.placedRowBounds[id])
+        let initialY = try XCTUnwrap(layout.placedRowBounds[nextID]).minY
+        try XCTUnwrap(toggle)()
+        pump(seconds: 0.45)
+        let expanded = try XCTUnwrap(layout.placedRowBounds[id])
+        let nextY = try XCTUnwrap(layout.placedRowBounds[nextID]).minY
+        XCTAssertGreaterThan(expanded.height - collapsed.height, 60)
+        XCTAssertGreaterThanOrEqual(nextY, expanded.maxY - 1)
+        XCTAssertEqual(nextY - initialY, expanded.height - collapsed.height, accuracy: 1)
+        let image = UIGraphicsImageRenderer(bounds: fixture.window.bounds).image { _ in
+            fixture.window.drawHierarchy(in: fixture.window.bounds, afterScreenUpdates: true)
+        }
+        let attachment = XCTAttachment(image: image)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        try XCTUnwrap(toggle)()
+        pump(seconds: 0.45)
+        XCTAssertEqual(try XCTUnwrap(layout.placedRowBounds[id]).height, collapsed.height, accuracy: 1)
+        XCTAssertEqual(try XCTUnwrap(layout.placedRowBounds[nextID]).minY, initialY, accuracy: 1)
+    }
+
     func testInlineAutomationScreenshotExpansionPushesTheNextBubbleDownAndCollapsesInPlace() throws {
         ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
         var toggleAlbum: (() -> Void)?

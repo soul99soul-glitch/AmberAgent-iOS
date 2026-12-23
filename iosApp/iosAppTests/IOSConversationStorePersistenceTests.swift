@@ -584,16 +584,28 @@ final class VoiceMessageTests: IOSAgentToolEngineTestCase {
 
     func testInteraction() {
         var state = VoiceBarInteraction()
-        XCTAssertFalse(state.expanded)
-        state.expanded.toggle()
+        let id = UUID().uuidString
+        let layout = ChatTimelineRowLayoutInvalidation.self
+        let global = layout.unscopedGenerationForTesting()
+        let chunk = layout.currentChunkToken(orderedMessageIDs: [id], layoutSignature: 0)
+        XCTAssertEqual(state.transcriptLabel, "转文字")
+        state.toggleTranscript(rowID: id)
         XCTAssertTrue(state.expanded)
+        XCTAssertEqual(state.transcriptLabel, "收起文字")
+        XCTAssertEqual(layout.rowGenerationForTesting(id), 1)
+        XCTAssertTrue(layout.remeasuresOnChildUpdate(id))
+        XCTAssertNotEqual(chunk, layout.currentChunkToken(orderedMessageIDs: [id], layoutSignature: 0))
         XCTAssertFalse(state.observe(0))
         XCTAssertFalse(state.heard)
         XCTAssertTrue(state.observe(0.2))
         XCTAssertTrue(state.heard)
         XCTAssertFalse(state.observe(0.4))
-        state.expanded.toggle()
+        state.toggleTranscript(rowID: id)
         XCTAssertFalse(state.expanded)
+        XCTAssertTrue(state.heard)
+        XCTAssertEqual(layout.rowGenerationForTesting(id), 2)
+        state.toggleTranscript(rowID: nil)
+        XCTAssertEqual(layout.unscopedGenerationForTesting(), global)
     }
 
     func testLimits() throws {
