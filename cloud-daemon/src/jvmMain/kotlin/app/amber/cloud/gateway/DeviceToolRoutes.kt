@@ -7,6 +7,7 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.header
 import app.amber.cloud.proactive.readBoundedBody
+import app.amber.cloud.runtime.ToolRiskPolicy
 import io.ktor.server.request.receiveChannel
 import kotlinx.coroutines.CancellationException
 import io.ktor.server.response.respondText
@@ -42,7 +43,7 @@ private val SHARED_PEER_TOOLS = setOf(
 )
 private val PEER_TOOLS_BY_PLATFORM = mapOf(
     "android" to SHARED_PEER_TOOLS + setOf("device_wake", "android_virtual_screen_run", DeviceToolMailbox.LEGACY_SCREEN_SNAPSHOT_TOOL),
-    "ios" to SHARED_PEER_TOOLS + setOf("local_calendar_list", "local_reminders_list", "block_run"),
+    "ios" to SHARED_PEER_TOOLS + ToolRiskPolicy.P3_MINIAPP_TOOLS + setOf("local_calendar_list", "local_reminders_list", "block_run"),
     "macos" to setOf("block_run"),
 )
 private val ALLOWED_PEER_REQUEST_KEYS = setOf("tool", "arguments", "waitSeconds", "conversationId")

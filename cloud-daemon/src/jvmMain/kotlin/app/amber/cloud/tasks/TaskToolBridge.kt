@@ -1,8 +1,10 @@
 package app.amber.cloud.tasks
 
+import app.amber.cloud.orchestration.PrincipalPermissionException
 import app.amber.cloud.runtime.blockError
 import app.amber.cloud.runtime.toolFailure
 import app.amber.cloud.security.CredentialRedactor
+import app.amber.cloud.security.PlaceholderCredentialException
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import java.io.Closeable
@@ -52,7 +54,11 @@ internal class TaskToolBridge private constructor(
             if (output is JsonObject) toolFailure(output)?.let { if ("fatal" in it) failure = it }
             output
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { blockError("nested_call_failed").also { failure = it } }
+        catch (e: Exception) {
+            if (e is PrincipalPermissionException || e is PlaceholderCredentialException)
+                blockError("nested_call_failed").also { failure = it }
+            else blockError(e.message ?: "tool_failed", fatal = false)
+        }
         Channels.newOutputStream(channel).write(CredentialRedactor.redact(answer.toString()).toByteArray())
     }
 

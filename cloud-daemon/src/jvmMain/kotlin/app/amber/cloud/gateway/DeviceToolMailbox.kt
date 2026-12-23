@@ -245,7 +245,8 @@ class DeviceToolMailbox(
             args = args,
             deadlineAt = deadlineAtMs,
             invocationId = invocationId,
-            requesterDeviceId = if (invocationId != null) requester?.id else null,
+            requesterDeviceId = requester?.id
+                ?: if (tool == ToolRiskPolicy.BLOCK_RUN || tool in ToolRiskPolicy.P3_MINIAPP_TOOLS) "cloud" else null,
         )
     }
 
@@ -292,6 +293,7 @@ class DeviceToolMailbox(
                     (normalizedPlatform == "android" || it !in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) &&
                     (normalizedPlatform == "android" || it != DEVICE_WAKE_TOOL) &&
                     (normalizedPlatform == "ios" || it !in ToolRiskPolicy.P3_HEALTH_TOOLS) &&
+                    (normalizedPlatform == "ios" || it !in ToolRiskPolicy.P3_MINIAPP_TOOLS) &&
                     (it != SCREEN_RECORD_TOOL || normalizedPlatform in setOf("android", "macos"))
             }
             .toSet()
@@ -1484,9 +1486,7 @@ class DeviceToolMailbox(
             val code = when (record.submittedStatus) {
                 "unsupported" -> "device_unsupported"
                 "device_locked" -> "device_locked"
-                else -> extractResultString(record.submittedResult, "code", 64)
-                    ?: extractResultString(record.submittedResult, "error", 64)
-                    ?: "device_error"
+                else -> deviceErrorCode(record.submittedResult)
             }
             val message = extractResultString(record.submittedResult, "message", 240)
                 ?: extractResultString(record.submittedResult, "summary", 240).takeIf { record.tool == MAC_RUN_TASK }
@@ -1516,6 +1516,13 @@ class DeviceToolMailbox(
             result = null,
             error = ClientDeviceCallError(code = code, message = CredentialRedactor.redact(message)),
         )
+
+    internal fun deviceErrorCode(result: JsonElement?): String =
+        extractResultString(result, "code", 64)
+            ?: extractResultString(result, "error", 64)
+            ?: extractResultString((result as? JsonObject)?.get("error"), "code", 64)
+            ?: extractResultString(result, "status", 64)
+            ?: "device_error"
 
     private fun extractResultString(result: JsonElement?, key: String, maxLen: Int): String? {
         val obj = result as? JsonObject ?: return null
@@ -1714,6 +1721,7 @@ class DeviceToolMailbox(
             "remoteWake",
             "clipboard",
             "mediaBridge",
+            "miniApps",
             "virtualScreen",
             SCREEN_SNAPSHOT_TOOL,
             "screenSnapshot",
@@ -1767,6 +1775,7 @@ class DeviceToolMailbox(
             "device_clipboard_read", "device_clipboard_write" -> "clipboard"
             "device_media_search", "device_media_latest", "device_media_read" -> "mediaBridge"
             LEGACY_SCREEN_SNAPSHOT_TOOL, "android_virtual_screen_run" -> "virtualScreen"
+            in ToolRiskPolicy.P3_MINIAPP_TOOLS -> "miniApps"
             ToolRiskPolicy.BLOCK_RUN, "mac_run_task", "mac_open_url" -> tool
             "mac_schedule_control" -> "mac_run_task"
             else -> null

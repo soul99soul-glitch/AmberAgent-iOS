@@ -12,22 +12,32 @@ internal fun JsonObject.string(key: String) = this[key]?.jsonPrimitive?.contentO
 internal fun JsonObject.number(key: String, default: Int) = this[key]?.jsonPrimitive?.intOrNull ?: default
 internal fun JsonObject.strings(key: String) = this[key]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
 
+private fun scriptError(error: String) = JsonObject(blockError(error) + ("truncated" to JsonPrimitive(false)))
+
+internal fun TaskProcessResult.scriptResponse() = buildJsonObject {
+    put("ok", state == "exited" && exitCode == 0 && !stdoutTruncated)
+    put("truncated", truncated)
+    put("logs", stderr)
+    if (!stdoutTruncated) {
+        put("result", runCatching { Json.parseToJsonElement(stdout) }.getOrElse { JsonPrimitive(stdout) })
+    }
+    when {
+        state != "exited" -> { put("error", state); put("fatal", true) }
+        stdoutTruncated -> put("error", "output_too_large")
+        exitCode != 0 -> put("error", "exit_$exitCode")
+    }
+}
+
 class TaskExecutionTools(val workspace: TaskWorkspace, val processes: TaskProcessRunner) {
     private val json = Json { encodeDefaults = true }
     internal suspend fun runScript(doc: JsonObject, inputs: JsonObject, context: TaskCallContext): JsonObject {
-        if (doc.string("runtime") != "shell" || !processes.bridgeSupported) return blockError("bridge_unavailable")
+        if (doc.string("runtime") != "shell" || !processes.bridgeSupported) return scriptError("bridge_unavailable")
         val result = try {
             processes.runBridged(context.workItemId, workspace.directory(context.workItemId),
                 listOf("/bin/sh", "-c", doc.string("source")), 60, resolveInputs(doc, inputs).toString().toByteArray(),
                 requireNotNull(context.nestedCall))
-        } catch (e: TaskCapabilityUnavailable) { return blockError(e.message.orEmpty()) }
-        return buildJsonObject {
-            put("ok", result.exitCode == 0)
-            put("result", runCatching { Json.parseToJsonElement(result.stdout) }.getOrElse { JsonPrimitive(result.stdout) })
-            put("logs", result.stderr)
-            if (result.state != "exited") { put("error", result.state); put("fatal", true) }
-            else if (result.exitCode != 0) put("error", "exit_${result.exitCode}")
-        }
+        } catch (e: TaskCapabilityUnavailable) { return scriptError(e.message.orEmpty()) }
+        return result.scriptResponse()
     }
 
     fun register(registry: CloudToolRegistry) {

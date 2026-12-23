@@ -390,7 +390,7 @@ class DeviceToolInvokeExecutor(
                         "denied" -> "device_denied"
                         "unsupported" -> "device_unsupported"
                         "device_locked" -> "device_locked"
-                        else -> "device_error"
+                        else -> mailbox.deviceErrorCode(outcome.result)
                     }
                     val msg = WorkItemOrchestrationTracker.extractOutputSummary(outcome.result) ?: "目标设备执行失败"
                     buildJsonObject {
@@ -648,7 +648,7 @@ class DeviceToolInvokeExecutor(
                         ?.let { CredentialRedactor.redact(it).take(240) }
                         ?: "设备执行失败"
                     errorResponse(
-                        code = "device_error",
+                        code = mailbox.deviceErrorCode(outcome.result),
                         message = msg,
                         deviceId = deviceId,
                         reason = reason,

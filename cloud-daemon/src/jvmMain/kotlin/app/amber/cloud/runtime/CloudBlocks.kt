@@ -5,6 +5,7 @@ import app.amber.cloud.tasks.schema
 import app.amber.cloud.tasks.string
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import java.io.File
 import java.nio.file.Files
@@ -38,7 +39,7 @@ internal class CloudBlocks(private val root: File) {
                 "delete" -> schema("""{"name":{"type":"string"},"expected_hash":{"type":"string"}}""", "name", "expected_hash")
                 else -> schema("""{"name":{"type":"string"}}""", "name")
             }
-            val description = if (kind == "recipe") "amber.recipe.v2，inputs 类型或 {type,default}，1..24 步 {id,tool,arguments,when?,onError?}，outputs 支持 \${step.id.output}。"
+            val description = if (kind == "recipe") "amber.recipe.v2，inputs 类型或 {type,default}，1..24 步 {id,tool,arguments,when?,onError?,timeoutSeconds?}，单步超时 1..600 秒（默认 600），outputs 支持 \${step.id.output}。"
                 else "amber.script.v1，runtime=shell，source 为脚本，stdin 读 JSON 入参，stdout 输出 JSON，stderr 日志。可用 amber-tool call 工具名 'JSON'。"
             registry.register(CloudToolDefinition(tool, "当前 Agent 的 $kind。$description 更新或删除需 expected_hash。",
                 false, if (action in setOf("write","delete")) ToolEffect.SIDE_EFFECT else ToolEffect.PURE,
@@ -120,9 +121,18 @@ private fun validateRecipe(doc: JsonObject) {
         require(blockName.matches(step.string("id")) && ids.add(step.string("id"))) { "invalid_step_id" }
         require(Regex("[A-Za-z0-9_.-]{1,128}").matches(step.string("tool"))) { "invalid_tool" }
         require("onError" !in step || step.string("onError") in setOf("stop","continue")) { "invalid_onError" }
-        step["when"]?.let {
-            require((it is JsonPrimitive && (it.isString || it.booleanOrNull != null)) ||
-                (it is JsonObject && it.size == 1 && ("nonEmpty" in it || (it["eq"] as? JsonArray)?.size == 2))) { "invalid_when" }
+        step["when"]?.let { condition ->
+            val valid = when (condition) {
+                is JsonPrimitive -> condition.isString &&
+                    binding.matchEntire(condition.content)?.let { path.matches(it.groupValues[1]) } == true
+                is JsonObject -> condition.size == 1 && ((condition["eq"] as? JsonArray)?.size == 2 ||
+                    (condition["nonEmpty"] as? JsonPrimitive)?.isString == true)
+                else -> false
+            }
+            require(valid) { "invalid_when" }
+        }
+        step["timeoutSeconds"]?.let { seconds ->
+            require(seconds is JsonPrimitive && !seconds.isString && seconds.intOrNull in 1..600) { "invalid_timeoutSeconds" }
         }
     }
 }
@@ -178,21 +188,25 @@ private class Bindings(val root: JsonObject) {
             })
     }
 
+    private fun nonEmpty(value: JsonElement): Boolean = when (value) {
+        JsonNull -> false
+        is JsonArray -> value.isNotEmpty()
+        is JsonObject -> value.isNotEmpty()
+        is JsonPrimitive -> value.content.isNotEmpty()
+    }
+
     fun matches(condition: JsonElement): Boolean = try {
         when {
             condition is JsonObject && "eq" in condition -> {
                 val pair = resolve(condition.getValue("eq")).jsonArray
                 pair[0] == pair[1]
             }
+            condition is JsonObject -> nonEmpty(resolve(condition.getValue("nonEmpty")))
             else -> {
-                val value = resolve((condition as? JsonObject)?.get("nonEmpty") ?: condition)
-                when (value) {
-                    JsonNull -> false
-                    is JsonArray -> value.isNotEmpty()
-                    is JsonObject -> value.isNotEmpty()
-                    is JsonPrimitive -> if (value.isString) value.content.isNotEmpty()
-                        else value.booleanOrNull ?: (value.doubleOrNull != 0.0)
-                }
+                val value = resolve(condition)
+                if (value is JsonPrimitive && value != JsonNull && !value.isString)
+                    value.booleanOrNull ?: (value.doubleOrNull != 0.0)
+                else nonEmpty(value)
             }
         }
     } catch (_: Missing) { false }
@@ -213,7 +227,9 @@ internal suspend fun runRecipe(doc: JsonObject, args: JsonObject,
         if (step["when"]?.let(bindings::matches) == false) skipped += JsonPrimitive(id)
         else {
             val params = step["arguments"]?.let(bindings::resolve)?.jsonObject ?: JsonObject(emptyMap())
-            output = call(step.string("tool"), params)
+            val stepTimeoutMs = (step["timeoutSeconds"]?.jsonPrimitive?.long ?: 600L) * 1000
+            output = withTimeoutOrNull(stepTimeoutMs) { call(step.string("tool"), params) }
+                ?: return blockError("timeout")
             val result = output as? JsonObject
             val failure = result?.let(::toolFailure)
             if (failure != null) {
@@ -226,7 +242,7 @@ internal suspend fun runRecipe(doc: JsonObject, args: JsonObject,
         results[id] = buildJsonObject { put("output", output) }
     }
     return buildJsonObject {
-        put("ok", errors.isEmpty()); put("status", if (errors.isEmpty()) "ok" else "partial")
+        put("ok", true); put("status", if (errors.isEmpty()) "ok" else "partial")
         put("outputs", doc["outputs"]?.let(bindings::resolve) ?: JsonObject(results))
         put("skipped", JsonArray(skipped)); put("errors", JsonObject(errors))
     }
@@ -243,20 +259,34 @@ internal fun resolveInputs(doc: JsonObject, args: JsonObject): JsonObject {
     return JsonObject(inputs)
 }
 
+// The device relay can promote a remote status to error.code.
+private val fatalStatuses = setOf(
+    "denied", "cancelled", "expired", "stale", "outcome_unknown", "ledger_failed",
+    "pending", "pending_confirmation", "unknown_after_action", "durability_failure", "timed_out", "timeout", "running",
+)
+private val fatalCodes = fatalStatuses + setOf(
+    "cycle_detected", "depth_exceeded", "ledger_failure", "forbidden", "approval_required",
+    "permission_denied", "device_timeout", "unauthorized", "call_cancelled", "call_failed", "egress_authorization_required",
+)
+
 // Explicit gate failures and indeterminate outcomes must also stop a script that ignores the CLI exit code.
 internal fun toolFailure(result: JsonObject): JsonObject? {
     val status = (result["status"] as? JsonPrimitive)?.content
     val state = (result["state"] as? JsonPrimitive)?.content
     val error = result["error"]?.takeUnless { it == JsonNull }
-    val code = ((error as? JsonObject)?.get("code") as? JsonPrimitive)?.content
-        ?: (error as? JsonPrimitive)?.content
-    val fatal = result["fatal"] == JsonPrimitive(true) ||
-        status in setOf("denied","cancelled","expired","stale","outcome_unknown","ledger_failed") ||
-        state in setOf("timed_out","cancelled","outcome_unknown") ||
-        code in setOf("cycle_detected","depth_exceeded","cancelled","outcome_unknown","ledger_failed","ledger_failure","denied","forbidden",
-            "approval_required","permission_denied","device_timeout","unauthorized") ||
+    val code = (result["code"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        ?: ((error as? JsonObject)?.get("code") as? JsonPrimitive)?.contentOrNull
+        ?: (error as? JsonPrimitive)?.contentOrNull
+    val fatal = result["fatal"] == JsonPrimitive(true) || status in fatalStatuses ||
+        state in setOf("timed_out","cancelled","outcome_unknown","running","input_pending") ||
+        code in fatalCodes ||
         code?.endsWith("_denied") == true || code?.endsWith("_forbidden") == true
-    if (!fatal && error == null && result["ok"] != JsonPrimitive(false) && status !in setOf("failed","partial") &&
+    if (!fatal && status == "completed") {
+        val inner = result["result"] as? JsonObject
+        if (inner != null) toolFailure(inner)?.let { return it }
+    }
+    val failed = status == "failed" || (status == "partial" && result["ok"] != JsonPrimitive(true))
+    if (!fatal && !failed && error == null && result["ok"] != JsonPrimitive(false) &&
         (result["exitCode"] as? JsonPrimitive)?.intOrNull.let { it == null || it == 0 }) return null
     return blockError(code ?: error?.toString() ?: status ?: state ?: "step_failed", fatal)
 }
